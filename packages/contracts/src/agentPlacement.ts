@@ -11,7 +11,7 @@ import { TrimmedNonEmptyString } from "./baseSchemas.ts";
  * `local` starts every agent on this machine (today's behaviour), `single`
  * sends them all to one machine, `balanced` spreads them by load.
  */
-export const AgentPlacementMode = Schema.Literals(["local", "single", "balanced"]);
+export const AgentPlacementMode = Schema.Literals(["local", "single", "balanced", "priority"]);
 export type AgentPlacementMode = typeof AgentPlacementMode.Type;
 export const DEFAULT_AGENT_PLACEMENT_MODE: AgentPlacementMode = "local";
 
