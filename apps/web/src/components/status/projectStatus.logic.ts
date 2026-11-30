@@ -184,7 +184,7 @@ export function orderByDeadline<
     .map(({ status }) => status);
 }
 
-/** A workstream title cut to fit the one-line bar; the full title goes in the tooltip. */
+/** A workstream title cut to fit the one-line bar; the list it opens shows the full title. */
 export function shortStatusTitle(title: string, max = 24): string {
   const chars = Array.from(title.trim());
   if (chars.length <= max) return chars.join("");
