@@ -6,9 +6,11 @@ import {
   layerMacFields,
   makeCloudTaskActions,
   MAC_CATCHING_UP_MESSAGE,
+  macSourceFailureMessage,
   NEEDS_MAC_MESSAGE,
   selectTaskSource,
   splitTaskPatch,
+  TASK_SYNC_SIGN_IN_HINT,
   WAITING_FOR_SYNC_MESSAGE,
   type CloudTaskWriter,
   type MacTaskBridge,
@@ -215,5 +217,28 @@ describe("cloud task actions", () => {
     await actions.delete(task("p"));
     expect(cloud.calls.filter((call) => call.startsWith("delete"))).toEqual([]);
     expect(macCalls).toEqual(["mac-remove:p"]);
+  });
+});
+
+describe("macSourceFailureMessage", () => {
+  const message = "Mac mini is not connected.";
+
+  it("points at Task Sync when the Mac was unreachable and this phone is signed out", () => {
+    expect(
+      macSourceFailureMessage({ message, macUnreachable: true, taskSyncState: "signed-out" }),
+    ).toBe(`${message} ${TASK_SYNC_SIGN_IN_HINT}`);
+  });
+
+  it("leaves other failures alone", () => {
+    expect(
+      macSourceFailureMessage({ message, macUnreachable: false, taskSyncState: "signed-out" }),
+    ).toBe(message);
+    // Task Sync is not offered in this build, so there is nothing to sign in to.
+    expect(
+      macSourceFailureMessage({ message, macUnreachable: true, taskSyncState: "unavailable" }),
+    ).toBe(message);
+    expect(macSourceFailureMessage({ message, macUnreachable: true, taskSyncState: null })).toBe(
+      message,
+    );
   });
 });

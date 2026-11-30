@@ -28,6 +28,8 @@ export interface WorkspaceState {
   readonly connectingEnvironments: ReadonlyArray<WorkspaceEnvironment>;
   readonly connectionState: EnvironmentConnectionPhase;
   readonly connectionError: string | null;
+  /** Enabled environments whose last connection attempt failed. */
+  readonly failedEnvironments: ReadonlyArray<WorkspaceEnvironment>;
   readonly shellSnapshotError: string | null;
   readonly latestCachedSnapshotReceivedAt: string | null;
   readonly networkStatus: NetworkStatus;
@@ -93,6 +95,9 @@ export function projectWorkspaceState(input: {
       environment.connectionState === "connecting" ||
       environment.connectionState === "reconnecting",
   );
+  const failedEnvironments = activeEnvironments.filter(
+    (environment) => environment.connectionError !== null,
+  );
 
   return {
     isLoadingConnections: !input.isReady,
@@ -106,9 +111,8 @@ export function projectWorkspaceState(input: {
     hasConnectingEnvironment: connectingEnvironments.length > 0,
     connectingEnvironments,
     connectionState: overallConnectionState(activeEnvironments, input.networkStatus),
-    connectionError:
-      activeEnvironments.find((environment) => environment.connectionError !== null)
-        ?.connectionError ?? null,
+    connectionError: failedEnvironments[0]?.connectionError ?? null,
+    failedEnvironments,
     shellSnapshotError: input.shellSummary.firstError,
     latestCachedSnapshotReceivedAt: input.shellSummary.latestSnapshotUpdatedAt,
     networkStatus: input.networkStatus,

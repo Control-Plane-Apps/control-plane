@@ -92,6 +92,23 @@ export function splitTaskPatch(patch: TaskPatch): {
 
 export const NEEDS_MAC_MESSAGE =
   "This needs your Mac, and it isn't reachable right now. Your task changes are saved on this iPhone and sync on their own.";
+export const TASK_SYNC_SIGN_IN_HINT =
+  "To use Tasks when your Mac can't be reached, sign in to Task Sync in Settings.";
+
+/**
+ * The alert for a task write that failed with the Mac as the source. When the
+ * Mac was unreachable and this phone could sync tasks itself, say how.
+ */
+export function macSourceFailureMessage(input: {
+  readonly message: string;
+  readonly macUnreachable: boolean;
+  readonly taskSyncState: TaskSyncStatus["state"] | null;
+}): string {
+  return input.macUnreachable && input.taskSyncState === "signed-out"
+    ? `${input.message} ${TASK_SYNC_SIGN_IN_HINT}`
+    : input.message;
+}
+
 export const WAITING_FOR_SYNC_MESSAGE =
   "Your latest task changes haven't synced yet. Try again once this iPhone is online.";
 export const MAC_CATCHING_UP_MESSAGE =
