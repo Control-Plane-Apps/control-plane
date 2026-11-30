@@ -2,8 +2,10 @@
 
 Transcription edits a composer draft. It does not submit an agent turn. Audio is
 temporary client input, and only normal message submission sends the resulting
-text. The current implementation transcribes locally on supported iOS devices;
-environment-backed transcription is not implemented.
+text. On iOS, a connected environment that advertises `voiceTranscription` (its
+server has an OpenAI key) transcribes with OpenAI's hosted model via
+`server.transcribeVoice`; otherwise supported devices transcribe locally. The
+server path waits on its RPC, so it settles only after that work has stopped.
 
 The [shared controller](../../packages/client-runtime/src/voice-input/controller.ts)
 owns the operation while the client supplies capture and transcription. Preparation

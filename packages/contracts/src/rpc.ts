@@ -31,6 +31,11 @@ import {
   GlobalInstructionsResult,
 } from "./globalInstructions.ts";
 import {
+  VoiceTranscriptionInput,
+  VoiceTranscriptionResult,
+  VoiceTranscriptionServerError,
+} from "./voiceTranscription.ts";
+import {
   ProviderAuthCancelInput,
   ProviderAuthCompleteInput,
   ProviderAuthState,
@@ -439,6 +444,7 @@ export const WS_METHODS = {
   serverGetBackgroundPolicy: "server.getBackgroundPolicy",
   serverGetUsageSummary: "server.getUsageSummary",
   serverRefreshUsageRates: "server.refreshUsageRates",
+  serverTranscribeVoice: "server.transcribeVoice",
 
   // Cloud environment methods
   cloudGetRelayClientStatus: "cloud.getRelayClientStatus",
@@ -700,6 +706,13 @@ const WsServerRefreshUsageRatesRpc = Rpc.make(WS_METHODS.serverRefreshUsageRates
   payload: Schema.Struct({}),
   success: UsagePricing,
   error: EnvironmentAuthorizationError,
+});
+
+/** Transcribes a dictation recording with the server's hosted speech model. */
+const WsServerTranscribeVoiceRpc = Rpc.make(WS_METHODS.serverTranscribeVoice, {
+  payload: VoiceTranscriptionInput,
+  success: VoiceTranscriptionResult,
+  error: Schema.Union([EnvironmentAuthorizationError, VoiceTranscriptionServerError]),
 });
 
 const WsServerSignalProcessRpc = Rpc.make(WS_METHODS.serverSignalProcess, {
@@ -1569,6 +1582,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerRetryResourceTelemetryRpc,
   WsServerGetUsageSummaryRpc,
   WsServerRefreshUsageRatesRpc,
+  WsServerTranscribeVoiceRpc,
   WsServerSignalProcessRpc,
   WsServerAgentMachinesRpc,
   WsServerAgentMachinePairingRpc,

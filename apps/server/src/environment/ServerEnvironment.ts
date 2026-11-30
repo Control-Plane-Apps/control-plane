@@ -25,6 +25,7 @@ import { resolveScheduleBackend } from "../schedules/scheduleBackend.ts";
 import { resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
 import { detectServerEnvironmentMachineKind } from "./ServerEnvironmentMachine.ts";
 import { withTaskAuthority } from "../reach/taskAuthority.ts";
+import { readOpenAiApiKey } from "../voice/VoiceTranscription.ts";
 
 export class ServerEnvironmentIdPersistenceError extends Schema.TaggedError<ServerEnvironmentIdPersistenceError>()(
   "ServerEnvironmentIdPersistenceError",
@@ -269,12 +270,20 @@ export const make = Effect.gen(function* () {
     // The publish opt-in and relay link change at runtime (`t3 connect
     // publish`, the client settings toggle), so the capability is read per
     // descriptor request rather than baked in at startup.
-    getDescriptor: readAgentActivityPublishingActive(secrets).pipe(
-      Effect.map((agentActivityPublishing) =>
+    // The OpenAI key can be added while the server runs, so voice is read here too.
+    getDescriptor: Effect.all([
+      readAgentActivityPublishingActive(secrets),
+      readOpenAiApiKey(secrets),
+    ]).pipe(
+      Effect.map(([agentActivityPublishing, openAiApiKey]) =>
         // A server that defers Tasks to the Assistant's server marks them tasksDeferred.
         withTaskAuthority({
           ...descriptor,
-          capabilities: { ...descriptor.capabilities, agentActivityPublishing },
+          capabilities: {
+            ...descriptor.capabilities,
+            agentActivityPublishing,
+            ...(openAiApiKey === null ? {} : { voiceTranscription: true }),
+          },
         }),
       ),
     ),

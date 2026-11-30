@@ -9,13 +9,22 @@ import {
 import { File } from "expo-file-system";
 import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
 import { useFocusEffect } from "@react-navigation/native";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { AppState } from "react-native";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { AppState, Platform } from "react-native";
 import { useSharedValue } from "react-native-reanimated";
 
 import type { ComposerEditorSelection } from "../../components/ComposerEditor";
+import { createServerVoiceTranscriber } from "../../native/serverVoiceTranscription";
 import { getLocalVoiceTranscriber } from "../../native/voiceTranscription";
+import { useEnvironments } from "../../state/environments";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { getNativeShowcaseScene } from "../showcase/nativeShowcaseScene";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
+import { AsyncResult } from "effect/unstable/reactivity";
 import {
   VoiceInputController,
   VOICE_RECORDING_LIMIT_SECONDS,
@@ -100,10 +109,44 @@ export function useVoiceInputController(input: {
   }, []);
   const recorder = useAudioRecorder(VOICE_RECORDING_OPTIONS, handleRecorderStatus);
 
+  // A connected environment whose server has a speech API key transcribes
+  // better than the on-device recognizer, so it wins when present. iOS only:
+  // the Android build ships without the record-audio permission.
+  const { environments } = useEnvironments();
+  const transcribeOnServer = useAtomCommand(serverEnvironment.transcribeVoice, {
+    reportFailure: false,
+  });
+  const serverEnvironmentId =
+    Platform.OS === "ios"
+      ? (environments.find(
+          (environment) =>
+            environment.connection.phase === "connected" &&
+            environment.serverConfig?.environment.capabilities.voiceTranscription === true,
+        )?.environmentId ?? null)
+      : null;
+  const serverTranscriber = useMemo(
+    () =>
+      serverEnvironmentId === null
+        ? null
+        : createServerVoiceTranscriber(async (payload) => {
+            const result = await transcribeOnServer({
+              environmentId: serverEnvironmentId,
+              input: payload,
+            });
+            if (AsyncResult.isSuccess(result)) return result.value.text;
+            throw isAtomCommandInterrupted(result)
+              ? new Error("Voice transcription was interrupted.")
+              : squashAtomCommandFailure(result);
+          }),
+    [serverEnvironmentId, transcribeOnServer],
+  );
+  const serverTranscriberRef = useRef(serverTranscriber);
+  serverTranscriberRef.current = serverTranscriber;
+
   if (!controllerRef.current) {
     controllerRef.current = new VoiceInputController({
       recorder,
-      getTranscriber: getLocalVoiceTranscriber,
+      getTranscriber: () => serverTranscriberRef.current ?? getLocalVoiceTranscriber(),
       requestPermission: async () => {
         const permission = await requestRecordingPermissionsAsync();
         return { granted: permission.granted, canAskAgain: permission.canAskAgain };
@@ -221,7 +264,10 @@ export function useVoiceInputController(input: {
   return {
     // Store screenshots show the dictation button even on simulators, whose
     // on-device transcription is unavailable.
-    isAvailable: getLocalVoiceTranscriber() !== null || getNativeShowcaseScene() !== null,
+    isAvailable:
+      serverTranscriber !== null ||
+      getLocalVoiceTranscriber() !== null ||
+      getNativeShowcaseScene() !== null,
     state,
     audioLevels,
     elapsedSeconds,
