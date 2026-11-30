@@ -15,6 +15,7 @@ function workspaceState(overrides: Partial<WorkspaceState> = {}): WorkspaceState
     connectingEnvironments: [],
     connectionState: "connected",
     connectionError: null,
+    failedEnvironments: [],
     shellSnapshotError: null,
     latestCachedSnapshotReceivedAt: null,
     networkStatus: "online",
@@ -60,18 +61,36 @@ describe("workspace connection status", () => {
     });
   });
 
-  it("surfaces connection errors before the generic disconnected fallback", () => {
+  it("names the unreachable environment instead of showing its raw error", () => {
+    const rawError =
+      "Remote environment endpoint https://macbook.example.ts.net/.well-known/t3/environment timed out after 10000ms.";
+    const failed = {
+      environmentId: "environment-2" as never,
+      environmentLabel: "MacBook Pro",
+      displayUrl: "",
+      isRelayManaged: false,
+      isEnabled: true,
+      connectionState: "reconnecting" as const,
+      connectionError: rawError,
+      connectionErrorTraceId: null,
+    };
     const state = workspaceState({
-      connectionError: "Could not reach Julius’s Mac mini",
+      connectionError: rawError,
+      failedEnvironments: [failed],
       hasConnectingEnvironment: true,
-      hasLoadedShellSnapshot: false,
-      hasReadyEnvironment: false,
+      connectingEnvironments: [failed],
     });
 
     expect(workspaceConnectionStatusPresentation(state)).toEqual({
-      label: "Could not reach Julius’s Mac mini",
+      label: "MacBook Pro unreachable",
       showsProgress: false,
     });
+    expect(
+      workspaceConnectionStatusPresentation({
+        ...state,
+        failedEnvironments: [failed, { ...failed, environmentLabel: "Mac mini" }],
+      })?.label,
+    ).toBe("2 environments unreachable");
   });
 
   it("keeps shell catch-up quiet while a relevant environment is connected", () => {

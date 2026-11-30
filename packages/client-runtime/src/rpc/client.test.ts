@@ -31,6 +31,8 @@ import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import {
   EnvironmentRpcRequestObserver,
+  RECONNECT_REQUEST_GRACE_MS,
+  reconnectGraceRemainingMs,
   request,
   runStream,
   subscribe,
@@ -83,6 +85,7 @@ const makeHarness = Effect.fn("TestEnvironmentRpc.makeHarness")(function* () {
   return {
     activeSession,
     retryCount,
+    state,
     supervisor,
   };
 });
@@ -681,4 +684,113 @@ describe("environment RPC", () => {
       expect(observedDefects).toEqual([defect]);
     }),
   );
+
+  const RECONNECTING: SupervisorConnectionState = {
+    ...AVAILABLE_CONNECTION_STATE,
+    desired: true,
+    network: "online",
+    phase: "connecting",
+    stage: "preparing",
+    attempt: 1,
+    generation: 1,
+    sessionLostAt: 0,
+  };
+
+  it.effect("sends a request made during a brief reconnect once, on the replacement session", () =>
+    Effect.gen(function* () {
+      const calls = yield* Ref.make(0);
+      const client = {
+        [WS_METHODS.cloudGetRelayClientStatus]: () =>
+          Ref.update(calls, (count) => count + 1).pipe(
+            Effect.as({ status: "available", version: "2026.6.0" }),
+          ),
+      } as unknown as WsRpcProtocolClient;
+      const { activeSession, state, supervisor } = yield* makeHarness();
+      yield* SubscriptionRef.set(state, RECONNECTING);
+
+      const pending = yield* request(WS_METHODS.cloudGetRelayClientStatus, {}).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("4 seconds");
+      expect(yield* Ref.get(calls)).toBe(0);
+
+      yield* SubscriptionRef.set(activeSession, Option.some(session(client)));
+      expect(yield* Fiber.join(pending)).toEqual({ status: "available", version: "2026.6.0" });
+      expect(yield* Ref.get(calls)).toBe(1);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("reports the environment as not connected when the reconnect outlasts the grace", () =>
+    Effect.gen(function* () {
+      const { state, supervisor } = yield* makeHarness();
+      yield* SubscriptionRef.set(state, RECONNECTING);
+
+      const pending = yield* request(WS_METHODS.cloudGetRelayClientStatus, {}).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.flip,
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust(RECONNECT_REQUEST_GRACE_MS);
+
+      expect(yield* Fiber.join(pending)).toMatchObject({
+        _tag: "EnvironmentRpcUnavailableError",
+        message: "Test environment is not connected.",
+      });
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("stops waiting as soon as the phone goes offline", () =>
+    Effect.gen(function* () {
+      const { state, supervisor } = yield* makeHarness();
+      yield* SubscriptionRef.set(state, RECONNECTING);
+
+      const pending = yield* request(WS_METHODS.cloudGetRelayClientStatus, {}).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.flip,
+        Effect.forkChild,
+      );
+      yield* Effect.yieldNow;
+      yield* SubscriptionRef.set(state, {
+        ...RECONNECTING,
+        phase: "offline" as const,
+        network: "offline" as const,
+      });
+
+      expect((yield* Fiber.join(pending))._tag).toBe("EnvironmentRpcUnavailableError");
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("fails at once for an environment that has no session on the way", () =>
+    Effect.gen(function* () {
+      const { state, supervisor } = yield* makeHarness();
+      const failNow = request(WS_METHODS.cloudGetRelayClientStatus, {}).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.flip,
+      );
+
+      // Switched off.
+      expect((yield* failNow)._tag).toBe("EnvironmentRpcUnavailableError");
+      // Still on its first connection, or unreachable since long ago.
+      yield* SubscriptionRef.set(state, { ...RECONNECTING, sessionLostAt: null });
+      expect((yield* failNow)._tag).toBe("EnvironmentRpcUnavailableError");
+      yield* TestClock.adjust("1 minute");
+      yield* SubscriptionRef.set(state, { ...RECONNECTING, phase: "backoff" as const });
+      expect((yield* failNow)._tag).toBe("EnvironmentRpcUnavailableError");
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it("bounds the reconnect grace by when the last session ended", () => {
+    expect(reconnectGraceRemainingMs({ phase: "backoff", sessionLostAt: 1_000 }, 4_000)).toBe(
+      RECONNECT_REQUEST_GRACE_MS - 3_000,
+    );
+    expect(
+      reconnectGraceRemainingMs(
+        { phase: "connecting", sessionLostAt: 1_000 },
+        1_000 + RECONNECT_REQUEST_GRACE_MS,
+      ),
+    ).toBe(0);
+    expect(reconnectGraceRemainingMs({ phase: "connecting" }, 0)).toBe(0);
+    expect(reconnectGraceRemainingMs({ phase: "blocked", sessionLostAt: 0 }, 0)).toBe(0);
+  });
 });

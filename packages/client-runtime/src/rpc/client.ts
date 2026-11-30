@@ -1,5 +1,6 @@
 import { ORCHESTRATION_WS_METHODS, WS_METHODS } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -9,6 +10,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { RpcClientError } from "effect/unstable/rpc";
 
+import type { SupervisorConnectionState } from "../connection/model.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
@@ -111,22 +113,79 @@ export type EnvironmentRpcStreamFailure<TTag extends EnvironmentStreamRpcTag> =
     ? E
     : never;
 
+/**
+ * How long a request waits for the replacement of a session that just ended.
+ * A reconnect normally lands inside this window, so a tap made while the
+ * phone is switching networks or returning to the foreground is sent on the
+ * new session instead of failing as "not connected".
+ */
+export const RECONNECT_REQUEST_GRACE_MS = 10_000;
+
+/**
+ * How much longer a request may wait for the supervisor's next session. Zero
+ * when no session is on its way: the environment is off, the phone is
+ * offline, the connection is blocked, or the last session ended too long ago.
+ */
+export function reconnectGraceRemainingMs(
+  state: Pick<SupervisorConnectionState, "phase" | "sessionLostAt">,
+  nowMs: number,
+): number {
+  switch (state.phase) {
+    case "available":
+    case "offline":
+    case "blocked":
+      return 0;
+    case "connected":
+      // The session was just released and its replacement has not started.
+      return RECONNECT_REQUEST_GRACE_MS;
+    case "connecting":
+    case "backoff": {
+      const lostAt = state.sessionLostAt ?? null;
+      if (lostAt === null) return 0;
+      return Math.max(
+        0,
+        Math.min(RECONNECT_REQUEST_GRACE_MS, lostAt + RECONNECT_REQUEST_GRACE_MS - nowMs),
+      );
+    }
+  }
+}
+
 const currentSession = Effect.fn("EnvironmentRpc.currentSession")(function* () {
   const supervisor = yield* EnvironmentSupervisor;
-  return yield* SubscriptionRef.get(supervisor.session).pipe(
-    Effect.flatMap(
-      Option.match({
-        onNone: () =>
-          Effect.fail(
-            new EnvironmentRpcUnavailableError({
-              environmentId: supervisor.target.environmentId,
-              message: `${supervisor.target.label} is not connected.`,
-            }),
-          ),
-        onSome: Effect.succeed,
-      }),
-    ),
+  const unavailable = new EnvironmentRpcUnavailableError({
+    environmentId: supervisor.target.environmentId,
+    message: `${supervisor.target.label} is not connected.`,
+  });
+  const existing = yield* SubscriptionRef.get(supervisor.session);
+  if (Option.isSome(existing)) {
+    return existing.value;
+  }
+  const graceMs = reconnectGraceRemainingMs(
+    yield* SubscriptionRef.get(supervisor.state),
+    yield* Clock.currentTimeMillis,
   );
+  if (graceMs <= 0) {
+    return yield* unavailable;
+  }
+  // Nothing has been sent yet, so waiting cannot deliver a request twice.
+  const nextSession = SubscriptionRef.changes(supervisor.session).pipe(
+    Stream.filter(Option.isSome),
+    Stream.runHead,
+    Effect.map(Option.flatten),
+  );
+  const gaveUp = SubscriptionRef.changes(supervisor.state).pipe(
+    Stream.filter((state) => reconnectGraceRemainingMs(state, 0) === 0),
+    Stream.runHead,
+    Effect.as(Option.none<RpcSession>()),
+  );
+  const waited = yield* Effect.raceFirst(nextSession, gaveUp).pipe(
+    Effect.timeoutOption(graceMs),
+    Effect.map(Option.flatten),
+  );
+  return yield* Option.match(waited, {
+    onNone: () => Effect.fail(unavailable),
+    onSome: Effect.succeed,
+  });
 });
 
 export const request = Effect.fn("EnvironmentRpc.request")(function* <
