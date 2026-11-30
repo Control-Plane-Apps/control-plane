@@ -44,6 +44,10 @@ function networkStatus(state: Network.NetworkState): "unknown" | "offline" | "on
   return "unknown";
 }
 
+// iOS reports "not connected" for any path that is not fully satisfied, which
+// includes the moment a cell handoff or a VPN interface is still settling.
+const NETWORK_OFFLINE_SETTLE = "2 seconds";
+
 const connectivityLayer = Connectivity.layer({
   status: Effect.tryPromise({
     try: () => Network.getNetworkStateAsync(),
@@ -54,35 +58,38 @@ const connectivityLayer = Connectivity.layer({
       onSuccess: networkStatus,
     }),
   ),
-  changes: Stream.callback((queue) =>
-    Effect.acquireRelease(
-      Effect.sync(() => {
-        let active = true;
-        const networkSubscription = Network.addNetworkStateListener((state) => {
-          Queue.offerUnsafe(queue, networkStatus(state));
-        });
-        const appStateSubscription = AppState.addEventListener("change", (state) => {
-          if (state !== "active") {
-            return;
-          }
-          void Network.getNetworkStateAsync()
-            .then((current) => {
-              if (active) {
-                Queue.offerUnsafe(queue, networkStatus(current));
-              }
-            })
-            .catch(() => undefined);
-        });
-        return {
-          close: () => {
-            active = false;
-            networkSubscription.remove();
-            appStateSubscription.remove();
-          },
-        };
-      }),
-      ({ close }) => Effect.sync(close),
-    ).pipe(Effect.asVoid),
+  changes: Connectivity.settleOffline(
+    Stream.callback<"unknown" | "offline" | "online">((queue) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          let active = true;
+          const networkSubscription = Network.addNetworkStateListener((state) => {
+            Queue.offerUnsafe(queue, networkStatus(state));
+          });
+          const appStateSubscription = AppState.addEventListener("change", (state) => {
+            if (state !== "active") {
+              return;
+            }
+            void Network.getNetworkStateAsync()
+              .then((current) => {
+                if (active) {
+                  Queue.offerUnsafe(queue, networkStatus(current));
+                }
+              })
+              .catch(() => undefined);
+          });
+          return {
+            close: () => {
+              active = false;
+              networkSubscription.remove();
+              appStateSubscription.remove();
+            },
+          };
+        }),
+        ({ close }) => Effect.sync(close),
+      ).pipe(Effect.asVoid),
+    ),
+    NETWORK_OFFLINE_SETTLE,
   ),
 });
 

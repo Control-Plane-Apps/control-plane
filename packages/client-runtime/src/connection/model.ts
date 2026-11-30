@@ -144,6 +144,12 @@ export interface SupervisorConnectionState {
   readonly generation: number;
   readonly lastFailure: ConnectionAttemptError | null;
   readonly retryAt: number | null;
+  /**
+   * When the last live session ended, while the supervisor is still working
+   * on its replacement. Absent once connected, and for an environment that
+   * has not had a session yet.
+   */
+  readonly sessionLostAt?: number | null;
 }
 
 export type ConnectionProjectionPhase = "disconnected" | "synchronizing" | "ready";

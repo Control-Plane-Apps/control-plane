@@ -30,6 +30,11 @@ import { NETWORK_BLOCKING_HINT } from "../errors/network.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
 
 const RETRY_DELAYS_MS = [3_000, 4_000, 8_000, 16_000] as const;
+// A session that had been up long enough to count as stable usually dropped
+// because the network moved under it (a cellular handoff, a changed route),
+// so its first retry goes out almost at once. A session that flaps keeps the
+// normal ladder.
+const STABLE_SESSION_FIRST_RETRY_DELAY_MS = 500;
 const CONNECTION_ESTABLISHMENT_TIMEOUT = "15 seconds";
 const CONNECTION_PROBE_TIMEOUT = "15 seconds";
 const MOBILE_CONNECTION_PROBE_TIMEOUT = "3 seconds";
@@ -248,6 +253,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   );
   const session = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(Option.none());
   const prepared = yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(Option.none());
+  // When the last live session ended, until the next one is up. Published on
+  // every state in between so requests can wait out a brief reconnect.
+  const sessionLostAt = yield* Ref.make<number | null>(null);
 
   const clearLease = Effect.all(
     [SubscriptionRef.set(session, Option.none()), SubscriptionRef.set(prepared, Option.none())],
@@ -257,7 +265,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const setState = Effect.fn("EnvironmentSupervisor.setState")(function* (
     next: SupervisorConnectionState,
   ) {
-    yield* SubscriptionRef.set(state, next);
+    if (next.phase === "connected" || !next.desired) {
+      yield* Ref.set(sessionLostAt, null);
+      yield* SubscriptionRef.set(state, next);
+      return;
+    }
+    const lostAt = yield* Ref.get(sessionLostAt);
+    yield* SubscriptionRef.set(state, lostAt === null ? next : { ...next, sessionLostAt: lostAt });
   });
 
   const signal = Effect.fn("EnvironmentSupervisor.signal")(function* (next: SupervisorSignal) {
@@ -593,7 +607,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         })),
       ),
     ).pipe(exitUnlessInterrupted);
-    const connectedForMs = (yield* Clock.currentTimeMillis) - connectedAt;
+    const endedAt = yield* Clock.currentTimeMillis;
+    yield* Ref.set(sessionLostAt, endedAt);
+    const connectedForMs = endedAt - connectedAt;
     if (Exit.isSuccess(connectedExit)) {
       return {
         _tag: "Interrupted",
@@ -674,6 +690,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       // Consumed on every iteration so a stale marker can never leak into a
       // later, unrelated failure.
       const failedWakeProbe = yield* Ref.getAndSet(wakeProbeFailed, false);
+      const droppedStableSession = outcome.established && outcome.stable;
       if (outcome.established) {
         generation = nextGeneration;
         if (outcome.stable) {
@@ -721,7 +738,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       }
 
       failureCount += 1;
-      const delayMs = retryDelayMs(failureCount - 1);
+      const delayMs = droppedStableSession
+        ? STABLE_SESSION_FIRST_RETRY_DELAY_MS
+        : retryDelayMs(failureCount - 1);
       pendingRetry = Option.map(attemptSpan, (previousAttempt) => ({
         previousAttempt,
         failureCount,

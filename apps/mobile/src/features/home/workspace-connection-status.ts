@@ -18,7 +18,16 @@ function shouldShowWorkspaceConnectionStatus(state: WorkspaceState): boolean {
 
 function workspaceConnectionStatusLabel(state: WorkspaceState): string {
   if (state.networkStatus === "offline") return "You are offline";
-  if (state.connectionError !== null) return state.connectionError;
+  // The failure's own text is transport detail ("Remote environment endpoint
+  // https://... timed out after 10000ms"). The title only names what is
+  // unreachable; tapping it opens the environment list, which shows the detail.
+  if (state.failedEnvironments.length === 1) {
+    return `${state.failedEnvironments[0]!.environmentLabel} unreachable`;
+  }
+  if (state.failedEnvironments.length > 1) {
+    return `${state.failedEnvironments.length} environments unreachable`;
+  }
+  if (state.connectionError !== null) return "Not connected";
   if (state.connectingEnvironments.length === 1) {
     return `Reconnecting to ${state.connectingEnvironments[0]!.environmentLabel}`;
   }

@@ -36,6 +36,7 @@ import { cloudTaskStore, type CloudTaskSnapshot } from "./cloudTasks";
 import {
   cloudTaskSourceActive,
   layerMacFields,
+  macSourceFailureMessage,
   makeCloudTaskActions,
   NEEDS_MAC_MESSAGE,
   selectTaskSource,
@@ -228,6 +229,20 @@ function failureMessage(result: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
+/** A failed write with the Mac as the source, pointing at Task Sync when that would have helped. */
+function macFailureMessage(result: unknown): string {
+  const error = squashAtomCommandFailure(result as never);
+  return macSourceFailureMessage({
+    message: error instanceof Error ? error.message : "Try again in a moment.",
+    macUnreachable:
+      typeof error === "object" &&
+      error !== null &&
+      "_tag" in error &&
+      error._tag === "EnvironmentRpcUnavailableError",
+    taskSyncState: cloudTaskStore().getSnapshot().status?.state ?? null,
+  });
+}
+
 /** How long a Mac-only write waits for the Mac to pull a task the phone just pushed. */
 const MAC_CATCH_UP_MS = 4_000;
 const MAC_POLL_MS = 200;
@@ -275,7 +290,7 @@ export function useTaskActions(
       const result = await execute(environmentId);
       if (result._tag === "Success") return true;
       if (isAtomCommandInterrupted(result as never)) return false;
-      Alert.alert(title, failureMessage(result, "Try again in a moment."));
+      Alert.alert(title, macFailureMessage(result));
       return false;
     };
 
