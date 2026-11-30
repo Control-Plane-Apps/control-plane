@@ -4918,6 +4918,8 @@ export default function ChatView(props: ChatViewProps) {
     statuses: projectStatuses,
     panelOpen: statusPanelOpen,
     onReply: startStatusReply,
+    onGoWithRecommendation: goWithStatusRecommendation,
+    sentRecommendations: sentStatusRecommendations,
     onOpenStatus: openStatusSurface,
   });
   const statusReplyChip = useMemo(

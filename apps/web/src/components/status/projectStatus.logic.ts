@@ -167,6 +167,33 @@ export function isDeadlineOverdue(deadline: string | undefined, nowMs: number): 
   return Number.isFinite(at) && at <= nowMs;
 }
 
+/**
+ * The composer bar's order: soonest deadline first, questions without one
+ * last, otherwise as given.
+ */
+export function orderByDeadline<
+  T extends { readonly decision?: { readonly deadline?: string | undefined } | undefined },
+>(statuses: ReadonlyArray<T>): T[] {
+  const at = (status: T) => {
+    const ms = status.decision?.deadline === undefined ? NaN : Date.parse(status.decision.deadline);
+    return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
+  };
+  return statuses
+    .map((status, index) => ({ status, index, at: at(status) }))
+    .sort((a, b) => (a.at === b.at ? a.index - b.index : a.at < b.at ? -1 : 1))
+    .map(({ status }) => status);
+}
+
+/** A workstream title cut to fit the one-line bar; the full title goes in the tooltip. */
+export function shortStatusTitle(title: string, max = 24): string {
+  const chars = Array.from(title.trim());
+  if (chars.length <= max) return chars.join("");
+  return `${chars
+    .slice(0, max - 1)
+    .join("")
+    .trimEnd()}\u2026`;
+}
+
 export type DecisionDeadlineTone = "pending" | "overdue" | "handled";
 
 /**
