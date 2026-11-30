@@ -16,6 +16,8 @@ import {
   describeLiveAgent,
   formatDeadlineShort,
   isRecommendationPending,
+  orderByDeadline,
+  shortStatusTitle,
   isRecommendationQueued,
   recommendationKey,
   formatStatusAge,
@@ -406,5 +408,30 @@ describe("stalled rows and freshness", () => {
     expect(formatStatusAgeShort(ago(12), NOW_MS)).toBe("12m");
     expect(formatStatusAgeShort(ago(180), NOW_MS)).toBe("3h");
     expect(formatStatusAgeShort(ago(60 * 50), NOW_MS)).toBe("2d");
+  });
+});
+
+describe("orderByDeadline", () => {
+  it("puts the soonest deadline first and questions without one last, stable otherwise", () => {
+    const rows = [
+      { id: "a" },
+      { id: "b", decision: { deadline: "2026-11-30T18:00:00.000Z" } },
+      { id: "c", decision: {} },
+      { id: "d", decision: { deadline: "2026-11-30T09:00:00.000Z" } },
+      { id: "e", decision: { deadline: "not a date" } },
+    ];
+    expect(orderByDeadline(rows).map((row) => row.id)).toEqual(["d", "b", "a", "c", "e"]);
+  });
+});
+
+describe("shortStatusTitle", () => {
+  it("keeps short titles and cuts long ones to the limit with an ellipsis", () => {
+    expect(shortStatusTitle("Appliance fields")).toBe("Appliance fields");
+    const cut = shortStatusTitle("Sentry MOBILE-BJ/BK/BM/BN: sync retry-storm");
+    expect(cut).toBe("Sentry MOBILE-BJ/BK/BM/\u2026");
+    expect(Array.from(cut)).toHaveLength(24);
+    expect(shortStatusTitle("Android room scan (week goal: ship)")).toBe(
+      "Android room scan (week\u2026",
+    );
   });
 });
