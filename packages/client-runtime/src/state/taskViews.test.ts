@@ -1,4 +1,7 @@
 import {
+  ProjectId,
+  ProjectStatusId,
+  ThreadId,
   setTaskWeekStartsOn,
   taskPeriodFor,
   type ProjectStatus,
@@ -8,6 +11,8 @@ import {
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {
+  filterTasksByProject,
+  resolveTaskAssignedProject,
   handoffLabel,
   planDeliveredHandoff,
   sendDeliveredHandoff,
@@ -75,6 +80,37 @@ describe("task views", () => {
     expect(all.open.map((t) => t.id)).toEqual(["month-backlog"]);
     expect(allTasks(tasks, "all").recurring.map((t) => t.id)).toEqual(["weekly"]);
     expect(allTasks(tasks, "all").completed).toBe(1);
+  });
+
+  it("groups legacy Assistant assignments with unassigned tasks and keeps their source and links", () => {
+    const global = {
+      id: ProjectId.make("global"),
+      title: "Renamed",
+      assistant: { scope: "global" as const },
+    };
+    const ordinary = { id: ProjectId.make("project"), title: "Assistant" };
+    const projects = [global, ordinary];
+    const legacy = task("legacy", {
+      links: {
+        projectId: global.id,
+        threadId: ThreadId.make("thread"),
+        statusId: ProjectStatusId.make("status"),
+      },
+      proposal: { projectId: global.id, threadId: ThreadId.make("thread"), proposedAt: AT },
+    });
+    const unassigned = task("personal");
+    const explicit = task("assigned", { links: { projectId: ordinary.id } });
+    const unloaded = task("other-server", { links: { projectId: ProjectId.make("other") } });
+    const all = [legacy, unassigned, explicit, unloaded];
+    expect(resolveTaskAssignedProject(legacy, projects)).toBeUndefined();
+    expect(resolveTaskAssignedProject(explicit, projects)).toBe(ordinary);
+    expect(filterTasksByProject(all, "none", projects)).toEqual([legacy, unassigned]);
+    expect(filterTasksByProject(all, ordinary.id, projects)).toEqual([explicit]);
+    expect(filterTasksByProject(all, global.id, projects)).toEqual([]);
+    expect(filterTasksByProject(all, "other", projects)).toEqual([unloaded]);
+    expect(filterTasksByProject(all, null, projects)).toEqual(all);
+    expect(legacy.links).toEqual({ projectId: global.id, threadId: "thread", statusId: "status" });
+    expect(legacy.proposal?.projectId).toBe(global.id);
   });
 
   it("labels homes relative to today", () => {

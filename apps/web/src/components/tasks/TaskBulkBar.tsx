@@ -3,6 +3,7 @@ import type { ComponentProps } from "react";
 
 import { Button, buttonVariants } from "../ui/button";
 import { Kbd } from "../ui/kbd";
+import { AssistantMark } from "../assistant/AssistantMark";
 import { cn } from "../../lib/utils";
 import { TaskMoveMenu } from "./TaskMenus";
 
@@ -52,6 +53,7 @@ export function TaskBulkBar(props: {
             disabled={props.canHandToAssistant === false}
             onClick={props.onHandToAssistant}
           >
+            <AssistantMark className="size-3.5 shrink-0" />
             Hand to Assistant
           </Button>
         ) : null}

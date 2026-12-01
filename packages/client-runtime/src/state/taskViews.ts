@@ -12,6 +12,8 @@ import {
   countStatusesNeedingUser,
   isStatusNeedingUser,
   isProposedTask,
+  isGlobalAssistant,
+  type ProjectSource,
   taskPeriodFor,
   taskDaysBetween,
   taskWeekday,
@@ -362,17 +364,30 @@ export function taskIntentFor(
   return intents?.find((intent) => intent.horizon === horizon && intent.startsOn === startsOn);
 }
 
-/** Restricts a list to one Project, or to tasks without one (`"none"`). */
+type TaskProject = Pick<ProjectSource, "assistant"> & { readonly id: string };
+
+/** Resolve the assignment chip independently of proposal, handoff and workstream ownership. */
+export function resolveTaskAssignedProject<P extends TaskProject>(
+  task: Pick<Task, "links">,
+  projects: readonly P[],
+): P | undefined {
+  const project = projects.find((candidate) => candidate.id === task.links?.projectId);
+  return isGlobalAssistant(project) ? undefined : project;
+}
+
+/** Old records can name the global Assistant in links even when no Project was assigned. */
 export function filterTasksByProject(
   tasks: ReadonlyArray<Task>,
-  projectId: string | "none" | null,
+  projectId: string | null,
+  projects: ReadonlyArray<TaskProject>,
 ): Task[] {
   if (projectId === null) return [...tasks];
-  return tasks.filter((task) =>
-    projectId === "none"
-      ? task.links?.projectId === undefined
-      : task.links?.projectId === projectId,
-  );
+  const assistantIds = new Set(projects.filter(isGlobalAssistant).map((project) => project.id));
+  return tasks.filter((task) => {
+    const id = task.links?.projectId;
+    if (id === undefined || assistantIds.has(id)) return projectId === "none";
+    return id === projectId;
+  });
 }
 
 // Lifecycle of a task handed to an agent.

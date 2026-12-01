@@ -6,6 +6,7 @@ import {
   formatTaskRecurrence,
   formatTaskTime,
   isTaskOverdue,
+  resolveTaskAssignedProject,
   type TaskAgentState,
 } from "@t3tools/client-runtime/state/projects";
 import {
@@ -436,6 +437,11 @@ function ExpandedTask(props: {
     task.links?.statusId === undefined
       ? undefined
       : project?.assistant?.statuses?.find((s) => s.id === task.links!.statusId);
+  const assignedProject = resolveTaskAssignedProject(task, context.projects);
+  const canChooseStatus =
+    project !== null &&
+    statuses.length > 0 &&
+    (assignedProject !== undefined || status !== undefined);
   const assistantProjects = selectTaskProjectOptions(context.projects);
   const globalAssistant = findGlobalAssistantProject(context.projects) ?? null;
   const assistantThreadId = globalAssistant?.assistant?.coordinatorThreadId ?? null;
@@ -455,7 +461,7 @@ function ExpandedTask(props: {
         <ControlPillMenu
           actions={[
             ...assistantProjects.map((candidate) => ({ id: candidate.id, title: candidate.title })),
-            ...(project !== null ? [{ id: "none", title: "No project" }] : []),
+            ...(assignedProject !== undefined ? [{ id: "none", title: "No project" }] : []),
           ]}
           onPressAction={({ nativeEvent }) =>
             void context.actions.patch(task, {
@@ -467,24 +473,24 @@ function ExpandedTask(props: {
           }
         >
           <TaskChip
-            active={project !== null}
-            icon={project === null ? "folder" : undefined}
+            active={assignedProject !== undefined}
+            icon={assignedProject === undefined ? "folder" : undefined}
             leading={
-              project === null ? undefined : (
+              assignedProject === undefined ? undefined : (
                 <ProjectMark
-                  projectId={project.id}
-                  projectTitle={project.title}
-                  assistant={project.assistant}
-                  mark={project.mark}
+                  projectId={assignedProject.id}
+                  projectTitle={assignedProject.title}
+                  assistant={assignedProject.assistant}
+                  mark={assignedProject.mark}
                   size={15}
                 />
               )
             }
-            label={project ? projectSourceLabel(project) : "Project"}
+            label={assignedProject ? projectSourceLabel(assignedProject) : "Project"}
           />
         </ControlPillMenu>
       </View>
-      {task.home.kind === "date" || (project !== null && statuses.length > 0) ? (
+      {task.home.kind === "date" || canChooseStatus ? (
         <View className="flex-row flex-wrap gap-1.5">
           {task.home.kind === "date" ? (
             <ControlPillMenu
@@ -532,7 +538,7 @@ function ExpandedTask(props: {
               />
             </ControlPillMenu>
           ) : null}
-          {project !== null && statuses.length > 0 ? (
+          {canChooseStatus ? (
             <ControlPillMenu
               actions={[
                 ...statuses.map((candidate) => ({ id: candidate.id, title: candidate.title })),

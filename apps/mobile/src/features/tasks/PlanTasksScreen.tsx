@@ -49,6 +49,7 @@ import { cn } from "../../lib/cn";
 import type { Preferences } from "../../persistence/mobile-preferences";
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
 import { useThreadShells } from "../../state/entities";
+import { AssistantMark } from "../assistant/AssistantMark";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { statusReplyTagFor } from "../status/projectStatus.logic";
 import { prepareStatusReply } from "../status/ProjectStatusRouteScreen";
@@ -318,8 +319,8 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
 
   const lifecycleProjects = projects as ReadonlyArray<TaskLifecycleProject>;
   const visible = useCallback(
-    (list: ReadonlyArray<Task>) => filterTasksByProject(list, projectFilter),
-    [projectFilter],
+    (list: ReadonlyArray<Task>) => filterTasksByProject(list, projectFilter, projects),
+    [projectFilter, projects],
   );
 
   const toggleExpanded = useCallback(
@@ -1304,6 +1305,7 @@ function SelectionBar(props: {
       {hasAssistant ? (
         <BarButton
           label="Hand to Assistant"
+          leading={<AssistantMark size={15} />}
           disabled={disabled}
           onPress={props.onHandToAssistant}
         />
@@ -1327,6 +1329,7 @@ function SelectionBar(props: {
 function BarButton(props: {
   readonly label: string;
   readonly icon?: Parameters<typeof symbol>[0];
+  readonly leading?: ReactNode;
   readonly disabled?: boolean;
   readonly onPress?: () => void;
 }) {
@@ -1348,6 +1351,7 @@ function BarButton(props: {
         backgroundColor: palette.chip,
       })}
     >
+      {props.leading}
       {props.icon !== undefined ? (
         <SymbolView
           name={symbol(props.icon, "build")}

@@ -2,10 +2,10 @@ import { act, type ComponentProps, type ReactElement, type ReactNode } from "rea
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-const state = vi.hoisted(() => ({ mobile: false }));
+const state = vi.hoisted(() => ({ mobile: false, navigate: vi.fn() }));
 vi.mock("../../hooks/useMediaQuery", () => ({ useIsMobile: () => state.mobile }));
 vi.mock("@tanstack/react-router", () => ({
-  useNavigate: () => vi.fn(),
+  useNavigate: () => state.navigate,
   Link: (props: { className: string; children: ReactNode }) => (
     <a className={props.className}>{props.children}</a>
   ),
@@ -50,10 +50,11 @@ vi.mock("../ui/tooltip", () => ({
 }));
 const { TaskRow, CHECK_OFF_DELAY_MS } = await import("./TaskRow");
 const { AssistantTodayTasks } = await import("../assistant/AssistantTodayTasks");
+const { AssistantMark } = await import("../assistant/AssistantMark");
 const { Link } = await import("@tanstack/react-router");
 const { TaskMoveMenu, TaskRepeatMenu } = await import("./TaskMenus");
 const { TooltipPopup, TooltipTrigger } = await import("../ui/tooltip");
-const { MenuItem } = await import("../ui/menu");
+const { MenuItem, MenuTrigger } = await import("../ui/menu");
 type Props = ComponentProps<typeof TaskRow>;
 const listeners = new Map<string, (event: unknown) => void>();
 class Target {
@@ -74,7 +75,7 @@ const ASSISTANT_PROJECT = {
 };
 async function mount(
   expanded = false,
-  extra: { projects?: unknown[]; task?: object; selected?: boolean } = {},
+  extra: { projects?: unknown[]; task?: object; state?: object; selected?: boolean } = {},
 ) {
   vi.stubGlobal("Element", Target);
   vi.stubGlobal("document", {
@@ -95,12 +96,13 @@ async function mount(
       home: { kind: "backlog", horizon: null },
       ...extra.task,
     },
-    state: { kind: "none" },
+    state: extra.state ?? { kind: "none" },
     expanded,
     selected: extra.selected,
     onSelectClick,
     onToggleExpanded,
     context: {
+      environmentId: "env",
       today: "2026-11-16",
       projects: extra.projects ?? [],
       actions: { patch, handOff },
@@ -266,12 +268,47 @@ describe("TaskRow desktop interactions", () => {
     expect(patch).not.toHaveBeenCalled();
     expect(input.props.value).toBe("Synthetic task");
   });
+  it("shows a blank Project for legacy Assistant context while retaining both destinations", async () => {
+    const status = {
+      id: "check",
+      state: "working",
+      title: "Release review",
+      decision: { question: "Ready?" },
+    };
+    const { root } = await mount(true, {
+      projects: [
+        { ...ASSISTANT_PROJECT, assistant: { ...ASSISTANT_PROJECT.assistant, statuses: [status] } },
+      ],
+      task: {
+        links: { projectId: ASSISTANT_PROJECT.id, statusId: status.id },
+        handoff: { threadId: "peer-review", kind: "agent", machine: { id: "remote" } },
+      },
+      state: { kind: "needs-you", status },
+    });
+    const menus = root.findAllByType(MenuTrigger);
+    expect(menus.find((menu) => menu.props["aria-label"] === "Project")?.props.children).toContain(
+      "Project",
+    );
+    expect(
+      menus.find((menu) => menu.props["aria-label"] === "Link to a workstream")?.props.children,
+    ).toContain("Release review");
+    const buttons = root.findAllByType("button");
+    buttons.find((button) => button.children.includes("Answer"))!.props.onClick();
+    expect(state.navigate).toHaveBeenLastCalledWith(
+      expect.objectContaining({ params: { environmentId: "env", threadId: "assistant-today" } }),
+    );
+    buttons.find((button) => button.children.includes("Open thread"))!.props.onClick();
+    expect(state.navigate).toHaveBeenLastCalledWith(
+      expect.objectContaining({ params: { environmentId: "remote", threadId: "peer-review" } }),
+    );
+  });
   it("offers one plain Hand to Assistant chip that sends the task, with no agent menu", async () => {
     const { root, onHandToAssistant } = await mount(true, { projects: [ASSISTANT_PROJECT] });
     const buttons = root.findAll(
-      (node) => node.type === "button" && node.props.children === "Hand to Assistant",
+      (node) => node.type === "button" && node.children.includes("Hand to Assistant"),
     );
     expect(buttons).toHaveLength(1);
+    expect(buttons[0]!.findAllByType(AssistantMark)).toHaveLength(1);
     const text = JSON.stringify(renderer!.toJSON());
     expect(text).not.toContain("Hand to agent");
     expect(text).not.toContain("coordinator");
@@ -283,10 +320,13 @@ describe("TaskRow desktop interactions", () => {
       projects: [ASSISTANT_PROJECT],
       task: { handoff: { kind: "coordinator", threadId: "assistant-today", at: "x" } },
     });
-    expect(JSON.stringify(renderer!.toJSON())).toContain("Handed to Assistant");
+    const receipt = handed.root.find(
+      (node) => node.type === "span" && node.children.includes("Handed to Assistant"),
+    );
+    expect(receipt.findAllByType(AssistantMark)).toHaveLength(1);
     expect(
       handed.root.findAll(
-        (node) => node.type === "button" && node.props.children === "Hand to Assistant",
+        (node) => node.type === "button" && node.children.includes("Hand to Assistant"),
       ),
     ).toHaveLength(0);
     await act(async () => renderer?.unmount());

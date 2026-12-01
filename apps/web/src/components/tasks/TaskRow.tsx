@@ -8,9 +8,11 @@ import {
   handoffLabel,
   homeForMove,
   isTaskOverdue,
+  resolveTaskAssignedProject,
   type TaskAgentState,
 } from "@t3tools/client-runtime/state/projects";
 import {
+  EnvironmentId,
   projectSourceLabel,
   findGlobalAssistantProject,
   isProposedTask,
@@ -34,6 +36,7 @@ import { CSS } from "@dnd-kit/utilities";
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { useIsMobile } from "../../hooks/useMediaQuery";
 
+import { AssistantMark } from "../assistant/AssistantMark";
 import { cn } from "../../lib/utils";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { ProjectFavicon } from "../ProjectFavicon";
@@ -44,6 +47,7 @@ import { TaskMoveMenu, TaskReminderMenu, TaskRepeatMenu } from "./TaskMenus";
 import type { TaskActions } from "./useTaskActions";
 
 export interface TaskRowContext {
+  readonly environmentId: EnvironmentId | null;
   readonly today: string;
   readonly actions: TaskActions;
   readonly projects: ReadonlyArray<EnvironmentProject>;
@@ -150,7 +154,7 @@ function LifecycleLine(props: {
   readonly task: Task;
   readonly state: TaskAgentState;
   readonly context: TaskRowContext;
-  readonly onOpenThread: (threadId: ThreadId) => void;
+  readonly onOpenThread: (threadId: ThreadId, machineId?: string) => void;
 }) {
   const { state, task, context } = props;
   if (state.kind === "needs-you") {
@@ -176,7 +180,7 @@ function LifecycleLine(props: {
           <button
             type="button"
             className="shrink-0 cursor-pointer text-muted-foreground hover:text-foreground"
-            onClick={() => props.onOpenThread(task.handoff!.threadId)}
+            onClick={() => props.onOpenThread(task.handoff!.threadId, task.handoff!.machine?.id)}
           >
             Open thread
           </button>
@@ -279,12 +283,12 @@ export function TaskRow(props: {
   const meta = rowMeta(task, context.today, props.hidePeriod === true);
   const agentActive = state.kind === "agent-working" || state.kind === "handed-off";
 
-  const openThread = (threadId: ThreadId) => {
-    const target = context.projects.find((p) => p.id === task.links?.projectId);
-    if (target === undefined) return;
+  const openThread = (threadId: ThreadId, machineId?: string) => {
+    const environmentId = machineId ? EnvironmentId.make(machineId) : context.environmentId;
+    if (environmentId === null) return;
     void navigate({
       to: "/$environmentId/$threadId",
-      params: buildThreadRouteParams(scopeThreadRef(target.environmentId, threadId)),
+      params: buildThreadRouteParams(scopeThreadRef(environmentId, threadId)),
     });
   };
 
@@ -556,6 +560,7 @@ function ExpandedTask(props: {
     task.links?.statusId === undefined
       ? undefined
       : project?.assistant?.statuses?.find((s) => s.id === task.links!.statusId);
+  const assignedProject = resolveTaskAssignedProject(task, context.projects);
   const assistantProjects = selectTaskProjectOptions(context.projects);
   const statuses = project?.assistant?.statuses ?? [];
   return (
@@ -581,9 +586,9 @@ function ExpandedTask(props: {
           {formatTaskHome(task.home, context.today)}
         </TaskMoveMenu>
         <Menu>
-          <MenuTrigger className={chipClass(project !== null)} aria-label="Project">
-            {project !== null ? <ProjectFavicon project={project} className="size-3.5" /> : null}
-            {project ? projectSourceLabel(project) : "Project"}
+          <MenuTrigger className={chipClass(assignedProject !== undefined)} aria-label="Project">
+            {assignedProject && <ProjectFavicon project={assignedProject} className="size-3.5" />}
+            {assignedProject ? projectSourceLabel(assignedProject) : "Project"}
           </MenuTrigger>
           <MenuPopup align="start" className="w-52">
             {assistantProjects.map((candidate) => (
@@ -596,7 +601,7 @@ function ExpandedTask(props: {
                 {projectSourceLabel(candidate)}
               </MenuItem>
             ))}
-            {project !== null ? (
+            {assignedProject !== undefined ? (
               <>
                 <MenuSeparator />
                 <MenuItem onClick={() => void context.actions.patch(task, { links: null })}>
@@ -606,7 +611,7 @@ function ExpandedTask(props: {
             ) : null}
           </MenuPopup>
         </Menu>
-        {project !== null && statuses.length > 0 ? (
+        {project !== null && statuses.length > 0 && (assignedProject !== undefined || status) ? (
           <Menu>
             <MenuTrigger
               className={chipClass(status !== undefined)}
@@ -695,7 +700,12 @@ function HandToAssistantChip(props: { readonly task: Task; readonly context: Tas
   const assistantThreadId = assistant.assistant?.coordinatorThreadId;
   const handedTo = task.handoff;
   if (handedTo !== undefined && handedTo.threadId === assistantThreadId) {
-    return <span className={cn(chipClass(true), "cursor-default")}>Handed to Assistant</span>;
+    return (
+      <span className={cn(chipClass(true), "cursor-default")}>
+        <AssistantMark className="size-3.5 shrink-0" />
+        Handed to Assistant
+      </span>
+    );
   }
   const owner =
     handedTo === undefined
@@ -704,6 +714,7 @@ function HandToAssistantChip(props: { readonly task: Task; readonly context: Tas
   return (
     <>
       <button type="button" className={chipClass()} onClick={() => context.onHandToAssistant(task)}>
+        <AssistantMark className="size-3.5 shrink-0" />
         Hand to Assistant
       </button>
       {handedTo !== undefined ? (

@@ -297,8 +297,8 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
     });
   }, [projectFilterExcluded, navigate, search, view]);
   const tasks = useMemo(
-    () => filterTasksByProject(allTaskRecords, projectFilter),
-    [allTaskRecords, projectFilter],
+    () => filterTasksByProject(allTaskRecords, projectFilter, projects),
+    [allTaskRecords, projectFilter, projects],
   );
   const visibleTasks = useMemo(() => {
     if (view === "today")
@@ -345,6 +345,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
     onMove: (id) => setMoveRequest((current) => ({ id, sequence: (current?.sequence ?? 0) + 1 })),
   });
   const context: TaskRowContext = {
+    environmentId,
     today,
     actions,
     projects,

@@ -85,8 +85,7 @@ export function selectWorkspaceProjects<
  * Projects a task can be filed under: live, non-global Projects, one per
  * Project identity. The global Assistant (and its archived predecessors, e.g.
  * after moving it between machines) is the user's agent, not a place to file
- * tasks, so it never appears in a Tasks project picker. Tasks already linked
- * to it still resolve through the full project list and keep their chip.
+ * tasks, so it never appears in a Tasks project picker.
  */
 export function selectTaskProjectOptions<
   P extends { readonly id: ProjectId; readonly assistant?: ProjectAssistant | null | undefined },
