@@ -69,7 +69,9 @@ export function statusGroupOf(status: Pick<ProjectStatus, "state" | "decision">)
  * Non-empty groups in screen order. Checked-off finished rows are left out.
  * Stalled rows (by id) sit at the top of In progress, whatever they claim.
  */
-export function groupProjectStatuses<T extends ProjectStatus>(
+export function groupProjectStatuses<
+  T extends Pick<ProjectStatus, "id" | "state" | "decision" | "dismissedAt">,
+>(
   statuses: ReadonlyArray<T>,
   stalledIds: ReadonlySet<string> = new Set(),
   nowMs = Date.now(),
