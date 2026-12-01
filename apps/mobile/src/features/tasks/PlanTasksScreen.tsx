@@ -725,7 +725,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       </Text>
     </View>
   ) : (
-    <View className="min-h-11 flex-row items-center px-3.5">
+    <View className="min-h-[44px] flex-row items-center px-[14px]">
       {!usesSplitView ? (
         <Pressable
           accessibilityRole="button"
@@ -817,7 +817,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
     <View className="px-5 pb-1 pt-2.5">
       <View className="flex-row items-center">
         <Text
-          className="flex-1 text-[28px] leading-[34px] tracking-[-0.56px] font-t3-bold text-foreground"
+          className="flex-1 text-[28px] leading-[34px] tracking-[-0.56px] font-t3-semibold text-foreground"
           accessibilityRole="header"
         >
           {title}
@@ -897,7 +897,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   return (
     <View
       className="flex-1 bg-screen"
-      style={{ paddingTop: insets.top }}
+      style={{ paddingTop: !wide && !usesSplitView ? Math.max(54, insets.top) : insets.top }}
       onLayout={(event) => setPaneWidth(event.nativeEvent.layout.width)}
     >
       {header}

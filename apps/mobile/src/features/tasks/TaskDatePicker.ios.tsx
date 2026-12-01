@@ -19,13 +19,15 @@ export function TaskDatePicker(props: TaskDatePickerProps) {
   const offset = month.getDay();
   return (
     <View className="px-2">
-      <View className="flex-row items-center">
-        <Text
-          accessibilityRole="header"
-          className="flex-1 text-[20px] font-t3-semibold text-foreground"
-        >
-          {month.toLocaleDateString(undefined, { month: "long", year: "numeric" })}
-        </Text>
+      <View className="flex-row items-center justify-between">
+        <View className="absolute inset-0 items-center justify-center" pointerEvents="none">
+          <Text
+            accessibilityRole="header"
+            className="text-center text-[16px] font-t3-semibold text-foreground"
+          >
+            {month.toLocaleDateString(undefined, { month: "long", year: "numeric" })}
+          </Text>
+        </View>
         {[-1, 1].map((direction) => (
           <Pressable
             key={direction}
@@ -65,11 +67,11 @@ export function TaskDatePicker(props: TaskDatePickerProps) {
                 accessibilityRole="button"
                 accessibilityState={{ selected }}
                 accessibilityLabel={date.toLocaleDateString(undefined, { dateStyle: "full" })}
-                className="h-11 flex-1 items-center justify-center"
+                className="h-[44px] flex-1 justify-center"
                 onPress={() => props.onChange(value)}
               >
                 <View
-                  className={`size-10 items-center justify-center rounded-full ${selected ? "bg-primary" : ""}`}
+                  className={`h-[40px] items-center justify-center rounded-full ${selected ? "bg-primary" : ""}`}
                 >
                   <Text
                     className={`text-[16px] ${selected ? "text-primary-foreground" : "text-foreground"}`}

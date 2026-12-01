@@ -481,85 +481,98 @@ function ExpandedTask(props: {
             label={project?.title ?? "Project"}
           />
         </ControlPillMenu>
-        {task.home.kind === "date" ? (
-          <ControlPillMenu
-            actions={[...repeatMenuActions(task.recurrence, context.today)]}
-            onPressAction={({ nativeEvent }) =>
-              void context.actions.patch(task, {
-                recurrence: repeatMenuChoice(task.recurrence, nativeEvent.event, context.today),
-              })
-            }
-          >
-            <TaskChip
-              active={task.recurrence !== undefined}
-              icon={symbol("repeat", "check")}
-              label={
-                task.recurrence !== undefined ? formatTaskRecurrence(task.recurrence) : "Repeat"
+      </View>
+      {task.home.kind === "date" || (project !== null && statuses.length > 0) ? (
+        <View className="flex-row flex-wrap gap-1.5">
+          {task.home.kind === "date" ? (
+            <ControlPillMenu
+              actions={[...repeatMenuActions(task.recurrence, context.today)]}
+              onPressAction={({ nativeEvent }) =>
+                void context.actions.patch(task, {
+                  recurrence: repeatMenuChoice(task.recurrence, nativeEvent.event, context.today),
+                })
               }
-            />
-          </ControlPillMenu>
-        ) : null}
-        {task.home.kind === "date" ? (
-          <ControlPillMenu
-            actions={[
-              ...REMINDER_TIMES.map((time) => ({
-                id: time,
-                title: formatTaskTime(time),
-                state: reminder === time ? ("on" as const) : undefined,
-              })),
-              ...(reminder !== undefined ? [{ id: "none", title: "No reminder" }] : []),
-            ]}
-            onPressAction={({ nativeEvent }) => {
-              if (task.home.kind !== "date") return;
-              const { reminderTime: _drop, ...rest } = task.home;
-              void context.actions.move(
-                task,
-                nativeEvent.event === "none" ? rest : { ...rest, reminderTime: nativeEvent.event },
-              );
-            }}
-          >
-            <TaskChip
-              active={reminder !== undefined}
-              icon="clock"
-              label={reminder !== undefined ? formatTaskTime(reminder) : "Remind"}
-            />
-          </ControlPillMenu>
-        ) : null}
-        {project !== null && statuses.length > 0 ? (
-          <ControlPillMenu
-            actions={[
-              ...statuses.map((candidate) => ({ id: candidate.id, title: candidate.title })),
-              ...(status !== undefined ? [{ id: "none", title: "Unlink workstream" }] : []),
-            ]}
-            onPressAction={({ nativeEvent }) => {
-              if (nativeEvent.event === "none") {
-                const { statusId: _drop, ...rest } = task.links ?? {};
-                void context.actions.patch(task, { links: rest });
-                return;
-              }
-              void context.actions.patch(task, {
-                links: {
-                  ...task.links,
-                  projectId: project.id,
-                  statusId: nativeEvent.event as ProjectStatus["id"],
-                },
-              });
-            }}
-          >
-            <TaskChip
-              active={status !== undefined}
-              icon={status === undefined ? symbol("link", "check") : undefined}
-              leading={
-                status !== undefined ? (
-                  <View
-                    style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: palette.done }}
-                  />
-                ) : undefined
-              }
-              label={status?.title ?? "Link"}
-            />
-          </ControlPillMenu>
-        ) : null}
+            >
+              <TaskChip
+                active={task.recurrence !== undefined}
+                icon={symbol("repeat", "check")}
+                label={
+                  task.recurrence !== undefined ? formatTaskRecurrence(task.recurrence) : "Repeat"
+                }
+              />
+            </ControlPillMenu>
+          ) : null}
+          {task.home.kind === "date" ? (
+            <ControlPillMenu
+              actions={[
+                ...REMINDER_TIMES.map((time) => ({
+                  id: time,
+                  title: formatTaskTime(time),
+                  state: reminder === time ? ("on" as const) : undefined,
+                })),
+                ...(reminder !== undefined ? [{ id: "none", title: "No reminder" }] : []),
+              ]}
+              onPressAction={({ nativeEvent }) => {
+                if (task.home.kind !== "date") return;
+                const { reminderTime: _drop, ...rest } = task.home;
+                void context.actions.move(
+                  task,
+                  nativeEvent.event === "none"
+                    ? rest
+                    : { ...rest, reminderTime: nativeEvent.event },
+                );
+              }}
+            >
+              <TaskChip
+                active={reminder !== undefined}
+                icon="clock"
+                label={reminder !== undefined ? formatTaskTime(reminder) : "Remind"}
+              />
+            </ControlPillMenu>
+          ) : null}
+          {project !== null && statuses.length > 0 ? (
+            <ControlPillMenu
+              actions={[
+                ...statuses.map((candidate) => ({ id: candidate.id, title: candidate.title })),
+                ...(status !== undefined ? [{ id: "none", title: "Unlink workstream" }] : []),
+              ]}
+              onPressAction={({ nativeEvent }) => {
+                if (nativeEvent.event === "none") {
+                  const { statusId: _drop, ...rest } = task.links ?? {};
+                  void context.actions.patch(task, { links: rest });
+                  return;
+                }
+                void context.actions.patch(task, {
+                  links: {
+                    ...task.links,
+                    projectId: project.id,
+                    statusId: nativeEvent.event as ProjectStatus["id"],
+                  },
+                });
+              }}
+            >
+              <TaskChip
+                active={status !== undefined}
+                icon={status === undefined ? symbol("link", "check") : undefined}
+                leading={
+                  status !== undefined ? (
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: palette.done,
+                      }}
+                    />
+                  ) : undefined
+                }
+                label={status?.title ?? "Link"}
+              />
+            </ControlPillMenu>
+          ) : null}
+        </View>
+      ) : null}
+      <View className="flex-row flex-wrap gap-1.5">
         {handChip === "handed" && globalAssistant !== null ? (
           <TaskChip
             active

@@ -7,7 +7,6 @@ import {
 import {
   answeredLabel,
   isAutoAcceptArmed,
-  PROJECT_STATUS_QUESTION_MAX,
   type ProjectStatus,
   statusStallMinutesOf,
   type StatusStall,
@@ -507,12 +506,7 @@ function StatusRow(props: {
 
       {asking ? (
         <View className="gap-2.5 px-4 pb-4 pt-2.5">
-          <Text
-            className="text-[15px] leading-[22px] text-foreground-secondary"
-            numberOfLines={
-              !expanded && decision.question.length > PROJECT_STATUS_QUESTION_MAX ? 2 : undefined
-            }
-          >
+          <Text className="text-[15px] leading-[22px] text-foreground-secondary">
             {decision.question}
           </Text>
           <View className="flex-row flex-wrap items-center gap-1.5">

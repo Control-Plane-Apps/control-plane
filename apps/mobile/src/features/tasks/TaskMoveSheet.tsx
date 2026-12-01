@@ -5,7 +5,7 @@ import {
   type TaskMoveTarget,
 } from "@t3tools/client-runtime/state/projects";
 import type { Task } from "@t3tools/contracts";
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { Platform, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -40,6 +40,12 @@ export function TaskMoveSheet({ route }: StaticScreenProps<TaskMoveParams>) {
   const [pickedDate, setPickedDate] = useState(
     single?.home.kind === "date" ? single.home.date : today,
   );
+
+  useLayoutEffect(() => {
+    if (Platform.OS === "ios") {
+      navigation.setOptions({ sheetAllowedDetents: [picking ? 0.49 : 0.56, 0.92] });
+    }
+  }, [navigation, picking]);
 
   const move = (target: TaskMoveTarget) => {
     for (const task of moving) {
