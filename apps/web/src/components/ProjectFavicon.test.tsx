@@ -177,7 +177,7 @@ describe("ProjectFavicon", () => {
     );
 
     expect(element.type).toBe(ProjectMark);
-    expect(element.props.projectName).toBe("agent-runtime");
+    expect(element.props).toMatchObject({ projectName: "agent-runtime" });
   });
 
   it("renders a saved Lucide icon and color ahead of an uploaded favicon", () => {

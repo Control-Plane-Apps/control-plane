@@ -269,16 +269,16 @@ function getManagedEditorColors(
   );
 }
 
-export function ThemeEditorPanel({
-  open,
-  onOpenChange,
-  onSaved,
-  editingTheme,
-  initialAppearance,
-  seedTheme,
-  seedName,
-  restoreTheme,
-}: {
+function clampPosition(x: number, y: number, width: number) {
+  const margin = 8;
+  return {
+    x: Math.min(Math.max(x, margin), Math.max(margin, window.innerWidth - width - margin)),
+    // Keep at least the header on screen even when dragged far down.
+    y: Math.min(Math.max(y, margin), Math.max(margin, window.innerHeight - 48)),
+  };
+}
+
+interface ThemeEditorPanelProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSaved: (
@@ -298,18 +298,48 @@ export function ThemeEditorPanel({
   seedName?: string | undefined;
   /** Reapplies the stored theme once the draft stops being previewed. */
   restoreTheme: () => void;
-}) {
+}
+
+export function ThemeEditorPanel(props: ThemeEditorPanelProps) {
+  return props.open ? <ThemeEditorSession {...props} /> : null;
+}
+
+function ThemeEditorSession({
+  onOpenChange,
+  onSaved,
+  editingTheme,
+  initialAppearance,
+  seedTheme,
+  seedName,
+  restoreTheme,
+}: ThemeEditorPanelProps) {
   const isEditing = editingTheme !== null;
-  const [name, setName] = useState("");
-  const [activeAppearance, setActiveAppearance] = useState<ThemeAppearance>(initialAppearance);
-  const [isAdvanced, setIsAdvanced] = useState(false);
-  const [colorsByAppearance, setColorsByAppearance] = useState<ThemeEditorColorsByAppearance>(() =>
-    getThemeEditorColorsByAppearance(),
+  const sourceTheme = editingTheme ?? seedTheme;
+  const unmanaged = sourceTheme != null && sourceTheme.managed !== true;
+  const [name, setName] = useState(editingTheme?.label ?? seedName ?? "");
+  const [activeAppearance, setActiveAppearance] = useState<ThemeAppearance>(() =>
+    sourceTheme && !getThemeColorsForMode(sourceTheme, initialAppearance)
+      ? sourceTheme.appearance
+      : initialAppearance,
+  );
+  const [isAdvanced, setIsAdvanced] = useState(unmanaged);
+  const [colorsByAppearance, setColorsByAppearance] = useState<ThemeEditorColorsByAppearance>(
+    () => {
+      const colors = getThemeEditorColorsByAppearance();
+      if (sourceTheme) {
+        colors[sourceTheme.appearance] = { ...sourceTheme.colors };
+        for (const appearance of ["light", "dark"] as const) {
+          const variant = sourceTheme.variants?.[appearance];
+          if (variant) colors[appearance] = { ...variant };
+        }
+      }
+      return colors;
+    },
   );
   const [simpleColorsDirtyByAppearance, setSimpleColorsDirtyByAppearance] = useState<
     Record<ThemeAppearance, boolean>
   >({ light: false, dark: false });
-  const [shouldRegenerateGuidedColors, setShouldRegenerateGuidedColors] = useState(false);
+  const [shouldRegenerateGuidedColors, setShouldRegenerateGuidedColors] = useState(unmanaged);
   const [error, setError] = useState<string | null>(null);
   const [isMinimized, setIsMinimized] = useState(false);
   const [roleQuery, setRoleQuery] = useState("");
@@ -334,89 +364,35 @@ export function ThemeEditorPanel({
     height: number;
   } | null>(null);
   useEffect(() => {
-    if (!open) return;
     // A panel sized wider than the window can no longer be clamped back into
     // view by position alone -- its right edge (close, minimize, the grip)
     // stays off screen. So the size shrinks to fit first, then the position
     // is re-clamped against the new size.
     const clamp = () => {
       const margin = 8;
-      let clampedWidth: number | undefined;
-      let clampedHeight: number | undefined;
-      setSize((current) => {
-        if (!current) return current;
-        clampedWidth = Math.max(280, Math.min(current.width, window.innerWidth - margin * 2));
-        clampedHeight = Math.max(220, Math.min(current.height, window.innerHeight - margin * 2));
-        return { width: clampedWidth, height: clampedHeight };
-      });
+      const clampedSize = size && {
+        width: Math.max(280, Math.min(size.width, window.innerWidth - margin * 2)),
+        height: Math.max(220, Math.min(size.height, window.innerHeight - margin * 2)),
+      };
+      if (clampedSize) setSize(clampedSize);
+      const width = clampedSize?.width ?? panelRef.current?.offsetWidth ?? 0;
+      const height =
+        (!isMinimized && clampedSize ? clampedSize.height : panelRef.current?.offsetHeight) ?? 0;
       setPosition((current) => {
         if (!current) return current;
-        const clamped = clampPosition(current.x, current.y, clampedWidth);
+        const clamped = clampPosition(current.x, current.y, width);
         // Dragging may park the panel with only its header showing, but a
         // window resize should pull the whole thing back into view when it
         // fits -- otherwise the grip ends up below the fold. Minimized, the
         // stored height is not applied (the panel hugs its header), so the
         // rendered height is what has to fit.
-        const height = isMinimized
-          ? (panelRef.current?.offsetHeight ?? 0)
-          : (clampedHeight ?? panelRef.current?.offsetHeight ?? 0);
         const maxY = Math.max(margin, window.innerHeight - height - margin);
         return { x: clamped.x, y: Math.min(clamped.y, maxY) };
       });
     };
     window.addEventListener("resize", clamp);
     return () => window.removeEventListener("resize", clamp);
-  }, [isMinimized, open]);
-
-  // The draft only reaches the live app once this open has been seeded;
-  // previewing in the seeding commit would paint the previous session's
-  // colors for a frame.
-  const [isDraftSeeded, setIsDraftSeeded] = useState(false);
-  const previousOpenRef = useRef(false);
-
-  useEffect(() => {
-    if (open && !previousOpenRef.current) {
-      // Editing works on the theme itself; creating starts from the theme
-      // that is currently in use, so tuning what you already run is an edit
-      // away instead of a rebuild from the defaults.
-      const sourceTheme = editingTheme ?? seedTheme ?? null;
-      const nextColors = getThemeEditorColorsByAppearance();
-      const nextAppearance = sourceTheme
-        ? getThemeColorsForMode(sourceTheme, initialAppearance)
-          ? initialAppearance
-          : sourceTheme.appearance
-        : initialAppearance;
-      if (sourceTheme) {
-        nextColors[sourceTheme.appearance] = { ...sourceTheme.colors };
-        for (const appearance of ["light", "dark"] as const) {
-          const variantColors = sourceTheme.variants?.[appearance];
-          if (variantColors) nextColors[appearance] = { ...variantColors };
-        }
-      }
-
-      setName(editingTheme?.label ?? seedName ?? "");
-      setActiveAppearance(nextAppearance);
-      // Themes saved by the guided editor carry the managed flag; anything
-      // else (imports, hand-edited files, older saves) opens in advanced mode
-      // so guided regeneration cannot silently discard hand-tuned colors. A
-      // seeded new theme follows the same rule: its palette is only safe to
-      // regenerate when the guided editor produced it.
-      setIsAdvanced(sourceTheme !== null && sourceTheme.managed !== true);
-      setSimpleColorsDirtyByAppearance({ light: false, dark: false });
-      // An unmanaged palette needs conversion when the user opts into the
-      // guided editor. Merely revealing Advanced for a managed/default draft
-      // must stay read-only until a color changes.
-      setShouldRegenerateGuidedColors(sourceTheme !== null && sourceTheme.managed !== true);
-      setColorsByAppearance(nextColors);
-      setSelectedRole(null);
-      setUsageCount(null);
-      setIsInspecting(false);
-      setError(null);
-      setIsDraftSeeded(true);
-    }
-    if (!open && isDraftSeeded) setIsDraftSeeded(false);
-    previousOpenRef.current = open;
-  }, [editingTheme, initialAppearance, isDraftSeeded, open, seedName, seedTheme]);
+  }, [isMinimized, size]);
 
   // A name an installed theme already uses combines instead of failing:
   // creating adds the new palette to that theme, and renaming an existing
@@ -454,32 +430,22 @@ export function ThemeEditorPanel({
   // draft to the free side, so the merge affordance works without a manual
   // toggle. Both sides taken leaves the selection alone; save is blocked with
   // an explanation instead.
-  const mergeTargetId = mergeTarget?.id ?? null;
-  const takenAppearancesKey = takenAppearances.join(",");
-  useEffect(() => {
-    if (isEditing || mergeTargetId === null) return;
-    const taken = takenAppearancesKey.split(",").filter(Boolean) as ThemeAppearance[];
-    if (taken.length !== 1) return;
-    setActiveAppearance((current) => {
-      if (!taken.includes(current)) return current;
-      return taken[0] === "light" ? "dark" : "light";
-    });
-  }, [isEditing, mergeTargetId, takenAppearancesKey]);
+  if (!isEditing && takenAppearances.length === 1 && takenAppearances[0] === activeAppearance) {
+    setActiveAppearance(activeAppearance === "light" ? "dark" : "light");
+  }
 
   // The whole app wears the draft while the editor is open, so a role change
   // is judged on the real interface rather than a miniature. The stored theme
   // comes back when the editor closes, including on cancel.
   useEffect(() => {
-    if (!open || !isDraftSeeded) return;
     applyThemeColorPreview(colorsByAppearance[activeAppearance], activeAppearance);
-  }, [activeAppearance, colorsByAppearance, isDraftSeeded, open]);
+  }, [activeAppearance, colorsByAppearance]);
 
   useEffect(() => {
-    if (!open) return;
     return () => {
       restoreTheme();
     };
-  }, [open, restoreTheme]);
+  }, [restoreTheme]);
 
   const updateColor = useCallback(
     (role: ThemeColorRole, value: string) => {
@@ -549,10 +515,7 @@ export function ThemeEditorPanel({
 
   useEffect(() => {
     clearThemeInspectorHighlights();
-    if (!open || selectedRole === null) {
-      setUsageCount(null);
-      return;
-    }
+    if (selectedRole === null) return;
     // Picking a new element needs the unobscured app, so suspend the existing
     // spotlight while the picker is armed.
     if (isInspecting) return;
@@ -612,10 +575,10 @@ export function ThemeEditorPanel({
       window.removeEventListener("scroll", scheduleSpotlightRefresh, true);
       clearThemeInspectorHighlights();
     };
-  }, [isInspecting, open, selectedHighlightRolesKey, selectedRole]);
+  }, [isInspecting, selectedHighlightRolesKey, selectedRole]);
 
   useEffect(() => {
-    if (!open || !isInspecting) {
+    if (!isInspecting) {
       clearThemeInspectorHover();
       return;
     }
@@ -733,7 +696,7 @@ export function ThemeEditorPanel({
       if (hoverFrame !== null) cancelAnimationFrame(hoverFrame);
       clearThemeInspectorHover();
     };
-  }, [clearInspectorSelection, isInspecting, open, selectThemeRole]);
+  }, [clearInspectorSelection, isInspecting, selectThemeRole]);
 
   const handleAdvancedChange = useCallback(
     (checked: boolean) => {
@@ -1079,19 +1042,6 @@ export function ThemeEditorPanel({
     );
   };
 
-  const clampPosition = (x: number, y: number, widthOverride?: number) => {
-    const panel = panelRef.current;
-    const margin = 8;
-    // The caller passes a width when it has just shrunk the panel: the DOM
-    // still reports the old one until React commits.
-    const width = widthOverride ?? panel?.offsetWidth ?? 0;
-    return {
-      x: Math.min(Math.max(x, margin), Math.max(margin, window.innerWidth - width - margin)),
-      // Keep at least the header on screen even when dragged far down.
-      y: Math.min(Math.max(y, margin), Math.max(margin, window.innerHeight - 48)),
-    };
-  };
-
   const handleDragPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     // Buttons in the header keep their own behavior.
     if ((event.target as HTMLElement).closest("button, input, a")) return;
@@ -1104,7 +1054,13 @@ export function ThemeEditorPanel({
   const handleDragPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     const offset = dragOffsetRef.current;
     if (!offset) return;
-    setPosition(clampPosition(event.clientX - offset.dx, event.clientY - offset.dy));
+    setPosition(
+      clampPosition(
+        event.clientX - offset.dx,
+        event.clientY - offset.dy,
+        panelRef.current?.offsetWidth ?? 0,
+      ),
+    );
   };
 
   const endDrag = () => {
@@ -1118,7 +1074,7 @@ export function ThemeEditorPanel({
     // The grip drags the bottom-right corner, so the top-left must hold
     // still; the default parking spot is anchored bottom-right and would
     // slide, so it converts to an explicit position first.
-    if (position === null) setPosition(clampPosition(rect.x, rect.y));
+    if (position === null) setPosition(clampPosition(rect.x, rect.y, rect.width));
     resizeStartRef.current = {
       pointerX: event.clientX,
       pointerY: event.clientY,
