@@ -94,7 +94,7 @@ Select the workspace and open Workspace to choose an icon, emoji, monogram, or i
 every checkout in the workspace group and appears on connected clients. Choose **Automatic** to let
 T3 Code detect an icon again.
 
-Choose **Monogram** in the icon picker to set one or two letters or numbers and a color.
+Choose **Monogram** in the icon picker to set one or two letters or numbers.
 
 Choose **Image** to upload your own PNG, JPG, WebP, or SVG (up to 5 MB). It is cropped to a square and
 saved with the workspace, so it does not depend on a file staying on disk. Choose **Use default** to

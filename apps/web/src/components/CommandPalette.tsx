@@ -220,7 +220,7 @@ function notifyThemeSaveFailure(): void {
   toastManager.add(
     stackedThreadToast({
       type: "error",
-      title: "Couldn't save theme selection",
+      title: "Couldn't save appearance mode",
       description: "Try again.",
     }),
   );

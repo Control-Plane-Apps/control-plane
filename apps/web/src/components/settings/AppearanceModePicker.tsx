@@ -1,25 +1,21 @@
 import { cn } from "../../lib/utils";
-import type { ThemePreferenceMode } from "../../themePalette";
-import { STANDARD_THEME_CARDS, previewColorsOf } from "./ThemePreviewCircles";
-import { ThemeWireframe } from "./ThemeWireframe";
+import type { AppearanceMode } from "../../hooks/useTheme";
+import { ThemeWireframe, WORKBENCH_PREVIEW } from "./ThemeWireframe";
 
-const MODES: ReadonlyArray<{ id: ThemePreferenceMode; label: string; ariaLabel: string }> = [
+const MODES: ReadonlyArray<{ id: AppearanceMode; label: string; ariaLabel: string }> = [
   { id: "system", label: "System", ariaLabel: "Follow the system appearance" },
   { id: "light", label: "Light", ariaLabel: "Use light mode" },
   { id: "dark", label: "Dark", ariaLabel: "Use dark mode" },
 ];
 
-const WORKBENCH = STANDARD_THEME_CARDS[0]!;
-
 export function AppearanceModePicker({
   appearanceMode,
   setAppearanceMode,
 }: {
-  appearanceMode: ThemePreferenceMode;
-  setAppearanceMode: (mode: ThemePreferenceMode) => boolean;
+  appearanceMode: AppearanceMode;
+  setAppearanceMode: (mode: AppearanceMode) => boolean;
 }) {
-  const light = previewColorsOf(WORKBENCH, "light");
-  const dark = previewColorsOf(WORKBENCH, "dark");
+  const { light, dark } = WORKBENCH_PREVIEW;
   return (
     <div aria-label="Appearance mode" className="grid w-full grid-cols-3 gap-3" role="group">
       {MODES.map((mode) => {
@@ -27,10 +23,10 @@ export function AppearanceModePicker({
         const panes =
           mode.id === "system"
             ? [
-                { clip: "left" as const, colors: light! },
-                { clip: "right" as const, colors: dark! },
+                { clip: "left" as const, colors: light },
+                { clip: "right" as const, colors: dark },
               ]
-            : [{ colors: (mode.id === "dark" ? dark : light)! }];
+            : [{ colors: mode.id === "dark" ? dark : light }];
         return (
           <button
             aria-label={mode.ariaLabel}

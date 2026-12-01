@@ -388,11 +388,6 @@ function SidebarThreadTooltip({
                 displayName={
                   providerEntry?.displayName ?? thread.session?.providerName ?? modelInstanceId
                 }
-                accentColor={providerEntry?.accentColor}
-                // Initials would swallow a size-3 glyph: accent dot, name in label.
-                showBadge={showInstanceBadge && providerEntry?.accentColor !== undefined}
-                badgeContent="none"
-                badgeClassName="h-2 min-w-2 px-0"
                 iconClassName="size-3 shrink-0 grayscale opacity-60"
               />
               <div className="min-w-0 truncate text-foreground/75">
@@ -1795,9 +1790,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                         thread.session?.providerName ??
                         modelInstanceId
                       }
-                      accentColor={providerEntry?.accentColor}
                       showBadge={showInstanceBadge}
-                      // Glyph dims, badge stays saturated; offset matches the composer trigger.
                       iconClassName="size-3.5 opacity-60"
                       badgeClassName="right-[-0.1875rem] bottom-[-0.1875rem] h-3 min-w-3 px-0.5 text-[0.4375rem]"
                     />

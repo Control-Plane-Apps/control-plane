@@ -259,7 +259,7 @@ export function getDiffCollapseIconClassName(fileDiff: FileDiffMetadata): string
 
 /**
  * Maps every diff/file surface the @pierre/diffs renderer paints onto the
- * app's code tokens, so themed palettes reach the code body, gutter, and
+ * Workbench code tokens, so the same colors reach the code body, gutter, and
  * row tints instead of the renderer's bundled colors. Shared by the diff
  * panel and the file preview.
  */

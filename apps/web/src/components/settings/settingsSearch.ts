@@ -183,51 +183,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "color-scheme",
     title: "Color scheme",
     to: "/settings/appearance",
-    searchTerms: ["appearance light dark system mode"],
+    searchTerms: ["appearance theme light dark system mode"],
     // The scheme tiles sit at the top of the Appearance section.
     targetId: "appearance",
-  },
-  {
-    id: "theme",
-    title: "Themes",
-    to: "/settings/appearance",
-    searchTerms: ["appearance colors palette custom import"],
-    // Theme cards live directly under the scheme tiles; the section is the
-    // stable scroll destination for both.
-    targetId: "appearance",
-  },
-  {
-    // Prefixed because the slider control already owns the `appearance-contrast` id.
-    id: "setting-appearance-contrast",
-    title: "Contrast",
-    to: "/settings/appearance",
-    searchTerms: ["colors borders interface"],
-  },
-  {
-    // Prefixed because the slider control already owns the `glass-opacity` id.
-    id: "setting-glass-opacity",
-    title: "Glass opacity",
-    to: "/settings/appearance",
-    searchTerms: ["transparent transparency solid menus dialogs composer"],
-  },
-  {
-    id: "diff-color-scheme",
-    title: "Diff colors",
-    to: "/settings/appearance",
-    searchTerms: ["red green blue orange additions deletions changes counts palette colorblind"],
   },
   {
     id: "panel-animations",
     title: "Panel animations",
     to: "/settings/appearance",
-  },
-  {
-    id: "environment-identification",
-    title: "Environment identification",
-    to: "/settings/appearance",
-    searchTerms: ["dev nightly artwork pill label hide none"],
-    // The setting is stage-dependent, so its parent section is the stable destination.
-    targetId: "appearance-interface",
   },
   {
     id: "interface-font",
@@ -542,7 +505,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Providers",
     to: "/settings/providers",
     searchTerms: [
-      "agents cli codex claude cursor grok opencode antigravity google muse meta sign in sign out install subscription instances authentication api key models configuration binary path config directory endpoint arguments environment variables display name accent color custom favorite hidden auto compact",
+      "agents cli codex claude cursor grok opencode antigravity google muse meta sign in sign out install subscription instances authentication api key models configuration binary path config directory endpoint arguments environment variables display name custom favorite hidden auto compact",
     ],
   },
   {

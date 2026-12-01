@@ -60,7 +60,6 @@ import {
   resolveDesktopBuildIconAssets,
   resolveDesktopProductName,
   resolveDesktopUpdateChannel,
-  resolveDesktopWebAssetBrand,
   resolveResourceMonitorRustTargets,
   resolveWindowsServerAsarIgnoreGlobs,
   resourceMonitorExecutableName,
@@ -269,23 +268,12 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     );
   });
 
-  it("switches desktop packaging icons to the nightly artwork for nightly versions", () => {
-    assert.deepStrictEqual(resolveDesktopBuildIconAssets("0.0.17"), {
+  it("uses the Control Plane icons for desktop packaging", () => {
+    assert.deepStrictEqual(resolveDesktopBuildIconAssets(), {
       macIconPng: BRAND_ASSET_PATHS.productionMacIconPng,
       linuxIconPng: BRAND_ASSET_PATHS.productionLinuxIconPng,
       windowsIconIco: BRAND_ASSET_PATHS.productionWindowsIconIco,
     });
-
-    assert.deepStrictEqual(resolveDesktopBuildIconAssets("0.0.17-nightly.20260413.42"), {
-      macIconPng: BRAND_ASSET_PATHS.nightlyMacIconPng,
-      linuxIconPng: BRAND_ASSET_PATHS.nightlyLinuxIconPng,
-      windowsIconIco: BRAND_ASSET_PATHS.nightlyWindowsIconIco,
-    });
-  });
-
-  it("switches the bundled splash and favicon branding for nightly versions", () => {
-    assert.equal(resolveDesktopWebAssetBrand("0.0.17"), "production");
-    assert.equal(resolveDesktopWebAssetBrand("0.0.17-nightly.20260413.42"), "nightly");
   });
 
   it.effect("resolves GitHub desktop publish config from Effect config", () =>
@@ -1720,12 +1708,12 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         });
         const dmgDir = path.join(stageResourcesDir, "dmg");
         yield* fs.makeDirectory(dmgDir, { recursive: true });
-        const sourcePath = path.join(dmgDir, "dmg-background-nightly.svg");
+        const sourcePath = path.join(dmgDir, "dmg-background-latest.svg");
         yield* fs.writeFileString(sourcePath, '<svg xmlns="http://www.w3.org/2000/svg"/>');
         const commands: Array<{ readonly command: string; readonly args: ReadonlyArray<string> }> =
           [];
 
-        yield* stageDesktopDmgBackground(stageResourcesDir, "nightly", false).pipe(
+        yield* stageDesktopDmgBackground(stageResourcesDir, false).pipe(
           Effect.provide(iconResizeSpawnerLayer(commands, [0, 0])),
         );
 
@@ -1742,7 +1730,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
               "640",
               sourcePath,
               "--out",
-              path.join(dmgDir, "dmg-background-nightly.png"),
+              path.join(dmgDir, "dmg-background-latest.png"),
             ],
             [
               "sips",
@@ -1754,7 +1742,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
               "1280",
               sourcePath,
               "--out",
-              path.join(dmgDir, "dmg-background-nightly@2x.png"),
+              path.join(dmgDir, "dmg-background-latest@2x.png"),
             ],
           ],
         );
@@ -1762,7 +1750,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
-  it.effect("fails clearly when the selected DMG background source is missing", () =>
+  it.effect("fails clearly when the DMG background source is missing", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -1770,12 +1758,9 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           prefix: "t3code-dmg-background-missing-",
         });
 
-        const error = yield* stageDesktopDmgBackground(stageResourcesDir, "latest", false).pipe(
-          Effect.flip,
-        );
+        const error = yield* stageDesktopDmgBackground(stageResourcesDir, false).pipe(Effect.flip);
 
         assert.instanceOf(error, DesktopDmgBackgroundSourceMissingError);
-        assert.equal(error.channel, "latest");
         assert.include(error.sourcePath, "dmg-background-latest.svg");
       }),
     ),
@@ -1917,7 +1902,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     }).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })))),
   );
 
-  it.effect("uses the nightly DMG background for nightly macOS builds", () =>
+  it.effect("uses the shared DMG background for nightly macOS builds", () =>
     Effect.gen(function* () {
       const config = yield* createBuildConfig(
         "mac",
@@ -1931,7 +1916,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
 
       assert.equal(
         (config.dmg as Record<string, unknown>).background,
-        "dmg/dmg-background-nightly.png",
+        "dmg/dmg-background-latest.png",
       );
     }).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })))),
   );

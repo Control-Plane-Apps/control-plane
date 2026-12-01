@@ -97,9 +97,7 @@ export const STATIC_KEYBINDING_COMMANDS = [
   "commandPalette.toggle",
   "filePicker.toggle",
   "projectSearch.toggle",
-  "theme.select",
   "appearance.cycle",
-  "themeEditor.toggle",
   "composer.stash",
   "composer.nextFavoriteModel",
   "composer.previousFavoriteModel",
@@ -127,6 +125,8 @@ export const SCRIPT_RUN_COMMAND_PATTERN = Schema.TemplateLiteral([
 
 export const KeybindingCommand = Schema.Union([
   Schema.Literals(STATIC_KEYBINDING_COMMANDS),
+  // Older keybindings files still decode. These commands are never registered.
+  Schema.Literals(["theme.select", "themeEditor.toggle"]),
   SCRIPT_RUN_COMMAND_PATTERN,
 ]);
 export type KeybindingCommand = typeof KeybindingCommand.Type;

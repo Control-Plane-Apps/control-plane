@@ -11,16 +11,10 @@ import type { ReactNode } from "react";
 import { memo, useCallback } from "react";
 import { useCanGoBack, useLocation, useNavigate } from "@tanstack/react-router";
 
-import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
 import { shortcutLabelForCommand } from "../../keybindings";
 import { cn } from "../../lib/utils";
 import { useEnvironments } from "../../state/environments";
 import { primaryServerKeybindingsAtom } from "../../state/server";
-import {
-  resolveEnvironmentIdentificationPillLabel,
-  useEnvironmentStageLabel,
-} from "../SidebarStageBackdrop";
-import { Badge } from "../ui/badge";
 import {
   SidebarFooter,
   SidebarHeader,
@@ -43,13 +37,6 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
 }: {
   isElectron: boolean;
 }) {
-  const stageLabel = useEnvironmentStageLabel();
-  const environmentIdentificationMode = useEnvironmentIdentificationMode();
-  const pillLabel =
-    environmentIdentificationMode === "pill"
-      ? resolveEnvironmentIdentificationPillLabel(stageLabel)
-      : null;
-
   return (
     <SidebarHeader
       className={cn(
@@ -58,19 +45,6 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
       )}
     >
       <SidebarTrigger className="relative z-10 md:hidden" />
-      {pillLabel ? (
-        <Badge
-          className={cn(
-            "relative z-10 hidden rounded-full px-1.5 text-muted-foreground @[15rem]/sidebar-header:inline-flex",
-            "ml-[var(--workspace-controls-left)]",
-          )}
-          data-environment-identification="pill"
-          size="sm"
-          variant="secondary"
-        >
-          {pillLabel}
-        </Badge>
-      ) : null}
     </SidebarHeader>
   );
 });

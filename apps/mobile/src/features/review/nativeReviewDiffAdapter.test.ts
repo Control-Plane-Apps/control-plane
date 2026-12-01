@@ -1,11 +1,4 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import {
-  DEFAULT_MOBILE_THEME_ID,
-  getMobileThemeVariables,
-  MOBILE_THEME_IDS,
-  type MobileThemeAppearance,
-  type MobileThemeId,
-} from "../../lib/mobileTheme";
 import { readDefaultMobileThemeVariables } from "../../lib/mobileTheme.test-support";
 
 import {
@@ -89,12 +82,6 @@ function filesPatch(paths: ReadonlyArray<string>) {
       ].join("\n"),
     )
     .join("\n");
-}
-
-function appTheme(themeId: MobileThemeId, appearance: MobileThemeAppearance) {
-  return themeId === DEFAULT_MOBILE_THEME_ID || themeId === "material-you"
-    ? readDefaultMobileThemeVariables(appearance)
-    : getMobileThemeVariables(themeId, appearance);
 }
 
 describe("getCachedNativeReviewDiffData", () => {
@@ -241,25 +228,22 @@ describe("getCachedNativeReviewDiffData", () => {
 
 describe("createNativeReviewDiffTheme", () => {
   it("serializes every native color as cross-platform opaque hex", () => {
-    for (const themeId of MOBILE_THEME_IDS) {
-      for (const appearance of ["light", "dark"] as const) {
-        const theme = createNativeReviewDiffTheme(
-          appearance,
-          themeId,
-          appTheme(themeId, appearance),
-        );
-        for (const color of Object.values(theme)) {
-          expect(color, `${themeId}/${appearance}`).toMatch(/^#[\da-f]{6}$/i);
-        }
+    for (const appearance of ["light", "dark"] as const) {
+      const theme = createNativeReviewDiffTheme(
+        appearance,
+        readDefaultMobileThemeVariables(appearance),
+      );
+      for (const color of Object.values(theme)) {
+        expect(color, appearance).toMatch(/^#[\da-f]{6}$/i);
       }
     }
   });
 
   it.each(["light", "dark"] as const)(
-    "preserves Material You RGBA hex channels and composites alpha in %s",
+    "preserves RGBA hex channels and composites alpha in %s",
     (appearance) => {
       const variables = {
-        ...appTheme("material-you", appearance),
+        ...readDefaultMobileThemeVariables(appearance),
         "--color-screen": "#101214FF",
         "--color-sheet": "#20222480",
         "--color-md-code-text": "#E3E2E6FF",
@@ -267,7 +251,7 @@ describe("createNativeReviewDiffTheme", () => {
         "--color-border": "#44464F80",
         "--color-primary": "#A8C7FAFF",
       };
-      const theme = createNativeReviewDiffTheme(appearance, "material-you", variables);
+      const theme = createNativeReviewDiffTheme(appearance, variables);
       expect(theme.background).toBe("#181a1c");
       expect(theme.headerBackground).toBe(theme.background);
       expect(theme.text).toBe("#e3e2e6");
@@ -279,14 +263,4 @@ describe("createNativeReviewDiffTheme", () => {
       }
     },
   );
-
-  it("uses the selected app palette for native code surfaces", () => {
-    const standard = createNativeReviewDiffTheme("dark", "t3-code", appTheme("t3-code", "dark"));
-    const iris = createNativeReviewDiffTheme("dark", "iris", appTheme("iris", "dark"));
-
-    expect(iris.background).not.toBe(standard.background);
-    expect(iris.hunkText).not.toBe(standard.hunkText);
-    expect(iris.addBar).toBe(standard.addBar);
-    expect(iris.deleteBar).toBe(standard.deleteBar);
-  });
 });

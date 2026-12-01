@@ -1107,7 +1107,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                       ? "Ask anything"
                       : props.assistantTimeline?.role === "coordinator"
                         ? "Message the coordinator"
-                        : "Ask the repo agent, or run a command…")
+                        : "Ask anything")
                   }
                   contentMaxWidth={contentMaxWidth}
                   connectionState={props.connectionStateLabel}

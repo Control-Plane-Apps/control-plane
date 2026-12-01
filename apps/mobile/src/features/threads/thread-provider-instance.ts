@@ -1,6 +1,5 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
-  normalizeProviderAccentColor,
   resolveProviderInstanceDisplayName,
   shouldShowInstanceBadge,
 } from "@t3tools/client-runtime/state/provider-instance-display";
@@ -10,7 +9,6 @@ import type { EnvironmentId, ProviderDriverKind, ServerConfig } from "@t3tools/c
 export interface ThreadRowProviderInstance {
   readonly driverKind: ProviderDriverKind;
   readonly displayName: string;
-  readonly accentColor?: string | undefined;
   readonly showBadge: boolean;
 }
 
@@ -30,7 +28,6 @@ export function resolveThreadProviderInstance(
   const entry = {
     driverKind: snapshot.driver,
     displayName: resolveProviderInstanceDisplayName(snapshot),
-    accentColor: normalizeProviderAccentColor(snapshot.accentColor),
   };
   return {
     ...entry,

@@ -2,7 +2,6 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  normalizeProviderAccentColor,
   providerInstanceInitials,
   resolveProviderInstanceDisplayName,
   shouldShowInstanceBadge,
@@ -65,33 +64,10 @@ describe("providerInstanceInitials", () => {
   });
 });
 
-describe("normalizeProviderAccentColor", () => {
-  it("accepts a lowercase hex color", () => {
-    expect(normalizeProviderAccentColor("#ff8800")).toBe("#ff8800");
-  });
-
-  it("accepts an uppercase hex color", () => {
-    expect(normalizeProviderAccentColor("#FF8800")).toBe("#FF8800");
-  });
-
-  it("rejects a non-hex value", () => {
-    expect(normalizeProviderAccentColor("blue")).toBeUndefined();
-  });
-
-  it("rejects a short hex value", () => {
-    expect(normalizeProviderAccentColor("#fff")).toBeUndefined();
-  });
-
-  it("treats undefined and blank as unset", () => {
-    expect(normalizeProviderAccentColor(undefined)).toBeUndefined();
-    expect(normalizeProviderAccentColor("   ")).toBeUndefined();
-  });
-});
-
 describe("shouldShowInstanceBadge", () => {
-  it("shows the badge when the entry has an accent color", () => {
+  it("ignores legacy account accents for a single instance", () => {
     const entry = { driverKind: codex, accentColor: "#ff8800" };
-    expect(shouldShowInstanceBadge(entry, [entry])).toBe(true);
+    expect(shouldShowInstanceBadge(entry, [entry])).toBe(false);
   });
 
   it("shows the badge when two entries share a driver, even without an accent", () => {

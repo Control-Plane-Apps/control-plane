@@ -1,9 +1,9 @@
-import type { MobileThemeId } from "../../lib/mobileTheme";
+import type { MobileThemeAppearance } from "../../lib/mobileTheme";
 import type { ShowcaseScene } from "./nativeShowcaseScene";
 
 export type ShowcaseRenderSignal = Readonly<{
   scene: ShowcaseScene;
-  themeId: MobileThemeId;
+  appearance: MobileThemeAppearance;
 }>;
 
 const listeners = new Set<() => void>();
@@ -31,9 +31,11 @@ export function clearShowcaseRenderSignal(): void {
 
 export function isShowcaseNativeContentReady(input: {
   readonly scene: ShowcaseScene;
-  readonly themeId: MobileThemeId;
+  readonly appearance: MobileThemeAppearance;
   readonly renderSignal: ShowcaseRenderSignal | null;
 }): boolean {
   if (input.scene !== "review") return true;
-  return input.renderSignal?.scene === "review" && input.renderSignal.themeId === input.themeId;
+  return (
+    input.renderSignal?.scene === "review" && input.renderSignal.appearance === input.appearance
+  );
 }

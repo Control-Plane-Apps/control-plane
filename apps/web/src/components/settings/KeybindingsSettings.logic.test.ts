@@ -215,7 +215,6 @@ describe("KeybindingsSettings.logic", () => {
 
   it("formats static and project script command labels", () => {
     expect(commandLabel("commandPalette.toggle")).toBe("Command Palette: Toggle");
-    expect(commandLabel("themeEditor.toggle")).toBe("Theme Editor: Toggle");
     expect(commandLabel("settled.toggle")).toBe("Settled: Toggle");
     expect(commandLabel("usage.toggle")).toBe("Usage: Toggle");
     expect(commandLabel("pullRequests.toggle")).toBe("Pull Requests: Toggle");
@@ -256,6 +255,8 @@ describe("KeybindingsSettings.logic", () => {
       },
     ] satisfies ResolvedKeybindingsConfig);
 
+    expect(options).not.toContain("themeEditor.toggle");
+    expect(options).not.toContain("theme.select");
     expect(options).toEqual(
       expect.arrayContaining([
         "chat.new",

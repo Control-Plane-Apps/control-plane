@@ -33,28 +33,6 @@ if (
   );
 }
 
-const DEVELOPMENT_ASSETS = {
-  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.developmentIosIconPng),
-  iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.developmentIosIconPng),
-  splashIcon: "./assets/ios-splash-icon-dev.png",
-  androidAdaptiveForeground: "./assets/android-icon-foreground-dev.png",
-  androidSplashIcon: "./assets/android-splash-icon-dev.png",
-  androidMonochromeIcon: "./assets/android-icon-mark.png",
-  androidNotificationIcon: "./assets/android-notification-icon.png",
-  androidNotificationColor: "#00639B",
-} as const;
-
-const PREVIEW_ASSETS = {
-  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.nightlyIosIconPng),
-  iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.nightlyIosIconPng),
-  splashIcon: "./assets/ios-splash-icon-nightly.png",
-  androidAdaptiveForeground: "./assets/android-icon-foreground-nightly.png",
-  androidSplashIcon: "./assets/android-splash-icon-nightly.png",
-  androidMonochromeIcon: "./assets/android-icon-mark.png",
-  androidNotificationIcon: "./assets/android-notification-icon.png",
-  androidNotificationColor: "#7565C7",
-} as const;
-
 const RELEASE_ASSETS = {
   appIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
   iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
@@ -73,7 +51,6 @@ const VARIANT_CONFIG = {
     iosBundleIdentifier: "app.lucive.controlplane.dev",
     androidPackage: "app.lucive.controlplane.dev",
     relyingParty: "clerk.t3.codes",
-    assets: DEVELOPMENT_ASSETS,
   },
   preview: {
     appName: "Control Plane Preview",
@@ -81,7 +58,6 @@ const VARIANT_CONFIG = {
     iosBundleIdentifier: "app.lucive.controlplane.preview",
     androidPackage: "app.lucive.controlplane.preview",
     relyingParty: "clerk.t3.codes",
-    assets: PREVIEW_ASSETS,
   },
   production: {
     appName: "Control Plane",
@@ -89,7 +65,6 @@ const VARIANT_CONFIG = {
     iosBundleIdentifier: "app.lucive.controlplane",
     androidPackage: "app.lucive.controlplane",
     relyingParty: "clerk.t3.codes",
-    assets: RELEASE_ASSETS,
   },
 } as const;
 
@@ -217,7 +192,7 @@ const config: ExpoConfig = {
     policy: runtimeVersionPolicy,
   },
   orientation: "portrait",
-  icon: variant.assets.appIcon,
+  icon: RELEASE_ASSETS.appIcon,
   userInterfaceStyle: "automatic",
   updates: {
     // OTAs come from this app's own EAS project (extra.eas.projectId below).
@@ -231,7 +206,7 @@ const config: ExpoConfig = {
   },
   ios: {
     icon: {
-      light: variant.assets.iosIcon,
+      light: RELEASE_ASSETS.iosIcon,
       dark: fromRepoRoot("assets/app-icon-dark-1024.png"),
       tinted: fromRepoRoot("assets/app-icon-tinted-1024.png"),
     },
@@ -278,15 +253,15 @@ const config: ExpoConfig = {
     },
   },
   android: {
-    icon: variant.assets.appIcon,
+    icon: RELEASE_ASSETS.appIcon,
     package: variant.androidPackage,
     ...(repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE
       ? { googleServicesFile: repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE }
       : {}),
     adaptiveIcon: {
       backgroundColor: androidAdaptiveBackgroundColor,
-      foregroundImage: variant.assets.androidAdaptiveForeground,
-      monochromeImage: variant.assets.androidMonochromeIcon,
+      foregroundImage: RELEASE_ASSETS.androidAdaptiveForeground,
+      monochromeImage: RELEASE_ASSETS.androidMonochromeIcon,
     },
     // Opts into OnBackInvokedCallback-based back dispatch (Android 13+).
     // JS back handling survives it via react-native's Android 16 shim plus
@@ -294,7 +269,7 @@ const config: ExpoConfig = {
     predictiveBackGestureEnabled: true,
   },
   web: {
-    favicon: variant.assets.appIcon,
+    favicon: RELEASE_ASSETS.appIcon,
   },
   plugins: [
     "expo-asset",
@@ -330,8 +305,8 @@ const config: ExpoConfig = {
     [
       "expo-notifications",
       {
-        icon: variant.assets.androidNotificationIcon,
-        color: variant.assets.androidNotificationColor,
+        icon: RELEASE_ASSETS.androidNotificationIcon,
+        color: RELEASE_ASSETS.androidNotificationColor,
         mode: APP_VARIANT === "development" ? "development" : "production",
       },
     ],
@@ -349,7 +324,7 @@ const config: ExpoConfig = {
         // the shortcut items set in src/features/shortcuts.
         androidIcons: {
           shortcut_icon: {
-            foregroundImage: variant.assets.androidAdaptiveForeground,
+            foregroundImage: RELEASE_ASSETS.androidAdaptiveForeground,
             backgroundColor: androidAdaptiveBackgroundColor,
           },
         },
@@ -380,12 +355,12 @@ const config: ExpoConfig = {
       {
         // iOS draws the splash image unmasked over backgroundColor, so it must be the
         // transparent jet. The square app icon tile shows as a white box on the dark splash.
-        image: variant.assets.splashIcon,
+        image: RELEASE_ASSETS.splashIcon,
         resizeMode: "contain",
         backgroundColor: "#ffffff",
         imageWidth: 220,
         dark: {
-          image: variant.assets.splashIcon,
+          image: RELEASE_ASSETS.splashIcon,
           backgroundColor: "#0a0a0a",
         },
         android: {
@@ -393,9 +368,9 @@ const config: ExpoConfig = {
           // its 288dp canvas, so the iOS export's corners get cut. The launcher foreground
           // rendered at the full splash canvas puts the jet in the same frame the launcher
           // icon uses.
-          image: variant.assets.androidSplashIcon,
+          image: RELEASE_ASSETS.androidSplashIcon,
           imageWidth: 288,
-          dark: { image: variant.assets.androidSplashIcon },
+          dark: { image: RELEASE_ASSETS.androidSplashIcon },
         },
       },
     ],

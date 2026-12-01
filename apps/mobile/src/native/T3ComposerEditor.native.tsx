@@ -25,7 +25,6 @@ import { resolveMarkdownFileIcon } from "@t3tools/mobile-markdown-text/links";
 import { MOBILE_TYPOGRAPHY } from "../lib/typography";
 import { useNativePaste } from "../lib/useNativePaste";
 import { useFontFamily } from "../lib/useFontFamily";
-import { useAppearancePreferences } from "../features/settings/appearance/AppearancePreferencesProvider";
 import { useUniwindTheme } from "../lib/useUniwindTheme";
 import { flattenThemeColor } from "../lib/mobileTheme";
 import {
@@ -257,9 +256,8 @@ export function ComposerEditor({
     },
     [],
   );
-  const { systemColorsActive } = useAppearancePreferences();
   const themeJson = JSON.stringify({
-    selection: Platform.OS === "android" || systemColorsActive ? theme["--color-primary"] : null,
+    selection: Platform.OS === "android" ? theme["--color-primary"] : null,
     text: theme["--color-foreground"],
     placeholder: theme["--color-placeholder"],
     chipBackground: theme["--color-subtle"],

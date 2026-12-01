@@ -3,7 +3,6 @@ import * as NodePath from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  customThemeNames,
   getGeneratedUniwindThemeOutputs,
   readDefaultThemeVariables,
   renderUniwindThemesCSS,
@@ -24,24 +23,10 @@ describe("generate mobile Uniwind themes", () => {
     ).toEqual([]);
   });
 
-  it("registers every custom palette for both appearances", () => {
-    expect(customThemeNames).toEqual([
-      "t3-chat-light",
-      "t3-chat-dark",
-      "grove-light",
-      "grove-dark",
-      "ocean-light",
-      "ocean-dark",
-      "ember-light",
-      "ember-dark",
-      "iris-light",
-      "iris-dark",
-    ]);
-
-    const stylesheet = renderUniwindThemesCSS();
-    for (const themeName of customThemeNames) {
-      expect(stylesheet.match(new RegExp(`@variant ${themeName} \\{`, "gu"))).toHaveLength(1);
-    }
+  it("registers only light and dark appearances", () => {
+    expect(
+      Array.from(renderUniwindThemesCSS().matchAll(/@variant ([\w-]+)/gu), ([, name]) => name),
+    ).toEqual(["light", "dark"]);
   });
 
   it("generates the default runtime bridge from the authored CSS", () => {
@@ -58,7 +43,7 @@ describe("generate mobile Uniwind themes", () => {
       NodeFS.readFileSync(NodePath.resolve(import.meta.dirname, "../global.css"), "utf8") +
       renderUniwindThemesCSS();
     const themes = new Map<string, Map<string, string>>(
-      ["light", "dark", ...customThemeNames].map((name) => [name, new Map()]),
+      ["light", "dark"].map((name) => [name, new Map()]),
     );
     for (const [, name, body] of css.matchAll(/@variant ([\w-]+) \{([^}]+)\}/gu)) {
       const variables = themes.get(name!);

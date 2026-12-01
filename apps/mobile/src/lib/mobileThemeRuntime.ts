@@ -1,16 +1,6 @@
 import { resolveTextScaleVariables } from "./appearancePreferences";
 import { resolveUiFontCssVariables, type UiFont } from "./uiFont";
-import { BUILT_IN_THEME_IDS, type BuiltInThemeId } from "@t3tools/shared/themePalettes";
-import {
-  DEFAULT_MOBILE_THEME_ID,
-  type MobileThemeAppearance,
-  type MobileThemeId,
-  type MobileThemeMode,
-} from "./mobileTheme";
-
-export type MobileUniwindThemeName =
-  | MobileThemeAppearance
-  | `${BuiltInThemeId}-${MobileThemeAppearance}`;
+import type { MobileThemeAppearance, MobileThemeMode } from "./mobileTheme";
 
 export interface MobileThemeRuntimeState {
   readonly baseFontSize: number;
@@ -23,7 +13,7 @@ export interface MobileThemeRuntimeState {
 export type MobileThemeRuntimeOperation =
   | {
       readonly kind: "update-text-variables";
-      readonly themeName: "light" | "dark" | MobileUniwindThemeName;
+      readonly themeName: MobileThemeAppearance;
       readonly variables: Readonly<Record<string, number | string>>;
     }
   | {
@@ -32,29 +22,8 @@ export type MobileThemeRuntimeOperation =
       readonly themeMode: MobileThemeMode;
     };
 
-const UNIWIND_THEME_NAMES: ReadonlyArray<"light" | "dark" | MobileUniwindThemeName> = [
-  "light",
-  "dark",
-  ...BUILT_IN_THEME_IDS.flatMap((themeId) => [
-    `${themeId}-light` as const,
-    `${themeId}-dark` as const,
-  ]),
-];
+const UNIWIND_THEME_NAMES = ["light", "dark"] as const;
 
-export function getMobileUniwindThemeName(
-  themeId: MobileThemeId,
-  appearance: MobileThemeAppearance,
-): MobileUniwindThemeName {
-  return themeId === DEFAULT_MOBILE_THEME_ID || themeId === "material-you"
-    ? appearance
-    : `${themeId}-${appearance}`;
-}
-
-/**
- * Plans imperative runtime work separately from theme selection. Palette
- * changes are handled by one root ScopedTheme render; only typography and the
- * native appearance override need imperative Uniwind/React Native updates.
- */
 export function createMobileThemeRuntimeOperations(
   previous: MobileThemeRuntimeState | null,
   next: MobileThemeRuntimeState,

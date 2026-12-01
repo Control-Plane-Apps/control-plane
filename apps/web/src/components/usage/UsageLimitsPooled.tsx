@@ -67,7 +67,6 @@ function AccountAvatar({
         displayName={
           account.displayName ?? getDriverOption(account.driver)?.label ?? String(account.driver)
         }
-        accentColor={account.accentColor}
         showBadge={Boolean(account.displayName)}
         indicatorBackground="var(--popover)"
         className={cn("size-5", className)}

@@ -236,7 +236,6 @@ export const make = Effect.gen(function* () {
       threadProviderSwitching: true,
       projectSettingsOverrides: true,
       threadSnooze: true,
-      environmentThemes: true,
       usageLimitSources: true,
       usagePriceOverrides: true,
       threadPinning: true,

@@ -1,5 +1,24 @@
 import { cn } from "../../lib/utils";
-import type { ThemeCardPreviewColors } from "./ThemePreviewCircles";
+// These swatches mirror the fixed light and dark surfaces in foundations.css.
+export const WORKBENCH_PREVIEW = {
+  light: {
+    canvas: "#f2f2f0",
+    sidebar: "#f7f7f5",
+    surface: "#ffffff",
+    accentSurface: "#ecece9",
+    messageSurface: "#efefec",
+    messageAction: "#1b1b19",
+  },
+  dark: {
+    canvas: "#0d0e0f",
+    sidebar: "#161718",
+    surface: "#1c1d1f",
+    accentSurface: "#26272a",
+    messageSurface: "#26272a",
+    messageAction: "#ececeb",
+  },
+};
+type ThemeCardPreviewColors = typeof WORKBENCH_PREVIEW.light;
 
 // A simple miniature of the app: sidebar, a short conversation, the
 // composer, and the orchestrator panel floating over the interface as an

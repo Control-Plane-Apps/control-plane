@@ -544,15 +544,15 @@ describe("buildThreadActionItems", () => {
   it("keeps accent-insensitive setting results", () => {
     const groups = filterCommandPaletteGroups({
       activeGroups: [],
-      query: "thè\u{1ab0}mes",
+      query: "schè\u{1ab0}me",
       isInSubmenu: false,
       projectSearchItems: [],
       settingsSearchItems: [
         {
           kind: "action",
-          value: "setting:theme",
-          searchTerms: ["Themes", "Appearance"],
-          title: "Themes",
+          value: "setting:color-scheme",
+          searchTerms: ["Color scheme", "Appearance"],
+          title: "Color scheme",
           icon: null,
           run: async () => undefined,
         },
@@ -560,7 +560,7 @@ describe("buildThreadActionItems", () => {
       threadSearchItems: [],
     });
 
-    expect(groups[0]?.items.map((item) => item.value)).toEqual(["setting:theme"]);
+    expect(groups[0]?.items.map((item) => item.value)).toEqual(["setting:color-scheme"]);
   });
 
   it("normalizes case independently of the host locale", () => {

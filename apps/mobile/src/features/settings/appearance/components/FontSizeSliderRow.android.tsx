@@ -10,11 +10,7 @@ import { useAppearancePreferences } from "../AppearancePreferencesProvider";
 import type { FontSizeSliderRow as SharedFontSizeSliderRow } from "./FontSizeSliderRow.shared";
 
 export function FontSizeSliderRow(props: ComponentProps<typeof SharedFontSizeSliderRow>) {
-  const {
-    themeAppearance,
-    systemColorsActive,
-    themeVariables: colors,
-  } = useAppearancePreferences();
+  const { themeAppearance, themeVariables: colors } = useAppearancePreferences();
   const draft = useRef(props.value);
   const commit = (value: number) => {
     if (props.disabled) return;
@@ -53,7 +49,7 @@ export function FontSizeSliderRow(props: ComponentProps<typeof SharedFontSizeSli
         <View importantForAccessibility="no-hide-descendants">
           <Host
             colorScheme={themeAppearance}
-            seedColor={systemColorsActive ? undefined : colors["--color-primary"]}
+            seedColor={colors["--color-primary"]}
             style={{ height: 48, width: "100%" }}
           >
             <Slider

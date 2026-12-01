@@ -234,9 +234,9 @@ describe("deriveProviderEntriesByEnvironment", () => {
     ]);
 
     expect(byEnvironment.get("local")?.get("claude")?.displayName).toBe("Claude Local");
-    expect(byEnvironment.get("local")?.get("claude")?.accentColor).toBe("#112233");
+    expect(byEnvironment.get("local")?.get("claude")).not.toHaveProperty("accentColor");
     expect(byEnvironment.get("remote")?.get("claude")?.displayName).toBe("Claude Remote");
-    expect(byEnvironment.get("remote")?.get("claude")?.accentColor).toBe("#445566");
+    expect(byEnvironment.get("remote")?.get("claude")).not.toHaveProperty("accentColor");
   });
 
   it("never falls back to another environment's instances", () => {

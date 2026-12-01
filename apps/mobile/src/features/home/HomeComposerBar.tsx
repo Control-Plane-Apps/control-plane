@@ -522,7 +522,7 @@ function HomeComposerBarInner(props: { readonly lockedProject: EnvironmentProjec
                       className="border-0 bg-transparent px-1 py-2"
                       multiline
                       onChangeText={(text) => flow.setPrompt(stripComposerImageMarkdown(text))}
-                      placeholder="Plan, ask, build..."
+                      placeholder="Ask anything"
                       value={flow.prompt}
                     />
                   </Animated.View>
@@ -544,7 +544,7 @@ function HomeComposerBarInner(props: { readonly lockedProject: EnvironmentProjec
                 {plusMenu}
                 <Pressable className="flex-1 py-2" onPress={expand}>
                   <Text className="text-base text-foreground-muted" numberOfLines={1}>
-                    {hasText ? flow.prompt : "Plan, ask, build..."}
+                    {hasText ? flow.prompt : "Ask anything"}
                   </Text>
                 </Pressable>
                 {trailingControl}

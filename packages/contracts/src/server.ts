@@ -458,13 +458,7 @@ export const ServerSignalProcessResult = Schema.Struct({
 });
 export type ServerSignalProcessResult = typeof ServerSignalProcessResult.Type;
 
-/**
- * A palette the environment's machine publishes for T3 Code to follow, read
- * from a theme file next to the rest of the environment's state. Two seed
- * colors rather than a full palette: clients derive the remaining roles with
- * the same generator the guided theme editor uses, so a desktop theme carries
- * over as a coherent T3 Code palette instead of a foreign one.
- */
+/** Wire formats used by older servers that publish environment palettes. */
 export const EnvironmentThemeColor = Schema.String.check(
   Schema.isPattern(/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/),
 );
@@ -520,30 +514,12 @@ const environmentThemeFields = {
   ),
 };
 
-/** One published theme file. The id is the filename, not part of the content,
- * so a file cannot claim another file's identity; an embedded `id` is ignored. */
-export const EnvironmentThemeFile = Schema.Struct(environmentThemeFields);
-export type EnvironmentThemeFile = typeof EnvironmentThemeFile.Type;
-
 export const EnvironmentTheme = Schema.Struct({
   /** The publishing filename without its extension, stable across recolors. */
   id: EnvironmentThemeId,
   ...environmentThemeFields,
 });
 export type EnvironmentTheme = typeof EnvironmentTheme.Type;
-
-/**
- * Whether a theme file carries anything to render. A file with neither seeds
- * nor colors would show as the stock palette wearing a name, which reads as a
- * bug rather than a theme — the CLI and the server watcher both reject it,
- * through this one predicate so they cannot drift.
- */
-export function environmentThemeFileHasColors(file: EnvironmentThemeFile): boolean {
-  return (
-    (file.canvas !== undefined && file.accent !== undefined) ||
-    (file.colors !== undefined && Object.keys(file.colors).length > 0)
-  );
-}
 
 export const ServerConfig = Schema.Struct({
   environment: ExecutionEnvironmentDescriptor,

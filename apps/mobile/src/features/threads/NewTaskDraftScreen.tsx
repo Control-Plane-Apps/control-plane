@@ -1414,7 +1414,7 @@ export function NewTaskDraftScreen(props: {
         onBlur={() => setIsComposerFocused(false)}
         onPasteImages={(uris) => void handleNativePasteImages(uris)}
         onPasteText={(paste) => void handleNativePasteText(paste)}
-        placeholder="Ask anything…"
+        placeholder="Ask anything"
         singleLineCentered={false}
         contentInsetVertical={0}
         style={{

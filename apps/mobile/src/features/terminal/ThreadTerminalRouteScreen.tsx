@@ -192,7 +192,6 @@ export function ThreadTerminalRouteScreen(props: ThreadTerminalRouteScreenProps)
     isReady: hasResolvedFontPreference,
     appearance,
     themeAppearance: appearanceScheme,
-    themeId,
     setTerminalFontSize,
     themeVariables,
   } = useAppearancePreferences();
@@ -482,7 +481,7 @@ export function ThreadTerminalRouteScreen(props: ThreadTerminalRouteScreenProps)
     [hostOs, selectedEnvironmentConnection?.environmentLabel],
   );
 
-  const terminalTheme = getMobileTerminalTheme(themeId, appearanceScheme);
+  const terminalTheme = getMobileTerminalTheme(appearanceScheme);
   const usesNativeHeaderGlass = Platform.OS === "ios";
   const pendingModifier =
     pendingModifierState.terminalId === terminalId ? pendingModifierState.value : null;
