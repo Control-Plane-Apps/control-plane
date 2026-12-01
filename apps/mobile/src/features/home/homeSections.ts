@@ -16,6 +16,12 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
+import {
+  resolveSidebarTitleState,
+  rollupSidebarTitleState,
+  type SidebarTitleState,
+} from "@t3tools/client-runtime/state/thread-status";
+import { projectNeedsYouCount } from "@t3tools/client-runtime/state/projects";
 import { getThreadSortTimestamp } from "@t3tools/client-runtime/state/thread-sort";
 import type { EnvironmentId, ServerConfig, SidebarProjectGroupingMode } from "@t3tools/contracts";
 
@@ -83,6 +89,7 @@ export interface HomeTasksEmptyItem {
 export interface HomeProjectItem {
   readonly type: "project";
   readonly key: string;
+  readonly titleState: SidebarTitleState;
   readonly expansionKey: string;
   readonly project: EnvironmentProject;
   /** Null until the coordinator's shell reaches this client. */
@@ -99,6 +106,7 @@ export interface HomeProjectItem {
 
 export interface HomeAgentItem {
   readonly type: "agent";
+  readonly titleState: SidebarTitleState;
   readonly key: string;
   readonly item: ThreadListV2Item;
   /** Pinned agents are standing agents: pin glyph, no Settle. */
@@ -190,6 +198,7 @@ export interface HomeSectionsInput {
   readonly environmentId: EnvironmentId | null;
   /** Workspace filter (a scope key): shows one folder, forced open, and hides Projects. */
   readonly workspaceKey: string | null;
+  readonly hideWorkspaceSection?: boolean;
   readonly searchQuery: string;
   readonly matchedThreadKeys?: ReadonlySet<string>;
   readonly projectGroupingMode: SidebarProjectGroupingMode;
@@ -281,10 +290,12 @@ function agentListItem(
   section: AgentSectionRow,
   snoozeLabelNow: string | undefined,
   move: HomeAgentMove | null,
+  titleState: SidebarTitleState,
 ): HomeAgentItem {
   const snoozed = section === "snoozed";
   return {
     type: "agent",
+    titleState,
     key: `agent:${threadKeyOf(thread)}`,
     item: {
       thread,
@@ -374,6 +385,15 @@ export function buildHomeSections(input: HomeSectionsInput): HomeSections {
   let nextSnoozeWakeAt: string | null = null;
   let selectionReveal: HomeSelectionReveal | null = null;
   const selectedKey = input.selectedThreadKey;
+  const titleStateOf = (thread: EnvironmentThreadShell, project: EnvironmentProject) => {
+    const key = threadKeyOf(thread);
+    return resolveSidebarTitleState(
+      thread,
+      input.lastVisitedAtById[key],
+      selectedKey === key,
+      project,
+    );
+  };
 
   const assistantByProjectKey = new Map(
     [...input.partition.assistants, ...input.partition.archivedAssistants].map((entry) => [
@@ -479,6 +499,14 @@ export function buildHomeSections(input: HomeSectionsInput): HomeSections {
       projectItems.push({
         type: "project",
         key: `project:${expansionKey}`,
+        titleState: expanded
+          ? "idle"
+          : rollupSidebarTitleState([
+              ...(projectNeedsYouCount(project) > 0 ? ["needs-you" as const] : []),
+              ...(entry.coordinator ? [titleStateOf(entry.coordinator, project)] : []),
+              ...sections.standing.map((t) => titleStateOf(t, project)),
+              ...sections.active.map((t) => titleStateOf(t, project)),
+            ]),
         expansionKey,
         project,
         coordinator: entry.coordinator,
@@ -519,7 +547,15 @@ export function buildHomeSections(input: HomeSectionsInput): HomeSections {
                   planAssistantAgentReorder(sections, threadKey, { direction: 1 }) !== null,
                 sections,
               };
-        projectItems.push(agentListItem(row.thread, row.section, input.snoozeLabelNow, move));
+        projectItems.push(
+          agentListItem(
+            row.thread,
+            row.section,
+            input.snoozeLabelNow,
+            move,
+            titleStateOf(row.thread, project),
+          ),
+        );
         projectJumpThreads.push(row.thread);
       }
       placePending();
@@ -550,6 +586,17 @@ export function buildHomeSections(input: HomeSectionsInput): HomeSections {
         jumpThreads.push(...projectJumpThreads);
       }
     }
+  }
+
+  if (input.hideWorkspaceSection && !searching && input.workspaceKey === null) {
+    return {
+      items,
+      jumpThreads,
+      hiddenSettledCount: 0,
+      nextSnoozeWakeAt,
+      workspaceScope: null,
+      selectionReveal,
+    };
   }
 
   // ── Tasks ─────────────────────────────────────────────────────────────
@@ -890,12 +937,14 @@ export function homeSectionItemsAreEqual(
         previous.forcedOpen === item.forcedOpen &&
         previous.running === item.running &&
         previous.rollup === item.rollup &&
+        previous.titleState === item.titleState &&
         previous.selected === item.selected
       );
     case "agent":
       return (
         item.type === "agent" &&
         sameListItem(previous.item, item.item) &&
+        previous.titleState === item.titleState &&
         previous.standing === item.standing &&
         previous.snoozeWakeLabelText === item.snoozeWakeLabelText
       );

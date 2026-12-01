@@ -1,3 +1,9 @@
+import {
+  type SidebarTitleState,
+  SIDEBAR_TITLE_LABEL,
+  resolveSidebarTitleState,
+} from "@t3tools/client-runtime/state/thread-status";
+import { HomeStateTitle } from "../home/HomeStateTitle";
 import { ThreadStatusDot, useThreadStatusDot } from "./thread-status-dot";
 import { RowPressable } from "../../components/RowPressable";
 import { CustomSnoozeSheet } from "./CustomSnoozeSheet";
@@ -93,11 +99,6 @@ const SIDEBAR_V2_ROW_RADIUS = 12;
 
 /** Inside an iPhone Home card, child titles align with the Project mark. */
 export const GROUPED_CHILD_INSET = 14;
-/** A grouped row swipes inside its inset, so the title column stays put. */
-const GROUPED_SWIPE_CONTAINER_STYLE = { marginLeft: GROUPED_CHILD_INSET } as const;
-/** Two 16pt card margins and the row inset. */
-const GROUPED_SWIPE_OUTSET = 32 + GROUPED_CHILD_INSET;
-
 function ThreadListV2Section(props: {
   readonly label: string;
   readonly pane?: "screen" | "sidebar";
@@ -393,6 +394,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   /** A child row of the iPhone Home: one 44pt row inset under the title
       column for every variant, dot, title and time. */
   readonly grouped?: boolean;
+  readonly titleState?: SidebarTitleState | undefined;
   /** Highlights the thread open in the detail pane (iPad split view). The
       compact Home list never sets it — phones navigate away on select. */
   readonly selected?: boolean;
@@ -523,13 +525,14 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   });
   const snoozable = swipeActions.secondary === "snooze";
   const agentState = resolveAgentRowState(thread);
-  const agentSwipe = agentCard
-    ? resolveAgentSwipeActions({
-        standing,
-        running: agentState.running,
-        canStop: agentState.canStop,
-      })
-    : null;
+  const agentSwipe =
+    agentCard && !grouped
+      ? resolveAgentSwipeActions({
+          standing,
+          running: agentState.running,
+          canStop: agentState.canStop,
+        })
+      : null;
   const agentPrimary = agentSwipe?.primary ?? null;
   const agentSecondary = agentSwipe?.secondary ?? null;
   // Also feeds the agent menu's Snooze, whose swipe slot holds Stop instead.
@@ -802,7 +805,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     ComponentProps<typeof ThreadSwipeable>["secondaryAction"]
   > | null>(
     () =>
-      agentCard
+      agentCard && !grouped
         ? agentSecondary === "stop" && agent !== undefined
           ? {
               accessibilityLabel: `Stop ${thread.title}`,
@@ -828,6 +831,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       agent,
       agentCard,
       agentSecondary,
+      grouped,
       handleMenuAction,
       snoozePresetActions,
       swipeActions.secondary,
@@ -895,20 +899,21 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     </>
   );
 
+  const titleState =
+    props.titleState ?? resolveSidebarTitleState(thread, statusDot.lastVisitedAt, selected);
   const accessibilityLabel = [
     thread.title,
-    statusDot.label,
+    grouped ? SIDEBAR_TITLE_LABEL[titleState] : statusDot.label,
     props.hasQueuedMessages ? "messages queued to send" : null,
   ]
     .filter(Boolean)
     .join(", ");
-  const timeText =
-    snoozedRow && props.snoozeWakeLabelText !== undefined ? props.snoozeWakeLabelText : timeLabel;
 
   const groupedRow = (close: () => void) => (
     <RowPressable
       key={`${thread.environmentId}:${thread.id}`}
       className="bg-card"
+      touchFeedback
       accessibilityHint={swipeAccessibilityHint}
       accessibilityLabel={accessibilityLabel}
       accessibilityRole="button"
@@ -917,47 +922,16 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         onSelectThread(thread);
       }}
     >
-      {/* The swipeable carries the card inset. */}
-      <View className="min-h-[44px] flex-row items-center gap-2.5 py-2 pr-5">
-        <View className="min-w-0 flex-1">
-          <View className="flex-row items-center gap-1.5">
-            <Text
-              className={cn(
-                "flex-shrink text-[15px]",
-                statusDot.unread ? "font-t3-semibold text-foreground" : "text-foreground-secondary",
-              )}
-              numberOfLines={1}
-            >
-              {thread.title}
-            </Text>
-            {standing ? (
-              <SymbolView
-                name="pin"
-                size={13}
-                tintColorClassName="accent-icon-muted"
-                type="monochrome"
-              />
-            ) : null}
-          </View>
-          {props.searchMatch ? (
-            <ThreadSearchMatchExcerpt
-              match={props.searchMatch}
-              query={props.searchQuery ?? ""}
-              selected={false}
-            />
-          ) : null}
-          {status === "failed" && thread.session?.lastError ? (
-            <Text className="mt-0.5 text-xs text-danger-foreground" numberOfLines={1}>
-              {thread.session.lastError}
-            </Text>
-          ) : null}
+      <View className="min-h-[44px] justify-center py-2 pl-3.5 pr-4">
+        <View className="flex-row items-center">
+          <HomeStateTitle title={thread.title} state={titleState} />
         </View>
-        {status === "working" ? (
-          <View accessible={false} className="size-1.5 rounded-full bg-agent/65" />
-        ) : null}
-        {props.hasQueuedMessages ? <QueuedMessageIcon selected={false} /> : null}
-        {snoozedRow ? (
-          <Text className="text-xs tabular-nums text-foreground-secondary">{timeText}</Text>
+        {props.searchMatch ? (
+          <ThreadSearchMatchExcerpt
+            match={props.searchMatch}
+            query={props.searchQuery ?? ""}
+            selected={false}
+          />
         ) : null}
       </View>
     </RowPressable>
@@ -1128,21 +1102,17 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         compactActions={variant === "slim"}
         actionCells={grouped}
         containerStyle={
-          grouped
-            ? GROUPED_SWIPE_CONTAINER_STYLE
-            : Platform.OS === "android"
-              ? { borderRadius: 20, overflow: "hidden", marginHorizontal: 8, marginVertical: 2 }
-              : sidebarPane
-                ? { borderRadius: SIDEBAR_V2_ROW_RADIUS, overflow: "hidden" }
-                : undefined
+          Platform.OS === "android"
+            ? { borderRadius: 20, overflow: "hidden", marginHorizontal: 8, marginVertical: 2 }
+            : sidebarPane
+              ? { borderRadius: SIDEBAR_V2_ROW_RADIUS, overflow: "hidden" }
+              : undefined
         }
         enableTrackpadSwipe
         // Full swipe commits the advertised primary action (Settle,
         // Un-settle, Unpin), never the secondary snooze action.
         fullSwipeAction="primary"
-        fullSwipeWidth={
-          props.fullSwipeWidth ?? (grouped ? windowWidth - GROUPED_SWIPE_OUTSET : windowWidth - 32)
-        }
+        fullSwipeWidth={props.fullSwipeWidth ?? windowWidth - 32}
         onDelete={handleDelete}
         onSwipeableClose={props.onSwipeableClose}
         onSwipeableWillOpen={props.onSwipeableWillOpen}

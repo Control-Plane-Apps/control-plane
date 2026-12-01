@@ -13,7 +13,7 @@ import {
   type EnvironmentId,
   type ThreadId,
 } from "@t3tools/contracts";
-import { useCallback, useMemo } from "react";
+import { createElement, useCallback, useMemo } from "react";
 import { projectNeedsYouCount } from "@t3tools/client-runtime/state/projects";
 
 import type { AndroidHeaderAction } from "../../components/AndroidScreenHeader";
@@ -22,6 +22,7 @@ import { useEnvironmentServerConfig } from "../../state/entities";
 import { environmentThreadShells } from "../../state/threads";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
+import { ProjectStatusCountButton } from "../status/ProjectStatusCountButton";
 import { useTaskPalette } from "../tasks/taskUi";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
 import { resolveAssistantHeaderActions } from "./assistantThreadHeader";
@@ -119,30 +120,30 @@ export function useAssistantThreadHeader(input: {
 
     // On phone the Status pill needs the bar's room: Memory and Schedules
     // move into the Project menu instead of taking their own buttons.
-    const showCount = !usesSplitView && needsYou > 0 && onOpenStatus !== undefined;
+    const showCount =
+      !usesSplitView &&
+      needsYou > 0 &&
+      role !== null &&
+      project.assistant?.scope !== "global" &&
+      serverConfig?.environment.capabilities.projectStatus === true &&
+      onOpenStatus !== undefined;
     const foldIntoMenu = projectMenu && !usesSplitView && (statusAvailable || showCount);
     const folded: Array<{ label: string; icon: SfSymbolName; onPress: () => void }> = [];
 
     if (statusAvailable && onOpenStatus !== undefined) {
-      // A text item, not a custom view: UIKit lays custom views out only
-      // when the bar has room, and the coordinator's bar is full on phone.
-      const label =
-        needsYou > 0
-          ? usesSplitView
-            ? `Status \u00b7 ${needsYou} need you`
-            : `${needsYou} need you`
-          : "Status";
-      if (!showCount)
+      if (usesSplitView)
         iosItems.push(
           withNativeGlassHeaderItem({
             type: "button",
-            label,
+            label: needsYou > 0 ? `Status · ${needsYou} need you` : "Status",
             labelStyle: needsYou > 0 ? { color: statusTint, fontWeight: "600" } : undefined,
             accessibilityLabel: needsYou > 0 ? `Status, ${needsYou} need you` : "Status",
             identifier: "thread-right-status",
             onPress: onOpenStatus,
           }),
         );
+      if (!usesSplitView && !showCount)
+        folded.push({ label: "Status", icon: "checklist", onPress: onOpenStatus });
       androidActions.push({
         accessibilityLabel: needsYou > 0 ? `Status, ${needsYou} need you` : "Status",
         icon: { ios: "checklist", android: "check" },
@@ -269,20 +270,15 @@ export function useAssistantThreadHeader(input: {
       androidActions.push({ accessibilityLabel: label, icon: "arrow.turn.left.up", onPress: open });
     }
     if (showCount) {
-      // SF Symbols provides filled number circles through 50. Larger counts
-      // use the same native button with a numeric label.
-      iosItems.push(
-        withNativeGlassHeaderItem({
-          type: "button",
-          label: String(needsYou),
-          ...(needsYou <= 50
-            ? { icon: sfSymbolIcon(`${needsYou}.circle.fill` as SfSymbolName) }
-            : { variant: "prominent" }),
-          accessibilityLabel: `Status, ${needsYou} need you`,
-          identifier: "thread-right-status-count",
+      iosItems.push({
+        type: "custom",
+        identifier: "thread-right-status-count",
+        hidesSharedBackground: true,
+        element: createElement(ProjectStatusCountButton, {
+          count: needsYou,
           onPress: onOpenStatus,
         }),
-      );
+      });
     }
     return { iosItems, androidActions, compactProjectItems };
   }, [
@@ -291,6 +287,8 @@ export function useAssistantThreadHeader(input: {
     onOpenStatus,
     statusTint,
     statusAvailable,
+    role,
+    serverConfig,
     usesSplitView,
     memory,
     onProjectDeleted,

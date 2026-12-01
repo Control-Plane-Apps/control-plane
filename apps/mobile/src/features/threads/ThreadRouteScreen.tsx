@@ -53,6 +53,7 @@ import {
 import { AndroidWorkspaceSidebarButton } from "../layout/workspace-sidebar-toolbar";
 import { LoadingScreen } from "../../components/LoadingScreen";
 import { scopedThreadKey } from "../../lib/scopedEntities";
+import { sidebarThreadReadAt } from "@t3tools/client-runtime/state/thread-status";
 import { markThreadVisited } from "../../state/thread-visits";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { connectionTone } from "../connection/connectionTone";
@@ -269,18 +270,15 @@ function ThreadRouteContent(
   } = useThreadSelection();
   const selectedThreadDetailState = props.selectedThreadDetailState;
   const selectedThreadDetail = Option.getOrNull(selectedThreadDetailState.data);
+  const readAt = selectedThread ? sidebarThreadReadAt(selectedThread) : null;
   useFocusEffect(
     useCallback(() => {
       if (selectedThread === null) return;
       markThreadVisited(
         scopedThreadKey(selectedThread.environmentId, selectedThread.id),
-        selectedThread.latestTurn?.completedAt ?? new Date().toISOString(),
+        readAt ?? new Date().toISOString(),
       );
-    }, [
-      selectedThread?.environmentId,
-      selectedThread?.id,
-      selectedThread?.latestTurn?.completedAt,
-    ]),
+    }, [selectedThread?.environmentId, selectedThread?.id, readAt]),
   );
   // "Load earlier turns" header state for windowed (paginated) thread loads.
   const loadEarlierTurns = useMemo(() => {

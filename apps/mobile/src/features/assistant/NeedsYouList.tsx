@@ -1,12 +1,14 @@
 import { projectSourceLabel } from "@t3tools/contracts";
+import { useState } from "react";
+import { sentNeedsYouKey } from "./useMobileNeedsYou";
 import { Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
-import { AppText as Text } from "../../components/AppText";
+import { AppText as Text, AppTextInput } from "../../components/AppText";
 import { FoundationCard } from "../../components/FoundationSurfaces";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { mobileRadii } from "../../lib/mobileFoundations";
-import { needsYouAnswerLabel, needsYouKey } from "./assistantScreen.logic";
+import { needsYouAnswerLabel } from "./assistantScreen.logic";
 import { type NeedsYouActions, type NeedsYouItem } from "./useNeedsYouActions";
 
 const pressedOpacity = ({ pressed }: { readonly pressed: boolean }) => ({
@@ -45,11 +47,14 @@ function NeedsYouCard(props: {
   readonly actions: NeedsYouActions;
 }) {
   const { item, actions, sent } = props;
+  const [reply, setReply] = useState<string | null>(null);
+  const disabled = sent || item.stale;
   const { project, status } = item;
   const label = needsYouAnswerLabel(status.decision);
   return (
     <FoundationCard className="gap-2.5" style={{ borderRadius: mobileRadii.bubble }}>
       <Pressable
+        disabled={!item.direct}
         accessibilityLabel={`Open ${status.title} in ${projectSourceLabel(project)}`}
         accessibilityRole="button"
         className="flex-row items-center gap-2 self-start"
@@ -69,7 +74,11 @@ function NeedsYouCard(props: {
           workspaceRoot={project.workspaceRoot}
         />
         <Text className="shrink text-xs text-foreground-muted">{projectSourceLabel(project)}</Text>
-        <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-subtle" />
+        {item.direct ? (
+          <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-subtle" />
+        ) : (
+          <Text className="text-xs text-foreground-muted">{item.machineLabel}</Text>
+        )}
       </Pressable>
       <Text className="text-base leading-[22px] font-t3-semibold">{status.title}</Text>
       <Text className="text-[15px] leading-[22px] text-foreground-secondary">
@@ -81,20 +90,20 @@ function NeedsYouCard(props: {
             sent ? `You answered ${status.title}` : `${label}, the recommended answer`
           }
           accessibilityRole="button"
-          accessibilityState={{ disabled: sent }}
+          accessibilityState={{ disabled }}
           className={
-            sent
+            disabled
               ? "max-w-full min-h-[38px] justify-center rounded-full bg-subtle-strong px-4 py-1.5"
               : "max-w-full min-h-[38px] justify-center rounded-full bg-primary px-4 py-1.5"
           }
-          disabled={sent}
+          disabled={disabled}
           hitSlop={{ top: 3, bottom: 3 }}
           onPress={() => actions.answer(item, label)}
           style={pressedOpacity}
         >
           <Text
             className={
-              sent
+              disabled
                 ? "text-[14.5px] font-t3-medium text-foreground-muted"
                 : "text-[14.5px] font-t3-medium text-primary-foreground"
             }
@@ -107,12 +116,32 @@ function NeedsYouCard(props: {
           accessibilityRole="button"
           className="min-h-[38px] justify-center px-4"
           hitSlop={{ top: 3, bottom: 3 }}
-          onPress={() => actions.reply(item)}
+          disabled={item.stale}
+          onPress={() => (item.direct ? actions.reply(item) : setReply(""))}
           style={pressedOpacity}
         >
           <Text className="text-[14.5px] font-t3-medium text-foreground-secondary">Reply</Text>
         </Pressable>
       </View>
+      {reply !== null && !sent && !item.stale ? (
+        <View className="gap-2">
+          <AppTextInput
+            accessibilityLabel="Reply"
+            autoFocus
+            multiline
+            value={reply}
+            onChangeText={setReply}
+          />
+          <Pressable
+            accessibilityRole="button"
+            disabled={!reply.trim()}
+            onPress={() => actions.answer(item, reply.trim())}
+            className="min-h-11 justify-center"
+          >
+            <Text>Send reply</Text>
+          </Pressable>
+        </View>
+      ) : null}
     </FoundationCard>
   );
 }
@@ -128,7 +157,7 @@ export function NeedsYouList(props: {
         <NeedsYouCard
           key={`${item.project.environmentId}:${item.project.id}:${item.status.id}`}
           item={item}
-          sent={props.sentKeys.has(needsYouKey(item.status, item.status.decision))}
+          sent={props.sentKeys.has(sentNeedsYouKey(item))}
           actions={props.actions}
         />
       ))}

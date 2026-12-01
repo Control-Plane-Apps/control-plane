@@ -2,7 +2,6 @@ import {
   askAnswerMessageIds,
   assistantWorkingOn,
   collectAskCards,
-  collectNeedsYou,
   isGlobalAssistant,
 } from "@t3tools/client-runtime/state/assistant-home";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -21,6 +20,7 @@ import {
   latestAssistantBrief,
   withoutAnsweredMessages,
 } from "./assistantScreen.logic";
+import { useMobileNeedsYou } from "./useMobileNeedsYou";
 import { useNeedsYouActions } from "./useNeedsYouActions";
 
 // Fork-owned. Turns the thread screen into the iPhone Assistant when the open
@@ -59,7 +59,6 @@ export function useAssistantScreen<
   const projects = useProjects();
   const serverConfig = useEnvironmentServerConfig(active ? project.environmentId : null);
   const actions = useNeedsYouActions();
-  const reach = serverConfig?.settings.assistant?.projects ?? null;
   const environmentId = project?.environmentId ?? null;
 
   const environmentProjects = useMemo(
@@ -70,10 +69,7 @@ export function useAssistantScreen<
     () => new Map(environmentProjects.map((candidate) => [candidate.id as string, candidate])),
     [environmentProjects],
   );
-  const needsYou = useMemo(
-    () => (active ? collectNeedsYou(environmentProjects, reach) : []),
-    [active, environmentProjects, reach],
-  );
+  const needsYou = useMobileNeedsYou(active ? environmentId : null);
   const workingOn = useMemo(() => (active ? assistantWorkingOn(project) : []), [active, project]);
   const brief = useMemo(
     () => (active && detail !== null ? latestAssistantBrief(detail.messages, project.id) : null),

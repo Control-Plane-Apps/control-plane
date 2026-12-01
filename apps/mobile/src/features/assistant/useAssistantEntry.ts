@@ -1,4 +1,4 @@
-import { collectNeedsYou } from "@t3tools/client-runtime/state/assistant-home";
+import { useMobileNeedsYou } from "./useMobileNeedsYou";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   isAtomCommandInterrupted,
@@ -64,14 +64,7 @@ export function useAssistantEntry(input: {
       ? null
       : (environments.find((entry) => entry.environmentId === picked.environmentId) ?? null);
   const serverConfig = environment?.serverConfig ?? null;
-  const reach = serverConfig?.settings.assistant?.projects ?? null;
-  const needsYouCount = useMemo(() => {
-    if (picked === null) return 0;
-    return collectNeedsYou(
-      projects.filter((project) => project.environmentId === picked.environmentId),
-      reach,
-    ).length;
-  }, [picked, projects, reach]);
+  const needsYouCount = useMobileNeedsYou(picked?.environmentId ?? null).length;
 
   const { onOpenThread } = input;
   const open = useCallback(() => {

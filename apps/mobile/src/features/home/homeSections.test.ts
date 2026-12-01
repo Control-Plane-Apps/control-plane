@@ -339,6 +339,34 @@ describe("buildHomeSections Projects section", () => {
 });
 
 describe("buildHomeSections Project rows", () => {
+  it("keeps Workspaces searchable while omitting them from iPhone Home and its keyboard jump order", () => {
+    const home = buildHomeSections(input({ hideWorkspaceSection: true }));
+    expect(home.items.some((item) => item.type === "section" && item.section === "tasks")).toBe(
+      false,
+    );
+    expect(home.jumpThreads.some((thread) => thread.projectId === website.id)).toBe(false);
+    const results = buildHomeSections(input({ hideWorkspaceSection: true, searchQuery: "site-a" }));
+    expect(trace(results.items)).toContain("task:site-a");
+  });
+
+  it("shows a hidden agent’s state on the closed project and keeps the open project plain", () => {
+    const threads = fixtureThreads.map((thread) =>
+      thread.id === "flights" ? { ...thread, hasPendingUserInput: true } : thread,
+    );
+    const closed = buildHomeSections(input({ threads }));
+    expect(closed.items.find((item) => item.type === "project")).toMatchObject({
+      titleState: "needs-you",
+    });
+    const open = buildHomeSections(
+      input({ threads, expandedAssistantKeys: new Set([personalKey]) }),
+    );
+    expect(open.items.find((item) => item.type === "project")).toMatchObject({
+      titleState: "idle",
+    });
+    expect(
+      open.items.find((item) => item.type === "agent" && item.item.thread.id === "flights"),
+    ).toMatchObject({ titleState: "needs-you" });
+  });
   it("starts collapsed, counts running agents without the coordinator, and rolls up a dot", () => {
     const threads = fixtureThreads.map((value) =>
       value.id === "coordinator" ? { ...value, session: running } : value,

@@ -24,7 +24,7 @@ export function PlanTasksEntryRow(props: {
   const row = available ? (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={grouped || count > 0 ? `Tasks, ${count} open today` : "Tasks"}
+      accessibilityLabel={count > 0 ? `Tasks, ${count} open today` : "Tasks"}
       accessibilityHint="Opens your tasks"
       onPress={() => navigation.navigate("PlanTasks", { view: "today" })}
       className={cn(
@@ -42,8 +42,8 @@ export function PlanTasksEntryRow(props: {
         />
       </View>
       <Text className="flex-1 text-base font-t3-medium">Tasks</Text>
-      {grouped || count > 0 ? (
-        <Text className="text-xs font-semibold tabular-nums text-foreground-muted">{count}</Text>
+      {count > 0 ? (
+        <Text className="text-xs font-t3-medium tabular-nums text-foreground-muted">{count}</Text>
       ) : null}
       {!sidebar ? (
         <SymbolView

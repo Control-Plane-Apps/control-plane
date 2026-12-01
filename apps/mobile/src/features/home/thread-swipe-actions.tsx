@@ -49,7 +49,7 @@ const ACTION_ICON_SIZE = 15;
 const COMPACT_ACTION_CIRCLE_SIZE = 28;
 const COMPACT_ACTION_ICON_SIZE = 13;
 /** Full-height rectangular cells, as in the grouped Home cards. */
-const CELL_ACTION_WIDTH = 74;
+const CELL_ACTION_WIDTH = 76;
 // Literal class names so the style compiler sees them; same pairs as the circles.
 const CELL_TONE_CLASSES = {
   primary: {
@@ -315,6 +315,10 @@ function ThreadSwipeableRow(props: ThreadSwipeableProps) {
   const dismissing = useSharedValue(false);
   const rowHeight = useSharedValue(0);
   const rowWidth = useSharedValue(props.fullSwipeWidth);
+  const cellReveal = useSharedValue(0);
+  const pinnedTitleStyle = useAnimatedStyle(() => ({
+    paddingLeft: Math.min(rowWidth.get(), cellReveal.get()),
+  }));
   const collapse = useSharedValue(0);
   const fallbackTranslation = useSharedValue(0);
   const actionOpacity = useSharedValue(1);
@@ -422,6 +426,7 @@ function ThreadSwipeableRow(props: ThreadSwipeableProps) {
     fullSwipeArmedRef.current = armed;
   }, []);
 
+  const content = props.children(close);
   return (
     <Animated.View style={dismissStyle}>
       <View
@@ -481,6 +486,7 @@ function ThreadSwipeableRow(props: ThreadSwipeableProps) {
               <ThreadSwipeActions
                 backgroundColor={props.backgroundColor}
                 cells={actionCells}
+                cellReveal={cellReveal}
                 compact={props.compactActions === true}
                 fullSwipeAction={fullSwipeAction}
                 fullSwipeThreshold={fullSwipeThreshold}
@@ -502,7 +508,11 @@ function ThreadSwipeableRow(props: ThreadSwipeableProps) {
           rightThreshold={actionsWidth * 0.42}
           simultaneousWithExternalGesture={props.simultaneousWithExternalGesture}
         >
-          {props.children(close)}
+          {actionCells ? (
+            <Animated.View style={pinnedTitleStyle}>{content}</Animated.View>
+          ) : (
+            content
+          )}
         </ReanimatedSwipeable>
       </View>
     </Animated.View>
@@ -630,12 +640,6 @@ function SwipeActionButton(props: {
           iconStyle,
         ]}
       >
-        <SymbolView
-          name={props.icon}
-          size={ACTION_ICON_SIZE}
-          tintColorClassName={tone.tint}
-          type="monochrome"
-        />
         <Text className={tone.label} numberOfLines={1}>
           {props.label}
         </Text>
@@ -749,6 +753,7 @@ function SwipeActionButton(props: {
 }
 
 export function ThreadSwipeActions(props: {
+  readonly cellReveal?: SharedValue<number>;
   readonly backgroundColor: ColorValue;
   readonly cells?: boolean;
   readonly compact: boolean;
@@ -762,6 +767,12 @@ export function ThreadSwipeActions(props: {
   const { fullSwipeThreshold, onFullSwipeArmedChange, secondaryAction, translation } = props;
   const fullSwipeIsPrimary = props.fullSwipeAction === "primary" || secondaryAction === null;
   const cells = props.cells === true;
+  const cellReveal = cells ? props.cellReveal : undefined;
+  useAnimatedReaction(
+    () => (cellReveal ? Math.max(-translation.get(), 0) : 0),
+    (reveal) => cellReveal?.set(reveal),
+    [cellReveal, translation],
+  );
   const itemWidth = cells ? CELL_ACTION_WIDTH : ACTION_ITEM_WIDTH;
   const actionsWidth = swipeActionsWidth(secondaryAction !== null, cells);
   useAnimatedReaction(
@@ -778,7 +789,7 @@ export function ThreadSwipeActions(props: {
     <View
       style={{
         backgroundColor: props.backgroundColor,
-        flexDirection: "row",
+        flexDirection: cells ? "row-reverse" : "row",
         height: "100%",
         width: actionsWidth,
       }}

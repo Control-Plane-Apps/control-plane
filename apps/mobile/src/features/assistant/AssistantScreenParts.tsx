@@ -99,11 +99,13 @@ export function AssistantOverview(props: {
           <View className="gap-3">
             {preview.map((item) => (
               <Pressable
-                key={`${item.project.id}:${item.status.id}`}
+                key={`${item.environmentId}:${item.projectId}:${item.status.id}`}
                 accessibilityRole="button"
                 accessibilityLabel={`${item.status.title}, ${projectSourceLabel(item.project)}`}
-                accessibilityHint="Opens the Project coordinator"
-                onPress={() => props.actions.open(item)}
+                accessibilityHint={
+                  item.direct ? "Opens the Project coordinator" : "Opens Needs you"
+                }
+                onPress={() => (item.direct ? props.actions.open(item) : props.onSeeAllNeedsYou())}
                 className="flex-row items-start gap-2.5"
                 style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
               >

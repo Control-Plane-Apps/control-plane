@@ -9,10 +9,12 @@ import { useHoverGesture } from "../lib/useHoverGesture";
 export function RowPressable({
   children,
   className,
+  touchFeedback = false,
   interactionClassName = "bg-primary",
   ...props
 }: Omit<ComponentProps<typeof Pressable>, "children"> & {
   readonly children: ReactNode;
+  readonly touchFeedback?: boolean;
   readonly interactionClassName?: string;
 }) {
   const { hovered, hoverGesture } = useHoverGesture(props.disabled ?? false);
@@ -23,8 +25,21 @@ export function RowPressable({
           <>
             <View
               pointerEvents="none"
-              className={cn("absolute inset-0", interactionClassName)}
-              style={{ opacity: props.disabled || !hovered ? 0 : pressed ? 0.2 : 0.1 }}
+              className={cn(
+                "absolute inset-0",
+                touchFeedback && pressed ? "bg-thread-selected" : interactionClassName,
+              )}
+              style={{
+                opacity: props.disabled
+                  ? 0
+                  : touchFeedback && pressed
+                    ? 1
+                    : !hovered
+                      ? 0
+                      : pressed
+                        ? 0.2
+                        : 0.1,
+              }}
             />
             {children}
           </>
