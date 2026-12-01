@@ -99,6 +99,10 @@ export function useTaskCompletion(task: Task, setCompleted: TaskActions["setComp
 }
 
 /** Shared by the task row and its drag preview. */
+export function TaskGripIcon() {
+  return <GripVerticalIcon aria-hidden className="size-[14px]" strokeWidth={1.5} />;
+}
+
 export function TaskCheckbox(props: {
   readonly checked: boolean;
   readonly label: string;
@@ -341,50 +345,50 @@ export function TaskRow(props: {
         )}
       >
         <div className={cn("flex min-w-0 items-start gap-3", !expanded && "pr-7")}>
-          {dragEnabled ? (
-            <button
-              type="button"
-              ref={setActivatorNodeRef}
-              {...attributes}
-              {...listeners}
-              aria-label={`Reorder ${task.title}`}
-              className={cn(
-                "absolute inline-flex size-4.5 cursor-grab items-center justify-center rounded text-muted-foreground/60 opacity-0 outline-none",
-                "group-hover/task:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring",
-                "-left-2.5 top-2.5",
-                isDragging && "opacity-100",
-              )}
-              onClick={(event) => event.stopPropagation()}
-            >
-              <GripVerticalIcon aria-hidden className="size-3.5" />
-            </button>
-          ) : null}
-          {!expanded ? (
-            <TaskMoveMenu
-              home={task.home}
-              today={context.today}
-              openRequest={props.moveRequest ?? 0}
-              className="absolute right-1.5 top-1/2 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-md bg-card text-muted-foreground opacity-0 outline-none group-hover/task:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring data-[popup-open]:opacity-100"
-              onMove={(target) =>
-                void context.actions.move(task, homeForMove(target, task.home, context.today))
-              }
-              onPickDate={(date) =>
-                void context.actions.move(
-                  task,
-                  homeForMove({ kind: "date", date }, task.home, context.today),
-                )
-              }
-            >
-              <CalendarIcon aria-hidden className="size-3.5" />
-            </TaskMoveMenu>
-          ) : null}
-          <TaskCheckbox
-            checked={completed}
-            completing={completing}
-            className="mt-[3px]"
-            label={completed ? `Reopen ${task.title}` : `Complete ${task.title}`}
-            onToggle={toggleCompleted}
-          />
+          <div className="flex h-[1.375rem] shrink-0 items-center gap-1">
+            {dragEnabled ? (
+              <button
+                type="button"
+                ref={setActivatorNodeRef}
+                {...attributes}
+                {...listeners}
+                aria-label={`Reorder ${task.title}`}
+                className={cn(
+                  "inline-flex size-4.5 shrink-0 cursor-grab items-center justify-center rounded text-(--text-3) hover:text-(--text) active:cursor-grabbing opacity-0 outline-none",
+                  "group-hover/task:opacity-100 group-focus-within/task:opacity-100 focus-visible:ring-2 focus-visible:ring-ring",
+                  isDragging && "cursor-grabbing opacity-100",
+                )}
+                onClick={(event) => event.stopPropagation()}
+              >
+                <TaskGripIcon />
+              </button>
+            ) : null}
+            {!expanded ? (
+              <TaskMoveMenu
+                home={task.home}
+                today={context.today}
+                openRequest={props.moveRequest ?? 0}
+                className="absolute right-1.5 top-1/2 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-md bg-card text-muted-foreground opacity-0 outline-none group-hover/task:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring data-[popup-open]:opacity-100"
+                onMove={(target) =>
+                  void context.actions.move(task, homeForMove(target, task.home, context.today))
+                }
+                onPickDate={(date) =>
+                  void context.actions.move(
+                    task,
+                    homeForMove({ kind: "date", date }, task.home, context.today),
+                  )
+                }
+              >
+                <CalendarIcon aria-hidden className="size-3.5" />
+              </TaskMoveMenu>
+            ) : null}
+            <TaskCheckbox
+              checked={completed}
+              completing={completing}
+              label={completed ? `Reopen ${task.title}` : `Complete ${task.title}`}
+              onToggle={toggleCompleted}
+            />
+          </div>
           {expanded ? (
             <TitleInput key={task.title} task={task} context={context} />
           ) : (

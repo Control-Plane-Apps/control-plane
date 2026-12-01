@@ -1027,9 +1027,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     onExpandTurn: expandCitedTurn,
     onManualNavigation,
   });
-  const [minimapHasPersistentGutter, setMinimapHasPersistentGutter] = useState(false);
   const alwaysRender = citationAlwaysRender ?? restoringAlwaysRender;
-  const [minimapHitStripWidth, setMinimapHitStripWidth] = useState(0);
   const [minimapCurrentIndex, setMinimapCurrentIndex] = useState<number | null>(null);
   const handleAnchorReady = useCallback(
     (info: { anchorIndex: number | undefined }) => {
@@ -1180,19 +1178,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       return;
     }
 
-    const measure = () => {
-      const viewportWidth = timelineViewportElement.getBoundingClientRect().width;
-      const nextHasPersistentGutter = resolveTimelineMinimapHasPersistentGutter(viewportWidth);
-      setMinimapHasPersistentGutter((current) =>
-        current === nextHasPersistentGutter ? current : nextHasPersistentGutter,
-      );
-      setMinimapHitStripWidth(resolveTimelineMinimapHitStripWidth(viewportWidth));
-      reportContentOverflow();
-    };
-
-    const frame = requestAnimationFrame(measure);
-
-    const observer = new ResizeObserver(measure);
+    const frame = requestAnimationFrame(reportContentOverflow);
+    const observer = new ResizeObserver(reportContentOverflow);
     observer.observe(timelineViewportElement);
 
     return () => {
@@ -1508,8 +1495,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
           />
           <TimelineMinimap
             items={minimapItems}
-            hasPersistentGutter={minimapHasPersistentGutter}
-            hitStripWidth={minimapHitStripWidth}
             currentIndex={minimapCurrentIndex}
             stripMap={minimapStripMap}
             onSelect={(item) => {
@@ -1558,21 +1543,32 @@ function timelineMinimapEventTargetsPreview(target: EventTarget): boolean {
 }
 
 function TimelineMinimap({
-  hasPersistentGutter,
-  hitStripWidth,
   currentIndex,
   items,
   stripMap,
   onSelect,
 }: {
-  hasPersistentGutter: boolean;
-  hitStripWidth: number;
   currentIndex: number | null;
   items: ReadonlyArray<TimelineMinimapItem>;
   stripMap: Map<string, HTMLSpanElement>;
   onSelect: (item: TimelineMinimapItem) => void;
 }) {
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const gutterRef = useRef<HTMLDivElement>(null);
+  const [sideGutter, setSideGutter] = useState(0);
+  const visible = items.length >= TIMELINE_MINIMAP_MIN_ITEMS;
+  useEffect(() => {
+    const gutter = gutterRef.current;
+    if (!visible || !gutter) return;
+    // CSS layout pixels keep the hit target aligned under workspace zoom.
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setSideGutter(entry.contentRect.width);
+    });
+    observer.observe(gutter);
+    return () => observer.disconnect();
+  }, [visible]);
+  const hasPersistentGutter = resolveTimelineMinimapHasPersistentGutter(sideGutter);
+  const hitStripWidth = resolveTimelineMinimapHitStripWidth(sideGutter);
 
   const resolvedActiveIndex =
     activeIndex !== null && activeIndex < items.length ? activeIndex : null;
@@ -1632,14 +1628,15 @@ function TimelineMinimap({
     [items.length],
   );
 
-  if (items.length < TIMELINE_MINIMAP_MIN_ITEMS) {
+  if (!visible) {
     return null;
   }
 
   return (
     <div
+      ref={gutterRef}
       className={cn(
-        "group/minimap pointer-events-none absolute inset-y-0 left-0 z-40 hidden w-18 [@media(pointer:fine)]:block",
+        "group/minimap pointer-events-none absolute inset-y-0 left-0 z-40 hidden w-[max(0px,calc((100%-var(--msg-width))/2))] [@media(pointer:fine)]:block",
         hasPersistentGutter
           ? "opacity-100"
           : "opacity-0 transition-opacity duration-150 hover:opacity-100 focus-within:opacity-100",
@@ -1650,7 +1647,7 @@ function TimelineMinimap({
       <div className="relative h-full w-full select-none">
         <div
           className={cn(
-            "absolute top-1/2 left-3 -translate-y-1/2",
+            "absolute top-1/2 left-[12px] -translate-y-1/2",
             // The strip is width-capped to the side gutter so it never overlays
             // the centered content column; with no usable gutter it goes inert.
             hitStripWidth > 0 ? "pointer-events-auto" : "pointer-events-none",

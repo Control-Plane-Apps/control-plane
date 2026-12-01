@@ -696,21 +696,21 @@ describe("MessagesTimeline", () => {
         itemBounds: [{ top: 80, height: 20 }],
       }),
     ).toBeNull();
-    expect(resolveTimelineMinimapHasPersistentGutter(764)).toBe(false);
-    expect(resolveTimelineMinimapHasPersistentGutter(795)).toBe(false);
-    expect(resolveTimelineMinimapHasPersistentGutter(796)).toBe(true);
+    expect(resolveTimelineMinimapHasPersistentGutter(32)).toBe(false);
+    expect(resolveTimelineMinimapHasPersistentGutter(47.5)).toBe(false);
+    expect(resolveTimelineMinimapHasPersistentGutter(48)).toBe(true);
 
     // No usable gutter (zoomed in / narrow pane): the strip must go inert
     // instead of overlaying the centered content column.
-    expect(resolveTimelineMinimapHitStripWidth(700)).toBe(0);
-    expect(resolveTimelineMinimapHitStripWidth(724)).toBe(0);
+    expect(resolveTimelineMinimapHitStripWidth(0)).toBe(0);
+    expect(resolveTimelineMinimapHitStripWidth(12)).toBe(0);
     // Partial gutter: strip shrinks to what fits between the viewport edge
     // and the content column.
-    expect(resolveTimelineMinimapHitStripWidth(752)).toBe(14);
+    expect(resolveTimelineMinimapHitStripWidth(26)).toBe(14);
     // Full gutter: unchanged 40px-wide strip.
-    expect(resolveTimelineMinimapHitStripWidth(804)).toBe(40);
-    expect(resolveTimelineMinimapHitStripWidth(1400)).toBe(40);
-    expect(resolveTimelineMinimapHitStripWidth(0)).toBe(0);
+    expect(resolveTimelineMinimapHitStripWidth(52)).toBe(40);
+    expect(resolveTimelineMinimapHitStripWidth(350)).toBe(40);
+    expect(resolveTimelineMinimapHitStripWidth(-1)).toBe(0);
     expect(resolveTimelineMinimapHitStripWidth(Number.NaN)).toBe(0);
 
     // The collapsed target stays narrow, but an open preview keeps its full
