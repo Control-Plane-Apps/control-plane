@@ -1,68 +1,53 @@
-import {
-  homeForMove,
-  taskAgentState,
-  type TaskLifecycleProject,
-  type TaskLifecycleThread,
-} from "@t3tools/client-runtime/state/projects";
-import { useMemo, useState } from "react";
+import type { Task } from "@t3tools/contracts";
+import { Link } from "@tanstack/react-router";
+import { useMemo } from "react";
 
-import { isCommandPaletteOpen } from "../../commandPaletteBus";
-import { openTaskQuickAdd } from "../tasks/QuickAddDialog";
-import { useTasksKeyboard } from "../tasks/useTasksKeyboard";
-import { useProjects, useThreadShells } from "../../state/entities";
+import { cn } from "../../lib/utils";
 import { useTaskToday, useTasks } from "../../state/tasks";
-import { useHandToAssistant } from "../tasks/handToAssistant";
-import { useExpandedTask } from "../tasks/TaskList";
-import { TaskBulkBar } from "../tasks/TaskBulkBar";
-import { TaskRow, type TaskRowContext } from "../tasks/TaskRow";
-import { useTaskActions } from "../tasks/useTaskActions";
-import { useTaskSelection } from "../tasks/useTaskSelection";
+import { TaskCheckbox, useTaskCompletion } from "../tasks/TaskRow";
+import { useTaskActions, type TaskActions } from "../tasks/useTaskActions";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { railTodayTasks } from "./assistantRailTasks.logic";
 
-// Fork-owned. Today's tasks in the Assistant rail, on the Tasks view's own
-// row: check off, click to select and double-click to open the full detail,
-// and Move (Today, a date, week, month, year, backlog) on hover. No drag here: the rail lists overdue
-// first, which is not the user's order, so a reorder would read wrong.
+function TodayTask(props: { task: Task; setCompleted: TaskActions["setCompleted"] }) {
+  const { task, setCompleted } = props;
+  const { completed, completing, toggleCompleted } = useTaskCompletion(task, setCompleted);
+  return (
+    <li data-task-id={task.id} className="flex min-w-0 items-center gap-3 px-2.5 py-[9px]">
+      <TaskCheckbox
+        checked={completed}
+        completing={completing}
+        label={`Complete ${task.title}`}
+        onToggle={toggleCompleted}
+      />
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Link
+              to="/tasks/$view"
+              params={{ view: "today" }}
+              search={{ expand: task.id }}
+              className={cn(
+                "min-w-0 truncate rounded-sm text-[15px] leading-[22px] outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring",
+                completed && "text-(--text-3) line-through",
+                completing && "opacity-50",
+              )}
+            >
+              {task.title}
+            </Link>
+          }
+        />
+        <TooltipPopup className="max-w-80">{task.title}</TooltipPopup>
+      </Tooltip>
+    </li>
+  );
+}
 
 export function AssistantTodayTasks(props: { readonly onOpenTasks: () => void }) {
   const today = useTaskToday();
   const { environmentId, tasks } = useTasks();
-  const projects = useProjects();
-  const threads = useThreadShells() as ReadonlyArray<TaskLifecycleThread>;
-  const actions = useTaskActions(environmentId);
-  const handToAssistant = useHandToAssistant();
-  const { expandedId, toggle } = useExpandedTask();
+  const { setCompleted } = useTaskActions(environmentId);
   const { shown, more, total } = useMemo(() => railTodayTasks(tasks, today), [tasks, today]);
-  const shownIds = useMemo(() => shown.map((task) => task.id as string), [shown]);
-  const selection = useTaskSelection(shownIds);
-  const [hoveredId, setHoveredId] = useState<string | null>(null);
-  const [moveRequest, setMoveRequest] = useState<{ id: string; sequence: number } | null>(null);
-  const [bulkMoveRequest, setBulkMoveRequest] = useState(0);
-  const selectedTasks = shown.filter((task) => selection.selectedIds.has(task.id));
-  useTasksKeyboard({
-    expandedId,
-    selectedIds: selectedTasks.map((task) => task.id),
-    hoveredId,
-    orderedIds: shownIds,
-    isBlocked: () =>
-      isCommandPaletteOpen() ||
-      (selection.selectedCount === 0 && hoveredId === null && expandedId === null),
-    onExpand: toggle,
-    onClear: selection.clear,
-    onDelete: (ids) => {
-      for (const task of shown) if (ids.includes(task.id)) void actions.delete(task);
-    },
-    onNew: openTaskQuickAdd,
-    onMove: (id) => setMoveRequest((current) => ({ id, sequence: (current?.sequence ?? 0) + 1 })),
-    onMoveSelection: () => setBulkMoveRequest((current) => current + 1),
-  });
-  const context: TaskRowContext = {
-    today,
-    actions,
-    projects,
-    onHandToAssistant: (task) => void handToAssistant(task),
-  };
-  const lifecycleProjects = projects as ReadonlyArray<TaskLifecycleProject>;
 
   return (
     <section aria-labelledby="assistant-rail-today" className="mt-3 flex flex-col gap-1.5">
@@ -89,68 +74,10 @@ export function AssistantTodayTasks(props: { readonly onOpenTasks: () => void })
             className="flex flex-col"
             data-testid="assistant-rail-tasks"
           >
-            {shown.map((task) => {
-              const expanded = expandedId === task.id;
-              return (
-                <li key={task.id} className="group/railtask relative list-none">
-                  <ul className="flex flex-col">
-                    <TaskRow
-                      moveRequest={moveRequest?.id === task.id ? moveRequest.sequence : 0}
-                      onHover={(hovered) => setHoveredId(hovered ? task.id : null)}
-                      task={task}
-                      state={taskAgentState(task, threads, lifecycleProjects)}
-                      expanded={expanded}
-                      onToggleExpanded={() => {
-                        setMoveRequest(null);
-                        toggle(task.id);
-                      }}
-                      context={context}
-                      draggable={false}
-                      reorderable={false}
-                      selected={selection.selectedIds.has(task.id)}
-                      onSelectClick={(event) => {
-                        // A plain click on a member of a batch keeps the batch, so a
-                        // double-click to open never discards it (as on the Tasks page).
-                        if (
-                          !event.metaKey &&
-                          !event.ctrlKey &&
-                          !event.shiftKey &&
-                          selection.selectedIds.size > 1 &&
-                          selection.selectedIds.has(task.id)
-                        )
-                          return;
-                        selection.handleRowClick(task.id, event);
-                      }}
-                    />
-                  </ul>
-                </li>
-              );
-            })}
+            {shown.map((task) => (
+              <TodayTask key={task.id} task={task} setCompleted={setCompleted} />
+            ))}
           </ul>
-          {selectedTasks.length > 0 ? (
-            <TaskBulkBar
-              className="sticky inset-x-auto bottom-2 px-0 pt-1"
-              hideEscHint
-              count={selectedTasks.length}
-              moveProps={{
-                home: selectedTasks[0]!.home,
-                today,
-                openRequest: bulkMoveRequest,
-                onMove: (target) => {
-                  for (const task of selectedTasks)
-                    void actions.move(task, homeForMove(target, task.home, today));
-                },
-                onPickDate: (date) => {
-                  for (const task of selectedTasks)
-                    void actions.move(task, homeForMove({ kind: "date", date }, task.home, today));
-                },
-              }}
-              onDelete={() => {
-                for (const task of selectedTasks) void actions.delete(task);
-              }}
-              onClear={selection.clear}
-            />
-          ) : null}
           {more > 0 ? (
             <button
               type="button"

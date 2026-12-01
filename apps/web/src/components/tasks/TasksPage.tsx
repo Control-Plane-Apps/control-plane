@@ -275,7 +275,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
   const sync = taskSyncIndicator(useTaskSync().status);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const quickAddShortcut = shortcutLabelForCommand(keybindings, "tasks.quickAdd");
-  const { expandedId, toggle } = useExpandedTask();
+  const { expandedId, toggle, open: openTask } = useExpandedTask();
   const [showCompleted, setShowCompleted] = useState(true);
   // A link that names an excluded Project (the Assistant, an archived Project)
   // falls back to All projects, in the filter and in the URL.
@@ -393,14 +393,14 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
     return () => window.removeEventListener("keydown", onKeyDown, { capture: true });
   }, [keybindings, navigate, projectFilter]);
 
-  // Opened from a chat's proposal block: scroll to those rows and light them
-  // up briefly, then drop the param so a reload does not replay it.
-  const highlight = search.highlight;
+  // A proposal block highlights its rows. An Assistant card link also opens task details.
+  const { highlight, expand } = search;
   const mainRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const ids = decodeTaskHighlight(highlight);
+    const ids = expand ? [expand] : decodeTaskHighlight(highlight);
     const root = mainRef.current;
     if (ids.length === 0 || root === null) return;
+    if (expand) openTask(expand);
     const rows = ids.flatMap((id) => [
       ...root.querySelectorAll<HTMLElement>(`[data-task-id="${CSS.escape(id)}"]`),
     ]);
@@ -420,7 +420,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
       for (const row of rows) delete row.dataset.highlighted;
     };
     // Runs once per highlight request, not on every search change.
-  }, [highlight, view]);
+  }, [expand, highlight, openTask, view]);
 
   const shortcutFor = (index: number) => {
     const command = taskRangeCommandForIndex(index);

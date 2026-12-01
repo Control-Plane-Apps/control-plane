@@ -29,6 +29,7 @@ export function useExpandedTask() {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   return {
     expandedId,
+    open: setExpandedId,
     toggle: (id: string) => setExpandedId((current) => (current === id ? null : id)),
   };
 }

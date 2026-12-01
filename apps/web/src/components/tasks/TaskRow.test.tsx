@@ -4,7 +4,29 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({ mobile: false }));
 vi.mock("../../hooks/useMediaQuery", () => ({ useIsMobile: () => state.mobile }));
-vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
+vi.mock("@tanstack/react-router", () => ({
+  useNavigate: () => vi.fn(),
+  Link: (props: { className: string; children: ReactNode }) => (
+    <a className={props.className}>{props.children}</a>
+  ),
+}));
+const cardFixture = vi.hoisted(() => ({
+  task: {
+    id: "weekly-review",
+    status: "todo",
+    title: "Review the weekly release checklist with each project coordinator",
+    recurrence: { frequency: "weekly", interval: 1 },
+    home: { kind: "date", date: "2026-11-15" },
+  },
+  setCompleted: vi.fn(),
+}));
+vi.mock("../../state/tasks", () => ({
+  useTaskToday: () => "2026-11-16",
+  useTasks: () => ({ environmentId: "env", tasks: [cardFixture.task] }),
+}));
+vi.mock("./useTaskActions", () => ({
+  useTaskActions: () => ({ setCompleted: cardFixture.setCompleted }),
+}));
 vi.mock("@dnd-kit/sortable", () => ({
   useSortable: () => ({ setNodeRef: vi.fn(), setActivatorNodeRef: vi.fn() }),
 }));
@@ -26,7 +48,10 @@ vi.mock("../ui/tooltip", () => ({
   TooltipTrigger: (props: { render: ReactElement }) => props.render,
   TooltipPopup: () => null,
 }));
-const { TaskRow } = await import("./TaskRow");
+const { TaskRow, CHECK_OFF_DELAY_MS } = await import("./TaskRow");
+const { AssistantTodayTasks } = await import("../assistant/AssistantTodayTasks");
+const { Link } = await import("@tanstack/react-router");
+const { TaskMoveMenu, TaskRepeatMenu } = await import("./TaskMenus");
 const { TooltipPopup, TooltipTrigger } = await import("../ui/tooltip");
 type Props = ComponentProps<typeof TaskRow>;
 const listeners = new Map<string, (event: unknown) => void>();
@@ -108,6 +133,39 @@ describe("TaskRow desktop interactions", () => {
     expect(root.findByType(TooltipTrigger).parent!.parent!.props.className).toContain("flex-wrap");
     expect(button.props["data-task-title"]).toBe(true);
   });
+  it("keeps overdue recurrence out of the Assistant summary and checks off through the shared delay", async () => {
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        renderer = create(<AssistantTodayTasks onOpenTasks={vi.fn()} />);
+      });
+      const root = renderer!.root;
+      const link = root.findByType(Link);
+      expect(link.props.search).toEqual({ expand: cardFixture.task.id });
+      expect(link.props.className).toContain("truncate");
+      expect(root.findByType(TooltipPopup).props.children).toBe(cardFixture.task.title);
+      const markup = JSON.stringify(renderer!.toJSON());
+      expect(markup).not.toMatch(/Weekly|Yesterday/);
+      await act(async () =>
+        root.findByProps({ role: "checkbox" }).props.onClick({ stopPropagation: vi.fn() }),
+      );
+      expect(root.findByProps({ role: "checkbox" }).props["aria-checked"]).toBe(true);
+      expect(cardFixture.setCompleted).not.toHaveBeenCalled();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CHECK_OFF_DELAY_MS);
+      });
+      expect(cardFixture.setCompleted).toHaveBeenCalledExactlyOnceWith(cardFixture.task, true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the due date and recurrence of the same task in its expanded details", async () => {
+    const { root } = await mount(true, { task: cardFixture.task });
+    expect(root.findByType(TaskMoveMenu).props.children).toContain("Yesterday");
+    expect(root.findByType(TaskRepeatMenu).props.children).toContain("Weekly");
+  });
+
   it("pads a neutral selected surface inside the row", async () => {
     const { root } = await mount(false, { selected: true });
     const row = root.findByType("li");

@@ -73,6 +73,26 @@ function chipClass(active = false) {
  */
 export const CHECK_OFF_DELAY_MS = 350;
 
+export function useTaskCompletion(task: Task, setCompleted: TaskActions["setCompleted"]) {
+  // Lucive's check-off beat (see CHECK_OFF_DELAY_MS): the write fires after
+  // the delay even if the row unmounts, and clicks during it are ignored.
+  const [completing, setCompleting] = useState(false);
+  const completed = task.status === "completed" || completing;
+  const toggleCompleted = () => {
+    if (completing) return;
+    if (task.status === "completed") {
+      void setCompleted(task, false);
+      return;
+    }
+    setCompleting(true);
+    setTimeout(() => {
+      void setCompleted(task, true);
+      setCompleting(false);
+    }, CHECK_OFF_DELAY_MS);
+  };
+  return { completed, completing, toggleCompleted };
+}
+
 /** Shared by the task row and its drag preview. */
 export function TaskCheckbox(props: {
   readonly checked: boolean;
@@ -250,22 +270,10 @@ export function TaskRow(props: {
     },
     transition: reducedMotion ? null : TASK_DRAG_TRANSITION,
   });
-  // Lucive's check-off beat (see CHECK_OFF_DELAY_MS): the write fires after
-  // the delay even if the row unmounts, and clicks during it are ignored.
-  const [completing, setCompleting] = useState(false);
-  const completed = task.status === "completed" || completing;
-  const toggleCompleted = () => {
-    if (completing) return;
-    if (task.status === "completed") {
-      void context.actions.setCompleted(task, false);
-      return;
-    }
-    setCompleting(true);
-    setTimeout(() => {
-      void context.actions.setCompleted(task, true);
-      setCompleting(false);
-    }, CHECK_OFF_DELAY_MS);
-  };
+  const { completed, completing, toggleCompleted } = useTaskCompletion(
+    task,
+    context.actions.setCompleted,
+  );
   const overdue = isTaskOverdue(task, context.today);
   const meta = rowMeta(task, context.today, props.hidePeriod === true);
   const agentActive = state.kind === "agent-working" || state.kind === "handed-off";
