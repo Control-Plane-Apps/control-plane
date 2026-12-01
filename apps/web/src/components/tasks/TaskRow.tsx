@@ -99,6 +99,10 @@ export function useTaskCompletion(task: Task, setCompleted: TaskActions["setComp
 }
 
 /** Shared by the task row and its drag preview. */
+export function TaskGripIcon() {
+  return <GripVerticalIcon aria-hidden className="size-[14px]" strokeWidth={1.5} />;
+}
+
 export function TaskCheckbox(props: {
   readonly checked: boolean;
   readonly label: string;
@@ -356,7 +360,7 @@ export function TaskRow(props: {
                 )}
                 onClick={(event) => event.stopPropagation()}
               >
-                <GripVerticalIcon aria-hidden className="size-[14px]" strokeWidth={1.5} />
+                <TaskGripIcon />
               </button>
             ) : null}
             {!expanded ? (

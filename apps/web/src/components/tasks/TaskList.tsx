@@ -22,7 +22,7 @@ import {
   settleTaskOrderOverride,
   type TaskOrderOverride,
 } from "./taskDrag.logic";
-import { TaskCheckbox, TaskRow, type TaskRowContext } from "./TaskRow";
+import { TaskGripIcon, TaskCheckbox, TaskRow, type TaskRowContext } from "./TaskRow";
 
 /** Lists hold one expanded row at a time across the page. */
 export function useExpandedTask() {
@@ -124,7 +124,12 @@ export function TaskList(props: {
 export function TaskDragPreview(props: { readonly task: Task }) {
   return (
     <div className="flex min-w-0 cursor-grabbing items-center gap-3 rounded-[10px] bg-(--surface-2) px-2.5 py-[9px] shadow-(--shadow-pop)">
-      <TaskCheckbox checked={false} label={props.task.title} onToggle={() => {}} disabled />
+      <div className="flex shrink-0 items-center gap-1">
+        <span className="inline-flex size-4.5 items-center justify-center text-(--text-3)">
+          <TaskGripIcon />
+        </span>
+        <TaskCheckbox checked={false} label={props.task.title} onToggle={() => {}} disabled />
+      </div>
       <span className="min-w-0 truncate text-[0.9375rem] leading-[1.375rem]">
         {props.task.title}
       </span>
