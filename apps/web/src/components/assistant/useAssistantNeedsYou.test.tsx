@@ -79,7 +79,9 @@ vi.mock("~/state/environments", () => ({
 vi.mock("~/state/entities", () => ({
   useProjects: () => source.projects,
   useThreadShell: () => null,
+  useThreadShells: () => [],
 }));
+vi.mock("~/state/tasks", () => ({ useTasks: () => ({ environmentId: null, tasks: [] }) }));
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
 vi.mock("../assistants/useAssistantActions", () => ({ useAssistantProjectMenu: () => vi.fn() }));
 vi.mock("../ProjectFavicon", () => ({ ProjectFavicon: () => null }));
