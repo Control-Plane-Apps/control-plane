@@ -13,11 +13,12 @@ import {
   type StatusStall,
   type ThreadId,
 } from "@t3tools/contracts";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Pressable, ScrollView, View, type ScrollViewProps } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
+import { ControlPill } from "../../components/ControlPill";
 import { ThemedSwitch } from "../../components/ThemedSwitch";
 import { cn } from "../../lib/cn";
 import { scopedThreadKey } from "../../lib/scopedEntities";
@@ -25,16 +26,9 @@ import { useServerConfigs, useThreadShells } from "../../state/entities";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useThreadOutboxMessages } from "../../state/use-thread-outbox";
+import { ShimmeringWorkContent } from "../threads/thread-work-log";
 import { useMobileTasks } from "../tasks/useMobileTasks";
-import {
-  RowSeparator,
-  SectionLabel,
-  TaskCard,
-  symbol,
-  UndoBanner,
-  useTaskPalette,
-  useUndoNotice,
-} from "../tasks/taskUi";
+import { RowSeparator, symbol, UndoBanner, useTaskPalette, useUndoNotice } from "../tasks/taskUi";
 import {
   ASK_FOR_UPDATE_PROMPT,
   STATUS_GROUP_LABEL,
@@ -42,9 +36,9 @@ import {
   describeDecisionDeadline,
   describeLiveAgent,
   formatDeadlineShort,
-  formatElapsed,
   formatStatusAge,
   groupProjectStatuses,
+  holdReplyText,
   isStatusStale,
   isRecommendationPending,
   recommendationButtonLabel,
@@ -80,11 +74,11 @@ export interface ProjectStatusPanelProps {
   readonly onOpenThread: (threadId: ThreadId) => void;
   readonly contentInsetAdjustmentBehavior?: ScrollViewProps["contentInsetAdjustmentBehavior"];
   readonly header?: ReactNode;
+  readonly sectionAction?: ReactNode;
 }
 
 export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
   const { project } = props;
-  const palette = useTaskPalette();
   const now = useMinuteNow();
   const statuses = project.assistant?.statuses ?? [];
   const hiddenCount = statuses.filter((status) => status.dismissedAt !== undefined).length;
@@ -140,16 +134,24 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
     Alert.alert(title, error instanceof Error ? error.message : fallback);
   };
 
-  const goWithRecommendation = async (status: ProjectStatus) => {
+  const inFlight = useRef(new Set<string>());
+  const answerDecision = async (status: ProjectStatus, choice: "recommendation" | "hold") => {
     const decision = status.decision;
-    if (decision === undefined || coordinatorThreadId === null) return;
+    if (decision === undefined || decision.answeredAt !== undefined || coordinatorThreadId === null)
+      return;
     const key = recommendationKey(status, decision);
+    if (inFlight.current.has(key) || isRecommendationPending({ status, queuedTexts, sentKeys }))
+      return;
+    inFlight.current.add(key);
     setSentKeys((current) => new Set(current).add(key));
     try {
       await sendThreadMessage({
         environmentId: project.environmentId,
         threadId: coordinatorThreadId,
-        text: recommendationReplyText(status, decision),
+        text:
+          choice === "hold"
+            ? holdReplyText(status, decision)
+            : recommendationReplyText(status, decision),
       });
     } catch {
       setSentKeys((current) => {
@@ -158,6 +160,8 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
         return next;
       });
       Alert.alert(`Could not answer ${status.title}`, "Try again in a moment.");
+    } finally {
+      inFlight.current.delete(key);
     }
   };
 
@@ -217,6 +221,9 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
         contentContainerStyle={{ paddingBottom: 96 }}
       >
         {props.header}
+        {groups.length === 0 && props.sectionAction ? (
+          <View className="items-end px-5 pt-[18px]">{props.sectionAction}</View>
+        ) : null}
         {groups.length === 0 ? (
           <View className="items-center gap-2.5 px-6" style={{ paddingTop: 200 }}>
             <SymbolView
@@ -237,30 +244,21 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
             )}
           </View>
         ) : (
-          groups.map(({ group, statuses: members }) => (
+          groups.map(({ group, statuses: members }, groupIndex) => (
             <View key={group}>
-              <SectionLabel
-                tone={group === "needs-you" ? "warning" : "muted"}
-                trailing={
-                  <Text
-                    className="text-[13px] tabular-nums"
-                    style={{ color: group === "needs-you" ? palette.warningText : undefined }}
-                  >
-                    <Text
-                      className={group === "needs-you" ? undefined : "text-foreground-tertiary"}
-                      style={group === "needs-you" ? { opacity: 0.85 } : undefined}
-                    >
-                      {members.length}
-                    </Text>
-                  </Text>
-                }
-              >
-                {STATUS_GROUP_LABEL[group]}
-              </SectionLabel>
-              <TaskCard>
+              <View className="flex-row items-center gap-1.5 px-5 pb-2 pt-[18px]">
+                <Text accessibilityRole="header" className="text-[13px] font-t3-semibold">
+                  {STATUS_GROUP_LABEL[group]}
+                </Text>
+                <Text className="flex-1 text-[13px] font-t3-medium tabular-nums text-foreground-tertiary">
+                  {members.length}
+                </Text>
+                {groupIndex === 0 ? props.sectionAction : null}
+              </View>
+              <View className="mx-4 overflow-hidden rounded-[18px] border border-border bg-card">
                 {members.map((status, index) => (
                   <View key={status.id}>
-                    {index > 0 ? <RowSeparator inset={16} /> : null}
+                    {index > 0 ? <RowSeparator inset={0} /> : null}
                     <StatusRow
                       status={status}
                       group={group}
@@ -276,7 +274,7 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
                         const live = describeLiveAgent(threadsById.get(threadId) ?? null);
                         return live === null ? [] : [{ threadId, ...live }];
                       })}
-                      onGoWithRecommendation={() => void goWithRecommendation(status)}
+                      onAnswer={(choice) => void answerDecision(status, choice)}
                       onReply={(withQuestion) =>
                         props.onReply(statusReplyTagFor(status, withQuestion))
                       }
@@ -289,7 +287,7 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
                     />
                   </View>
                 ))}
-              </TaskCard>
+              </View>
             </View>
           ))
         )}
@@ -297,19 +295,6 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
       <UndoBanner notice={undo.notice} onDismiss={undo.dismiss} />
     </View>
   );
-}
-
-function dotColor(group: StatusGroup, palette: ReturnType<typeof useTaskPalette>): string {
-  switch (group) {
-    case "needs-you":
-      return palette.needsYou;
-    case "in-progress":
-      return palette.working;
-    case "queued":
-      return palette.queued;
-    case "done":
-      return palette.done;
-  }
 }
 
 function StatusRow(props: {
@@ -328,7 +313,7 @@ function StatusRow(props: {
     readonly label: string;
     readonly tone: "working" | "attention" | "idle";
   }>;
-  readonly onGoWithRecommendation: () => void;
+  readonly onAnswer: (choice: "recommendation" | "hold") => void;
   readonly onReply: (withQuestion: boolean) => void;
   readonly onAskForUpdate: () => void;
   readonly onSetAutoAccept: (enabled: boolean) => void;
@@ -340,7 +325,6 @@ function StatusRow(props: {
   // Stale only means something for work still expected to move.
   const stale =
     (group === "needs-you" || group === "in-progress") && isStatusStale(status.updatedAt, now);
-  const age = formatElapsed(status.updatedAt, now);
   const decision = status.decision;
   const placement = statusReplyPlacement(status, group);
   const asking = placement === "question" && decision !== undefined;
@@ -351,7 +335,7 @@ function StatusRow(props: {
     tone === "working" ? palette.working : tone === "attention" ? palette.needsYou : palette.queued;
 
   return (
-    <View className="pb-1">
+    <View>
       <View className="flex-row items-start">
         <Pressable
           accessibilityRole="button"
@@ -359,86 +343,70 @@ function StatusRow(props: {
           accessibilityHint={expanded ? "Collapses the details" : "Shows the details"}
           accessibilityState={{ expanded }}
           onPress={props.onToggle}
-          className="min-h-11 flex-1 py-2.5 pl-4 pr-2"
+          className={cn(
+            "min-h-11 flex-1 justify-center px-4",
+            asking ? "pt-4" : group === "needs-you" ? "py-3" : "py-[11px]",
+          )}
           style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
         >
-          <View className="flex-row items-center gap-2.5">
-            {stall !== null ? (
-              <View
-                className="bg-danger-foreground"
-                style={{ width: 7, height: 7, borderRadius: 3.5 }}
+          <View className="flex-row items-center gap-2">
+            {status.state === "working" && stall === null && !expanded ? (
+              <ShimmeringWorkContent
+                icon="clock"
+                showIcon={false}
+                iconSubtleColor={palette.mutedForeground}
+                label={status.title}
+                textClassName="text-[16px] leading-[22px] font-t3-medium"
               />
             ) : (
-              <View
-                style={{
-                  width: 7,
-                  height: 7,
-                  borderRadius: 3.5,
-                  backgroundColor: dotColor(group, palette),
-                }}
-              />
+              <Text
+                className={cn(
+                  "flex-1 text-[16px] leading-[22px]",
+                  asking
+                    ? "font-t3-semibold"
+                    : group === "queued"
+                      ? "text-foreground-secondary"
+                      : "font-t3-medium",
+                )}
+              >
+                {status.title}
+              </Text>
             )}
-            <Text
-              className="flex-1 text-[17px] font-t3-bold text-foreground"
-              numberOfLines={expanded ? undefined : 1}
-            >
-              {status.title}
-            </Text>
             {stall !== null ? (
               <View className="rounded-[5px] bg-danger px-1.5 py-px">
                 <Text className="text-[12px] font-t3-semibold text-danger-foreground">Stalled</Text>
               </View>
             ) : null}
-            {/* Freshness, subtle; a row not touched for a day reads as stale. */}
-            <Text
-              className={cn(
-                "text-[13px] tabular-nums",
-                stale ? "font-t3-medium" : "text-foreground-tertiary",
-              )}
-              style={stale ? { color: palette.warningText } : undefined}
-            >
-              {age === "just now" ? "now" : age}
-            </Text>
-            <SymbolView
-              name={symbol(
-                expanded ? "chevron.down" : "chevron.right",
-                expanded ? "keyboard_arrow_down" : "keyboard_arrow_up",
-              )}
-              size={13}
-              tintColorClassName="accent-icon-muted"
-              type="monochrome"
-              weight="semibold"
-            />
           </View>
-          <Text
-            className="pl-[17px] pt-0.5 text-[15px] text-foreground-muted"
-            numberOfLines={expanded ? undefined : 1}
-          >
-            {status.summary}
-          </Text>
+          {expanded || (group === "needs-you" && !asking) || stall !== null ? (
+            <Text className="pt-0.5 text-[14px] leading-[19px] text-foreground-tertiary">
+              {status.summary}
+            </Text>
+          ) : null}
           {stall !== null ? (
             <Text
-              className="pl-[17px] pt-0.5 text-[13px] text-danger-foreground"
+              className="pt-0.5 text-[13px] text-danger-foreground"
               numberOfLines={expanded ? undefined : 1}
             >
               {stall.reason}. The coordinator was asked to update it.
             </Text>
           ) : null}
-          {props.linkedTasks.map((title) => (
-            <View key={title} className="flex-row items-center gap-1.5 pl-[17px] pt-1">
-              <SymbolView
-                name={symbol("checklist")}
-                size={11}
-                tintColorClassName="accent-icon-muted"
-                type="monochrome"
-              />
-              <Text className="text-[13px] text-foreground-muted" numberOfLines={1}>
-                {title}
-              </Text>
-            </View>
-          ))}
+          {expanded &&
+            props.linkedTasks.map((title) => (
+              <View key={title} className="flex-row items-center gap-1.5 pt-1">
+                <SymbolView
+                  name={symbol("checklist")}
+                  size={11}
+                  tintColorClassName="accent-icon-muted"
+                  type="monochrome"
+                />
+                <Text className="text-[13px] text-foreground-muted" numberOfLines={1}>
+                  {title}
+                </Text>
+              </View>
+            ))}
         </Pressable>
-        {headerReply || group === "done" ? (
+        {expanded && (headerReply || group === "done") ? (
           <View className="flex-row items-center pr-1 pt-0.5">
             {headerReply ? (
               <IconButton
@@ -460,7 +428,7 @@ function StatusRow(props: {
       </View>
 
       {expanded ? (
-        <View className="gap-2 pb-2 pl-[33px] pr-4">
+        <View className="gap-2 px-4 pb-3 pt-1">
           {status.detail !== undefined ? (
             <Text className="text-[15px] text-foreground-muted">{status.detail}</Text>
           ) : null}
@@ -497,8 +465,13 @@ function StatusRow(props: {
               </Text>
             </Pressable>
           ))}
-          <Text className="text-[14px] text-foreground-muted">
-            · updated {formatStatusAge(status.updatedAt, now)}
+          <Text
+            className={cn(
+              "text-[14px]",
+              stale ? "text-warning-foreground" : "text-foreground-muted",
+            )}
+          >
+            Updated {formatStatusAge(status.updatedAt, now)}
             {deadline !== null ? (
               <Text
                 style={{
@@ -533,37 +506,46 @@ function StatusRow(props: {
       ) : null}
 
       {asking ? (
-        <View className="gap-2 pb-2 pl-[33px] pr-4 pt-1">
+        <View className="gap-2.5 px-4 pb-4 pt-2.5">
           <Text
-            className="text-[17px] text-foreground"
+            className="text-[15px] leading-[22px] text-foreground-secondary"
             numberOfLines={
               !expanded && decision.question.length > PROJECT_STATUS_QUESTION_MAX ? 2 : undefined
             }
           >
             {decision.question}
           </Text>
-          <View className="flex-row flex-wrap items-center gap-2">
-            {/* An action for an open question: no check mark, no past tense. */}
-            <PillButton
-              label={props.sending ? "Sending..." : recommendationButtonLabel(decision)}
-              tone="primary"
+          <View className="flex-row flex-wrap items-center gap-1.5">
+            <ControlPill
+              label={
+                props.sending
+                  ? "Sending..."
+                  : (decision.answer ?? recommendationButtonLabel(decision))
+              }
+              variant="primary"
+              className="max-w-full"
               disabled={props.sending}
               accessibilityLabel={`${recommendationButtonLabel(decision)}, the recommended answer to ${status.title}`}
-              onPress={props.onGoWithRecommendation}
+              onPress={() => props.onAnswer("recommendation")}
             />
-            <PillButton
+            <ControlPill
+              label="Hold"
+              variant="pill"
+              disabled={props.sending}
+              accessibilityLabel={`Hold the recommendation for ${status.title}`}
+              onPress={() => props.onAnswer("hold")}
+            />
+            <ControlPill
               label="Reply"
-              tone="secondary"
+              variant="pill"
+              className="border-0"
               accessibilityLabel={`Reply to ${status.title}`}
               onPress={() => props.onReply(true)}
             />
-            <Text className="text-[13px] text-foreground-muted">
-              Recommended · not answered yet
-            </Text>
           </View>
         </View>
       ) : answered !== undefined ? (
-        <View className="gap-2 pb-2 pl-[33px] pr-4 pt-1">
+        <View className="gap-2 px-4 pb-3 pt-1">
           <Text className="text-[17px] text-foreground-muted">{answered.question}</Text>
           <View className="flex-row flex-wrap items-center gap-2">
             <Text className={cn("flex-1 text-[14px] text-foreground-muted")}>

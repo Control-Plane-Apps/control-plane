@@ -10,6 +10,7 @@ import {
   requiresDefaultBranchConfirmation,
   resolveQuickAction,
 } from "@t3tools/client-runtime/state/vcs";
+import type { NativeStackHeaderItemMenu } from "@react-navigation/native-stack";
 import { useNavigation } from "@react-navigation/native";
 import { NativeHeaderToolbar } from "../../native/StackHeader";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
@@ -68,6 +69,7 @@ function compactMenuStatus(gitStatus: VcsStatusResult | null): string {
 type HeaderItem = Record<string, unknown>;
 type HeaderItems = HeaderItem[];
 type ThreadGitHeaderActionItems = {
+  readonly openReview: () => void;
   readonly terminal: HeaderItem;
   readonly files: HeaderItem;
   readonly git: HeaderItem;
@@ -256,6 +258,7 @@ function useThreadGitHeaderActionItems(props: ThreadGitControlsProps): ThreadGit
 
   return useMemo(
     () => ({
+      openReview: model.openReview,
       terminal: {
         accessibilityLabel: "Open terminal",
         disabled: !props.canOpenTerminal,
@@ -403,7 +406,10 @@ function headerMenuItems(item: HeaderItem): unknown[] {
   return [];
 }
 
-export function useThreadGitRightHeaderItems(props: ThreadGitControlsProps): HeaderItems {
+export function useThreadGitRightHeaderItems(
+  props: ThreadGitControlsProps,
+  projectItems: NativeStackHeaderItemMenu["menu"]["items"] | null,
+): HeaderItems {
   const actionItems = useThreadGitHeaderActionItems(props);
   const showGitControls = props.showGitControls ?? true;
   return useMemo(
@@ -422,11 +428,41 @@ export function useThreadGitRightHeaderItems(props: ThreadGitControlsProps): Hea
               onPress: actionItems.files.onPress as (() => void) | undefined,
               type: "action" as const,
             },
-            {
-              items: headerMenuItems(actionItems.terminal),
-              label: "Terminal",
-              type: "submenu" as const,
-            },
+            ...(projectItems !== null
+              ? [
+                  {
+                    type: "action",
+                    label: "Diff",
+                    icon: { name: "plus.forwardslash.minus", type: "sfSymbol" },
+                    disabled: !props.canOpenFiles,
+                    onPress: actionItems.openReview,
+                  },
+                ]
+              : []),
+            props.canOpenTerminal
+              ? {
+                  items: headerMenuItems(actionItems.terminal),
+                  icon: { name: "terminal", type: "sfSymbol" },
+                  label: "Terminal",
+                  type: "submenu" as const,
+                }
+              : {
+                  type: "action",
+                  label: "Terminal",
+                  icon: { name: "terminal", type: "sfSymbol" },
+                  disabled: true,
+                  onPress: props.onOpenNewTerminal,
+                },
+            ...(projectItems ?? []),
+            ...(projectItems !== null && props.auxiliaryPaneControl
+              ? [
+                  {
+                    type: "action",
+                    label: props.auxiliaryPaneControl.accessibilityLabel,
+                    onPress: props.auxiliaryPaneControl.onPress,
+                  },
+                ]
+              : []),
             ...(showGitControls
               ? [
                   {
@@ -442,7 +478,15 @@ export function useThreadGitRightHeaderItems(props: ThreadGitControlsProps): Hea
         type: "menu",
       }),
     ],
-    [actionItems, props.canOpenFiles, showGitControls],
+    [
+      actionItems,
+      props.canOpenFiles,
+      props.canOpenTerminal,
+      props.onOpenNewTerminal,
+      props.auxiliaryPaneControl,
+      projectItems,
+      showGitControls,
+    ],
   );
 }
 

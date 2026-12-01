@@ -14,8 +14,7 @@ export const STATUS_REFRESH_LABEL = "Ask for a status refresh";
 
 export function StatusRefreshButton(props: {
   readonly refresh: StatusRefresh;
-  /** `filled` matches the phone's round Close button; `plain` the iPad pane's. */
-  readonly variant: "filled" | "plain";
+  readonly variant: "plain" | "section";
 }) {
   const { asked, blockedReason, request } = props.refresh;
   const inert = asked || blockedReason !== null;
@@ -30,9 +29,10 @@ export function StatusRefreshButton(props: {
       onPress={() => {
         if (!inert) request();
       }}
+      hitSlop={props.variant === "section" ? 7 : undefined}
       className={cn(
-        "size-11 items-center justify-center",
-        props.variant === "filled" && "rounded-full bg-subtle-strong",
+        "items-center justify-center",
+        props.variant === "section" ? "size-[30px]" : "size-11",
         blockedReason !== null && "opacity-40",
       )}
     >
@@ -42,9 +42,7 @@ export function StatusRefreshButton(props: {
         <SymbolView
           name="arrow.clockwise"
           size={15}
-          tintColorClassName={
-            props.variant === "filled" ? "accent-foreground" : "accent-icon-muted"
-          }
+          tintColorClassName="accent-icon-muted"
           type="monochrome"
           weight="semibold"
         />
@@ -56,7 +54,7 @@ export function StatusRefreshButton(props: {
 /** The icon wired to one Project's coordinator. */
 export function ProjectStatusRefreshButton(props: {
   readonly project: EnvironmentProject;
-  readonly variant: "filled" | "plain";
+  readonly variant: "plain" | "section";
 }) {
   const refresh = useStatusRefresh(props.project);
   return <StatusRefreshButton refresh={refresh} variant={props.variant} />;

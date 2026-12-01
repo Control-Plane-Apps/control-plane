@@ -813,7 +813,10 @@ function ThreadRouteContent(
     showGitControls,
   };
   const threadCenterHeaderItems = useThreadGitCenterHeaderItems(threadGitControlProps);
-  const compactRightHeaderItems = useThreadGitRightHeaderItems(threadGitControlProps);
+  const compactRightHeaderItems = useThreadGitRightHeaderItems(
+    threadGitControlProps,
+    assistantHeader.compactProjectItems,
+  );
   const splitLeftHeaderItems = useMemo<NativeHeaderItems>(
     () => [
       {
@@ -1209,6 +1212,7 @@ function ThreadRouteContent(
       {activeInspectorRenderer ? <InspectorPaneRoleActivation /> : null}
       <NativeStackScreenOptions
         optionsVersion={[
+          compactRightHeaderItems,
           threadGitControlProps.projectScripts,
           showGitControls,
           assistantHeader.iosItems,
@@ -1295,7 +1299,10 @@ function ThreadRouteContent(
       {/* Android surfaces the git/files/inspector actions in its in-flow
           header above, so the fallback action toolbar stays iOS-only. */}
       {renderThreadRouteBody(
-        Platform.OS !== "android" && !layout.usesSplitView && !usesNativeHeaderGlass,
+        Platform.OS !== "android" &&
+          !layout.usesSplitView &&
+          !usesNativeHeaderGlass &&
+          assistantHeader.compactProjectItems === null,
       )}
     </>
   );

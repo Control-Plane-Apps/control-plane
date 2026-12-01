@@ -2,7 +2,10 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { AgentMessageTimeline } from "@t3tools/client-runtime/state/assistant-thread-view";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { StackActions } from "@react-navigation/native";
-import type { NativeStackHeaderItem } from "@react-navigation/native-stack";
+import type {
+  NativeStackHeaderItem,
+  NativeStackHeaderItemMenu,
+} from "@react-navigation/native-stack";
 import {
   assistantThreadRole,
   isArchivedAssistant,
@@ -22,7 +25,11 @@ import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
 import { useTaskPalette } from "../tasks/taskUi";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
 import { resolveAssistantHeaderActions } from "./assistantThreadHeader";
-import { buildProjectMenuItems, type ProjectMenuAction } from "./projectMenus";
+import {
+  buildProjectMenuItems,
+  type ProjectMenuAction,
+  type ProjectMenuItem,
+} from "./projectMenus";
 import { runProjectMenuAction, useProjectActions } from "./useProjectActions";
 
 // Fork-owned. The thread screen's Project chrome: the header items of a
@@ -77,6 +84,7 @@ export function useAssistantThreadHeader(input: {
   readonly showGitControls: boolean;
   readonly subtitle: string | null;
   readonly iosItems: ReadonlyArray<NativeStackHeaderItem>;
+  readonly compactProjectItems: NativeStackHeaderItemMenu["menu"]["items"] | null;
   readonly androidActions: ReadonlyArray<AndroidHeaderAction>;
 } {
   const { project, thread, onProjectDeleted, onOpenStatus } = input;
@@ -105,7 +113,9 @@ export function useAssistantThreadHeader(input: {
   const items = useMemo(() => {
     const iosItems: NativeStackHeaderItem[] = [];
     const androidActions: AndroidHeaderAction[] = [];
-    if (project === null) return { iosItems, androidActions };
+    let compactProjectItems: NativeStackHeaderItemMenu["menu"]["items"] | null = null;
+    if (project === null) return { iosItems, androidActions, compactProjectItems };
+    const compactProject = projectMenu && !usesSplitView && project.assistant?.scope !== "global";
 
     // On phone the Status pill needs the bar's room: Memory and Schedules
     // move into the Project menu instead of taking their own buttons.
@@ -140,7 +150,8 @@ export function useAssistantThreadHeader(input: {
 
     if (memory) {
       const openMemory = () => projectActions.openProjectFile(project, "MEMORY.md");
-      if (foldIntoMenu) folded.push({ label: "Memory", icon: "book.closed", onPress: openMemory });
+      if (compactProject || foldIntoMenu)
+        folded.push({ label: "Memory", icon: "book.closed", onPress: openMemory });
       else
         iosItems.push(
           withNativeGlassHeaderItem({
@@ -161,7 +172,8 @@ export function useAssistantThreadHeader(input: {
 
     if (schedules) {
       const openSchedules = () => projectActions.openSchedules(project);
-      if (foldIntoMenu) folded.push({ label: "Schedules", icon: "clock", onPress: openSchedules });
+      if (compactProject || foldIntoMenu)
+        folded.push({ label: "Schedules", icon: "clock", onPress: openSchedules });
       else
         iosItems.push(
           withNativeGlassHeaderItem({
@@ -189,33 +201,45 @@ export function useAssistantThreadHeader(input: {
         });
       };
       const menu = buildProjectMenuItems({ surface: "header", archived });
-      iosItems.push(
-        withNativeGlassHeaderItem({
-          type: "menu",
-          label: "",
-          accessibilityLabel: "Project actions",
-          icon: sfSymbolIcon("folder.badge.gearshape"),
-          identifier: "thread-right-project",
-          menu: {
-            title: project.title,
-            items: [
-              ...folded.map((item) => ({
-                type: "action" as const,
-                label: item.label,
-                icon: sfSymbolIcon(item.icon),
-                onPress: item.onPress,
-              })),
-              ...menu.map((item) => ({
-                type: "action" as const,
-                label: item.title,
-                icon: sfSymbolIcon(item.icon),
-                ...(item.destructive ? { destructive: true } : {}),
-                onPress: () => run(item.id),
-              })),
-            ],
+      const fileActions = folded.map((item) => ({
+        type: "action" as const,
+        label: item.label,
+        icon: sfSymbolIcon(item.icon),
+        onPress: item.onPress,
+      }));
+      const projectAction = (item: ProjectMenuItem) => ({
+        type: "action" as const,
+        label: item.title,
+        icon: sfSymbolIcon(item.icon),
+        ...(item.destructive ? { destructive: true } : {}),
+        onPress: () => run(item.id),
+      });
+      if (compactProject) {
+        compactProjectItems = [
+          ...fileActions,
+          ...menu.filter((item) => item.id === "settings").map(projectAction),
+          {
+            type: "submenu",
+            label: "Manage project",
+            icon: sfSymbolIcon("ellipsis"),
+            items: menu.filter((item) => item.id !== "settings").map(projectAction),
           },
-        }),
-      );
+        ];
+      } else {
+        iosItems.push(
+          withNativeGlassHeaderItem({
+            type: "menu",
+            label: "",
+            accessibilityLabel: "Project actions",
+            icon: sfSymbolIcon("folder.badge.gearshape"),
+            identifier: "thread-right-project",
+            menu: {
+              title: project.title,
+              items: [...fileActions, ...menu.map(projectAction)],
+            },
+          }),
+        );
+      }
       for (const item of menu) {
         androidActions.push({
           accessibilityLabel: item.title,
@@ -242,7 +266,7 @@ export function useAssistantThreadHeader(input: {
       );
       androidActions.push({ accessibilityLabel: label, icon: "arrow.turn.left.up", onPress: open });
     }
-    return { iosItems, androidActions };
+    return { iosItems, androidActions, compactProjectItems };
   }, [
     archived,
     needsYou,
@@ -265,6 +289,7 @@ export function useAssistantThreadHeader(input: {
     // The coordinator's title is the Project name already.
     subtitle: role === "agent" && project !== null ? project.title : null,
     iosItems: items.iosItems,
+    compactProjectItems: items.compactProjectItems,
     androidActions: items.androidActions,
   };
 }

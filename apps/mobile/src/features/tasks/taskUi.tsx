@@ -77,10 +77,8 @@ export function useTaskPalette(): TaskPalette {
   const tertiary = colorOf(useResolveClassNames("text-foreground-tertiary"), "color");
   const muted = colorOf(useResolveClassNames("text-foreground-muted"), "color");
   const secondaryText = colorOf(useResolveClassNames("text-foreground-secondary"), "color");
-  // Chip fill matches desktop's bg-accent (#efe9e0 in light). bg-secondary is
-  // the same color as bg-card in light, so chips on a task card read as text.
   const chip = colorOf(useResolveClassNames("bg-subtle-strong"), "backgroundColor");
-  const iconMuted = colorOf(useResolveClassNames("text-icon-muted"), "color");
+  const checkboxBorder = colorOf(useResolveClassNames("border-input-border"), "borderColor");
   const shadow = colorOf(useResolveClassNames("bg-primary-shadow"), "backgroundColor");
   const card = colorOf(useResolveClassNames("bg-card"), "backgroundColor");
   const ink = colorOf(useResolveClassNames("bg-foreground"), "backgroundColor");
@@ -102,7 +100,7 @@ export function useTaskPalette(): TaskPalette {
     swipeSelect: chip,
     swipeMove: secondaryText,
     swipeSchedule: info,
-    checkboxBorder: iconMuted,
+    checkboxBorder,
     shadow,
     card,
     mutedForeground: muted,
@@ -137,7 +135,7 @@ export function TaskCheckbox(props: {
         style={{
           width: 22,
           height: 22,
-          borderRadius: round ? 11 : 7,
+          borderRadius: round ? 11 : 6,
           borderWidth: props.checked ? 0 : 1.5,
           borderStyle: props.proposed ? "dashed" : "solid",
           borderColor: props.proposed ? palette.dashed : palette.checkboxBorder,
@@ -160,7 +158,6 @@ export function TaskCheckbox(props: {
   );
 }
 
-/** A rounded chip: dashed when it offers to set something, filled when set. */
 export function TaskChip(props: {
   readonly label: string;
   readonly icon?: AppSymbolName;
@@ -171,27 +168,15 @@ export function TaskChip(props: {
   readonly disabled?: boolean;
   readonly leading?: ReactNode;
 }) {
-  const palette = useTaskPalette();
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       disabled={props.disabled}
       onPress={props.onPress}
-      hitSlop={{ top: 6, bottom: 6 }}
-      style={({ pressed }) => ({
-        opacity: props.disabled ? 0.4 : pressed ? 0.6 : 1,
-        minHeight: 34,
-        paddingHorizontal: 12,
-        borderRadius: 17,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 6,
-        backgroundColor: props.active ? palette.chip : "transparent",
-        borderWidth: props.active ? 0 : 1,
-        borderStyle: "dashed",
-        borderColor: palette.dashed,
-      })}
+      hitSlop={{ top: 4, bottom: 4 }}
+      className="min-h-8 flex-row items-center gap-1.5 rounded-full border border-border px-3"
+      style={({ pressed }) => ({ opacity: props.disabled ? 0.4 : pressed ? 0.6 : 1 })}
     >
       {props.leading}
       {props.icon ? (
@@ -203,7 +188,12 @@ export function TaskChip(props: {
           type="monochrome"
         />
       ) : null}
-      <Text className="text-[14px] text-foreground" numberOfLines={1}>
+      <Text
+        className={
+          props.active ? "text-[14px] text-foreground" : "text-[14px] text-foreground-secondary"
+        }
+        numberOfLines={1}
+      >
         {props.label}
       </Text>
     </Pressable>
@@ -238,14 +228,17 @@ export function TaskCard(props: {
   readonly style?: StyleProp<ViewStyle>;
 }) {
   return (
-    <View className="mx-4 overflow-hidden rounded-2xl bg-card" style={props.style}>
+    <View
+      className="mx-4 overflow-hidden rounded-[18px] border border-border bg-card"
+      style={props.style}
+    >
       {props.children}
     </View>
   );
 }
 
 export function RowSeparator(props: { readonly inset?: number }) {
-  return <View className="h-px bg-border" style={{ marginLeft: props.inset ?? 52 }} />;
+  return <View className="h-px bg-border" style={{ marginLeft: props.inset ?? 0 }} />;
 }
 
 export interface UndoNotice {
