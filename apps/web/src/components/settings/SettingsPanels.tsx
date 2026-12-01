@@ -145,6 +145,8 @@ import { Switch } from "../ui/switch";
 import { ScopedSwitch } from "./ScopedSwitch";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { ThemeComponentPreview } from "./ThemeComponentPreview";
+import { CustomThemePicker } from "./CustomThemePicker";
 import { AppearanceModePicker } from "./AppearanceModePicker";
 import {
   backgroundActivityOverrideSettings,
@@ -1176,7 +1178,12 @@ export function AppearanceSettingsPanel() {
             appearanceMode={appearanceMode}
             setAppearanceMode={setAppearanceMode}
           />
+          <CustomThemePicker />
         </div>
+      </SettingsSection>
+
+      <SettingsSection id="appearance-preview" title="Theme preview" variant="plain">
+        <ThemeComponentPreview />
       </SettingsSection>
 
       <SettingsSection id="appearance-interface" title="Interface">

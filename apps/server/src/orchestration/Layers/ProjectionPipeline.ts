@@ -522,6 +522,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             defaultThreadEnvMode: null,
             autoPull: false,
             faviconPath: event.payload.faviconPath ?? null,
+            mark: event.payload.mark ?? null,
             projectIcon: event.payload.projectIcon ?? null,
             orderKey: null,
             scripts: event.payload.scripts,
@@ -554,6 +555,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             ...(event.payload.faviconPath !== undefined
               ? { faviconPath: event.payload.faviconPath }
               : {}),
+            ...(event.payload.mark !== undefined ? { mark: event.payload.mark } : {}),
             ...(event.payload.projectIcon !== undefined
               ? { projectIcon: event.payload.projectIcon }
               : {}),

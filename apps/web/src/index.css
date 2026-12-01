@@ -1,4 +1,21 @@
 @import "tailwindcss";
+@import "./foundations.css";
+
+@font-face {
+  font-family: Inter;
+  src: url("./assets/fonts/inter-latin.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  src: url("./assets/fonts/geist-mono-latin.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
 
 @custom-variant dark (&:is(.dark, .dark *));
 @custom-variant light (&:not(.dark, .dark *));
@@ -82,13 +99,13 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --appearance-contrast-boost: 0%;
   --appearance-contrast-border-boost: 0%;
   --appearance-contrast-target: black;
-  --app-scrollbar-thumb: #e0d8cd;
-  --app-scrollbar-thumb-hover: #cbbfb0;
+  --app-scrollbar-thumb: var(--border);
+  --app-scrollbar-thumb-hover: var(--border-strong);
   /*
    * Compact UI geometry. Keep these values semantic so sidebar, palette,
    * tooltip, and toolbar controls cannot quietly drift apart.
    */
-  --control-radius: 0.5rem;
+  --control-radius: var(--r-row);
   --sidebar-content-inset: 0.5rem;
   --sidebar-control-gap: 0.5rem;
   --sidebar-icon-color: color-mix(
@@ -117,8 +134,6 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 
   @variant dark {
     --appearance-contrast-target: white;
-    --app-scrollbar-thumb: rgb(255 235 210 / 9%);
-    --app-scrollbar-thumb-hover: rgb(255 235 210 / 14%);
     --glass-blur: 16px;
     --glass-saturation: 1.08;
   }
@@ -140,11 +155,9 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
    the variables and Settings -> Appearance can override them at runtime. The
    default stacks are mirrored in `appearanceFonts.ts`. */
 @theme {
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-mono:
-    ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
-  --font-weight-semibold: 500;
-  --font-weight-bold: 500;
+    "Geist Mono", "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
 }
 
 @theme inline {
@@ -976,13 +989,11 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   animation-duration: 0s !important;
 }
 
-/* Paper and clay: the Control Plane palette. Warm paper neutrals with a clay
-   accent (#b04f26, the app icon). Every semantic token below maps to it, in
-   light and dark. Components consume only the semantic tokens. */
+/* Existing utility and component roles read the workbench palette. */
 :root {
   color-scheme: light;
   --radius: 0.625rem;
-  --background: #faf8f5;
+  --background: var(--canvas);
   --app-chrome-background: var(--background);
   --toolbar-background: var(--app-chrome-background);
   --toolbar-foreground: var(--foreground);
@@ -990,114 +1001,65 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --toolbar-control: var(--popover);
   --toolbar-control-foreground: var(--foreground);
   --toolbar-control-hover: var(--accent);
-  --surface-raised: color-mix(in srgb, var(--card) 20%, transparent);
-  --foreground: #1f1a16;
-  --card: #fffdfa;
+  --surface-raised: var(--surface-2);
+  --foreground: var(--text);
+  --card: var(--surface);
   --card-foreground: var(--foreground);
-  --popover: #fffdfa;
+  --popover: var(--surface);
   --popover-foreground: var(--foreground);
-  --primary: #b04f26;
-  --primary-foreground: #ffffff;
-  --secondary: #f3efe9;
+  --primary-foreground: var(--on-primary);
+  --secondary: var(--surface-2);
   --secondary-foreground: var(--foreground);
-  --muted: #f3efe9;
-  --muted-foreground: #6b6156;
+  --muted: var(--surface-2);
+  --muted-foreground: var(--text-3);
   --placeholder: var(--muted-foreground);
-  --secondary-label: var(--muted-foreground);
+  --secondary-label: var(--text-2);
   --icon-muted: var(--muted-foreground);
-  --message-surface: #2b231d;
-  --message-foreground: #fffdfa;
+  --message-surface: var(--bubble);
+  --message-foreground: var(--text);
   --message-action: var(--primary);
   --message-action-foreground: var(--primary-foreground);
   --message-action-hover: color-mix(in srgb, var(--primary) 90%, var(--background));
-  --accent: #efe9e0;
+  --accent: var(--surface-3);
   --accent-foreground: var(--foreground);
-  --error: #c43d2c;
-  --error-foreground: #b42318;
+  --error: var(--bad);
+  --error-foreground: var(--bad-text);
   --tool-error-icon: var(--error);
-  --error-surface: color-mix(in srgb, var(--error) 8%, transparent);
-  --destructive: var(--error);
-  --border: #e8e1d8;
-  --input: #d6ccbf;
+  --error-surface: var(--bad-surface);
+  --destructive: var(--bad);
+  --input: var(--border-strong);
   --ring: var(--primary);
   --destructive-foreground: var(--error-foreground);
-  --info: #2f7f9f;
-  --info-foreground: #235f78;
-  --success: #4d7c0f;
-  --success-foreground: #3f6212;
-  --warning: #d97706;
-  --warning-foreground: #9a4409;
-  --warning-surface: #fbf0e1;
-  --update: var(--primary);
-  --update-foreground: #963f1c;
-  /* Needs-input and plan-ready status: clay, distinct from warning amber. */
-  --attention: var(--primary);
-  --attention-foreground: #963f1c;
-  --update-surface: color-mix(in srgb, var(--update) 12%, transparent);
-  /* Every sidebar primitive (app sidebar, portaled mobile sheets, settings
-     navigation) shares this paper hierarchy. */
-  --sidebar: #f3efe9;
+  --info: var(--agent);
+  --info-foreground: var(--agent-text);
+  --success: var(--ok);
+  --success-foreground: var(--ok-text);
+  --warning: var(--tile-amber-fg);
+  --warning-foreground: var(--tile-amber-fg);
+  --warning-surface: var(--tile-amber-bg);
+  --update: var(--agent);
+  --update-foreground: var(--agent-text);
+  --attention: var(--you);
+  --attention-foreground: var(--you-text);
+  --update-surface: var(--agent-surface);
+  --sidebar: var(--canvas);
   --sidebar-foreground: var(--foreground);
   --sidebar-muted-foreground: var(--muted-foreground);
   --sidebar-control-surface: var(--accent);
-  --sidebar-row-hover: #f6f2ec;
-  --sidebar-row-active: #fffdfa;
-  --sidebar-row-selected: #fffdfa;
+  --sidebar-row-hover: var(--hover);
+  --sidebar-row-active: var(--selected);
+  --sidebar-row-selected: var(--selected);
   --sidebar-border: var(--border);
   --sidebar-stage-fade: var(--sidebar);
-  --code-background: color-mix(in srgb, var(--card) 90%, var(--background));
+  --code-background: var(--surface-2);
   --code-foreground: var(--foreground);
   --terminal-background: var(--background);
   --terminal-foreground: var(--foreground);
-  --terminal-cursor: #b04f26;
-  --terminal-selection-background: rgb(176 79 38 / 18%);
-  --selection-background: rgb(176 79 38 / 18%);
-
-  @variant dark {
-    color-scheme: dark;
-    --background: #13110f;
-    --surface-raised: #1c1916;
-    --foreground: #f2ece4;
-    --card: #1c1916;
-    --popover: #211d19;
-    --primary: #b4552a;
-    --secondary: rgb(255 235 210 / 6%);
-    --muted: rgb(255 235 210 / 4%);
-    --muted-foreground: #a69a8c;
-    --accent: rgb(255 235 210 / 6%);
-    --message-surface: #27211c;
-    --message-foreground: #f2ece4;
-    --error: #e5534b;
-    --error-foreground: #f87171;
-    --tool-error-icon: #fca5a5;
-    --error-surface: color-mix(in srgb, var(--error) 16%, transparent);
-    --border: rgb(255 235 210 / 8%);
-    --input: rgb(255 235 210 / 14%);
-    --info: #5fa8c9;
-    --info-foreground: #8cc4dd;
-    --success: #86b04a;
-    --success-foreground: #a3c76b;
-    --warning: #e59a2e;
-    --warning-foreground: #f2b35b;
-    --warning-surface: rgb(229 154 46 / 14%);
-    --update-foreground: #d9774a;
-    --attention: #d9774a;
-    --attention-foreground: #d9774a;
-    --update-surface: color-mix(in srgb, var(--update) 18%, transparent);
-    --sidebar: #181512;
-    --sidebar-control-surface: var(--accent);
-    --sidebar-row-hover: rgb(255 235 210 / 3%);
-    --sidebar-row-active: rgb(255 235 210 / 9%);
-    --sidebar-row-selected: rgb(255 235 210 / 9%);
-    --sidebar-stage-fade: var(--sidebar);
-    --terminal-cursor: #d9774a;
-    --terminal-selection-background: rgb(217 119 74 / 25%);
-    --selection-background: rgb(217 119 74 / 28%);
-  }
+  --terminal-cursor: var(--primary);
+  --terminal-selection-background: var(--selected);
+  --selection-background: var(--selected);
 }
 
-/* Both sidebar implementations (default and legacy) read the root Paper and
-   clay tokens; only the sidebar text size is local. */
 [data-app-sidebar] {
   /* Sidebar text has its own size; controls and spacing keep their existing geometry. */
   font-size: var(--font-size-sidebar, 16px);
@@ -1112,6 +1074,25 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 /* The non-empty marker adds enough specificity to outrank the generated root
    dark variant without reintroducing raw `.dark` selectors. */
 html[data-theme-id]:not([data-theme-id=""]) {
+  --canvas: var(--app-theme-canvas);
+  --surface: var(--app-theme-surface);
+  --surface-2: var(--app-theme-muted);
+  --surface-3: var(--app-theme-accent-surface);
+  --composer: var(--app-theme-surface-overlay);
+  --bubble: var(--app-theme-message-surface);
+  --hover: var(--app-theme-sidebar-row-hover);
+  --selected: var(--app-theme-sidebar-row-selected);
+  --text: var(--app-theme-text);
+  --text-2: var(--app-theme-secondary-label);
+  --text-3: var(--app-theme-muted-foreground);
+  --border-strong: var(--app-theme-input);
+  --on-primary: var(--app-theme-message-action-foreground);
+  --you: var(--app-theme-message-action);
+  --you-text: var(--app-theme-text);
+  --you-surface: var(--app-theme-accent-surface);
+  --bad: var(--app-theme-error);
+  --bad-text: var(--app-theme-error-foreground);
+  --bad-surface: var(--app-theme-error-surface);
   --background: var(--app-theme-canvas);
   --app-chrome-background: var(--app-theme-chrome);
   --toolbar-background: var(--app-theme-toolbar);

@@ -1818,7 +1818,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
             <div className="flex h-5 min-w-0 items-center gap-1.5">
               {draftIndicator}
               {props.project ? (
-                <ProjectFavicon project={props.project} className="size-4 shrink-0" />
+                <ProjectFavicon project={props.project} className="size-5 shrink-0" />
               ) : null}
               {props.projectDisplayName ? (
                 <span
@@ -2160,7 +2160,7 @@ const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
           }
         >
           {props.project ? (
-            <ProjectFavicon project={props.project} className="size-4 shrink-0" />
+            <ProjectFavicon project={props.project} className="size-5 shrink-0" />
           ) : null}
           <span className="min-w-0 flex-1 truncate">{thread.title}</span>
           <span className="shrink-0 text-xs text-muted-foreground/55 tabular-nums">
@@ -5718,7 +5718,7 @@ export default function Sidebar() {
                                 leadingIcon={
                                   <ProjectFavicon
                                     project={model.entry.project}
-                                    className="size-4 shrink-0"
+                                    className="size-5 shrink-0"
                                   />
                                 }
                                 rollupThreads={EMPTY_THREADS}

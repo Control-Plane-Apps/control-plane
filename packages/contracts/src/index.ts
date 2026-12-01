@@ -61,3 +61,5 @@ export * from "./rpc.ts";
 export * from "./worktreeSetup.ts";
 export * from "./projectCoordinatorMove.ts";
 export * from "./remoteAgentRecord.ts";
+
+export * from "./projectMark.ts";

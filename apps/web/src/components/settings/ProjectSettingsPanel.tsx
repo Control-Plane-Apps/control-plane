@@ -212,6 +212,7 @@ function ProjectDetail({
     async (
       input: Partial<{
         title: string;
+        mark: string | null;
         faviconPath: string | null;
         projectIcon: ProjectIconOverride | null;
       }>,
@@ -286,7 +287,7 @@ function ProjectDetail({
       savingFaviconRef.current = true;
       setIsSavingFavicon(true);
       try {
-        await updateAllMembers(input, "Failed to update workspace icon");
+        await updateAllMembers({ ...input, mark: null }, "Failed to update workspace icon");
       } finally {
         savingFaviconRef.current = false;
         setIsSavingFavicon(false);
@@ -414,19 +415,22 @@ function ProjectDetail({
           <SettingsRow
             title="Workspace icon"
             description={
-              projectIcon?.kind === "lucide"
-                ? `${projectIcon.name} · ${projectIcon.color}`
-                : projectIcon?.kind === "monogram"
-                  ? `${projectIcon.text} · ${projectIcon.color}`
-                  : projectIcon?.kind === "emoji"
-                    ? projectIcon.emoji
-                    : projectIcon?.kind === "image"
-                      ? "Custom image"
-                      : (faviconPath ?? "Automatic")
+              representative.mark
+                ? "Project mark"
+                : projectIcon?.kind === "lucide"
+                  ? `${projectIcon.name} · ${projectIcon.color}`
+                  : projectIcon?.kind === "monogram"
+                    ? `${projectIcon.text} · ${projectIcon.color}`
+                    : projectIcon?.kind === "emoji"
+                      ? projectIcon.emoji
+                      : projectIcon?.kind === "image"
+                        ? "Custom image"
+                        : (faviconPath ?? "Automatic")
             }
             resetAction={
               group.memberProjects.some(
-                (member) => member.faviconPath != null || member.projectIcon != null,
+                (member) =>
+                  member.mark != null || member.faviconPath != null || member.projectIcon != null,
               ) ? (
                 <SettingResetButton
                   label="workspace icon"
@@ -514,6 +518,8 @@ function ProjectDetail({
         <Suspense fallback={null}>
           <ProjectIconPickerDialog
             current={projectIcon}
+            projectId={representative.id}
+            mark={representative.mark}
             projectName={representative.title}
             open
             onOpenChange={setIconPickerOpen}

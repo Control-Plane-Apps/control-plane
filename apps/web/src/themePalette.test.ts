@@ -80,10 +80,10 @@ function contrastRatio(first: string, second: string): number {
 }
 
 describe("theme files", () => {
-  it("uses a black sent-message bubble in the stock light theme", () => {
+  it("uses a neutral sent-message bubble in the stock light theme", () => {
     expectThemeColors(getStandardThemeColors("light"), {
-      messageSurface: "#000000",
-      messageForeground: "#ffffff",
+      messageSurface: "#efefec",
+      messageForeground: "#1b1b19",
     });
   });
 
@@ -99,14 +99,14 @@ describe("theme files", () => {
 
   it("keeps stock dark controls in the neutral-black surface hierarchy", () => {
     expectThemeColors(getStandardThemeColors("dark"), {
-      canvas: "#0a0a0a",
-      surface: "#111111",
-      surfaceRaised: "#111111",
-      surfaceOverlay: "#111111",
-      toolbarControl: "#111111",
-      secondary: "#111111",
-      muted: "#111111",
-      accentSurface: "#141414",
+      canvas: "#0d0e0f",
+      surface: "#161718",
+      surfaceRaised: "#1c1d1f",
+      surfaceOverlay: "#161718",
+      toolbarControl: "#161718",
+      secondary: "#1c1d1f",
+      muted: "#1c1d1f",
+      accentSurface: "#26272a",
     });
   });
 

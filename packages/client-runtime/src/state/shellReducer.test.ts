@@ -88,7 +88,7 @@ describe("applyShellStreamEvent", () => {
         projects: [stubProject],
       };
 
-      const updatedProject = { ...stubProject, title: "Updated Title" };
+      const updatedProject = { ...stubProject, title: "Updated Title", mark: "future-mark" };
       const event: OrchestrationShellStreamEvent = {
         kind: "project-upserted",
         sequence: 2,
@@ -99,6 +99,7 @@ describe("applyShellStreamEvent", () => {
 
       expect(next.projects).toHaveLength(1);
       expect(next.projects[0]?.title).toBe("Updated Title");
+      expect(next.projects[0]?.mark).toBe("future-mark");
       expect(next.snapshotSequence).toBe(2);
     });
   });

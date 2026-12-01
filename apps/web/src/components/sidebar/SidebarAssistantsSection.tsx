@@ -418,7 +418,7 @@ function SidebarAssistantRow(props: {
           props.onContextMenu(model, { x: event.clientX, y: event.clientY });
         }}
       >
-        <ProjectFavicon project={project} className="size-4 shrink-0" />
+        <ProjectFavicon project={project} className="size-5 shrink-0" />
         {props.isRenaming ? (
           <AssistantRenameInput
             title={project.title}

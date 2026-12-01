@@ -36,7 +36,6 @@ import { findProjectByPath } from "../../lib/projectPaths";
 import { cn, newProjectId, newThreadId } from "../../lib/utils";
 import { readLocalApi } from "../../localApi";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
-import { deriveProjectIdentity } from "../../projectIdentity";
 import {
   applyProviderInstanceSettings,
   deriveProviderInstanceEntries,
@@ -54,7 +53,7 @@ import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { ProjectFavicon } from "../ProjectFavicon";
-import { ProjectMonogram } from "../ProjectMonogram";
+import { ProjectMark } from "../ProjectMark";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -183,6 +182,7 @@ export default function NewProjectDialog(props: {
     environment?.connection.phase === "connected" &&
     serverConfig?.environment.capabilities.assistants === true;
 
+  const [draftProjectId] = useState(newProjectId);
   const [name, setName] = useState(convertProject?.title ?? "");
   // Null until the user picks one, so an existing workspace keeps its icon.
   const [chosenIcon, setChosenIcon] = useState<ProjectIconOverride | null>(null);
@@ -307,6 +307,7 @@ export default function NewProjectDialog(props: {
   // the folder resolves, keep the kind the dialog was opened as.
   const convertsWorkspace = folder.kind === "ok" ? existingWorkspace !== null : isConvert;
   const icon = chosenIcon ?? existingWorkspace?.projectIcon ?? null;
+  const mark = chosenIcon ? null : existingWorkspace?.mark;
   const hasAgentsFile = folder.kind === "ok" && folder.hasAgentsFile;
 
   // ----- model -----
@@ -361,11 +362,12 @@ export default function NewProjectDialog(props: {
     }
     setIsSubmitting(true);
     const plan = planNewProjectCommands({
-      newProjectId: newProjectId(),
+      newProjectId: draftProjectId,
       newThreadId: newThreadId(),
       name: trimmedName,
       resolvedPath: folder.path,
       projectIcon: icon,
+      mark,
       modelSelection,
       runtimeMode: settings.defaultRuntimeMode,
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
@@ -422,17 +424,18 @@ export default function NewProjectDialog(props: {
     if (picked) setExistingPath(picked);
   };
 
-  const automaticIdentity = deriveProjectIdentity(trimmedName || "Project");
   const iconPreview =
     environmentId !== null && icon !== null ? (
       <ProjectFavicon
         project={{
+          id: existingWorkspace?.id ?? draftProjectId,
           environmentId,
           workspaceRoot:
             existingWorkspace?.workspaceRoot ??
             (environmentBase?.kind === "ok" ? environmentBase.parentPath : ""),
           title: trimmedName || "Project",
           faviconPath: null,
+          mark,
           projectIcon: icon,
         }}
         className="size-5"
@@ -440,9 +443,9 @@ export default function NewProjectDialog(props: {
     ) : existingWorkspace !== null ? (
       <ProjectFavicon project={existingWorkspace} className="size-5" />
     ) : (
-      <ProjectMonogram
-        text={automaticIdentity.monogram}
-        color={automaticIdentity.color}
+      <ProjectMark
+        projectId={draftProjectId}
+        projectName={trimmedName || "Project"}
         className="size-5"
       />
     );
@@ -689,6 +692,8 @@ export default function NewProjectDialog(props: {
           <Suspense fallback={null}>
             <ProjectIconPickerDialog
               current={icon}
+              projectId={existingWorkspace?.id ?? draftProjectId}
+              mark={mark}
               projectName={trimmedName || "Project"}
               open
               onOpenChange={setIconPickerOpen}

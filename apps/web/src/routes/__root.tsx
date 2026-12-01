@@ -32,6 +32,7 @@ import { ThreadNotificationCoordinator } from "../components/ThreadNotificationC
 import { AssistantPingToasts } from "../components/assistant/AssistantPingToasts";
 import { ProjectCloneToastCoordinator } from "../components/ProjectCloneToastCoordinator";
 import { SlowRpcRequestToastCoordinator } from "../components/SlowRpcRequestToastCoordinator";
+import { ThemeEditorHost } from "../components/settings/ThemeEditorHost";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { Button } from "../components/ui/button";
 import { StandalonePage, StandalonePageHeader } from "../components/ui/standalone-page";
@@ -234,6 +235,7 @@ function RootRouteView() {
           {primaryEnvironmentAuthenticated ? <PlanAgentSelectionHeal /> : null}
           {primaryEnvironmentAuthenticated ? <ProviderUpdateLaunchNotification /> : null}
           {appShell}
+          <ThemeEditorHost />
         </FirstRunGate>
       </AnchoredToastProvider>
     </ToastProvider>
