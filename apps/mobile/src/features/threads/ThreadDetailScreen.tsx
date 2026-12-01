@@ -122,6 +122,8 @@ export interface ThreadDetailScreenProps {
   readonly feedbackSubmissions: ReadonlyArray<CodexFeedbackSubmission>;
   readonly onDismissFeedback: (id: MessageId) => void;
   readonly selectedThreadFeed: ReadonlyArray<ThreadFeedEntry>;
+  readonly checkpoints: ThreadFeedProps["checkpoints"];
+  readonly proposedPlans: ThreadFeedProps["proposedPlans"];
   readonly activeWorkStartedAt: string | null;
   readonly isCompacting: boolean;
   /**
@@ -443,7 +445,12 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
           entry.message.text.trim().toLowerCase() !== "/compact"),
     ) ||
     (Boolean(props.loadEarlier) && props.selectedThread.latestUserMessageAt !== null);
-  const composerChrome = composerExpanded ? COMPOSER_EXPANDED_CHROME : COMPOSER_COLLAPSED_CHROME;
+  const composerChrome =
+    Platform.OS === "ios" && !Platform.isPad
+      ? 108
+      : composerExpanded
+        ? COMPOSER_EXPANDED_CHROME
+        : COMPOSER_COLLAPSED_CHROME;
   const composerOverlapHeight = composerChrome + composerBottomInset;
   // While a user-input request is pending, the questionnaire owns the
   // composer slot outright: expanded it is the full card, collapsed it is a
@@ -896,26 +903,34 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     <View className="flex-1">
       {showContent ? (
         <View
-          style={{ flex: 1 }}
+          style={{
+            flex: 1,
+            opacity:
+              props.activePendingApproval || (props.activePendingUserInput && !userInputCollapsed)
+                ? 0.55
+                : 1,
+          }}
           onTouchStart={handleFeedTouchStart}
           onTouchMove={handleFeedTouchMove}
           onTouchEnd={handleFeedTouchEnd}
           onTouchCancel={handleFeedTouchCancel}
         >
-          <View
-            pointerEvents="none"
-            className={
-              Platform.OS === "android"
-                ? "absolute inset-0 bg-thread-canvas"
-                : "absolute inset-0 bg-screen"
-            }
-          />
+          <View pointerEvents="none" className="absolute inset-0 bg-thread-canvas" />
           <ThreadFeed
             key={selectedThreadKey}
             environmentId={props.environmentId}
             threadId={props.selectedThread.id}
             workspaceRoot={props.threadCwd}
             feed={props.selectedThreadFeed}
+            checkpoints={props.checkpoints}
+            proposedPlans={props.proposedPlans}
+            planSettings={props.selectedThread}
+            planActionsDisabled={
+              props.activeWorkStartedAt !== null ||
+              props.activePendingApproval !== null ||
+              props.activePendingUserInput !== null ||
+              props.connectionStateLabel !== "connected"
+            }
             worktreeSetup={props.worktreeSetup}
             setupWorkingStartedAt={props.setupWorkingStartedAt}
             queuedMessages={props.queuedMessages}
@@ -1076,9 +1091,11 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   draftAttachments={props.draftAttachments}
                   placeholder={
                     props.composerPlaceholder ??
-                    (props.assistantTimeline?.role === "coordinator"
-                      ? "Message the coordinator"
-                      : "Ask the repo agent, or run a command…")
+                    (Platform.OS === "ios" && !Platform.isPad
+                      ? "Ask anything"
+                      : props.assistantTimeline?.role === "coordinator"
+                        ? "Message the coordinator"
+                        : "Ask the repo agent, or run a command…")
                   }
                   contentMaxWidth={contentMaxWidth}
                   connectionState={props.connectionStateLabel}

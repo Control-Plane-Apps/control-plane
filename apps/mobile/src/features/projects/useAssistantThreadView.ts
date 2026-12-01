@@ -276,6 +276,7 @@ export interface AssistantFeedTimeline extends AgentMessageTimeline {
     "id" | "environmentId" | "title" | "faviconPath" | "projectIcon" | "mark" | "workspaceRoot"
   >;
   readonly onOpenThread: (threadId: ThreadId) => void;
+  readonly globalAssistant?: boolean;
 }
 
 /** Null outside a Project. Stable while the Project and the thread's role hold. */
@@ -292,6 +293,7 @@ export function useAssistantFeedTimeline(
     return {
       role,
       coordinatorThreadId,
+      globalAssistant: project.assistant?.scope === "global" && role === "coordinator",
       project,
       projectThreadTitle: (linkedThreadId) => {
         const linked = appAtomRegistry.get(

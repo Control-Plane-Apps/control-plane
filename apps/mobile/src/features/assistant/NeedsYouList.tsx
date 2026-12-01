@@ -2,166 +2,130 @@ import { Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
+import { FoundationCard } from "../../components/FoundationSurfaces";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
-import { ThreadStatusDot } from "../threads/thread-status-dot";
-import { NEEDS_YOU_DOT_COLOR } from "./AssistantHomeRow";
+import { mobileRadii } from "../../lib/mobileFoundations";
 import { needsYouAnswerLabel, needsYouKey } from "./assistantScreen.logic";
 import { type NeedsYouActions, type NeedsYouItem } from "./useNeedsYouActions";
 
-// Fork-owned. The Assistant's "Needs you" cards: one open Status question per
-// row, with the one-tap answer, Reply, and a way into its Project.
-
 const pressedOpacity = ({ pressed }: { readonly pressed: boolean }) => ({
-  opacity: pressed ? 0.6 : 1,
+  opacity: pressed ? 0.65 : 1,
 });
 
-/** A section label above a card group: "Needs you 3", with an optional trailing action. */
 export function AssistantSectionHeader(props: {
   readonly label: string;
   readonly count: number;
-  readonly tone: "warning" | "muted";
   readonly action?: { readonly label: string; readonly onPress: () => void };
 }) {
-  const color = props.tone === "warning" ? "text-warning-foreground" : "text-foreground-muted";
   return (
-    <View className="min-h-8 flex-row items-center gap-1.5 pr-1 pb-1.5 pl-5">
-      <Text className={`text-[13px] font-t3-medium ${color}`}>{props.label}</Text>
-      <Text className={`text-[13px] tabular-nums opacity-85 ${color}`}>{props.count}</Text>
+    <View className="min-h-11 flex-row items-center gap-2">
+      <Text className="text-base font-t3-medium">{props.label}</Text>
+      <Text className="text-sm tabular-nums text-foreground-muted">{props.count}</Text>
       <View className="flex-1" />
       {props.action ? (
         <Pressable
           accessibilityRole="button"
-          className="h-8 justify-center px-1"
-          hitSlop={6}
+          className="min-h-11 justify-center px-2"
           onPress={props.action.onPress}
           style={pressedOpacity}
         >
-          <Text className="text-[13px] font-t3-semibold text-foreground">{props.action.label}</Text>
+          <Text className="text-sm font-t3-medium text-foreground-secondary">
+            {props.action.label}
+          </Text>
         </Pressable>
       ) : null}
     </View>
   );
 }
 
-function NeedsYouRow(props: {
+function NeedsYouCard(props: {
   readonly item: NeedsYouItem;
-  readonly first: boolean;
   readonly sent: boolean;
   readonly actions: NeedsYouActions;
 }) {
-  const { item, actions } = props;
+  const { item, actions, sent } = props;
   const { project, status } = item;
   const label = needsYouAnswerLabel(status.decision);
   return (
-    <View className="pt-2.5 pr-3 pb-1 pl-4">
-      {props.first ? null : (
-        <View className="absolute top-0 right-0 left-4 h-px bg-border" pointerEvents="none" />
-      )}
-      <View className="flex-row items-center gap-1.5">
-        <ThreadStatusDot color={NEEDS_YOU_DOT_COLOR} grouped />
+    <FoundationCard className="gap-2.5" style={{ borderRadius: mobileRadii.bubble }}>
+      <Pressable
+        accessibilityLabel={`Open ${status.title} in ${project.title}`}
+        accessibilityRole="button"
+        className="flex-row items-center gap-2 self-start"
+        hitSlop={6}
+        onPress={() => actions.open(item)}
+        style={pressedOpacity}
+      >
         <ProjectFavicon
           environmentId={project.environmentId}
           faviconPath={project.faviconPath}
-          fallback="letter"
           projectId={project.id}
           mark={project.mark}
           projectIcon={project.projectIcon}
           projectTitle={project.title}
-          size={13}
+          size={16}
           workspaceRoot={project.workspaceRoot}
         />
-        <Text className="flex-1 text-[13px] text-foreground-muted" numberOfLines={1}>
-          <Text className="font-t3-semibold text-[13px] text-foreground">{status.title}</Text>
-          {` · ${project.title}`}
-        </Text>
-      </View>
-      <Text className="mt-[3px] text-[15px] leading-[20px] text-foreground">
+        <Text className="shrink text-xs text-foreground-muted">{project.title}</Text>
+        <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-subtle" />
+      </Pressable>
+      <Text className="text-base leading-[22px] font-semibold">{status.title}</Text>
+      <Text className="text-[15px] leading-[22px] text-foreground-secondary">
         {status.decision.question}
       </Text>
-      <View className="-ml-1 flex-row items-center gap-0.5">
+      <View className="mt-0.5 flex-row flex-wrap items-center gap-1.5">
         <Pressable
           accessibilityLabel={
-            props.sent ? `You answered ${status.title}` : `${label}, the recommended answer`
+            sent ? `You answered ${status.title}` : `${label}, the recommended answer`
           }
           accessibilityRole="button"
-          accessibilityState={{ disabled: props.sent }}
-          className="h-11 justify-center px-1"
-          disabled={props.sent}
+          accessibilityState={{ disabled: sent }}
+          className={
+            sent
+              ? "max-w-full min-h-[38px] justify-center rounded-full bg-subtle-strong px-4 py-1.5"
+              : "max-w-full min-h-[38px] justify-center rounded-full bg-primary px-4 py-1.5"
+          }
+          disabled={sent}
+          hitSlop={{ top: 3, bottom: 3 }}
           onPress={() => actions.answer(item)}
           style={pressedOpacity}
         >
-          <View
+          <Text
             className={
-              props.sent
-                ? "h-[30px] flex-row items-center gap-1 rounded-full bg-subtle-strong px-3"
-                : "h-[30px] flex-row items-center gap-1 rounded-full bg-primary px-3"
+              sent
+                ? "text-[14.5px] font-t3-medium text-foreground-muted"
+                : "text-[14.5px] font-t3-medium text-primary-foreground"
             }
           >
-            {/* The check marks a sent answer only; an open question's button is an action. */}
-            {props.sent ? (
-              <SymbolView
-                name="checkmark"
-                size={12}
-                tintColorClassName="accent-foreground-muted"
-                type="monochrome"
-                weight="bold"
-              />
-            ) : null}
-            <Text
-              className={
-                props.sent
-                  ? "text-[14px] font-t3-semibold text-foreground-muted"
-                  : "text-[14px] font-t3-semibold text-primary-foreground"
-              }
-              numberOfLines={1}
-            >
-              {props.sent ? "You answered" : label}
-            </Text>
-          </View>
+            {sent ? "You answered" : label}
+          </Text>
         </Pressable>
         <Pressable
           accessibilityLabel={`Reply to ${status.title}`}
           accessibilityRole="button"
-          className="h-11 justify-center px-2.5"
+          className="min-h-[38px] justify-center px-4"
+          hitSlop={{ top: 3, bottom: 3 }}
           onPress={() => actions.reply(item)}
           style={pressedOpacity}
         >
-          <Text className="text-[14px] font-t3-semibold text-foreground">Reply</Text>
-        </Pressable>
-        <View className="flex-1" />
-        <Pressable
-          accessibilityLabel={`Open ${status.title}`}
-          accessibilityRole="button"
-          className="size-11 items-center justify-center"
-          onPress={() => actions.open(item)}
-          style={pressedOpacity}
-        >
-          <SymbolView
-            name="chevron.right"
-            size={14}
-            tintColorClassName="accent-icon-subtle"
-            type="monochrome"
-            weight="semibold"
-          />
+          <Text className="text-[14.5px] font-t3-medium text-foreground-secondary">Reply</Text>
         </Pressable>
       </View>
-    </View>
+    </FoundationCard>
   );
 }
 
-/** The cards in one rounded group. */
 export function NeedsYouList(props: {
   readonly items: ReadonlyArray<NeedsYouItem>;
   readonly sentKeys: ReadonlySet<string>;
   readonly actions: NeedsYouActions;
 }) {
   return (
-    <View className="overflow-hidden rounded-xl bg-card">
-      {props.items.map((item, index) => (
-        <NeedsYouRow
+    <View className="gap-3">
+      {props.items.map((item) => (
+        <NeedsYouCard
           key={`${item.project.environmentId}:${item.project.id}:${item.status.id}`}
           item={item}
-          first={index === 0}
           sent={props.sentKeys.has(needsYouKey(item.status, item.status.decision))}
           actions={props.actions}
         />

@@ -1,77 +1,69 @@
-import { useAppNavigation } from "../threads/sidebar-navigation-shell";
 import { taskCounts } from "@t3tools/client-runtime/state/projects";
+import { type ReactNode } from "react";
 import { Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
+import { FoundationCard } from "../../components/FoundationSurfaces";
 import { cn } from "../../lib/cn";
+import { useAppNavigation } from "../threads/sidebar-navigation-shell";
 import { symbol } from "./taskUi";
 import { useMobileTasks, useTaskToday } from "./useMobileTasks";
 
-// Fork-owned. Home's way into personal tasks: "Tasks · 4 today".
-
-export function PlanTasksEntryRow(props: { readonly pane: "screen" | "sidebar" }) {
+export function PlanTasksEntryRow(props: {
+  readonly pane: "screen" | "sidebar";
+  /** The Assistant shares this card on iPhone. */
+  readonly leadingRow?: ReactNode;
+}) {
   const navigation = useAppNavigation();
   const { available, tasks } = useMobileTasks();
   const today = useTaskToday();
-  if (!available) return null;
-  const counts = taskCounts(tasks, today);
   const sidebar = props.pane === "sidebar";
-  // Home reads "4 today"; the iPad sidebar row matches desktop's bare count.
-  const detail =
-    counts.today > 0 ? (sidebar ? String(counts.today) : `${counts.today} today`) : null;
-  return (
-    <View className={sidebar ? "px-2 pt-2" : undefined}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={counts.today > 0 ? `Tasks, ${counts.today} open today` : "Tasks"}
-        accessibilityHint="Opens your tasks"
-        onPress={() => navigation.navigate("PlanTasks", { view: "today" })}
-        className={cn(
-          "flex-row items-center gap-3",
-          sidebar ? "min-h-11 rounded-xl px-2.5" : "min-h-[54px] py-2 pl-5 pr-5",
-        )}
-        style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
-      >
-        <View className="size-5 items-center justify-center">
-          <SymbolView
-            name={symbol("checklist", "check")}
-            size={sidebar ? 17 : 19}
-            tintColorClassName="accent-foreground"
-            type="monochrome"
-          />
-        </View>
-        <Text
-          className={cn(
-            "flex-1 text-foreground",
-            sidebar ? "text-base font-t3-medium" : "text-[17px]",
-          )}
-        >
-          Tasks
-        </Text>
-        {detail !== null ? (
-          <Text
-            className={cn(
-              "tabular-nums text-foreground-muted",
-              sidebar ? "text-sm" : "text-[17px]",
-            )}
-          >
-            {detail}
-          </Text>
-        ) : null}
-        {!sidebar ? (
-          <SymbolView
-            name="chevron.right"
-            size={14}
-            tintColorClassName="accent-icon-subtle"
-            type="monochrome"
-            weight="semibold"
-          />
-        ) : null}
-      </Pressable>
-      {!sidebar ? (
-        <View className="h-px bg-border" style={{ marginLeft: 52, marginRight: 20 }} />
+  const grouped = props.leadingRow !== undefined;
+  const count = taskCounts(tasks, today).today;
+  const row = available ? (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={count > 0 ? `Tasks, ${count} open today` : "Tasks"}
+      accessibilityHint="Opens your tasks"
+      onPress={() => navigation.navigate("PlanTasks", { view: "today" })}
+      className={cn(
+        "flex-row items-center gap-3",
+        sidebar ? "min-h-11 rounded-xl px-2.5" : "min-h-[52px] px-3.5 py-2",
+      )}
+      style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
+    >
+      <View className={sidebar ? "w-5 items-center" : "w-[30px] items-center"}>
+        <SymbolView
+          name={symbol("checklist", "check")}
+          size={sidebar ? 17 : 22}
+          tintColorClassName="accent-icon-muted"
+          type="monochrome"
+        />
+      </View>
+      <Text className="flex-1 text-base font-t3-medium">Tasks</Text>
+      {count > 0 ? (
+        <Text className="text-xs font-semibold tabular-nums text-foreground-muted">{count}</Text>
       ) : null}
-    </View>
-  );
+      {!sidebar ? (
+        <SymbolView
+          name="chevron.right"
+          size={16}
+          tintColorClassName="accent-icon-subtle"
+          type="monochrome"
+        />
+      ) : null}
+    </Pressable>
+  ) : null;
+  if (grouped) {
+    if (!props.leadingRow && !row) return null;
+    return (
+      <FoundationCard className="mx-4 overflow-hidden p-0">
+        {props.leadingRow}
+        {props.leadingRow && row ? <View className="ml-14 h-px bg-border" /> : null}
+        {row}
+      </FoundationCard>
+    );
+  }
+  return row === null ? null : <View className={sidebar ? "px-2 pt-2" : undefined}>{row}</View>;
 }
