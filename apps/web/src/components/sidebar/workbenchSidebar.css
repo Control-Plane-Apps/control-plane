@@ -9,26 +9,54 @@
 }
 
 .workbench-sidebar-row-count {
-  font-size: inherit;
-  font-weight: 500;
-  line-height: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 20px;
   font-variant-numeric: tabular-nums;
-  color: var(--text-2);
+  color: var(--text-3);
 }
 
 .workbench-sidebar-thread-type {
   font-size: calc(var(--fs-thread) + var(--sidebar-font-adjustment, 0px));
 }
 
-.workbench-sidebar-age-type {
-  font-family: var(--age-font);
-  font-size: calc(var(--age-size) + var(--sidebar-font-adjustment, 0px));
+.workbench-sidebar-title {
+  color: var(--text-2);
+  font-weight: 400;
 }
 
-@media (forced-colors: none) {
-  .workbench-sidebar-working {
-    background-image: linear-gradient(90deg, var(--text-3), var(--text) 40%, var(--text-3) 80%);
-    background-clip: text;
-    color: transparent;
+.workbench-sidebar-project-title {
+  color: var(--text);
+  font-weight: 500;
+}
+
+:is(.workbench-sidebar-title, .workbench-sidebar-project-title)[data-state="working"] {
+  color: var(--text);
+  font-weight: 400;
+  animation: var(--animate-status-pulse);
+}
+
+:is(.workbench-sidebar-title, .workbench-sidebar-project-title):is(
+  [data-state="needs-you"],
+  [data-state="finished"]
+) {
+  color: var(--text);
+  font-weight: 700;
+}
+
+:is(.workbench-sidebar-title, .workbench-sidebar-project-title)[data-state="failed"] {
+  color: var(--bad-text);
+  font-weight: 500;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :is(.workbench-sidebar-title, .workbench-sidebar-project-title)[data-state="working"] {
+    animation: none;
   }
+}
+
+.workbench-sidebar-assistant-count {
+  font-size: 11.5px;
+  background-color: var(--primary);
+  color: var(--on-primary);
 }

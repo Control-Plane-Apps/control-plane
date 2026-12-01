@@ -188,6 +188,7 @@ it("shares the list and count across servers using the Assistant home's reach", 
           primaryEnvironmentId={EnvironmentId.make("macbook")}
           routeThreadKey={null}
           routeDraft={null}
+          onNewThread={vi.fn()}
           onOpenCoordinator={vi.fn()}
           onRenameProject={vi.fn()}
           renderJumpHint={() => null}
@@ -237,6 +238,13 @@ it("shares the list and count across servers using the Assistant home's reach", 
   expect(
     projectRow.findAll((node) => /workstreams? needs? you/.test(node.props["aria-label"] ?? "")),
   ).toHaveLength(0);
+  expect(
+    projectRow.findByProps({ className: "workbench-sidebar-project-title min-w-0 flex-1 truncate" })
+      .props["data-state"],
+  ).toBe("needs-you");
+  expect(projectRow.findAllByProps({ "aria-label": "New thread in control-plane" })).toHaveLength(
+    1,
+  );
   assertConsumersAgree(2);
   expect(renderedText(renderer.toJSON())).toContain("control-plane");
   expect(renderedText(renderer.toJSON())).not.toContain("other");

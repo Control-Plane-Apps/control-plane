@@ -57,7 +57,7 @@ export function SidebarTasksSection(props: {
         ) : null}
         {count > 0 ? (
           <span
-            className="workbench-sidebar-row-count inline-flex h-5 min-w-5 shrink-0 items-center justify-center px-1.5"
+            className="workbench-sidebar-row-count inline-flex h-5 min-w-5 shrink-0 items-center justify-center px-1"
             aria-label={`${count} open today`}
           >
             {count}

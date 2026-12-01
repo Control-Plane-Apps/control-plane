@@ -5,18 +5,21 @@ import {
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
 import {
-  countRunningAgents,
   sectionAssistantAgents,
   type AssistantAgentSections,
   type AssistantEntry,
 } from "@t3tools/client-runtime/state/assistants";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { hasScheduleAttention } from "@t3tools/client-runtime/state/schedules";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, ScopedProjectRef, ServerConfig } from "@t3tools/contracts";
+import {
+  countStatusesNeedingUser,
+  type EnvironmentId,
+  type ScopedProjectRef,
+  type ServerConfig,
+} from "@t3tools/contracts";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { ChevronRightIcon } from "lucide-react";
+import { ChevronRightIcon, PlusIcon } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -36,7 +39,10 @@ import {
   SIDEBAR_ASSISTANTS_SECTION_KEY,
   useUiStateStore,
 } from "../../uiStateStore";
-import { AssistantStatusDot } from "../assistants/AssistantStatusDot";
+import {
+  resolveSidebarTitleState,
+  rollupSidebarTitleState,
+} from "@t3tools/client-runtime/state/thread-status";
 import { useAssistantProjectMenu } from "../assistants/useAssistantActions";
 import { ProjectMark } from "../ProjectMark";
 import { animateSidebarLayoutChanges, type SidebarSection } from "../Sidebar.logic";
@@ -44,10 +50,7 @@ import {
   assistantExpansionKey,
   isAssistantExpanded,
   orderAssistantModels,
-  rollupAssistantsStatus,
-  rollupThreadGroupStatus,
   visibleAssistantAgentRows,
-  type SidebarRollupStatus,
 } from "./sidebarAssistants.logic";
 
 // Fork-owned. The sidebar's Projects section: one row per Project, which is
@@ -62,27 +65,11 @@ export interface SidebarAssistantModel {
   readonly coordinatorKey: string;
   readonly agentKeys: ReadonlySet<string>;
   readonly sections: AssistantAgentSections<EnvironmentThreadShell>;
-  /** A missed or failed schedule, which reads as failed on the dot. */
-  readonly scheduleAttention: boolean;
 }
 
 // Without Projects the section's state keeps one identity, so the sidebar's
 // memos that read it do not rerun on every clock tick.
 const EMPTY_MODELS: readonly SidebarAssistantModel[] = [];
-
-/**
- * The dot of a collapsed group of threads. Selects a primitive so visits to
- * other threads do not re-render the caller, and does no work while the group
- * is expanded.
- */
-export function useThreadGroupRollup(
-  threads: readonly EnvironmentThreadShell[],
-  enabled: boolean,
-): SidebarRollupStatus {
-  return useUiStateStore((state) =>
-    enabled ? rollupThreadGroupStatus(threads, state.threadLastVisitedAtById) : null,
-  );
-}
 
 /**
  * The Projects section's state: one model per Project with its agents
@@ -128,7 +115,6 @@ export function useSidebarAssistants(input: {
             supportsSnooze: capabilities?.threadSnooze === true,
             supportsSettlement: capabilities?.threadSettlement === true,
           }),
-          scheduleAttention: hasScheduleAttention(project.assistant),
         },
       ];
     });
@@ -167,7 +153,6 @@ export function useSidebarAssistants(input: {
     () => new Set(expandedKeyList.length === 0 ? [] : expandedKeyList.split("\0")),
     [expandedKeyList],
   );
-  const rollupStatus = useAssistantSectionRollup(models, visible && !sectionExpanded);
   return {
     models,
     coordinatorKeys,
@@ -176,21 +161,7 @@ export function useSidebarAssistants(input: {
     sectionExpanded,
     toggleSection,
     expandedKeys,
-    rollupStatus,
   };
-}
-
-/**
- * The dot of the collapsed Projects section. Selects a primitive, like
- * `useThreadGroupRollup`, so visits elsewhere do not re-render the sidebar.
- */
-function useAssistantSectionRollup(
-  models: readonly SidebarAssistantModel[],
-  enabled: boolean,
-): SidebarRollupStatus {
-  return useUiStateStore((state) =>
-    enabled ? rollupAssistantsStatus(models, state.threadLastVisitedAtById) : null,
-  );
 }
 
 export function SidebarAssistantsSection(props: {
@@ -204,6 +175,7 @@ export function SidebarAssistantsSection(props: {
     readonly environmentId: string;
     readonly projectId: string;
   } | null;
+  readonly onNewThread: (project: EnvironmentProject) => void;
   readonly onOpenCoordinator: (project: EnvironmentProject) => void;
   /** `useAssistantActions().rename`, shared with the sidebar's instance. */
   readonly onRenameProject: (projectRef: ScopedProjectRef, title: string) => unknown;
@@ -267,6 +239,7 @@ export function SidebarAssistantsSection(props: {
             routeThreadKey={props.routeThreadKey}
             isRenaming={renamingKey === model.key}
             jumpHint={props.renderJumpHint(model.coordinatorKey)}
+            onNewThread={props.onNewThread}
             onOpen={props.onOpenCoordinator}
             onContextMenu={handleContextMenu}
             onSetExpanded={setProjectExpanded}
@@ -294,6 +267,7 @@ function SidebarAssistantRow(props: {
   readonly routeThreadKey: string | null;
   readonly isRenaming: boolean;
   readonly jumpHint: ReactNode;
+  readonly onNewThread: (project: EnvironmentProject) => void;
   readonly onOpen: (project: EnvironmentProject) => void;
   readonly onContextMenu: (
     model: SidebarAssistantModel,
@@ -315,10 +289,22 @@ function SidebarAssistantRow(props: {
     animateLayoutChanges: animateSidebarLayoutChanges,
   });
   const { project } = model.entry;
-  const status = useUiStateStore((state) =>
-    rollupAssistantsStatus([model], state.threadLastVisitedAtById),
-  );
-  const running = useMemo(() => countRunningAgents(model.entry.agents), [model.entry.agents]);
+  const titleState = useUiStateStore((state) => {
+    if (expanded) return undefined;
+    const threads = [...model.sections.standing, ...model.sections.active];
+    if (model.coordinator) threads.push(model.coordinator);
+    const states = threads.map((thread) => {
+      const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+      return resolveSidebarTitleState(
+        thread,
+        state.threadLastVisitedAtById[key],
+        key === props.routeThreadKey,
+        project,
+      );
+    });
+    if (countStatusesNeedingUser(project.assistant?.statuses) > 0) states.push("needs-you");
+    return rollupSidebarTitleState(states);
+  });
   // Each Project's agents sort in their own context, so a drag never shifts
   // another Project's rows. The sidebar's collision detection keeps the drop
   // inside the dragged agent's block.
@@ -365,7 +351,14 @@ function SidebarAssistantRow(props: {
       })
     : { rows: [] };
 
-  const projectLabel = <span className="min-w-0 flex-1 truncate font-medium">{project.title}</span>;
+  const projectLabel = (
+    <span
+      className="workbench-sidebar-project-title min-w-0 flex-1 truncate"
+      data-state={titleState}
+    >
+      {project.title}
+    </span>
+  );
 
   return (
     <li
@@ -384,7 +377,7 @@ function SidebarAssistantRow(props: {
         aria-keyshortcuts={props.sortable ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
         className={cn(
           "group/assistant relative flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-row)] pl-2.5 pr-2 text-left workbench-sidebar-row-type leading-tight text-sidebar-foreground outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
-          props.isActive || props.containsRoute
+          props.isActive || (!expanded && props.containsRoute)
             ? "bg-sidebar-row-active"
             : "hover:bg-sidebar-row-hover",
         )}
@@ -395,7 +388,26 @@ function SidebarAssistantRow(props: {
           props.onContextMenu(model, { x: event.clientX, y: event.clientY });
         }}
       >
-        <ProjectMark project={project} className="size-5 shrink-0" />
+        <button
+          type="button"
+          data-testid="sidebar-assistant-toggle"
+          aria-expanded={expanded}
+          aria-label={`${expanded ? "Hide" : "Show"} agents in ${project.title}`}
+          className="group/disclosure relative inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onClick={() => onSetExpanded(model.key, !expanded)}
+        >
+          <ProjectMark
+            project={project}
+            className="size-5 group-hover/disclosure:opacity-0 group-focus-visible/disclosure:opacity-0"
+          />
+          <ChevronRightIcon
+            aria-hidden
+            className={cn(
+              "absolute size-3.5 opacity-0 group-hover/disclosure:opacity-100 group-focus-visible/disclosure:opacity-100",
+              expanded && "rotate-90",
+            )}
+          />
+        </button>
         {props.isRenaming ? (
           <AssistantRenameInput
             title={project.title}
@@ -410,30 +422,21 @@ function SidebarAssistantRow(props: {
         ) : (
           projectLabel
         )}
-        {running > 0 || (status && status !== "ready") ? (
-          <span className="workbench-sidebar-row-count inline-flex h-5 shrink-0 items-center gap-2">
-            {running > 0 ? <span>{running} running</span> : null}
-            {status && status !== "ready" ? <AssistantStatusDot status={status} /> : null}
-          </span>
-        ) : null}
         <button
           type="button"
-          data-testid="sidebar-assistant-toggle"
-          aria-expanded={expanded}
-          aria-label={`${expanded ? "Hide" : "Show"} agents in ${project.title}`}
-          className="-mr-1 inline-flex opacity-0 group-hover/assistant:opacity-100 group-focus-within/assistant:opacity-100 pointer-coarse:opacity-100 size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--sidebar-icon-color)] outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={() => onSetExpanded(model.key, !expanded)}
+          aria-label={`New thread in ${project.title}`}
+          title={`New thread in ${project.title}`}
+          className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-(--text-3) opacity-0 outline-none hover:text-(--text) focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/assistant:opacity-100"
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={() => props.onNewThread(project)}
         >
-          <ChevronRightIcon
-            aria-hidden
-            className={cn("size-3.5 transition-transform duration-150", expanded && "rotate-90")}
-          />
+          <PlusIcon aria-hidden className="size-3.5" />
         </button>
         {props.jumpHint}
       </div>
       {expanded ? (
         <SortableContext items={agentSortableIds} strategy={verticalListSortingStrategy}>
-          <ul className="flex flex-col gap-px pl-2">
+          <ul className="flex flex-col gap-px">
             {props.snapshot !== null ? props.renderDrafts(props.snapshot) : null}
             {rows.map((row) => props.renderThreadRow(row.thread, row.section))}
           </ul>
