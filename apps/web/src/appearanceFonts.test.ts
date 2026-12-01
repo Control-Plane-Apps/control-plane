@@ -1,11 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  applyAppearanceFontVariables,
   areFontAdvancesMonospace,
   clampCodeFontSize,
   clampInterfaceFontSize,
-  clampSidebarFontSize,
-  clampPromptFontSize,
   cssFontFamilies,
   resolveDefaultFamilyLabel,
   resolveTerminalFontPreference,
@@ -99,16 +98,43 @@ describe("font size clamping", () => {
     expect(clampInterfaceFontSize(16)).toBe(16);
     expect(clampInterfaceFontSize(2)).toBe(12);
     expect(clampInterfaceFontSize(96)).toBe(20);
-    expect(clampSidebarFontSize(2)).toBe(12);
-    expect(clampSidebarFontSize(96)).toBe(20);
-    expect(clampPromptFontSize(40)).toBe(20);
     expect(clampCodeFontSize(1)).toBe(10);
   });
 
   it("rounds fractional values and falls back for unusable input", () => {
     expect(clampCodeFontSize(13.4)).toBe(13);
     expect(clampInterfaceFontSize(Number.NaN)).toBe(16);
-    expect(clampSidebarFontSize(Number.NaN)).toBe(16);
-    expect(clampPromptFontSize(Number.POSITIVE_INFINITY)).toBe(15);
   });
+});
+
+describe("Workbench text scale", () => {
+  it.each([
+    [12, 0.75],
+    [16, 1],
+    [20, 1.25],
+    [24, 1.25],
+    [NaN, 1],
+  ])(
+    "applies interface size %s to root typography and Workbench design tokens",
+    (requested, scale) => {
+      const properties = new Map<string, string>();
+      const style = {
+        fontSize: "",
+        setProperty: properties.set.bind(properties),
+        removeProperty: properties.delete.bind(properties),
+      };
+      applyAppearanceFontVariables({ style } as unknown as HTMLElement, {
+        sans: "",
+        composer: "",
+        code: "",
+        sizeInterface: requested,
+        sizeCode: 13,
+        smoothing: false,
+      });
+      expect(properties.get("--diffs-font-size")).toBe("0.8125rem");
+      expect(properties.get("--font-size-code")).toBe("0.8125rem");
+      expect(style.fontSize).toBe(`${scale * 16}px`);
+      expect(properties.get("--ui-scale")).toBe(String(scale));
+    },
+  );
 });

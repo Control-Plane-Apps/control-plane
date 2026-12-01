@@ -49,7 +49,7 @@ function TaskSegments({
         <span
           key={key}
           className={cn(
-            "h-[3px] min-w-0 flex-1 rounded-full",
+            "h-[0.1875rem] min-w-0 flex-1 rounded-full",
             step.status === "completed"
               ? "bg-success"
               : step.status === "inProgress"
@@ -92,7 +92,7 @@ function TaskSummary({
         >
           {progress.completedSteps}/{progress.totalSteps}
         </ComposerBanner.Count>
-        <TaskSegments className="hidden w-20 @min-[560px]:flex" steps={steps} />
+        <TaskSegments className="hidden w-20 @min-[35rem]:flex" steps={steps} />
         <ComposerBanner.ToggleIcon expanded={expanded} />
       </ComposerBanner.Actions>
     </>
@@ -200,7 +200,7 @@ export const ComposerTasksContent = memo(function ComposerTasksContent({
                 </ComposerBanner.Content>
                 <ComposerBanner.Actions>
                   <span
-                    className="w-12 text-right text-[10px]/4 text-muted-foreground/45 tabular-nums"
+                    className="w-12 text-right text-[0.625rem]/4 text-muted-foreground/45 tabular-nums"
                     data-composer-task-duration="true"
                   >
                     {step.durationMs !== undefined

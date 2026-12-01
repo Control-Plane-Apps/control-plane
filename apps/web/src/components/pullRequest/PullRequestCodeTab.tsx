@@ -824,7 +824,7 @@ function PullRequestCodeTab({
         <PullRequestDiffStat
           additions={additions}
           deletions={deletions}
-          className="font-mono text-[11px]"
+          className="font-mono text-[0.6875rem]"
         />
       );
       const viewedFiles = filesViewedRef.current;
@@ -838,7 +838,7 @@ function PullRequestCodeTab({
               attribute is what the header's capture listener looks for. */}
           <label
             data-viewed-toggle=""
-            className="flex cursor-pointer select-none items-center gap-1.5 text-[11px] text-muted-foreground"
+            className="flex cursor-pointer select-none items-center gap-1.5 text-[0.6875rem] text-muted-foreground"
             onClick={(event) => event.stopPropagation()}
           >
             <Checkbox
@@ -1101,7 +1101,7 @@ function PullRequestCodeTab({
             <MessageSquareIcon className="size-3.5" />
             Review
             {pendingComments.length > 0 ? (
-              <span className="flex size-4 items-center justify-center rounded-full bg-accent text-[10px] tabular-nums text-accent-foreground">
+              <span className="flex size-4 items-center justify-center rounded-full bg-accent text-[0.625rem] tabular-nums text-accent-foreground">
                 {pendingComments.length}
               </span>
             ) : null}

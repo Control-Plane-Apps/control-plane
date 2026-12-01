@@ -233,13 +233,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "interface-font",
     title: "Interface font",
     to: "/settings/appearance",
-    searchTerms: ["typography family size system sans"],
-  },
-  {
-    id: "sidebar-font-size",
-    title: "Sidebar font size",
-    to: "/settings/appearance",
-    searchTerms: ["typography workspaces projects threads text size"],
+    searchTerms: ["typography family size system sans chat sidebar panels composer"],
   },
   {
     id: "prompt-font",

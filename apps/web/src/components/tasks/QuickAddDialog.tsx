@@ -191,7 +191,7 @@ function QuickAddForm(props: { readonly onDone: () => void }) {
               aria-label="Task title"
               placeholder="Task title"
               maxLength={TITLE_MAX}
-              className="w-full bg-transparent text-[15px] outline-none placeholder:text-muted-foreground"
+              className="w-full bg-transparent text-[0.9375rem] outline-none placeholder:text-muted-foreground"
               value={text}
               onChange={(event) => {
                 setText(event.target.value);

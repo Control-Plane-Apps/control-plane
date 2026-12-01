@@ -30,8 +30,6 @@ import {
   MAX_GLASS_OPACITY,
   MAX_INTERFACE_FONT_SIZE,
   MAX_PANEL_ANIMATION_DURATION_MS,
-  MAX_PROMPT_FONT_SIZE,
-  MAX_SIDEBAR_FONT_SIZE,
   MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
   MAX_TERMINAL_FONT_SIZE,
   MIN_CODE_FONT_SIZE,
@@ -39,8 +37,6 @@ import {
   MIN_GLASS_OPACITY,
   MIN_INTERFACE_FONT_SIZE,
   MIN_PANEL_ANIMATION_DURATION_MS,
-  MIN_PROMPT_FONT_SIZE,
-  MIN_SIDEBAR_FONT_SIZE,
   MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
   type ResponseStreamingMode,
   MIN_TERMINAL_FONT_SIZE,
@@ -128,6 +124,7 @@ import {
   isMonospaceFamily,
   resolveDefaultFamilyLabel,
   resolveTerminalFontPreference,
+  workbenchTextScale,
   resolveTerminalFontSizePreference,
   TYPOGRAPHY_ADVANCED_STORAGE_KEY,
 } from "../../appearanceFonts";
@@ -667,8 +664,6 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.fontFamilyTerminal,
       settings.fontSizeCode,
       settings.fontSizeInterface,
-      settings.fontSizeSidebar,
-      settings.fontSizePrompt,
       settings.fontSizeTerminal,
       settings.glassOpacity,
       settings.panelAnimationDurationMs,
@@ -796,8 +791,6 @@ export function useSettingsRestore(onRestored?: () => void) {
       fontFamilyCode: DEFAULT_UNIFIED_SETTINGS.fontFamilyCode,
       fontFamilyTerminal: DEFAULT_UNIFIED_SETTINGS.fontFamilyTerminal,
       fontSizeInterface: DEFAULT_UNIFIED_SETTINGS.fontSizeInterface,
-      fontSizeSidebar: DEFAULT_UNIFIED_SETTINGS.fontSizeSidebar,
-      fontSizePrompt: DEFAULT_UNIFIED_SETTINGS.fontSizePrompt,
       fontSizeCode: DEFAULT_UNIFIED_SETTINGS.fontSizeCode,
       fontSizeTerminal: DEFAULT_UNIFIED_SETTINGS.fontSizeTerminal,
       browserDefaultViewport: DEFAULT_UNIFIED_SETTINGS.browserDefaultViewport,
@@ -1453,7 +1446,7 @@ function InterfaceFontRow({ preview }: { preview?: ReactNode }) {
   return (
     <FontFamilySettingsRow
       {...searchableSetting("interface-font")}
-      description="App text, including the sidebar. Sidebar size can be adjusted separately."
+      description="Sets the typeface and text scale for chat, the sidebar, panels and the composer."
       defaultFamily={defaults.sans}
       defaultValue={DEFAULT_UNIFIED_SETTINGS.fontFamilySans}
       value={settings.fontFamilySans}
@@ -1477,57 +1470,6 @@ function InterfaceFontRow({ preview }: { preview?: ReactNode }) {
   );
 }
 
-function SidebarFontSizeRow() {
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
-  return (
-    <SettingsRow
-      {...searchableSetting("sidebar-font-size")}
-      description="Workspace and thread names in the sidebar. Chat text keeps its current size."
-      resetAction={
-        settings.fontSizeSidebar !== DEFAULT_UNIFIED_SETTINGS.fontSizeSidebar ? (
-          <SettingResetButton
-            label="sidebar font size"
-            onClick={() =>
-              updateSettings({ fontSizeSidebar: DEFAULT_UNIFIED_SETTINGS.fontSizeSidebar })
-            }
-          />
-        ) : null
-      }
-      control={
-        <Select
-          value={String(settings.fontSizeSidebar)}
-          onValueChange={(next) => {
-            if (typeof next !== "string") return;
-            const size = Number(next);
-            if (
-              Number.isInteger(size) &&
-              size >= MIN_SIDEBAR_FONT_SIZE &&
-              size <= MAX_SIDEBAR_FONT_SIZE
-            ) {
-              updateSettings({ fontSizeSidebar: size });
-            }
-          }}
-        >
-          <SelectTrigger size="sm" className="w-22 shrink-0" aria-label="Sidebar font size">
-            <SelectValue>{settings.fontSizeSidebar} px</SelectValue>
-          </SelectTrigger>
-          <SelectPopup align="end" alignItemWithTrigger={false}>
-            {Array.from(
-              { length: MAX_SIDEBAR_FONT_SIZE - MIN_SIDEBAR_FONT_SIZE + 1 },
-              (_, index) => MIN_SIDEBAR_FONT_SIZE + index,
-            ).map((size) => (
-              <SelectItem hideIndicator key={size} value={String(size)}>
-                {size} px
-              </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
-      }
-    />
-  );
-}
-
 function PromptFontRow() {
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
@@ -1543,17 +1485,8 @@ function PromptFontRow() {
       onReset={() =>
         updateSettings({
           fontFamilyComposer: DEFAULT_UNIFIED_SETTINGS.fontFamilyComposer,
-          fontSizePrompt: DEFAULT_UNIFIED_SETTINGS.fontSizePrompt,
         })
       }
-      size={{
-        label: "Prompt font size",
-        min: MIN_PROMPT_FONT_SIZE,
-        max: MAX_PROMPT_FONT_SIZE,
-        value: settings.fontSizePrompt,
-        defaultValue: DEFAULT_UNIFIED_SETTINGS.fontSizePrompt,
-        onChange: (fontSizePrompt) => updateSettings({ fontSizePrompt }),
-      }}
       preview={<PromptFontPreview />}
     />
   );
@@ -1634,7 +1567,7 @@ function TerminalFontRow() {
             code: settings.fontFamilyCode,
             terminal: settings.fontFamilyTerminal,
           })}
-          size={settings.fontSizeTerminal}
+          size={settings.fontSizeTerminal * workbenchTextScale(settings.fontSizeInterface)}
         />
       }
     />
@@ -1730,11 +1663,14 @@ function SimpleFontRows() {
                 code: settings.fontFamilyCode,
                 terminal: settings.fontFamilyTerminal,
               })}
-              size={resolveTerminalFontSizePreference({
-                advanced: false,
-                code: settings.fontSizeCode,
-                terminal: settings.fontSizeTerminal,
-              })}
+              size={
+                workbenchTextScale(settings.fontSizeInterface) *
+                resolveTerminalFontSizePreference({
+                  advanced: false,
+                  code: settings.fontSizeCode,
+                  terminal: settings.fontSizeTerminal,
+                })
+              }
             />
           </>
         }
@@ -1792,7 +1728,6 @@ function TypographySection() {
       }
     >
       {advanced ? <FontSettingsGroup /> : <SimpleFontRows />}
-      <SidebarFontSizeRow />
       <WordWrapRow />
     </SettingsSection>
   );
@@ -1823,7 +1758,7 @@ function FontFamilySettingsRow({
   onValueChange: (value: string) => void;
   onReset: () => void;
   requireMonospace?: boolean;
-  size: {
+  size?: {
     label: string;
     min: number;
     max: number;
@@ -1887,7 +1822,7 @@ function FontFamilySettingsRow({
     onReset();
   };
   const resetAction =
-    value !== defaultValue || size.value !== size.defaultValue ? (
+    value !== defaultValue || size?.value !== size?.defaultValue ? (
       <SettingResetButton label={title.toLowerCase()} onClick={resetToDefault} />
     ) : null;
   const fontEnumeration = useFontEnumeration();
@@ -1958,29 +1893,31 @@ function FontFamilySettingsRow({
   const control = (
     <div className="flex w-full items-center gap-2 sm:w-auto">
       <div className="min-w-0 flex-1 sm:w-44 sm:flex-none">{familyControl}</div>
-      <Select
-        value={String(size.value)}
-        onValueChange={(next) => {
-          if (typeof next !== "string") return;
-          const parsed = Number(next);
-          if (Number.isInteger(parsed) && parsed >= size.min && parsed <= size.max) {
-            size.onChange(parsed);
-          }
-        }}
-      >
-        <SelectTrigger size="sm" className="w-22 shrink-0" aria-label={size.label}>
-          <SelectValue>{size.value} px</SelectValue>
-        </SelectTrigger>
-        <SelectPopup align="end" alignItemWithTrigger={false}>
-          {Array.from({ length: size.max - size.min + 1 }, (_, index) => size.min + index).map(
-            (px) => (
-              <SelectItem hideIndicator key={px} value={String(px)}>
-                {px} px
-              </SelectItem>
-            ),
-          )}
-        </SelectPopup>
-      </Select>
+      {size ? (
+        <Select
+          value={String(size.value)}
+          onValueChange={(next) => {
+            if (typeof next !== "string") return;
+            const parsed = Number(next);
+            if (Number.isInteger(parsed) && parsed >= size.min && parsed <= size.max) {
+              size.onChange(parsed);
+            }
+          }}
+        >
+          <SelectTrigger size="sm" className="w-22 shrink-0" aria-label={size.label}>
+            <SelectValue>{size.value} px</SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            {Array.from({ length: size.max - size.min + 1 }, (_, index) => size.min + index).map(
+              (px) => (
+                <SelectItem hideIndicator key={px} value={String(px)}>
+                  {px} px
+                </SelectItem>
+              ),
+            )}
+          </SelectPopup>
+        </Select>
+      ) : null}
     </div>
   );
   return (

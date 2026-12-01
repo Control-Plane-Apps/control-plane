@@ -83,7 +83,7 @@ export function moveEntryForKey(today: string, key: string): MoveEntry | undefin
 }
 
 const moveItemClass =
-  "h-8 gap-2.5 rounded-[7px] px-2.5 text-[13.5px] sm:text-[13.5px] data-highlighted:bg-(--hover)";
+  "h-8 gap-2.5 rounded-[7px] px-2.5 text-[0.84375rem] sm:text-[0.84375rem] data-highlighted:bg-(--hover)";
 const movePopupClass =
   "max-w-(--available-width) rounded-[14px] border-0 bg-(--surface) shadow-(--shadow-pop) dark:shadow-(--shadow-pop) [&>div]:p-1.5";
 
@@ -127,7 +127,7 @@ export function TaskMoveMenu(props: {
           {entry.key}
         </kbd>
       )}
-      {entry.hint && <span className="text-[12.5px] text-(--text-3)">{entry.hint}</span>}
+      {entry.hint && <span className="text-[0.78125rem] text-(--text-3)">{entry.hint}</span>}
       {isHomeAtTarget(props.home, entry.target, props.today) && (
         <CheckIcon aria-label="Current" className="size-3.5 text-foreground" />
       )}
@@ -195,13 +195,13 @@ export function TaskMoveMenu(props: {
             className="w-full [--cell-size:30px] sm:[--cell-size:30px] [&_table]:w-full [&_table]:table-fixed"
             classNames={{
               month_caption: "mx-0 me-20 h-6 justify-start px-1",
-              caption_label: "text-[13px] font-semibold sm:text-[13px]",
+              caption_label: "text-[0.8125rem] font-semibold sm:text-[0.8125rem]",
               nav: "end-0 w-fit",
               button_next: "size-6 text-(--text-3)",
               button_previous: "size-6 text-(--text-3)",
-              weekday: "h-5 text-[11px] font-normal text-(--text-3)",
+              weekday: "h-5 text-[0.6875rem] font-normal text-(--text-3)",
               day_button:
-                "h-[30px] w-full rounded-full text-[12.5px] tabular-nums text-(--text-3) sm:text-[12.5px] in-data-selected:bg-transparent in-data-selected:font-semibold in-data-selected:text-foreground in-data-selected:inset-ring-[1.5px] in-data-selected:inset-ring-foreground",
+                "h-[30px] w-full rounded-full text-[0.78125rem] tabular-nums text-(--text-3) sm:text-[0.78125rem] in-data-selected:bg-transparent in-data-selected:font-semibold in-data-selected:text-foreground in-data-selected:inset-ring-[1.5px] in-data-selected:inset-ring-foreground",
               today: "relative",
             }}
           />

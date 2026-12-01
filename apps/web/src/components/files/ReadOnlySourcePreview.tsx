@@ -6,6 +6,7 @@ import { useTheme } from "~/hooks/useTheme";
 import { resolveDiffThemeName } from "~/lib/diffRendering";
 import { PREFERRED_HIGHLIGHTER } from "~/lib/syntaxHighlighting";
 
+import { useSourceFileMetrics } from "./useSourceFileMetrics";
 import { FILE_LINK_REVEAL_UNSAFE_CSS } from "./fileSurfaceChrome";
 
 /**
@@ -20,6 +21,7 @@ export default function ReadOnlySourcePreview(props: {
   readonly onPostRender?: FileOptions<unknown>["onPostRender"];
 }) {
   const { resolvedTheme } = useTheme();
+  const metrics = useSourceFileMetrics();
   const wordWrap = useClientSettings((settings) => settings.wordWrap);
   return (
     <DiffWorkerPoolProvider>
@@ -29,6 +31,8 @@ export default function ReadOnlySourcePreview(props: {
         config={{ overscrollSize: 600, intersectionObserverMargin: 1200 }}
       >
         <File
+          key={metrics.lineHeight}
+          metrics={metrics}
           file={{
             name: props.name,
             contents: props.text,
@@ -43,7 +47,7 @@ export default function ReadOnlySourcePreview(props: {
             unsafeCSS: FILE_LINK_REVEAL_UNSAFE_CSS,
             ...(props.onPostRender ? { onPostRender: props.onPostRender } : {}),
           }}
-          className="min-h-full"
+          className="min-h-full [--diffs-line-height:1.25rem]"
         />
       </Virtualizer>
     </DiffWorkerPoolProvider>

@@ -260,7 +260,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                   ) : null,
                 )}
               {selectedEntries.length > 3 ? (
-                <span className="relative z-30 flex size-4 items-center justify-center rounded-full bg-[var(--chat-composer-glass-surface,var(--background))] text-[9px] ring-2 ring-[var(--chat-composer-glass-surface,var(--background))]">
+                <span className="relative z-30 flex size-4 items-center justify-center rounded-full bg-[var(--chat-composer-glass-surface,var(--background))] text-[0.5625rem] ring-2 ring-[var(--chat-composer-glass-surface,var(--background))]">
                   +{selectedEntries.length - 3}
                 </span>
               ) : null}
@@ -275,7 +275,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               iconClassName={cn("size-4", props.activeProviderIconClassName)}
               indicatorBackground={props.instanceIndicatorBackground ?? "var(--contrast-input)"}
               badgeClassName={cn(
-                "right-[-0.125rem] bottom-[-0.125rem] h-3 min-w-3 px-0.5 text-[7px]",
+                "right-[-0.125rem] bottom-[-0.125rem] h-3 min-w-3 px-0.5 text-[0.4375rem]",
                 size === "xs" && "shadow-none",
               )}
             />
@@ -339,7 +339,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           : {})}
         className={cn(
           "before:hidden [--viewport-inline-padding:0]",
-          showSettings && "rounded-[14px] bg-(--surface)! shadow-(--shadow-pop)!",
+          showSettings && "rounded-[0.875rem] bg-(--surface)! shadow-(--shadow-pop)!",
         )}
         viewportClassName={
           showSettings

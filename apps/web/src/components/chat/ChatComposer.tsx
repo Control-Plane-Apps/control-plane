@@ -938,6 +938,7 @@ import {
   type ProviderInstanceEntry,
 } from "../../providerInstances";
 import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
+import { workbenchTextScale } from "../../appearanceFonts";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
 import {
   isVideoAttachment,
@@ -3154,9 +3155,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   useLayoutEffect(() => {
     const composerForm = composerFormRef.current;
     if (!composerForm) return;
-    const measureComposerFormWidth = () => composerForm.clientWidth;
+    const interfaceScale = workbenchTextScale(settings.fontSizeInterface);
     const measureFooterCompactness = () => {
-      const composerFormWidth = measureComposerFormWidth();
+      const composerFormWidth = composerForm.clientWidth / interfaceScale;
       const footerCompact = shouldUseCompactComposerFooter(composerFormWidth, {
         hasWideActions: composerFooterHasWideActions,
       });
@@ -3183,9 +3184,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           active: panelAnimationsActive,
           durationMs: panelAnimationDurationMs,
           breakpoint: {
-            value: composerFooterHasWideActions
-              ? COMPOSER_FOOTER_WIDE_ACTIONS_COMPACT_BREAKPOINT_PX
-              : COMPOSER_FOOTER_COMPACT_BREAKPOINT_PX,
+            value:
+              (composerFooterHasWideActions
+                ? COMPOSER_FOOTER_WIDE_ACTIONS_COMPACT_BREAKPOINT_PX
+                : COMPOSER_FOOTER_COMPACT_BREAKPOINT_PX) * interfaceScale,
             unit: "px",
           },
         })
@@ -3212,6 +3214,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeThreadId,
     composerFooterActionLayoutKey,
     composerFooterHasWideActions,
+    settings.fontSizeInterface,
     isComposerApprovalState,
     isComposerCollapsedMobile,
     panelAnimationDurationMs,
@@ -4978,7 +4981,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       {composerControlsInStrip && restingControlsHaveLeadingContext ? (
         <ComposerControlSeparator
           size="xs"
-          className="@max-[400px]/composer-surface:hidden"
+          className="@max-[25rem]/composer-surface:hidden"
           data-resting-controls-separator="true"
         />
       ) : null}
@@ -5058,8 +5061,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         size={composerControlsInStrip ? "xs" : "sm"}
         triggerClassName={
           composerControlsInStrip
-            ? "min-w-13 shrink text-[length:var(--fs-chip)]! font-medium text-(--text-2) @max-[640px]/composer-surface:[&_[data-chat-provider-model-picker-label]]:w-0 @max-[640px]/composer-surface:[&_[data-chat-provider-model-picker-label]]:flex-none"
-            : "h-[30px] min-h-[30px] rounded-full px-2.5 text-[length:var(--fs-chip)]! font-medium text-(--text-2) data-popup-open:bg-(--selected)"
+            ? "min-w-13 shrink text-[length:var(--fs-chip)]! font-medium text-(--text-2) @max-[40rem]/composer-surface:[&_[data-chat-provider-model-picker-label]]:w-0 @max-[40rem]/composer-surface:[&_[data-chat-provider-model-picker-label]]:flex-none"
+            : "h-[1.875rem] min-h-[1.875rem] rounded-full px-2.5 text-[length:var(--fs-chip)]! font-medium text-(--text-2) data-popup-open:bg-(--selected)"
         }
         terminalOpen={terminalOpen}
         open={isComposerModelPickerOpen}
@@ -6348,7 +6351,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             data-chat-composer-surface="true"
             data-chat-composer-mobile-collapsed={isComposerCollapsedMobile ? "true" : "false"}
             className={cn(
-              "rounded-[20px] transition-[background-color] duration-200",
+              "rounded-[1.25rem] transition-[background-color] duration-200",
               isDragOverComposer ? "bg-accent/45 ring-1 ring-primary/70" : null,
               projectSelectionRequired ? "opacity-75" : null,
               composerProviderState.composerSurfaceClassName,
@@ -6410,7 +6413,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               ref={setComposerMenuAnchor}
               data-chat-composer-body="true"
               className={cn(
-                "relative px-[18px] pb-2.5 pt-3.5",
+                "relative px-[1.125rem] pb-2.5 pt-3.5",
                 isComposerApprovalState && "pb-3 sm:pb-4",
                 isComposerCollapsedMobile && "hidden",
                 isComposerResting && "py-2 sm:py-2",
@@ -6518,14 +6521,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                   alt={image.name}
                                   className="h-full w-full object-cover"
                                   fallback={
-                                    <span className="flex h-full items-center justify-center px-1 text-[10px] text-secondary-label">
+                                    <span className="flex h-full items-center justify-center px-1 text-[0.625rem] text-secondary-label">
                                       {image.name}
                                     </span>
                                   }
                                 />
                               </button>
                             ) : (
-                              <div className="flex h-full w-full items-center justify-center px-1 text-center text-[10px] text-secondary-label">
+                              <div className="flex h-full w-full items-center justify-center px-1 text-center text-[0.625rem] text-secondary-label">
                                 {image.name}
                               </div>
                             )}
@@ -6561,7 +6564,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               </Tooltip>
                             )}
                             {upload?.status === "uploading" && (
-                              <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-background/85 px-1 text-center text-[10px] text-foreground">
+                              <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-background/85 px-1 text-center text-[0.625rem] text-foreground">
                                 {formatAttachmentUploadProgress(upload.progress)}
                               </span>
                             )}
@@ -6661,7 +6664,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                             <PlayIcon className="relative z-10 size-4 fill-current drop-shadow-md" />
                           </button>
                           {upload?.status === "uploading" && (
-                            <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-background/85 px-1 text-center text-[10px] text-foreground">
+                            <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-background/85 px-1 text-center text-[0.625rem] text-foreground">
                               {formatAttachmentUploadProgress(upload.progress)}
                             </span>
                           )}
@@ -6725,7 +6728,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       return (
                         <div
                           key={file.id}
-                          className="flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border bg-(--surface) px-2 py-0.5 font-mono text-[12.5px] text-(--text-2)"
+                          className="flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border bg-(--surface) px-2 py-0.5 font-mono text-[length:var(--fs-secondary)] text-(--text-2)"
                         >
                           <PierreEntryIcon
                             pathValue={file.name}
@@ -6862,7 +6865,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       "leading-[1.47]",
                       isComposerResting || isComposerApprovalState
                         ? "min-h-8"
-                        : "min-h-[22px] sm:min-h-[46px]",
+                        : "min-h-[1.375rem] sm:min-h-[2.875rem]",
                       showMobilePendingAnswerActions && "max-sm:pb-11",
                       isComposerResting && "max-h-8 overflow-hidden whitespace-pre! leading-8",
                     )}
@@ -6986,7 +6989,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                           />
                         }
                       >
-                        <PlusIcon className="size-[17px]" />
+                        <PlusIcon className="size-[1.0625rem]" />
                       </TooltipTrigger>
                       <TooltipPopup>Attach files</TooltipPopup>
                     </Tooltip>

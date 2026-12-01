@@ -116,7 +116,7 @@ function ProjectFilterMenu(props: {
   );
   return (
     <Menu>
-      <MenuTrigger className="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border border-(--border-strong) px-3 text-[13px] font-medium text-(--text-2) hover:bg-(--hover)">
+      <MenuTrigger className="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border border-(--border-strong) px-3 text-[0.8125rem] font-medium text-(--text-2) hover:bg-(--hover)">
         {selected}
         <ChevronDownIcon aria-hidden className="size-3 text-muted-foreground" />
       </MenuTrigger>
@@ -238,7 +238,7 @@ function RangeTab(props: {
       aria-selected={props.selected}
       aria-label={label}
       className={cn(
-        "inline-flex h-[30px] cursor-pointer items-center rounded-full border border-transparent px-[11px] text-[13px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "inline-flex h-[30px] cursor-pointer items-center rounded-full border border-transparent px-[11px] text-[0.8125rem] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
         props.selected
           ? "bg-(--selected) text-foreground"
           : "text-(--text-2) hover:bg-(--hover) hover:text-foreground",
@@ -539,7 +539,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
               key={weekIntent?.text ?? ""}
               intent={weekIntent}
               placeholder="Set this week's intent"
-              className="text-[15px] leading-[23px]"
+              className="text-[0.9375rem] leading-[1.4375rem]"
               onSave={saveIntent("week")}
             />
           </AsideSection>
@@ -566,7 +566,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
           key={`${period.startsOn}:${intent?.text ?? ""}`}
           intent={intent}
           placeholder={`Set this ${horizon}'s intent`}
-          className="pt-4 text-[15px]"
+          className="pt-4 text-[0.9375rem]"
           onSave={saveIntent(horizon)}
         />
         {proposedHere.length > 0 ? (
@@ -588,7 +588,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
               key={taskIntentFor(intents, parent, today)?.text ?? ""}
               intent={taskIntentFor(intents, parent, today)}
               placeholder={`Set this ${parent}'s intent`}
-              className="text-[15px] leading-[23px]"
+              className="text-[0.9375rem] leading-[1.4375rem]"
               onSave={saveIntent(parent)}
             />
           </AsideSection>
@@ -622,7 +622,9 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
                 className="rounded-xl border border-transparent px-2.5 pt-3 pb-1 transition-colors data-[day-drop-over=true]:border-primary data-[day-drop-over=true]:border-dashed data-[day-drop-over=true]:bg-primary/5"
               >
                 <div className="flex items-baseline gap-2 pb-1">
-                  <h2 className="font-semibold text-[15px]">{formatTaskDayTitle(group.date)}</h2>
+                  <h2 className="font-semibold text-[0.9375rem]">
+                    {formatTaskDayTitle(group.date)}
+                  </h2>
                   <span className="text-muted-foreground text-xs">
                     {formatUpcomingOffset(group.date, today)}
                   </span>
@@ -655,7 +657,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
             key={weekIntent?.text ?? ""}
             intent={weekIntent}
             placeholder="Set this week's intent"
-            className="text-[15px] leading-[23px]"
+            className="text-[0.9375rem] leading-[1.4375rem]"
             onSave={saveIntent("week")}
           />
         </AsideSection>
@@ -761,7 +763,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
                   electron={isElectron}
                   className="h-auto min-h-8 flex-wrap gap-x-3 gap-y-2 px-0 sm:px-0"
                 >
-                  <h1 className="min-w-0 flex-auto text-[26px] leading-8 font-semibold tracking-[-0.015em]">
+                  <h1 className="min-w-0 flex-auto text-[1.625rem] leading-8 font-semibold tracking-[-0.015em]">
                     {title}
                   </h1>
                   <div className="no-drag flex flex-wrap items-center gap-1.5">

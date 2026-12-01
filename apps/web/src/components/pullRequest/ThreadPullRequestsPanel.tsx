@@ -119,7 +119,7 @@ function LinkRow({
           {/* Match the full PR list: review verdict, checks, then diff counts.
               Each is absent rather than neutral when the
               host said nothing, so a row without them reads as unknown, not as fine. */}
-          <span className="ml-auto flex shrink-0 items-center gap-1.5 text-[11px]">
+          <span className="ml-auto flex shrink-0 items-center gap-1.5 text-[0.6875rem]">
             {snapshot?.state === "open" &&
             (snapshot.reviewDecision === "approved" ||
               snapshot.reviewDecision === "changes-requested") ? (
@@ -137,7 +137,7 @@ function LinkRow({
             />
           </span>
         </span>
-        <span className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+        <span className="flex min-w-0 items-center gap-1.5 text-[0.6875rem] text-muted-foreground">
           {stack ? (
             <Tooltip>
               <TooltipTrigger

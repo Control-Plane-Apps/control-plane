@@ -28,7 +28,7 @@ function TodayTask(props: { task: Task; setCompleted: TaskActions["setCompleted"
               params={{ view: "today" }}
               search={{ expand: task.id }}
               className={cn(
-                "min-w-0 truncate rounded-sm text-[15px] leading-[22px] outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring",
+                "min-w-0 truncate rounded-sm text-[0.9375rem] leading-[1.375rem] outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring",
                 completed && "text-(--text-3) line-through",
                 completing && "opacity-50",
               )}

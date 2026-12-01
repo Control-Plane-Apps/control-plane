@@ -50,8 +50,8 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
             size="sm"
             className={
               option.decision === "accept"
-                ? "h-8 rounded-full bg-(--text) px-3.5 text-[13px] text-(--on-primary) hover:bg-(--text)"
-                : "h-8 rounded-full px-3.5 text-[13px] text-(--text-2)"
+                ? "h-8 rounded-full bg-(--text) px-3.5 text-[length:var(--fs-chip)] text-(--on-primary) hover:bg-(--text)"
+                : "h-8 rounded-full px-3.5 text-[length:var(--fs-chip)] text-(--text-2)"
             }
             variant={option.decision === "accept" ? "default" : "ghost"}
             disabled={isResponding}

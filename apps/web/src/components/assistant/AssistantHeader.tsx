@@ -76,7 +76,7 @@ export function AssistantHeader(props: AssistantHeaderProps) {
               <span
                 data-testid="assistant-inbox-badge"
                 aria-label={`${props.inboxCount} unread ${props.inboxCount === 1 ? "ping" : "pings"}`}
-                className="ml-auto inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-(--you-surface) px-1 text-[10px] font-semibold text-(--you-text) tabular-nums"
+                className="ml-auto inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-(--you-surface) px-1 text-[0.625rem] font-semibold text-(--you-text) tabular-nums"
               >
                 {props.inboxCount > 9 ? "9+" : props.inboxCount}
               </span>

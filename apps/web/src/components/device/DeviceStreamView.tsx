@@ -300,7 +300,7 @@ export function DeviceStreamView(props: {
                 }}
               >
                 {element.label ? (
-                  <span className="absolute -top-3.5 left-0 max-w-full truncate rounded-sm bg-sky-500 px-1 text-[9px] leading-3.5 text-white">
+                  <span className="absolute -top-3.5 left-0 max-w-full truncate rounded-sm bg-sky-500 px-1 text-[0.5625rem] leading-3.5 text-white">
                     {element.label}
                   </span>
                 ) : null}

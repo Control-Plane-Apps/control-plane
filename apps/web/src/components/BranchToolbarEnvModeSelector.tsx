@@ -70,11 +70,11 @@ export const BranchToolbarEnvModeSelector = memo(function BranchToolbarEnvModeSe
           )}
           <span
             data-composer-label
-            className="min-w-0 max-w-[240px] group-data-[compact]/composer-context:max-w-0"
+            className="min-w-0 max-w-[15rem] group-data-[compact]/composer-context:max-w-0"
           >
             <span
               data-composer-label-motion
-              className="block w-full min-w-0 max-w-[240px] truncate transition-opacity duration-180 ease-[cubic-bezier(0.32,0.72,0,1)] group-data-[compact]/composer-context:opacity-0 motion-reduce:transition-none"
+              className="block w-full min-w-0 max-w-[15rem] truncate transition-opacity duration-180 ease-[cubic-bezier(0.32,0.72,0,1)] group-data-[compact]/composer-context:opacity-0 motion-reduce:transition-none"
             >
               {forceNewWorktree
                 ? resolveEnvModeLabel("worktree")
@@ -126,11 +126,11 @@ export const BranchToolbarEnvModeSelector = memo(function BranchToolbarEnvModeSe
           )}
           <span
             data-composer-label
-            className="min-w-0 max-w-[240px] group-data-[compact]/composer-context:max-w-0"
+            className="min-w-0 max-w-[15rem] group-data-[compact]/composer-context:max-w-0"
           >
             <span
               data-composer-label-motion
-              className="block w-full min-w-0 max-w-[240px] truncate transition-opacity duration-180 ease-[cubic-bezier(0.32,0.72,0,1)] group-data-[compact]/composer-context:opacity-0 motion-reduce:transition-none"
+              className="block w-full min-w-0 max-w-[15rem] truncate transition-opacity duration-180 ease-[cubic-bezier(0.32,0.72,0,1)] group-data-[compact]/composer-context:opacity-0 motion-reduce:transition-none"
             >
               <SelectValue />
             </span>

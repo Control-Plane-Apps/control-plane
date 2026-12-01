@@ -8,16 +8,10 @@
 import {
   DEFAULT_CODE_FONT_SIZE,
   DEFAULT_INTERFACE_FONT_SIZE,
-  DEFAULT_SIDEBAR_FONT_SIZE,
-  DEFAULT_PROMPT_FONT_SIZE,
   MAX_CODE_FONT_SIZE,
   MAX_INTERFACE_FONT_SIZE,
-  MAX_SIDEBAR_FONT_SIZE,
-  MAX_PROMPT_FONT_SIZE,
   MIN_CODE_FONT_SIZE,
   MIN_INTERFACE_FONT_SIZE,
-  MIN_SIDEBAR_FONT_SIZE,
-  MIN_PROMPT_FONT_SIZE,
 } from "@t3tools/contracts";
 
 export const DEFAULT_SANS_FONT_STACK =
@@ -79,11 +73,13 @@ export interface AppearanceFontPreferences {
   readonly code: string;
   readonly composer: string;
   readonly sizeInterface: number;
-  readonly sizeSidebar: number;
-  readonly sizePrompt: number;
   readonly sizeCode: number;
   /** Grayscale `antialiased` rendering; false keeps the heavier platform default. */
   readonly smoothing: boolean;
+}
+
+export function workbenchTextScale(interfaceSize: number): number {
+  return clampInterfaceFontSize(interfaceSize) / DEFAULT_INTERFACE_FONT_SIZE;
 }
 
 /**
@@ -91,8 +87,8 @@ export interface AppearanceFontPreferences {
  * override so the stylesheet defaults (and theme changes) stay in charge.
  *
  * Sizes are always written: the interface size drives the root font size (and
- * with it every rem-based dimension), while the sidebar, prompt, and code sizes
- * stay in absolute pixels so they do not scale twice.
+ * with it every rem-based dimension), and --ui-scale applies the same ratio to
+ * Workbench tokens expressed in design pixels.
  */
 export function applyAppearanceFontVariables(
   root: HTMLElement,
@@ -113,16 +109,13 @@ export function applyAppearanceFontVariables(
     }
   }
 
-  root.style.fontSize = `${clampInterfaceFontSize(preferences.sizeInterface)}px`;
-  root.style.setProperty(
-    "--font-size-sidebar",
-    `${clampSidebarFontSize(preferences.sizeSidebar)}px`,
-  );
-  root.style.setProperty("--font-size-prompt", `${clampPromptFontSize(preferences.sizePrompt)}px`);
-  const code = clampCodeFontSize(preferences.sizeCode);
-  root.style.setProperty("--font-size-code", `${code}px`);
+  const interfaceSize = clampInterfaceFontSize(preferences.sizeInterface);
+  root.style.fontSize = `${interfaceSize}px`;
+  root.style.setProperty("--ui-scale", String(workbenchTextScale(interfaceSize)));
+  const codeSize = `${clampCodeFontSize(preferences.sizeCode) / DEFAULT_INTERFACE_FONT_SIZE}rem`;
+  root.style.setProperty("--font-size-code", codeSize);
   // The @pierre/diffs surfaces read their own hook for code text.
-  root.style.setProperty("--diffs-font-size", `${code}px`);
+  root.style.setProperty("--diffs-font-size", codeSize);
 
   // Inherited from the root; only macOS engines honor the property, so no
   // platform gate is needed here. Smoothing on means grayscale `antialiased`
@@ -147,19 +140,6 @@ export function clampInterfaceFontSize(value: number): number {
     MAX_INTERFACE_FONT_SIZE,
     DEFAULT_INTERFACE_FONT_SIZE,
   );
-}
-
-export function clampSidebarFontSize(value: number): number {
-  return clampFontSize(
-    value,
-    MIN_SIDEBAR_FONT_SIZE,
-    MAX_SIDEBAR_FONT_SIZE,
-    DEFAULT_SIDEBAR_FONT_SIZE,
-  );
-}
-
-export function clampPromptFontSize(value: number): number {
-  return clampFontSize(value, MIN_PROMPT_FONT_SIZE, MAX_PROMPT_FONT_SIZE, DEFAULT_PROMPT_FONT_SIZE);
 }
 
 export function clampCodeFontSize(value: number): number {

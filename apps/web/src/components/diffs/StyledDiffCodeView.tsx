@@ -8,6 +8,8 @@ import {
 } from "@pierre/diffs/react";
 /* oxlint-enable eslint/no-restricted-imports */
 import type { Ref } from "react";
+import { workbenchTextScale } from "~/appearanceFonts";
+import { useClientSettings } from "~/hooks/useSettings";
 
 import { DIFF_SURFACE_THEME_UNSAFE_CSS } from "~/lib/diffRendering";
 import { DiffWorkerPoolProvider } from "../DiffWorkerPoolProvider";
@@ -84,10 +86,10 @@ const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
   border-bottom-color: transparent !important;
   align-items: center !important;
   font-family: var(--font-sans) !important;
-  font-size: 12px !important;
+  font-size: 0.75rem !important;
   line-height: 1 !important;
-  min-height: 32px !important;
-  padding-block: 6px !important;
+  min-height: 2rem !important;
+  padding-block: 0.375rem !important;
   padding-inline: 8px 12px !important;
 }
 
@@ -99,7 +101,7 @@ const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
 }
 
 :is([data-separator="line-info"], [data-separator="line-info-basic"]) {
-  height: 24px !important;
+  height: 1.5rem !important;
   margin-block: 0 !important;
   background-color: var(--code-background) !important;
 }
@@ -117,7 +119,7 @@ const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
   background-color: transparent !important;
   color: color-mix(in srgb, var(--code-foreground) 52%, var(--code-background)) !important;
   font-family: var(--font-sans) !important;
-  font-size: 11px !important;
+  font-size: 0.6875rem !important;
   text-decoration: none !important;
 }
 
@@ -209,7 +211,7 @@ const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
 [data-diffs-header] [data-additions-count],
 [data-diffs-header] [data-deletions-count] {
   font-family: var(--font-mono) !important;
-  font-size: 11px !important;
+  font-size: 0.6875rem !important;
   font-variant-numeric: tabular-nums;
   line-height: 1 !important;
 }
@@ -285,6 +287,7 @@ export function StyledDiffCodeView<LAnnotation = undefined>({
   unsafeCSSExtra,
   ...props
 }: StyledDiffCodeViewProps<LAnnotation>) {
+  const scale = useClientSettings((settings) => workbenchTextScale(settings.fontSizeInterface));
   return (
     <DiffWorkerPoolProvider>
       <CodeView<LAnnotation>
@@ -294,8 +297,8 @@ export function StyledDiffCodeView<LAnnotation = undefined>({
         // outside the panel clipping boundary; actual controls inside retain their own indicators.
         className={
           className
-            ? `diff-render-surface [--code-background:var(--background)] outline-none ${className}`
-            : "diff-render-surface [--code-background:var(--background)] outline-none"
+            ? `diff-render-surface [--diffs-line-height:1.25rem] [--code-background:var(--background)] outline-none ${className}`
+            : "diff-render-surface [--diffs-line-height:1.25rem] [--code-background:var(--background)] outline-none"
         }
         options={{
           ...options,
@@ -303,8 +306,9 @@ export function StyledDiffCodeView<LAnnotation = undefined>({
             ? `${DIFF_VIEW_UNSAFE_CSS}\n${unsafeCSSExtra}`
             : DIFF_VIEW_UNSAFE_CSS,
           itemMetrics: {
-            diffHeaderHeight: 32,
-            hunkSeparatorHeight: 24,
+            lineHeight: 20 * scale,
+            diffHeaderHeight: 32 * scale,
+            hunkSeparatorHeight: 24 * scale,
             // Pierre uses its general file spacing as a fallback in expanded-file layout paths.
             // Keep it zero alongside the explicit paddingTop or expanding the first file can
             // reintroduce the library's default 8px gap above its header.

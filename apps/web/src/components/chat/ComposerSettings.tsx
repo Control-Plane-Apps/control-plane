@@ -109,7 +109,7 @@ export function ComposerSettingSegments(props: {
 }
 
 const row =
-  "relative flex h-9 w-full min-w-0 items-center gap-2.5 rounded-lg px-2.5 text-left text-[13.5px] text-(--text-2) hover:bg-(--hover) focus-within:outline-2 focus-within:outline-ring";
+  "relative flex h-9 w-full min-w-0 items-center gap-2.5 rounded-lg px-2.5 text-left text-[length:var(--fs-status)] text-(--text-2) hover:bg-(--hover) focus-within:outline-2 focus-within:outline-ring";
 const valueClass = "ml-auto truncate font-medium text-(--text)";
 const selectClass =
   "absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default";
@@ -130,15 +130,16 @@ export function ComposerSettings(props: {
 }) {
   const { checkout, machine } = props;
   return (
-    <div aria-label="Composer settings" className="w-[330px] max-w-full p-1.5">
+    <div aria-label="Composer settings" className="w-[20.625rem] max-w-full p-1.5">
       <button
         type="button"
         className={row}
         disabled={props.modelDisabled}
         onClick={props.onOpenModel}
       >
-        <SparklesIcon size={16} /> Model <span className={valueClass}>{props.modelLabel}</span>
-        <ChevronRightIcon size={13} />
+        <SparklesIcon className="size-4 shrink-0" /> Model{" "}
+        <span className={valueClass}>{props.modelLabel}</span>
+        <ChevronRightIcon className="size-[0.8125rem] shrink-0" />
       </button>
       {props.traits}
       <ComposerSettingSegments
@@ -158,9 +159,9 @@ export function ComposerSettings(props: {
         onChange={(value) => props.onModeChange(value === "plan" ? "plan" : "default")}
       />
       <label className={row}>
-        <ShieldIcon size={16} />
+        <ShieldIcon className="size-4 shrink-0" />
         Access<span className={valueClass}>{runtimeModeConfig[props.runtimeMode].label}</span>
-        <ChevronRightIcon size={13} />
+        <ChevronRightIcon className="size-[0.8125rem] shrink-0" />
         <select
           className={selectClass}
           aria-label="Access"
@@ -177,8 +178,9 @@ export function ComposerSettings(props: {
       {(checkout || machine) && <div className="mx-2.5 my-1 border-t" />}
       {machine && (
         <label className={row}>
-          <MonitorIcon size={16} /> Machine <span className={valueClass}>{machine.label}</span>
-          {machine.onSelect && <ChevronRightIcon size={13} />}
+          <MonitorIcon className="size-4 shrink-0" /> Machine{" "}
+          <span className={valueClass}>{machine.label}</span>
+          {machine.onSelect && <ChevronRightIcon className="size-[0.8125rem] shrink-0" />}
           <select
             className={selectClass}
             aria-label="Machine"
@@ -203,9 +205,9 @@ export function ComposerSettings(props: {
       {checkout && (
         <>
           <label className={row}>
-            <FolderIcon size={16} />
+            <FolderIcon className="size-4 shrink-0" />
             Checkout<span className={valueClass}>{resolveEnvModeLabel(checkout.mode)}</span>
-            {!checkout.locked && <ChevronRightIcon size={13} />}
+            {!checkout.locked && <ChevronRightIcon className="size-[0.8125rem] shrink-0" />}
             <select
               className={selectClass}
               aria-label="Checkout"
@@ -225,12 +227,12 @@ export function ComposerSettings(props: {
               requestAnimationFrame(checkout.onOpenBranch);
             }}
           >
-            <GitBranchIcon size={16} />
+            <GitBranchIcon className="size-4 shrink-0" />
             Branch
-            <span className={valueClass + " font-mono text-[12.5px]"}>
+            <span className={valueClass + " font-mono text-[length:var(--fs-secondary)]"}>
               {checkout.branch ?? "Choose branch"}
             </span>
-            <ChevronRightIcon size={13} />
+            <ChevronRightIcon className="size-[0.8125rem] shrink-0" />
           </button>
         </>
       )}

@@ -277,7 +277,7 @@ function JumpHintBadge(props: { label: string }) {
   return (
     <span
       aria-hidden
-      className="pointer-events-none absolute right-1.5 top-1/2 z-10 inline-flex h-5 -translate-y-1/2 items-center rounded-full border border-border/80 bg-background/95 px-1.5 font-mono text-[10px] font-medium tracking-tight text-foreground shadow-sm"
+      className="pointer-events-none absolute right-1.5 top-1/2 z-10 inline-flex h-5 -translate-y-1/2 items-center rounded-full border border-border/80 bg-background/95 px-1.5 font-mono text-[0.625rem] font-medium tracking-tight text-foreground shadow-sm"
     >
       {props.label}
     </span>
@@ -483,7 +483,7 @@ function SnoozePopoverButton(props: {
             className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground/90 hover:bg-accent hover:text-foreground"
           >
             <span className="flex-1">{preset.label}</span>
-            <span className="font-mono text-[10px] text-muted-foreground/60 tabular-nums">
+            <span className="font-mono text-[0.625rem] text-muted-foreground/60 tabular-nums">
               {preset.whenLabel}
             </span>
           </button>
@@ -1388,7 +1388,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     sortable?.isDragging && props.dropVerb !== null ? (
       <span
         role="status"
-        className="pointer-events-none ml-auto inline-flex h-5 shrink-0 items-center gap-1 rounded-sm border border-primary/40 bg-primary/10 px-1.5 text-[11px] font-medium text-primary"
+        className="pointer-events-none ml-auto inline-flex h-5 shrink-0 items-center gap-1 rounded-sm border border-primary/40 bg-primary/10 px-1.5 text-[0.6875rem] font-medium text-primary"
       >
         {dropVerbBadge[props.dropVerb]}
       </span>
@@ -1481,7 +1481,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         {...(fileDropHandlers ?? {})}
         className={cn(
           // Matches the thread row so unrendered rows never shift the list when they paint.
-          "list-none [content-visibility:auto] [contain-intrinsic-size:auto_30px]",
+          "list-none [content-visibility:auto] [contain-intrinsic-size:auto_1.875rem]",
           sortable?.isDragging && "relative z-20",
         )}
       >
@@ -1495,7 +1495,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           aria-keyshortcuts={onMove ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
           className={cn(
             rowSurfaceClassName,
-            "flex h-[var(--thread-row-h)] items-center gap-2 pl-10 pr-2 workbench-sidebar-thread-type",
+            "flex items-center gap-2 pl-10 pr-2 workbench-sidebar-thread-type",
           )}
           onClick={handleClick}
           onDoubleClick={handleDoubleClick}
@@ -1573,7 +1573,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       {...(fileDropHandlers ?? {})}
       className={cn(
         // Matches the h-[4.875rem] content box; the py-0.5 padding is added on top.
-        "list-none py-0.5 [content-visibility:auto] [contain-intrinsic-size:auto_78px]",
+        "list-none py-0.5 [content-visibility:auto] [contain-intrinsic-size:auto_4.875rem]",
         sortable?.isDragging && "relative z-20",
       )}
     >
@@ -1799,7 +1799,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                       showBadge={showInstanceBadge}
                       // Glyph dims, badge stays saturated; offset matches the composer trigger.
                       iconClassName="size-3.5 opacity-60"
-                      badgeClassName="right-[-0.1875rem] bottom-[-0.1875rem] h-3 min-w-3 px-0.5 text-[7px]"
+                      badgeClassName="right-[-0.1875rem] bottom-[-0.1875rem] h-3 min-w-3 px-0.5 text-[0.4375rem]"
                     />
                   </span>
                 ) : null}
@@ -1924,7 +1924,7 @@ const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
               onMouseMove={props.onHighlight}
               onClick={props.onSelect}
               className={cn(
-                "workbench-sidebar-thread-type flex h-[var(--thread-row-h)] w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-row)] px-2.5 text-left leading-tight outline-none",
+                "workbench-sidebar-thread-type flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-row)] px-2.5 text-left leading-tight outline-none",
                 props.isHighlighted || props.isRouteActive
                   ? "bg-sidebar-row-active text-sidebar-foreground"
                   : "text-sidebar-muted-foreground/75 hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
@@ -2194,7 +2194,7 @@ const SidebarProjectFolderBlock = memo(function SidebarProjectFolderBlock({
             {displayName}
           </span>
           {branch ? (
-            <span className="max-w-24 shrink-0 truncate font-mono text-[11px] text-sidebar-muted-foreground">
+            <span className="max-w-24 shrink-0 truncate font-mono text-[0.6875rem] text-sidebar-muted-foreground">
               {branch}
             </span>
           ) : null}
@@ -4259,7 +4259,7 @@ export default function Sidebar() {
       >
         <SidebarGroup
           className={cn(
-            "flex-1 px-[var(--sidebar-content-inset)] pb-1 pt-[15px]",
+            "flex-1 px-[var(--sidebar-content-inset)] pb-1 pt-[0.9375rem]",
             !shellCachesSettled && "invisible",
           )}
         >
@@ -4582,7 +4582,7 @@ export default function Sidebar() {
                     } else {
                       items.push(
                         <li key="settled-view-header" className="list-none">
-                          <div className="flex h-[var(--thread-row-h)] items-center gap-2 px-2 workbench-sidebar-thread-type">
+                          <div className="flex items-center gap-2 px-2 workbench-sidebar-thread-type">
                             <span className="min-w-0 flex-1 truncate text-[length:1em] leading-tight text-sidebar-muted-foreground">
                               Settled
                             </span>

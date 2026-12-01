@@ -52,7 +52,7 @@ export interface TaskRowContext {
 
 function chipClass(active = false) {
   return cn(
-    "inline-flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-(--r-btn) px-2.5 text-[13px] outline-none",
+    "inline-flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-(--r-btn) px-2.5 text-[0.8125rem] outline-none",
     "text-(--text-2) ring-1 ring-border ring-inset hover:bg-(--hover) focus-visible:ring-2 focus-visible:ring-ring data-[popup-open]:bg-(--selected)",
     active && "text-foreground",
   );
@@ -405,7 +405,7 @@ export function TaskRow(props: {
                     >
                       <span
                         className={cn(
-                          "line-clamp-2 min-w-0 break-words text-[15px] leading-[22px]",
+                          "line-clamp-2 min-w-0 break-words text-[0.9375rem] leading-[1.375rem]",
                           "transition-all duration-300 ease-[ease] motion-reduce:transition-none",
                           completed && "text-(--text-3) line-through",
                           completing && "opacity-50",
@@ -503,7 +503,7 @@ function TitleInput(props: { readonly task: Task; readonly context: TaskRowConte
   return (
     <input
       aria-label="Task title"
-      className="min-w-0 flex-1 bg-transparent text-[15px] leading-[22px] outline-none"
+      className="min-w-0 flex-1 bg-transparent text-[0.9375rem] leading-[1.375rem] outline-none"
       value={value}
       maxLength={120}
       onChange={(event) => setValue(event.target.value)}
@@ -530,7 +530,7 @@ function NotesInput(props: { readonly task: Task; readonly context: TaskRowConte
       aria-label="Notes"
       placeholder="Add a note"
       rows={1}
-      className="w-full resize-none bg-transparent text-sm leading-[21px] text-(--text-2) outline-none [field-sizing:content] placeholder:text-(--text-3)"
+      className="w-full resize-none bg-transparent text-sm leading-[1.3125rem] text-(--text-2) outline-none [field-sizing:content] placeholder:text-(--text-3)"
       value={value}
       maxLength={4000}
       onChange={(event) => setValue(event.target.value)}

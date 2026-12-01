@@ -113,10 +113,12 @@ function DryRunEntry(props: {
   return (
     <div className="flex flex-col gap-1">
       <p>Dry run: the entry is written here and never installed.</p>
-      {props.path ? <code className="break-all font-mono text-[11px]">{props.path}</code> : null}
+      {props.path ? (
+        <code className="break-all font-mono text-[0.6875rem]">{props.path}</code>
+      ) : null}
       {props.fireCommand ? (
         <div className="flex items-start gap-1">
-          <code className="min-w-0 flex-1 break-all font-mono text-[11px]">
+          <code className="min-w-0 flex-1 break-all font-mono text-[0.6875rem]">
             {props.fireCommand}
           </code>
           <Button

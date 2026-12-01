@@ -7,7 +7,7 @@ import { cn } from "../../lib/utils";
 import { TaskMoveMenu } from "./TaskMenus";
 
 // Match the label at both Button breakpoints, including inside the narrow Assistant rail.
-const actionText = "text-[13px] sm:text-[13px]";
+const actionText = "text-[0.8125rem] sm:text-[0.8125rem]";
 const ghostAction = cn(buttonVariants({ variant: "ghost", size: "compact" }), actionText);
 
 /**
@@ -37,7 +37,7 @@ export function TaskBulkBar(props: {
       <div
         role="toolbar"
         aria-label="Selected task actions"
-        className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1 rounded-(--r-panel) bg-(--surface) p-1.5 text-[13px] text-foreground shadow-(--shadow-pop)"
+        className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1 rounded-(--r-panel) bg-(--surface) p-1.5 text-[0.8125rem] text-foreground shadow-(--shadow-pop)"
       >
         <span className="px-2 text-(--text-2) tabular-nums">{props.count} selected</span>
         <span aria-hidden className="mx-0.5 h-4 w-px bg-border" />

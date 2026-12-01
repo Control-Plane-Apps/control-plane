@@ -14,7 +14,7 @@ export function PlanDecisionButtons({ actions }: { actions: ProposedPlanActions 
     <>
       <Button
         size="compact"
-        className="rounded-full bg-(--text) px-3 text-[12.5px] text-(--on-primary) hover:bg-(--text)"
+        className="rounded-full bg-(--text) px-3 text-[length:var(--fs-secondary)] text-(--on-primary) hover:bg-(--text)"
         disabled={actions.disabled}
         onClick={actions.onBuild}
       >
@@ -23,7 +23,7 @@ export function PlanDecisionButtons({ actions }: { actions: ProposedPlanActions 
       <Button
         size="compact"
         variant="ghost"
-        className="rounded-full px-3 text-[12.5px] text-(--text-2)"
+        className="rounded-full px-3 text-[length:var(--fs-secondary)] text-(--text-2)"
         disabled={actions.disabled}
         onClick={actions.onRevise}
       >

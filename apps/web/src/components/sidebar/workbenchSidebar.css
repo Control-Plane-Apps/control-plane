@@ -1,23 +1,22 @@
-/* Adjust the Workbench type scale by the user's independent sidebar size setting. */
 [data-app-sidebar] {
   border-inline-end-width: 0;
-  --sidebar-font-adjustment: calc(var(--font-size-sidebar, 16px) - 16px);
 }
 
 .workbench-sidebar-row-type {
-  font-size: calc(var(--fs-row) + var(--sidebar-font-adjustment, 0px));
+  font-size: var(--fs-row);
 }
 
 .workbench-sidebar-row-count {
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
-  line-height: 20px;
+  line-height: 1.25rem;
   font-variant-numeric: tabular-nums;
   color: var(--text-3);
 }
 
 .workbench-sidebar-thread-type {
-  font-size: calc(var(--fs-thread) + var(--sidebar-font-adjustment, 0px));
+  height: var(--thread-row-h);
+  font-size: var(--fs-thread);
 }
 
 .workbench-sidebar-title {
@@ -56,7 +55,7 @@
 }
 
 .workbench-sidebar-assistant-count {
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   background-color: var(--primary);
   color: var(--on-primary);
 }

@@ -44,7 +44,10 @@ export function SidebarTasksSection(props: {
         )}
         data-task-drop-today=""
       >
-        <ListTodoIcon aria-hidden className="mx-[1.5px] size-[17px] text-[var(--text-2)]" />
+        <ListTodoIcon
+          aria-hidden
+          className="mx-[0.09375rem] size-[1.0625rem] text-[var(--text-2)]"
+        />
         <span className="min-w-0 flex-1 truncate font-medium">Tasks</span>
         {unavailableLabel !== null ? (
           <WifiOffIcon

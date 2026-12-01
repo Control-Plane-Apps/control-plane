@@ -223,7 +223,7 @@ export function PullRequestDetailGhost({ seed }: { seed?: PullRequestListEntry |
                   return (
                     <span
                       key={label.name}
-                      className="inline-flex h-5 max-w-32 items-center gap-1 truncate rounded-full border border-border/70 bg-muted/40 px-2 text-[10px] text-muted-foreground"
+                      className="inline-flex h-5 max-w-32 items-center gap-1 truncate rounded-full border border-border/70 bg-muted/40 px-2 text-[0.625rem] text-muted-foreground"
                     >
                       <span
                         aria-hidden

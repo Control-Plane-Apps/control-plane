@@ -1232,7 +1232,7 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
         <ComposerCitationCommentContext value={citationCommentActions}>
           <div
             className={cn(
-              "relative [font-family:var(--font-composer,var(--font-sans))] [font-size:var(--font-size-prompt,var(--fs-msg))] [@media(max-width:39.999rem)_and_(pointer:coarse)]:[font-size:max(var(--font-size-prompt,1rem),16px)]",
+              "relative [font-family:var(--font-composer,var(--font-sans))] text-[length:var(--fs-msg)] [@media(max-width:39.999rem)_and_(pointer:coarse)]:[font-size:max(var(--fs-msg),16px)]",
               containerClassName,
             )}
           >

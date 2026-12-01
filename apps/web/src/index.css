@@ -1055,8 +1055,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 }
 
 [data-app-sidebar] {
-  /* Sidebar text has its own size; controls and spacing keep their existing geometry. */
-  font-size: var(--font-size-sidebar, 16px);
+  font-size: 1rem;
 }
 
 /* Theme files are expressed in app color roles and mapped to the existing

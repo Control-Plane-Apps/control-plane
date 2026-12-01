@@ -241,12 +241,12 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
                 type="button"
                 aria-label="Open command palette"
                 onClick={() => openCommandPalette()}
-                className="inline-flex h-8 cursor-pointer items-center justify-center rounded-[7px] px-2 text-[var(--text-3)] outline-none hover:bg-sidebar-row-hover hover:text-(--text) focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex h-8 cursor-pointer items-center justify-center rounded-[0.4375rem] px-2 text-[var(--text-3)] outline-none hover:bg-sidebar-row-hover hover:text-(--text) focus-visible:ring-2 focus-visible:ring-ring"
               />
             }
           >
             {paletteShortcut ? (
-              <kbd className="rounded-[5px] border border-[var(--border-strong)] px-[5px] py-px font-sans text-[11px]">
+              <kbd className="rounded-[0.3125rem] border border-[var(--border-strong)] px-[0.3125rem] py-px font-sans text-[0.6875rem]">
                 {paletteShortcut}
               </kbd>
             ) : (

@@ -434,7 +434,7 @@ function StatusRow(props: {
               {status.title}
             </span>
             {stall !== null ? (
-              <span className="shrink-0 rounded-sm bg-destructive/10 px-1 py-px font-medium text-[11px] text-destructive-foreground">
+              <span className="shrink-0 rounded-sm bg-destructive/10 px-1 py-px font-medium text-[0.6875rem] text-destructive-foreground">
                 Stalled
               </span>
             ) : null}

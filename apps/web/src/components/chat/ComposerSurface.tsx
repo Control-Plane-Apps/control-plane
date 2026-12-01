@@ -50,7 +50,7 @@ function ContextStrip({ className, ...props }: ComponentProps<"div">) {
     <div
       data-slot="composer-context-strip"
       className={cn(
-        "group/composer-context relative mx-auto flex w-full items-center gap-2 px-[18px] pt-1.5 text-(--text-3)",
+        "group/composer-context relative mx-auto flex w-full items-center gap-2 px-[1.125rem] pt-1.5 text-(--text-3)",
         className,
       )}
       {...props}

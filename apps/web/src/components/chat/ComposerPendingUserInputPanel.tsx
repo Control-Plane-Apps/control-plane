@@ -187,7 +187,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
           }
           data-pending-user-input-toggle={isCollapsed ? "collapsed" : "expanded"}
         >
-          <span className="min-w-0 text-[13.5px] font-medium text-(--text)">
+          <span className="min-w-0 text-[length:var(--fs-status)] font-medium text-(--text)">
             <span className="sr-only">{activeQuestion.header}. </span>
             {activeQuestion.question}
           </span>
@@ -235,9 +235,13 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
                 const content = (
                   <>
                     <div className="min-w-0 flex-1 flex flex-col gap-0.5">
-                      <span className="text-[13px] font-medium">{option.label}</span>
+                      <span className="text-[length:var(--fs-chip)] font-medium">
+                        {option.label}
+                      </span>
                       {option.description && option.description !== option.label ? (
-                        <span className="text-current/75 text-[11px]">{option.description}</span>
+                        <span className="text-current/75 text-[0.6875rem]">
+                          {option.description}
+                        </span>
                       ) : null}
                     </div>
                     {isSelected ? (
@@ -245,7 +249,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
                     ) : shortcutKey !== null ? (
                       <span
                         aria-hidden="true"
-                        className="shrink-0 font-sans text-[10px] text-(--text-3) tabular-nums"
+                        className="shrink-0 font-sans text-[0.625rem] text-(--text-3) tabular-nums"
                       >
                         {shortcutKey}
                       </span>

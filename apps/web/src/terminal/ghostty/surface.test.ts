@@ -927,7 +927,7 @@ describe("terminal font resolution", () => {
   it("clamps requested font sizes to the supported range", () => {
     expect(terminalFontSize()).toBe(DEFAULT_TERMINAL_FONT_SIZE);
     expect(terminalFontSize(Number.NaN)).toBe(DEFAULT_TERMINAL_FONT_SIZE);
-    expect(terminalFontSize(13.4)).toBe(13);
+    expect(terminalFontSize(13.4)).toBe(13.4);
     expect(terminalFontSize(2)).toBe(6);
     expect(terminalFontSize(90)).toBe(32);
   });
