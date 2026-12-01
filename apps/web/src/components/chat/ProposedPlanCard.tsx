@@ -15,6 +15,7 @@ import {
 import ChatMarkdown from "../ChatMarkdown";
 import { EllipsisIcon } from "lucide-react";
 import { Button } from "../ui/button";
+import { PlanDecisionButtons, type ProposedPlanActions } from "./ComposerPlanFollowUpBanner";
 import { Input } from "../ui/input";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { cn } from "~/lib/utils";
@@ -40,7 +41,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
   cwd,
   workspaceRoot,
 }: {
-  actions?: { onBuild: () => void; onRevise: () => void } | null;
+  actions?: ProposedPlanActions | null;
   planMarkdown: string;
   environmentId: EnvironmentId;
   threadRef?: ScopedThreadRef | undefined;
@@ -210,12 +211,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
 
       {actions ? (
         <div className="mt-3 flex items-center gap-1.5">
-          <Button size="compact" className="px-3" onClick={actions.onBuild}>
-            Build it
-          </Button>
-          <Button size="compact" variant="ghost-muted" className="px-3" onClick={actions.onRevise}>
-            Revise
-          </Button>
+          <PlanDecisionButtons actions={actions} />
         </div>
       ) : null}
       <Dialog

@@ -18,7 +18,7 @@ export const ComposerPendingApprovalPanel = memo(function ComposerPendingApprova
     approval.requestKind === "mcp-elicitation"
       ? "App access approval"
       : approval.requestKind === "command"
-        ? "Command approval"
+        ? "Run this command?"
         : approval.requestKind === "file-read"
           ? "File read approval"
           : "File change approval";
@@ -34,7 +34,7 @@ export const ComposerPendingApprovalPanel = memo(function ComposerPendingApprova
   return (
     <span
       aria-label={fallbackLabel}
-      className={cn("flex min-w-0 flex-1 flex-col items-start gap-1", className)}
+      className={cn("flex min-w-0 flex-1 flex-col items-start gap-2.5", className)}
       role="group"
     >
       <span className="flex w-full min-w-0 items-center gap-2 text-[13.5px] text-(--text-2)">

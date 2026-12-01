@@ -32,6 +32,7 @@ export function ComposerSettingSegments(props: {
   value: string;
   options: ReadonlyArray<{ id: string; label: string; description?: string | undefined }>;
   disabled?: boolean;
+  disabledOptions?: readonly string[] | undefined;
   onChange: (value: string) => void;
 }) {
   return (
@@ -40,15 +41,15 @@ export function ComposerSettingSegments(props: {
       <div
         role="group"
         aria-label={props.label}
-        className="flex flex-wrap gap-0.5 rounded-2xl bg-(--surface-3) p-0.5"
+        className="flex min-w-0 gap-0.5 overflow-x-auto rounded-full bg-(--surface-3) p-0.5"
       >
         {props.options.map((option) => (
           <button
             key={option.id}
             type="button"
             aria-pressed={props.value === option.id}
-            className="min-h-6 flex-auto rounded-full px-1.5 text-[12.5px] font-medium text-(--text-2) hover:bg-(--hover) aria-pressed:bg-(--surface) aria-pressed:text-(--text) aria-pressed:shadow-sm disabled:opacity-55"
-            disabled={props.disabled}
+            className="h-6 min-w-fit flex-1 whitespace-nowrap rounded-full px-1 text-[12.5px] font-medium text-(--text-2) hover:bg-(--hover) aria-pressed:bg-(--surface) aria-pressed:text-(--text) aria-pressed:shadow-sm disabled:opacity-55"
+            disabled={props.disabled || props.disabledOptions?.includes(option.id)}
             aria-description={option.description}
             onClick={() => props.onChange(option.id)}
           >
@@ -72,8 +73,8 @@ export function ComposerSettings(props: {
   onOpenModel: () => void;
   traits: ReactNode;
   interactionMode: ProviderInteractionMode;
-  showInteractionMode: boolean;
-  onToggleInteractionMode: () => void;
+  supportsPlan: boolean;
+  onModeChange: (mode: ProviderInteractionMode) => void;
   runtimeMode: RuntimeMode;
   onRuntimeModeChange: (mode: RuntimeMode) => void;
   checkout?: ComposerCheckoutSettings | undefined;
@@ -93,19 +94,22 @@ export function ComposerSettings(props: {
         <ChevronRightIcon size={13} />
       </button>
       {props.traits}
-      {props.showInteractionMode && (
-        <ComposerSettingSegments
-          label="Mode"
-          value={props.interactionMode}
-          options={[
-            { id: "default", label: "Chat" },
-            { id: "plan", label: "Plan" },
-          ]}
-          onChange={(value) => {
-            if (value !== props.interactionMode) props.onToggleInteractionMode();
-          }}
-        />
-      )}
+      <ComposerSettingSegments
+        label="Mode"
+        value={props.interactionMode}
+        options={[
+          { id: "default", label: "Chat" },
+          {
+            id: "plan",
+            label: "Plan",
+            description: props.supportsPlan
+              ? undefined
+              : "This provider does not support Plan mode.",
+          },
+        ]}
+        disabledOptions={props.supportsPlan ? undefined : ["plan"]}
+        onChange={(value) => props.onModeChange(value === "plan" ? "plan" : "default")}
+      />
       <label className={row}>
         <ShieldIcon size={16} />
         Access<span className={valueClass}>{runtimeModeConfig[props.runtimeMode].label}</span>

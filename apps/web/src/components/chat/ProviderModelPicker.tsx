@@ -221,6 +221,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         render={
           <ComposerControl
             ref={triggerRef}
+            data-composer-settings-trigger={props.settingsMenu ? "" : undefined}
             data-composer-shortcut={
               props.settingsMenu ? "composer.mode composer.effort" : undefined
             }

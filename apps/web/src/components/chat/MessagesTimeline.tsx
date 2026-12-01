@@ -1,3 +1,4 @@
+import type { ProposedPlanActions } from "./ComposerPlanFollowUpBanner";
 import { WorkingTimer } from "./WorkingTimer";
 import "./timeline.css";
 import { ArrowUpIcon, ClockIcon, ReplyIcon } from "lucide-react";
@@ -288,10 +289,8 @@ import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 // components (WorkingTimer, LiveElapsed) handle it.
 // ---------------------------------------------------------------------------
 
-interface TimelinePlanActions {
+interface TimelinePlanActions extends ProposedPlanActions {
   planId: string;
-  onBuild: () => void;
-  onRevise: () => void;
 }
 
 interface TimelineRowSharedState {

@@ -305,6 +305,7 @@ import {
 import {
   useClientSettings,
   useClientSettingsHydrated,
+  useUpdateClientSettings,
   useEnvironmentSettings,
 } from "../hooks/useSettings";
 import { useNowMinute } from "../hooks/useNowMinute";
@@ -1643,6 +1644,7 @@ export default function ChatView(props: ChatViewProps) {
   }, [routeKind, routeThreadRef, routeThreadState]);
   const markThreadVisited = useUiStateStore((store) => store.markThreadVisited);
   const settings = useEnvironmentSettings(environmentId);
+  const updateClientSettings = useUpdateClientSettings();
   const setStickyComposerModelSelection = useComposerDraftStore(
     (store) => store.setStickyModelSelection,
   );
@@ -4611,7 +4613,11 @@ export default function ChatView(props: ChatViewProps) {
 
   const handleInteractionModeChange = useCallback(
     (mode: ProviderInteractionMode) => {
-      if (mode === "plan" && !interactionModeEnabled) return;
+      if (mode === "plan" && !interactionModeEnabled) {
+        if (!activeProviderStatus || activeProviderStatus.showInteractionModeToggle === false)
+          return;
+        void updateClientSettings({ planModeEnabled: true });
+      }
       if (mode === interactionMode) return;
       setComposerDraftInteractionMode(composerDraftTarget, mode);
       if (isLocalDraftThread) {
@@ -4622,6 +4628,8 @@ export default function ChatView(props: ChatViewProps) {
     [
       interactionMode,
       interactionModeEnabled,
+      activeProviderStatus,
+      updateClientSettings,
       isLocalDraftThread,
       scheduleComposerFocus,
       composerDraftTarget,
@@ -10249,6 +10257,40 @@ export default function ChatView(props: ChatViewProps) {
     ) : null
   ) : null;
 
+  const planActions =
+    activeProposedPlan &&
+    hasActionableProposedPlan(activeProposedPlan) &&
+    (showPlanFollowUpPrompt ||
+      (activeLatestTurn && activeProposedPlan.turnId === activeLatestTurn.turnId)) &&
+    !composerHasAttachments &&
+    pendingUserInputs.length === 0 &&
+    !activePendingApproval
+      ? {
+          planId: activeProposedPlan.id,
+          disabled:
+            !interactionModeEnabled ||
+            isConnecting ||
+            isSendBusy ||
+            isRevertingCheckpoint ||
+            activeEnvironmentUnavailable ||
+            feedbackUploading ||
+            threadDetailLoading ||
+            worktreeSetupBlocksSend ||
+            projectCloneSendBlockReason !== null ||
+            activeProviderStatus === null,
+          onBuild: () => {
+            void onSubmitPlanFollowUp({
+              text: buildPlanImplementationPrompt(activeProposedPlan.planMarkdown),
+              interactionMode: "default",
+            });
+          },
+          onRevise: () => {
+            handleInteractionModeChange("plan");
+            focusComposer();
+          },
+        }
+      : null;
+
   const workspaceFileDropHandlers = makeWorkspaceFileDropHandlers({
     setDragActive: setIsWorkspaceFileDragActive,
     addFiles: (files) => composerRef.current?.addDroppedFiles(files),
@@ -10489,26 +10531,7 @@ export default function ChatView(props: ChatViewProps) {
                   hideEmptyPlaceholder={isDraftHeroState || threadDetailLoading}
                   topFadeEnabled={!hasTimelineTopBanner}
                   showTurnMinimap={showsTurnMinimap(timelineAssistantRole)}
-                  planActions={
-                    !paintOnlyDisplayedTimeline &&
-                    showPlanFollowUpPrompt &&
-                    activeProposedPlan &&
-                    !isConnecting &&
-                    !isSendBusy &&
-                    !isRevertingCheckpoint &&
-                    !activePendingApproval
-                      ? {
-                          planId: activeProposedPlan.id,
-                          onBuild: () => {
-                            void onSubmitPlanFollowUp({
-                              text: buildPlanImplementationPrompt(activeProposedPlan.planMarkdown),
-                              interactionMode: "default",
-                            });
-                          },
-                          onRevise: focusComposer,
-                        }
-                      : null
-                  }
+                  planActions={paintOnlyDisplayedTimeline ? null : planActions}
                   assistantTimeline={assistantTimeline}
                   loadEarlier={paintOnlyDisplayedTimeline ? null : loadEarlierTurns}
                   queuedMessages={
@@ -10714,6 +10737,7 @@ export default function ChatView(props: ChatViewProps) {
                             activePendingDraftAnswers={activePendingDraftAnswers}
                             activePendingQuestionIndex={activePendingQuestionIndex}
                             respondingRequestIds={respondingRequestIds}
+                            planActions={planActions}
                             showPlanFollowUpPrompt={showPlanFollowUpPrompt}
                             activeProposedPlan={activeProposedPlan}
                             activeTasksProgress={activeComposerTasksProgress}

@@ -64,6 +64,38 @@
   line-height: 1.25rem;
 }
 
+/* Keep the code readable at rest and the controls reachable by keyboard and touch. */
+@media (hover: hover) {
+  [data-timeline-root] .chat-markdown-codeblock {
+    position: relative;
+  }
+
+  [data-timeline-root]
+    .chat-markdown-codeblock:not([data-has-title])
+    .chat-markdown-codeblock-header {
+    position: absolute;
+    inset: 0 0 auto auto;
+    gap: 0.25rem;
+    border-radius: 0 0 0 6px;
+    background: var(--surface-2);
+  }
+
+  [data-timeline-root]
+    .chat-markdown-codeblock:not(:hover):not(:focus-within)
+    .chat-markdown-codeblock-header
+    [role="toolbar"] {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  [data-timeline-root]
+    .chat-markdown-codeblock:not([data-has-title]):not(:hover):not(:focus-within)
+    .chat-markdown-codeblock-header {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
 [data-timeline-root] [data-assistant-citation-chip] {
   height: 20px;
   border-radius: var(--r-chip);

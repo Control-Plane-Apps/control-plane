@@ -256,7 +256,7 @@ import { ComposerImageThumbnail } from "./ComposerImageThumbnail";
 import { ComposerPrimaryActions } from "./ComposerPrimaryActions";
 import { ComposerPendingApprovalPanel } from "./ComposerPendingApprovalPanel";
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
-import { ComposerPlanFollowUpBanner } from "./ComposerPlanFollowUpBanner";
+import { ComposerPlanFollowUpBanner, type ProposedPlanActions } from "./ComposerPlanFollowUpBanner";
 import {
   ComposerControl,
   ComposerControlIcon,
@@ -929,10 +929,8 @@ import {
   PlusIcon,
   PencilRulerIcon,
   PlayIcon,
-  ShieldIcon,
   XIcon,
 } from "lucide-react";
-import { proposedPlanTitle } from "../../proposedPlan";
 import { hasProviderSetup } from "./ProviderStatusBanner";
 import {
   applyProviderInstanceSettings,
@@ -1350,6 +1348,7 @@ export interface ChatComposerProps {
   // Plan
   showPlanFollowUpPrompt: boolean;
   activeProposedPlan: Thread["proposedPlans"][number] | null;
+  planActions: ProposedPlanActions | null;
   activeTasksProgress: ComposerTasksProgress | null;
   activeTaskSteps: readonly ComposerTaskStep[] | null;
   threadSyncPhase: ThreadSyncPhase | null;
@@ -2533,7 +2532,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const showComposerTopDrawer =
     isComposerApprovalState ||
     pendingUserInputs.length > 0 ||
-    (!isComposerCollapsedMobile && showPlanFollowUpPrompt && activeProposedPlan !== null);
+    (!isComposerCollapsedMobile && props.planActions !== null);
   const showCollapsedMobilePromptRow =
     isComposerCollapsedMobile && !isComposerApprovalState && pendingUserInputs.length === 0;
   const showComposerAttachAction =
@@ -5000,8 +4999,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               settingsMenu: {
                 traits: providerTraitsMenuContent,
                 interactionMode,
-                showInteractionMode: planModeUiEnabled,
-                onToggleInteractionMode: toggleInteractionMode,
+                supportsPlan:
+                  selectedProviderStatus != null &&
+                  selectedProviderStatus.showInteractionModeToggle !== false,
+                onModeChange: handleInteractionModeChange,
                 runtimeMode,
                 onRuntimeModeChange: handleRuntimeModeChange,
                 checkout: props.checkoutSettings,
@@ -6198,20 +6199,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 density={activePendingApproval ? "spacious" : "default"}
               >
                 {activePendingApproval ? (
-                  <ComposerBanner.Row
-                    layout="approval"
+                  <div
+                    className="flex min-w-0 flex-col gap-2.5"
                     data-chat-composer-collapsed-controls="true"
                   >
-                    <ComposerBanner.Icon>
-                      <ShieldIcon />
-                    </ComposerBanner.Icon>
-                    <ComposerBanner.Content>
-                      <ComposerPendingApprovalPanel
-                        approval={activePendingApproval}
-                        pendingCount={pendingApprovals.length}
-                      />
-                    </ComposerBanner.Content>
-                    <ComposerBanner.Actions>
+                    <ComposerPendingApprovalPanel
+                      approval={activePendingApproval}
+                      pendingCount={pendingApprovals.length}
+                    />
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <ComposerPendingApprovalActions
                         requestId={activePendingApproval.requestId}
                         isResponding={respondingRequestIds.includes(
@@ -6220,8 +6216,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         options={activePendingApproval.options}
                         onRespondToApproval={onRespondToApproval}
                       />
-                    </ComposerBanner.Actions>
-                  </ComposerBanner.Row>
+                    </div>
+                  </div>
                 ) : !isComposerCollapsedMobile && pendingUserInputs.length > 0 ? (
                   <ComposerPendingUserInputPanel
                     pendingUserInputs={pendingUserInputs}
@@ -6236,10 +6232,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onAdvance={onAdvanceActivePendingUserInput}
                     onDismiss={onDismissActivePendingUserInput}
                   />
-                ) : !isComposerCollapsedMobile && showPlanFollowUpPrompt && activeProposedPlan ? (
+                ) : !isComposerCollapsedMobile && props.planActions ? (
                   <ComposerPlanFollowUpBanner
-                    key={activeProposedPlan.id}
-                    planTitle={proposedPlanTitle(activeProposedPlan.planMarkdown) ?? null}
+                    actions={props.planActions}
+                    onNewThread={handleImplementPlanInNewThreadPrimaryAction}
                   />
                 ) : isComposerCollapsedMobile && pendingUserInputs.length > 0 ? (
                   <div data-chat-composer-collapsed-controls="true">
@@ -7072,7 +7068,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     pendingAction={pendingPrimaryAction}
                     isRunning={phase === "running"}
                     showPlanFollowUpPrompt={
-                      pendingUserInputs.length === 0 && showPlanFollowUpPrompt
+                      pendingUserInputs.length === 0 && showPlanFollowUpPrompt && !props.planActions
                     }
                     promptHasText={prompt.trim().length > 0}
                     isSendBusy={isSendBusy}

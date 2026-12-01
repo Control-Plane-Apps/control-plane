@@ -14,6 +14,7 @@ export function resolveThreadSyncPhase(input: {
   switch (input.status) {
     case "empty":
     case "cached":
+      return input.detailExists ? null : "loading";
     case "synchronizing":
       return input.detailExists ? "syncing" : "loading";
     case "deleted":
