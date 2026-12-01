@@ -425,7 +425,6 @@ function SidebarAssistantRow(props: {
         <button
           type="button"
           aria-label={`New thread in ${project.title}`}
-          title={`New thread in ${project.title}`}
           className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-(--text-3) opacity-0 outline-none hover:text-(--text) focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/assistant:opacity-100"
           onPointerDown={(event) => event.stopPropagation()}
           onClick={() => props.onNewThread(project)}
