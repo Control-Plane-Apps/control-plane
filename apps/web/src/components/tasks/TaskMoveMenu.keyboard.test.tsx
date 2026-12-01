@@ -9,6 +9,9 @@ vi.mock("../ui/menu", () => {
       <div data-open={open}>{children}</div>
     ),
     MenuGroup: Wrapper,
+    MenuSub: Wrapper,
+    MenuSubTrigger: Wrapper,
+    MenuSubPopup: Wrapper,
     MenuItem: Wrapper,
     MenuPopup: ({
       children,
@@ -25,6 +28,13 @@ vi.mock("../ui/menu", () => {
     MenuTrigger: Wrapper,
   };
 });
+vi.mock("../ui/calendar", () => ({
+  Calendar: (props: { onSelect: (day: Date) => void }) => (
+    <button type="button" onClick={() => props.onSelect(new Date(2027, 0, 3))}>
+      January 3
+    </button>
+  ),
+}));
 const { TaskMoveMenu } = await import("./TaskMenus");
 let renderer: ReactTestRenderer;
 afterEach(() => {
@@ -72,4 +82,27 @@ it("opens on each shortcut request and applies menu letter keys without expandin
     expect(onMove).toHaveBeenLastCalledWith({ kind: "commit", horizon });
     expect(renderer.root.findByProps({ "data-open": false })).toBeDefined();
   }
+});
+
+it("applies the calendar selection as a local date and closes the popup", async () => {
+  const onPickDate = vi.fn();
+  const menu = (request: number) => (
+    <TaskMoveMenu
+      home={{ kind: "backlog", horizon: null }}
+      today="2026-12-31"
+      openRequest={request}
+      onMove={vi.fn()}
+      onPickDate={onPickDate}
+    >
+      Move
+    </TaskMoveMenu>
+  );
+  await act(async () => {
+    renderer = create(menu(0));
+  });
+  await act(async () => renderer.update(menu(1)));
+  expect(renderer.root.findByProps({ "data-open": true })).toBeDefined();
+  act(() => renderer.root.findByType("button").props.onClick());
+  expect(onPickDate).toHaveBeenCalledExactlyOnceWith("2027-01-03");
+  expect(renderer.root.findByProps({ "data-open": false })).toBeDefined();
 });

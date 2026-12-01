@@ -114,9 +114,9 @@ describe("TaskRow desktop interactions", () => {
     expect(row.props["data-selected"]).toBe(true);
     expect(row.props.className).not.toContain("bg-");
     const surface = row.findAllByType("div")[0]!;
-    expect(surface.props.className).toContain("px-2 py-2");
-    expect(surface.props.className).toContain("rounded-lg");
-    expect(surface.props.className).toContain("group-data-[selected=true]/task:bg-accent/30");
+    expect(surface.props.className).toContain("px-2.5");
+    expect(surface.props.className).toContain("rounded-[10px]");
+    expect(surface.props.className).toContain("group-data-[selected=true]/task:bg-(--selected)");
     expect(surface.props.className).not.toContain("bg-primary");
   });
   it("replaces selection with the expanded card without a background on its wrapper", async () => {
@@ -125,7 +125,7 @@ describe("TaskRow desktop interactions", () => {
     expect(row.props["data-selected"]).toBeUndefined();
     expect(row.props.className).not.toContain("bg-");
     const surface = row.findAllByType("div")[0]!;
-    expect(surface.props.className).toContain("bg-card");
+    expect(surface.props.className).toContain("bg-(--surface-2)");
     expect(surface.props.className).not.toContain("selected");
     expect(surface.props.className).not.toContain("highlighted");
   });

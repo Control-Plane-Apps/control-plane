@@ -18,10 +18,10 @@ import {
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
-  BellIcon,
   CalendarIcon,
   CheckIcon,
   CircleCheckIcon,
+  Clock3Icon,
   GripVerticalIcon,
   LinkIcon,
   MoreHorizontalIcon,
@@ -51,9 +51,9 @@ export interface TaskRowContext {
 
 function chipClass(active = false) {
   return cn(
-    "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-xs outline-none",
-    "text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
-    active && "bg-accent text-foreground",
+    "inline-flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-(--r-btn) px-2.5 text-[13px] outline-none",
+    "text-(--text-2) ring-1 ring-border ring-inset hover:bg-(--hover) focus-visible:ring-2 focus-visible:ring-ring data-[popup-open]:bg-(--selected)",
+    active && "text-foreground",
   );
 }
 
@@ -73,10 +73,9 @@ function chipClass(active = false) {
  */
 export const CHECK_OFF_DELAY_MS = 350;
 
-/** The square checkbox; dashed while the task is still a proposal. */
+/** Shared by the task row and its drag preview. */
 export function TaskCheckbox(props: {
   readonly checked: boolean;
-  readonly proposed?: boolean;
   readonly label: string;
   readonly onToggle: () => void;
   readonly disabled?: boolean;
@@ -92,23 +91,21 @@ export function TaskCheckbox(props: {
       aria-label={props.label}
       disabled={props.disabled}
       className={cn(
-        "inline-flex size-[18px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] border-[1.5px] outline-none",
+        "inline-flex size-[17px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] border-[1.5px] outline-none",
         "focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default",
         "transition-all duration-200 ease-[ease] motion-reduce:transition-none",
         props.completing && "scale-110",
         props.className,
-        props.proposed
-          ? "border-dashed border-muted-foreground/60"
-          : props.checked
-            ? "border-primary bg-primary text-primary-foreground"
-            : "border-muted-foreground/45 hover:border-foreground/70",
+        props.checked
+          ? "border-transparent bg-(--text-3) text-(--surface)"
+          : "border-(--border-strong) hover:border-(--text-3)",
       )}
       onClick={(event) => {
         event.stopPropagation();
         props.onToggle();
       }}
     >
-      {props.checked ? <CheckIcon aria-hidden className="size-3" strokeWidth={3.2} /> : null}
+      {props.checked ? <CheckIcon aria-hidden className="size-[11px]" strokeWidth={3.2} /> : null}
     </button>
   );
 }
@@ -324,26 +321,25 @@ export function TaskRow(props: {
     >
       <div
         className={cn(
-          "relative flex flex-col rounded-lg transition-colors duration-150",
+          "relative flex flex-col rounded-[10px] px-2.5 transition-colors duration-150",
           expanded
-            ? "-mx-6 my-1.5 border border-border bg-card px-6 py-2.5 shadow-sm"
-            : "-mx-2 my-0.5 px-2 py-2 hover:bg-accent/30 group-data-[selected=true]/task:bg-accent/30 group-data-[highlighted=true]/task:bg-accent/30",
+            ? "bg-(--surface-2) py-3 ring-1 ring-border ring-inset"
+            : "py-[9px] hover:bg-(--hover) group-data-[selected=true]/task:bg-(--selected) group-data-[highlighted=true]/task:bg-(--selected)",
         )}
       >
-        <div className={cn("flex min-w-0 gap-2.5", expanded ? "items-center" : "items-start pr-7")}>
-          {props.draggable ? (
+        <div className={cn("flex min-w-0 items-start gap-3", !expanded && "pr-7")}>
+          {dragEnabled ? (
             <button
               type="button"
               ref={setActivatorNodeRef}
               {...attributes}
-              {...(dragEnabled ? listeners : {})}
+              {...listeners}
               aria-label={`Reorder ${task.title}`}
-              disabled={!dragEnabled}
               className={cn(
                 "absolute inline-flex size-4.5 cursor-grab items-center justify-center rounded text-muted-foreground/60 opacity-0 outline-none",
-                "group-hover/task:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default",
-                expanded ? "left-1" : "-left-4",
-                (expanded || isDragging) && "opacity-100",
+                "group-hover/task:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring",
+                "-left-2.5 top-2.5",
+                isDragging && "opacity-100",
               )}
               onClick={(event) => event.stopPropagation()}
             >
@@ -372,9 +368,7 @@ export function TaskRow(props: {
           <TaskCheckbox
             checked={completed}
             completing={completing}
-            // Collapsed rows top-align, so the box sits on the title's first line
-            // (15px * leading-snug is a 20.6px line, the box is 18px).
-            className={cn(!expanded && "mt-px")}
+            className="mt-[3px]"
             label={completed ? `Reopen ${task.title}` : `Complete ${task.title}`}
             onToggle={toggleCompleted}
           />
@@ -391,7 +385,7 @@ export function TaskRow(props: {
                   render={
                     <button
                       type="button"
-                      className="flex min-w-0 max-w-full flex-auto cursor-pointer items-start gap-2 text-start outline-none"
+                      className="flex min-w-0 max-w-full flex-auto cursor-pointer items-start gap-2 rounded-sm text-start outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       data-task-title
                       aria-expanded={expanded}
                       onClick={(event) => {
@@ -402,9 +396,9 @@ export function TaskRow(props: {
                     >
                       <span
                         className={cn(
-                          "line-clamp-2 min-w-0 break-words font-semibold text-[15px] leading-snug",
+                          "line-clamp-2 min-w-0 break-words text-[15px] leading-[22px]",
                           "transition-all duration-300 ease-[ease] motion-reduce:transition-none",
-                          completed && "font-normal text-muted-foreground line-through",
+                          completed && "text-(--text-3) line-through",
                           completing && "opacity-50",
                         )}
                       >
@@ -432,7 +426,7 @@ export function TaskRow(props: {
                 </TooltipPopup>
               </Tooltip>
               {(status !== undefined && state.kind !== "workstream-done") || meta !== null ? (
-                <span className="flex min-h-[1.2875rem] max-w-full min-w-0 shrink-0 items-center gap-2 text-xs">
+                <span className="flex min-h-[22px] max-w-full min-w-0 shrink-0 items-center gap-2 text-xs">
                   {status !== undefined && state.kind !== "workstream-done" ? (
                     <span className="inline-flex max-w-56 min-w-0 items-center gap-1 text-muted-foreground">
                       <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-success" />
@@ -467,12 +461,12 @@ export function TaskRow(props: {
           />
         ) : null}
         {!expanded && (state.kind === "needs-you" || state.kind === "workstream-done") ? (
-          <div className="ps-6.5 pt-1">
+          <div className="ps-[29px] pt-1">
             <LifecycleLine task={task} state={state} context={context} onOpenThread={openThread} />
           </div>
         ) : null}
         {expanded && (state.kind === "needs-you" || state.kind === "workstream-done") ? (
-          <div className="ps-6.5 pt-2">
+          <div className="ps-[29px] pt-2">
             <LifecycleLine task={task} state={state} context={context} onOpenThread={openThread} />
           </div>
         ) : null}
@@ -500,7 +494,7 @@ function TitleInput(props: { readonly task: Task; readonly context: TaskRowConte
   return (
     <input
       aria-label="Task title"
-      className="min-w-0 flex-1 bg-transparent font-semibold text-[15px] outline-none"
+      className="min-w-0 flex-1 bg-transparent text-[15px] leading-[22px] outline-none"
       value={value}
       maxLength={120}
       onChange={(event) => setValue(event.target.value)}
@@ -525,9 +519,9 @@ function NotesInput(props: { readonly task: Task; readonly context: TaskRowConte
   return (
     <textarea
       aria-label="Notes"
-      placeholder="Notes"
+      placeholder="Add a note"
       rows={1}
-      className="w-full resize-none bg-transparent text-[13px] text-muted-foreground leading-relaxed outline-none [field-sizing:content] placeholder:text-muted-foreground/60"
+      className="w-full resize-none bg-transparent text-sm leading-[21px] text-(--text-2) outline-none [field-sizing:content] placeholder:text-(--text-3)"
       value={value}
       maxLength={4000}
       onChange={(event) => setValue(event.target.value)}
@@ -556,9 +550,9 @@ function ExpandedTask(props: {
   const assistantProjects = selectTaskProjectOptions(context.projects);
   const statuses = project?.assistant?.statuses ?? [];
   return (
-    <div className="flex flex-col gap-2 ps-6.5 pt-1.5">
+    <div className="flex flex-col gap-2.5 ps-[29px] pt-1">
       <NotesInput key={task.notes ?? ""} task={task} context={context} />
-      <div className="flex flex-wrap items-center gap-1">
+      <div className="flex flex-wrap items-center gap-1.5">
         <TaskMoveMenu
           openRequest={props.moveRequest ?? 0}
           home={task.home}
@@ -577,24 +571,6 @@ function ExpandedTask(props: {
           <CalendarIcon aria-hidden className="size-3.5" />
           {formatTaskHome(task.home, context.today)}
         </TaskMoveMenu>
-        {task.home.kind === "date" ? (
-          <TaskReminderMenu
-            time={reminder}
-            className={chipClass(reminder !== undefined)}
-            formatTime={formatTaskTime}
-            onChange={(time) => {
-              if (task.home.kind !== "date") return;
-              const { reminderTime: _drop, ...rest } = task.home;
-              void context.actions.move(
-                task,
-                time === null ? rest : { ...rest, reminderTime: time },
-              );
-            }}
-          >
-            <BellIcon aria-hidden className="size-3.5" />
-            {reminder !== undefined ? formatTaskTime(reminder) : "Remind"}
-          </TaskReminderMenu>
-        ) : null}
         <Menu>
           <MenuTrigger className={chipClass(project !== null)} aria-label="Project">
             {project !== null ? <ProjectFavicon project={project} className="size-3.5" /> : null}
@@ -674,6 +650,24 @@ function ExpandedTask(props: {
           <RepeatIcon aria-hidden className="size-3.5" />
           {task.recurrence !== undefined ? formatTaskRecurrence(task.recurrence) : "Repeat"}
         </TaskRepeatMenu>
+        {task.home.kind === "date" ? (
+          <TaskReminderMenu
+            time={reminder}
+            className={chipClass(reminder !== undefined)}
+            formatTime={formatTaskTime}
+            onChange={(time) => {
+              if (task.home.kind !== "date") return;
+              const { reminderTime: _drop, ...rest } = task.home;
+              void context.actions.move(
+                task,
+                time === null ? rest : { ...rest, reminderTime: time },
+              );
+            }}
+          >
+            <Clock3Icon aria-hidden className="size-3.5" />
+            {reminder !== undefined ? formatTaskTime(reminder) : "Remind"}
+          </TaskReminderMenu>
+        ) : null}
         {!isProposedTask(task) ? <HandToAssistantChip task={task} context={context} /> : null}
       </div>
     </div>
