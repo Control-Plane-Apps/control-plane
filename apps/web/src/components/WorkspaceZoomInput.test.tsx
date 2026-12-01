@@ -14,7 +14,7 @@ it("keeps workspace zoom steady through Control, scrolling and pinch gestures", 
   vi.stubGlobal("window", target);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("document", { activeElement: null, querySelector: () => null });
-  vi.stubGlobal("HTMLElement", class {});
+  vi.stubGlobal("HTMLElement", vi.fn());
   let renderer: ReactTestRenderer | undefined;
   const initialLevel = useWorkspaceZoomStore.getState().level;
   try {
