@@ -43,6 +43,7 @@ export type ComposerProviderState = {
 };
 
 type TraitsRenderInput = {
+  segmented?: boolean;
   provider: ProviderDriverKind;
   instanceId?: ProviderInstanceId;
   threadRef?: ScopedThreadRef;
@@ -205,6 +206,7 @@ function renderTraitsControl(
   }
   return (
     <Component
+      segmented={input.segmented ?? false}
       provider={provider}
       {...(instanceId ? { instanceId } : {})}
       models={models}

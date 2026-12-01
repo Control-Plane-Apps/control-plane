@@ -10405,7 +10405,7 @@ export default function ChatView(props: ChatViewProps) {
             {/* Messages Wrapper */}
             <div
               className={cn(
-                "relative flex min-h-0 flex-1 flex-col bg-background",
+                "relative flex min-h-0 flex-1 flex-col bg-(--surface)",
                 globalAssistantChrome?.inbox ? "hidden" : null,
               )}
             >
@@ -10489,6 +10489,26 @@ export default function ChatView(props: ChatViewProps) {
                   hideEmptyPlaceholder={isDraftHeroState || threadDetailLoading}
                   topFadeEnabled={!hasTimelineTopBanner}
                   showTurnMinimap={showsTurnMinimap(timelineAssistantRole)}
+                  planActions={
+                    !paintOnlyDisplayedTimeline &&
+                    showPlanFollowUpPrompt &&
+                    activeProposedPlan &&
+                    !isConnecting &&
+                    !isSendBusy &&
+                    !isRevertingCheckpoint &&
+                    !activePendingApproval
+                      ? {
+                          planId: activeProposedPlan.id,
+                          onBuild: () => {
+                            void onSubmitPlanFollowUp({
+                              text: buildPlanImplementationPrompt(activeProposedPlan.planMarkdown),
+                              interactionMode: "default",
+                            });
+                          },
+                          onRevise: focusComposer,
+                        }
+                      : null
+                  }
                   assistantTimeline={assistantTimeline}
                   loadEarlier={paintOnlyDisplayedTimeline ? null : loadEarlierTurns}
                   queuedMessages={
@@ -10551,7 +10571,7 @@ export default function ChatView(props: ChatViewProps) {
               >
                 <div
                   data-chat-composer-stack="true"
-                  className="group/composer-stack pointer-events-auto relative z-10 mx-auto w-full max-w-3xl"
+                  className="group/composer-stack pointer-events-auto relative z-10 mx-auto w-full max-w-(--msg-width)"
                 >
                   {isDraftHeroState ? (
                     <div className="absolute inset-x-0 bottom-full z-0">
@@ -10585,6 +10605,49 @@ export default function ChatView(props: ChatViewProps) {
                       <ComposerSurface.Host>
                         <div ref={attachDraftHeroComposerAnchorRef} className="relative z-10">
                           <ChatComposer
+                            activeWorkStartedAt={activeWorkStartedAt}
+                            nextQueuedMessage={nextQueuedMessage}
+                            queuedSendDisabled={
+                              isSendBusy || queueBlockedByPendingRequest || queueSendGate
+                            }
+                            onSendQueuedMessage={onSteerQueuedMessage}
+                            {...(assistantChrome.showGitControls && mountComposerContextStrip
+                              ? {
+                                  checkoutSettings: {
+                                    branch: activeThreadBranch,
+                                    mode: multipleModelSelections !== null ? "worktree" : envMode,
+                                    locked:
+                                      envLocked ||
+                                      multipleModelSelections !== null ||
+                                      (isServerThread && activeWorktreePath !== null),
+                                    onModeChange: onEnvModeChange,
+                                    onOpenBranch: () =>
+                                      branchToolbarRef.current?.openBranchPicker(),
+                                  },
+                                }
+                              : {})}
+                            machineSettings={
+                              activeEnvironmentOption
+                                ? {
+                                    label: autoEnvironmentLabel ?? activeEnvironmentOption.label,
+                                    options: logicalProjectEnvironments,
+                                    selected: autoEnvironmentLabel
+                                      ? "auto"
+                                      : activeThread.environmentId,
+                                    onSelect:
+                                      !envLocked && draftId && hasMultipleEnvironments
+                                        ? onEnvironmentChange
+                                        : undefined,
+                                    onAuto:
+                                      !envLocked &&
+                                      draftId &&
+                                      hasMultipleEnvironments &&
+                                      loadBalancingSettings.loadBalancingEnabled
+                                        ? onAutoEnvironment
+                                        : undefined,
+                                  }
+                                : undefined
+                            }
                             multipleModelSelections={
                               assistantChrome.supportsMultipleModels
                                 ? multipleModelSelections

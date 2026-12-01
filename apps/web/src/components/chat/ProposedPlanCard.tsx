@@ -18,7 +18,6 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { cn } from "~/lib/utils";
-import { Badge } from "../ui/badge";
 import {
   Dialog,
   DialogDescription,
@@ -34,12 +33,14 @@ import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 export const ProposedPlanCard = memo(function ProposedPlanCard({
+  actions,
   planMarkdown,
   environmentId,
   threadRef,
   cwd,
   workspaceRoot,
 }: {
+  actions?: { onBuild: () => void; onRevise: () => void } | null;
   planMarkdown: string;
   environmentId: EnvironmentId;
   threadRef?: ScopedThreadRef | undefined;
@@ -146,17 +147,16 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
   };
 
   return (
-    <div className="rounded-[24px] border border-border/80 bg-card/70 p-4 sm:p-5">
+    <div className="timeline-plan rounded-(--r-panel) border border-border bg-(--surface) px-4 py-3.5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2">
-          <Badge variant="secondary">Plan</Badge>
           {/* Same heading level as the message author headings in the timeline,
               so a plan's own headings nest beneath it in the outline. */}
-          <h3 className="truncate text-sm font-medium text-foreground">{title}</h3>
+          <h3 className="truncate text-[0.8125rem] font-semibold text-foreground">{title}</h3>
         </div>
         <Menu>
           <MenuTrigger
-            render={<Button aria-label="Plan actions" size="icon-xs" variant="outline" />}
+            render={<Button aria-label="Plan actions" size="icon-xs" variant="ghost-muted" />}
           >
             <EllipsisIcon aria-hidden="true" className="size-4" />
           </MenuTrigger>
@@ -171,7 +171,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
           </MenuPopup>
         </Menu>
       </div>
-      <div className="mt-4">
+      <div className="mt-3">
         <div className={cn("relative", canCollapse && !expanded && "max-h-104 overflow-hidden")}>
           {canCollapse && !expanded ? (
             <ChatMarkdown
@@ -208,6 +208,16 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
         ) : null}
       </div>
 
+      {actions ? (
+        <div className="mt-3 flex items-center gap-1.5">
+          <Button size="compact" className="px-3" onClick={actions.onBuild}>
+            Build it
+          </Button>
+          <Button size="compact" variant="ghost-muted" className="px-3" onClick={actions.onRevise}>
+            Revise
+          </Button>
+        </div>
+      ) : null}
       <Dialog
         open={isSaveDialogOpen}
         onOpenChange={(open) => {

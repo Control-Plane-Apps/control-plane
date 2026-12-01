@@ -46,7 +46,8 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
         const button = (
           <Button
             key={option.decision}
-            size="xs"
+            size="sm"
+            className="h-8 rounded-full px-3.5 text-[13px]"
             variant={option.decision === "accept" ? "default" : "outline"}
             disabled={isResponding}
             aria-description={option.warning}

@@ -1,10 +1,11 @@
+import { ComposerSettings } from "./ComposerSettings";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   type ProviderInstanceId,
   type ProviderDriverKind,
   type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import type { VariantProps } from "class-variance-authority";
 import { Badge } from "../ui/badge";
 import { buttonVariants } from "../ui/button";
@@ -48,6 +49,11 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   isComposerOwned?: boolean;
   disabled?: boolean;
   terminalOpen?: boolean;
+  settingsMenu?: Omit<
+    ComponentProps<typeof ComposerSettings>,
+    "modelLabel" | "modelDisabled" | "onOpenModel" | "onClose"
+  >;
+  effortLabel?: string | null;
   open?: boolean;
   triggerVariant?: VariantProps<typeof buttonVariants>["variant"];
   triggerClassName?: string;
@@ -62,6 +68,10 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   const composerFloatingLayerProps = useComposerMenuProps();
   const [uncontrolledIsMenuOpen, setUncontrolledIsMenuOpen] = useState(false);
   const isMenuOpen = props.open ?? uncontrolledIsMenuOpen;
+  const [settingsVisible, setSettingsVisible] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const showSettings = isMenuOpen && !!props.settingsMenu && settingsVisible;
+  if (!isMenuOpen && settingsVisible) setSettingsVisible(false);
   const size = props.size ?? "sm";
 
   // Resolve the active instance entry by exact routing key. The composer
@@ -121,7 +131,10 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     }
 
     const shouldAllowOverlayScroll = (target: EventTarget | null) => {
-      return target instanceof Element && target.closest("[data-model-picker-content]");
+      return (
+        target instanceof Element &&
+        target.closest("[data-model-picker-content], [data-composer-settings-popup]")
+      );
     };
     const preventBackgroundWheel = (event: WheelEvent) => {
       if (shouldAllowOverlayScroll(event.target)) {
@@ -196,17 +209,24 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     <Popover
       open={isMenuOpen}
       onOpenChange={(open) => {
-        if (props.disabled) {
+        if (props.disabled && !props.settingsMenu) {
           setIsMenuOpen(false);
           return;
         }
+        setSettingsVisible(open && !!props.settingsMenu);
         setIsMenuOpen(open);
       }}
     >
       <PopoverTrigger
         render={
           <ComposerControl
-            aria-label={props.triggerAriaLabel ?? allModelNames}
+            ref={triggerRef}
+            data-composer-shortcut={
+              props.settingsMenu ? "composer.mode composer.effort" : undefined
+            }
+            aria-label={
+              props.settingsMenu ? "Composer settings" : (props.triggerAriaLabel ?? allModelNames)
+            }
             variant={props.triggerVariant ?? "ghost"}
             size={size}
             data-chat-provider-model-picker="true"
@@ -215,14 +235,14 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               !props.isComposerOwned && "max-w-48 sm:max-w-56",
               props.triggerClassName,
             )}
-            disabled={props.disabled}
+            disabled={props.disabled && !props.settingsMenu}
           />
         }
       >
         <span
           className={cn("flex min-w-0 flex-1 items-center", size === "xs" ? "gap-1" : "gap-1.5")}
         >
-          {selectedEntries && props.triggerLabel === undefined ? (
+          {selectedEntries && !props.settingsMenu && props.triggerLabel === undefined ? (
             <span className="flex shrink-0 items-center -space-x-1" aria-hidden="true">
               {selectedEntries
                 .slice(0, 3)
@@ -244,7 +264,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                 </span>
               ) : null}
             </span>
-          ) : activeEntry && props.triggerLabel === undefined ? (
+          ) : activeEntry && !props.settingsMenu && props.triggerLabel === undefined ? (
             <ProviderInstanceIcon
               driverKind={activeEntry.driverKind}
               displayName={activeEntry.displayName}
@@ -269,6 +289,13 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               }
             >
               {props.triggerLabel ?? multipleLabel ?? triggerTitle}
+              {props.settingsMenu && props.effortLabel && !multipleLabel && (
+                <>
+                  {" "}
+                  <span aria-hidden="true">·</span>{" "}
+                  <span className="capitalize">{props.effortLabel}</span>
+                </>
+              )}
             </TooltipTrigger>
             <TooltipPopup side="top">{triggerTooltipContent}</TooltipPopup>
           </Tooltip>
@@ -285,33 +312,66 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       <PopoverPopup
         {...(props.isComposerOwned ? composerFloatingLayerProps : {})}
         align="start"
-        className="before:hidden [--viewport-inline-padding:0]"
-        viewportClassName="overflow-hidden! rounded-[calc(var(--radius-lg)-1px)] p-0 [clip-path:inset(0_round_calc(var(--radius-lg)-1px))]"
+        {...(showSettings
+          ? {
+              side: "top" as const,
+              sideOffset: 8,
+              alignOffset: 12,
+              anchor: () =>
+                triggerRef.current?.closest<HTMLElement>("[data-chat-composer-form]") ??
+                triggerRef.current!,
+              "data-composer-settings-popup": true,
+              "aria-label": "Composer settings",
+            }
+          : {})}
+        className={cn(
+          "before:hidden [--viewport-inline-padding:0]",
+          showSettings && "rounded-[14px] bg-(--surface)! shadow-(--shadow-pop)!",
+        )}
+        viewportClassName={
+          showSettings
+            ? "overflow-y-auto p-0"
+            : "overflow-hidden! rounded-[calc(var(--radius-lg)-1px)] p-0 [clip-path:inset(0_round_calc(var(--radius-lg)-1px))]"
+        }
       >
-        <ModelPickerContent
-          activeInstanceId={activeInstanceId}
-          model={props.model}
-          {...(props.selectedModels !== undefined ? { selectedModels: props.selectedModels } : {})}
-          {...(props.onToggleModel
-            ? {
-                onToggleModel: (instanceId: ProviderInstanceId, model: string) => {
-                  if (!props.disabled) props.onToggleModel?.(instanceId, model);
-                },
-              }
-            : {})}
-          lockedProvider={props.lockedProvider}
-          lockedContinuationGroupKey={props.lockedContinuationGroupKey ?? null}
-          instanceEntries={props.instanceEntries}
-          {...(props.keybindings ? { keybindings: props.keybindings } : {})}
-          modelOptionsByInstance={props.modelOptionsByInstance}
-          terminalOpen={props.terminalOpen ?? false}
-          onRequestClose={() => setIsMenuOpen(false)}
-          {...(props.onOpenProviderSetup ? { onOpenProviderSetup: props.onOpenProviderSetup } : {})}
-          {...(props.getModelDisabledReason
-            ? { getModelDisabledReason: props.getModelDisabledReason }
-            : {})}
-          onInstanceModelChange={handleInstanceModelChange}
-        />
+        {showSettings && props.settingsMenu ? (
+          <ComposerSettings
+            {...props.settingsMenu}
+            modelLabel={multipleLabel ?? triggerTitle}
+            modelDisabled={props.disabled}
+            onOpenModel={() => setSettingsVisible(false)}
+            onClose={() => setIsMenuOpen(false)}
+          />
+        ) : (
+          <ModelPickerContent
+            activeInstanceId={activeInstanceId}
+            model={props.model}
+            {...(props.selectedModels !== undefined
+              ? { selectedModels: props.selectedModels }
+              : {})}
+            {...(props.onToggleModel
+              ? {
+                  onToggleModel: (instanceId: ProviderInstanceId, model: string) => {
+                    if (!props.disabled) props.onToggleModel?.(instanceId, model);
+                  },
+                }
+              : {})}
+            lockedProvider={props.lockedProvider}
+            lockedContinuationGroupKey={props.lockedContinuationGroupKey ?? null}
+            instanceEntries={props.instanceEntries}
+            {...(props.keybindings ? { keybindings: props.keybindings } : {})}
+            modelOptionsByInstance={props.modelOptionsByInstance}
+            terminalOpen={props.terminalOpen ?? false}
+            onRequestClose={() => setIsMenuOpen(false)}
+            {...(props.onOpenProviderSetup
+              ? { onOpenProviderSetup: props.onOpenProviderSetup }
+              : {})}
+            {...(props.getModelDisabledReason
+              ? { getModelDisabledReason: props.getModelDisabledReason }
+              : {})}
+            onInstanceModelChange={handleInstanceModelChange}
+          />
+        )}
       </PopoverPopup>
     </Popover>
   );
