@@ -1816,6 +1816,11 @@ it.effect("project.reorder accepts fractional order keys and rejects anything el
   }),
 );
 
+const { mark: _markSchema, ...preMarkProjectShellFields } = OrchestrationProjectShell.fields;
+const decodePreMarkProjectShell = Schema.decodeUnknownEffect(
+  Schema.Struct(preMarkProjectShellFields),
+);
+
 it.effect("preserves unfamiliar project marks on the wire and falls back when rendering", () =>
   Effect.gen(function* () {
     const project = {
@@ -1831,8 +1836,7 @@ it.effect("preserves unfamiliar project marks on the wire and falls back when re
     const shell = yield* decode({ ...project, mark: "future-glyph" });
     assert.strictEqual(shell.mark, "future-glyph");
     assert.strictEqual((yield* decode(project)).mark, undefined);
-    const { mark: _markSchema, ...oldFields } = OrchestrationProjectShell.fields;
-    const oldClient = yield* Schema.decodeUnknownEffect(Schema.Struct(oldFields))(shell);
+    const oldClient = yield* decodePreMarkProjectShell(shell);
     assert.isFalse("mark" in oldClient);
     assert.strictEqual(
       resolveProjectMark(shell),
