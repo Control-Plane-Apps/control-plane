@@ -1213,6 +1213,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   )}
                 >
                   <PanelTabCloseButton
+                    className="workbench-header-icon [&>span]:size-4 [&_svg]:size-4"
                     label={`Close ${title}`}
                     onClick={() => props.onCloseSurface(surface)}
                   >
@@ -1310,13 +1311,13 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   render={
                     <Button
                       aria-label="Add panel surface"
-                      className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
-                      size="icon-xs"
+                      className="workbench-header-icon"
+                      size="icon-sm"
                       variant="ghost"
                     />
                   }
                 >
-                  <Plus className="size-3.5" />
+                  <Plus />
                 </MenuTrigger>
                 <MenuPopup
                   align="start"
@@ -1405,10 +1406,11 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                 render={
                   <span className="inline-flex">
                     <Button
+                      className="workbench-header-icon"
                       aria-label="Scroll tabs left"
                       disabled={!tabScrollState.canScrollLeft}
                       onClick={() => scrollTabs(-1)}
-                      size="icon-xs"
+                      size="icon-sm"
                       variant="ghost"
                     >
                       <ChevronLeft />
@@ -1423,10 +1425,11 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                 render={
                   <span className="inline-flex">
                     <Button
+                      className="workbench-header-icon"
                       aria-label="Scroll tabs right"
                       disabled={!tabScrollState.canScrollRight}
                       onClick={() => scrollTabs(1)}
-                      size="icon-xs"
+                      size="icon-sm"
                       variant="ghost"
                     >
                       <ChevronRight />

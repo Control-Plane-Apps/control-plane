@@ -436,10 +436,7 @@ export const ChatHeader = memo(function ChatHeader({
           )}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
-      <div
-        data-chat-header-actions
-        className="flex shrink-0 items-center justify-end gap-1 [&_button]:[--control-icon-color:var(--text-3)]"
-      >
+      <div data-chat-header-actions className="flex shrink-0 items-center justify-end gap-1">
         {onToggleStatus ? (
           <ProjectStatusButton
             needsCount={statusNeedsCount}
@@ -511,7 +508,7 @@ export function ProjectStatusButton(props: {
             type="button"
             aria-label={needsCount > 0 ? `Status, ${detail}` : "Status"}
             aria-pressed={open}
-            className={open ? "bg-accent" : undefined}
+            className="workbench-header-icon"
             onClick={onToggle}
           />
         }

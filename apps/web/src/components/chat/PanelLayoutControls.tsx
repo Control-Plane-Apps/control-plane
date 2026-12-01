@@ -1,7 +1,7 @@
 import { Maximize2Icon, Minimize2Icon, PanelBottomIcon, PanelRightIcon } from "lucide-react";
 import { memo } from "react";
 
-import { Toggle } from "../ui/toggle";
+import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 interface PanelLayoutControlsProps {
@@ -40,17 +40,17 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       {showTerminalControl ? (
         <Tooltip>
           <TooltipTrigger render={<span className="flex shrink-0" />}>
-            <Toggle
-              className="shrink-0 [-webkit-app-region:no-drag]"
-              pressed={terminalOpen}
-              onPressedChange={onToggleTerminal}
+            <Button
+              className="workbench-header-icon [-webkit-app-region:no-drag]"
+              aria-pressed={terminalOpen}
+              onClick={onToggleTerminal}
               aria-label="Toggle terminal drawer"
               variant="ghost"
-              size="sm"
+              size="icon-sm"
               disabled={!terminalAvailable}
             >
               <PanelBottomIcon className="size-4" />
-            </Toggle>
+            </Button>
           </TooltipTrigger>
           <TooltipPopup side="bottom">
             {terminalAvailable
@@ -61,17 +61,17 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       ) : null}
       <Tooltip>
         <TooltipTrigger render={<span className="flex shrink-0" />}>
-          <Toggle
-            className="shrink-0 [-webkit-app-region:no-drag]"
-            pressed={rightPanelOpen}
-            onPressedChange={onToggleRightPanel}
+          <Button
+            className="workbench-header-icon [-webkit-app-region:no-drag]"
+            aria-pressed={rightPanelOpen}
+            onClick={onToggleRightPanel}
             aria-label={
               liveAgentCount > 0
                 ? `Toggle right panel, ${liveAgentCount} ${liveAgentCount === 1 ? "subagent" : "subagents"} working`
                 : "Toggle right panel"
             }
             variant="ghost"
-            size="sm"
+            size="icon-sm"
             disabled={!rightPanelAvailable}
           >
             <PanelRightIcon className="size-4" />
@@ -83,7 +83,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
                 {liveAgentCount}
               </span>
             ) : null}
-          </Toggle>
+          </Button>
         </TooltipTrigger>
         <TooltipPopup side="bottom">
           {rightPanelAvailable
@@ -111,20 +111,20 @@ export const RightPanelMaximizeControl = memo(function RightPanelMaximizeControl
     <Tooltip>
       <TooltipTrigger
         render={
-          <Toggle
-            className="shrink-0 [-webkit-app-region:no-drag]"
-            pressed={maximized}
-            onPressedChange={onToggle}
+          <Button
+            className="workbench-header-icon [-webkit-app-region:no-drag]"
+            aria-pressed={maximized}
+            onClick={onToggle}
             aria-label={label}
             variant="ghost"
-            size="sm"
+            size="icon-sm"
           >
             {maximized ? (
               <Minimize2Icon className="size-4" />
             ) : (
               <Maximize2Icon className="size-4" />
             )}
-          </Toggle>
+          </Button>
         }
       />
       <TooltipPopup side="bottom">{label}</TooltipPopup>

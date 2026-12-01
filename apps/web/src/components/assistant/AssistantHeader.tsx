@@ -61,7 +61,13 @@ export function AssistantHeader(props: AssistantHeaderProps) {
         <Popover onOpenChange={props.onInboxOpenChange}>
           <PopoverTrigger
             render={
-              <Button size="icon-sm" variant="ghost-muted" aria-label="Inbox" title="Inbox" />
+              <Button
+                className="workbench-header-icon"
+                size="icon-sm"
+                variant="ghost"
+                aria-label="Inbox"
+                title="Inbox"
+              />
             }
           >
             <BellIcon aria-hidden />

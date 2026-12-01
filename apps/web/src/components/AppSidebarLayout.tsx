@@ -2,7 +2,6 @@ import { useAtomValue } from "@effect/atom-react";
 import * as Schema from "effect/Schema";
 import {
   useEffect,
-  useRef,
   useState,
   useSyncExternalStore,
   type CSSProperties,
@@ -16,11 +15,7 @@ import { isCommandPaletteOpen } from "../commandPaletteBus";
 import { isElectron } from "../env";
 import { getLocalStorageItem, removeLocalStorageItem } from "../hooks/useLocalStorage";
 import { isPreviewFocused } from "../lib/previewFocus";
-import {
-  useWorkspaceZoomStore,
-  WORKSPACE_ZOOM_WHEEL_THRESHOLD,
-  workspaceZoomFactor,
-} from "../workspaceZoom";
+import { useWorkspaceZoomStore, workspaceZoomFactor } from "../workspaceZoom";
 import {
   isRichTextBoldShortcut,
   resolveShortcutCommand,
@@ -160,9 +155,8 @@ function WorkspaceZoomFrame({ children }: { children: ReactNode }) {
   );
 }
 
-function WorkspaceZoomInput() {
+export function WorkspaceZoomInput() {
   const apply = useWorkspaceZoomStore((state) => state.apply);
-  const wheelRemainderRef = useRef(0);
 
   useEffect(() => {
     const onMenuAction = window.desktopBridge?.onMenuAction;
@@ -178,16 +172,8 @@ function WorkspaceZoomInput() {
     const onWheel = (event: WheelEvent) => {
       if (!event.ctrlKey && !event.metaKey) return;
       if (isPreviewFocused() || isCommandPaletteOpen()) return;
+      // Chromium also reports trackpad pinches as Control-wheel events.
       event.preventDefault();
-      wheelRemainderRef.current += event.deltaY;
-      while (wheelRemainderRef.current <= -WORKSPACE_ZOOM_WHEEL_THRESHOLD) {
-        apply("in");
-        wheelRemainderRef.current += WORKSPACE_ZOOM_WHEEL_THRESHOLD;
-      }
-      while (wheelRemainderRef.current >= WORKSPACE_ZOOM_WHEEL_THRESHOLD) {
-        apply("out");
-        wheelRemainderRef.current -= WORKSPACE_ZOOM_WHEEL_THRESHOLD;
-      }
     };
 
     const onKeyDown = (event: KeyboardEvent) => {

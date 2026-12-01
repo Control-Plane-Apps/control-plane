@@ -35,7 +35,13 @@ export function ChatHeaderOverflowMenu({
             render={
               <MenuTrigger
                 render={
-                  <Button variant="ghost" size="icon-xs" type="button" aria-label="More actions" />
+                  <Button
+                    className="workbench-header-icon"
+                    variant="ghost"
+                    size="icon-sm"
+                    type="button"
+                    aria-label="More actions"
+                  />
                 }
               />
             }
