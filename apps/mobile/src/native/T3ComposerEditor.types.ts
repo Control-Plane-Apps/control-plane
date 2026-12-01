@@ -45,6 +45,7 @@ export interface ComposerEditorProps {
   readonly editable?: boolean;
   /** Blocks user edits while preserving focus, selection, and the software keyboard. */
   readonly readOnly?: boolean;
+  readonly onContentHeightChange?: (height: number) => void;
   readonly scrollEnabled?: boolean;
   readonly autoCorrect?: boolean;
   readonly spellCheck?: boolean;
