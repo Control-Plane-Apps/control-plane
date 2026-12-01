@@ -218,9 +218,9 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       }}
     >
       <PopoverTrigger
+        ref={triggerRef}
         render={
           <ComposerControl
-            ref={triggerRef}
             data-composer-settings-trigger={props.settingsMenu ? "" : undefined}
             data-composer-shortcut={
               props.settingsMenu ? "composer.mode composer.effort" : undefined
@@ -316,11 +316,23 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         {...(showSettings
           ? {
               side: "top" as const,
-              sideOffset: 8,
-              alignOffset: 12,
-              anchor: () =>
-                triggerRef.current?.closest<HTMLElement>("[data-chat-composer-form]") ??
-                triggerRef.current!,
+              collisionAvoidance: {
+                side: "flip",
+                align: "shift",
+                fallbackAxisSide: "none",
+              } as const,
+              sideOffset: ({ side }) => {
+                const chip = triggerRef.current;
+                const card = chip?.closest("[data-chat-composer-form]");
+                if (!chip || !card) return 8;
+                const triggerRect = chip.getBoundingClientRect();
+                const cardRect = card.getBoundingClientRect();
+                const inset =
+                  side === "top"
+                    ? triggerRect.top - cardRect.top
+                    : cardRect.bottom - triggerRect.bottom;
+                return 8 + Math.max(0, inset);
+              },
               "data-composer-settings-popup": true,
               "aria-label": "Composer settings",
             }
