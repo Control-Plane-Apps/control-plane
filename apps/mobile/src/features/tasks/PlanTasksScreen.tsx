@@ -33,13 +33,23 @@ import {
   findGlobalAssistantProject,
   taskPeriodFor,
   TASK_INTENT_MAX,
+  TASK_TITLE_MAX,
+  type ProjectId,
   type ProjectStatus,
   type Task,
   type TaskHorizon,
   type ThreadId,
 } from "@t3tools/contracts";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Pressable, RefreshControl, ScrollView, View, useWindowDimensions } from "react-native";
+import {
+  Keyboard,
+  Platform,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  View,
+  useWindowDimensions,
+} from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView } from "../../components/AppSymbol";
@@ -66,11 +76,13 @@ import {
   SectionLabel,
   symbol,
   TaskCard,
+  TaskCheckbox,
   UndoBanner,
   useTaskPalette,
   useUndoNotice,
   BARE_INPUT_STYLE,
 } from "./taskUi";
+import { defaultQuickAddHome } from "./quickAddHome";
 import { cloudTaskStore } from "./cloudTasks";
 import { useMobileTaskStore, useTaskToday } from "./useMobileTasks";
 
@@ -156,6 +168,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   const undo = useUndoNotice();
   const showUndo = undo.show;
 
+  const [editingRow, setEditingRow] = useState<string | null>(null);
   const [view, setViewState] = useState<PlanTasksView>(route.params?.view ?? "today");
   const [dropHover, setDropHover] = useState<string | null>(null);
   const chipFrames = useRef(
@@ -194,6 +207,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
     });
   };
   const setView = useCallback((next: PlanTasksView) => {
+    setEditingRow(null);
     setViewState(next);
     setExpandedId(null);
   }, []);
@@ -483,9 +497,10 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
     ) : null;
   };
 
-  const openQuickAdd = (horizon: "today" | TaskHorizon | "backlog") =>
+  const openQuickAdd = (horizon: "today" | TaskHorizon | "backlog", date?: string) =>
     navigation.navigate("TaskQuickAdd", {
       horizon,
+      ...(date ? { date } : {}),
       ...(horizon === "backlog" &&
       (backlogFilter === "week" || backlogFilter === "month" || backlogFilter === "year")
         ? { backlog: backlogFilter }
@@ -500,9 +515,53 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         ? "backlog"
         : "today";
 
-  const addRow = (label: string, horizon: "today" | TaskHorizon | "backlog") => (
-    <AddTaskRow label={label} onPress={() => openQuickAdd(horizon)} />
-  );
+  const addRow = (label: string, horizon: "today" | TaskHorizon | "backlog", date?: string) => {
+    if (Platform.OS !== "ios" || Platform.isPad) {
+      return <AddTaskRow label={label} onPress={() => openQuickAdd(horizon, date)} />;
+    }
+    const row = date ?? horizon;
+    if (editingRow !== row) {
+      return (
+        <AddTaskRow
+          label={label}
+          onPress={() => {
+            setExpandedId(null);
+            setEditingRow(row);
+          }}
+        />
+      );
+    }
+    const backlog =
+      backlogFilter === "week" || backlogFilter === "month" || backlogFilter === "year"
+        ? backlogFilter
+        : undefined;
+    return (
+      <InlineTaskEntry
+        key={row}
+        label={label}
+        onLayout={(rowView) => {
+          const keyboard = Keyboard.metrics();
+          if (!keyboard) return;
+          rowView.measureInWindow((_x, y, _width, height) => {
+            const overlap = y + height + 4 - keyboard.screenY;
+            if (overlap > 0) {
+              scrollRef.current?.scrollTo({ y: scrollMetrics.current.offset + overlap });
+            }
+          });
+        }}
+        onDismiss={() => setEditingRow((current) => (current === row ? null : current))}
+        onAdd={(title) =>
+          actions.create({
+            title,
+            home: defaultQuickAddHome(horizon, today, backlog, date),
+            ...(projectFilter !== null && projectFilter !== "none"
+              ? { links: { projectId: projectFilter as ProjectId } }
+              : {}),
+          })
+        }
+      />
+    );
+  };
 
   const counts = taskCounts(tasks, today);
   const selectedTasks = tasks.filter((task) => selectedIds.has(task.id));
@@ -638,18 +697,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
               ) : null}
               {renderList(group.tasks, { reorderable: true, hideDay: true })}
               {group.tasks.length > 0 ? <RowSeparator /> : null}
-              <AddTaskRow
-                label="Add a task"
-                onPress={() =>
-                  navigation.navigate("TaskQuickAdd", {
-                    horizon: "today",
-                    date: group.date,
-                    ...(projectFilter !== null && projectFilter !== "none"
-                      ? { projectId: projectFilter }
-                      : {}),
-                  })
-                }
-              />
+              {addRow("Add a task", "today", group.date)}
               {renderCompleted(group.done)}
             </DayDropZone>
           ))}
@@ -853,6 +901,8 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
     <View className="flex-1">
       <ScrollView
         ref={scrollRef}
+        automaticallyAdjustKeyboardInsets={Platform.OS === "ios" && !Platform.isPad}
+        onScrollBeginDrag={() => setEditingRow(null)}
         scrollEnabled={!reordering}
         onScroll={(event) => {
           scrollMetrics.current.offset = event.nativeEvent.contentOffset.y;
@@ -917,6 +967,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   return (
     <View
       className="flex-1 bg-screen"
+      onTouchStart={editingRow === null ? undefined : () => setEditingRow(null)}
       style={{ paddingTop: !wide && !usesSplitView ? Math.max(54, insets.top) : insets.top }}
       onLayout={(event) => setPaneWidth(event.nativeEvent.layout.width)}
     >
@@ -943,6 +994,53 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       ) : (
         <>{main}</>
       )}
+    </View>
+  );
+}
+
+function InlineTaskEntry(props: {
+  readonly label: string;
+  readonly onLayout: (view: View) => void;
+  readonly onDismiss: () => void;
+  readonly onAdd: (title: string) => Promise<string | null>;
+}) {
+  const [text, setText] = useState("");
+  const rowRef = useRef<View>(null);
+  return (
+    <View
+      ref={rowRef}
+      collapsable={false}
+      onLayout={() => {
+        if (rowRef.current) props.onLayout(rowRef.current);
+      }}
+      className="min-h-12 flex-row items-center gap-1 pl-1 pr-4"
+      onTouchStart={(event) => event.stopPropagation()}
+    >
+      <TaskCheckbox checked={false} disabled label="New task" onPress={() => undefined} />
+      <AppTextInput
+        autoFocus
+        accessibilityLabel="Task title"
+        className="min-h-11 flex-1 rounded-none border-0 bg-transparent p-0 text-[16px] text-foreground"
+        style={{ ...BARE_INPUT_STYLE, minHeight: 44 }}
+        maxLength={TASK_TITLE_MAX}
+        placeholder={props.label}
+        returnKeyType="done"
+        submitBehavior="submit"
+        value={text}
+        onChangeText={setText}
+        onBlur={props.onDismiss}
+        onSubmitEditing={({ nativeEvent }) => {
+          const title = nativeEvent.text.trim();
+          if (!title) {
+            props.onDismiss();
+            return;
+          }
+          setText("");
+          void props.onAdd(title).then((id) => {
+            if (id === null) setText((draft) => draft || title);
+          });
+        }}
+      />
     </View>
   );
 }
