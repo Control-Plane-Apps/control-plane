@@ -42,7 +42,7 @@ export function SidebarAssistantRow({
       >
         <AssistantMark className="size-5" />
         <span className="min-w-0 flex-1 truncate font-medium">Assistant</span>
-        {incomplete ? (
+        {incomplete && needsYou === 0 ? (
           <span
             role="img"
             aria-label="Question list may be stale or incomplete"
@@ -54,8 +54,14 @@ export function SidebarAssistantRow({
         ) : null}
         {needsYou > 0 ? (
           <span
-            className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-primary px-1.5 text-[11.5px] font-semibold text-primary-foreground tabular-nums"
-            aria-label={`${needsYou} ${needsYou === 1 ? "question needs" : "questions need"} you`}
+            data-testid={incomplete ? "assistant-needs-you-stale" : undefined}
+            className={cn(
+              "inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1.5 text-[11.5px] font-semibold tabular-nums",
+              incomplete
+                ? "bg-warning/15 text-warning-foreground"
+                : "bg-primary text-primary-foreground",
+            )}
+            aria-label={`${needsYou} ${needsYou === 1 ? "question needs" : "questions need"} you${incomplete ? ". Question list may be stale or incomplete" : ""}`}
           >
             {needsYou}
           </span>

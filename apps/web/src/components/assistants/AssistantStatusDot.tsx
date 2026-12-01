@@ -80,10 +80,12 @@ export function useAssistantRollup(entry: AssistantRollupEntry): {
 /** "N running" (hidden at 0) and the rolled-up dot, as the palette shows a Project. */
 export function AssistantRollupBadge(props: { readonly entry: AssistantRollupEntry }) {
   const { status, running } = useAssistantRollup(props.entry);
+  const showStatus = status !== null && status !== "ready";
+  if (!showStatus && running === 0) return null;
   return (
     <span className="ml-auto flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
       {running > 0 ? `${running} running` : null}
-      <AssistantStatusDot status={status} />
+      {showStatus ? <AssistantStatusDot status={status} /> : null}
     </span>
   );
 }

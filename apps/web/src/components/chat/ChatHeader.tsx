@@ -26,7 +26,6 @@ import {
 import GitActionsControl from "../GitActionsControl";
 import { isTrailingDoubleClick } from "../Sidebar.logic";
 import { type DraftId } from "~/composerDraftStore";
-import { Badge } from "../ui/badge";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
 import ProjectScriptsControl, {
@@ -42,7 +41,6 @@ import { useThreadActionMenu } from "~/hooks/useThreadActionMenu";
 import { readLocalApi } from "~/localApi";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { observeResponsiveBreakpointFade, usePanelAnimationSettings } from "../../panelAnimations";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Button } from "../ui/button";
 import { useAssistantActions, useAssistantProjectMenu } from "../assistants/useAssistantActions";
@@ -52,7 +50,6 @@ import {
   WorkspaceBreadcrumbSeparator,
 } from "../WorkspaceBreadcrumb";
 import { cn } from "~/lib/utils";
-import { useThreadShellsForProjectRefs } from "~/state/entities";
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
@@ -118,8 +115,6 @@ export function resolveRenameCommit(input: {
 // events (the second click dismisses it and dblclick still fires), so it
 // opens immediately.
 const TITLE_MENU_OPEN_DELAY_MS = 500;
-// Matches the @3xl/header-actions container breakpoint owned by this header.
-const HEADER_ACTIONS_EXPANDED_BREAKPOINT_REM = 48;
 
 export function shouldShowOpenInPicker(input: {
   readonly activeProjectName: string | undefined;
@@ -170,21 +165,6 @@ export const ChatHeader = memo(function ChatHeader({
   onUpdateProjectScript,
   onDeleteProjectScript,
 }: ChatHeaderProps) {
-  const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
-    usePanelAnimationSettings();
-  const headerActionsRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    const actions = headerActionsRef.current;
-    const container = actions?.parentElement;
-    if (!actions || !container) return;
-    return observeResponsiveBreakpointFade({
-      target: actions,
-      container,
-      active: panelAnimationsActive,
-      durationMs: panelAnimationDurationMs,
-      breakpoint: { value: HEADER_ACTIONS_EXPANDED_BREAKPOINT_REM, unit: "rem" },
-    });
-  }, [panelAnimationDurationMs, panelAnimationsActive]);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const activeProjectName = activeProject?.title;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
@@ -361,7 +341,7 @@ export const ChatHeader = memo(function ChatHeader({
   return (
     <div
       className={cn(
-        "@container/header-actions flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
+        "flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
         // Reserve the fixed toggles outside the query container's usable width.
         // Below sm, their larger targets need more room.
         rightPanelOpen ? "pr-0" : "pr-20 sm:pr-16",
@@ -455,9 +435,8 @@ export const ChatHeader = memo(function ChatHeader({
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
       <div
-        ref={headerActionsRef}
         data-chat-header-actions
-        className="flex shrink-0 items-center justify-end gap-2 @3xl/header-actions:gap-3"
+        className="flex shrink-0 items-center justify-end gap-1 [&_button]:[--control-icon-color:var(--text-3)]"
       >
         {onToggleStatus ? (
           <Tooltip>
@@ -465,7 +444,7 @@ export const ChatHeader = memo(function ChatHeader({
               render={
                 <Button
                   variant="ghost"
-                  size="xs"
+                  size="icon-sm"
                   type="button"
                   aria-label={
                     statusNeedsCount > 0 ? `Status, ${statusNeedsCount} need you` : "Status"
@@ -477,14 +456,6 @@ export const ChatHeader = memo(function ChatHeader({
               }
             >
               <ListChecksIcon />
-              <span className="hidden @3xl/header-actions:inline">Status</span>
-              {statusNeedsCount > 0 ? (
-                <Badge variant="warning" size="sm" className="gap-1 tabular-nums">
-                  <span aria-hidden className="size-1.5 rounded-full bg-warning" />
-                  {statusNeedsCount}
-                  <span className="hidden @3xl/header-actions:inline">need you</span>
-                </Badge>
-              ) : null}
             </TooltipTrigger>
             <TooltipPopup>
               {statusNeedsCount > 0
@@ -499,7 +470,7 @@ export const ChatHeader = memo(function ChatHeader({
               render={
                 <Button
                   variant="ghost"
-                  size="xs"
+                  size="icon-sm"
                   type="button"
                   aria-label="Memory"
                   onClick={onOpenMemory}
@@ -507,7 +478,6 @@ export const ChatHeader = memo(function ChatHeader({
               }
             >
               <BrainIcon />
-              <span className="hidden @3xl/header-actions:inline">Memory</span>
             </TooltipTrigger>
             <TooltipPopup>Memory</TooltipPopup>
           </Tooltip>
@@ -518,7 +488,7 @@ export const ChatHeader = memo(function ChatHeader({
               render={
                 <Button
                   variant="ghost"
-                  size="xs"
+                  size="icon-sm"
                   type="button"
                   aria-label="Schedules"
                   onClick={onOpenSchedules}
@@ -526,7 +496,6 @@ export const ChatHeader = memo(function ChatHeader({
               }
             >
               <ClockIcon />
-              <span className="hidden @3xl/header-actions:inline">Schedules</span>
             </TooltipTrigger>
             <TooltipPopup>Open schedules</TooltipPopup>
           </Tooltip>
@@ -577,28 +546,6 @@ export const ChatHeader = memo(function ChatHeader({
  * Project (the server retitles the coordinator to match). Mounted only for a
  * coordinator, so other headers skip the Project action hooks.
  */
-/** "Coordinator · 2 agents running", under the Project name. */
-function CoordinatorSubtitle({ project }: { project: EnvironmentProject }) {
-  const refs = useMemo(
-    () => [{ environmentId: project.environmentId, projectId: project.id }],
-    [project.environmentId, project.id],
-  );
-  const threads = useThreadShellsForProjectRefs(refs);
-  const coordinatorId = project.assistant?.coordinatorThreadId ?? null;
-  const running = threads.filter(
-    (thread) =>
-      thread.id !== coordinatorId &&
-      thread.archivedAt == null &&
-      (thread.session?.status === "running" || thread.session?.status === "starting"),
-  ).length;
-  return (
-    <span className="truncate text-xs font-normal text-muted-foreground">
-      Coordinator
-      {running > 0 ? ` · ${running} ${running === 1 ? "agent" : "agents"} running` : null}
-    </span>
-  );
-}
-
 function CoordinatorCrumb({ project }: { project: EnvironmentProject }) {
   const actions = useAssistantActions();
   const openProjectMenu = useAssistantProjectMenu();
@@ -663,15 +610,12 @@ function CoordinatorCrumb({ project }: { project: EnvironmentProject }) {
             }
           >
             <ProjectFavicon project={project} className="size-5" />
-            <span className="flex min-w-0 flex-col leading-tight">
-              <span className="flex min-w-0 items-center gap-1">
-                <h2 className="min-w-0 truncate text-[15px] font-semibold">{project.title}</h2>
-                <ChevronDownIcon
-                  aria-hidden
-                  className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100"
-                />
-              </span>
-              <CoordinatorSubtitle project={project} />
+            <span className="flex min-w-0 items-center gap-1">
+              <h2 className="min-w-0 truncate text-[15px] font-semibold">{project.title}</h2>
+              <ChevronDownIcon
+                aria-hidden
+                className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100"
+              />
             </span>
           </TooltipTrigger>
           <TooltipPopup side="top">{project.title}</TooltipPopup>
