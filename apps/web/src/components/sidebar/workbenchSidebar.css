@@ -1,0 +1,26 @@
+/* Adjust the Workbench type scale by the user's independent sidebar size setting. */
+[data-app-sidebar] {
+  border-inline-end-width: 0;
+  --sidebar-font-adjustment: calc(var(--font-size-sidebar, 16px) - 16px);
+}
+
+.workbench-sidebar-row-type {
+  font-size: calc(var(--fs-row) + var(--sidebar-font-adjustment, 0px));
+}
+
+.workbench-sidebar-thread-type {
+  font-size: calc(var(--fs-thread) + var(--sidebar-font-adjustment, 0px));
+}
+
+.workbench-sidebar-age-type {
+  font-family: var(--age-font);
+  font-size: calc(var(--age-size) + var(--sidebar-font-adjustment, 0px));
+}
+
+@media (forced-colors: none) {
+  .workbench-sidebar-working {
+    background-image: linear-gradient(90deg, var(--text-3), var(--text) 40%, var(--text-3) 80%);
+    background-clip: text;
+    color: transparent;
+  }
+}

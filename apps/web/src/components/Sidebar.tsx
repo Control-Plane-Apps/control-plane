@@ -1,3 +1,4 @@
+import "./sidebar/workbenchSidebar.css";
 import { requestCustomSnooze } from "./CustomSnoozeDialog";
 import { SidebarAssistantRow } from "./assistant/SidebarAssistantRow";
 import { planProjectThreadReorder } from "./Sidebar.projectOrder";
@@ -68,6 +69,7 @@ import {
   PinIcon,
   PinOffIcon,
   PlusIcon,
+  SearchIcon,
   ShieldQuestionIcon,
   SquarePenIcon,
   TerminalIcon,
@@ -244,17 +246,16 @@ import {
   type ProviderInstanceEntry,
 } from "../providerInstances";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
+import { MenuItem } from "./ui/menu";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { SidebarContent, SidebarGroup, useSidebar } from "./ui/sidebar";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
 import {
   isSidebarSearchFieldVisible,
   SidebarThreadHeader,
-  SidebarTitlebarActions,
   sidebarActionTooltip,
 } from "./sidebar/SidebarThreadHeader";
 import {
-  SidebarAssistantsEmptyRow,
   SidebarAssistantsSection,
   useSidebarAssistants,
   useThreadGroupRollup,
@@ -804,7 +805,7 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
         aria-current={props.isActive ? "page" : undefined}
         data-testid="sidebar-draft-row"
         className={cn(
-          "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left text-sidebar-foreground outline-none select-none",
+          "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-[var(--r-row)] text-left text-sidebar-foreground outline-none select-none",
           props.isActive ? "bg-sidebar-row-active" : draftSurfaceClassName,
         )}
         onClick={handleActivate}
@@ -1427,7 +1428,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   // a useful hierarchy nor a reliable hover cue. Status now lives in the row
   // content; surface is reserved for interaction (hover, multi-select, route).
   const rowSurfaceClassName = cn(
-    "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left outline-none select-none",
+    "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-[var(--r-row)] text-left outline-none select-none",
     variantAction === "unsettle" && "[&:not(:hover):not(:focus-within)_*]:text-secondary-label/70",
     props.isActive
       ? "bg-sidebar-row-active text-sidebar-foreground"
@@ -1494,7 +1495,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     <span
       className={cn(
         "min-w-0 flex-1 text-[length:1em] leading-tight transition-opacity motion-reduce:transition-none",
-        shouldRecede ? "font-normal" : "font-medium",
+        isUnread ? "font-semibold" : shouldRecede ? "font-normal" : "font-medium",
         variant === "card"
           ? cn(
               "truncate",
@@ -1507,15 +1508,12 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                     : "text-foreground/90",
             )
           : cn(
-              "truncate text-[length:1em] leading-tight group-focus-within/sidebar-row:text-foreground group-hover/sidebar-row:text-foreground",
-              shouldRecede
-                ? "text-secondary-label/70"
-                : props.isActive || isWoke || status === "input"
-                  ? "text-foreground"
-                  : isUnread
-                    ? "text-muted-foreground"
-                    : "text-secondary-label/70",
+              "truncate group-focus-within/sidebar-row:text-foreground group-hover/sidebar-row:text-foreground",
+              props.isActive || isWoke || isUnread || status === "input"
+                ? "text-foreground"
+                : "text-[var(--text-2)]",
             ),
+        variant === "slim" && status === "working" && "workbench-sidebar-working",
         isRegeneratingTitle && "opacity-[0.55]",
       )}
     >
@@ -1608,8 +1606,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
         className={cn(
-          // Matches the h-8 row so unrendered rows never shift the list when they paint.
-          "list-none [content-visibility:auto] [contain-intrinsic-size:auto_32px]",
+          // Matches the thread row so unrendered rows never shift the list when they paint.
+          "list-none [content-visibility:auto] [contain-intrinsic-size:auto_30px]",
           sortable?.isDragging && "relative z-20",
         )}
       >
@@ -1623,7 +1621,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                 data-testid="sidebar-row-slim"
                 aria-busy={isRegeneratingTitle || undefined}
                 aria-keyshortcuts={onMove ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
-                className={cn(rowSurfaceClassName, "flex h-8 items-center gap-2 px-2")}
+                className={cn(
+                  rowSurfaceClassName,
+                  "flex h-[var(--thread-row-h)] items-center gap-2 px-2 workbench-sidebar-thread-type",
+                )}
                 onClick={handleClick}
                 onDoubleClick={handleDoubleClick}
                 onKeyDown={handleKeyDown}
@@ -1667,6 +1668,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                               ? "bg-success"
                               : "bg-muted-foreground/40",
                     status === "working" && "animate-status-pulse",
+                    status === "ready" && !isWoke && !isUnread && "opacity-0",
                   )}
                 />
               )}
@@ -1720,7 +1722,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                       <TooltipPopup side="top">Dismiss Woke notification</TooltipPopup>
                     </Tooltip>
                   ) : (
-                    <span className="text-[10px]">
+                    <span className="workbench-sidebar-age-type text-[var(--text-3)]">
                       {variantAction === "unsettle"
                         ? settledTimeLabel(thread)
                         : threadTimeLabel(thread)}
@@ -5218,26 +5220,14 @@ export default function Sidebar() {
     .toSorted((a, b) => (a.pinnedAt ?? "").localeCompare(b.pinnedAt ?? ""));
   return (
     <>
-      <SidebarChromeHeader
-        isElectron={isElectron}
-        actions={
-          <SidebarTitlebarActions
-            onNewChat={handleNewThreadClick}
-            newChatDisabled={projects.length === 0}
-            newChatTooltip={newThreadLabel}
-            searchOpen={threadSearchFieldVisible}
-            onToggleSearch={toggleThreadSearch}
-            searchTooltip={sidebarActionTooltip("Search", null)}
-          />
-        }
-      />
+      <SidebarChromeHeader isElectron={isElectron} />
       <SidebarContent
         className="gap-0 min-h-full"
         fixedHeader={
           threadSearchFieldVisible || showPinnedRows ? (
             // Lifted above the stage backdrop, whose fade bleeds below the
             // header and would otherwise paint across the search row's outline.
-            <SidebarGroup className="relative z-[1] p-[var(--sidebar-content-inset)] pt-1 pb-0">
+            <SidebarGroup className="relative z-[1] p-[var(--sidebar-content-inset)] pt-1.5 pb-0">
               {threadSearchFieldVisible ? (
                 <SidebarThreadHeader
                   searchInputRef={threadSearchInputRef}
@@ -5255,7 +5245,10 @@ export default function Sidebar() {
                 />
               ) : null}
               {showPinnedRows ? (
-                <ul role="list" className={cn("flex flex-col", threadSearchFieldVisible && "mt-1")}>
+                <ul
+                  role="list"
+                  className={cn("flex flex-col gap-px", threadSearchFieldVisible && "mt-1")}
+                >
                   {showAssistantsSection ? (
                     <SidebarAssistantRow
                       isActive={
@@ -5290,7 +5283,7 @@ export default function Sidebar() {
       >
         <SidebarGroup
           className={cn(
-            "flex-1 px-[var(--sidebar-content-inset)] pb-1 pt-3",
+            "flex-1 px-[var(--sidebar-content-inset)] pb-1 pt-[15px]",
             !shellCachesSettled && "invisible",
           )}
         >
@@ -5580,27 +5573,21 @@ export default function Sidebar() {
                           );
                         }
                         if (showAssistantsSection) {
-                          items.push(
-                            <SidebarListSectionHeader
-                              key="assistants-section"
-                              title="Projects"
-                              actionLabel="New Project"
-                              onAction={canCreateAssistants ? handleNewAssistant : null}
-                              collapsed={!assistantsSectionExpanded}
-                              onToggleCollapsed={toggleAssistantsSection}
-                              rollupStatus={assistantsRollupStatus}
-                            >
-                              <PlusIcon aria-hidden className="size-3.5" />
-                            </SidebarListSectionHeader>,
-                          );
-                          if (assistantsSectionExpanded && assistantModels.length === 0) {
+                          if (!assistantsSectionExpanded) {
                             items.push(
-                              <SidebarAssistantsEmptyRow
-                                key="assistants-empty"
-                                onNewProject={canCreateAssistants ? handleNewAssistant : null}
-                              />,
+                              <SidebarListSectionHeader
+                                key="assistants-section"
+                                title="Projects"
+                                actionLabel="New Project"
+                                onAction={canCreateAssistants ? handleNewAssistant : null}
+                                collapsed
+                                onToggleCollapsed={toggleAssistantsSection}
+                                rollupStatus={assistantsRollupStatus}
+                              >
+                                <PlusIcon aria-hidden className="size-3.5" />
+                              </SidebarListSectionHeader>,
                             );
-                          } else if (assistantsSectionExpanded) {
+                          } else {
                             items.push(
                               <SortableContext
                                 key="assistants"
@@ -5668,28 +5655,49 @@ export default function Sidebar() {
                             );
                           }
                         }
-                        items.push(
-                          <SidebarListSectionHeader
-                            key="projects-section"
-                            title="Workspaces"
-                            actionLabel="Add workspace"
-                            onAction={handleNewProject}
-                            collapsed={!tasksSectionExpanded}
-                            onToggleCollapsed={() =>
-                              setProjectExpanded(
-                                [SIDEBAR_PROJECTS_SECTION_KEY, SIDEBAR_REPOSITORIES_SECTION_KEY],
-                                !tasksSectionExpanded,
-                              )
-                            }
-                            rollupStatus={tasksRollupStatus}
-                          >
-                            <FolderPlusIcon aria-hidden className="size-3.5" />
-                          </SidebarListSectionHeader>,
-                        );
+                        if (showAssistantsSection && canCreateAssistants) {
+                          items.push(
+                            <li key="new-project" className="list-none">
+                              <button
+                                type="button"
+                                aria-label="New Project"
+                                onClick={handleNewAssistant}
+                                className="flex h-8 w-full items-center gap-2.5 rounded-[var(--r-row)] pl-2.5 pr-2 text-left workbench-sidebar-row-type text-[var(--text-3)] outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring"
+                              >
+                                <PlusIcon aria-hidden className="mx-0.5 size-4" />
+                                New
+                              </button>
+                            </li>,
+                          );
+                        }
+                        if (
+                          !showAssistantsSection ||
+                          workspaceProjects.length > 0 ||
+                          visibleDraftSessionCount > 0
+                        ) {
+                          items.push(
+                            <SidebarListSectionHeader
+                              key="projects-section"
+                              title="Workspaces"
+                              actionLabel="Add workspace"
+                              onAction={handleNewProject}
+                              collapsed={!tasksSectionExpanded}
+                              onToggleCollapsed={() =>
+                                setProjectExpanded(
+                                  [SIDEBAR_PROJECTS_SECTION_KEY, SIDEBAR_REPOSITORIES_SECTION_KEY],
+                                  !tasksSectionExpanded,
+                                )
+                              }
+                              rollupStatus={tasksRollupStatus}
+                            >
+                              <FolderPlusIcon aria-hidden className="size-3.5" />
+                            </SidebarListSectionHeader>,
+                          );
+                        }
                       } else {
                         items.push(
                           <li key="settled-view-header" className="list-none">
-                            <div className="flex h-8 items-center gap-2 px-2">
+                            <div className="flex h-[var(--thread-row-h)] items-center gap-2 px-2 workbench-sidebar-thread-type">
                               <span className="min-w-0 flex-1 truncate text-[length:1em] leading-tight text-sidebar-muted-foreground">
                                 Settled
                               </span>
@@ -5826,6 +5834,7 @@ export default function Sidebar() {
           ) : null}
           {!isSearchingThreads &&
           !settledViewOpen &&
+          !showAssistantsSection &&
           tasksSectionExpanded &&
           visibleDraftSessionCount === 0 &&
           workspaceProjects.length === 0 ? (
@@ -5854,7 +5863,30 @@ export default function Sidebar() {
       <SidebarChromeFooter
         settledViewOpen={settledViewOpen}
         onToggleSettledView={toggleSettledView}
-      />
+      >
+        <MenuItem
+          disabled={projects.length === 0}
+          onClick={handleNewThreadClick}
+          data-testid="sidebar-new-chat"
+        >
+          <SquarePenIcon />
+          {newThreadLabel}
+        </MenuItem>
+        <MenuItem onClick={toggleThreadSearch} data-testid="sidebar-search">
+          <SearchIcon />
+          Search threads
+        </MenuItem>
+        <MenuItem onClick={handleNewProject}>
+          <FolderPlusIcon />
+          Add workspace
+        </MenuItem>
+        {showAssistantsSection ? (
+          <MenuItem onClick={toggleAssistantsSection}>
+            <FolderIcon />
+            {assistantsSectionExpanded ? "Collapse Projects" : "Expand Projects"}
+          </MenuItem>
+        ) : null}
+      </SidebarChromeFooter>
     </>
   );
 }

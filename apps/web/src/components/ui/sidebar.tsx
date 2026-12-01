@@ -307,6 +307,7 @@ function Sidebar({
               : "group-data-[collapsible=icon]:w-(--sidebar-width-icon) group-data-[side=left]:border-r group-data-[side=right]:border-l",
             className,
           )}
+          inert={state === "collapsed" && collapsible === "offcanvas"}
           data-slot="sidebar-container"
           {...props}
         >

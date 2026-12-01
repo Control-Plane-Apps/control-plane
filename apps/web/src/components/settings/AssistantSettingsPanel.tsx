@@ -7,7 +7,9 @@ import { summarizeSchedules } from "@t3tools/client-runtime/state/schedules";
 import {
   isArchivedAssistant,
   isGlobalAssistant,
+  resolveProjectMark,
   type ProjectIconOverride,
+  type ProjectMarkId,
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { useNavigate } from "@tanstack/react-router";
@@ -38,6 +40,7 @@ import { buildThreadRouteParams } from "../../threadRoutes";
 import { openDeleteProject } from "../assistants/assistantDialogStore";
 import { useAssistantActions } from "../assistants/useAssistantActions";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
+import { ProjectMarkPicker } from "../ProjectMarkPicker";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -72,6 +75,8 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
   const nameEditedRef = useRef(false);
+  const [artworkSaving, setArtworkSaving] = useState(false);
+  const savingArtwork = useRef(false);
   const [iconPickerOpen, setIconPickerOpen] = useState(false);
 
   const providers =
@@ -91,20 +96,35 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
   const canOpenFolder = actions.canOpenFolder(project.environmentId);
   const isArchived = isArchivedAssistant(project);
 
-  const setIcon = async (projectIcon: ProjectIconOverride | null) => {
-    const result = await updateProject({
-      environmentId: project.environmentId,
-      input: { projectId: project.id, mark: null, faviconPath: null, projectIcon },
-    });
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      toastManager.add(
-        stackedThreadToast({
-          type: "error",
-          title: "Failed to update Project icon",
-          description: error instanceof Error ? error.message : "An error occurred.",
-        }),
-      );
+  const selectedMark =
+    project.mark || (!project.projectIcon && !project.faviconPath)
+      ? resolveProjectMark(project)
+      : null;
+  const saveArtwork = async (
+    projectIcon: ProjectIconOverride | null,
+    mark: ProjectMarkId | null,
+  ) => {
+    if (savingArtwork.current) return;
+    savingArtwork.current = true;
+    setArtworkSaving(true);
+    try {
+      const result = await updateProject({
+        environmentId: project.environmentId,
+        input: { projectId: project.id, mark, faviconPath: null, projectIcon },
+      });
+      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+        const error = squashAtomCommandFailure(result);
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: "Failed to update Project artwork",
+            description: error instanceof Error ? error.message : "An error occurred.",
+          }),
+        );
+      }
+    } finally {
+      savingArtwork.current = false;
+      setArtworkSaving(false);
     }
   };
 
@@ -143,8 +163,17 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
               />
             }
           />
+          <SettingsRow title="Mark">
+            <div className="w-full max-w-[492px]">
+              <ProjectMarkPicker
+                value={selectedMark}
+                disabled={artworkSaving}
+                onSelect={(mark) => void saveArtwork(null, mark)}
+              />
+            </div>
+          </SettingsRow>
           <SettingsRow
-            title="Icon"
+            title="Custom icon"
             control={
               <div className="flex items-center gap-2">
                 <ProjectFavicon project={project} className="size-6" />
@@ -153,6 +182,7 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
                   variant="outline"
                   type="button"
                   aria-label="Choose a Project icon"
+                  disabled={artworkSaving}
                   onClick={() => setIconPickerOpen(true)}
                 >
                   Choose icon
@@ -313,8 +343,8 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
             projectName={project.title}
             open
             onOpenChange={setIconPickerOpen}
-            onSelect={(icon) => void setIcon(icon)}
-            onClear={() => void setIcon(null)}
+            onSelect={(icon) => void saveArtwork(icon, null)}
+            onClear={() => void saveArtwork(null, null)}
           />
         </Suspense>
       ) : null}

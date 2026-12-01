@@ -1,5 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
-import { ArrowLeftIcon, ChartNoAxesColumnIcon, CircleCheckIcon, SettingsIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ChartNoAxesColumnIcon,
+  CircleCheckIcon,
+  EllipsisIcon,
+  SlidersHorizontalIcon,
+  CommandIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { memo, useCallback } from "react";
 import { useCanGoBack, useLocation, useNavigate } from "@tanstack/react-router";
@@ -25,16 +32,16 @@ import {
 } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
+import { openCommandPalette } from "../../commandPaletteBus";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuShortcut, MenuTrigger } from "../ui/menu";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
-  actions,
 }: {
   isElectron: boolean;
-  actions?: ReactNode;
 }) {
   const stageLabel = useEnvironmentStageLabel();
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
@@ -46,21 +53,16 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   return (
     <SidebarHeader
       className={cn(
-        "@container/sidebar-header relative h-[var(--workspace-topbar-height)] shrink-0 flex-row items-center px-3 py-0 md:px-0",
+        "@container/sidebar-header relative h-12 shrink-0 flex-row items-center px-3 py-0 md:px-0",
         isElectron && "drag-region",
       )}
     >
       <SidebarTrigger className="relative z-10 md:hidden" />
-      {actions ? (
-        <div className="relative z-10 flex items-center md:ml-[var(--workspace-titlebar-actions-left)]">
-          {actions}
-        </div>
-      ) : null}
       {pillLabel ? (
         <Badge
           className={cn(
             "relative z-10 hidden rounded-full px-1.5 text-muted-foreground @[15rem]/sidebar-header:inline-flex",
-            actions ? "ml-1" : "ml-[var(--workspace-titlebar-content-left)]",
+            "ml-[var(--workspace-controls-left)]",
           )}
           data-environment-identification="pill"
           size="sm"
@@ -111,7 +113,9 @@ function SidebarUtilityItem({
 export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
   settledViewOpen = false,
   onToggleSettledView,
+  children,
 }: {
+  children?: ReactNode;
   settledViewOpen?: boolean | undefined;
   onToggleSettledView?: (() => void) | undefined;
 }) {
@@ -119,6 +123,7 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
   const canGoBack = useCanGoBack();
   const { isMobile, setOpenMobile } = useSidebar();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const paletteShortcut = shortcutLabelForCommand(keybindings, "commandPalette.toggle");
   const pullRequestsShortcutLabel = shortcutLabelForCommand(keybindings, "pullRequests.toggle");
   const usageShortcutLabel = shortcutLabelForCommand(keybindings, "usage.toggle");
   const settledShortcutLabel = shortcutLabelForCommand(keybindings, "settled.toggle");
@@ -183,38 +188,65 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
           </SidebarMenuButton>
         </SidebarMenuItem>
       ) : (
-        <>
-          <SidebarUtilityItem
-            icon={<SettingsIcon />}
-            label="Settings"
-            onClick={handleSettingsClick}
-          />
-          {pullRequestsSupported ? (
-            <SidebarUtilityItem
-              icon={<PullRequestGlyph.pullRequest />}
-              label="Pull Requests"
-              shortcutLabel={pullRequestsShortcutLabel}
-              onClick={handlePullRequestsClick}
-            />
-          ) : null}
-          <SidebarUtilityItem
-            icon={<ChartNoAxesColumnIcon />}
-            label="Usage"
-            shortcutLabel={usageShortcutLabel}
-            onClick={handleUsageClick}
-          />
-          {onToggleSettledView ? (
-            <SidebarUtilityItem
-              icon={<CircleCheckIcon />}
-              isActive={settledViewOpen}
-              label="Settled threads"
-              shortcutLabel={settledShortcutLabel}
-              onClick={onToggleSettledView}
-            />
-          ) : null}
-        </>
+        <SidebarUtilityItem
+          icon={<SlidersHorizontalIcon />}
+          label="Settings"
+          onClick={handleSettingsClick}
+        />
       )}
+      <SidebarMenuItem>
+        <Menu>
+          <MenuTrigger render={<SidebarMenuButton size="icon" aria-label="More sidebar actions" />}>
+            <EllipsisIcon />
+          </MenuTrigger>
+          <MenuPopup side="top" align="start">
+            {children}
+            {children ? <MenuSeparator /> : null}
+            {pullRequestsSupported ? (
+              <MenuItem onClick={handlePullRequestsClick}>
+                <PullRequestGlyph.pullRequest />
+                Pull requests
+                <MenuShortcut>{pullRequestsShortcutLabel}</MenuShortcut>
+              </MenuItem>
+            ) : null}
+            <MenuItem onClick={handleUsageClick}>
+              <ChartNoAxesColumnIcon />
+              Usage<MenuShortcut>{usageShortcutLabel}</MenuShortcut>
+            </MenuItem>
+            {onToggleSettledView ? (
+              <MenuItem onClick={onToggleSettledView}>
+                <CircleCheckIcon />
+                {settledViewOpen ? "Exit settled threads" : "Settled threads"}
+                <MenuShortcut>{settledShortcutLabel}</MenuShortcut>
+              </MenuItem>
+            ) : null}
+          </MenuPopup>
+        </Menu>
+      </SidebarMenuItem>
       <SidebarUpdatePill />
+      <SidebarMenuItem className="ml-auto">
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                aria-label="Open command palette"
+                onClick={() => openCommandPalette()}
+                className="inline-flex h-[26px] cursor-pointer items-center justify-center rounded-[7px] px-2 text-[var(--text-3)] outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring"
+              />
+            }
+          >
+            {paletteShortcut ? (
+              <kbd className="rounded-[5px] border border-[var(--border-strong)] px-[5px] py-px font-sans text-[11px]">
+                {paletteShortcut}
+              </kbd>
+            ) : (
+              <CommandIcon className="size-4" />
+            )}
+          </TooltipTrigger>
+          <TooltipPopup side="top">Open command palette</TooltipPopup>
+        </Tooltip>
+      </SidebarMenuItem>
     </SidebarMenu>
   );
 });
@@ -222,18 +254,22 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
 export const SidebarChromeFooter = memo(function SidebarChromeFooter({
   settledViewOpen,
   onToggleSettledView,
+  children,
 }: {
+  children?: ReactNode;
   settledViewOpen?: boolean;
   onToggleSettledView?: () => void;
 }) {
   return (
-    <SidebarFooter className="px-[var(--sidebar-content-inset)] py-1">
+    <SidebarFooter className="min-h-12 justify-center px-2.5 py-1">
       <SidebarProviderUpdatePill />
       <SidebarUpdateArchitectureWarning />
       <SidebarUtilityMenu
         settledViewOpen={settledViewOpen}
         onToggleSettledView={onToggleSettledView}
-      />
+      >
+        {children}
+      </SidebarUtilityMenu>
     </SidebarFooter>
   );
 });

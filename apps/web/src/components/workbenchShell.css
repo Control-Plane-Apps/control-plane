@@ -1,0 +1,78 @@
+@media (min-width: 768px) {
+  .workbench-panes {
+    padding: var(--gap) var(--gap) var(--gap) 0;
+    background: var(--canvas);
+    --workspace-controls-top: var(--gap);
+  }
+
+  [data-sidebar-state="collapsed"] .workbench-panes {
+    padding: 44px var(--gap) var(--gap);
+    --workspace-controls-top: 44px;
+    --workspace-titlebar-content-left: 18px;
+  }
+
+  .workbench-panes > [data-chat-column-maximized-away="false"],
+  .workbench-panes > [data-preview-panel-mode="inline"][data-preview-panel-open="true"] {
+    --background: var(--surface);
+    background: var(--surface);
+    border: var(--panel-border);
+    border-radius: var(--r-panel);
+    box-shadow: var(--panel-shadow);
+  }
+
+  .workbench-panes
+    > [data-chat-column-maximized-away="false"]
+    + [data-preview-panel-mode="inline"][data-preview-panel-open="true"] {
+    margin-left: var(--gap);
+  }
+
+  .workbench-panes > [data-preview-panel-open="false"] {
+    border: 0;
+  }
+}
+
+[data-command-palette][data-palette-mode="command"] {
+  max-width: 600px;
+  max-height: min(660px, 78dvh);
+  border: 0;
+  border-radius: var(--r-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+}
+
+[data-command-palette] [data-slot="command-item"] {
+  min-height: 38px;
+  padding-inline: 12px;
+  gap: 12px;
+  border-radius: var(--r-row);
+}
+
+[data-command-palette] [data-slot="command-shortcut"] {
+  font-family: inherit;
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+  color: var(--text-3);
+}
+
+[data-command-palette] [data-slot="command-group-label"] {
+  padding: 6px 12px 4px;
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+[data-command-palette][data-palette-mode="command"] [data-slot="autocomplete-input"] {
+  height: 42px;
+  font-size: 16px;
+}
+
+[data-command-palette][data-palette-mode="command"] [data-slot="command-list"] {
+  border-top: 1px solid var(--border);
+}
+
+[data-slot="command-dialog-backdrop"]:has(
+  ~ [data-slot="command-dialog-viewport"] [data-command-palette]
+) {
+  backdrop-filter: blur(2px);
+  background: color-mix(in srgb, var(--canvas) 55%, transparent);
+}

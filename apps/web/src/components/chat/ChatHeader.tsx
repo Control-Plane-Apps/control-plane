@@ -390,7 +390,7 @@ export const ChatHeader = memo(function ChatHeader({
                     />
                   }
                 >
-                  <ProjectFavicon project={activeProject} className="size-3.5" />
+                  <ProjectFavicon project={activeProject} className="size-5" />
                   <span className="max-w-40 truncate">{activeProjectName}</span>
                 </TooltipTrigger>
                 <TooltipPopup side="top">{projectCrumbLabel}</TooltipPopup>
@@ -662,10 +662,10 @@ function CoordinatorCrumb({ project }: { project: EnvironmentProject }) {
               />
             }
           >
-            <ProjectFavicon project={project} className="size-4" />
+            <ProjectFavicon project={project} className="size-5" />
             <span className="flex min-w-0 flex-col leading-tight">
               <span className="flex min-w-0 items-center gap-1">
-                <h2 className="min-w-0 truncate font-semibold">{project.title}</h2>
+                <h2 className="min-w-0 truncate text-[15px] font-semibold">{project.title}</h2>
                 <ChevronDownIcon
                   aria-hidden
                   className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100"
