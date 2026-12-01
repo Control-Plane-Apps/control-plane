@@ -3,13 +3,11 @@ import { TriangleAlertIcon } from "lucide-react";
 import { type ComponentProps, useCallback, useEffect, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { isElectron } from "../../env";
-import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { cn } from "../../lib/utils";
 import { ensureLocalApi } from "../../localApi";
 import { useDesktopUpdateState } from "../../state/desktopUpdate";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
-  canCheckForUpdate,
   getArm64IntelBuildWarningDescription,
   getDesktopUpdateActionError,
   getDesktopUpdateButtonTooltip,
@@ -24,11 +22,7 @@ import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import { Popover, PopoverCreateHandle, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { SidebarMenuItem } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import {
-  DesktopUpdateStatusIcon,
-  shouldContinueDesktopUpdateCheckAnimation,
-  shouldShowDesktopUpdateCheckIcon,
-} from "./DesktopUpdateStatusIcon";
+import { DesktopUpdateStatusIcon } from "./DesktopUpdateStatusIcon";
 import { SidebarUpdateReleaseNotes } from "./SidebarUpdateReleaseNotes";
 
 type SidebarUpdatePopoverChangeDetails = Parameters<
@@ -36,11 +30,8 @@ type SidebarUpdatePopoverChangeDetails = Parameters<
 >[1];
 type SidebarUpdatePopoverHandle = ReturnType<typeof PopoverCreateHandle>;
 
-export function shouldUseSidebarUpdateReleaseNotesPopover(
-  showUpdateDetails: boolean,
-  state: DesktopUpdateState | null,
-): boolean {
-  return showUpdateDetails && state?.channel === "nightly" && state.releaseNotes.length > 0;
+export function shouldUseSidebarUpdateReleaseNotesPopover(state: DesktopUpdateState): boolean {
+  return state.channel === "nightly" && state.releaseNotes.length > 0;
 }
 
 export function handleSidebarUpdateReleaseNotesPopoverOpenChange(
@@ -59,32 +50,6 @@ export function openSidebarUpdateReleaseNotesPopoverOnForwardTab(
   if (event.key !== "Tab" || event.shiftKey) return;
   // Hover-open popovers do not manage focus. Promote this one before native Tab runs.
   flushSync(() => handle.open(triggerId));
-}
-
-function resolveSidebarUpdatePresentation({
-  action,
-  isDownloading,
-  showCheckIcon,
-}: {
-  readonly action: ReturnType<typeof resolveDesktopUpdateButtonAction>;
-  readonly isDownloading: boolean;
-  readonly showCheckIcon: boolean;
-}) {
-  const showUpdateDetails = action !== "none" || isDownloading;
-  const iconStatus = showCheckIcon
-    ? "checking"
-    : action === "install"
-      ? "downloaded"
-      : isDownloading
-        ? "downloading"
-        : action === "download"
-          ? "available"
-          : "idle";
-
-  return {
-    iconStatus,
-    showUpdateDetails,
-  } as const;
 }
 
 export function SidebarUpdateArchitectureWarning() {
@@ -113,55 +78,30 @@ export function SidebarUpdatePill() {
 
 function SidebarUpdateControl() {
   const state = useDesktopUpdateState();
+  if (!state) return null;
+  const action = resolveDesktopUpdateButtonAction(state);
+  if (action === "none" && state.status !== "downloading") return null;
+
+  return <SidebarUpdateAction state={state} action={action} />;
+}
+
+function SidebarUpdateAction({
+  state,
+  action,
+}: {
+  state: DesktopUpdateState;
+  action: ReturnType<typeof resolveDesktopUpdateButtonAction>;
+}) {
   const [isActionPending, setIsActionPending] = useState(false);
-  const [checkAnimationKey, setCheckAnimationKey] = useState(0);
-  const [isCheckAnimationLatched, setIsCheckAnimationLatched] = useState(false);
   const [releaseNotesPopoverHandle] = useState(() => PopoverCreateHandle());
   const suppressReleaseNotesFocusOpen = useRef(false);
   const releaseNotesPopupRef = useRef<HTMLDivElement>(null);
   const releaseNotesTriggerId = useId();
-  const prefersReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
-
-  useEffect(() => {
-    if (prefersReducedMotion) {
-      setIsCheckAnimationLatched(false);
-    } else if (state?.status === "checking") {
-      setIsCheckAnimationLatched(true);
-    }
-  }, [prefersReducedMotion, state?.status]);
-
-  const action = state ? resolveDesktopUpdateButtonAction(state) : "none";
-  const isDownloading = state?.status === "downloading";
-  const showCheckIcon =
-    action === "none" &&
-    !isDownloading &&
-    shouldShowDesktopUpdateCheckIcon({
-      isAnimationLatched: isCheckAnimationLatched,
-      isChecking: state?.status === "checking",
-      prefersReducedMotion,
-    });
-  const { iconStatus, showUpdateDetails } = resolveSidebarUpdatePresentation({
-    action,
-    isDownloading,
-    showCheckIcon,
-  });
-  const tooltip = showUpdateDetails
-    ? state
-      ? getDesktopUpdateButtonTooltip(state)
-      : "Update available"
-    : showCheckIcon
-      ? "Checking for updates…"
-      : "Check for updates";
-  const disabled = showCheckIcon
-    ? true
-    : showUpdateDetails
-      ? isDesktopUpdateButtonDisabled(state)
-      : !canCheckForUpdate(state);
-  const isInteractionDisabled = disabled || isActionPending;
-  const showReleaseNotesPopover = shouldUseSidebarUpdateReleaseNotesPopover(
-    showUpdateDetails,
-    state,
-  );
+  const iconStatus =
+    action === "install" ? "downloaded" : action === "download" ? "available" : "downloading";
+  const tooltip = getDesktopUpdateButtonTooltip(state);
+  const isInteractionDisabled = isDesktopUpdateButtonDisabled(state) || isActionPending;
+  const showReleaseNotesPopover = shouldUseSidebarUpdateReleaseNotesPopover(state);
 
   useEffect(() => {
     if (!showReleaseNotesPopover) {
@@ -177,7 +117,7 @@ function SidebarUpdateControl() {
 
   const handleAction = useCallback(async () => {
     const bridge = window.desktopBridge;
-    if (!bridge || !state) return;
+    if (!bridge || action === "none") return;
     if (isInteractionDisabled) return;
 
     setIsActionPending(true);
@@ -260,44 +200,7 @@ function SidebarUpdateControl() {
         .finally(() => setIsActionPending(false));
       return;
     }
-
-    if (!prefersReducedMotion) {
-      setIsCheckAnimationLatched(true);
-      setCheckAnimationKey((key) => key + 1);
-    }
-    void bridge
-      .checkForUpdate()
-      .then((result) => {
-        if (result.checked) return;
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Could not check for updates",
-            description:
-              result.state.message ?? "Automatic updates are not available in this build.",
-          }),
-        );
-      })
-      .catch((error) => {
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Could not check for updates",
-            description: error instanceof Error ? error.message : "Update check failed.",
-          }),
-        );
-      })
-      .finally(() => setIsActionPending(false));
-  }, [action, isInteractionDisabled, prefersReducedMotion, state]);
-
-  const handleCheckAnimationIteration = useCallback(() => {
-    setIsCheckAnimationLatched(
-      shouldContinueDesktopUpdateCheckAnimation({
-        isChecking: state?.status === "checking",
-        prefersReducedMotion,
-      }),
-    );
-  }, [prefersReducedMotion, state?.status]);
+  }, [action, isInteractionDisabled, state]);
 
   const updateButton = (
     <button
@@ -331,18 +234,12 @@ function SidebarUpdateControl() {
         );
       }}
     >
-      <DesktopUpdateStatusIcon
-        key={checkAnimationKey}
-        status={iconStatus}
-        downloadPercent={state?.downloadPercent ?? null}
-        isCheckAnimating={showCheckIcon && !prefersReducedMotion}
-        onCheckAnimationIteration={handleCheckAnimationIteration}
-      />
+      <DesktopUpdateStatusIcon status={iconStatus} downloadPercent={state.downloadPercent} />
     </button>
   );
 
   return (
-    <SidebarMenuItem className="ml-auto shrink-0">
+    <SidebarMenuItem className="shrink-0">
       <Popover
         handle={releaseNotesPopoverHandle}
         onOpenChange={(open, details) => {
@@ -374,16 +271,12 @@ function SidebarUpdateControl() {
             }
           />
           {!showReleaseNotesPopover ? (
-            <TooltipPopup
-              align="center"
-              side="top"
-              variant={showUpdateDetails ? "glass" : "default"}
-            >
+            <TooltipPopup align="center" side="top" variant="glass">
               {tooltip}
             </TooltipPopup>
           ) : null}
         </Tooltip>
-        {showReleaseNotesPopover && state ? (
+        {showReleaseNotesPopover ? (
           <PopoverPopup
             align="center"
             aria-label="Nightly update release notes"

@@ -1,7 +1,10 @@
 import type { DesktopUpdateState } from "@t3tools/contracts";
+import { renderToStaticMarkup } from "react-dom/server";
+import { useDesktopUpdateState } from "../../state/desktopUpdate";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  SidebarUpdatePill,
   handleSidebarUpdateReleaseNotesPopoverOpenChange,
   openSidebarUpdateReleaseNotesPopoverOnForwardTab,
   shouldUseSidebarUpdateReleaseNotesPopover,
@@ -26,18 +29,41 @@ const nightlyState: DesktopUpdateState = {
   canRetry: false,
 };
 
+vi.mock("../../env", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../env")>()),
+  isElectron: true,
+}));
+vi.mock("../../state/desktopUpdate", () => ({ useDesktopUpdateState: vi.fn() }));
+
+describe("sidebar update item", () => {
+  it.each(["idle", "checking", "up-to-date"] as const)("leaves no menu item when %s", (status) => {
+    vi.mocked(useDesktopUpdateState).mockReturnValue({
+      ...nightlyState,
+      status,
+      availableVersion: null,
+    });
+    expect(renderToStaticMarkup(<SidebarUpdatePill />)).toBe("");
+  });
+
+  it("renders an available update as a normal left-aligned menu item", () => {
+    vi.mocked(useDesktopUpdateState).mockReturnValue({ ...nightlyState, channel: "latest" });
+    const html = renderToStaticMarkup(<SidebarUpdatePill />);
+    expect(html).toContain("ready to download");
+    expect(html).not.toContain("ml-auto");
+  });
+});
+
 describe("sidebar update release notes popover", () => {
-  it("uses the popover only for visible nightly release notes", () => {
-    expect(shouldUseSidebarUpdateReleaseNotesPopover(true, nightlyState)).toBe(true);
-    expect(shouldUseSidebarUpdateReleaseNotesPopover(false, nightlyState)).toBe(false);
+  it("uses the popover only for nightly updates with release notes", () => {
+    expect(shouldUseSidebarUpdateReleaseNotesPopover(nightlyState)).toBe(true);
     expect(
-      shouldUseSidebarUpdateReleaseNotesPopover(true, {
+      shouldUseSidebarUpdateReleaseNotesPopover({
         ...nightlyState,
         channel: "latest",
       }),
     ).toBe(false);
     expect(
-      shouldUseSidebarUpdateReleaseNotesPopover(true, {
+      shouldUseSidebarUpdateReleaseNotesPopover({
         ...nightlyState,
         releaseNotes: [],
       }),
