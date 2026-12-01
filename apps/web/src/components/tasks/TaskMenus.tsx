@@ -16,6 +16,7 @@ import { useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/utils";
 import { Calendar } from "../ui/calendar";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   Menu,
   MenuGroup,
@@ -113,12 +114,19 @@ export function TaskMoveMenu(props: {
   const moveItem = (entry: MoveEntry) => (
     <MenuItem
       key={entry.label}
-      className={moveItemClass}
+      className={cn(moveItemClass, "group/move-item")}
       onClick={() => props.onMove(entry.target)}
       aria-keyshortcuts={entry.key}
-      title={entry.key ? `${entry.label} (${entry.key.toUpperCase()})` : undefined}
     >
       <span className="flex-1">{entry.label}</span>
+      {entry.key && (
+        <kbd
+          aria-hidden
+          className="invisible text-xs text-(--text-3) uppercase group-data-highlighted/move-item:visible"
+        >
+          {entry.key}
+        </kbd>
+      )}
       {entry.hint && <span className="text-[12.5px] text-(--text-3)">{entry.hint}</span>}
       {isHomeAtTarget(props.home, entry.target, props.today) && (
         <CheckIcon aria-label="Current" className="size-3.5 text-foreground" />
@@ -197,23 +205,27 @@ export function TaskMoveMenu(props: {
               today: "relative",
             }}
           />
-          <label
-            className="absolute end-[58px] top-1 flex size-6 items-center justify-center rounded-lg text-(--text-3) hover:bg-(--hover) focus-within:ring-2 focus-within:ring-ring"
-            title="Pick a date (D)"
-          >
-            <CalendarIcon aria-hidden className="size-3.5" />
-            <input
-              ref={dateInput}
-              type="date"
-              aria-label="Pick a date"
-              aria-keyshortcuts="D"
-              className="absolute inset-0 size-full cursor-pointer opacity-0 [&::-webkit-calendar-picker-indicator]:absolute [&::-webkit-calendar-picker-indicator]:inset-0 [&::-webkit-calendar-picker-indicator]:size-full"
-              value={props.home.kind === "date" ? props.home.date : ""}
-              onChange={(event) => {
-                if (event.target.value) pickDate(event.target.value);
-              }}
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <label className="absolute end-[58px] top-1 flex size-6 items-center justify-center rounded-lg text-(--text-3) hover:bg-(--hover) focus-within:ring-2 focus-within:ring-ring">
+                  <CalendarIcon aria-hidden className="size-3.5" />
+                  <input
+                    ref={dateInput}
+                    type="date"
+                    aria-label="Pick a date"
+                    aria-keyshortcuts="D"
+                    className="absolute inset-0 size-full cursor-pointer opacity-0 [&::-webkit-calendar-picker-indicator]:absolute [&::-webkit-calendar-picker-indicator]:inset-0 [&::-webkit-calendar-picker-indicator]:size-full"
+                    value={props.home.kind === "date" ? props.home.date : ""}
+                    onChange={(event) => {
+                      if (event.target.value) pickDate(event.target.value);
+                    }}
+                  />
+                </label>
+              }
             />
-          </label>
+            <TooltipPopup>Pick a date (D)</TooltipPopup>
+          </Tooltip>
         </div>
       </MenuPopup>
     </Menu>

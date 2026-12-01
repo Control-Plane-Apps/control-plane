@@ -764,15 +764,23 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
                   </h1>
                   <div className="no-drag flex flex-wrap items-center gap-1.5">
                     {environmentId !== null ? <TaskSyncChip indicator={sync} /> : null}
-                    <button
-                      type="button"
-                      className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 text-sm outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
-                      title={quickAddShortcut ? `Add task (${quickAddShortcut})` : "Add task"}
-                      onClick={() => openTaskQuickAdd()}
-                    >
-                      <PlusIcon aria-hidden className="size-4" />
-                      <span className="sr-only">Add task</span>
-                    </button>
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <button
+                            type="button"
+                            className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 text-sm outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                            onClick={() => openTaskQuickAdd()}
+                          >
+                            <PlusIcon aria-hidden className="size-4" />
+                            <span className="sr-only">Add task</span>
+                          </button>
+                        }
+                      />
+                      <TooltipPopup>
+                        {quickAddShortcut ? `Add task (${quickAddShortcut})` : "Add task"}
+                      </TooltipPopup>
+                    </Tooltip>
                     <ProjectFilterMenu value={projectFilter} onChange={setFilter} />
                   </div>
                 </WorkspacePageHeader>

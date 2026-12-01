@@ -28,6 +28,11 @@ vi.mock("../ui/menu", () => {
     MenuTrigger: Wrapper,
   };
 });
+vi.mock("../ui/tooltip", () => ({
+  Tooltip: ({ children }: { children: ReactNode }) => children,
+  TooltipTrigger: ({ render }: { render: ReactNode }) => render,
+  TooltipPopup: () => null,
+}));
 vi.mock("../ui/calendar", () => ({
   Calendar: (props: { onSelect: (day: Date) => void }) => (
     <button type="button" onClick={() => props.onSelect(new Date(2027, 0, 3))}>
