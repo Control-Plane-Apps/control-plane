@@ -36,6 +36,18 @@ const STATUS_GROUP_ORDER: ReadonlyArray<StatusGroup> = [
   "done",
 ];
 
+/** Each dismissal is version-checked separately. Only changed rows belong to Undo. */
+export async function applyStatusDismissals(
+  rows: readonly ProjectStatus[],
+  change: (row: ProjectStatus) => Promise<boolean>,
+): Promise<ProjectStatus[]> {
+  const changed: ProjectStatus[] = [];
+  for (const row of rows) {
+    if (await change(row)) changed.push(row);
+  }
+  return changed;
+}
+
 /**
  * A question the user already answered waits on the coordinator, so it sits
  * with the work in progress until it is cleared.

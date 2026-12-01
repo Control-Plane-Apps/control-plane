@@ -2,6 +2,7 @@ import { parseStatusReply, type ProjectStatus } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  applyStatusDismissals,
   applyStatusReplyTag,
   describeDecisionDeadline,
   formatStatusAge,
@@ -33,6 +34,23 @@ const decision = {
   answer: "Retry 3 times",
   openedAt: OPENED,
 };
+
+it("checks off Done rows in order and undoes only successful changes", async () => {
+  const rows = ["first", "stale", "last"].map((id) => status({ id, state: "done" }));
+  const checked: string[] = [];
+  const changed = await applyStatusDismissals(rows, async (row) => {
+    await Promise.resolve();
+    checked.push(row.id);
+    return row.id !== "stale";
+  });
+  expect(checked).toEqual(["first", "stale", "last"]);
+  const restored: string[] = [];
+  await applyStatusDismissals(changed, async (row) => {
+    restored.push(row.id);
+    return true;
+  });
+  expect(restored).toEqual(["first", "last"]);
+});
 
 describe("groupProjectStatuses", () => {
   it("orders Needs you, In progress, Queued, Done and moves answered questions to In progress", () => {
