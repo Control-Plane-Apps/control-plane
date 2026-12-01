@@ -7,6 +7,7 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   answeredLabel,
   isAutoAcceptArmed,
+  isStatusAutoHidden,
   PROJECT_STATUS_QUESTION_MAX,
   type ProjectStatus,
   type ScopedThreadRef,
@@ -36,6 +37,7 @@ import { ScrollArea } from "../ui/scroll-area";
 import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { DecisionAge } from "./DecisionAge";
 import { checkOffStatusRows } from "./checkOffStatusRows";
 import {
   DECLINE_RECOMMENDATION,
@@ -131,9 +133,9 @@ export function ProjectStatusPanelContent(
   const navigate = useNavigate();
   const now = useMinuteNow();
   const groupIdPrefix = useId();
-  const hiddenCount = (project.assistant?.statuses ?? []).filter(
-    (status) => status.dismissedAt !== undefined,
-  ).length;
+  const hiddenRows = (project.assistant?.statuses ?? []).filter(
+    (status) => status.dismissedAt !== undefined || isStatusAutoHidden(status, now),
+  );
   const projectRefs = useMemo(
     () => [scopeProjectRef(project.environmentId, project.id)],
     [project.environmentId, project.id],
@@ -153,8 +155,8 @@ export function ProjectStatusPanelContent(
     return byId;
   }, [now, project.assistant?.statuses, props.stallMinutes, threadsById]);
   const groups = useMemo(
-    () => groupProjectStatuses(project.assistant?.statuses ?? [], new Set(stalls.keys())),
-    [project.assistant?.statuses, stalls],
+    () => groupProjectStatuses(project.assistant?.statuses ?? [], new Set(stalls.keys()), now),
+    [project.assistant?.statuses, stalls, now],
   );
   const refresh = useStatusRefresh({
     environmentId: project.environmentId,
@@ -266,8 +268,8 @@ export function ProjectStatusPanelContent(
             {refreshButton !== null ? (
               <div className="-mt-2 -me-1.5 flex justify-end">{refreshButton}</div>
             ) : null}
-            {hiddenCount > 0 ? (
-              <p>Nothing open. You checked off every finished workstream.</p>
+            {hiddenRows.length > 0 ? (
+              <p>Nothing open.</p>
             ) : (
               <>
                 <p>No workstreams yet.</p>
@@ -359,6 +361,16 @@ export function ProjectStatusPanelContent(
             ))}
           </div>
         )}
+        {hiddenRows.length > 0 ? (
+          <details className="mx-4 mb-3 text-xs text-(--text-3)">
+            <summary className="cursor-pointer">Hidden workstreams ({hiddenRows.length})</summary>
+            <ul className="mt-2 space-y-1.5">
+              {hiddenRows.map((status) => (
+                <li key={status.id}>{status.title}</li>
+              ))}
+            </ul>
+          </details>
+        ) : null}
       </ScrollArea>
     </section>
   );
@@ -433,6 +445,9 @@ function StatusRow(props: {
             >
               {status.title}
             </span>
+            {group === "needs-you" ? (
+              <DecisionAge openedAt={decision?.openedAt ?? status.updatedAt} now={now} />
+            ) : null}
             {stall !== null ? (
               <span className="shrink-0 rounded-sm bg-destructive/10 px-1 py-px font-medium text-[0.6875rem] text-destructive-foreground">
                 Stalled

@@ -420,7 +420,7 @@ describe("cp_status_set", () => {
         const tools = yield* statusTools;
         yield* tools.set(COORDINATOR, PAYOUTS);
         const removed = yield* tools.set(COORDINATOR, { id: "payouts", remove: true });
-        expect(removed).toEqual({ id: "payouts", status: null, needsYou: 0 });
+        expect(removed).toEqual({ id: "payouts", status: null, needsYou: 0, stale: [] });
         expect((yield* readMarker(PROJECT_ID)).statuses).toBeUndefined();
       }),
     ),
@@ -790,6 +790,37 @@ describe("StatusDeadlineReactor", () => {
     messages.filter((message) => message.messageId.startsWith("cp-status:")),
   );
 
+  it.effect("nudges the owning coordinator once per three-day decision version", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+        yield* tools.set(COORDINATOR, { ...PAYOUTS, deadline: "" });
+        const threeDays = 3 * 24 * 60 * 60 * 1000;
+        const firstDue = Date.parse(NOW) + threeDays;
+        yield* TestClock.setTime(firstDue - 1);
+        yield* reactor.sweep;
+        expect(yield* reminders).toHaveLength(0);
+        yield* TestClock.setTime(firstDue);
+        yield* reactor.sweep;
+        yield* tools.set(COORDINATOR, { id: "payouts", summary: "Still waiting" });
+        yield* reactor.sweep;
+        const restarted = yield* StatusDeadlineReactor.make.pipe(
+          Effect.provide(ProjectionProjectRepositoryLive),
+        );
+        yield* restarted.sweep;
+        expect(yield* reminders).toHaveLength(1);
+        yield* tools.set(COORDINATOR, { id: "payouts", question: "Release to everyone?" });
+        yield* reactor.sweep;
+        expect(yield* reminders).toHaveLength(1);
+        yield* TestClock.setTime(firstDue + threeDays);
+        yield* reactor.sweep;
+        yield* reactor.sweep;
+        expect(yield* reminders).toHaveLength(2);
+      }),
+    ),
+  );
+
   it.effect("reminds the coordinator once when a deadline passes, never as approval", () =>
     withSeededEngine(
       Effect.gen(function* () {
@@ -846,7 +877,9 @@ describe("StatusDeadlineReactor", () => {
 
         yield* TestClock.setTime(Date.parse(later) + 1);
         yield* reactor.sweep;
-        expect(yield* reminders).toHaveLength(2);
+        expect(
+          (yield* reminders).filter((message) => !message.messageId.endsWith(":age")),
+        ).toHaveLength(2);
       }),
     ),
   );
@@ -1523,6 +1556,14 @@ describe("Stalled rows", () => {
         const settled = yield* tools.settle(COORDINATOR, { agent: PDF });
         expect(settled.statusReminder).toContain('"Report PDF export" [status:pdf] (working)');
         expect(settled.statusReminder).toContain("cp_status_set");
+        const saved = yield* tools.set(COORDINATOR, { id: "pdf", summary: "Awaiting review." });
+        expect(saved.stale).toEqual([
+          {
+            id: "pdf",
+            title: "Report PDF export",
+            reason: "All linked agents settled or completed",
+          },
+        ]);
       }),
     ),
   );
@@ -1564,5 +1605,121 @@ describe("Stalled rows", () => {
         );
       }),
     ),
+  );
+});
+
+describe("board hygiene on tool calls", () => {
+  it.effect("retains thirty auto-hidden rows when admitting a new workstream", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        for (let index = 0; index < PROJECT_STATUS_LIMIT; index++) {
+          yield* tools.set(COORDINATOR, {
+            id: `d${index}`,
+            title: `Done ${index}`,
+            summary: "Shipped",
+            state: "done",
+          });
+        }
+        yield* TestClock.adjust("24 hours");
+        yield* tools.set(COORDINATOR, {
+          id: "next",
+          title: "Next",
+          summary: "Starting",
+          state: "queued",
+        });
+        expect((yield* tools.list(COORDINATOR)).statuses.map((row) => row.id)).toEqual(["next"]);
+        expect(
+          (yield* tools.list(COORDINATOR, ["agents"], { includeHidden: true })).statuses,
+        ).toHaveLength(31);
+      }),
+    ),
+  );
+
+  it.effect("reports an old open decision even when its summary was just updated", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, PAYOUTS);
+        yield* TestClock.adjust("3 days");
+        const saved = yield* tools.set(COORDINATOR, {
+          id: "payouts",
+          summary: "Waiting for the pilot decision.",
+        });
+        expect(saved.stale).toEqual([
+          { id: "payouts", title: "Payouts", reason: "Decision open for 3+ days" },
+        ]);
+      }),
+    ),
+  );
+  it.effect("includes the whole visible board on writes and filters reads", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        for (let index = 0; index < 16; index++) {
+          const saved = yield* tools.set(COORDINATOR, {
+            id: `q${index}`,
+            title: `Queued ${index}`,
+            summary: "Waiting",
+            state: "queued",
+          });
+          if (index === 14) expect(saved.boardWarning).toBeUndefined();
+          if (index === 15) {
+            expect(saved.boardWarning).toContain("16 visible");
+            expect(saved.stale).toEqual([
+              { id: "q15", title: "Queued 15", reason: "Visible board exceeds 15 rows" },
+            ]);
+          }
+        }
+        yield* TestClock.adjust("3 days");
+        const removed = yield* tools.set(COORDINATOR, { id: "q15", remove: true });
+        expect(removed.stale).toHaveLength(8);
+        expect(removed.staleRemaining).toBe(7);
+        yield* tools.set(COORDINATOR, { id: "q0", summary: "Next" });
+        const listed = yield* tools.list(COORDINATOR, ["agents"], { stale: true });
+        expect(listed.statuses).toHaveLength(14);
+        expect(listed.statuses.every((s) => s.stale === "No update for 3+ days")).toBe(true);
+      }),
+    ),
+  );
+
+  it.effect(
+    "preserves the completion time, retrieves auto-hidden work and supports pinning and reopening",
+    () =>
+      withSeededEngine(
+        Effect.gen(function* () {
+          const tools = yield* statusTools;
+          yield* tools.set(COORDINATOR, {
+            id: "pdf",
+            title: "PDF",
+            state: "done",
+            summary: "Shipped",
+          });
+          yield* TestClock.adjust("23 hours");
+          const edited = yield* tools.set(COORDINATOR, { id: "pdf", summary: "Published" });
+          expect(edited.status?.doneAt).toBe(NOW);
+          expect((yield* tools.list(COORDINATOR)).statuses).toHaveLength(1);
+          yield* TestClock.adjust("1 hour");
+          expect((yield* tools.list(COORDINATOR)).statuses).toEqual([]);
+          expect(
+            (yield* tools.list(COORDINATOR, ["agents"], { includeHidden: true })).statuses[0]?.id,
+          ).toBe("pdf");
+          const pinned = yield* tools.set(COORDINATOR, { id: "pdf", pinned: true });
+          expect(pinned.stale).toEqual([
+            { id: "pdf", title: "PDF", reason: "Done and still visible after 24h" },
+          ]);
+          expect((yield* tools.list(COORDINATOR)).statuses[0]?.stale).toBe(
+            "Done and still visible after 24h",
+          );
+          const reopened = yield* tools.set(COORDINATOR, {
+            id: "pdf",
+            state: "working",
+            pinned: false,
+          });
+          expect(reopened.status?.doneAt).toBeUndefined();
+          expect(reopened.warning).toContain("no agent linked");
+          expect(reopened.stale).toEqual([]);
+        }),
+      ),
   );
 });

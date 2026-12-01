@@ -9,6 +9,7 @@ import { useState } from "react";
 import { cn } from "~/lib/utils";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { DecisionAge } from "../status/DecisionAge";
 import { recommendationButtonLabel } from "../status/projectStatus.logic";
 import { Button } from "../ui/button";
 import { useAssistantHomeEnvironment } from "./useAssistant";
@@ -17,11 +18,13 @@ import { useAssistantHomeEnvironment } from "./useAssistant";
 export function AssistantRemoteNeedsYouRow({
   item,
   first,
+  now,
   onReply,
 }: {
   onReply: () => void;
   item: AssistantNeedsYouEntry;
   first: boolean;
+  now: number;
 }) {
   const home = useAssistantHomeEnvironment();
   const reply = useAtomCommand(serverEnvironment.assistantNeedsYouReply, { reportFailure: false });
@@ -68,6 +71,7 @@ export function AssistantRemoteNeedsYouRow({
         <span className="shrink-0">{item.projectTitle}</span>
         <span aria-hidden>·</span>
         <span className="truncate font-medium text-foreground">{status.title}</span>
+        <DecisionAge openedAt={status.decision.openedAt} now={now} />
       </div>
       <p className="mt-1 text-xs text-muted-foreground">
         {item.machineLabel}

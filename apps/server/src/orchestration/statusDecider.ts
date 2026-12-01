@@ -29,6 +29,7 @@ import {
   type ProjectStatusDecision,
   isAutoAcceptArmed,
   isStatusNeedingUser,
+  isStatusAutoHidden,
   parseStatusReply,
   isStatusRecommendationBody,
   type ThreadId,
@@ -144,6 +145,17 @@ function nextDecision(
   };
 }
 
+/** Retained auto-hidden history does not occupy a workstream slot. Explicitly
+ * checked-off rows still make room under the board's existing eviction rule. */
+function boardIsFull(statuses: ReadonlyArray<ProjectStatus>, now: string): boolean {
+  const nowMs = Date.parse(now);
+  return (
+    statuses.filter(
+      (status) => status.dismissedAt !== undefined || !isStatusAutoHidden(status, nowMs),
+    ).length >= PROJECT_STATUS_LIMIT
+  );
+}
+
 /** The record one upsert produces, or why it is refused. */
 export function applyStatusUpsert(input: {
   readonly readModel: OrchestrationReadModel;
@@ -154,7 +166,7 @@ export function applyStatusUpsert(input: {
 }): ProjectStatus | string {
   const { change, statuses, now } = input;
   const stored = statuses.find((status) => status.id === change.id);
-  if (stored === undefined && statuses.length >= PROJECT_STATUS_LIMIT) {
+  if (stored === undefined && boardIsFull(statuses, now)) {
     return `A Project has at most ${PROJECT_STATUS_LIMIT} workstreams. Remove finished ones first.`;
   }
   const title = change.title ?? stored?.title;
@@ -213,7 +225,16 @@ export function applyStatusUpsert(input: {
   // A checked-off row stays hidden while it stays done; any move back to
   // active work shows it again, so new work or a new question is never hidden.
   const dismissedAt = state === "done" ? stored?.dismissedAt : undefined;
-  return {
+  const doneAt =
+    state === "done"
+      ? stored?.state === "done"
+        ? (stored.doneAt ?? stored.updatedAt)
+        : now
+      : undefined;
+  const pinned = change.pinned ?? stored?.pinned;
+  const next: ProjectStatus = {
+    ...(doneAt !== undefined ? { doneAt } : {}),
+    ...(pinned !== undefined ? { pinned } : {}),
     id: change.id,
     title,
     state,
@@ -224,6 +245,16 @@ export function applyStatusUpsert(input: {
     updatedAt: now,
     ...(dismissedAt !== undefined ? { dismissedAt } : {}),
   };
+  if (
+    stored &&
+    stored.dismissedAt === undefined &&
+    isStatusAutoHidden(stored, Date.parse(now)) &&
+    !isStatusAutoHidden(next, Date.parse(now)) &&
+    boardIsFull(statuses, now)
+  ) {
+    return `A Project has at most ${PROJECT_STATUS_LIMIT} workstreams. Remove finished ones first.`;
+  }
+  return next;
 }
 
 function statusEvent(
@@ -322,7 +353,7 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
   // A full board makes room by dropping the longest checked-off row: the user
   // already hid it, and its history stays in the coordinator's thread.
   const evicted =
-    statuses.length >= PROJECT_STATUS_LIMIT && !statuses.some((status) => status.id === change.id)
+    boardIsFull(statuses, command.createdAt) && !statuses.some((status) => status.id === change.id)
       ? oldestDismissed(statuses)
       : undefined;
   const next = applyStatusUpsert({

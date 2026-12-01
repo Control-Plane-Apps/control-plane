@@ -26,6 +26,7 @@ import { ProjectFavicon } from "../ProjectFavicon";
 import { formatStatusAge, recommendationButtonLabel } from "../status/projectStatus.logic";
 import { setComposerReply } from "../chat/composerReplyContext";
 import { remoteStatusReplyTagFor, statusReplyTagFor } from "../status/statusReplyStore";
+import { DecisionAge } from "../status/DecisionAge";
 import { useMinuteNow } from "../status/ProjectStatusPanel";
 import { Button } from "../ui/button";
 import { workingOnHandoffs } from "./workingOnHandoffs";
@@ -151,6 +152,7 @@ export function AssistantOverview(props: AssistantOverviewProps) {
                 item.coordinatorThreadId,
                 item.status.decision.openedAt,
               ])}
+              now={now}
               item={item}
               onRemoteReply={() => {
                 const id = props.composerThreadId ?? props.assistant.assistant?.coordinatorThreadId;
@@ -235,12 +237,14 @@ export function AssistantOverview(props: AssistantOverviewProps) {
 function NeedsYouRow({
   item,
   first,
+  now,
   live,
   onRemoteReply,
 }: {
   onRemoteReply: () => void;
   item: AssistantNeedsYouEntry;
   first: boolean;
+  now: number;
   live: boolean;
 }) {
   const environment = useEnvironment(item.environmentId);
@@ -255,15 +259,17 @@ function NeedsYouRow({
     environment?.connection.phase === "connected" &&
     !item.stale
   ) {
-    return <ConnectedNeedsYouRow item={{ project, status: item.status }} first={first} />;
+    return <ConnectedNeedsYouRow item={{ project, status: item.status }} first={first} now={now} />;
   }
-  return <AssistantRemoteNeedsYouRow item={item} first={first} onReply={onRemoteReply} />;
+  return <AssistantRemoteNeedsYouRow item={item} first={first} now={now} onReply={onRemoteReply} />;
 }
 
 function ConnectedNeedsYouRow({
   item,
   first,
+  now,
 }: {
+  now: number;
   item: AssistantNeedsYouItem<EnvironmentProject>;
   first: boolean;
 }) {
@@ -298,6 +304,7 @@ function ConnectedNeedsYouRow({
         <span className="shrink-0">{projectSourceLabel(project)}</span>
         <span aria-hidden>·</span>
         <span className="truncate font-medium text-foreground">{status.title}</span>
+        <DecisionAge openedAt={status.decision.openedAt} now={now} />
       </div>
       <p className="mt-1.5 mb-2 text-sm leading-snug text-foreground">{status.decision.question}</p>
       <div className="flex flex-wrap items-center gap-1.5">

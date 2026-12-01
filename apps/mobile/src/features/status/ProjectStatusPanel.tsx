@@ -7,18 +7,20 @@ import {
 import {
   answeredLabel,
   isAutoAcceptArmed,
+  isStatusAutoHidden,
   type ProjectStatus,
   statusStallMinutesOf,
   type StatusStall,
   type ThreadId,
 } from "@t3tools/contracts";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Pressable, ScrollView, View, type ScrollViewProps } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { ControlPill } from "../../components/ControlPill";
 import { ThemedSwitch } from "../../components/ThemedSwitch";
+import { useMinuteNow } from "../../lib/useMinuteNow";
 import { cn } from "../../lib/cn";
 import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
 import { useServerConfigs, useThreadShells } from "../../state/entities";
@@ -36,6 +38,7 @@ import {
   describeDecisionDeadline,
   describeLiveAgent,
   formatDeadlineShort,
+  formatElapsed,
   formatStatusAge,
   groupProjectStatuses,
   HOLD_BUTTON_LABEL,
@@ -56,17 +59,6 @@ import { sendThreadMessage } from "./statusReplyStore";
 // Fork-owned. The coordinator's Status board on phone (full screen) and iPad
 // (beside the thread): Needs you, In progress, Queued, Done, one tap to answer.
 
-const MINUTE_MS = 60_000;
-
-export function useMinuteNow(): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const interval = setInterval(() => setNow(Date.now()), MINUTE_MS);
-    return () => clearInterval(interval);
-  }, []);
-  return now;
-}
-
 export interface ProjectStatusPanelProps {
   readonly project: EnvironmentProject;
   /** Opens the coordinator composer with this workstream as the reply context. */
@@ -81,7 +73,9 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
   const { project } = props;
   const now = useMinuteNow();
   const statuses = project.assistant?.statuses ?? [];
-  const hiddenCount = statuses.filter((status) => status.dismissedAt !== undefined).length;
+  const hiddenCount = statuses.filter(
+    (status) => status.dismissedAt !== undefined || isStatusAutoHidden(status, now),
+  ).length;
   const coordinatorThreadId = project.assistant?.coordinatorThreadId ?? null;
   const threads = useThreadShells();
   const threadsById = useMemo(() => new Map(threads.map((t) => [t.id, t])), [threads]);
@@ -98,8 +92,8 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
     return byId;
   }, [now, stallMinutes, statuses, threadsById]);
   const groups = useMemo(
-    () => groupProjectStatuses(statuses, new Set(stalls.keys())),
-    [stalls, statuses],
+    () => groupProjectStatuses(statuses, new Set(stalls.keys()), now),
+    [now, stalls, statuses],
   );
   const { tasks } = useMobileTasks();
   const outbox = useThreadOutboxMessages();
@@ -265,7 +259,7 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
             />
             {hiddenCount > 0 ? (
               <Text className="text-center text-[17px] text-foreground-muted">
-                Nothing open. You checked off every finished workstream.
+                No open workstreams.
               </Text>
             ) : (
               <Text className="text-center text-[17px] text-foreground-muted">
@@ -367,6 +361,8 @@ function StatusRow(props: {
   const placement = statusReplyPlacement(status, group);
   const answerLabel = decision === undefined ? "" : recommendationButtonLabel(decision);
   const asking = placement === "question" && decision !== undefined;
+  const questionAge =
+    group === "needs-you" ? formatElapsed(decision?.openedAt ?? status.updatedAt, now) : null;
   const answered = placement === "answered" ? decision : undefined;
   const headerReply = placement === "header";
   const deadline = decision === undefined ? null : describeDecisionDeadline(decision, now);
@@ -378,7 +374,7 @@ function StatusRow(props: {
       <View className="flex-row items-start">
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`${status.title}.${stall !== null ? ` Stalled: ${stall.reason}.` : ""} ${status.summary}. Updated ${formatStatusAge(status.updatedAt, now)}${stale ? ", stale" : ""}.`}
+          accessibilityLabel={`${status.title}.${questionAge ? ` Open for ${questionAge}.` : ""}${stall !== null ? ` Stalled: ${stall.reason}.` : ""} ${status.summary}. Updated ${formatStatusAge(status.updatedAt, now)}${stale ? ", stale" : ""}.`}
           accessibilityHint={expanded ? "Collapses the details" : "Shows the details"}
           accessibilityState={{ expanded }}
           onPress={props.onToggle}
@@ -411,6 +407,9 @@ function StatusRow(props: {
                 {status.title}
               </Text>
             )}
+            {questionAge ? (
+              <Text className="text-xs tabular-nums text-foreground-muted">{questionAge}</Text>
+            ) : null}
             {stall !== null ? (
               <View className="rounded-[5px] bg-danger px-1.5 py-px">
                 <Text className="text-[12px] font-t3-semibold text-danger-foreground">Stalled</Text>

@@ -122,11 +122,13 @@ shows how many workstreams need you, and the same rows appear above the coordina
   It sends the coordinator's full recommendation as your answer. Once you answer, the row says
   "You answered: Pilot with 5" (or "You replied") until the coordinator acts on it. **Reply** adds
   a "Re:" tag to the composer so you can answer in your own words; your draft stays.
+- An open question shows its age in Status and in the Assistant’s Needs you list. After three days,
+  the coordinator gets one reminder to review that version of the question.
 - A question can have a deadline. When it passes, the coordinator is reminded and keeps waiting:
   no reply never counts as yes. To let it go ahead anyway, expand the row and turn on **Go with
   the recommendation if I don't reply** for that question. Any change to the question,
   recommendation, its button label or the deadline turns it back off.
-- Every row shows how long ago it was updated. One the coordinator has not touched for a day
+- Every row shows how long ago it was updated. One the coordinator has not touched for three days
   shows that age in amber (stale).
 - A row that says it is working while none of its agents is running is marked **Stalled**, with
   the reason ("No agent running for 2h"), at the top of **In progress**. A working row with no
@@ -136,6 +138,8 @@ shows how many workstreams need you, and the same rows appear above the coordina
   fails, or is stopped or settled.
 - On a stale or stalled row, expand it and choose **Ask for update** to start a reply asking for
   one.
+- Finished rows leave the visible board after 24 hours unless the coordinator pins them. The
+  coordinator can retrieve hidden rows with `cp_status_list` and `includeHidden: true`.
 - Check off a **Done** row with the check button beside it to hide it. **Undo** in the
   confirmation brings it back. The thread and its history stay as they are, and the row shows
   again if the coordinator moves that workstream back into progress.

@@ -78,6 +78,15 @@ describe("status groups", () => {
     expect(groupProjectStatuses([])).toEqual([]);
   });
 
+  it("moves an unpinned done row off the board as the panel clock advances", () => {
+    const rows = [
+      { id: "finished", state: "done", doneAt: at(0) },
+      { id: "pinned", state: "done", doneAt: at(0), pinned: true },
+    ] as const;
+    expect(groupProjectStatuses(rows, new Set(), NOW)[0]?.statuses).toEqual(rows);
+    expect(groupProjectStatuses(rows, new Set(), NOW + 24 * HOUR)[0]?.statuses).toEqual([rows[1]]);
+  });
+
   it("leaves out finished rows the user checked off, and the group when none remain", () => {
     const groups = groupProjectStatuses([
       { id: "a", state: "done", dismissedAt: "2026-11-10T12:00:00.000Z" },
@@ -131,7 +140,7 @@ describe("age and staleness", () => {
     expect(formatStatusAge(at(-50 * HOUR), NOW)).toBe("2d ago");
   });
 
-  it("marks a record stale once it is a day old", () => {
+  it("marks a record stale once it reaches the shared age threshold", () => {
     expect(isStatusStale(at(-PROJECT_STATUS_STALE_MS + 60_000), NOW)).toBe(false);
     expect(isStatusStale(at(-PROJECT_STATUS_STALE_MS), NOW)).toBe(true);
     expect(isStatusStale("not a date", NOW)).toBe(false);

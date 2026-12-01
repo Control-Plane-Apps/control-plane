@@ -27,7 +27,7 @@ export const PROJECT_STATUS_DETAIL_MAX = 600;
 export const PROJECT_STATUS_WHY_MAX = 240;
 export const PROJECT_STATUS_AGENTS_MAX = 8;
 /** A record the coordinator has not touched for this long reads as stale. */
-export const PROJECT_STATUS_STALE_MS = 24 * 60 * 60 * 1000;
+export const PROJECT_STATUS_STALE_MS = 3 * 24 * 60 * 60 * 1000;
 
 /**
  * Default minutes a working row may go without a running agent (or, with no
@@ -109,6 +109,8 @@ export const ProjectStatus = Schema.Struct({
   /** Agent threads on this workstream; the UI shows their live state. */
   agents: Schema.optional(Schema.Array(ThreadId)),
   decision: Schema.optional(ProjectStatusDecision),
+  pinned: Schema.optional(Schema.Boolean),
+  doneAt: Schema.optional(IsoDateTime),
   updatedAt: IsoDateTime,
   /**
    * The user checked this finished workstream off; the panel hides it. Only
@@ -139,6 +141,7 @@ export const ProjectStatusChange = Schema.Union([
     /** Empty string removes it. */
     why: Schema.optional(Schema.String),
     deadline: Schema.optional(Schema.NullOr(IsoDateTime)),
+    pinned: Schema.optional(Schema.Boolean),
     clearDecision: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({ kind: Schema.Literal("remove"), id: ProjectStatusId }),
@@ -179,11 +182,32 @@ export function sortProjectStatuses<T extends { readonly state: ProjectStatusSta
     .map(({ status }) => status);
 }
 
-/** Records the panel shows: everything except finished work the user checked off. */
-export function visibleProjectStatuses<T extends { readonly dismissedAt?: string | undefined }>(
+export const STATUS_DONE_HIDE_MS = 24 * 60 * 60 * 1000;
+
+type StatusVisibility = Partial<
+  Pick<ProjectStatus, "state" | "updatedAt" | "doneAt" | "pinned" | "dismissedAt">
+>;
+
+export function isStatusDoneForDay(status: StatusVisibility, nowMs: number): boolean {
+  const since = status.doneAt ?? status.updatedAt;
+  return (
+    status.state === "done" &&
+    since !== undefined &&
+    nowMs - Date.parse(since) >= STATUS_DONE_HIDE_MS
+  );
+}
+
+export function isStatusAutoHidden(status: StatusVisibility, nowMs: number): boolean {
+  return !status.pinned && isStatusDoneForDay(status, nowMs);
+}
+
+export function visibleProjectStatuses<T extends StatusVisibility>(
   statuses: ReadonlyArray<T>,
+  nowMs = Date.now(),
 ): T[] {
-  return statuses.filter((status) => status.dismissedAt === undefined);
+  return statuses.filter(
+    (status) => status.dismissedAt === undefined && !isStatusAutoHidden(status, nowMs),
+  );
 }
 
 /**
@@ -405,6 +429,7 @@ export interface StatusAgentShell {
   readonly backgroundLiveness?: "working" | "monitoring" | null | undefined;
   readonly session: { readonly status: string; readonly updatedAt: string } | null;
   readonly latestTurn: {
+    readonly state?: string | undefined;
     readonly requestedAt: string;
     readonly startedAt: string | null;
     readonly completedAt: string | null;

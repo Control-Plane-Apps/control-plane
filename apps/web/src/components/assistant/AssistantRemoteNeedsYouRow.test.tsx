@@ -32,6 +32,8 @@ const item = {
   },
 } as AssistantNeedsYouEntry;
 
+const now = Date.parse("2026-11-26T12:00:00.000Z");
+
 it.each([
   { answer: "Browser paired", label: "Browser paired" },
   { answer: undefined, label: "Go with recommendation" },
@@ -44,9 +46,10 @@ it.each([
   let renderer!: ReactTestRenderer;
   await act(async () => {
     renderer = create(
-      <AssistantRemoteNeedsYouRow item={{ ...item, status }} first onReply={() => {}} />,
+      <AssistantRemoteNeedsYouRow item={{ ...item, status }} first now={now} onReply={() => {}} />,
     );
   });
+  expect(renderer.root.findByType("time").children).toEqual(["3d"]);
   const button = renderer.root.findAllByType("button")[0]!;
   expect(button.children).toContain(label);
   await act(async () => button.props.onClick());
@@ -70,7 +73,7 @@ it("starts a composer reply without sending the recommended answer", async () =>
   const open = vi.fn();
   let renderer!: ReactTestRenderer;
   await act(async () => {
-    renderer = create(<AssistantRemoteNeedsYouRow item={item} first onReply={open} />);
+    renderer = create(<AssistantRemoteNeedsYouRow item={item} first now={now} onReply={open} />);
   });
   await act(async () => renderer.root.findAllByType("button")[1]!.props.onClick());
   expect(open).toHaveBeenCalledTimes(1);
@@ -81,7 +84,12 @@ it("shows stale questions without allowing an answer", async () => {
   let renderer!: ReactTestRenderer;
   await act(async () => {
     renderer = create(
-      <AssistantRemoteNeedsYouRow item={{ ...item, stale: true }} first onReply={() => {}} />,
+      <AssistantRemoteNeedsYouRow
+        item={{ ...item, stale: true }}
+        first
+        now={now}
+        onReply={() => {}}
+      />,
     );
   });
   expect(renderer.root.findAllByType("button").every((button) => button.props.disabled)).toBe(true);

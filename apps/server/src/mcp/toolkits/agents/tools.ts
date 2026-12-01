@@ -505,10 +505,19 @@ const StatusProjectId = Schema.optional(
   }),
 );
 
-export const StatusListInput = Schema.Struct({ projectId: StatusProjectId });
+export const StatusListInput = Schema.Struct({
+  projectId: StatusProjectId,
+  includeHidden: Schema.optional(Schema.Boolean),
+  stale: Schema.optional(Schema.Boolean),
+});
 export type StatusListInput = typeof StatusListInput.Type;
 
 export const StatusSetInput = Schema.Struct({
+  pinned: Schema.optional(
+    Schema.Boolean.annotate({
+      description: "Keep the row visible after it has been done for 24 hours.",
+    }),
+  ),
   projectId: StatusProjectId,
   id: ProjectStatusId.annotate({
     description:
@@ -579,6 +588,11 @@ export const StatusSetInput = Schema.Struct({
 export type StatusSetInput = typeof StatusSetInput.Type;
 
 export const StatusSetResult = Schema.Struct({
+  stale: Schema.optional(
+    Schema.Array(Schema.Struct({ id: Schema.String, title: Schema.String, reason: Schema.String })),
+  ),
+  staleRemaining: Schema.optional(Schema.Int),
+  boardWarning: Schema.optional(Schema.String),
   id: Schema.String,
   status: Schema.NullOr(ProjectStatus).annotate({
     description: "The saved record, or null once removed.",
@@ -594,7 +608,9 @@ export const StatusSetResult = Schema.Struct({
 export type StatusSetResult = typeof StatusSetResult.Type;
 
 export const StatusListResult = Schema.Struct({
-  statuses: Schema.Array(ProjectStatus),
+  statuses: Schema.Array(
+    Schema.Struct({ ...ProjectStatus.fields, stale: Schema.optional(Schema.String) }),
+  ),
   stalled: Schema.optional(
     Schema.Array(Schema.Struct({ id: Schema.String, reason: Schema.String })).annotate({
       description:
@@ -1136,7 +1152,7 @@ const ScheduleDeleteTool = Tool.make("cp_schedule_delete", {
 
 const StatusListTool = Tool.make("cp_status_list", {
   description:
-    "List this Project's Status board: one record per workstream. The Assistant can pass projectId to list any Project in its reach.",
+    "List this Project's Status board: one record per visible workstream with stale reasons inline. Pass stale: true for only flagged rows, or includeHidden: true to also retrieve hidden rows. The Assistant can pass projectId to list any Project in its reach.",
   parameters: StatusListInput,
   success: StatusListResult,
   failure: StatusToolError,
@@ -1150,7 +1166,7 @@ const StatusListTool = Tool.make("cp_status_list", {
 
 const StatusSetTool = Tool.make("cp_status_set", {
   description:
-    "Create, update or remove one workstream on the Project's Status board, which the user reads to see where everything stands and what needs them. Omitted fields keep their value; every call marks the record fresh. Keep a row working only while an agent is on it (list it in agents); the result warns when none is running. Put a decision only the user can make on the workstream it blocks, with your recommendation; clear it once they answer. Remove a workstream (remove: true) once it is done or no longer true, even while agents are still linked. The Assistant can pass projectId to edit any Project in its reach (change state, rewrite summary or detail, relink agents, clear a decision, remove a row); that Project's coordinator is told. It cannot check rows off or opt in to a recommendation for the user.",
+    "Create, update or remove one workstream on the Project's Status board, which the user reads to see where everything stands and what needs them. Omitted fields keep their value; every call marks the record fresh. Keep a row working only while an agent is on it (list it in agents); the result warns when none is running. Act on each stale entry returned after every write: update it, mark it done, or remove it. Put a decision only the user can make on the workstream it blocks, with your recommendation; clear it once they answer. Remove a workstream (remove: true) once it is done or no longer true, even while agents are still linked. The Assistant can pass projectId to edit any Project in its reach (change state, rewrite summary or detail, relink agents, clear a decision, remove a row); that Project's coordinator is told. It cannot check rows off or opt in to a recommendation for the user.",
   parameters: StatusSetInput,
   success: StatusSetResult,
   failure: StatusToolError,

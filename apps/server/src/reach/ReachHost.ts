@@ -52,6 +52,7 @@ import {
   ScheduleTurnOnNotRequestedError,
   ScheduleUpdateInput,
   StatusSetInput,
+  StatusListInput,
 } from "../mcp/toolkits/agents/tools.ts";
 import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
 import { checkWorkerRoute, routePlacedPeer } from "./projectMoveAgentRoutes.ts";
@@ -82,7 +83,6 @@ import {
   LinkBackInput,
   AskInput,
   AssistantNoteInput,
-  ProjectInput,
   ProjectToolInput,
   ResultsInput,
   TaskDeliverInput,
@@ -298,9 +298,11 @@ export const make = Effect.gen(function* () {
 
   const statusList = (request: ReachRequest) =>
     Effect.gen(function* () {
-      const input = yield* decode(ProjectInput)(request.input);
+      const input = yield* decode(
+        Schema.Struct({ ...StatusListInput.fields, projectId: Schema.String }),
+      )(request.input);
       const project = yield* requireProject(yield* shell, input.projectId);
-      return yield* statusCore.list(project.id);
+      return yield* statusCore.list(project.id, input);
     });
 
   const statusSet = (request: ReachRequest) =>

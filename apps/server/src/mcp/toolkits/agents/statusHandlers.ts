@@ -19,6 +19,7 @@ import {
   MessageId,
   countStatusesNeedingUser,
   isStatusAgentLive,
+  isStatusAutoHidden,
   type OrchestrationAgentMessageSource,
   ProjectId,
   type ProjectStatus,
@@ -38,6 +39,10 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Toolkit from "effect/unstable/ai/Toolkit";
 
+import {
+  statusStaleReason,
+  STATUS_BOARD_SOFT_CAP,
+} from "../../../orchestration/statusFreshness.ts";
 import { agentSendId } from "../../../orchestration/agentProtocol.ts";
 import { OrchestrationCommandInvariantError } from "../../../orchestration/Errors.ts";
 import * as OrchestrationEngine from "../../../orchestration/Services/OrchestrationEngine.ts";
@@ -155,6 +160,7 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
               : DateTime.formatIso(DateTime.makeUnsafe(Date.parse(deadline))),
         }
       : {}),
+    ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
     ...(input.clearDecision !== undefined ? { clearDecision: input.clearDecision } : {}),
   };
 }
@@ -234,20 +240,45 @@ export const makeStatusCore = Effect.gen(function* () {
       Effect.map((row) => Option.getOrUndefined(row)?.assistant?.statuses ?? []),
     );
 
-  const list = (projectId: ProjectId) =>
+  const inspectBoard = (statuses: ReadonlyArray<ProjectStatus>, nowMs: number) =>
     Effect.gen(function* () {
-      const statuses = sortProjectStatuses(yield* readStatuses(projectId));
       const minutes = yield* stallMinutes;
+      let visibleCount = 0;
+      return yield* Effect.forEach(sortProjectStatuses(statuses), (status) =>
+        Effect.gen(function* () {
+          const hidden = status.dismissedAt !== undefined || isStatusAutoHidden(status, nowMs);
+          if (!hidden) visibleCount++;
+          const agents = hidden ? [] : yield* agentShells(status);
+          const stale = statusStaleReason(
+            status,
+            agents,
+            nowMs,
+            visibleCount > STATUS_BOARD_SOFT_CAP,
+          );
+          const stall = statusStallOf(status, agents, nowMs, minutes);
+          return { status, hidden, stale, stall, agents };
+        }),
+      );
+    });
+
+  const list = (
+    projectId: ProjectId,
+    input: Pick<StatusListInput, "stale" | "includeHidden"> = {},
+  ) =>
+    Effect.gen(function* () {
       const nowMs = Date.parse(DateTime.formatIso(yield* DateTime.now));
-      const stalled = yield* Effect.forEach(statuses, (status) =>
-        agentShells(status).pipe(
-          Effect.map((agents) => {
-            const stall = statusStallOf(status, agents, nowMs, minutes);
-            return stall === null ? [] : [{ id: status.id, reason: stall.reason }];
-          }),
+      const rows = (yield* inspectBoard(yield* readStatuses(projectId), nowMs)).filter(
+        (row) => (input.includeHidden || !row.hidden) && (!input.stale || row.stale !== undefined),
+      );
+      const stalled = rows.flatMap(({ status, stall }) =>
+        stall ? [{ id: status.id, reason: stall.reason }] : [],
+      );
+      return {
+        statuses: rows.map(({ status, stale }) =>
+          stale === undefined ? status : { ...status, stale },
         ),
-      ).pipe(Effect.map((rows) => rows.flat()));
-      return { statuses, ...(stalled.length > 0 ? { stalled } : {}) } satisfies StatusListResult;
+        ...(stalled.length > 0 ? { stalled } : {}),
+      } satisfies StatusListResult;
     });
 
   const set = (writer: StatusWriter, input: StatusSetInput, commandKey?: string) =>
@@ -272,15 +303,24 @@ export const makeStatusCore = Effect.gen(function* () {
         yield* noteCoordinator(writer, writer.note, change, createdAt);
       }
       const statuses = yield* readStatuses(projectId);
-      const saved = statuses.find((status) => status.id === input.id) ?? null;
-      const warning =
-        saved === null
-          ? undefined
-          : statusWriteWarning(saved, yield* agentShells(saved), yield* stallMinutes);
+      const rows = yield* inspectBoard(statuses, Date.parse(createdAt));
+      const saved = rows.find((row) => row.status.id === input.id);
+      const visibleCount = rows.filter((row) => !row.hidden).length;
+      const warning = saved && statusWriteWarning(saved.status, saved.agents, yield* stallMinutes);
+      const stale = rows.flatMap(({ status, stale: reason }) =>
+        reason === undefined ? [] : [{ id: status.id, title: status.title, reason }],
+      );
       return {
         id: input.id,
-        status: saved,
+        status: saved?.status ?? null,
         needsYou: countStatusesNeedingUser(statuses),
+        stale: stale.slice(0, 8),
+        ...(visibleCount > STATUS_BOARD_SOFT_CAP
+          ? {
+              boardWarning: `Board has ${visibleCount} visible rows (soft cap ${STATUS_BOARD_SOFT_CAP}).`,
+            }
+          : {}),
+        ...(stale.length > 8 ? { staleRemaining: stale.length - 8 } : {}),
         ...(warning !== undefined ? { warning } : {}),
       } satisfies StatusSetResult;
     });
@@ -364,16 +404,10 @@ export const makeStatusHandlers = Effect.gen(function* () {
         const board = yield* requireBoard(input.projectId);
         if (board.kind === "remote") {
           return yield* reach
-            .call(
-              board.machine,
-              "status.list",
-              { projectId: input.projectId },
-              board.callerRef,
-              StatusListResult,
-            )
+            .call(board.machine, "status.list", input, board.callerRef, StatusListResult)
             .pipe(Effect.mapError(reachFailed));
         }
-        return yield* core.list(board.writer.projectId);
+        return yield* core.list(board.writer.projectId, input);
       }),
 
     cp_status_set: (input) =>

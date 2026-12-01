@@ -69,13 +69,12 @@ export function statusGroupOf(status: Pick<ProjectStatus, "state" | "decision">)
  * Non-empty groups in screen order. Checked-off finished rows are left out.
  * Stalled rows (by id) sit at the top of In progress, whatever they claim.
  */
-export function groupProjectStatuses<
-  T extends Pick<ProjectStatus, "id" | "state" | "decision" | "dismissedAt">,
->(
+export function groupProjectStatuses<T extends ProjectStatus>(
   statuses: ReadonlyArray<T>,
   stalledIds: ReadonlySet<string> = new Set(),
+  nowMs = Date.now(),
 ): ReadonlyArray<{ readonly group: StatusGroup; readonly statuses: ReadonlyArray<T> }> {
-  const sorted = sortProjectStatuses(visibleProjectStatuses(statuses));
+  const sorted = sortProjectStatuses(visibleProjectStatuses(statuses, nowMs));
   const groupOf = (status: T) =>
     stalledIds.has(status.id) ? "in-progress" : statusGroupOf(status);
   return STATUS_GROUP_ORDER.flatMap((group) => {

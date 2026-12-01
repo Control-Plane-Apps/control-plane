@@ -54,14 +54,22 @@ it("checks off Done rows in order and undoes only successful changes", async () 
 
 describe("groupProjectStatuses", () => {
   it("orders Needs you, In progress, Queued, Done and moves answered questions to In progress", () => {
-    const groups = groupProjectStatuses([
-      status({ id: "done", state: "done" }),
-      status({ id: "checked", state: "done", dismissedAt: OPENED }),
-      status({ id: "queued", state: "queued" }),
-      status({ id: "answered", state: "needs-you", decision: { ...decision, answeredAt: OPENED } }),
-      status({ id: "ask", state: "needs-you", decision }),
-      status({ id: "work", state: "working" }),
-    ]);
+    const groups = groupProjectStatuses(
+      [
+        status({ id: "done", state: "done" }),
+        status({ id: "checked", state: "done", dismissedAt: OPENED }),
+        status({ id: "queued", state: "queued" }),
+        status({
+          id: "answered",
+          state: "needs-you",
+          decision: { ...decision, answeredAt: OPENED },
+        }),
+        status({ id: "ask", state: "needs-you", decision }),
+        status({ id: "work", state: "working" }),
+      ],
+      new Set(),
+      NOW,
+    );
     expect(groups.map((g) => [g.group, g.statuses.map((s) => s.id)])).toEqual([
       ["needs-you", ["ask"]],
       ["in-progress", ["answered", "work"]],

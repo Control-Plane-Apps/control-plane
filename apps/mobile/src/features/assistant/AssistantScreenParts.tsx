@@ -8,6 +8,8 @@ import type { EnvironmentId, ProjectStatus } from "@t3tools/contracts";
 import { useState, type ReactNode } from "react";
 import { Pressable, View } from "react-native";
 
+import { useMinuteNow } from "../../lib/useMinuteNow";
+import { formatElapsed } from "../status/projectStatus.logic";
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
@@ -82,6 +84,7 @@ export function AssistantOverview(props: {
   readonly actions: NeedsYouActions;
   readonly onSeeAllNeedsYou: () => void;
 }) {
+  const now = useMinuteNow();
   if (props.brief === null && props.needsYou.length === 0 && props.workingOn.length === 0) {
     return null;
   }
@@ -101,7 +104,7 @@ export function AssistantOverview(props: {
               <Pressable
                 key={`${item.environmentId}:${item.projectId}:${item.status.id}`}
                 accessibilityRole="button"
-                accessibilityLabel={`${item.status.title}, ${projectSourceLabel(item.project)}`}
+                accessibilityLabel={`${item.status.title}, ${projectSourceLabel(item.project)}, open for ${formatElapsed(item.status.decision.openedAt, now)}`}
                 accessibilityHint={
                   item.direct ? "Opens the Project coordinator" : "Opens Needs you"
                 }
@@ -123,6 +126,9 @@ export function AssistantOverview(props: {
                 <Text className="flex-1 text-base">
                   <Text className="font-semibold">{item.status.title}: </Text>
                   {item.status.summary}
+                </Text>
+                <Text className="text-xs tabular-nums text-foreground-muted">
+                  {formatElapsed(item.status.decision.openedAt, now)}
                 </Text>
               </Pressable>
             ))}

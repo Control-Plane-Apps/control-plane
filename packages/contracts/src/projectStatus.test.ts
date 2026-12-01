@@ -2,11 +2,13 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { ThreadId } from "./baseSchemas.ts";
+import { IsoDateTime, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProjectStatusUpdatedPayload } from "./orchestration.ts";
 
 import {
   answeredLabel,
+  ProjectStatus,
+  isStatusAutoHidden,
   composerReplyLabel,
   statusReplyDisplayTitle,
   countStatusesNeedingUser,
@@ -325,5 +327,78 @@ describe("status refresh", () => {
     expect(statusRefreshBlockReason("reconnecting")).toMatch(/Reconnecting/);
     expect(statusRefreshBlockReason("offline")).toMatch(/offline/);
     expect(statusRefreshBlockReason("error")).toMatch(/offline/);
+  });
+});
+
+describe("status wire compatibility", () => {
+  // Field set from desktop 0.0.100, also used by the previous mobile bundle.
+  const statusId = Schema.String.check(Schema.isPattern(/^[a-z0-9-]{1,40}$/));
+  const legacy = Schema.Struct({
+    id: statusId,
+    title: TrimmedNonEmptyString,
+    state: Schema.Literals(["needs-you", "working", "done", "queued"]),
+    summary: TrimmedNonEmptyString,
+    detail: Schema.optional(TrimmedNonEmptyString),
+    agents: Schema.optional(Schema.Array(ThreadId)),
+    decision: Schema.optional(
+      Schema.Struct({
+        question: TrimmedNonEmptyString,
+        recommendation: TrimmedNonEmptyString,
+        answer: Schema.optional(TrimmedNonEmptyString),
+        why: Schema.optional(TrimmedNonEmptyString),
+        deadline: Schema.optional(IsoDateTime),
+        openedAt: IsoDateTime,
+        autoAccept: Schema.optional(
+          Schema.Struct({ openedAt: IsoDateTime, enabledAt: IsoDateTime }),
+        ),
+        answeredAt: Schema.optional(IsoDateTime),
+        answerSource: Schema.optional(
+          Schema.Struct({
+            kind: Schema.Literal("remote-user"),
+            environmentId: TrimmedNonEmptyString,
+            label: Schema.String,
+            threadId: ThreadId,
+          }),
+        ),
+        answeredWith: Schema.optional(Schema.Literals(["recommendation", "reply"])),
+        deadlineHandled: Schema.optional(
+          Schema.Struct({ at: IsoDateTime, outcome: Schema.Literals(["reminded", "accepted"]) }),
+        ),
+      }),
+    ),
+    updatedAt: IsoDateTime,
+    dismissedAt: Schema.optional(IsoDateTime),
+  });
+  const oldRow = {
+    id: "pdf",
+    title: "Export",
+    state: "done",
+    summary: "Shipped",
+    updatedAt: "2026-11-16T12:00:00.000Z",
+  };
+  it("accepts old records and lets the old decoder read new events", () => {
+    expect(Schema.decodeUnknownSync(ProjectStatus)(oldRow)).toEqual(oldRow);
+    const newRow = { ...oldRow, doneAt: oldRow.updatedAt, pinned: true };
+    const payload = { projectId: "p", statusId: "pdf", status: newRow };
+    expect(Schema.decodeUnknownSync(ProjectStatusUpdatedPayload)(payload)).toEqual(payload);
+    const oldPayload = Schema.Struct({
+      projectId: ProjectId,
+      statusId,
+      status: Schema.NullOr(legacy),
+    });
+    expect(Schema.decodeUnknownSync(oldPayload)(payload)).toEqual({ ...payload, status: oldRow });
+  });
+  it("ages legacy done rows from updatedAt; explicit completion survives later edits", () => {
+    const decoded = Schema.decodeUnknownSync(ProjectStatus)(oldRow);
+    const cutoff = Date.parse(decoded.updatedAt) + 86400000;
+    expect(isStatusAutoHidden(decoded, cutoff - 1)).toBe(false);
+    expect(isStatusAutoHidden(decoded, cutoff)).toBe(true);
+    expect(
+      isStatusAutoHidden(
+        { ...decoded, doneAt: decoded.updatedAt, updatedAt: new Date(cutoff).toISOString() },
+        cutoff,
+      ),
+    ).toBe(true);
+    expect(isStatusAutoHidden({ ...decoded, pinned: true }, cutoff)).toBe(false);
   });
 });

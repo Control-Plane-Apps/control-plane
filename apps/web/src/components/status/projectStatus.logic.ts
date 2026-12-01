@@ -63,8 +63,9 @@ export function groupProjectStatuses<
 >(
   statuses: ReadonlyArray<T>,
   stalledIds: ReadonlySet<string> = new Set(),
+  nowMs = Date.now(),
 ): ReadonlyArray<{ readonly group: StatusGroup; readonly statuses: ReadonlyArray<T> }> {
-  const sorted = sortProjectStatuses(visibleProjectStatuses(statuses));
+  const sorted = sortProjectStatuses(visibleProjectStatuses(statuses, nowMs));
   const groupOf = (status: T) =>
     stalledIds.has(status.id) ? "in-progress" : statusGroupOf(status);
   return STATUS_GROUP_ORDER.flatMap((group) => {
