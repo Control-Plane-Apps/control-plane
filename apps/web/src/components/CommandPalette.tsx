@@ -29,6 +29,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
+  projectSourceLabel,
   countStatusesNeedingUser,
   type DesktopWslState,
   type EnvironmentId,
@@ -219,7 +220,7 @@ function notifyThemeSaveFailure(): void {
   toastManager.add(
     stackedThreadToast({
       type: "error",
-      title: "Couldn't save theme selection",
+      title: "Couldn't save appearance mode",
       description: "Try again.",
     }),
   );
@@ -1037,7 +1038,10 @@ function OpenCommandPaletteDialog(props: {
     [projects],
   );
   const projectTitleById = useMemo(
-    () => new Map<ProjectId, string>(projects.map((project) => [project.id, project.title])),
+    () =>
+      new Map<ProjectId, string>(
+        projects.map((project) => [project.id, projectSourceLabel(project)]),
+      ),
     [projects],
   );
 

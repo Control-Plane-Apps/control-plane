@@ -13,26 +13,30 @@ afterEach(clearShowcaseRenderSignal);
 describe("showcase native content readiness", () => {
   it("does not gate scenes whose content is rendered by React Native", () => {
     expect(
-      isShowcaseNativeContentReady({ scene: "environments", themeId: "grove", renderSignal: null }),
+      isShowcaseNativeContentReady({
+        scene: "environments",
+        appearance: "dark",
+        renderSignal: null,
+      }),
     ).toBe(true);
   });
 
   it("waits for the native review surface to draw the active theme", () => {
     expect(
-      isShowcaseNativeContentReady({ scene: "review", themeId: "grove", renderSignal: null }),
+      isShowcaseNativeContentReady({ scene: "review", appearance: "dark", renderSignal: null }),
     ).toBe(false);
     expect(
       isShowcaseNativeContentReady({
         scene: "review",
-        themeId: "grove",
-        renderSignal: { scene: "review", themeId: "ocean" },
+        appearance: "dark",
+        renderSignal: { scene: "review", appearance: "light" },
       }),
     ).toBe(false);
     expect(
       isShowcaseNativeContentReady({
         scene: "review",
-        themeId: "grove",
-        renderSignal: { scene: "review", themeId: "grove" },
+        appearance: "dark",
+        renderSignal: { scene: "review", appearance: "dark" },
       }),
     ).toBe(true);
   });
@@ -41,8 +45,8 @@ describe("showcase native content readiness", () => {
     const listener = vi.fn();
     const unsubscribe = subscribeToShowcaseRenderSignal(listener);
 
-    reportShowcaseSceneRendered({ scene: "review", themeId: "iris" });
-    expect(getShowcaseRenderSignal()).toEqual({ scene: "review", themeId: "iris" });
+    reportShowcaseSceneRendered({ scene: "review", appearance: "dark" });
+    expect(getShowcaseRenderSignal()).toEqual({ scene: "review", appearance: "dark" });
     clearShowcaseRenderSignal();
     expect(getShowcaseRenderSignal()).toBeNull();
     expect(listener).toHaveBeenCalledTimes(2);

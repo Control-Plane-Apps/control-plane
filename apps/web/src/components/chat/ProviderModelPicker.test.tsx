@@ -157,7 +157,45 @@ describe("ProviderModelPicker", () => {
     expect(markup).not.toContain(">missing-model<");
   });
 
-  it("keeps instance initials visible in the resting trigger", () => {
+  it.each(["sm", "xs"] as const)(
+    "keeps settings reachable at %s size while model changes are disabled",
+    (size) => {
+      const entry = providerEntry("claudeAgent", "claudeAgent");
+      const html = renderToStaticMarkup(
+        <ProviderModelPicker
+          size={size}
+          activeInstanceId={entry.instanceId}
+          model="opus"
+          lockedProvider={null}
+          instanceEntries={[entry]}
+          modelOptionsByInstance={
+            new Map([[entry.instanceId, [{ slug: "opus", name: "Claude Opus" }]]])
+          }
+          onInstanceModelChange={() => {}}
+          disabled
+          effortLabel="Medium"
+          settingsMenu={{
+            interactionMode: "default",
+            supportsPlan: true,
+            runtimeMode: "full-access",
+            onModeChange: () => {},
+            onRuntimeModeChange: () => {},
+            traits: null,
+          }}
+        />,
+      );
+      expect(html).toContain('aria-label="Composer settings"');
+      expect(html).toContain("data-composer-settings-trigger");
+      expect(html).toContain(
+        'data-composer-shortcut="composer.host composer.effort composer.mode composer.workspace"',
+      );
+      expect(html).toContain("Claude Opus");
+      expect(html).toContain("Medium");
+      expect(html).not.toContain(' disabled=""');
+    },
+  );
+
+  it("keeps instance initials visible in a small standalone model picker", () => {
     const activeEntry = providerEntry("codex_personal", "codex");
     const markup = renderToStaticMarkup(
       <ProviderModelPicker
@@ -174,6 +212,6 @@ describe("ProviderModelPicker", () => {
     expect(markup).toContain(">CP</span>");
     expect(markup).toContain("size-4");
     expect(markup).toContain("h-3");
-    expect(markup).toContain("text-[7px]");
+    expect(markup).toContain("text-[0.4375rem]");
   });
 });

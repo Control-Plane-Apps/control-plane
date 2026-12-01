@@ -335,6 +335,10 @@ export function compileResolvedKeybindingsConfig(
 
 export const DEFAULT_RESOLVED_KEYBINDINGS = compileResolvedKeybindingsConfig(DEFAULT_KEYBINDINGS);
 
+export function isRetiredThemeCommand(command: string): boolean {
+  return command === "theme.select" || command === "themeEditor.toggle";
+}
+
 export function mergeWithDefaultKeybindings(
   custom: ResolvedKeybindingsConfig,
 ): ResolvedKeybindingsConfig {
@@ -342,11 +346,12 @@ export function mergeWithDefaultKeybindings(
     return [...DEFAULT_RESOLVED_KEYBINDINGS];
   }
 
-  const overriddenCommands = new Set(custom.map((binding) => binding.command));
+  const active = custom.filter((binding) => !isRetiredThemeCommand(binding.command));
+  const overriddenCommands = new Set(active.map((binding) => binding.command));
   const retainedDefaults = DEFAULT_RESOLVED_KEYBINDINGS.filter(
     (binding) => !overriddenCommands.has(binding.command),
   );
-  const merged = [...retainedDefaults, ...custom];
+  const merged = [...retainedDefaults, ...active];
 
   if (merged.length <= MAX_KEYBINDINGS_COUNT) {
     return merged;

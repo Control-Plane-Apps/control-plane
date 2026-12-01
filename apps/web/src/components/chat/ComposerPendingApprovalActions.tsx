@@ -47,11 +47,11 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
         const button = (
           <Button
             key={option.decision}
-            size="sm"
+            size="compact"
             className={
               option.decision === "accept"
-                ? "h-8 rounded-full bg-(--text) px-3.5 text-[13px] text-(--on-primary) hover:bg-(--text)"
-                : "h-8 rounded-full px-3.5 text-[13px] text-(--text-2)"
+                ? "rounded-full px-3 text-[length:var(--fs-secondary)]"
+                : "rounded-full px-3 text-[length:var(--fs-secondary)] text-(--text-2)"
             }
             variant={option.decision === "accept" ? "default" : "ghost"}
             disabled={isResponding}

@@ -1,3 +1,7 @@
+import {
+  SIDEBAR_TITLE_LABEL,
+  type SidebarTitleState,
+} from "@t3tools/client-runtime/state/thread-status";
 import type { SidebarRollupStatus } from "@t3tools/client-runtime/state/assistant-lists";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { projectNeedsYouCount } from "@t3tools/client-runtime/state/projects";
@@ -10,7 +14,7 @@ import { ControlPillMenu } from "../../components/ControlPill";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { RowPressable } from "../../components/RowPressable";
 import { cn } from "../../lib/cn";
-import { HomeCountBadge } from "../home/HomeCountBadge";
+import { HomeStateTitle } from "../home/HomeStateTitle";
 import { NeedsYouPill } from "../tasks/taskUi";
 import { rollupDotColor, rollupDotLabel, ThreadStatusDot } from "../threads/thread-status-dot";
 import {
@@ -35,6 +39,7 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
   readonly grouped?: boolean;
   readonly project: EnvironmentProject;
   readonly expansionKey: string;
+  readonly titleState: SidebarTitleState;
   readonly expanded: boolean;
   /** Search holds the Project open; the chevron does nothing meanwhile. */
   readonly forcedOpen: boolean;
@@ -78,7 +83,11 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
         >
           <RowPressable
             accessibilityHint="Opens the coordinator. Long-press for Project actions"
-            accessibilityLabel={accessibilityLabel}
+            accessibilityLabel={
+              expanded || props.titleState === "idle"
+                ? project.title
+                : `${project.title}, ${SIDEBAR_TITLE_LABEL[props.titleState]}`
+            }
             accessibilityRole="button"
             onPress={() => props.onOpen(project)}
           >
@@ -88,16 +97,14 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
                 faviconPath={project.faviconPath}
                 fallback="letter"
                 projectId={project.id}
+                assistant={project.assistant}
                 mark={project.mark}
                 projectIcon={project.projectIcon}
                 projectTitle={project.title}
                 size={30}
                 workspaceRoot={project.workspaceRoot}
               />
-              <Text className="flex-1 text-base font-t3-medium text-foreground" numberOfLines={1}>
-                {project.title}
-              </Text>
-              <HomeCountBadge count={needsYou} />
+              <HomeStateTitle project title={project.title} state={props.titleState} />
             </View>
           </RowPressable>
         </ControlPillMenu>
@@ -165,6 +172,7 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
                   : "accent-foreground"
               }
               projectId={project.id}
+              assistant={project.assistant}
               mark={project.mark}
               projectIcon={project.projectIcon}
               projectTitle={project.title}

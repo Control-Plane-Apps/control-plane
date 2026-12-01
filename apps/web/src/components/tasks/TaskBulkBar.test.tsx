@@ -3,6 +3,7 @@ import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("./TaskMenus", () => ({ TaskMoveMenu: () => null }));
+const { AssistantMark } = await import("../assistant/AssistantMark");
 const { TaskBulkBar } = await import("./TaskBulkBar");
 
 let renderer: ReactTestRenderer | undefined;
@@ -50,7 +51,9 @@ describe("TaskBulkBar", () => {
     const byText = (text: string) => buttons.find((button) => textOf(button).includes(text))!;
     expect(byText("Delete 2").props.className).toContain("text-destructive");
     act(() => byText("Delete 2").props.onClick());
-    act(() => byText("Hand to Assistant").props.onClick());
+    const hand = byText("Hand to Assistant");
+    expect(hand.findAllByType(AssistantMark)).toHaveLength(1);
+    act(() => hand.props.onClick());
     expect(props.onDelete).toHaveBeenCalledOnce();
     expect(props.onHandToAssistant).toHaveBeenCalledOnce();
   });

@@ -2,14 +2,15 @@ import { parseStatusReply, type ProjectStatus } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  applyStatusDismissals,
   applyStatusReplyTag,
   describeDecisionDeadline,
   formatStatusAge,
   groupProjectStatuses,
-  holdReplyText,
+  HOLD_BUTTON_LABEL,
   isRecommendationPending,
   recommendationKey,
-  recommendationReplyText,
+  statusDecisionButtonReplyText,
   statusReplyPlacement,
   statusReplyTagFor,
   statusStallFor,
@@ -34,6 +35,23 @@ const decision = {
   openedAt: OPENED,
 };
 
+it("checks off Done rows in order and undoes only successful changes", async () => {
+  const rows = ["first", "stale", "last"].map((id) => status({ id, state: "done" }));
+  const checked: string[] = [];
+  const changed = await applyStatusDismissals(rows, async (row) => {
+    await Promise.resolve();
+    checked.push(row.id);
+    return row.id !== "stale";
+  });
+  expect(checked).toEqual(["first", "stale", "last"]);
+  const restored: string[] = [];
+  await applyStatusDismissals(changed, async (row) => {
+    restored.push(row.id);
+    return true;
+  });
+  expect(restored).toEqual(["first", "last"]);
+});
+
 describe("groupProjectStatuses", () => {
   it("orders Needs you, In progress, Queued, Done and moves answered questions to In progress", () => {
     const groups = groupProjectStatuses([
@@ -56,22 +74,35 @@ describe("groupProjectStatuses", () => {
 describe("one-tap answer", () => {
   it("keeps a queued Hold tied to the question the user saw", () => {
     const row = status({ id: "payments", state: "needs-you", decision });
-    const text = holdReplyText(row, decision);
+    const text = statusDecisionButtonReplyText(row, decision, HOLD_BUTTON_LABEL);
     expect(parseStatusReply(text)).toMatchObject({
       statusId: row.id,
       revision: Date.parse(OPENED),
-      body: "Decline this recommendation.",
+      body: "Hold",
     });
     expect(isRecommendationPending({ status: row, queuedTexts: [text], sentKeys: new Set() })).toBe(
       true,
     );
   });
 
+  it.each([
+    ["Go with your recommendation: Retry declined cards 3 times over 5 days.", true],
+    ["Decline this recommendation.", true],
+    ["Try a different approach.", false],
+  ])("recognizes queued answers from earlier app versions: %s", (body, pending) => {
+    const row = status({ id: "payments", state: "needs-you", decision });
+    const queued = `Re: payments [status:payments@${Date.parse(OPENED)}]\n\n${body}`;
+    expect(
+      isRecommendationPending({ status: row, queuedTexts: [queued], sentKeys: new Set() }),
+    ).toBe(pending);
+  });
+
   it("sends the recommendation with the workstream and question version", () => {
     const row = status({ id: "payments", title: "Payments retry", state: "needs-you", decision });
-    const text = recommendationReplyText(row, decision);
+    const text = statusDecisionButtonReplyText(row, decision, decision.answer);
     expect(parseStatusReply(text)).toMatchObject({
       title: "Payments retry",
+      body: "Retry 3 times",
       statusId: "payments",
       revision: Date.parse(OPENED),
     });

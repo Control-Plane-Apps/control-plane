@@ -76,6 +76,7 @@ import {
   FileSurfaceLoading,
 } from "./fileSurfaceChrome";
 import SourceFilePreview from "./ReadOnlySourcePreview";
+import { useSourceFileMetrics } from "./useSourceFileMetrics";
 import { resolveCenteredFileLineScrollTop } from "./fileLineReveal";
 import { DiffCommentAnnotation } from "../diffs/DiffCommentAnnotation";
 import { projectFileCacheKey, projectFileEditorCacheKey } from "./fileContentRevision";
@@ -573,6 +574,7 @@ function EditableFileSurface({
   onPostRender,
   onPendingChange,
 }: EditableFileSurfaceProps) {
+  const metrics = useSourceFileMetrics();
   const addReviewComment = useComposerDraftStore((store) => store.addReviewComment);
   const removeReviewComment = useComposerDraftStore((store) => store.removeReviewComment);
   const [lineAnnotations, setLineAnnotations] = useState<FileCommentLineAnnotation[]>([]);
@@ -785,6 +787,9 @@ function EditableFileSurface({
           }}
         >
           <File<FileCommentAnnotationGroup>
+            // Pierre reads virtual file metrics on mount. The editor state lives above this view.
+            key={metrics.lineHeight}
+            metrics={metrics}
             file={{
               name: relativePath,
               contents,
@@ -827,7 +832,7 @@ function EditableFileSurface({
                 ))}
               </div>
             )}
-            className="min-h-full"
+            className="min-h-full [--diffs-line-height:1.25rem]"
             contentEditable
           />
         </Virtualizer>
@@ -1171,7 +1176,7 @@ export default function FilePreviewPanel({
       !isMedia &&
       !renderBrowserFile &&
       file.data?.truncated ? (
-        <div className="shrink-0 border-b border-warning/20 bg-warning-surface px-3 py-1.5 text-[11px] text-warning-foreground">
+        <div className="shrink-0 border-b border-warning/20 bg-warning-surface px-3 py-1.5 text-[0.6875rem] text-warning-foreground">
           Preview limited to the first 1 MB of a {file.data.byteLength.toLocaleString()} byte file.
         </div>
       ) : null}

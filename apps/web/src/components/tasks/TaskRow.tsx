@@ -8,9 +8,12 @@ import {
   handoffLabel,
   homeForMove,
   isTaskOverdue,
+  resolveTaskAssignedProject,
   type TaskAgentState,
 } from "@t3tools/client-runtime/state/projects";
 import {
+  EnvironmentId,
+  projectSourceLabel,
   findGlobalAssistantProject,
   isProposedTask,
   type Task,
@@ -33,6 +36,7 @@ import { CSS } from "@dnd-kit/utilities";
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { useIsMobile } from "../../hooks/useMediaQuery";
 
+import { AssistantMark } from "../assistant/AssistantMark";
 import { cn } from "../../lib/utils";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { ProjectFavicon } from "../ProjectFavicon";
@@ -43,6 +47,7 @@ import { TaskMoveMenu, TaskReminderMenu, TaskRepeatMenu } from "./TaskMenus";
 import type { TaskActions } from "./useTaskActions";
 
 export interface TaskRowContext {
+  readonly environmentId: EnvironmentId | null;
   readonly today: string;
   readonly actions: TaskActions;
   readonly projects: ReadonlyArray<EnvironmentProject>;
@@ -51,7 +56,7 @@ export interface TaskRowContext {
 
 function chipClass(active = false) {
   return cn(
-    "inline-flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-(--r-btn) px-2.5 text-[13px] outline-none",
+    "inline-flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-(--r-btn) px-2.5 text-[0.8125rem] outline-none",
     "text-(--text-2) ring-1 ring-border ring-inset hover:bg-(--hover) focus-visible:ring-2 focus-visible:ring-ring data-[popup-open]:bg-(--selected)",
     active && "text-foreground",
   );
@@ -72,6 +77,26 @@ function chipClass(active = false) {
  * Reduced motion drops the transitions; the 350ms timing stays.
  */
 export const CHECK_OFF_DELAY_MS = 350;
+
+export function useTaskCompletion(task: Task, setCompleted: TaskActions["setCompleted"]) {
+  // Lucive's check-off beat (see CHECK_OFF_DELAY_MS): the write fires after
+  // the delay even if the row unmounts, and clicks during it are ignored.
+  const [completing, setCompleting] = useState(false);
+  const completed = task.status === "completed" || completing;
+  const toggleCompleted = () => {
+    if (completing) return;
+    if (task.status === "completed") {
+      void setCompleted(task, false);
+      return;
+    }
+    setCompleting(true);
+    setTimeout(() => {
+      void setCompleted(task, true);
+      setCompleting(false);
+    }, CHECK_OFF_DELAY_MS);
+  };
+  return { completed, completing, toggleCompleted };
+}
 
 /** Shared by the task row and its drag preview. */
 export function TaskCheckbox(props: {
@@ -129,7 +154,7 @@ function LifecycleLine(props: {
   readonly task: Task;
   readonly state: TaskAgentState;
   readonly context: TaskRowContext;
-  readonly onOpenThread: (threadId: ThreadId) => void;
+  readonly onOpenThread: (threadId: ThreadId, machineId?: string) => void;
 }) {
   const { state, task, context } = props;
   if (state.kind === "needs-you") {
@@ -155,7 +180,7 @@ function LifecycleLine(props: {
           <button
             type="button"
             className="shrink-0 cursor-pointer text-muted-foreground hover:text-foreground"
-            onClick={() => props.onOpenThread(task.handoff!.threadId)}
+            onClick={() => props.onOpenThread(task.handoff!.threadId, task.handoff!.machine?.id)}
           >
             Open thread
           </button>
@@ -250,32 +275,20 @@ export function TaskRow(props: {
     },
     transition: reducedMotion ? null : TASK_DRAG_TRANSITION,
   });
-  // Lucive's check-off beat (see CHECK_OFF_DELAY_MS): the write fires after
-  // the delay even if the row unmounts, and clicks during it are ignored.
-  const [completing, setCompleting] = useState(false);
-  const completed = task.status === "completed" || completing;
-  const toggleCompleted = () => {
-    if (completing) return;
-    if (task.status === "completed") {
-      void context.actions.setCompleted(task, false);
-      return;
-    }
-    setCompleting(true);
-    setTimeout(() => {
-      void context.actions.setCompleted(task, true);
-      setCompleting(false);
-    }, CHECK_OFF_DELAY_MS);
-  };
+  const { completed, completing, toggleCompleted } = useTaskCompletion(
+    task,
+    context.actions.setCompleted,
+  );
   const overdue = isTaskOverdue(task, context.today);
   const meta = rowMeta(task, context.today, props.hidePeriod === true);
   const agentActive = state.kind === "agent-working" || state.kind === "handed-off";
 
-  const openThread = (threadId: ThreadId) => {
-    const target = context.projects.find((p) => p.id === task.links?.projectId);
-    if (target === undefined) return;
+  const openThread = (threadId: ThreadId, machineId?: string) => {
+    const environmentId = machineId ? EnvironmentId.make(machineId) : context.environmentId;
+    if (environmentId === null) return;
     void navigate({
       to: "/$environmentId/$threadId",
-      params: buildThreadRouteParams(scopeThreadRef(target.environmentId, threadId)),
+      params: buildThreadRouteParams(scopeThreadRef(environmentId, threadId)),
     });
   };
 
@@ -396,7 +409,7 @@ export function TaskRow(props: {
                     >
                       <span
                         className={cn(
-                          "line-clamp-2 min-w-0 break-words text-[15px] leading-[22px]",
+                          "line-clamp-2 min-w-0 break-words text-[0.9375rem] leading-[1.375rem]",
                           "transition-all duration-300 ease-[ease] motion-reduce:transition-none",
                           completed && "text-(--text-3) line-through",
                           completing && "opacity-50",
@@ -494,7 +507,7 @@ function TitleInput(props: { readonly task: Task; readonly context: TaskRowConte
   return (
     <input
       aria-label="Task title"
-      className="min-w-0 flex-1 bg-transparent text-[15px] leading-[22px] outline-none"
+      className="min-w-0 flex-1 bg-transparent text-[0.9375rem] leading-[1.375rem] outline-none"
       value={value}
       maxLength={120}
       onChange={(event) => setValue(event.target.value)}
@@ -521,7 +534,7 @@ function NotesInput(props: { readonly task: Task; readonly context: TaskRowConte
       aria-label="Notes"
       placeholder="Add a note"
       rows={1}
-      className="w-full resize-none bg-transparent text-sm leading-[21px] text-(--text-2) outline-none [field-sizing:content] placeholder:text-(--text-3)"
+      className="w-full resize-none bg-transparent text-sm leading-[1.3125rem] text-(--text-2) outline-none [field-sizing:content] placeholder:text-(--text-3)"
       value={value}
       maxLength={4000}
       onChange={(event) => setValue(event.target.value)}
@@ -547,6 +560,7 @@ function ExpandedTask(props: {
     task.links?.statusId === undefined
       ? undefined
       : project?.assistant?.statuses?.find((s) => s.id === task.links!.statusId);
+  const assignedProject = resolveTaskAssignedProject(task, context.projects);
   const assistantProjects = selectTaskProjectOptions(context.projects);
   const statuses = project?.assistant?.statuses ?? [];
   return (
@@ -572,9 +586,9 @@ function ExpandedTask(props: {
           {formatTaskHome(task.home, context.today)}
         </TaskMoveMenu>
         <Menu>
-          <MenuTrigger className={chipClass(project !== null)} aria-label="Project">
-            {project !== null ? <ProjectFavicon project={project} className="size-3.5" /> : null}
-            {project?.title ?? "Project"}
+          <MenuTrigger className={chipClass(assignedProject !== undefined)} aria-label="Project">
+            {assignedProject && <ProjectFavicon project={assignedProject} className="size-3.5" />}
+            {assignedProject ? projectSourceLabel(assignedProject) : "Project"}
           </MenuTrigger>
           <MenuPopup align="start" className="w-52">
             {assistantProjects.map((candidate) => (
@@ -584,10 +598,10 @@ function ExpandedTask(props: {
                   void context.actions.patch(task, { links: { projectId: candidate.id } })
                 }
               >
-                {candidate.title}
+                {projectSourceLabel(candidate)}
               </MenuItem>
             ))}
-            {project !== null ? (
+            {assignedProject !== undefined ? (
               <>
                 <MenuSeparator />
                 <MenuItem onClick={() => void context.actions.patch(task, { links: null })}>
@@ -597,7 +611,7 @@ function ExpandedTask(props: {
             ) : null}
           </MenuPopup>
         </Menu>
-        {project !== null && statuses.length > 0 ? (
+        {project !== null && statuses.length > 0 && (assignedProject !== undefined || status) ? (
           <Menu>
             <MenuTrigger
               className={chipClass(status !== undefined)}
@@ -686,7 +700,12 @@ function HandToAssistantChip(props: { readonly task: Task; readonly context: Tas
   const assistantThreadId = assistant.assistant?.coordinatorThreadId;
   const handedTo = task.handoff;
   if (handedTo !== undefined && handedTo.threadId === assistantThreadId) {
-    return <span className={cn(chipClass(true), "cursor-default")}>Handed to Assistant</span>;
+    return (
+      <span className={cn(chipClass(true), "cursor-default")}>
+        <AssistantMark className="size-3.5 shrink-0" />
+        Handed to Assistant
+      </span>
+    );
   }
   const owner =
     handedTo === undefined
@@ -695,6 +714,7 @@ function HandToAssistantChip(props: { readonly task: Task; readonly context: Tas
   return (
     <>
       <button type="button" className={chipClass()} onClick={() => context.onHandToAssistant(task)}>
+        <AssistantMark className="size-3.5 shrink-0" />
         Hand to Assistant
       </button>
       {handedTo !== undefined ? (
@@ -722,8 +742,19 @@ function TaskRowMenu(props: {
           <MoreHorizontalIcon aria-hidden className="size-4" />
         </MenuTrigger>
         <MenuPopup align="end" className="w-44">
-          {task.handoff !== undefined ? (
-            <MenuItem onClick={() => void context.actions.handOff(task, null)}>
+          {task.handoff !== undefined || task.links?.threadId !== undefined ? (
+            <MenuItem
+              onClick={async () => {
+                if (task.handoff && !(await context.actions.handOff(task, null))) return;
+                const { threadId, ...links } = task.links ?? {};
+                if (
+                  threadId !== undefined &&
+                  (!task.handoff || (!task.handoff.machine && task.handoff.threadId === threadId))
+                ) {
+                  await context.actions.patch(task, { links });
+                }
+              }}
+            >
               Unlink agent thread
             </MenuItem>
           ) : null}

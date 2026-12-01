@@ -14,27 +14,13 @@ import * as Schema from "effect/Schema";
 import { Command, Flag } from "effect/unstable/cli";
 import sharp from "sharp";
 
-import { BRAND_ASSET_PATHS, DEVELOPMENT_PUBLIC_ICON_OVERRIDES } from "./lib/brand-assets.ts";
+import { BRAND_ASSET_PATHS, resolveWebIconOverrides } from "./lib/release-brand-assets.ts";
 import { encodePngIco, WINDOWS_ICON_SIZES } from "./lib/icon-export.ts";
 
 const MASTER_SIZE = 1024;
 // The macOS pre-Tahoe icon body is 824x824, inset 100px, with the shadow outside it.
 const MACOS_BODY_SIZE = 824;
 const MACOS_BODY_INSET = (MASTER_SIZE - MACOS_BODY_SIZE) / 2;
-
-interface IconVariant {
-  readonly label: string;
-  readonly master: string;
-  readonly outputs: {
-    readonly universal: string;
-    readonly macos: string;
-    readonly appleTouch: string;
-    readonly favicon16: string;
-    readonly favicon32: string;
-    readonly faviconIco: string;
-    readonly windowsIco: string;
-  };
-}
 
 export class IconExportError extends Schema.TaggedError<IconExportError>()("IconExportError", {
   path: Schema.String,
@@ -54,48 +40,15 @@ export class IconExportAssetsStaleError extends Schema.TaggedError<IconExportAss
   }
 }
 
-const ICON_VARIANTS = [
-  {
-    label: "development",
-    master: BRAND_ASSET_PATHS.developmentIosIconPng,
-    outputs: {
-      universal: BRAND_ASSET_PATHS.developmentUniversalIconPng,
-      macos: BRAND_ASSET_PATHS.developmentDesktopIconPng,
-      appleTouch: BRAND_ASSET_PATHS.developmentWebAppleTouchIconPng,
-      favicon16: BRAND_ASSET_PATHS.developmentWebFavicon16Png,
-      favicon32: BRAND_ASSET_PATHS.developmentWebFavicon32Png,
-      faviconIco: BRAND_ASSET_PATHS.developmentWebFaviconIco,
-      windowsIco: BRAND_ASSET_PATHS.developmentWindowsIconIco,
-    },
-  },
-  {
-    label: "preview",
-    master: BRAND_ASSET_PATHS.nightlyIosIconPng,
-    outputs: {
-      universal: BRAND_ASSET_PATHS.nightlyLinuxIconPng,
-      macos: BRAND_ASSET_PATHS.nightlyMacIconPng,
-      appleTouch: BRAND_ASSET_PATHS.nightlyWebAppleTouchIconPng,
-      favicon16: BRAND_ASSET_PATHS.nightlyWebFavicon16Png,
-      favicon32: BRAND_ASSET_PATHS.nightlyWebFavicon32Png,
-      faviconIco: BRAND_ASSET_PATHS.nightlyWebFaviconIco,
-      windowsIco: BRAND_ASSET_PATHS.nightlyWindowsIconIco,
-    },
-  },
-  {
-    label: "production",
-    master: BRAND_ASSET_PATHS.productionIosIconPng,
-    outputs: {
-      universal: BRAND_ASSET_PATHS.productionLinuxIconPng,
-      macos: BRAND_ASSET_PATHS.productionMacIconPng,
-      appleTouch: BRAND_ASSET_PATHS.productionWebAppleTouchIconPng,
-      favicon16: BRAND_ASSET_PATHS.productionWebFavicon16Png,
-      favicon32: BRAND_ASSET_PATHS.productionWebFavicon32Png,
-      faviconIco: BRAND_ASSET_PATHS.productionWebFaviconIco,
-      windowsIco: BRAND_ASSET_PATHS.productionWindowsIconIco,
-    },
-  },
-] as const satisfies ReadonlyArray<IconVariant>;
-
+const outputs = {
+  universal: BRAND_ASSET_PATHS.productionLinuxIconPng,
+  macos: BRAND_ASSET_PATHS.productionMacIconPng,
+  appleTouch: BRAND_ASSET_PATHS.productionWebAppleTouchIconPng,
+  favicon16: BRAND_ASSET_PATHS.productionWebFavicon16Png,
+  favicon32: BRAND_ASSET_PATHS.productionWebFavicon32Png,
+  faviconIco: BRAND_ASSET_PATHS.productionWebFaviconIco,
+  windowsIco: BRAND_ASSET_PATHS.productionWindowsIconIco,
+};
 const image = (path: string, run: () => Promise<Buffer>) =>
   Effect.tryPromise({ try: run, catch: (cause) => new IconExportError({ path, cause }) });
 
@@ -107,9 +60,8 @@ const resize = (path: string, master: Buffer, size: number) =>
       .toBuffer(),
   );
 
-const renderVariant = Effect.fn("iconExport.renderVariant")(function* (
+const renderBrandIcons = Effect.fn("iconExport.renderBrandIcons")(function* (
   repositoryRoot: string,
-  variant: IconVariant,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -120,11 +72,10 @@ const renderVariant = Effect.fn("iconExport.renderVariant")(function* (
     );
 
   const master = yield* resize(
-    variant.master,
+    BRAND_ASSET_PATHS.productionIosIconPng,
     yield* read("assets/app-icon-light.svg"),
     MASTER_SIZE,
   );
-  const { outputs } = variant;
   const icoRenditions = yield* Effect.forEach(WINDOWS_ICON_SIZES, (size) =>
     resize(outputs.windowsIco, master, size).pipe(Effect.map((contents) => ({ size, contents }))),
   );
@@ -144,7 +95,7 @@ const renderVariant = Effect.fn("iconExport.renderVariant")(function* (
   );
 
   return new Map<string, Buffer>([
-    [variant.master, master],
+    [BRAND_ASSET_PATHS.productionIosIconPng, master],
     [outputs.universal, master],
     [outputs.macos, macos],
     [outputs.appleTouch, yield* resize(outputs.appleTouch, master, 180)],
@@ -160,25 +111,11 @@ export const exportBrandIcons = Effect.fn("exportBrandIcons")(function* (checkOn
   const path = yield* Path.Path;
   const repositoryRoot = path.resolve(import.meta.dirname, "..");
 
-  const generated = new Map<string, Buffer>();
-  for (const variant of ICON_VARIANTS) {
-    for (const [relativePath, contents] of yield* renderVariant(repositoryRoot, variant)) {
-      generated.set(relativePath, contents);
-    }
-  }
+  const generated = yield* renderBrandIcons(repositoryRoot);
   for (const appearance of ["dark", "tinted"] as const) {
     const target = `assets/app-icon-${appearance}-1024.png`;
     const svg = yield* fs.readFile(path.join(repositoryRoot, `assets/app-icon-${appearance}.svg`));
     generated.set(target, yield* resize(target, Buffer.from(svg), MASTER_SIZE));
-  }
-  for (const directory of ["apps/control-plane-site/public", "apps/marketing/public"]) {
-    for (const [source, name] of [
-      [BRAND_ASSET_PATHS.productionWebFaviconIco, "favicon.ico"],
-      [BRAND_ASSET_PATHS.productionWebFavicon16Png, "favicon-16x16.png"],
-      [BRAND_ASSET_PATHS.productionWebFavicon32Png, "favicon-32x32.png"],
-      [BRAND_ASSET_PATHS.productionWebAppleTouchIconPng, "apple-touch-icon.png"],
-    ] as const)
-      generated.set(`${directory}/${name}`, generated.get(source)!);
   }
   const marketingIcon = "apps/marketing/src/assets/icon.webp";
   generated.set(
@@ -189,23 +126,15 @@ export const exportBrandIcons = Effect.fn("exportBrandIcons")(function* (checkOn
         .toBuffer(),
     ),
   );
-  for (const mark of [
-    BRAND_ASSET_PATHS.developmentMarkSvg,
-    BRAND_ASSET_PATHS.nightlyMarkSvg,
-    BRAND_ASSET_PATHS.productionMarkSvg,
-  ]) {
-    const svg = yield* fs.readFile(path.join(repositoryRoot, mark));
-    const target = mark.replace(/\.svg$/, ".jpg");
-    generated.set(
-      target,
-      yield* image(target, () =>
-        sharp(Buffer.from(svg))
-          .flatten({ background: "#ffffff" })
-          .jpeg({ quality: 100 })
-          .toBuffer(),
-      ),
-    );
-  }
+  const mark = BRAND_ASSET_PATHS.productionMarkSvg;
+  const svg = yield* fs.readFile(path.join(repositoryRoot, mark));
+  const jpegPath = mark.replace(/\.svg$/, ".jpg");
+  generated.set(
+    jpegPath,
+    yield* image(jpegPath, () =>
+      sharp(Buffer.from(svg)).flatten({ background: "#ffffff" }).jpeg({ quality: 100 }).toBuffer(),
+    ),
+  );
   for (const size of [192, 512]) {
     const target = `apps/web/public/app-icon-${size}.png`;
     generated.set(
@@ -213,11 +142,15 @@ export const exportBrandIcons = Effect.fn("exportBrandIcons")(function* (checkOn
       yield* resize(target, generated.get(BRAND_ASSET_PATHS.productionIosIconPng)!, size),
     );
   }
-  for (const override of DEVELOPMENT_PUBLIC_ICON_OVERRIDES) {
+  for (const override of [
+    "apps/web/public",
+    "apps/control-plane-site/public",
+    "apps/marketing/public",
+  ].flatMap(resolveWebIconOverrides)) {
     const contents = generated.get(override.sourceRelativePath);
     if (contents === undefined) {
       return yield* Effect.die(
-        new Error(`Generated development web icon is missing: ${override.sourceRelativePath}`),
+        new Error(`Generated web icon is missing: ${override.sourceRelativePath}`),
       );
     }
     generated.set(override.targetRelativePath, contents);
@@ -255,11 +188,7 @@ export const exportBrandIconsCommand = Command.make(
     ),
   },
   ({ check }) => exportBrandIcons(check),
-).pipe(
-  Command.withDescription(
-    "Export development, preview, and production icons from the vector app tiles.",
-  ),
-);
+).pipe(Command.withDescription("Export the shared Control Plane icons from the vector app tiles."));
 
 if (import.meta.main) {
   Command.run(exportBrandIconsCommand, { version: "0.0.0" }).pipe(

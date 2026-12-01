@@ -516,7 +516,7 @@ function RightPanelEmptyState(props: {
         {action.badgeCount > 0 ? (
           <span
             aria-hidden
-            className="absolute -top-1.5 -right-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-info px-1 text-[9px] font-semibold tabular-nums text-white"
+            className="absolute -top-1.5 -right-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-info px-1 text-[0.5625rem] font-semibold tabular-nums text-white"
           >
             {action.badgeCount}
           </span>
@@ -1205,7 +1205,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   onAuxClick={(event) => handleTabAuxClick(event, surface)}
                   onContextMenu={(event) => void handleTabContextMenu(event, surface)}
                   className={cn(
-                    "cursor-pointer group/tab flex h-7 max-w-40 shrink-0 items-center gap-1.5 rounded-(--r-row) px-2.5 text-[13px] font-medium",
+                    "cursor-pointer group/tab flex h-7 max-w-40 shrink-0 items-center gap-1.5 rounded-(--r-row) px-2.5 text-[0.8125rem] font-medium",
                     ownsDesktopTitleBar && "[-webkit-app-region:no-drag]",
                     active
                       ? "bg-(--selected) text-foreground"
@@ -1213,6 +1213,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   )}
                 >
                   <PanelTabCloseButton
+                    className="workbench-header-icon [&>span]:size-4 [&_svg]:size-4"
                     label={`Close ${title}`}
                     onClick={() => props.onCloseSurface(surface)}
                   >
@@ -1310,13 +1311,13 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   render={
                     <Button
                       aria-label="Add panel surface"
-                      className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
-                      size="icon-xs"
+                      className="workbench-header-icon"
+                      size="icon-sm"
                       variant="ghost"
                     />
                   }
                 >
-                  <Plus className="size-3.5" />
+                  <Plus />
                 </MenuTrigger>
                 <MenuPopup
                   align="start"
@@ -1405,10 +1406,11 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                 render={
                   <span className="inline-flex">
                     <Button
+                      className="workbench-header-icon"
                       aria-label="Scroll tabs left"
                       disabled={!tabScrollState.canScrollLeft}
                       onClick={() => scrollTabs(-1)}
-                      size="icon-xs"
+                      size="icon-sm"
                       variant="ghost"
                     >
                       <ChevronLeft />
@@ -1423,10 +1425,11 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                 render={
                   <span className="inline-flex">
                     <Button
+                      className="workbench-header-icon"
                       aria-label="Scroll tabs right"
                       disabled={!tabScrollState.canScrollRight}
                       onClick={() => scrollTabs(1)}
-                      size="icon-xs"
+                      size="icon-sm"
                       variant="ghost"
                     >
                       <ChevronRight />

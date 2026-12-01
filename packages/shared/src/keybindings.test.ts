@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   DEFAULT_KEYBINDINGS,
   DEFAULT_RESOLVED_KEYBINDINGS,
+  mergeWithDefaultKeybindings,
   THREAD_JUMP_DEFAULT_KEY_COUNT,
 } from "./keybindings.ts";
 
@@ -37,6 +38,18 @@ describe("default keybindings", () => {
   it("never gives two commands the same key in the same context", () => {
     const claims = DEFAULT_KEYBINDINGS.map((rule) => `${rule.key}\u0000${rule.when ?? ""}`);
     expect(new Set(claims).size).toBe(claims.length);
+  });
+
+  it("ignores retired palette shortcuts when loading older keybindings files", () => {
+    const appearance = DEFAULT_RESOLVED_KEYBINDINGS.find(
+      (rule) => rule.command === "appearance.cycle",
+    )!;
+    expect(
+      mergeWithDefaultKeybindings([
+        { ...appearance, command: "theme.select" },
+        { ...appearance, command: "themeEditor.toggle" },
+      ]),
+    ).toEqual(DEFAULT_RESOLVED_KEYBINDINGS);
   });
 
   it("compiles every default rule", () => {

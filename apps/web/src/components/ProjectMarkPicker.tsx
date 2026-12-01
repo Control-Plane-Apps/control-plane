@@ -26,7 +26,7 @@ export function ProjectMarkPicker({
               onClick={() => onSelect(mark)}
               className="flex size-10 max-w-full cursor-pointer items-center justify-center rounded-[10px] hover:bg-(--hover) focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-(--surface-2) aria-pressed:inset-ring-2 aria-pressed:inset-ring-(--text) disabled:cursor-default"
             >
-              <ProjectMark mark={mark} projectId={mark} projectName={label} className="size-6" />
+              <ProjectMark project={{ id: mark, title: label, mark }} className="size-6" />
             </button>
           );
         })}

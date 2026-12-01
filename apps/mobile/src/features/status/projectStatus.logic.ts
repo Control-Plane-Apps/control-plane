@@ -1,7 +1,7 @@
 import { resolveSidebarThreadStatus } from "@t3tools/client-runtime/state/thread-status";
 import {
   PROJECT_STATUS_STALE_MS,
-  STATUS_RECOMMENDATION_BODY_PREFIX,
+  isStatusDecisionButtonBody,
   isAutoAcceptArmed,
   parseStatusReply,
   recommendedAnswerLabel,
@@ -35,6 +35,18 @@ const STATUS_GROUP_ORDER: ReadonlyArray<StatusGroup> = [
   "queued",
   "done",
 ];
+
+/** Each dismissal is version-checked separately. Only changed rows belong to Undo. */
+export async function applyStatusDismissals(
+  rows: readonly ProjectStatus[],
+  change: (row: ProjectStatus) => Promise<boolean>,
+): Promise<ProjectStatus[]> {
+  const changed: ProjectStatus[] = [];
+  for (const row of rows) {
+    if (await change(row)) changed.push(row);
+  }
+  return changed;
+}
 
 /**
  * A question the user already answered waits on the coordinator, so it sits
@@ -94,10 +106,7 @@ export function statusStallFor(
   );
 }
 
-/** An action for an open question ("Answer: Pilot with 5"), never a done state. */
-export function recommendationButtonLabel(decision: Pick<ProjectStatusDecision, "answer">): string {
-  return recommendedAnswerLabel(decision);
-}
+export { recommendedAnswerLabel as recommendationButtonLabel };
 
 export function showsFullRecommendation(
   decision: Pick<ProjectStatusDecision, "answer" | "recommendation">,
@@ -243,20 +252,9 @@ export function describeLiveAgent(
 }
 
 export const ASK_FOR_UPDATE_PROMPT = "Any update?";
-const HOLD_RECOMMENDATION = "Decline this recommendation.";
+export const HOLD_BUTTON_LABEL = "Hold";
 
-export function holdReplyText(
-  status: Pick<ProjectStatus, "id" | "title">,
-  decision: Pick<ProjectStatusDecision, "openedAt">,
-): string {
-  return statusReplyText(status.title, HOLD_RECOMMENDATION, {
-    statusId: status.id,
-    openedAt: decision.openedAt,
-  });
-}
-
-// Shared with the server, which sends the same answer from an iPhone notification.
-export { recommendationReplyText } from "@t3tools/contracts";
+export { statusDecisionButtonReplyText } from "@t3tools/contracts";
 
 export function recommendationKey(
   status: Pick<ProjectStatus, "id">,
@@ -265,14 +263,13 @@ export function recommendationKey(
   return `${status.id}@${Date.parse(decision.openedAt)}`;
 }
 
-export function recommendationKeyOfText(text: string): string | null {
+function recommendationKeyOfText(text: string, decision: ProjectStatusDecision): string | null {
   const reply = parseStatusReply(text);
   if (
     reply === null ||
     reply.statusId === undefined ||
     reply.revision === undefined ||
-    (!reply.body.startsWith(STATUS_RECOMMENDATION_BODY_PREFIX) &&
-      reply.body !== HOLD_RECOMMENDATION)
+    (reply.body !== HOLD_BUTTON_LABEL && !isStatusDecisionButtonBody(reply.body, decision))
   ) {
     return null;
   }
@@ -293,7 +290,7 @@ export function isRecommendationPending(input: {
   const key = recommendationKey(input.status, decision);
   return (
     input.sentKeys.has(key) ||
-    input.queuedTexts.some((text) => recommendationKeyOfText(text) === key)
+    input.queuedTexts.some((text) => recommendationKeyOfText(text, decision) === key)
   );
 }
 

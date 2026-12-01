@@ -1,9 +1,11 @@
 import { X } from "lucide-react";
 import type { ReactNode } from "react";
+import { cn } from "~/lib/utils";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 
 interface PanelTabCloseButtonProps {
   children: ReactNode;
+  className?: string;
   label: string;
   onClick: () => void;
   tooltip?: string;
@@ -12,6 +14,7 @@ interface PanelTabCloseButtonProps {
 /** Inside a `group/tab` row, swaps the tab identity for its close action on hover or focus. */
 export function PanelTabCloseButton({
   children,
+  className,
   label,
   onClick,
   tooltip,
@@ -19,7 +22,10 @@ export function PanelTabCloseButton({
   const button = (
     <button
       type="button"
-      className="cursor-pointer group/close relative flex size-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted"
+      className={cn(
+        "cursor-pointer group/close relative flex size-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted",
+        className,
+      )}
       aria-label={label}
       onClick={onClick}
     >

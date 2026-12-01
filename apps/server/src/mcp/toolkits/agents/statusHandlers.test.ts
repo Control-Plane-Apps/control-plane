@@ -10,7 +10,6 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
-  recommendationReplyText,
   statusReminderMessageId,
   statusReplyText,
   statusStallMessageId,
@@ -1542,7 +1541,9 @@ describe("Stalled rows", () => {
             message: { messageId: MessageId.make(`m-${commandCounter}`), text, attachments: [] },
             createdAt: NOW,
           });
-        yield* send(recommendationReplyText(saved.status!, decision));
+        yield* send(
+          `Re: Payouts [status:payouts@${Date.parse(decision.openedAt)}]\n\nPilot with 5`,
+        );
         expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").decision?.answeredWith).toBe(
           "recommendation",
         );

@@ -1,3 +1,4 @@
+import { sidebarThreadReadAt } from "@t3tools/client-runtime/state/thread-status";
 import { prepareImageForAttachment } from "../lib/imageCompression";
 import { useAssistantChatChrome } from "./assistant/useAssistantChatChrome";
 import { useAssistantOverviewStore } from "./assistant/assistantOverviewStore";
@@ -22,6 +23,8 @@ import { useAttachmentUploadStore } from "../lib/attachmentUploadQueue";
 import {
   assistantThreadRole,
   countStatusesNeedingUser,
+  composerReplyLabel,
+  statusReplyDisplayTitle,
   isStandingAgent,
   type ProjectStatus,
   type AssistantCitation,
@@ -31,7 +34,7 @@ import {
   DEFAULT_RUNTIME_MODE,
   type EnvironmentId,
   type OrchestrationMessage,
-  type MessageId,
+  MessageId,
   type ModelSelection,
   type ProjectScript,
   type ProjectId,
@@ -229,8 +232,8 @@ import { RightPanelTabs } from "./RightPanelTabs";
 import { AgentsPanel } from "./AgentsPanel";
 import { SchedulesPanel } from "./schedules/SchedulesPanel";
 import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
-import { StatusReplyChip, useStatusComposerBanner } from "./status/StatusComposerStrip";
-import { ThreadTaskBar } from "./tasks/ThreadTaskBar";
+import { ComposerReplyBar } from "./chat/ComposerReplyBar";
+import { setComposerReply, clearComposerReply } from "./chat/composerReplyContext";
 import {
   ASK_FOR_UPDATE_PROMPT,
   declineReplyText,
@@ -247,7 +250,6 @@ import {
   useStatusReplyStore,
   useStatusReplyTag,
 } from "./status/statusReplyStore";
-import { QuoteReplyChip } from "./chat/QuoteReply";
 import { latestReplyableAssistantMessage } from "./chat/quoteReply.logic";
 import {
   applyQuoteReply,
@@ -256,7 +258,6 @@ import {
   readQuoteReplyDraft,
   restoreQuoteReplyPrompts,
   useQuoteReplyDraft,
-  useQuoteReplyStore,
 } from "./chat/quoteReplyStore";
 import type { QuoteReplyRequest } from "./chat/MessagesTimeline";
 import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialog";
@@ -435,8 +436,7 @@ import {
   type EnvironmentOption,
   resolveEffectiveEnvMode,
   resolveLocalCheckoutBranchMismatch,
-  shouldShowComposerContextStrip,
-  shouldShowEnvironmentIndicator,
+  resolveBranchToolbarValue,
 } from "./BranchToolbar.logic";
 import {
   getProviderStatusBannerKey,
@@ -1717,9 +1717,6 @@ export default function ChatView(props: ChatViewProps) {
   const composerRef = useComposerHandleContext() ?? localComposerRef;
   const branchToolbarRef = useRef<BranchToolbarHandle>(null);
   const pasteAsTextShortcutUntilRef = useRef(0);
-  const [restingComposerControlsHost, setRestingComposerControlsHost] =
-    useState<HTMLDivElement | null>(null);
-  const [restingComposerControlsVisible, setRestingComposerControlsVisible] = useState(false);
   const citeAssistantText = useCallback(
     (citation: AssistantCitation, sourceAnchor: AssistantCitationSourceAnchor) => {
       const inserted = composerRef.current?.citeAssistantText(citation, sourceAnchor) ?? false;
@@ -2166,24 +2163,14 @@ export default function ChatView(props: ChatViewProps) {
   const activeRunningTurnId =
     (activeThread?.session?.status === "running" ? activeThread.session.activeTurnId : null) ??
     (activeLatestTurn?.state === "running" ? activeLatestTurn.turnId : null);
-  // Reading a finished thread clears the sidebar's Done badge. The visit is
-  // stamped at the turn's completion time — not now/updatedAt — so it clears
-  // exactly the completion the user is looking at: a wake or completion that
-  // lands later still gets its signal (markThreadVisited never moves the
-  // timestamp backwards).
+  const readAt = serverThread ? sidebarThreadReadAt(serverThread) : null;
   useEffect(() => {
-    const completedAt = serverThread?.latestTurn?.completedAt;
-    if (!serverThread?.id || !completedAt) return;
+    if (!serverThread?.id || !readAt) return;
     markThreadVisited(
       scopedThreadKey(scopeThreadRef(serverThread.environmentId, serverThread.id)),
-      completedAt,
+      readAt,
     );
-  }, [
-    markThreadVisited,
-    serverThread?.environmentId,
-    serverThread?.id,
-    serverThread?.latestTurn?.completedAt,
-  ]);
+  }, [markThreadVisited, serverThread?.environmentId, serverThread?.id, readAt]);
   useEffect(() => {
     setMountedTerminalThreadKeys((currentThreadIds) => {
       const nextThreadIds = reconcileMountedTerminalThreadIds({
@@ -2551,12 +2538,6 @@ export default function ChatView(props: ChatViewProps) {
     logicalProjectEnvironments.find(
       (environment) => environment.environmentId === activeThread?.environmentId,
     ) ?? null;
-  const showComposerEnvironmentIndicator = shouldShowEnvironmentIndicator({
-    activeEnvironment: activeEnvironmentOption,
-    canPickEnvironment: hasMultipleEnvironments,
-    alwaysShow: assistantRole !== null,
-  });
-
   const openPullRequestDialog = useCallback(
     (reference?: string) => {
       if (!canCheckoutPullRequestIntoThread) {
@@ -3868,21 +3849,6 @@ export default function ChatView(props: ChatViewProps) {
     // starts Local even if it carries one from before a Convert.
     worktreePath: isServerThread ? (activeThread?.worktreePath ?? null) : null,
   });
-  // Keep a hidden, off-flow strip mounted for existing threads so the composer
-  // can measure whether its relocated controls fit. The visible chrome remains
-  // content-driven: Git/environment context or controls that actually fit.
-  const mountComposerContextStrip = shouldShowComposerContextStrip({
-    hasActiveProject: activeProject !== null,
-    isGitRepo: assistantChrome.showGitControls,
-    showEnvironmentIndicator: showComposerEnvironmentIndicator,
-    hostsRestingComposerControls: routeKind === "server",
-  });
-  const showComposerContextStrip = shouldShowComposerContextStrip({
-    hasActiveProject: activeProject !== null,
-    isGitRepo: assistantChrome.showGitControls,
-    showEnvironmentIndicator: showComposerEnvironmentIndicator,
-    hostsRestingComposerControls: routeKind === "server" && restingComposerControlsVisible,
-  });
   const terminalShortcutLabelOptions = useMemo(
     () => ({
       context: {
@@ -4853,17 +4819,23 @@ export default function ChatView(props: ChatViewProps) {
       .getState()
       .open(activeThreadRef, statusSurfaceAvailable ? "status" : "overview");
   }, [activeThreadRef, overviewSurfaceAvailable, shouldUseRightPanelSheet, statusSurfaceAvailable]);
-  const statusReplyTag = useStatusReplyTag(statusBoardEnabled ? activeThreadKey : null);
+  const statusReplyTag = useStatusReplyTag(activeThreadKey);
+  const sendRelayedReply = useAtomCommand(serverEnvironment.assistantNeedsYouReply, {
+    reportFailure: false,
+  });
   // "Go with recommendation" messages already in the thread, by question version.
   const sentStatusRecommendations = useMemo(
-    () => (statusBoardEnabled ? sentRecommendationKeys(timelineMessages) : EMPTY_KEY_SET),
-    [statusBoardEnabled, timelineMessages],
+    () =>
+      statusBoardEnabled
+        ? sentRecommendationKeys(timelineMessages, projectStatuses)
+        : EMPTY_KEY_SET,
+    [statusBoardEnabled, timelineMessages, projectStatuses],
   );
   const recommendationsInFlightRef = useRef(new Set<string>());
   const startStatusReply = useCallback(
     (status: ProjectStatus, prefillWhenEmpty?: string) => {
       if (!activeThreadKey) return;
-      useStatusReplyStore.getState().setTag(activeThreadKey, statusReplyTagFor(status));
+      setComposerReply(activeThreadKey, { kind: "status", tag: statusReplyTagFor(status) });
       if (prefillWhenEmpty !== undefined && promptRef.current.trim().length === 0) {
         composerRef.current?.insertTextAtEnd(prefillWhenEmpty);
       }
@@ -4875,8 +4847,8 @@ export default function ChatView(props: ChatViewProps) {
     (status: ProjectStatus) => startStatusReply(status, ASK_FOR_UPDATE_PROMPT),
     [startStatusReply],
   );
-  const clearStatusReply = useCallback(() => {
-    if (activeThreadKey) useStatusReplyStore.getState().clearTag(activeThreadKey);
+  const clearReply = useCallback(() => {
+    if (activeThreadKey) clearComposerReply(activeThreadKey);
   }, [activeThreadKey]);
   // "Go with recommendation" queues an ordinary message, so it leaves through
   // the same send path, now when the coordinator is idle or at its next
@@ -4926,53 +4898,51 @@ export default function ChatView(props: ChatViewProps) {
     });
     return true;
   }, [activeThreadKey, threadActivities]);
-  const statusComposerBannerItem = useStatusComposerBanner({
-    enabled: statusBoardEnabled,
-    threadKey: activeThreadKey,
-    statuses: projectStatuses,
-    panelOpen: statusPanelOpen,
-    onReply: startStatusReply,
-    onGoWithRecommendation: sendStatusAnswer,
-    sentRecommendations: sentStatusRecommendations,
-    onOpenStatus: openStatusSurface,
-  });
-  const statusReplyChip = useMemo(
-    () =>
-      statusReplyTag === null ? null : (
-        <StatusReplyChip
-          title={statusReplyTag.title}
-          drift={statusReplyTagDrift(statusReplyTag, projectStatuses)}
-          onRemove={clearStatusReply}
-        />
-      ),
-    [clearStatusReply, projectStatuses, statusReplyTag],
-  );
   const quoteReplyDraft = useQuoteReplyDraft(activeThreadKey ?? null);
-  const clearQuoteReply = useCallback(() => {
-    if (activeThreadKey) useQuoteReplyStore.getState().clearDraft(activeThreadKey);
-  }, [activeThreadKey]);
   const startQuoteReply = useCallback(
     (request: QuoteReplyRequest) => {
       if (!activeThreadKey) return;
       const draft = quoteReplyDraftFor(request);
       if (draft === null) return;
-      useQuoteReplyStore.getState().setDraft(activeThreadKey, draft);
+      setComposerReply(activeThreadKey, { kind: "quote", draft });
       composerRef.current?.focusAtEnd();
     },
     [activeThreadKey],
   );
-  const composerReplyChips = useMemo(
-    () =>
-      statusReplyChip === null && quoteReplyDraft === null ? null : (
-        <>
-          {statusReplyChip}
-          {quoteReplyDraft !== null ? (
-            <QuoteReplyChip draft={quoteReplyDraft} onRemove={clearQuoteReply} />
-          ) : null}
-        </>
-      ),
-    [clearQuoteReply, quoteReplyDraft, statusReplyChip],
+  const statusReplySource = projectStatuses.find(
+    (status) => status.id === statusReplyTag?.statusId,
   );
+  const replyLabel =
+    statusReplyTag !== null
+      ? composerReplyLabel(
+          statusReplyDisplayTitle(statusReplyTag.title, statusReplySource, (id) => {
+            if (!activeProject) return null;
+            const thread = readThreadShell(scopeThreadRef(activeProject.environmentId, id));
+            return thread?.projectId === activeProject.id ? thread.title : null;
+          }),
+          "Coordinator",
+        )
+      : quoteReplyDraft !== null
+        ? composerReplyLabel(
+            activeThread?.title || quoteReplyDraft.text,
+            quoteReplyDraft.displayLabel,
+          )
+        : null;
+  const composerReplyBar =
+    replyLabel !== null ? (
+      <ComposerReplyBar
+        label={replyLabel}
+        drift={
+          statusReplyTag && !statusReplyTag.relay
+            ? statusReplyTagDrift(statusReplyTag, projectStatuses)
+            : null
+        }
+        onRemove={() => {
+          clearReply();
+          focusComposer();
+        }}
+      />
+    ) : null;
   // Handoff links can outlive their thread, since rows re-read the shell only
   // when they render.
   const openLinkedThread = useCallback(
@@ -5009,6 +4979,7 @@ export default function ChatView(props: ChatViewProps) {
     const { environmentId: projectEnvironmentId, id: projectId } = timelineProject;
     return {
       role: timelineAssistantRole,
+      statuses: timelineProject.assistant?.statuses ?? EMPTY_PROJECT_STATUSES,
       coordinatorThreadId,
       project: timelineProject,
       projectThreadTitle: (threadId) => {
@@ -6857,13 +6828,11 @@ export default function ChatView(props: ChatViewProps) {
     // The user asked for this one, so it leads the notice tier instead of trailing it.
     const usageLimitsItems = usageLimitsBanner === null ? [] : [usageLimitsBanner];
     const projectCloneItems = projectCloneBannerItem === null ? [] : [projectCloneBannerItem];
-    const statusItems = statusComposerBannerItem === null ? [] : [statusComposerBannerItem];
     if (!localCheckoutBranchMismatch || !showBranchMismatchBanner || !activeBranchMismatchKey) {
       return [
         ...feedbackBannerItems,
         ...usageLimitsItems,
         ...projectCloneItems,
-        ...statusItems,
         ...systemComposerBannerItems,
         ...backgroundLivenessItems,
         ...resumeCompactionItems,
@@ -6875,7 +6844,6 @@ export default function ChatView(props: ChatViewProps) {
       ...feedbackBannerItems,
       ...usageLimitsItems,
       ...projectCloneItems,
-      ...statusItems,
       ...systemComposerBannerItems,
       ...backgroundLivenessItems,
       ...resumeCompactionItems,
@@ -6929,7 +6897,6 @@ export default function ChatView(props: ChatViewProps) {
     localCheckoutBranchMismatch,
     parkedThreadBannerItem,
     projectCloneBannerItem,
-    statusComposerBannerItem,
     resumeCompactionBannerItem,
     showBranchMismatchBanner,
     systemComposerBannerItems,
@@ -7048,6 +7015,31 @@ export default function ChatView(props: ChatViewProps) {
         return;
       }
       const shortcutContext = getShortcutContext();
+
+      if (
+        event.key === "Escape" &&
+        event.target instanceof HTMLElement &&
+        event.target.closest('[data-composer-menu-open="true"]')
+      )
+        return;
+      if (
+        event.key === "Escape" &&
+        !event.isComposing &&
+        !event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        replyLabel !== null &&
+        promptRef.current.length === 0 &&
+        !shortcutContext.modelPickerOpen &&
+        event.target instanceof HTMLElement &&
+        event.target.closest('[data-reply-prompt="true"] [contenteditable="true"]')
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        clearReply();
+        return;
+      }
 
       if (
         !shortcutContext.terminalFocus &&
@@ -7355,6 +7347,8 @@ export default function ChatView(props: ChatViewProps) {
     composerRef,
     timelineEntries,
     startQuoteReply,
+    clearReply,
+    replyLabel,
     assistantRole,
   ]);
 
@@ -7610,6 +7604,20 @@ export default function ChatView(props: ChatViewProps) {
   };
 
   const queuedMessages = useQueuedMessages(activeThreadKey ?? "");
+  // A claimed message can spend time uploading before its optimistic bubble exists.
+  // Keep it visible in its original position without giving delivery a second owner.
+  const [claimedQueueRow, setClaimedQueueRow] = useState<{
+    threadKey: string;
+    message: QueuedComposerMessage;
+    precedingIds: ReadonlySet<string>;
+  } | null>(null);
+  const visibleQueuedMessages = useMemo(() => {
+    if (!claimedQueueRow || claimedQueueRow.threadKey !== activeThreadKey) return queuedMessages;
+    const insertion = queuedMessages.filter((message) =>
+      claimedQueueRow.precedingIds.has(message.id),
+    ).length;
+    return queuedMessages.toSpliced(insertion, 0, claimedQueueRow.message);
+  }, [activeThreadKey, claimedQueueRow, queuedMessages]);
   // Puts queued messages back into the composer, e.g. after Stop or a failed
   // send. Prompts join with blank lines; attachments and contexts are added.
   const restoreQueuedMessagesToComposer = (messages: ReadonlyArray<QueuedComposerMessage>) => {
@@ -7619,28 +7627,30 @@ export default function ChatView(props: ChatViewProps) {
       statusBoardEnabled && activeThreadKey
         ? (useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey] ?? null)
         : null;
-    const restoredReplies = statusBoardEnabled
-      ? restoreStatusReplyPrompts(
-          messages.map((message) => message.prompt),
-          liveTag,
-          promptRef.current.trim().length === 0,
-        )
-      : { prompts: messages.map((message) => message.prompt), tag: null };
+    const liveQuote = readQuoteReplyDraft(activeThreadKey ?? null);
+    const restoredReplies =
+      statusBoardEnabled && !liveQuote
+        ? restoreStatusReplyPrompts(
+            messages.map((message) => message.prompt),
+            liveTag,
+            promptRef.current.trim().length === 0,
+          )
+        : { prompts: messages.map((message) => message.prompt), tag: null };
     if (restoredReplies.tag !== null && activeThreadKey) {
-      useStatusReplyStore.getState().setTag(activeThreadKey, restoredReplies.tag);
+      setComposerReply(activeThreadKey, { kind: "status", tag: restoredReplies.tag });
     }
     // A queued quote reply's header goes back to being the composer's chip.
-    const restoredQuotes = restoreQuoteReplyPrompts(
-      restoredReplies.prompts,
-      readQuoteReplyDraft(activeThreadKey ?? null),
-      (reply) =>
-        quoteReplyDisplayLabelFromStored(
-          reply.label,
-          assistantRole === "coordinator" ? "Coordinator" : "Assistant",
-        ),
-    );
+    const restoredQuotes =
+      liveTag || restoredReplies.tag
+        ? { prompts: restoredReplies.prompts, draft: null }
+        : restoreQuoteReplyPrompts(restoredReplies.prompts, liveQuote, (reply) =>
+            quoteReplyDisplayLabelFromStored(
+              reply.label,
+              assistantRole === "coordinator" ? "Coordinator" : "Assistant",
+            ),
+          );
     if (restoredQuotes.draft !== null && activeThreadKey) {
-      useQuoteReplyStore.getState().setDraft(activeThreadKey, restoredQuotes.draft);
+      setComposerReply(activeThreadKey, { kind: "quote", draft: restoredQuotes.draft });
     }
     const prompts = [promptRef.current, ...restoredQuotes.prompts]
       .map((prompt) => prompt.trim())
@@ -7723,6 +7733,64 @@ export default function ChatView(props: ChatViewProps) {
     queuedMessage?: QueuedComposerMessage,
   ) => {
     e?.preventDefault();
+    // Some Projects are reachable only through the Assistant's home server.
+    // Its RPC adds the coordinator reference and queues at the remote thread.
+    const relayTag = activeThreadKey
+      ? useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey]
+      : null;
+    if (
+      !directAnnotation &&
+      !queuedMessage &&
+      relayTag?.relay &&
+      activeThreadKey &&
+      !activePendingProgress
+    ) {
+      if (!environmentId || activePendingApproval || sendInFlightRef.current) return;
+      const prompt = promptRef.current;
+      if (composerHasNonPromptContent || prompt.trim().length > 20_000) {
+        toastManager.add({
+          type: "warning",
+          title: "This Project accepts text replies up to 20,000 characters.",
+        });
+        return;
+      }
+      if (!prompt.trim()) return;
+      sendInFlightRef.current = true;
+      try {
+        const result = await sendRelayedReply({
+          environmentId,
+          input: { ...relayTag.relay, text: prompt.trim() },
+        });
+        if (result._tag === "Failure") {
+          if (!isAtomCommandInterrupted(result)) {
+            toastManager.add({
+              type: "error",
+              title: "Could not send reply",
+              description: chatActionErrorMessage(squashAtomCommandFailure(result)),
+            });
+          }
+          return;
+        }
+        if (useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey] === relayTag) {
+          clearComposerReply(activeThreadKey);
+          const current = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+          if (current?.prompt === prompt) {
+            setComposerDraftPrompt(composerDraftTarget, "");
+            if (currentRouteThreadKeyRef.current === routeThreadKey) {
+              promptRef.current = "";
+              composerRef.current?.resetCursorState();
+            }
+          }
+        }
+        toastManager.add({
+          type: "success",
+          title: result.value.queued ? "Reply queued" : "Reply sent",
+        });
+      } finally {
+        sendInFlightRef.current = false;
+      }
+      return;
+    }
     // Typed out in full rather than picked from the menu. Attachments or contexts
     // mean the user is sending a prompt, so those go through as usual.
     if (
@@ -7958,25 +8026,31 @@ export default function ChatView(props: ChatViewProps) {
     }
     // The composer's "Re: <workstream>" tag rides on the live draft only.
     const statusReplyTagForSend =
-      !queuedMessage && !directAnnotation && statusBoardEnabled && activeThreadKey
+      !queuedMessage && !directAnnotation && activeThreadKey
         ? (useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey] ?? null)
         : null;
-    // So does the quote-reply chip. The quote header sits inside the Re: header.
+    // Existing drafts may have both legacy contexts. Show and send the status reply in that case.
     const quoteReplyDraftForSend =
-      !queuedMessage && !directAnnotation ? readQuoteReplyDraft(activeThreadKey ?? null) : null;
+      !queuedMessage && !directAnnotation && statusReplyTagForSend === null
+        ? readQuoteReplyDraft(activeThreadKey ?? null)
+        : null;
     const withReplyHeaders = (text: string) =>
       applyStatusReplyTag(applyQuoteReply(text, quoteReplyDraftForSend), statusReplyTagForSend);
     const clearReplyHeaders = () => {
-      if (statusReplyTagForSend !== null) clearStatusReply();
-      if (quoteReplyDraftForSend !== null) clearQuoteReply();
+      if (statusReplyTagForSend !== null || quoteReplyDraftForSend !== null) clearReply();
     };
     const restoreReplyHeaders = () => {
-      if (!activeThreadKey) return;
+      if (
+        !activeThreadKey ||
+        readQuoteReplyDraft(activeThreadKey) ||
+        useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey]
+      )
+        return;
       if (statusReplyTagForSend !== null) {
-        useStatusReplyStore.getState().setTag(activeThreadKey, statusReplyTagForSend);
+        setComposerReply(activeThreadKey, { kind: "status", tag: statusReplyTagForSend });
       }
       if (quoteReplyDraftForSend !== null) {
-        useQuoteReplyStore.getState().setDraft(activeThreadKey, quoteReplyDraftForSend);
+        setComposerReply(activeThreadKey, { kind: "quote", draft: quoteReplyDraftForSend });
       }
     };
     if (
@@ -8261,19 +8335,26 @@ export default function ChatView(props: ChatViewProps) {
     // Every early return above leaves a queued message in the queue for a
     // later retry. From here on a failure hands it back to the composer.
     if (queuedMessage) {
-      const taken = activeThreadKey
-        ? useQueuedMessageStore
-            .getState()
-            .take(
-              activeThreadKey,
-              queuedMessage.id,
-              latestCompletedToolActivityId(threadActivities),
-            )
-        : null;
+      if (!activeThreadKey) {
+        sendInFlightRef.current = false;
+        return;
+      }
+      const store = useQueuedMessageStore.getState();
+      const queue = store.queuesByThreadKey[activeThreadKey] ?? [];
+      const taken = store.take(
+        activeThreadKey,
+        queuedMessage.id,
+        latestCompletedToolActivityId(threadActivities),
+      );
       if (!taken) {
         sendInFlightRef.current = false;
         return;
       }
+      setClaimedQueueRow({
+        threadKey: activeThreadKey,
+        message: taken,
+        precedingIds: new Set(queue.slice(0, queue.indexOf(taken)).map((message) => message.id)),
+      });
     }
     // Stop drains the queue. A queued send whose upload was still running at
     // that moment must not start a turn afterwards; it checks this before
@@ -8285,6 +8366,7 @@ export default function ChatView(props: ChatViewProps) {
     // thread's draft. The user retries with Send now or edits with Cancel.
     const abortQueuedReplay = () => {
       if (queuedMessage && activeThreadKey) {
+        setClaimedQueueRow(null);
         useQueuedMessageStore.getState().holdAtFront(activeThreadKey, queuedMessage);
       }
     };
@@ -8328,6 +8410,7 @@ export default function ChatView(props: ChatViewProps) {
       useQueuedMessageStore.getState().drainGeneration !== drainGenerationAtTake
     ) {
       sendInFlightRef.current = false;
+      setClaimedQueueRow(null);
       restoreQueuedMessagesToComposer([queuedMessage]);
       return;
     }
@@ -8374,7 +8457,7 @@ export default function ChatView(props: ChatViewProps) {
       submissionIntent: resolvedSubmissionIntent,
     });
 
-    const messageIdForSend = newMessageId();
+    const messageIdForSend = queuedMessage ? MessageId.make(queuedMessage.id) : newMessageId();
     const messageCreatedAt = new Date().toISOString();
     const turnAttachmentsPromise = Promise.all(
       composerAttachmentsSnapshot.map(async (attachment) => {
@@ -8707,6 +8790,7 @@ export default function ChatView(props: ChatViewProps) {
     } else {
       scrollToEnd();
     }
+    if (queuedMessage) setClaimedQueueRow(null);
     setOptimisticUserMessages((existing) => [
       ...existing,
       {
@@ -10366,6 +10450,7 @@ export default function ChatView(props: ChatViewProps) {
                 ? {
                     onToggleStatus: toggleStatusSurface,
                     statusNeedsCount,
+                    statusNeedsCountStale: activeEnvironmentShell.data?.status !== "live",
                     statusOpen: statusPanelOpen,
                   }
                 : {})}
@@ -10400,7 +10485,6 @@ export default function ChatView(props: ChatViewProps) {
             />
           )}
         </WorkspacePageHeader>
-        {isServerThread ? <ThreadTaskBar threadId={activeThread.id} /> : null}
 
         {/* Main content area with optional plan sidebar */}
         <div className="flex min-h-0 min-w-0 flex-1">
@@ -10476,6 +10560,7 @@ export default function ChatView(props: ChatViewProps) {
                   {...(draftId ? { onWorktreeSetupWorkLocally } : {})}
                   {...(onOpenWorktreeSetupTerminal ? { onOpenWorktreeSetupTerminal } : {})}
                   listRef={legendListRef}
+                  threadTitle={heldTimelineShell?.title ?? activeThread.title}
                   timelineEntries={displayedTimeline.entries}
                   latestTurn={paintOnlyDisplayedTimeline ? null : activeLatestTurn}
                   runningTurnId={paintOnlyDisplayedTimeline ? null : activeRunningTurnId}
@@ -10535,8 +10620,15 @@ export default function ChatView(props: ChatViewProps) {
                   assistantTimeline={assistantTimeline}
                   loadEarlier={paintOnlyDisplayedTimeline ? null : loadEarlierTurns}
                   queuedMessages={
-                    paintOnlyDisplayedTimeline ? EMPTY_QUEUED_MESSAGES : queuedMessages
+                    paintOnlyDisplayedTimeline ? EMPTY_QUEUED_MESSAGES : visibleQueuedMessages
                   }
+                  queuedSendDisabled={
+                    isSendBusy ||
+                    queueBlockedByPendingRequest ||
+                    queueSendGate ||
+                    claimedQueueRow !== null
+                  }
+                  claimedQueueId={claimedQueueRow?.message.id ?? null}
                   onSteerQueuedMessage={onSteerQueuedMessage}
                   steerQueuedMessageShortcutLabel={shortcutLabelForCommand(
                     keybindings,
@@ -10611,7 +10703,7 @@ export default function ChatView(props: ChatViewProps) {
                         <DraftHeroHeadline
                           draftId={draftId}
                           activeProjectRef={activeProjectRef}
-                          activeProjectTitle={activeProject?.title ?? null}
+                          activeProject={activeProject}
                         />
                       </div>
                     </div>
@@ -10624,31 +10716,36 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
-                    <ComposerSurface.Shell contextStrip={showComposerContextStrip}>
+                    <ComposerSurface.Shell>
                       <ComposerSurface.Host>
                         <div ref={attachDraftHeroComposerAnchorRef} className="relative z-10">
                           <ChatComposer
-                            activeWorkStartedAt={activeWorkStartedAt}
-                            nextQueuedMessage={nextQueuedMessage}
-                            queuedSendDisabled={
-                              isSendBusy || queueBlockedByPendingRequest || queueSendGate
-                            }
-                            onSendQueuedMessage={onSteerQueuedMessage}
-                            {...(assistantChrome.showGitControls && mountComposerContextStrip
-                              ? {
-                                  checkoutSettings: {
-                                    branch: activeThreadBranch,
-                                    mode: multipleModelSelections !== null ? "worktree" : envMode,
+                            checkoutSettings={
+                              activeProject
+                                ? {
+                                    currentWorktree:
+                                      activeWorktreePath !== null &&
+                                      multipleModelSelections === null,
+                                    branch: resolveBranchToolbarValue({
+                                      envMode: sendEnvMode,
+                                      activeWorktreePath,
+                                      activeThreadBranch,
+                                      currentGitBranch: gitStatusQuery.data?.refName ?? null,
+                                    }),
+                                    mode:
+                                      multipleModelSelections !== null ? "worktree" : sendEnvMode,
                                     locked:
+                                      !assistantChrome.showGitControls ||
                                       envLocked ||
                                       multipleModelSelections !== null ||
                                       (isServerThread && activeWorktreePath !== null),
                                     onModeChange: onEnvModeChange,
-                                    onOpenBranch: () =>
-                                      branchToolbarRef.current?.openBranchPicker(),
-                                  },
-                                }
-                              : {})}
+                                    onOpenBranch: assistantChrome.showGitControls
+                                      ? () => branchToolbarRef.current?.openBranchPicker()
+                                      : undefined,
+                                  }
+                                : undefined
+                            }
                             machineSettings={
                               activeEnvironmentOption
                                 ? {
@@ -10717,7 +10814,7 @@ export default function ChatView(props: ChatViewProps) {
                             }
                             isPreparingWorktree={isPreparingWorktree}
                             bannerItems={composerBannerItems}
-                            leadingContent={composerReplyChips}
+                            replyBar={composerReplyBar}
                             // With attachments or contexts aboard the pick just inserts the
                             // text, so it sends as a prompt like the typed path would.
                             onUsageLimitsCommand={
@@ -10765,11 +10862,6 @@ export default function ChatView(props: ChatViewProps) {
                             pullRequestRepository={
                               supportsPullRequests ? activeProjectRepository : null
                             }
-                            restingControlsHost={restingComposerControlsHost}
-                            restingControlsHaveLeadingContext={
-                              assistantChrome.showGitControls || showComposerEnvironmentIndicator
-                            }
-                            onRestingControlsVisibilityChange={setRestingComposerControlsVisible}
                             getTimelineScrollableNode={getTimelineScrollableNode}
                             isTimelineAtLogicalEnd={isTimelineAtLogicalEnd}
                             timelineOverflows={timelineOverflows}
@@ -10817,7 +10909,7 @@ export default function ChatView(props: ChatViewProps) {
                           data-terminal-open={terminalUiState.terminalOpen ? "true" : undefined}
                           className="relative z-0"
                         >
-                          {mountComposerContextStrip && (
+                          {activeProject && assistantChrome.showGitControls && (
                             <div className="pointer-events-auto">
                               <BranchToolbar
                                 forceNewWorktree={
@@ -10827,9 +10919,7 @@ export default function ChatView(props: ChatViewProps) {
                                 ref={branchToolbarRef}
                                 environmentId={activeThread.environmentId}
                                 threadId={activeThread.id}
-                                showGitControls={assistantChrome.showGitControls}
                                 {...(routeKind === "draft" && draftId ? { draftId } : {})}
-                                onEnvModeChange={onEnvModeChange}
                                 startFromOrigin={startFromOrigin}
                                 onStartFromOriginChange={onStartFromOriginChange}
                                 {...(canOverrideServerThreadEnvMode
@@ -10847,20 +10937,6 @@ export default function ChatView(props: ChatViewProps) {
                                 {...(canCheckoutPullRequestIntoThread
                                   ? { onCheckoutPullRequestRequest: openPullRequestDialog }
                                   : {})}
-                                {...(hasMultipleEnvironments ? { onEnvironmentChange } : {})}
-                                autoEnvironmentLabel={autoEnvironmentLabel}
-                                alwaysShowEnvironmentIndicator={assistantRole !== null}
-                                onAutoEnvironment={
-                                  draftId &&
-                                  !envLocked &&
-                                  hasMultipleEnvironments &&
-                                  loadBalancingSettings.loadBalancingEnabled
-                                    ? onAutoEnvironment
-                                    : undefined
-                                }
-                                availableEnvironments={logicalProjectEnvironments}
-                                composerControlsHostRef={setRestingComposerControlsHost}
-                                contextStripVisible={showComposerContextStrip}
                               />
                             </div>
                           )}

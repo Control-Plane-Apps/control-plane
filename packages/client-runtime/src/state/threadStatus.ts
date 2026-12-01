@@ -1,4 +1,11 @@
-import type { OrchestrationThreadShell } from "@t3tools/contracts";
+import {
+  isStatusNeedingUser,
+  type ProjectAssistant,
+  type ThreadId,
+  type OrchestrationLatestTurn,
+  type OrchestrationSession,
+  type OrchestrationThreadShell,
+} from "@t3tools/contracts";
 
 export type SidebarThreadStatus =
   | "approval"
@@ -111,3 +118,97 @@ export const THREAD_INDICATOR_STATUS_RGB: Readonly<Record<ThreadIndicatorStatus,
   unread: 0x10b981,
   ready: 0xffffff,
 };
+
+/** Visual states in urgency order, shared by desktop sidebar and mobile Home. */
+const SIDEBAR_TITLE_PRIORITY = ["failed", "needs-you", "finished", "working", "idle"] as const;
+export type SidebarTitleState = (typeof SIDEBAR_TITLE_PRIORITY)[number];
+
+export const SIDEBAR_TITLE_LABEL: Readonly<Record<SidebarTitleState, string>> = {
+  failed: "Failed",
+  "needs-you": "Needs you",
+  finished: "Finished, not opened",
+  working: "Working",
+  idle: "Idle",
+};
+
+type SidebarTitleThread = Pick<
+  OrchestrationThreadShell,
+  "hasPendingApprovals" | "hasPendingUserInput" | "backgroundLiveness"
+> & {
+  readonly id?: ThreadId;
+  readonly hasActionableProposedPlan?: boolean;
+  readonly session: Pick<OrchestrationSession, "status" | "lastError" | "updatedAt"> | null;
+  readonly latestTurn: Pick<OrchestrationLatestTurn, "state" | "completedAt"> | null;
+};
+
+/** Timestamp acknowledged by opening this thread, including failures outside a turn. */
+export function sidebarThreadReadAt(
+  thread: Pick<SidebarTitleThread, "session" | "latestTurn">,
+): string | null {
+  const completedAt = thread.latestTurn?.completedAt ?? null;
+  const session = thread.session;
+  const failedAt =
+    session?.status === "error" || (session?.status === "stopped" && session.lastError)
+      ? session.updatedAt
+      : null;
+  if (failedAt && (!completedAt || Date.parse(failedAt) > Date.parse(completedAt))) return failedAt;
+  return completedAt;
+}
+
+export function resolveSidebarTitleState(
+  thread: SidebarTitleThread,
+  lastVisitedAt?: string | null,
+  isOpen = false,
+  project?: {
+    readonly assistant?:
+      | Pick<ProjectAssistant, "statuses" | "coordinatorThreadId">
+      | null
+      | undefined;
+  } | null,
+): SidebarTitleState {
+  const { latestTurn, session } = thread;
+  const visit = lastVisitedAt ? Date.parse(lastVisitedAt) : NaN;
+  const unseen = (at: string | null | undefined) =>
+    !isOpen && at != null && (Number.isNaN(visit) || Date.parse(at) > visit);
+  if (
+    (latestTurn?.state === "error" && unseen(latestTurn.completedAt)) ||
+    ((session?.status === "error" || (session?.status === "stopped" && session.lastError)) &&
+      unseen(session.updatedAt))
+  )
+    return "failed";
+  const assistant = project?.assistant;
+  const linkedQuestion =
+    thread.id !== undefined &&
+    assistant?.statuses?.some(
+      (status) =>
+        isStatusNeedingUser(status) &&
+        (thread.id === assistant.coordinatorThreadId ||
+          status.agents?.some((id) => id === thread.id)),
+    );
+  if (
+    thread.hasPendingApprovals ||
+    thread.hasPendingUserInput ||
+    thread.hasActionableProposedPlan ||
+    linkedQuestion
+  )
+    return "needs-you";
+  if (latestTurn?.state === "completed" && unseen(latestTurn.completedAt)) return "finished";
+  if (
+    session?.status === "running" ||
+    session?.status === "starting" ||
+    latestTurn?.state === "running" ||
+    thread.backgroundLiveness === "working" ||
+    thread.backgroundLiveness === "monitoring"
+  )
+    return "working";
+  return "idle";
+}
+
+export function rollupSidebarTitleState(states: Iterable<SidebarTitleState>): SidebarTitleState {
+  let rank = SIDEBAR_TITLE_PRIORITY.length - 1;
+  for (const state of states) {
+    rank = Math.min(rank, SIDEBAR_TITLE_PRIORITY.indexOf(state));
+    if (rank === 0) break;
+  }
+  return SIDEBAR_TITLE_PRIORITY[rank]!;
+}

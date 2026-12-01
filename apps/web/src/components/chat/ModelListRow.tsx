@@ -28,7 +28,6 @@ export const ModelListRow = memo(function ModelListRow(props: {
    * "Codex Personal" render with their user-authored label.
    */
   providerDisplayName: string;
-  providerAccentColor?: string | undefined;
   isFavorite: boolean;
   isSelected: boolean;
   showSelection?: boolean;

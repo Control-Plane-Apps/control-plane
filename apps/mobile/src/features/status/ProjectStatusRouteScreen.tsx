@@ -1,3 +1,4 @@
+import { projectSourceLabel } from "@t3tools/contracts";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
   runOnJS,
@@ -32,7 +33,7 @@ type ProjectStatusRouteParams = {
   readonly projectId: string;
 };
 
-/** Puts the Re: chip (and an optional starter line) on the coordinator's composer. */
+/** Opens a Status reply in the coordinator composer, preserving existing draft text. */
 export function prepareStatusReply(
   project: EnvironmentProject,
   tag: StatusReplyTag,
@@ -120,12 +121,13 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
                 <ProjectMark
                   projectId={project.id}
                   projectTitle={project.title}
+                  assistant={project.assistant}
                   mark={project.mark}
                   size={22}
                 />
                 <Text
                   accessibilityRole="header"
-                  accessibilityLabel={`${project.title} Status`}
+                  accessibilityLabel={`${projectSourceLabel(project)} Status`}
                   className="text-[16px] font-t3-semibold"
                 >
                   Status

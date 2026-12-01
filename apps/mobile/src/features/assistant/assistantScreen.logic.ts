@@ -4,7 +4,6 @@ import {
   SCHEDULE_MESSAGE_PREFIX,
   findGlobalAssistantProject,
   recommendedAnswerLabel,
-  statusReplyText,
   type EnvironmentId,
   type OrchestrationProjectShell,
   type ProjectStatus,
@@ -15,36 +14,7 @@ import {
 // environment hosts it, the morning brief card, where ask cards sit in the
 // feed, and the text a one-tap answer sends.
 
-/** The button label of a Status question: its short answer, or the generic one. */
-/** An action for an open question ("Retry 3 times"), never a done state. */
-export function needsYouAnswerLabel(decision: Pick<ProjectStatusDecision, "answer">): string {
-  return decision.answer ?? recommendedAnswerLabel(decision);
-}
-
-const RECOMMENDATION_BODY_PREFIX = "Go with your recommendation:";
-
-/**
- * The message the answer button sends to the Project's coordinator. Mirrors
- * the web's `recommendationReplyText`, so the coordinator reads the same
- * `Re: <title> [status:<id>@<revision>]` header either way.
- */
-export function recommendationReplyText(
-  status: Pick<ProjectStatus, "id" | "title">,
-  decision: Pick<ProjectStatusDecision, "recommendation" | "openedAt">,
-): string {
-  return statusReplyText(status.title, `${RECOMMENDATION_BODY_PREFIX} ${decision.recommendation}`, {
-    statusId: status.id,
-    openedAt: decision.openedAt,
-  });
-}
-
-/** The draft "Reply" starts in the coordinator's composer: the same header, empty body. */
-export function statusReplyDraft(
-  status: Pick<ProjectStatus, "id" | "title">,
-  decision: Pick<ProjectStatusDecision, "openedAt">,
-): string {
-  return statusReplyText(status.title, "", { statusId: status.id, openedAt: decision.openedAt });
-}
+export { recommendedAnswerLabel as needsYouAnswerLabel };
 
 /** `<statusId>@<revision>`: one version of one workstream's question. */
 export function needsYouKey(

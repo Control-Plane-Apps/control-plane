@@ -299,28 +299,16 @@ function SidebarUpdateControl() {
     );
   }, [prefersReducedMotion, state?.status]);
 
-  const buttonLabel =
-    action === "install"
-      ? "Restart"
-      : isDownloading && typeof state?.downloadPercent === "number"
-        ? `Update ${Math.floor(state.downloadPercent)}%`
-        : "Update";
-
   const updateButton = (
     <button
       type="button"
       aria-label={tooltip}
       aria-disabled={isInteractionDisabled || undefined}
       className={cn(
-        "inline-flex h-8 items-center justify-center outline-hidden ring-ring transition-colors focus-visible:ring-2",
-        showUpdateDetails
-          ? "rounded-full bg-[#0A84FF] px-4 text-sm font-medium text-white"
-          : "w-8 rounded-md text-muted-foreground",
+        "inline-flex size-8 items-center justify-center rounded-[var(--control-radius)] text-(--text-3) outline-hidden ring-ring transition-colors focus-visible:ring-2",
         isInteractionDisabled
-          ? "cursor-not-allowed opacity-80"
-          : showUpdateDetails
-            ? "cursor-pointer hover:bg-[#0077ED]"
-            : "cursor-pointer hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+          ? "cursor-not-allowed"
+          : "cursor-pointer hover:bg-sidebar-row-hover hover:text-(--text)",
       )}
       onClick={handleAction}
       onBlur={() => {
@@ -343,16 +331,13 @@ function SidebarUpdateControl() {
         );
       }}
     >
-      {showUpdateDetails ? (
-        buttonLabel
-      ) : (
-        <DesktopUpdateStatusIcon
-          key={checkAnimationKey}
-          status={iconStatus}
-          isCheckAnimating={showCheckIcon && !prefersReducedMotion}
-          onCheckAnimationIteration={handleCheckAnimationIteration}
-        />
-      )}
+      <DesktopUpdateStatusIcon
+        key={checkAnimationKey}
+        status={iconStatus}
+        downloadPercent={state?.downloadPercent ?? null}
+        isCheckAnimating={showCheckIcon && !prefersReducedMotion}
+        onCheckAnimationIteration={handleCheckAnimationIteration}
+      />
     </button>
   );
 

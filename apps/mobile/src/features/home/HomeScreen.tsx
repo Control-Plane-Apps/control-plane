@@ -169,6 +169,7 @@ export function HomeScreen(props: HomeScreenProps) {
   );
 
   const model = useHomeSections({
+    hideWorkspaceSection: Platform.OS === "ios",
     projects: props.projects,
     threads: props.threads,
     pendingTasks: props.pendingTasks,

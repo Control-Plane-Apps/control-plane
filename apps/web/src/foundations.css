@@ -1,6 +1,7 @@
 /* Workbench tokens shared by web and desktop. */
 :root {
   color-scheme: light;
+  --ui-scale: 1;
   --r-row: 8px;
   --r-panel: 12px;
   --r-composer: 22px;
@@ -12,21 +13,22 @@
   --panel-border: 0px solid transparent;
   --panel-shadow: 0 0 0 1px rgba(27, 27, 25, 0.035);
   --bubble-border: 0px solid transparent;
-  --row-h: 32px;
-  --thread-row-h: 30px;
-  --fs-title: 20px;
-  --lh-title: 26px;
-  --fs-heading: 15px;
-  --lh-heading: 20px;
-  --fs-row: 14px;
-  --lh-row: 20px;
-  --fs-secondary: 12.5px;
-  --lh-secondary: 17px;
-  --fs-id: 12.5px;
-  --fs-thread: 13.5px;
-  --fs-msg: 15px;
-  --lh-msg: 25px;
-  --fs-status: 13.5px;
+  --row-h: calc(32px * var(--ui-scale));
+  --thread-row-h: calc(30px * var(--ui-scale));
+  --fs-title: calc(20px * var(--ui-scale));
+  --lh-title: calc(26px * var(--ui-scale));
+  --fs-heading: calc(15px * var(--ui-scale));
+  --lh-heading: calc(20px * var(--ui-scale));
+  --fs-row: calc(14px * var(--ui-scale));
+  --lh-row: calc(20px * var(--ui-scale));
+  --fs-chip: calc(13px * var(--ui-scale));
+  --fs-secondary: calc(12.5px * var(--ui-scale));
+  --lh-secondary: calc(17px * var(--ui-scale));
+  --fs-id: calc(12.5px * var(--ui-scale));
+  --fs-thread: calc(13.5px * var(--ui-scale));
+  --fs-msg: calc(15px * var(--ui-scale));
+  --lh-msg: calc(25px * var(--ui-scale));
+  --fs-status: calc(13.5px * var(--ui-scale));
   --age-font: var(--font-sans);
   --age-size: 12px;
   --msg-width: 700px;

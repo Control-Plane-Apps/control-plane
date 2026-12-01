@@ -12,7 +12,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { BrainIcon, ChevronDownIcon, ClockIcon, ListChecksIcon } from "lucide-react";
+import { ChevronDownIcon, ListChecksIcon } from "lucide-react";
 import {
   memo,
   useCallback,
@@ -41,7 +41,7 @@ import { useThreadActionMenu } from "~/hooks/useThreadActionMenu";
 import { readLocalApi } from "~/localApi";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { ProjectFavicon } from "../ProjectFavicon";
+import { ProjectMark } from "../ProjectMark";
 import { Button } from "../ui/button";
 import { useAssistantActions, useAssistantProjectMenu } from "../assistants/useAssistantActions";
 import {
@@ -74,6 +74,7 @@ interface ChatHeaderProps {
   onToggleStatus?: (() => void) | undefined;
   /** Workstreams waiting on the user, shown on the Status button. */
   statusNeedsCount?: number | undefined;
+  statusNeedsCountStale?: boolean | undefined;
   /** Whether the Status panel is the open surface. */
   statusOpen?: boolean | undefined;
   /** Opens the coordinator's `MEMORY.md`. */
@@ -153,6 +154,7 @@ export const ChatHeader = memo(function ChatHeader({
   showGitActions = true,
   onToggleStatus,
   statusNeedsCount = 0,
+  statusNeedsCountStale = false,
   statusOpen = false,
   onOpenMemory,
   onOpenSchedules,
@@ -370,7 +372,7 @@ export const ChatHeader = memo(function ChatHeader({
                     />
                   }
                 >
-                  <ProjectFavicon project={activeProject} className="size-5" />
+                  <ProjectMark project={activeProject} className="size-5" />
                   <span className="max-w-40 truncate">{activeProjectName}</span>
                 </TooltipTrigger>
                 <TooltipPopup side="top">{projectCrumbLabel}</TooltipPopup>
@@ -434,74 +436,21 @@ export const ChatHeader = memo(function ChatHeader({
           )}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
-      <div
-        data-chat-header-actions
-        className="flex shrink-0 items-center justify-end gap-1 [&_button]:[--control-icon-color:var(--text-3)]"
-      >
+      <div data-chat-header-actions className="flex shrink-0 items-center justify-end gap-1">
         {onToggleStatus ? (
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  type="button"
-                  aria-label={
-                    statusNeedsCount > 0 ? `Status, ${statusNeedsCount} need you` : "Status"
-                  }
-                  aria-pressed={statusOpen}
-                  className={statusOpen ? "bg-accent" : undefined}
-                  onClick={onToggleStatus}
-                />
-              }
-            >
-              <ListChecksIcon />
-            </TooltipTrigger>
-            <TooltipPopup>
-              {statusNeedsCount > 0
-                ? `${statusNeedsCount} ${statusNeedsCount === 1 ? "workstream needs" : "workstreams need"} you`
-                : "Workstream status"}
-            </TooltipPopup>
-          </Tooltip>
+          <ProjectStatusButton
+            needsCount={statusNeedsCount}
+            stale={statusNeedsCountStale}
+            open={statusOpen}
+            onToggle={onToggleStatus}
+          />
         ) : null}
-        {onOpenMemory ? (
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  type="button"
-                  aria-label="Memory"
-                  onClick={onOpenMemory}
-                />
-              }
-            >
-              <BrainIcon />
-            </TooltipTrigger>
-            <TooltipPopup>Memory</TooltipPopup>
-          </Tooltip>
-        ) : null}
-        {onOpenSchedules ? (
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  type="button"
-                  aria-label="Schedules"
-                  onClick={onOpenSchedules}
-                />
-              }
-            >
-              <ClockIcon />
-            </TooltipTrigger>
-            <TooltipPopup>Open schedules</TooltipPopup>
-          </Tooltip>
-        ) : null}
-        {activeProjectScripts || showOpenInPicker || activeProjectName ? (
-          <ChatHeaderOverflowMenu>
+        {onOpenMemory ||
+        onOpenSchedules ||
+        activeProjectScripts ||
+        showOpenInPicker ||
+        activeProjectName ? (
+          <ChatHeaderOverflowMenu onOpenMemory={onOpenMemory} onOpenSchedules={onOpenSchedules}>
             {activeProjectScripts && (
               <ProjectScriptsControl
                 variant="menu"
@@ -539,6 +488,50 @@ export const ChatHeader = memo(function ChatHeader({
     </div>
   );
 });
+
+export function ProjectStatusButton(props: {
+  needsCount: number;
+  stale: boolean;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const { needsCount, stale, open, onToggle } = props;
+  const needsLabel = `${needsCount} ${needsCount === 1 ? "workstream needs" : "workstreams need"} you`;
+  const detail = stale ? `Last known: ${needsLabel}` : needsLabel;
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            type="button"
+            aria-label={needsCount > 0 ? `Status, ${detail}` : "Status"}
+            aria-pressed={open}
+            className="workbench-header-icon"
+            onClick={onToggle}
+          />
+        }
+      >
+        <ListChecksIcon />
+        {needsCount > 0 && (
+          <span
+            aria-hidden
+            className={cn(
+              "pointer-events-none absolute -right-0.5 -top-0.5 rounded-full bg-primary text-primary-foreground",
+              stale
+                ? "size-2"
+                : "inline-flex h-4 min-w-4 items-center justify-center px-1 text-[10px] font-semibold leading-none tabular-nums",
+            )}
+          >
+            {stale ? null : needsCount}
+          </span>
+        )}
+      </TooltipTrigger>
+      <TooltipPopup>{needsCount > 0 ? detail : "Workstream status"}</TooltipPopup>
+    </Tooltip>
+  );
+}
 
 /**
  * The coordinator's crumb. A coordinator reads as its Project: one crumb whose
@@ -609,7 +602,7 @@ function CoordinatorCrumb({ project }: { project: EnvironmentProject }) {
               />
             }
           >
-            <ProjectFavicon project={project} className="size-5" />
+            <ProjectMark project={project} className="size-5" />
             <span className="flex min-w-0 items-center gap-1">
               <h2 className="min-w-0 truncate text-[15px] font-semibold">{project.title}</h2>
               <ChevronDownIcon

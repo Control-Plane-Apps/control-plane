@@ -9,6 +9,12 @@ const state = vi.hoisted(() => ({
   confirm: vi.fn(async () => true),
   remove: vi.fn(async () => true),
   flush: vi.fn(async () => {}),
+  setStatusReplyTag: vi.fn(),
+  setQuoteReply: vi.fn(),
+}));
+vi.mock("../features/threads/replyContextStore", () => ({
+  setStatusReplyTag: state.setStatusReplyTag,
+  setQuoteReply: state.setQuoteReply,
 }));
 vi.mock("./atom-registry", () => ({
   appAtomRegistry: {
@@ -75,6 +81,24 @@ beforeEach(() => {
   state.flush.mockResolvedValue(undefined);
 });
 describe("editing a pending message", () => {
+  it("restores the versioned Status bar separately from the edited message body", async () => {
+    const openedAt = "2026-11-18T08:00:00.000Z";
+    const text = `Re: Launch [status:launch@${Date.parse(openedAt)}]\n\nLooks good.`;
+    expect(await editPendingThreadMessage({ ...message, text })).toBe(true);
+    expect(state.draft.text).toBe("Existing draft\n\nLooks good.");
+    expect(state.setStatusReplyTag).toHaveBeenCalledWith(expect.any(String), {
+      title: "Launch",
+      statusId: "launch",
+      openedAt,
+    });
+  });
+  it("keeps an invalid legacy reply timestamp as editable text", async () => {
+    const text = "Re: Launch [status:launch@9999999999999999]\n\nEarlier draft";
+    expect(await editPendingThreadMessage({ ...message, text })).toBe(true);
+    expect(state.draft.text).toBe(`Existing draft\n\n${text}`);
+    expect(state.setStatusReplyTag).not.toHaveBeenCalled();
+  });
+
   it("locks delivery and persists text and attachments before removing the queued copy", async () => {
     state.confirm.mockImplementationOnce(async () => {
       expect(state.held[message.messageId]).toBe(true);

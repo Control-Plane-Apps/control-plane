@@ -1,12 +1,12 @@
 import { resolveSidebarThreadStatus } from "@t3tools/client-runtime/state/thread-status";
 import {
   PROJECT_STATUS_STALE_MS,
-  STATUS_RECOMMENDATION_BODY_PREFIX,
+  isStatusDecisionButtonBody,
   isAutoAcceptArmed,
   parseStatusReply,
   recommendedAnswerLabel,
   sortProjectStatuses,
-  statusReplyText,
+  statusDecisionButtonReplyText,
   statusStallOf,
   visibleProjectStatuses,
   type StatusAgentShell,
@@ -18,7 +18,7 @@ import {
 
 import { formatElapsedDurationLabel } from "../../timestampFormat";
 
-// Pure presentation for the coordinator's Status panel and composer strip.
+// Pure presentation for the coordinator's Status panel.
 
 export type StatusGroup = "needs-you" | "in-progress" | "queued" | "done";
 
@@ -162,37 +162,10 @@ export function formatDeadlineShort(deadline: string, nowMs: number, locale?: st
   return new Intl.DateTimeFormat(locale, { month: "short", day: "numeric" }).format(date);
 }
 
-export function isDeadlineOverdue(deadline: string | undefined, nowMs: number): boolean {
+function isDeadlineOverdue(deadline: string | undefined, nowMs: number): boolean {
   if (deadline === undefined) return false;
   const at = Date.parse(deadline);
   return Number.isFinite(at) && at <= nowMs;
-}
-
-/**
- * The composer bar's order: soonest deadline first, questions without one
- * last, otherwise as given.
- */
-export function orderByDeadline<
-  T extends { readonly decision?: { readonly deadline?: string | undefined } | undefined },
->(statuses: ReadonlyArray<T>): T[] {
-  const at = (status: T) => {
-    const ms = status.decision?.deadline === undefined ? NaN : Date.parse(status.decision.deadline);
-    return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
-  };
-  return statuses
-    .map((status, index) => ({ status, index, at: at(status) }))
-    .sort((a, b) => (a.at === b.at ? a.index - b.index : a.at < b.at ? -1 : 1))
-    .map(({ status }) => status);
-}
-
-/** A workstream title cut to fit the one-line bar; the list it opens shows the full title. */
-export function shortStatusTitle(title: string, max = 24): string {
-  const chars = Array.from(title.trim());
-  if (chars.length <= max) return chars.join("");
-  return `${chars
-    .slice(0, max - 1)
-    .join("")
-    .trimEnd()}\u2026`;
 }
 
 export type DecisionDeadlineTone = "pending" | "overdue" | "handled";
@@ -294,16 +267,13 @@ export function describeLiveAgent(
 
 export const ASK_FOR_UPDATE_PROMPT = "Any update?";
 
-export const DECLINE_RECOMMENDATION = "Decline this recommendation.";
+export const DECLINE_RECOMMENDATION = "Decline";
 
 export function declineReplyText(
   status: Pick<ProjectStatus, "id" | "title">,
   decision: Pick<ProjectStatusDecision, "openedAt">,
 ): string {
-  return statusReplyText(status.title, DECLINE_RECOMMENDATION, {
-    statusId: status.id,
-    openedAt: decision.openedAt,
-  });
+  return statusDecisionButtonReplyText(status, decision, DECLINE_RECOMMENDATION);
 }
 
 // Shared with the server, which sends the same answer from an iPhone notification.
@@ -317,30 +287,25 @@ export function recommendationKey(
   return `${status.id}@${Date.parse(decision.openedAt)}`;
 }
 
-/** The key of a one-click decision answer, or null for any other text. */
-export function recommendationKeyOfText(text: string): string | null {
-  const reply = parseStatusReply(text);
-  if (
-    reply === null ||
-    reply.statusId === undefined ||
-    reply.revision === undefined ||
-    (!reply.body.startsWith(STATUS_RECOMMENDATION_BODY_PREFIX) &&
-      reply.body !== DECLINE_RECOMMENDATION)
-  ) {
-    return null;
-  }
-  return `${reply.statusId}@${reply.revision}`;
-}
-
-/** Keys of the one-click decision answers among a thread's user messages. */
+/** Keys of versioned button replies to the current decisions among a thread's user messages. */
 export function sentRecommendationKeys(
   messages: ReadonlyArray<{ readonly role: string; readonly text: string }>,
+  statuses: ReadonlyArray<Pick<ProjectStatus, "id" | "decision">>,
 ): ReadonlySet<string> {
+  const decisions = new Map(statuses.map((status) => [status.id, status.decision]));
   const keys = new Set<string>();
   for (const message of messages) {
     if (message.role !== "user") continue;
-    const key = recommendationKeyOfText(message.text);
-    if (key !== null) keys.add(key);
+    const reply = parseStatusReply(message.text);
+    if (reply?.statusId === undefined) continue;
+    const decision = decisions.get(reply.statusId);
+    if (
+      decision &&
+      reply.revision === Date.parse(decision.openedAt) &&
+      isStatusDecisionButtonBody(reply.body, decision)
+    ) {
+      keys.add(`${reply.statusId}@${reply.revision}`);
+    }
   }
   return keys;
 }
@@ -364,8 +329,14 @@ export function isRecommendationQueued(
 ): boolean {
   const decision = status.decision;
   if (decision === undefined || decision.answeredAt !== undefined) return false;
-  const key = recommendationKey(status, decision);
-  return queue.some((message) => recommendationKeyOfText(message.prompt) === key);
+  return queue.some(({ prompt }) => {
+    const reply = parseStatusReply(prompt);
+    return (
+      reply?.statusId === status.id &&
+      reply.revision === Date.parse(decision.openedAt) &&
+      isStatusDecisionButtonBody(reply.body, decision)
+    );
+  });
 }
 
 /**

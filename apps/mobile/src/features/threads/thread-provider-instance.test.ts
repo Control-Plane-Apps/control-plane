@@ -53,7 +53,9 @@ describe("resolveThreadProviderInstance", () => {
     const serverConfigs = new Map<EnvironmentId, ServerConfig>([
       [
         environmentA,
-        makeConfig([{ instanceId: "codex", driver: "codex", accentColor: "#ff8800" }]),
+        makeConfig([
+          { instanceId: "codex", driver: "codex", displayName: "Office", accentColor: "#ff8800" },
+        ]),
       ],
       [environmentB, makeConfig([{ instanceId: "codex", driver: "codex" }])],
     ]);
@@ -61,8 +63,9 @@ describe("resolveThreadProviderInstance", () => {
     const threadA = makeThread(environmentA, "codex");
     const threadB = makeThread(environmentB, "codex");
 
-    expect(resolveThreadProviderInstance(serverConfigs, threadA)?.accentColor).toBe("#ff8800");
-    expect(resolveThreadProviderInstance(serverConfigs, threadB)?.accentColor).toBeUndefined();
+    expect(resolveThreadProviderInstance(serverConfigs, threadA)?.displayName).toBe("Office");
+    expect(resolveThreadProviderInstance(serverConfigs, threadA)?.showBadge).toBe(false);
+    expect(resolveThreadProviderInstance(serverConfigs, threadB)?.displayName).toBe("Codex");
   });
 
   it("labels a custom instance by its id so its initials differ from the default", () => {

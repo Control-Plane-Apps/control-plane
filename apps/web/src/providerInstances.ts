@@ -25,12 +25,11 @@ import {
   type ServerProviderState,
 } from "@t3tools/contracts";
 import {
-  normalizeProviderAccentColor,
   resolveProviderInstanceDisplayName,
   shouldShowInstanceBadge,
 } from "@t3tools/client-runtime/state/provider-instance-display";
 
-export { normalizeProviderAccentColor, shouldShowInstanceBadge };
+export { shouldShowInstanceBadge };
 
 /**
  * Local-only placeholder used while a draft has no provider it can safely
@@ -52,7 +51,6 @@ export interface ProviderInstanceEntry {
   readonly instanceId: ProviderInstanceId;
   readonly driverKind: ProviderDriverKind;
   readonly displayName: string;
-  readonly accentColor?: string | undefined;
   readonly continuationGroupKey?: string | undefined;
   readonly enabled: boolean;
   readonly installed: boolean;
@@ -103,7 +101,6 @@ export function deriveProviderInstanceEntries(
       instanceId,
       driverKind,
       displayName: resolveProviderInstanceDisplayName(snapshot),
-      accentColor: normalizeProviderAccentColor(snapshot.accentColor),
       continuationGroupKey: snapshot.continuation?.groupKey,
       enabled: snapshot.enabled,
       installed: snapshot.installed,
@@ -123,7 +120,7 @@ export function deriveProviderInstanceEntries(
  * Instance ids are per-environment routing keys, and `defaultInstanceIdForDriver`
  * makes the default id literally the driver slug, so every environment running
  * the same driver reports the same id. Flattening across environments would
- * clobber entries and mis-resolve accent colors; lookups must stay scoped to
+ * clobber entries and misidentify accounts; lookups must stay scoped to
  * the thread's own environment.
  */
 export function deriveProviderEntriesByEnvironment(

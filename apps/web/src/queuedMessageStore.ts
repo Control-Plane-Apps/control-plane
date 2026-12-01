@@ -26,7 +26,8 @@ export interface QueuedComposerMessage {
    * means a tool call finished after the user queued, which is the boundary
    * the message goes out on.
    */
-  queuedAfterToolActivityId: string | null;
+  // Omitted when queued outside the thread: no observed tool boundary yet, so wait for idle.
+  queuedAfterToolActivityId?: string | null;
   /**
    * Set when the message was created by Stop or a failed restore, not by the
    * user pressing send. It waits for Send now instead of leaving on its own.
@@ -193,7 +194,10 @@ export function isQueuedMessageDue(input: {
   if (input.message.holdUntilUserAction) return false;
   if (input.phase === "connecting") return false;
   if (input.phase !== "running") return true;
-  return input.latestToolActivityId !== input.message.queuedAfterToolActivityId;
+  return (
+    input.message.queuedAfterToolActivityId !== undefined &&
+    input.latestToolActivityId !== input.message.queuedAfterToolActivityId
+  );
 }
 
 export function useQueuedMessages(threadKey: string): QueuedComposerMessage[] {

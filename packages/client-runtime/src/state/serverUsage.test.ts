@@ -221,7 +221,7 @@ it.effect("refreshes cached usage windows only when override prices change", () 
       yield* harness.updateSettings({
         ...DEFAULT_SERVER_SETTINGS,
         usagePriceOverrides: prices,
-        defaultTheme: "custom-theme",
+        defaultAutoPull: true,
       });
       yield* harness.updateSettings(DEFAULT_SERVER_SETTINGS);
       yield* waitForCost(harness.registry, current, 0);

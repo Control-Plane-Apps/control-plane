@@ -225,6 +225,7 @@ export function useAssistantChatChrome(input: {
     overview: (
       <AssistantOverview
         assistant={project}
+        composerThreadId={threadId}
         needsYou={needsYou}
         needsYouStatus={needsYouState}
         asks={asks}

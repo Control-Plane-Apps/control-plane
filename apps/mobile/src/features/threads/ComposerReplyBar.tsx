@@ -1,0 +1,110 @@
+import { useIsFocused } from "@react-navigation/native";
+import {
+  composerReplyLabel,
+  statusReplyDisplayTitle,
+  type ProjectStatus,
+  type EnvironmentId,
+} from "@t3tools/contracts";
+import { createContext, use, useCallback, useMemo, type ReactNode } from "react";
+import { Pressable, View } from "react-native";
+import { AppText as Text } from "../../components/AppText";
+import { SymbolView } from "../../components/AppSymbol";
+import { useThreadShells } from "../../state/entities";
+import { useHardwareKeyboardCommand } from "../keyboard/hardwareKeyboardCommands";
+import { clearReplyContext, type ReplyContext } from "./replyContextStore";
+
+type StatusSource = { readonly title: string; readonly statusId?: string };
+
+const ReplyTitleContext = createContext<(status?: StatusSource | null) => string>(
+  (status) => status?.title ?? "",
+);
+
+export function ReplyTitleProvider(props: {
+  readonly environmentId: EnvironmentId;
+  readonly threadTitle: string;
+  readonly statuses?: readonly ProjectStatus[];
+  readonly children: ReactNode;
+}) {
+  const threads = useThreadShells();
+  const resolveTitle = useMemo(() => {
+    const titles = new Map(
+      threads.filter((t) => t.environmentId === props.environmentId).map((t) => [t.id, t.title]),
+    );
+    const statuses = new Map(props.statuses?.map((s) => [s.id, s]));
+    return (source?: StatusSource | null) =>
+      source
+        ? statusReplyDisplayTitle(
+            source.title,
+            source.statusId ? statuses.get(source.statusId) : undefined,
+            (id) => titles.get(id) ?? null,
+          )
+        : props.threadTitle;
+  }, [props.environmentId, props.statuses, props.threadTitle, threads]);
+  return (
+    <ReplyTitleContext.Provider value={resolveTitle}>{props.children}</ReplyTitleContext.Provider>
+  );
+}
+
+export function useReplyTitle(status?: StatusSource | null) {
+  return use(ReplyTitleContext)(status);
+}
+
+const NO_COMMANDS = [] as const;
+
+export function ComposerReplyBar(props: {
+  threadKey: string;
+  reply: ReplyContext;
+  empty: boolean;
+}) {
+  const { threadKey, reply, empty } = props;
+  const focused = useIsFocused();
+  const clear = useCallback(() => clearReplyContext(threadKey), [threadKey]);
+  useHardwareKeyboardCommand(focused && empty ? "paletteDismiss" : NO_COMMANDS, clear);
+  const title = useReplyTitle(reply.kind === "status" ? reply.tag : null);
+  const label = composerReplyLabel(
+    title,
+    reply.kind === "status" ? "Coordinator" : reply.quote.displayLabel,
+  );
+  return <ReplyBar label={label} onClear={clear} empty={empty} />;
+}
+
+export function ReplyBar({
+  label,
+  onClear,
+  empty,
+}: {
+  label: string;
+  onClear: () => void;
+  empty: boolean;
+}) {
+  return (
+    <View
+      className="h-11 flex-row items-center gap-2 border-b border-border bg-secondary pl-3"
+      onAccessibilityEscape={empty ? onClear : undefined}
+    >
+      <SymbolView
+        name="arrowshape.turn.up.left"
+        size={14}
+        tintColorClassName="accent-icon-muted"
+        type="monochrome"
+      />
+      <Text className="min-w-0 flex-1 text-[13px] text-foreground-muted" numberOfLines={1}>
+        Replying to <Text className="font-t3-medium text-foreground">{label}</Text>
+      </Text>
+      <Pressable
+        testID="clear-composer-reply"
+        accessibilityRole="button"
+        accessibilityLabel="Clear reply"
+        className="size-11 items-center justify-center"
+        onPress={onClear}
+      >
+        <SymbolView
+          name="xmark"
+          size={13}
+          tintColorClassName="accent-icon-muted"
+          type="monochrome"
+        />
+      </Pressable>
+    </View>
+  );
+}

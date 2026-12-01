@@ -29,6 +29,7 @@ import {
   type PushDeviceRegistration,
   type ThreadId,
   recommendationReplyText,
+  recommendedAnswerLabel,
   statusAnswerMessageId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -319,7 +320,7 @@ export const make = Effect.gen(function* () {
             statusId: status.id,
             statusTitle: status.title,
             question: decision.question,
-            answerLabel: decision.answer ?? "Go with recommendation",
+            answerLabel: recommendedAnswerLabel(decision),
             openedAt: decision.openedAt,
           },
           token === null ? null : { url: pushActionUrl(device.serverUrl), token },

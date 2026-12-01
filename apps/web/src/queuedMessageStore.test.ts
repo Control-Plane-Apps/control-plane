@@ -128,6 +128,15 @@ describe("queued message dispatch timing", () => {
     );
   });
 
+  it("waits for idle when the sender has not seen the coordinator's current tool boundary", () => {
+    expect(
+      isQueuedMessageDue({ message: {}, phase: "running", latestToolActivityId: "previous" }),
+    ).toBe(false);
+    expect(
+      isQueuedMessageDue({ message: {}, phase: "ready", latestToolActivityId: "previous" }),
+    ).toBe(true);
+  });
+
   it("never auto-sends a message held for user action", () => {
     const message = { queuedAfterToolActivityId: null, holdUntilUserAction: true };
     expect(isQueuedMessageDue({ message, phase: "ready", latestToolActivityId: "a4" })).toBe(false);

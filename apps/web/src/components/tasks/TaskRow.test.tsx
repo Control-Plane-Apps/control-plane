@@ -2,9 +2,31 @@ import { act, type ComponentProps, type ReactElement, type ReactNode } from "rea
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-const state = vi.hoisted(() => ({ mobile: false }));
+const state = vi.hoisted(() => ({ mobile: false, navigate: vi.fn() }));
 vi.mock("../../hooks/useMediaQuery", () => ({ useIsMobile: () => state.mobile }));
-vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
+vi.mock("@tanstack/react-router", () => ({
+  useNavigate: () => state.navigate,
+  Link: (props: { className: string; children: ReactNode }) => (
+    <a className={props.className}>{props.children}</a>
+  ),
+}));
+const cardFixture = vi.hoisted(() => ({
+  task: {
+    id: "weekly-review",
+    status: "todo",
+    title: "Review the weekly release checklist with each project coordinator",
+    recurrence: { frequency: "weekly", interval: 1 },
+    home: { kind: "date", date: "2026-11-15" },
+  },
+  setCompleted: vi.fn(),
+}));
+vi.mock("../../state/tasks", () => ({
+  useTaskToday: () => "2026-11-16",
+  useTasks: () => ({ environmentId: "env", tasks: [cardFixture.task] }),
+}));
+vi.mock("./useTaskActions", () => ({
+  useTaskActions: () => ({ setCompleted: cardFixture.setCompleted }),
+}));
 vi.mock("@dnd-kit/sortable", () => ({
   useSortable: () => ({ setNodeRef: vi.fn(), setActivatorNodeRef: vi.fn() }),
 }));
@@ -15,9 +37,9 @@ vi.mock("./TaskMenus", () => ({
   TaskRepeatMenu: () => null,
 }));
 vi.mock("../ui/menu", () => ({
-  Menu: () => null,
+  Menu: (props: { children: ReactNode }) => props.children,
   MenuItem: () => null,
-  MenuPopup: () => null,
+  MenuPopup: (props: { children: ReactNode }) => props.children,
   MenuSeparator: () => null,
   MenuTrigger: () => null,
 }));
@@ -26,8 +48,13 @@ vi.mock("../ui/tooltip", () => ({
   TooltipTrigger: (props: { render: ReactElement }) => props.render,
   TooltipPopup: () => null,
 }));
-const { TaskRow } = await import("./TaskRow");
+const { TaskRow, CHECK_OFF_DELAY_MS } = await import("./TaskRow");
+const { AssistantTodayTasks } = await import("../assistant/AssistantTodayTasks");
+const { AssistantMark } = await import("../assistant/AssistantMark");
+const { Link } = await import("@tanstack/react-router");
+const { TaskMoveMenu, TaskRepeatMenu } = await import("./TaskMenus");
 const { TooltipPopup, TooltipTrigger } = await import("../ui/tooltip");
+const { MenuItem, MenuTrigger } = await import("../ui/menu");
 type Props = ComponentProps<typeof TaskRow>;
 const listeners = new Map<string, (event: unknown) => void>();
 class Target {
@@ -48,7 +75,7 @@ const ASSISTANT_PROJECT = {
 };
 async function mount(
   expanded = false,
-  extra: { projects?: unknown[]; task?: object; selected?: boolean } = {},
+  extra: { projects?: unknown[]; task?: object; state?: object; selected?: boolean } = {},
 ) {
   vi.stubGlobal("Element", Target);
   vi.stubGlobal("document", {
@@ -59,6 +86,7 @@ async function mount(
   const onSelectClick = vi.fn();
   const onToggleExpanded = vi.fn();
   const patch = vi.fn();
+  const handOff = vi.fn().mockResolvedValue(true);
   const onHandToAssistant = vi.fn();
   const props = {
     task: {
@@ -68,15 +96,16 @@ async function mount(
       home: { kind: "backlog", horizon: null },
       ...extra.task,
     },
-    state: { kind: "none" },
+    state: extra.state ?? { kind: "none" },
     expanded,
     selected: extra.selected,
     onSelectClick,
     onToggleExpanded,
     context: {
+      environmentId: "env",
       today: "2026-11-16",
       projects: extra.projects ?? [],
-      actions: { patch },
+      actions: { patch, handOff },
       onHandToAssistant,
     },
   } as unknown as Props;
@@ -85,7 +114,14 @@ async function mount(
       createNodeMock: () => ({ contains: (target: Target) => target.inside }),
     });
   });
-  return { root: renderer!.root, onSelectClick, onToggleExpanded, patch, onHandToAssistant };
+  return {
+    root: renderer!.root,
+    onSelectClick,
+    onToggleExpanded,
+    patch,
+    handOff,
+    onHandToAssistant,
+  };
 }
 afterEach(async () => {
   await act(async () => renderer?.unmount());
@@ -108,6 +144,67 @@ describe("TaskRow desktop interactions", () => {
     expect(root.findByType(TooltipTrigger).parent!.parent!.props.className).toContain("flex-wrap");
     expect(button.props["data-task-title"]).toBe(true);
   });
+  it("keeps overdue recurrence out of the Assistant summary and checks off through the shared delay", async () => {
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        renderer = create(<AssistantTodayTasks onOpenTasks={vi.fn()} />);
+      });
+      const root = renderer!.root;
+      const link = root.findByType(Link);
+      expect(link.props.search).toEqual({ expand: cardFixture.task.id });
+      expect(link.props.className).toContain("truncate");
+      expect(root.findByType(TooltipPopup).props.children).toBe(cardFixture.task.title);
+      const markup = JSON.stringify(renderer!.toJSON());
+      expect(markup).not.toMatch(/Weekly|Yesterday/);
+      await act(async () =>
+        root.findByProps({ role: "checkbox" }).props.onClick({ stopPropagation: vi.fn() }),
+      );
+      expect(root.findByProps({ role: "checkbox" }).props["aria-checked"]).toBe(true);
+      expect(cardFixture.setCompleted).not.toHaveBeenCalled();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CHECK_OFF_DELAY_MS);
+      });
+      expect(cardFixture.setCompleted).toHaveBeenCalledExactlyOnceWith(cardFixture.task, true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the due date and recurrence of the same task in its expanded details", async () => {
+    const { root } = await mount(true, { task: cardFixture.task });
+    expect(root.findByType(TaskMoveMenu).props.children).toContain("Yesterday");
+    expect(root.findByType(TaskRepeatMenu).props.children).toContain("Weekly");
+  });
+
+  it.each([
+    { handoff: { threadId: "assigned" }, linked: "assigned", removeLink: true },
+    {
+      handoff: { threadId: "assigned", machine: { id: "remote" } },
+      linked: "assigned",
+      removeLink: false,
+    },
+    { handoff: undefined, linked: "context-only", removeLink: true },
+  ])(
+    "can unlink threads from the expanded task menu, preserving independent links: %o",
+    async ({ handoff, linked, removeLink }) => {
+      const links = { projectId: "project", statusId: "workstream", threadId: linked };
+      const { root, patch, handOff } = await mount(true, { task: { handoff, links } });
+      const unlink = root
+        .findAllByType(MenuItem)
+        .find((item) => item.props.children === "Unlink agent thread");
+      expect(unlink).toBeDefined();
+      await act(async () => unlink!.props.onClick());
+      expect(handOff).toHaveBeenCalledTimes(handoff ? 1 : 0);
+      if (removeLink) {
+        expect(patch).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
+          links: { projectId: "project", statusId: "workstream" },
+        });
+      } else {
+        expect(patch).not.toHaveBeenCalled();
+      }
+    },
+  );
   it("pads a neutral selected surface inside the row", async () => {
     const { root } = await mount(false, { selected: true });
     const row = root.findByType("li");
@@ -171,12 +268,47 @@ describe("TaskRow desktop interactions", () => {
     expect(patch).not.toHaveBeenCalled();
     expect(input.props.value).toBe("Synthetic task");
   });
+  it("shows a blank Project for legacy Assistant context while retaining both destinations", async () => {
+    const status = {
+      id: "check",
+      state: "working",
+      title: "Release review",
+      decision: { question: "Ready?" },
+    };
+    const { root } = await mount(true, {
+      projects: [
+        { ...ASSISTANT_PROJECT, assistant: { ...ASSISTANT_PROJECT.assistant, statuses: [status] } },
+      ],
+      task: {
+        links: { projectId: ASSISTANT_PROJECT.id, statusId: status.id },
+        handoff: { threadId: "peer-review", kind: "agent", machine: { id: "remote" } },
+      },
+      state: { kind: "needs-you", status },
+    });
+    const menus = root.findAllByType(MenuTrigger);
+    expect(menus.find((menu) => menu.props["aria-label"] === "Project")?.props.children).toContain(
+      "Project",
+    );
+    expect(
+      menus.find((menu) => menu.props["aria-label"] === "Link to a workstream")?.props.children,
+    ).toContain("Release review");
+    const buttons = root.findAllByType("button");
+    buttons.find((button) => button.children.includes("Answer"))!.props.onClick();
+    expect(state.navigate).toHaveBeenLastCalledWith(
+      expect.objectContaining({ params: { environmentId: "env", threadId: "assistant-today" } }),
+    );
+    buttons.find((button) => button.children.includes("Open thread"))!.props.onClick();
+    expect(state.navigate).toHaveBeenLastCalledWith(
+      expect.objectContaining({ params: { environmentId: "remote", threadId: "peer-review" } }),
+    );
+  });
   it("offers one plain Hand to Assistant chip that sends the task, with no agent menu", async () => {
     const { root, onHandToAssistant } = await mount(true, { projects: [ASSISTANT_PROJECT] });
     const buttons = root.findAll(
-      (node) => node.type === "button" && node.props.children === "Hand to Assistant",
+      (node) => node.type === "button" && node.children.includes("Hand to Assistant"),
     );
     expect(buttons).toHaveLength(1);
+    expect(buttons[0]!.findAllByType(AssistantMark)).toHaveLength(1);
     const text = JSON.stringify(renderer!.toJSON());
     expect(text).not.toContain("Hand to agent");
     expect(text).not.toContain("coordinator");
@@ -188,10 +320,13 @@ describe("TaskRow desktop interactions", () => {
       projects: [ASSISTANT_PROJECT],
       task: { handoff: { kind: "coordinator", threadId: "assistant-today", at: "x" } },
     });
-    expect(JSON.stringify(renderer!.toJSON())).toContain("Handed to Assistant");
+    const receipt = handed.root.find(
+      (node) => node.type === "span" && node.children.includes("Handed to Assistant"),
+    );
+    expect(receipt.findAllByType(AssistantMark)).toHaveLength(1);
     expect(
       handed.root.findAll(
-        (node) => node.type === "button" && node.props.children === "Hand to Assistant",
+        (node) => node.type === "button" && node.children.includes("Hand to Assistant"),
       ),
     ).toHaveLength(0);
     await act(async () => renderer?.unmount());

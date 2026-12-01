@@ -124,6 +124,7 @@ export const COMPOSER_EXPANDED_CHROME = 156;
 
 export interface ThreadComposerProps {
   readonly approvalPanel?: ReactNode;
+  readonly replyBar?: ReactNode;
   readonly draftMessage: string;
   readonly draftAttachments: ReadonlyArray<DraftComposerAttachment>;
   readonly placeholder: string;
@@ -694,7 +695,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                   minHeight: phoneComposer ? 88 : 140,
                   overflow: "hidden" as const,
                   paddingBottom: phoneComposer ? 2 : 6,
-                  paddingTop: props.approvalPanel ? 0 : phoneComposer ? 10 : 14,
+                  paddingTop: props.approvalPanel || props.replyBar ? 0 : phoneComposer ? 10 : 14,
                 }
               : {
                   // Keep the numeric radius close to the expanded card so the
@@ -705,6 +706,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 }
           }
         >
+          {props.replyBar}
           {props.approvalPanel}
           <ComposerDictationDraftContent
             className={showsToolbarLayout ? undefined : "flex-row items-center"}

@@ -199,9 +199,25 @@ export function assistantThreadRole(
   return assistant.coordinatorThreadId === threadId ? "coordinator" : "agent";
 }
 
+export interface ProjectSource {
+  readonly title: string;
+  readonly assistant?:
+    | Partial<Pick<ProjectAssistant, "scope" | "coordinatorThreadId">>
+    | null
+    | undefined;
+}
+
 /** The cross-Project Assistant's Project, which clients list above every other Project. */
-export function isGlobalAssistant(project: AssistantProjectLike | null | undefined): boolean {
+export function isGlobalAssistant(
+  project: Pick<ProjectSource, "assistant"> | null | undefined,
+): boolean {
   return project?.assistant?.scope === "global";
+}
+
+/** Display name of a Project acting as a source, optionally through its coordinator. */
+export function projectSourceLabel(project: ProjectSource, role?: "coordinator"): string {
+  if (isGlobalAssistant(project)) return "Assistant";
+  return role === "coordinator" ? `${project.title} coordinator` : project.title;
 }
 
 /** The live Assistant Project among `projects`, if there is one. */

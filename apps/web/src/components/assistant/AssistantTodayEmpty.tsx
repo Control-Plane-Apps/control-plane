@@ -81,9 +81,7 @@ export function AssistantTodayEmpty(props: AssistantTodayEmptyProps) {
             {props.items.map((item) => (
               <li key={item.key} className="flex items-start gap-2.5">
                 <ProjectMark
-                  projectName={item.projectTitle}
-                  projectId={item.projectId}
-                  mark={item.mark}
+                  project={{ id: item.projectId, title: item.projectTitle, mark: item.mark }}
                 />
                 <span className="min-w-0 break-words">
                   <button

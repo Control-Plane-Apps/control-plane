@@ -207,14 +207,14 @@ import {
   type QuoteReplyAuthor,
 } from "./quoteReply.logic";
 import {
-  QuoteReplyBlock,
+  SentReplyLine,
   QuoteReplyFeedContext,
   QuoteReplyHighlightContext,
   QuoteReplySwipeRow,
   showMessageActions,
   type QuoteReplyFeedActions,
 } from "./QuoteReplyFeed";
-import { setQuoteReply } from "./quoteReplyStore";
+import { setQuoteReply } from "./replyContextStore";
 import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
 import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
 import {
@@ -322,7 +322,10 @@ export interface ThreadFeedProps {
    */
   readonly listHeader?: ReactNode;
   /** Extra content drawn under an entry (the Assistant's ask cards). */
-  readonly renderEntryAccessory?: (entry: { readonly id: string }) => ReactNode;
+  readonly renderEntryAccessory?: (
+    entry: { readonly id: string },
+    renderMarkdown: (markdown: string) => ReactNode,
+  ) => ReactNode;
   /** Rendered after the last row, inside the scroll content. */
   readonly footer?: ReactElement | null;
 }
@@ -1729,6 +1732,9 @@ function renderFeedEntry(
       !message.streaming;
 
     if (isUser) {
+      const status = parseStatusReply(renderedText);
+      const quote = parseQuoteReply(status?.body ?? renderedText);
+      const body = quote?.body ?? status?.body ?? renderedText;
       const referenceIds = new Set(
         collectComposerContextReferences(message.text).map((reference) => reference.contextId),
       );
@@ -1755,7 +1761,7 @@ function renderFeedEntry(
         ),
       ]);
       const hasVisibleText =
-        replaceComposerContextReferences(message.text, (reference) => {
+        replaceComposerContextReferences(body, (reference) => {
           const record = message.context?.records.find(
             (candidate) => candidate.contextId === reference.contextId,
           );
@@ -1795,6 +1801,7 @@ function renderFeedEntry(
                 iconColor={iconSubtleColor}
               />
             ) : null}
+            {status || quote ? <SentReplyLine status={status} quote={quote} /> : null}
             {hasImages ? (
               <View
                 className="mb-1.5 flex-row flex-wrap justify-end gap-2"
@@ -1885,7 +1892,7 @@ function renderFeedEntry(
                     value={props.userBubbleMaxWidth - USER_BUBBLE_HORIZONTAL_PADDING * 2}
                   >
                     <UserMessageContent
-                      text={renderedText}
+                      text={body}
                       environmentId={props.environmentId}
                       context={message.context}
                       hiddenImageAttachmentIds={imageIdsAbove}
@@ -2046,28 +2053,19 @@ function UserMessageContent(props: UserMessageContentProps) {
   const [selected, setSelected] = useState<{ contextId: string; label: string } | null>(null);
   const navigation = useNavigation();
   const { selectedThread } = useThreadSelection();
-  // A reply sent from Status carries a "Re: <workstream> [status:...]" line;
-  // show it as a quiet Re: label, like the composer chip, not raw text.
-  const statusReply = parseStatusReply(props.text);
-  // A quote-reply header ("> Replying to ... [reply:id]") shows as a compact
-  // quote block above the text; the Status header, when both are set, wraps it.
-  const quoteReply = parseQuoteReply(statusReply?.body ?? props.text);
-  const text = replaceComposerContextReferences(
-    quoteReply?.body ?? statusReply?.body ?? props.text,
-    (ref) => {
-      const record = props.context?.records.find(
-        (candidate) => candidate.contextId === ref.contextId,
-      );
-      if (
-        record?.kind === "image" &&
-        "attachmentId" in record &&
-        props.hiddenImageAttachmentIds?.has(record.attachmentId)
-      ) {
-        return "";
-      }
-      return `[${ref.label}${record ? "" : " (unavailable)"}](t3-context://v1/${ref.kind}/${ref.contextId})`;
-    },
-  );
+  const text = replaceComposerContextReferences(props.text, (ref) => {
+    const record = props.context?.records.find(
+      (candidate) => candidate.contextId === ref.contextId,
+    );
+    if (
+      record?.kind === "image" &&
+      "attachmentId" in record &&
+      props.hiddenImageAttachmentIds?.has(record.attachmentId)
+    ) {
+      return "";
+    }
+    return `[${ref.label}${record ? "" : " (unavailable)"}](t3-context://v1/${ref.kind}/${ref.contextId})`;
+  });
   const onLinkPress = (href: string) => {
     const reference = parseComposerContextHref(href);
     if (!reference) return props.linkHandlers.onLinkPress?.(href);
@@ -2095,16 +2093,6 @@ function UserMessageContent(props: UserMessageContentProps) {
   };
   return (
     <>
-      {statusReply !== null ? (
-        <Text
-          className="pb-1 text-[13px] text-user-bubble-foreground-muted"
-          numberOfLines={1}
-          accessibilityLabel={`Reply to ${statusReply.title}`}
-        >
-          Re: <Text className="font-t3-bold text-user-bubble-foreground">{statusReply.title}</Text>
-        </Text>
-      ) : null}
-      {quoteReply !== null ? <QuoteReplyBlock quote={quoteReply} /> : null}
       <LegacyUserMessageContent
         {...props}
         text={text}
@@ -3172,6 +3160,26 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       ),
     [props.proposedPlans],
   );
+  const renderCardMarkdown = useCallback(
+    (markdown: string) => (
+      <MarkdownImageAvailableWidthContext value={Math.max(0, markdownContentWidth - 32)}>
+        <AssistantMarkdownContent
+          markdown={markdown}
+          markdownStyles={markdownStyles.assistant}
+          linkHandlers={markdownLinkHandlers}
+          renderImage={renderMarkdownImage}
+          skills={props.skills}
+        />
+      </MarkdownImageAvailableWidthContext>
+    ),
+    [
+      markdownContentWidth,
+      markdownStyles.assistant,
+      markdownLinkHandlers,
+      renderMarkdownImage,
+      props.skills,
+    ],
+  );
   const renderResults = useCallback(
     (anchor: string | null) =>
       resultsByAnchor.get(anchor)?.map((result) =>
@@ -3192,15 +3200,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             environmentId={props.environmentId}
             threadId={props.threadId}
           >
-            <MarkdownImageAvailableWidthContext value={Math.max(0, markdownContentWidth - 32)}>
-              <AssistantMarkdownContent
-                markdown={result.plan.planMarkdown}
-                markdownStyles={markdownStyles.assistant}
-                linkHandlers={markdownLinkHandlers}
-                renderImage={renderMarkdownImage}
-                skills={props.skills}
-              />
-            </MarkdownImageAvailableWidthContext>
+            {renderCardMarkdown(result.plan.planMarkdown)}
           </PlanCard>
         ),
       ),
@@ -3211,11 +3211,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       props.threadId,
       props.planActionsDisabled,
       props.planSettings,
-      props.skills,
-      markdownContentWidth,
-      markdownStyles.assistant,
-      markdownLinkHandlers,
-      renderMarkdownImage,
+      renderCardMarkdown,
     ],
   );
 
@@ -3265,7 +3261,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             assistantTimeline: props.assistantTimeline ?? null,
           })}
           {renderResults(info.item.id)}
-          {props.renderEntryAccessory?.(info.item) ?? null}
+          {props.renderEntryAccessory?.(info.item, renderCardMarkdown) ?? null}
           {props.worktreeSetup && info.index === setupAnchorIndex ? (
             <WorktreeSetupCard key={props.threadId} {...props.worktreeSetup} />
           ) : props.setupWorkingStartedAt && info.index === setupAnchorIndex ? (
@@ -3313,6 +3309,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       props.skills,
       props.assistantTimeline,
       props.renderEntryAccessory,
+      renderCardMarkdown,
       renderResults,
       renderMarkdownImage,
       renderViewedImage,

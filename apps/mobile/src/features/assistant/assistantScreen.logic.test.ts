@@ -1,5 +1,5 @@
 import type { AssistantAskCard } from "@t3tools/client-runtime/state/assistant-home";
-import { EnvironmentId, parseStatusReply } from "@t3tools/contracts";
+import { EnvironmentId, statusDecisionButtonReplyText } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -9,8 +9,6 @@ import {
   needsYouKey,
   isAssistantPending,
   pickAssistantEnvironment,
-  recommendationReplyText,
-  statusReplyDraft,
   withoutAnsweredMessages,
   withoutAskActivities,
 } from "./assistantScreen.logic";
@@ -28,23 +26,20 @@ describe("needsYouAnswerLabel", () => {
   });
 });
 
-describe("recommendationReplyText", () => {
-  it("sends the web's tagged Re: header with the recommendation", () => {
-    const text = recommendationReplyText(status, decision);
-    expect(text).toBe(
-      `Re: Payments retry [status:payments-retry@${Date.parse(decision.openedAt)}]\n\nGo with your recommendation: Retry declined cards 3 times over 5 days.`,
-    );
-    expect(parseStatusReply(text)).toMatchObject({
-      title: "Payments retry",
-      statusId: "payments-retry",
-      revision: Date.parse(decision.openedAt),
-    });
-  });
-
-  it("starts a Reply draft with the same header and no body", () => {
-    const draft = statusReplyDraft(status, decision);
-    expect(parseStatusReply(draft)).toMatchObject({ statusId: "payments-retry", body: "" });
-  });
+describe("Needs You reply text", () => {
+  it.each([
+    ["Browser paired", "Browser paired"],
+    [undefined, "Go with recommendation"],
+  ] as const)(
+    "sends exactly the displayed answer with its versioned header",
+    (answer, expected) => {
+      const choice = { ...decision, answer };
+      const label = needsYouAnswerLabel(choice);
+      expect(statusDecisionButtonReplyText(status, choice, label)).toBe(
+        `Re: Payments retry [status:payments-retry@${Date.parse(choice.openedAt)}]\n\n${expected}`,
+      );
+    },
+  );
 
   it("keys one version of one question", () => {
     expect(needsYouKey(status, decision)).toBe(`payments-retry@${Date.parse(decision.openedAt)}`);

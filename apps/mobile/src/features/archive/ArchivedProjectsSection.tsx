@@ -74,6 +74,7 @@ function ArchivedProjectItem(props: {
           environmentId={row.project.environmentId}
           faviconPath={row.project.faviconPath}
           projectId={row.project.id}
+          assistant={row.project.assistant}
           mark={row.project.mark}
           projectIcon={row.project.projectIcon}
           projectTitle={row.project.title}

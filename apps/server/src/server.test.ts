@@ -117,7 +117,6 @@ import {
 } from "./ws.ts";
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as GitManager from "./git/GitManager.ts";
-import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
@@ -526,7 +525,6 @@ const buildAppUnderTest = (options?: {
   config?: Partial<ServerConfig.ServerConfig["Service"]>;
   layers?: {
     keybindings?: Partial<Keybindings.Keybindings["Service"]>;
-    environmentTheme?: Partial<EnvironmentTheme.EnvironmentThemeService["Service"]>;
     providerRegistry?: Partial<ProviderRegistry.ProviderRegistry["Service"]>;
     modelManifest?: Partial<ModelManifest.ModelManifest["Service"]>;
     usageLimitSources?: Partial<UsageLimitSources.UsageLimitSources["Service"]>;
@@ -787,11 +785,6 @@ const buildAppUnderTest = (options?: {
             }),
             streamChanges: Stream.empty,
             ...options?.layers?.keybindings,
-          }),
-          Layer.mock(EnvironmentTheme.EnvironmentThemeService)({
-            current: Effect.succeed([]),
-            streamChanges: Stream.empty,
-            ...options?.layers?.environmentTheme,
           }),
           Layer.mock(UsageLimitSources.UsageLimitSources)({
             current: Effect.succeed([]),
@@ -6580,81 +6573,21 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
-  // An already-shipped client decodes this stream against an event union
-  // without environmentThemesUpdated, so an ungated emit would kill its whole
-  // config subscription. Opting in is the only way to receive them.
-  it.effect("subscribeServerConfig sends published themes to an opt-in subscriber", () =>
+  it.effect("accepts the legacy themes opt-in with a standard server snapshot", () =>
     Effect.gen(function* () {
-      const themes = [
-        {
-          id: "nightfall",
-          name: "Nightfall",
-          appearance: "dark" as const,
-          canvas: "#1a1b26",
-          accent: "#7aa2f7",
-        },
-      ] as const;
-
-      yield* buildAppUnderTest({
-        layers: {
-          environmentTheme: {
-            current: Effect.succeed(themes),
-            streamChanges: Stream.succeed(themes),
-          },
-        },
-      });
-
+      yield* buildAppUnderTest();
       const wsUrl = yield* getWsServerUrl("/ws");
-      const events = yield* Effect.scoped(
+      const snapshot = yield* Effect.scoped(
         withWsRpcClient(wsUrl, (client) =>
           client[WS_METHODS.subscribeServerConfig]({ environmentThemes: true }).pipe(
-            Stream.take(2),
-            Stream.runCollect,
+            Stream.runHead,
           ),
         ),
       );
-
-      const [first, second] = Array.from(events);
-      assert.equal(first?.type, "snapshot");
-      // Not in the snapshot as well, or every opt-in client receives the same
-      // array twice on every connect.
-      if (first?.type === "snapshot") assert.equal(first.config.environmentThemes, undefined);
-      assert.equal(second?.type, "environmentThemesUpdated");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
-  );
-
-  it.effect("subscribeServerConfig withholds published themes from other subscribers", () =>
-    Effect.gen(function* () {
-      const themes = [
-        {
-          id: "nightfall",
-          name: "Nightfall",
-          appearance: "dark" as const,
-          canvas: "#1a1b26",
-          accent: "#7aa2f7",
-        },
-      ] as const;
-
-      yield* buildAppUnderTest({
-        layers: {
-          environmentTheme: {
-            current: Effect.succeed(themes),
-            streamChanges: Stream.succeed(themes),
-          },
-          providerRegistry: { streamChanges: Stream.empty },
-        },
-      });
-
-      const wsUrl = yield* getWsServerUrl("/ws");
-      const events = yield* Effect.scoped(
-        withWsRpcClient(wsUrl, (client) =>
-          client[WS_METHODS.subscribeServerConfig]({}).pipe(Stream.take(1), Stream.runCollect),
-        ),
-      );
-
-      const first = Array.from(events)[0];
-      assert.equal(first?.type, "snapshot");
-      if (first?.type === "snapshot") assert.equal(first.config.environmentThemes, undefined);
+      assertTrue(Option.isSome(snapshot));
+      assertTrue(snapshot.value.type === "snapshot");
+      assert.equal(snapshot.value.config.environment.capabilities.environmentThemes, undefined);
+      assert.equal(snapshot.value.config.environmentThemes, undefined);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

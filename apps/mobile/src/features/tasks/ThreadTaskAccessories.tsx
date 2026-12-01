@@ -4,14 +4,12 @@ import {
   formatTaskTime,
   taskForThread,
 } from "@t3tools/client-runtime/state/projects";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts";
 import { Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
-import { scopedThreadKey } from "../../lib/scopedEntities";
-import { clearStatusReplyTag, useStatusReplyTag } from "../status/statusReplyStore";
-import { symbol, useTaskPalette } from "./taskUi";
+import { symbol } from "./taskUi";
 import { useMobileTaskStore, useTaskToday } from "./useMobileTasks";
 
 // Fork-owned. What a thread shows about personal tasks under its feed: the
@@ -53,59 +51,6 @@ export function ThreadTasksFooter(props: { readonly threadId: ThreadId }) {
         </Text>
         <Text className="ml-auto text-[13px] text-foreground-muted">Open in Tasks</Text>
       </Pressable>
-    </View>
-  );
-}
-
-/** "Re: Payments retry ×" above the coordinator's composer. */
-export function StatusReplyChip(props: {
-  readonly environmentId: EnvironmentId;
-  readonly threadId: ThreadId;
-}) {
-  const palette = useTaskPalette();
-  const threadKey = scopedThreadKey(props.environmentId, props.threadId);
-  const tag = useStatusReplyTag(threadKey);
-  if (tag === null) return null;
-  return (
-    <View className="flex-row px-4 pb-2">
-      <View
-        accessibilityLabel={`Replying to ${tag.title}`}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          paddingLeft: 14,
-          height: 36,
-          borderRadius: 18,
-          backgroundColor: palette.warningSurface,
-          borderWidth: 1,
-          borderColor: palette.warningBorder,
-          maxWidth: "100%",
-        }}
-      >
-        <Text
-          className="shrink text-[14px] font-t3-medium"
-          style={{ color: palette.warningText }}
-          numberOfLines={1}
-        >
-          Re: {tag.title}
-        </Text>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`Stop replying to ${tag.title}`}
-          onPress={() => clearStatusReplyTag(threadKey)}
-          hitSlop={6}
-          className="h-9 w-9 items-center justify-center"
-        >
-          <SymbolView
-            name={symbol("xmark", "close")}
-            size={11}
-            tintColor={palette.warningText}
-            type="monochrome"
-            weight="semibold"
-          />
-        </Pressable>
-      </View>
     </View>
   );
 }

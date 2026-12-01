@@ -6,7 +6,7 @@ import { cn } from "../../lib/utils";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import type { EnvironmentPresentation } from "../../state/environments";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
-import { ProjectFavicon } from "../ProjectFavicon";
+import { ProjectMark } from "../ProjectMark";
 import {
   Menu,
   MenuPopup,
@@ -204,7 +204,7 @@ function ProjectScopeMenu({ value, groups, onChange }: SettingsScopeBreadcrumbPr
     <ScopeMenu
       ariaLabel="Workspace scope"
       narrowed={value.project !== undefined}
-      icon={selected ? <ProjectFavicon project={selected} className="size-3.5 shrink-0" /> : null}
+      icon={selected ? <ProjectMark project={selected} className="size-3.5 shrink-0" /> : null}
       label={selected?.displayName ?? (value.project ? "Unavailable workspace" : "All workspaces")}
     >
       <MenuRadioGroup
@@ -223,7 +223,7 @@ function ProjectScopeMenu({ value, groups, onChange }: SettingsScopeBreadcrumbPr
         {groups.map((group) => (
           <MenuRadioItem key={group.projectKey} value={group.projectKey}>
             <span className="flex min-w-0 items-center gap-2">
-              <ProjectFavicon project={group} className="size-3.5" />
+              <ProjectMark project={group} className="size-3.5" />
               <span className="min-w-0 flex-1 truncate">{group.displayName}</span>
               <MenuRadioItemIndicator />
             </span>

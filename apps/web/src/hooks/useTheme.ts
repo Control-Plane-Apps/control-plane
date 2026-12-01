@@ -2,84 +2,23 @@ import type { DesktopBridge } from "@t3tools/contracts";
 import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
 import * as Schema from "effect/Schema";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
-import {
-  applyThemePalette,
-  CUSTOM_THEMES_STORAGE_KEY,
-  invalidateCustomThemes,
-  canonicalThemePreference,
-  isKnownThemePreference,
-  getThemePreferenceMode,
-  resolveDesktopTheme,
-  resolveThemeAppearance,
-  resolveThemeHalf,
-  THEME_PREVIEW_ID,
-  THEME_APPEARANCE_MODE_STORAGE_KEY,
-  THEME_FOLLOW_SYSTEM_STORAGE_KEY,
-  THEME_HALVES_STORAGE_KEY,
-  ThemePreference,
-  type ThemeAppearance,
-  type ThemeHalves,
-  type ThemePreferenceMode,
-} from "../themePalette";
-
-type Theme = ThemePreference;
+const ThemePreference = Schema.Literals(["system", "light", "dark"]);
+export type AppearanceMode = typeof ThemePreference.Type;
 type ThemeSnapshot = {
-  theme: Theme;
-  resolvedTheme: ThemeAppearance;
-  systemDark: boolean;
-  followSystem: boolean;
-  appearanceMode: ThemePreferenceMode;
-  themeHalves: ThemeHalves | null;
+  appearanceMode: AppearanceMode;
+  resolvedTheme: "light" | "dark";
 };
 
 type DesktopThemeBridge = Pick<DesktopBridge, "setTheme">;
 
-const STORAGE_KEY = "t3code:theme";
+const STORAGE_KEY = "t3code:theme-appearance-mode";
+const LEGACY_MODE_KEY = "t3code:theme";
+const LEGACY_FOLLOW_KEY = "t3code:theme-follow-system";
 const MEDIA_QUERY = "(prefers-color-scheme: dark)";
 const DEFAULT_THEME_SNAPSHOT: ThemeSnapshot = {
-  theme: "system",
-  resolvedTheme: "light",
-  systemDark: false,
-  followSystem: true,
   appearanceMode: "system",
-  themeHalves: null,
+  resolvedTheme: "light",
 };
-
-/** Live read of the stored appearance mix, for callers that must not rely on
- * a render-time snapshot (for example rollback after an async dialog). */
-export function readThemeHalves(): ThemeHalves | null {
-  return readStoredThemeHalves();
-}
-
-/**
- * The stored mix as written, without resolvability pruning. Flows that
- * rebuild the whole mix must capture this before a `setTheme` clears it: a
- * published id resolves only once its set has streamed in, and treating "not
- * resolvable yet" as "absent" silently rewrites that half.
- */
-export function readThemeHalvesRaw(): { light?: string; dark?: string } {
-  if (typeof window === "undefined") return {};
-  return readStoredThemeHalvesRaw();
-}
-
-// Workbench is the only palette, so there is never a per-appearance mix.
-function readStoredThemeHalves(): ThemeHalves | null {
-  return null;
-}
-
-/**
- * The stored mix as written, without resolvability pruning. An environment
- * published id resolves only once its set has streamed in, so a write that
- * merged over the pruned parse would silently erase that half whenever the
- * other one changed before the set arrived.
- */
-function readStoredThemeHalvesRaw(): { light?: string; dark?: string } {
-  return {};
-}
-
-function themeHalvesSignature(halves: ThemeHalves | null): string {
-  return `${halves?.light ?? ""}|${halves?.dark ?? ""}`;
-}
 
 const THEME_COLOR_META_NAME = "theme-color";
 const DYNAMIC_THEME_COLOR_SELECTOR = `meta[name="${THEME_COLOR_META_NAME}"][data-dynamic-theme-color="true"]`;
@@ -118,7 +57,7 @@ let listeners: Array<() => void> = [];
 let lastSnapshot: ThemeSnapshot | null = null;
 let snapshotStale = true;
 let lastDesktopTheme: "light" | "dark" | "system" | null = null;
-let lastAppliedTheme: Omit<ThemeSnapshot, "resolvedTheme"> | null = null;
+let lastAppliedTheme: ThemeSnapshot | null = null;
 let themeStorageReadFailure: ThemeStorageError | null = null;
 
 function emitChange() {
@@ -134,114 +73,37 @@ function getSystemDark() {
   );
 }
 
-function readStoredFollowSystem(theme: Theme): boolean {
-  if (typeof window === "undefined") return theme === "system";
-
-  try {
-    const raw = window.localStorage.getItem(THEME_FOLLOW_SYSTEM_STORAGE_KEY);
-    if (raw === "true") return true;
-    if (raw === "false") return false;
-  } catch {
-    // Fall back to the legacy theme value when the separate preference is unavailable.
-  }
-
-  return theme === "system";
+function isMode(value: string | null): value is AppearanceMode {
+  return value === "system" || value === "light" || value === "dark";
 }
 
-function isThemePreferenceMode(value: string | null): value is ThemePreferenceMode {
-  return value === "light" || value === "dark" || value === "system";
-}
-
-export function readAppearanceModePreference(theme: Theme): ThemePreferenceMode {
-  if (typeof window !== "undefined") {
-    try {
-      const raw = window.localStorage.getItem(THEME_APPEARANCE_MODE_STORAGE_KEY);
-      if (isThemePreferenceMode(raw)) return raw;
-    } catch {
-      // Fall back to the legacy preference below when storage is unavailable.
-    }
-  }
-
-  if (readStoredFollowSystem(theme)) return "system";
-  return getThemePreferenceMode(theme) ?? "light";
-}
-
-function writeAppearanceModePreference(appearanceMode: ThemePreferenceMode): void {
-  if (typeof window === "undefined") return;
-  try {
-    // The legacy follow-system flag is read-only migration input now; the
-    // mode key is the single source of truth.
-    window.localStorage.setItem(THEME_APPEARANCE_MODE_STORAGE_KEY, appearanceMode);
-  } catch (cause) {
-    throw new ThemeStorageError({
-      operation: "write",
-      storageKey: THEME_APPEARANCE_MODE_STORAGE_KEY,
-      cause,
-    });
-  }
-}
-
-export function readThemePreference(): Theme {
-  if (typeof window === "undefined") return DEFAULT_THEME_SNAPSHOT.theme;
-  let raw: string | null;
-  try {
-    raw = window.localStorage.getItem(STORAGE_KEY);
-  } catch (cause) {
-    throw new ThemeStorageError({
-      operation: "read",
-      storageKey: STORAGE_KEY,
-      cause,
-    });
-  }
-  // Only an appearance mode is a valid preference now; a saved theme id is
-  // migrated by migrateLegacyThemeSelection and otherwise reads as System.
-  if (raw !== null && isThemePreferenceMode(raw)) return raw;
-  return DEFAULT_THEME_SNAPSHOT.theme;
-}
-
-/**
- * Workbench replaced the theme library. Anyone who saved a built-in,
- * custom, or environment theme (or a light/dark mix) keeps their appearance
- * mode and drops the theme selection. Safe to run repeatedly; storage
- * failures leave the preference alone because reads already ignore theme ids.
- */
-export function migrateLegacyThemeSelection(): void {
-  if (typeof window === "undefined") return;
+export function readThemePreference(): AppearanceMode {
+  if (typeof window === "undefined") return "system";
   try {
     const storage = window.localStorage;
-    const raw = storage.getItem(STORAGE_KEY);
-    if (raw !== null && !isThemePreferenceMode(raw)) {
-      const mode = readAppearanceModePreference(
-        isKnownThemePreference(raw) ? canonicalThemePreference(raw) : "system",
-      );
-      storage.setItem(THEME_APPEARANCE_MODE_STORAGE_KEY, mode);
-      storage.setItem(STORAGE_KEY, mode);
-    }
-    storage.removeItem(THEME_HALVES_STORAGE_KEY);
-    storage.removeItem(CUSTOM_THEMES_STORAGE_KEY);
-  } catch {
-    // Storage is unavailable; readThemePreference ignores theme ids anyway.
+    const current = storage.getItem(STORAGE_KEY);
+    if (isMode(current)) return current;
+    if (storage.getItem(LEGACY_FOLLOW_KEY) === "true") return "system";
+    const legacy = storage.getItem(LEGACY_MODE_KEY);
+    return isMode(legacy) ? legacy : "system";
+  } catch (cause) {
+    throw new ThemeStorageError({ operation: "read", storageKey: STORAGE_KEY, cause });
   }
 }
 
-export function writeThemePreference(theme: Theme): void {
+export function writeThemePreference(theme: AppearanceMode): void {
   if (typeof window === "undefined") return;
   try {
     window.localStorage.setItem(STORAGE_KEY, theme);
     themeStorageReadFailure = null;
   } catch (cause) {
-    throw new ThemeStorageError({
-      operation: "write",
-      storageKey: STORAGE_KEY,
-      theme,
-      cause,
-    });
+    throw new ThemeStorageError({ operation: "write", storageKey: STORAGE_KEY, theme, cause });
   }
 }
 
-function getStored(): Theme {
+function getStored(): AppearanceMode {
   if (themeStorageReadFailure !== null) {
-    return DEFAULT_THEME_SNAPSHOT.theme;
+    return DEFAULT_THEME_SNAPSHOT.appearanceMode;
   }
   try {
     return readThemePreference();
@@ -259,7 +121,7 @@ function getStored(): Theme {
       storageKey: error.storageKey,
       ...safeErrorLogAttributes(error),
     });
-    return DEFAULT_THEME_SNAPSHOT.theme;
+    return DEFAULT_THEME_SNAPSHOT.appearanceMode;
   }
 }
 
@@ -300,15 +162,11 @@ function resolveBrowserChromeSurface(): HTMLElement {
 
 export function syncBrowserChromeTheme() {
   if (typeof document === "undefined" || typeof getComputedStyle === "undefined") return;
-  const rootStyles = getComputedStyle(document.documentElement);
-  const themeChromeColor = document.documentElement.dataset.themeId
-    ? normalizeThemeColor(rootStyles.getPropertyValue("--app-chrome-background"))
-    : null;
   const surfaceColor = normalizeThemeColor(
     getComputedStyle(resolveBrowserChromeSurface()).backgroundColor,
   );
   const fallbackColor = normalizeThemeColor(getComputedStyle(document.body).backgroundColor);
-  const backgroundColor = themeChromeColor ?? surfaceColor ?? fallbackColor;
+  const backgroundColor = surfaceColor ?? fallbackColor;
   if (!backgroundColor) return;
 
   document.documentElement.style.backgroundColor = backgroundColor;
@@ -327,133 +185,70 @@ export function syncBrowserChromeTheme() {
   }
 }
 
-function applyTheme(theme: Theme, { suppressTransitions = false, preservePreview = true } = {}) {
-  if (typeof document === "undefined" || typeof window === "undefined") return;
-  // Keep the editor's draft visible until an explicit refresh restores the selection.
-  if (preservePreview && document.documentElement.dataset?.themeId === THEME_PREVIEW_ID) {
-    return;
-  }
-  const appearanceMode = readAppearanceModePreference(theme);
-  const followSystem = appearanceMode === "system";
-  const systemDark = followSystem ? getSystemDark() : false;
-  const themeHalves = readStoredThemeHalves();
-  if (
-    lastAppliedTheme?.theme === theme &&
-    lastAppliedTheme.systemDark === systemDark &&
-    lastAppliedTheme.followSystem === followSystem &&
-    lastAppliedTheme.appearanceMode === appearanceMode &&
-    themeHalvesSignature(lastAppliedTheme.themeHalves) === themeHalvesSignature(themeHalves)
-  ) {
-    syncDesktopTheme(theme, followSystem, appearanceMode);
-    return;
-  }
+function resolveTheme(mode: AppearanceMode): "light" | "dark" {
+  return mode === "system" ? (getSystemDark() ? "dark" : "light") : mode;
+}
 
-  if (suppressTransitions) {
-    document.documentElement.classList.add("no-transitions");
-  }
-  const resolvedAppearance = resolveThemeAppearance(
-    theme,
-    systemDark,
-    followSystem,
-    appearanceMode,
-    themeHalves,
-  );
-  applyThemePalette(resolveThemeHalf(theme, themeHalves, resolvedAppearance), resolvedAppearance);
-  document.documentElement.classList.toggle("dark", resolvedAppearance === "dark");
-  lastAppliedTheme = { theme, systemDark, followSystem, appearanceMode, themeHalves };
+function applyTheme(appearanceMode: AppearanceMode, suppressTransitions = false) {
+  if (typeof document === "undefined" || typeof window === "undefined") return;
+  const resolvedTheme = resolveTheme(appearanceMode);
+  syncDesktopTheme(appearanceMode);
+  if (
+    lastAppliedTheme?.appearanceMode === appearanceMode &&
+    lastAppliedTheme.resolvedTheme === resolvedTheme
+  )
+    return;
+  const root = document.documentElement;
+  if (suppressTransitions) root.classList.add("no-transitions");
+  root.classList.toggle("dark", resolvedTheme === "dark");
+  lastAppliedTheme = { appearanceMode, resolvedTheme };
   syncBrowserChromeTheme();
-  syncDesktopTheme(theme, followSystem, appearanceMode);
   if (suppressTransitions) {
-    // Force a reflow so the no-transitions class takes effect before removal
-    void document.documentElement.offsetHeight;
-    requestAnimationFrame(() => {
-      document.documentElement.classList.remove("no-transitions");
-    });
+    void root.offsetHeight;
+    requestAnimationFrame(() => root.classList.remove("no-transitions"));
   }
 }
 
 export async function syncDesktopThemePreference(
   bridge: DesktopThemeBridge,
-  theme: Theme,
-  followSystem?: boolean,
-  appearanceMode?: ThemePreferenceMode,
-  halves: ThemeHalves | null = readStoredThemeHalves(),
+  theme: AppearanceMode,
 ): Promise<void> {
   try {
-    await bridge.setTheme(resolveDesktopTheme(theme, followSystem, appearanceMode, halves));
+    await bridge.setTheme(theme);
   } catch (cause) {
     throw new DesktopThemeSyncError({ theme, cause });
   }
 }
 
-export function syncDesktopTheme(
-  theme: Theme,
-  followSystem?: boolean,
-  appearanceMode?: ThemePreferenceMode,
-) {
+export function syncDesktopTheme(theme: AppearanceMode) {
   if (typeof window === "undefined") return;
   const bridge = window.desktopBridge;
-  const halves = readStoredThemeHalves();
-  const desktopTheme = resolveDesktopTheme(theme, followSystem, appearanceMode, halves);
-  if (!bridge || typeof bridge.setTheme !== "function" || lastDesktopTheme === desktopTheme) {
-    return;
-  }
-
-  lastDesktopTheme = desktopTheme;
-  void syncDesktopThemePreference(bridge, theme, followSystem, appearanceMode, halves).catch(
-    (cause: unknown) => {
-      const error = isDesktopThemeSyncError(cause)
-        ? cause
-        : new DesktopThemeSyncError({ theme, cause });
-      console.error(error.message, {
-        theme: error.theme,
-        ...safeErrorLogAttributes(error),
-      });
-      if (lastDesktopTheme === desktopTheme) {
-        lastDesktopTheme = null;
-      }
-    },
-  );
+  if (!bridge || typeof bridge.setTheme !== "function" || lastDesktopTheme === theme) return;
+  lastDesktopTheme = theme;
+  void syncDesktopThemePreference(bridge, theme).catch((cause: unknown) => {
+    const error = isDesktopThemeSyncError(cause)
+      ? cause
+      : new DesktopThemeSyncError({ theme, cause });
+    console.error(error.message, { theme, ...safeErrorLogAttributes(error) });
+    if (lastDesktopTheme === theme) lastDesktopTheme = null;
+  });
 }
 
-// Apply immediately on module load to prevent flash
-if (typeof document !== "undefined" && typeof window !== "undefined") {
-  migrateLegacyThemeSelection();
-  applyTheme(getStored());
-}
+if (typeof document !== "undefined" && typeof window !== "undefined") applyTheme(getStored());
 
 function getSnapshot(): ThemeSnapshot {
   if (typeof window === "undefined") return DEFAULT_THEME_SNAPSHOT;
-  // Reading the preference hits localStorage, so only recompute after a
-  // change was signalled; useTheme consumers call this on every render.
   if (!snapshotStale && lastSnapshot) return lastSnapshot;
   snapshotStale = false;
-  const theme = getStored();
-  const appearanceMode = readAppearanceModePreference(theme);
-  const followSystem = appearanceMode === "system";
-  const systemDark = followSystem ? getSystemDark() : false;
-  const themeHalves = readStoredThemeHalves();
-
-  const resolvedTheme = resolveThemeAppearance(
-    theme,
-    systemDark,
-    followSystem,
-    appearanceMode,
-    themeHalves,
-  );
+  const appearanceMode = getStored();
+  const resolvedTheme = resolveTheme(appearanceMode);
   if (
-    lastSnapshot &&
-    lastSnapshot.theme === theme &&
-    lastSnapshot.resolvedTheme === resolvedTheme &&
-    lastSnapshot.systemDark === systemDark &&
-    lastSnapshot.followSystem === followSystem &&
-    lastSnapshot.appearanceMode === appearanceMode &&
-    themeHalvesSignature(lastSnapshot.themeHalves) === themeHalvesSignature(themeHalves)
+    lastSnapshot?.appearanceMode === appearanceMode &&
+    lastSnapshot.resolvedTheme === resolvedTheme
   ) {
     return lastSnapshot;
   }
-
-  lastSnapshot = { theme, resolvedTheme, systemDark, followSystem, appearanceMode, themeHalves };
+  lastSnapshot = { appearanceMode, resolvedTheme };
   return lastSnapshot;
 }
 
@@ -462,31 +257,18 @@ function getServerSnapshot() {
 }
 
 function handleSystemAppearanceChange() {
-  const storedTheme = getStored();
-  if (readAppearanceModePreference(storedTheme) === "system") {
-    applyTheme(storedTheme, { suppressTransitions: true });
+  if (getStored() === "system") {
+    applyTheme("system", true);
+    emitChange();
   }
-  emitChange();
 }
 
-function handleStorageChange(e: StorageEvent) {
-  if (e.key === STORAGE_KEY) {
-    themeStorageReadFailure = null;
-    applyTheme(getStored(), { suppressTransitions: true });
-    emitChange();
-  } else if (e.key === THEME_FOLLOW_SYSTEM_STORAGE_KEY) {
-    applyTheme(getStored(), { suppressTransitions: true });
-    emitChange();
-  } else if (e.key === THEME_APPEARANCE_MODE_STORAGE_KEY || e.key === THEME_HALVES_STORAGE_KEY) {
-    applyTheme(getStored(), { suppressTransitions: true });
-    emitChange();
-  } else if (e.key === CUSTOM_THEMES_STORAGE_KEY || e.key === null) {
-    if (e.key === null) themeStorageReadFailure = null;
-    invalidateCustomThemes();
-    lastAppliedTheme = null;
-    applyTheme(getStored(), { suppressTransitions: true });
-    emitChange();
-  }
+function handleStorageChange({ key }: StorageEvent) {
+  if (key !== null && key !== STORAGE_KEY && key !== LEGACY_MODE_KEY && key !== LEGACY_FOLLOW_KEY)
+    return;
+  themeStorageReadFailure = null;
+  applyTheme(getStored(), true);
+  emitChange();
 }
 
 let removeWindowListeners: (() => void) | null = null;
@@ -518,66 +300,17 @@ function subscribe(listener: () => void): () => void {
 
 export function useTheme() {
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
-  const { theme, resolvedTheme } = snapshot;
-
-  const setTheme = useCallback((next: Theme): boolean => {
+  const setAppearanceMode = useCallback((mode: AppearanceMode): boolean => {
     if (typeof window === "undefined") return false;
-    // Theme ids are no longer selectable; only appearance modes persist.
-    if (!isThemePreferenceMode(next)) return false;
     try {
-      // Preserve the current mode before replacing a legacy or inferred theme
-      // preference. Otherwise a fresh System preference is re-inferred from
-      // the new theme's base appearance, which can switch a dark UI to light.
-      writeAppearanceModePreference(readAppearanceModePreference(getStored()));
-      // Choosing a whole theme replaces any automatic-mode mix. The mix is
-      // captured first so a failed preference write can put it back instead
-      // of erasing it or leaving it attached to the new theme.
-      const previousHalvesRaw = window.localStorage.getItem(THEME_HALVES_STORAGE_KEY);
-      window.localStorage.removeItem(THEME_HALVES_STORAGE_KEY);
-      try {
-        writeThemePreference(next);
-      } catch (cause) {
-        if (previousHalvesRaw !== null) {
-          try {
-            window.localStorage.setItem(THEME_HALVES_STORAGE_KEY, previousHalvesRaw);
-          } catch {
-            // Storage is failing wholesale; the outer handler reports it.
-          }
-        }
-        throw cause;
-      }
+      writeThemePreference(mode);
     } catch (cause) {
       const error = isThemeStorageError(cause)
         ? cause
         : new ThemeStorageError({
             operation: "write",
             storageKey: STORAGE_KEY,
-            theme: next,
-            cause,
-          });
-      console.error(error.message, {
-        operation: error.operation,
-        storageKey: error.storageKey,
-        theme: next,
-        ...safeErrorLogAttributes(error),
-      });
-      return false;
-    }
-    applyTheme(next, { suppressTransitions: true });
-    emitChange();
-    return true;
-  }, []);
-
-  const setAppearanceMode = useCallback((nextAppearanceMode: ThemePreferenceMode): boolean => {
-    if (typeof window === "undefined") return false;
-    try {
-      writeAppearanceModePreference(nextAppearanceMode);
-    } catch (cause) {
-      const error = isThemeStorageError(cause)
-        ? cause
-        : new ThemeStorageError({
-            operation: "write",
-            storageKey: THEME_APPEARANCE_MODE_STORAGE_KEY,
+            theme: mode,
             cause,
           });
       console.error(error.message, {
@@ -587,103 +320,14 @@ export function useTheme() {
       });
       return false;
     }
-    themeStorageReadFailure = null;
-    applyTheme(getStored(), { suppressTransitions: true });
+    applyTheme(mode, true);
     emitChange();
     return true;
   }, []);
 
-  const setFollowSystem = useCallback(
-    (nextFollowSystem: boolean): boolean => {
-      const currentMode = readAppearanceModePreference(theme);
-      const nextMode = nextFollowSystem
-        ? "system"
-        : currentMode === "system"
-          ? (getThemePreferenceMode(theme) ?? "light")
-          : currentMode;
-      return setAppearanceMode(nextMode);
-    },
-    [setAppearanceMode, theme],
-  );
-
-  const setThemeHalf = useCallback(
-    (appearance: ThemeAppearance, themeId: string | null): boolean => {
-      if (typeof window === "undefined") return false;
-      try {
-        const current = readStoredThemeHalvesRaw();
-        const next: { light?: string; dark?: string } = { ...current };
-        if (themeId === null) delete next[appearance];
-        else next[appearance] = themeId;
-        if (next.light === undefined && next.dark === undefined) {
-          window.localStorage.removeItem(THEME_HALVES_STORAGE_KEY);
-        } else {
-          window.localStorage.setItem(THEME_HALVES_STORAGE_KEY, JSON.stringify(next));
-        }
-      } catch (cause) {
-        const error = new ThemeStorageError({
-          operation: "write",
-          storageKey: THEME_HALVES_STORAGE_KEY,
-          cause,
-        });
-        console.error(error.message, {
-          operation: error.operation,
-          storageKey: error.storageKey,
-          ...safeErrorLogAttributes(error),
-        });
-        return false;
-      }
-      applyTheme(getStored(), { suppressTransitions: true });
-      emitChange();
-      return true;
-    },
-    [],
-  );
-
-  const clearThemeHalves = useCallback((): boolean => {
-    if (typeof window === "undefined") return false;
-    try {
-      window.localStorage.removeItem(THEME_HALVES_STORAGE_KEY);
-    } catch (cause) {
-      const error = new ThemeStorageError({
-        operation: "write",
-        storageKey: THEME_HALVES_STORAGE_KEY,
-        cause,
-      });
-      console.error(error.message, {
-        operation: error.operation,
-        storageKey: error.storageKey,
-        ...safeErrorLogAttributes(error),
-      });
-      return false;
-    }
-    applyTheme(getStored(), { suppressTransitions: true });
-    emitChange();
-    return true;
-  }, []);
-
-  const refreshTheme = useCallback(({ preservePreview = false } = {}) => {
-    if (typeof window === "undefined") return;
-    lastAppliedTheme = null;
-    applyTheme(getStored(), { suppressTransitions: true, preservePreview });
-    emitChange();
-  }, []);
-
-  // Keep DOM in sync on mount/change
   useEffect(() => {
-    applyTheme(theme);
-  }, [snapshot.appearanceMode, theme]);
+    applyTheme(snapshot.appearanceMode);
+  }, [snapshot.appearanceMode]);
 
-  return {
-    theme,
-    setTheme,
-    setAppearanceMode,
-    setFollowSystem,
-    setThemeHalf,
-    clearThemeHalves,
-    refreshTheme,
-    followSystem: snapshot.followSystem,
-    appearanceMode: snapshot.appearanceMode,
-    resolvedTheme,
-    themeHalves: snapshot.themeHalves,
-  } as const;
+  return { ...snapshot, setAppearanceMode } as const;
 }

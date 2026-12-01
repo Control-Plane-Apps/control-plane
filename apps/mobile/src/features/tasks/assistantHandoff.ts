@@ -1,5 +1,11 @@
 import { sendDeliveredHandoff } from "@t3tools/client-runtime/state/projects";
-import type { Task, TaskHandoff, ThreadId } from "@t3tools/contracts";
+import {
+  projectSourceLabel,
+  type ProjectSource,
+  type Task,
+  type TaskHandoff,
+  type ThreadId,
+} from "@t3tools/contracts";
 
 import type { TaskActions } from "./useMobileTasks";
 
@@ -21,12 +27,14 @@ export function handTasksToAssistant(
 export function handoffChipLabel(
   handoff: Pick<TaskHandoff, "kind" | "threadId">,
   assistantThreadId: string | null | undefined,
-  projectTitle: string,
+  project: ProjectSource,
 ): string {
   if (assistantThreadId != null && handoff.threadId === assistantThreadId) {
     return "Handed to Assistant";
   }
-  return handoff.kind === "coordinator" ? `${projectTitle} coordinator` : "Agent thread";
+  return handoff.kind === "coordinator"
+    ? projectSourceLabel(project, "coordinator")
+    : "Agent thread";
 }
 
 /**

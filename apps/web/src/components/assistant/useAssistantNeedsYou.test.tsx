@@ -79,8 +79,11 @@ vi.mock("~/state/environments", () => ({
 vi.mock("~/state/entities", () => ({
   useProjects: () => source.projects,
   useThreadShell: () => null,
+  useThreadShells: () => [],
 }));
+vi.mock("~/state/tasks", () => ({ useTasks: () => ({ environmentId: null, tasks: [] }) }));
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
+vi.mock("../assistants/useAssistantActions", () => ({ useAssistantProjectMenu: () => vi.fn() }));
 vi.mock("../ProjectFavicon", () => ({ ProjectFavicon: () => null }));
 vi.mock("../status/ProjectStatusPanel", () => ({ useMinuteNow: () => Date.now() }));
 vi.mock("./AssistantTodayTasks", () => ({ AssistantTodayTasks: () => null }));
@@ -88,6 +91,7 @@ vi.mock("./useAssistant", () => ({
   useGlobalAssistantProject: () => ({}),
   useOpenAssistant: () => ({ open: vi.fn(), opening: false }),
   useSendToThread: () => vi.fn(),
+  useSendStatusDecision: () => vi.fn(),
   useAssistantHomeEnvironment: () => ({
     environmentId: "mini",
     connection: { phase: source.homePhase },
@@ -96,6 +100,10 @@ vi.mock("./useAssistant", () => ({
 }));
 import { useAssistantNeedsYouState } from "./useAssistantNeedsYou";
 import { SidebarAssistantRow } from "./SidebarAssistantRow";
+import {
+  SidebarAssistantsSection,
+  useSidebarAssistants,
+} from "../sidebar/SidebarAssistantsSection";
 import { AssistantOverview } from "./AssistantOverview";
 
 function renderedText(node: ReactTestRendererJSON | ReactTestRendererJSON[] | null): string {
@@ -161,9 +169,38 @@ it("shares the list and count across servers using the Assistant home's reach", 
   function Harness() {
     const state = useAssistantNeedsYouState();
     const rows = state.items;
+    const { models } = useSidebarAssistants({
+      entries: source.projects.slice(0, 1).map((project) => ({
+        project,
+        projectKey: project.id,
+        coordinator: null,
+        agents: [],
+      })),
+      environments: [],
+      serverConfigs: new Map(),
+      nowMinute: "",
+      snoozeWakeTick: 0,
+    });
     return (
       <>
         <SidebarAssistantRow isActive />
+        <SidebarAssistantsSection
+          models={models}
+          snapshotByKey={new Map()}
+          expandedKeys={new Set()}
+          primaryEnvironmentId={EnvironmentId.make("macbook")}
+          routeThreadKey={null}
+          routeDraft={null}
+          onNewThread={vi.fn()}
+          onOpenCoordinator={vi.fn()}
+          onRenameProject={vi.fn()}
+          renderJumpHint={() => null}
+          renderDrafts={() => null}
+          renderThreadRow={() => null}
+          sortable={false}
+          consumeDragSuppression={() => false}
+          onMove={vi.fn()}
+        />
         <AssistantOverview
           assistant={{ assistant: { statuses: [] } } as unknown as EnvironmentProject}
           needsYou={rows}
@@ -200,6 +237,17 @@ it("shares the list and count across servers using the Assistant home's reach", 
       count,
     );
   };
+  const projectRow = renderer.root.findByProps({ "data-testid": "sidebar-assistant" });
+  expect(
+    projectRow.findAll((node) => /workstreams? needs? you/.test(node.props["aria-label"] ?? "")),
+  ).toHaveLength(0);
+  expect(
+    projectRow.findByProps({ className: "workbench-sidebar-project-title min-w-0 flex-1 truncate" })
+      .props["data-state"],
+  ).toBe("needs-you");
+  expect(projectRow.findAllByProps({ "aria-label": "New thread in control-plane" })).toHaveLength(
+    1,
+  );
   assertConsumersAgree(2);
   expect(renderedText(renderer.toJSON())).toContain("control-plane");
   expect(renderedText(renderer.toJSON())).not.toContain("other");

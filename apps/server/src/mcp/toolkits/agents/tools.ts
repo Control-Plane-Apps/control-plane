@@ -676,7 +676,7 @@ export const TaskProposeInput = Schema.Struct({
   links: taskLinksField
     .annotate({
       description:
-        "The Assistant only: what the task is about (projectId, threadId, statusId). A coordinator's proposal is always linked to its own Project.",
+        "The Assistant can assign a Project with links.projectId. Omit it for a personal task. When adding directly it may also link a thread or workstream. A coordinator's proposal belongs to its own Project.",
     })
     .pipe(Schema.optional),
 }).annotate({ description: `${TASK_HOME_HELP} Defaults to this-week.` });
@@ -1178,7 +1178,7 @@ const TaskListTool = Tool.make("cp_task_list", {
 
 const TaskProposeTool = Tool.make("cp_task_propose", {
   description:
-    "Put a task on the user's own list: something only they should do. Home: `when` (today, tomorrow, this-week, next-week, this-month, next-month, this-year, next-year, week-backlog, month-backlog, year-backlog, backlog) or `date` YYYY-MM-DD (optionally `reminderTime` HH:MM, or `period` week/month/year to commit to the period containing that day). Resolve 'Monday' and similar to a date yourself. The Assistant may also pass `recurrence` (a repeating task on a day) and `links`, only when adding directly. From a coordinator it is a proposal until the user adds or dismisses it; withdraw one made by mistake with cp_task_delete. From the Assistant it is added directly when the user's Assistant settings say 'Add directly' (and allow editing tasks), else proposed; `added` in the result says which.",
+    "Put a task on the user's own list: something only they should do. Home: `when` (today, tomorrow, this-week, next-week, this-month, next-month, this-year, next-year, week-backlog, month-backlog, year-backlog, backlog) or `date` YYYY-MM-DD (optionally `reminderTime` HH:MM, or `period` week/month/year to commit to the period containing that day). Resolve 'Monday' and similar to a date yourself. The Assistant can assign a Project with links.projectId. Omit it for a personal task. Adding directly also supports recurrence and thread or workstream links. From a coordinator it is a proposal until the user adds or dismisses it; withdraw one made by mistake with cp_task_delete. From the Assistant it is added directly when the user's Assistant settings say 'Add directly' (and allow editing tasks), else proposed; `added` in the result says which.",
   parameters: TaskProposeInput,
   success: TaskProposeResult,
   failure: TaskToolError,

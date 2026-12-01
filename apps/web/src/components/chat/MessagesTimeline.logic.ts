@@ -1473,15 +1473,19 @@ export function deriveMessagesTimelineRows(input: {
     });
   }
   const rows = attachTrailingToolGroupsToAssistant(nextRows);
-  input.queuedMessages?.forEach((queuedMessage, index) => {
+  // An optimistic or confirmed message supersedes its queued presentation.
+  let isNext = true;
+  for (const queuedMessage of input.queuedMessages ?? []) {
+    if (durationStartByMessageId.has(queuedMessage.id)) continue;
     rows.push({
       kind: "queued-message",
-      id: `queued-message:${queuedMessage.id}`,
+      id: queuedMessage.id,
       createdAt: queuedMessage.createdAt,
       queuedMessage,
-      isNext: index === 0,
+      isNext,
     });
-  });
+    isNext = false;
+  }
   return rows;
 }
 

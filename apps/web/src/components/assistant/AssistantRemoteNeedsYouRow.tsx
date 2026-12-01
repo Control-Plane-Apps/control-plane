@@ -1,4 +1,4 @@
-import { STATUS_RECOMMENDATION_BODY_PREFIX, type AssistantNeedsYouEntry } from "@t3tools/contracts";
+import type { AssistantNeedsYouEntry } from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -11,26 +11,26 @@ import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { recommendationButtonLabel } from "../status/projectStatus.logic";
 import { Button } from "../ui/button";
-import { Textarea } from "../ui/textarea";
 import { useAssistantHomeEnvironment } from "./useAssistant";
 
 /** Replies stay on the Assistant connection; the browser need not know the other machine. */
 export function AssistantRemoteNeedsYouRow({
   item,
   first,
+  onReply,
 }: {
+  onReply: () => void;
   item: AssistantNeedsYouEntry;
   first: boolean;
 }) {
   const home = useAssistantHomeEnvironment();
   const reply = useAtomCommand(serverEnvironment.assistantNeedsYouReply, { reportFailure: false });
-  const [editing, setEditing] = useState(false);
-  const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState(false);
   const [queued, setQueued] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { status } = item;
+  const answerLabel = recommendationButtonLabel(status.decision);
   const disabled = item.stale || sending || sent || home === null;
 
   const send = async (body: string) => {
@@ -52,7 +52,6 @@ export function AssistantRemoteNeedsYouRow({
     if (result._tag === "Success") {
       setSent(true);
       setQueued(result.value.queued);
-      setEditing(false);
     } else if (!isAtomCommandInterrupted(result)) {
       const failure = squashAtomCommandFailure(result);
       setError(failure instanceof Error ? failure.message : String(failure));
@@ -76,62 +75,14 @@ export function AssistantRemoteNeedsYouRow({
       </p>
       <p className="mt-1.5 mb-2 text-sm leading-snug text-foreground">{status.decision.question}</p>
       <div className="flex flex-wrap items-center gap-1.5">
-        <Button
-          size="sm"
-          disabled={disabled}
-          onClick={() =>
-            void send(`${STATUS_RECOMMENDATION_BODY_PREFIX} ${status.decision.recommendation}`)
-          }
-        >
+        <Button size="sm" disabled={disabled} onClick={() => void send(answerLabel)}>
           {sent ? <CheckIcon aria-hidden /> : null}
-          {sending
-            ? "Sending…"
-            : sent
-              ? queued
-                ? "Answer queued"
-                : "You answered"
-              : recommendationButtonLabel(status.decision)}
+          {sending ? "Sending…" : sent ? (queued ? "Answer queued" : "You answered") : answerLabel}
         </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={disabled}
-          onClick={() => setEditing(!editing)}
-        >
+        <Button size="sm" variant="outline" disabled={disabled} onClick={onReply}>
           Reply
         </Button>
       </div>
-      {editing ? (
-        <form
-          className="mt-2 flex flex-col gap-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void send(text);
-          }}
-        >
-          <Textarea
-            aria-label={`Reply to ${status.title}`}
-            value={text}
-            maxLength={20_000}
-            disabled={disabled}
-            onChange={(event) => setText(event.target.value)}
-          />
-          <div className="flex gap-2">
-            <Button size="sm" type="submit" disabled={disabled || text.trim().length === 0}>
-              Send reply
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              type="button"
-              disabled={sending}
-              onClick={() => setEditing(false)}
-            >
-              Cancel
-            </Button>
-          </div>
-        </form>
-      ) : null}
       {error ? (
         <p role="alert" className="mt-2 text-xs text-destructive">
           {error}

@@ -2087,6 +2087,8 @@ const TaskProposeCommand = Schema.Struct({
   commandId: CommandId,
   taskId: TaskId,
   projectId: ProjectId,
+  /** Optional task assignment, independent of the Project that proposed it. */
+  targetProjectId: Schema.optional(ProjectId),
   actorThreadId: ThreadId,
   title: TrimmedNonEmptyString,
   notes: Schema.optional(Schema.String),

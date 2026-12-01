@@ -1,3 +1,4 @@
+import { projectSourceLabel } from "@t3tools/contracts";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { addAllProposalsLabel, formatTaskHome } from "@t3tools/client-runtime/state/projects";
 import type { Task } from "@t3tools/contracts";
@@ -79,12 +80,13 @@ function ProposedTaskRow(props: {
           <ProjectMark
             projectId={project.id}
             projectTitle={project.title}
+            assistant={project.assistant}
             mark={project.mark}
             size={15}
           />
         ) : null}
         <Text className="shrink text-[13px] text-foreground-tertiary">
-          {project ? `${project.title} coordinator` : "Coordinator"}
+          {project ? projectSourceLabel(project, "coordinator") : "Coordinator"}
           {props.home ? ` · ${props.home}` : ""}
         </Text>
       </View>

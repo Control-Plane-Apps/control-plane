@@ -51,7 +51,7 @@ describe("theme failure handling", () => {
       expect(error).toBeInstanceOf(ThemeStorageError);
       expect(error).toMatchObject({
         operation: "read",
-        storageKey: "t3code:theme",
+        storageKey: "t3code:theme-appearance-mode",
         cause: readCause,
       });
     }
@@ -63,7 +63,7 @@ describe("theme failure handling", () => {
       expect(error).toBeInstanceOf(ThemeStorageError);
       expect(error).toMatchObject({
         operation: "write",
-        storageKey: "t3code:theme",
+        storageKey: "t3code:theme-appearance-mode",
         theme: "dark",
         cause: writeCause,
       });
@@ -80,42 +80,6 @@ describe("theme failure handling", () => {
     const { readThemePreference } = await import("./useTheme");
 
     expect(readThemePreference()).toBe("system");
-  });
-
-  it("migrates a saved theme selection to its appearance mode and drops theme state", async () => {
-    const storage = createStorage();
-    storage.setItem("t3code:theme", "ocean");
-    storage.setItem("t3code:theme-appearance-mode", "dark");
-    storage.setItem("t3code:theme-halves:v1", JSON.stringify({ light: "grove" }));
-    storage.setItem("t3code:themes:v1", "[]");
-    vi.stubGlobal("window", { localStorage: storage });
-
-    const { migrateLegacyThemeSelection, readThemePreference } = await import("./useTheme");
-    migrateLegacyThemeSelection();
-
-    expect(storage.getItem("t3code:theme")).toBe("dark");
-    expect(storage.getItem("t3code:theme-appearance-mode")).toBe("dark");
-    expect(storage.getItem("t3code:theme-halves:v1")).toBeNull();
-    expect(storage.getItem("t3code:themes:v1")).toBeNull();
-    expect(readThemePreference()).toBe("dark");
-  });
-
-  it("leaves a plain appearance preference alone and survives failing storage", async () => {
-    const storage = createStorage();
-    storage.setItem("t3code:theme", "light");
-    vi.stubGlobal("window", { localStorage: storage });
-    const { migrateLegacyThemeSelection } = await import("./useTheme");
-    migrateLegacyThemeSelection();
-    expect(storage.getItem("t3code:theme")).toBe("light");
-
-    vi.stubGlobal("window", {
-      localStorage: createStorage({
-        getItem: () => {
-          throw new Error("blocked");
-        },
-      }),
-    });
-    expect(() => migrateLegacyThemeSelection()).not.toThrow();
   });
 
   it("falls back during initial theme application and logs only safe attributes", async () => {
@@ -138,10 +102,10 @@ describe("theme failure handling", () => {
     await expect(import("./useTheme")).resolves.toBeDefined();
 
     expect(errorLog).toHaveBeenCalledWith(
-      "Failed to read theme preference for t3code:theme.",
+      "Failed to read theme preference for t3code:theme-appearance-mode.",
       expect.objectContaining({
         operation: "read",
-        storageKey: "t3code:theme",
+        storageKey: "t3code:theme-appearance-mode",
         errorTag: "ThemeStorageError",
       }),
     );
@@ -155,7 +119,9 @@ describe("theme failure handling", () => {
     const themeGetItem = vi.fn((): string | null => {
       throw cause;
     });
-    const getItem = vi.fn((key: string) => (key === "t3code:theme" ? themeGetItem() : null));
+    const getItem = vi.fn((key: string) =>
+      key === "t3code:theme-appearance-mode" ? themeGetItem() : null,
+    );
     const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
     let readSnapshot: (() => unknown) | undefined;
     let subscribeToTheme: ((listener: () => void) => () => void) | undefined;
@@ -194,7 +160,7 @@ describe("theme failure handling", () => {
     expect(errorLog).toHaveBeenCalledTimes(1);
 
     const unsubscribe = subscribeToTheme?.(() => undefined);
-    storageHandler?.({ key: "t3code:theme" } as StorageEvent);
+    storageHandler?.({ key: "t3code:theme-appearance-mode" } as StorageEvent);
     readSnapshot?.();
 
     expect(themeGetItem).toHaveBeenCalledTimes(2);

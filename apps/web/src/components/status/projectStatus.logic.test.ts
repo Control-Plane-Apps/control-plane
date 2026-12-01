@@ -17,8 +17,6 @@ import {
   describeLiveAgent,
   formatDeadlineShort,
   isRecommendationPending,
-  orderByDeadline,
-  shortStatusTitle,
   isRecommendationQueued,
   recommendationKey,
   formatStatusAge,
@@ -98,7 +96,7 @@ describe("status groups", () => {
 
 describe("decision labels", () => {
   it("uses the short answer, and the old wording for records without one", () => {
-    expect(recommendationButtonLabel({ answer: "Pilot 5" })).toBe("Answer: Pilot 5");
+    expect(recommendationButtonLabel({ answer: "Pilot 5" })).toBe("Pilot 5");
     expect(recommendationButtonLabel({})).toBe("Go with recommendation");
   });
 
@@ -269,6 +267,7 @@ describe("replies", () => {
     title: "Payouts",
     decision: {
       question: "Pilot?",
+      answer: "Pilot 5",
       recommendation: "pilot with 5 inspectors",
       openedAt: "2026-11-11T11:00:00.000Z",
     },
@@ -277,12 +276,10 @@ describe("replies", () => {
   it("sends the recommendation naming the workstream and the question's version", () => {
     const text = recommendationReplyText(payouts, payouts.decision);
     const revision = Date.parse(payouts.decision.openedAt);
-    expect(text).toBe(
-      `Re: Payouts [status:payouts@${revision}]\n\nGo with your recommendation: pilot with 5 inspectors`,
-    );
+    expect(text).toBe(`Re: Payouts [status:payouts@${revision}]\n\nPilot 5`);
     expect(parseStatusReply(text)).toEqual({
       title: "Payouts",
-      body: "Go with your recommendation: pilot with 5 inspectors",
+      body: "Pilot 5",
       statusId: "payouts",
       revision,
     });
@@ -294,14 +291,14 @@ describe("replies", () => {
       title: "Payouts",
       statusId: "payouts",
       revision: Date.parse(payouts.decision.openedAt),
-      body: "Decline this recommendation.",
+      body: "Decline",
     });
     expect(isRecommendationQueued([{ prompt }], payouts)).toBe(true);
     expect(
       isRecommendationPending({
         status: payouts,
         queue: [],
-        sentKeys: sentRecommendationKeys([{ role: "user", text: prompt }]),
+        sentKeys: sentRecommendationKeys([{ role: "user", text: prompt }], [payouts]),
       }),
     ).toBe(true);
   });
@@ -310,16 +307,21 @@ describe("replies", () => {
     const go = { prompt: recommendationReplyText(payouts, payouts.decision) };
     const none = new Set<string>();
     expect(isRecommendationQueued([go], payouts)).toBe(true);
+    for (const legacyBody of [
+      "Go with your recommendation: pilot with 5 inspectors",
+      "Decline this recommendation.",
+    ]) {
+      const prompt = go.prompt.replace("Pilot 5", legacyBody);
+      expect(isRecommendationQueued([{ prompt }], payouts)).toBe(true);
+      expect(sentRecommendationKeys([{ role: "user", text: prompt }], [payouts]).size).toBe(1);
+    }
     // The model's effort line in front still matches by id and version.
     expect(isRecommendationQueued([{ prompt: `Ultrathink:\n${go.prompt}` }], payouts)).toBe(true);
     // Removed, restored or failed: the queue no longer holds it.
     expect(isRecommendationQueued([{ prompt: "something else" }], payouts)).toBe(false);
     // Another reply to the same question is not the recommendation.
     expect(
-      isRecommendationQueued(
-        [{ prompt: go.prompt.replace("Go with your recommendation: pilot", "Hold off") }],
-        payouts,
-      ),
+      isRecommendationQueued([{ prompt: go.prompt.replace("Pilot 5", "Hold off") }], payouts),
     ).toBe(false);
     // A newer version of the question is a different message.
     const reworded = {
@@ -328,10 +330,13 @@ describe("replies", () => {
     };
     expect(isRecommendationQueued([go], reworded)).toBe(false);
 
-    const sent = sentRecommendationKeys([
-      { role: "user", text: go.prompt },
-      { role: "assistant", text: go.prompt },
-    ]);
+    const sent = sentRecommendationKeys(
+      [
+        { role: "user", text: go.prompt },
+        { role: "assistant", text: go.prompt },
+      ],
+      [payouts],
+    );
     expect([...sent]).toEqual([recommendationKey(payouts, payouts.decision)]);
     expect(isRecommendationPending({ status: payouts, queue: [], sentKeys: sent })).toBe(true);
     expect(isRecommendationPending({ status: payouts, queue: [], sentKeys: none })).toBe(false);
@@ -427,30 +432,5 @@ describe("stalled rows and freshness", () => {
     expect(formatStatusAgeShort(ago(12), NOW_MS)).toBe("12m");
     expect(formatStatusAgeShort(ago(180), NOW_MS)).toBe("3h");
     expect(formatStatusAgeShort(ago(60 * 50), NOW_MS)).toBe("2d");
-  });
-});
-
-describe("orderByDeadline", () => {
-  it("puts the soonest deadline first and questions without one last, stable otherwise", () => {
-    const rows = [
-      { id: "a" },
-      { id: "b", decision: { deadline: "2026-11-30T18:00:00.000Z" } },
-      { id: "c", decision: {} },
-      { id: "d", decision: { deadline: "2026-11-30T09:00:00.000Z" } },
-      { id: "e", decision: { deadline: "not a date" } },
-    ];
-    expect(orderByDeadline(rows).map((row) => row.id)).toEqual(["d", "b", "a", "c", "e"]);
-  });
-});
-
-describe("shortStatusTitle", () => {
-  it("keeps short titles and cuts long ones to the limit with an ellipsis", () => {
-    expect(shortStatusTitle("Appliance fields")).toBe("Appliance fields");
-    const cut = shortStatusTitle("Sentry MOBILE-BJ/BK/BM/BN: sync retry-storm");
-    expect(cut).toBe("Sentry MOBILE-BJ/BK/BM/\u2026");
-    expect(Array.from(cut)).toHaveLength(24);
-    expect(shortStatusTitle("Android room scan (week goal: ship)")).toBe(
-      "Android room scan (week\u2026",
-    );
   });
 });

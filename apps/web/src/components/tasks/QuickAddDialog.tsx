@@ -5,7 +5,13 @@ import {
   homeForMove,
   parseQuickAdd,
 } from "@t3tools/client-runtime/state/projects";
-import type { TaskHome, TaskLinks, TaskRecurrence, ThreadId } from "@t3tools/contracts";
+import {
+  projectSourceLabel,
+  type TaskHome,
+  type TaskLinks,
+  type TaskRecurrence,
+  type ThreadId,
+} from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import {
@@ -185,7 +191,7 @@ function QuickAddForm(props: { readonly onDone: () => void }) {
               aria-label="Task title"
               placeholder="Task title"
               maxLength={TITLE_MAX}
-              className="w-full bg-transparent text-[15px] outline-none placeholder:text-muted-foreground"
+              className="w-full bg-transparent text-[0.9375rem] outline-none placeholder:text-muted-foreground"
               value={text}
               onChange={(event) => {
                 setText(event.target.value);
@@ -229,7 +235,7 @@ function QuickAddForm(props: { readonly onDone: () => void }) {
           <Menu>
             <MenuTrigger className={chip(project !== null)} aria-label="Project">
               <FolderIcon aria-hidden className="size-3.5" />
-              {project?.title ?? "Project"}
+              {project ? projectSourceLabel(project) : "Project"}
             </MenuTrigger>
             <MenuPopup align="start" className="w-52">
               {projects.map((candidate) => (
@@ -242,7 +248,7 @@ function QuickAddForm(props: { readonly onDone: () => void }) {
                     }
                   }}
                 >
-                  {candidate.title}
+                  {projectSourceLabel(candidate)}
                 </MenuItem>
               ))}
               {project !== null ? (

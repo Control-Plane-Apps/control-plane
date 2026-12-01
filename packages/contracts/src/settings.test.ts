@@ -284,23 +284,6 @@ describe("ClientSettings default diff file state", () => {
   });
 });
 
-describe("ClientSettings diff colors", () => {
-  it("keeps red and green for existing settings without a saved palette", () => {
-    expect(decodeClientSettings({}).diffColorScheme).toBe("red-green");
-  });
-
-  it.each(["red-green", "blue-orange"])("round-trips the %s palette", (diffColorScheme) => {
-    const settings = decodeClientSettings({ diffColorScheme });
-    expect(encodeClientSettings(settings).diffColorScheme).toBe(diffColorScheme);
-    expect(decodeClientSettingsPatch({ diffColorScheme }).diffColorScheme).toBe(diffColorScheme);
-  });
-
-  it("rejects unsupported palettes", () => {
-    expect(() => decodeClientSettings({ diffColorScheme: "purple-yellow" })).toThrow();
-    expect(() => decodeClientSettingsPatch({ diffColorScheme: "purple-yellow" })).toThrow();
-  });
-});
-
 describe("ClientSettings load balancing", () => {
   it("requires opt-in when settings are new or omit load balancing", () => {
     expect(decodeClientSettings({}).loadBalancingEnabled).toBe(false);
@@ -471,22 +454,6 @@ describe("ClientSettings browser recording frame rate", () => {
   });
 });
 
-describe("ClientSettings glass opacity", () => {
-  it("defaults to a readable translucent surface", () => {
-    expect(decodeClientSettings({}).glassOpacity).toBe(80);
-  });
-
-  it.each([39, 101, 72.5])("rejects an invalid glass opacity: %s", (value) => {
-    expect(() => decodeClientSettings({ glassOpacity: value })).toThrow();
-    expect(() => decodeClientSettingsPatch({ glassOpacity: value })).toThrow();
-  });
-
-  it.each([40, 75, 100])("accepts a glass opacity within the supported range: %s", (value) => {
-    expect(decodeClientSettings({ glassOpacity: value }).glassOpacity).toBe(value);
-    expect(decodeClientSettingsPatch({ glassOpacity: value }).glassOpacity).toBe(value);
-  });
-});
-
 describe("ClientSettings sidebar font size", () => {
   it("defaults to the current sidebar size and accepts independent updates", () => {
     expect(decodeClientSettings({}).fontSizeSidebar).toBe(16);
@@ -499,20 +466,13 @@ describe("ClientSettings sidebar font size", () => {
   });
 });
 
-describe("ClientSettings appearance contrast", () => {
-  it("defaults to the theme's original contrast", () => {
-    expect(decodeClientSettings({}).appearanceContrast).toBe(100);
-  });
-
-  it.each([49, 201, 92.5])("rejects an invalid appearance contrast: %s", (value) => {
-    expect(() => decodeClientSettings({ appearanceContrast: value })).toThrow();
-    expect(() => decodeClientSettingsPatch({ appearanceContrast: value })).toThrow();
-  });
-
-  it.each([50, 100, 150, 200])("accepts an appearance contrast in range: %s", (value) => {
-    expect(decodeClientSettings({ appearanceContrast: value }).appearanceContrast).toBe(value);
-    expect(decodeClientSettingsPatch({ appearanceContrast: value }).appearanceContrast).toBe(value);
-  });
+it("ignores obsolete appearance overrides in saved settings and patches", () => {
+  const legacy = { appearanceContrast: 180, glassOpacity: 40, diffColorScheme: "blue-orange" };
+  const settings = decodeClientSettings(legacy);
+  expect(settings).not.toHaveProperty("appearanceContrast");
+  expect(settings).not.toHaveProperty("glassOpacity");
+  expect(settings).not.toHaveProperty("diffColorScheme");
+  expect(decodeClientSettingsPatch(legacy)).toEqual({});
 });
 
 describe("ClientSettings panel animations", () => {
@@ -531,21 +491,13 @@ describe("ClientSettings panel animations", () => {
   });
 });
 
-describe("ClientSettings environment identification", () => {
-  it("defaults to artwork and accepts each presentation mode", () => {
-    expect(decodeClientSettings({}).environmentIdentificationMode).toBe("artwork");
-
-    for (const mode of ["artwork", "pill", "none"] as const) {
-      expect(
-        decodeClientSettingsPatch({ environmentIdentificationMode: mode })
-          .environmentIdentificationMode,
-      ).toBe(mode);
+describe("ClientSettings legacy appearance preferences", () => {
+  it("ignores the former environment identification choice", () => {
+    for (const mode of ["artwork", "pill", "none"]) {
+      const legacy = { environmentIdentificationMode: mode };
+      expect(decodeClientSettings(legacy)).toEqual(decodeClientSettings({}));
+      expect(decodeClientSettingsPatch(legacy)).toEqual({});
     }
-  });
-
-  it("rejects unsupported presentation modes", () => {
-    expect(() => decodeClientSettings({ environmentIdentificationMode: "badge" })).toThrow();
-    expect(() => decodeClientSettingsPatch({ environmentIdentificationMode: "badge" })).toThrow();
   });
 });
 

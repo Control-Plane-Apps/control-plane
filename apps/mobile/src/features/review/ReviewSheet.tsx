@@ -492,7 +492,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
   });
   const showcaseReviewKey =
     SHOWCASE_ENABLED && parsedDiff.kind === "files" && selectedSection
-      ? `${reviewCache.threadKey}:${selectedSection.id}:${nativeBridge.tokensResetKey}:${nativeBridge.themeId}`
+      ? `${reviewCache.threadKey}:${selectedSection.id}:${nativeBridge.tokensResetKey}:${nativeBridge.themeAppearance}`
       : null;
   const handleNativeDebug = useCallback(
     (event: NativeSyntheticEvent<Record<string, unknown>>) => {
@@ -505,9 +505,9 @@ export function ReviewSheet(props: ReviewSheetProps) {
         return;
       }
       showcasedReviewDrawRef.current = showcaseReviewKey;
-      reportShowcaseSceneRendered({ scene: "review", themeId: nativeBridge.themeId });
+      reportShowcaseSceneRendered({ scene: "review", appearance: nativeBridge.themeAppearance });
     },
-    [nativeBridge.onDebug, nativeBridge.themeId, showcaseReviewKey],
+    [nativeBridge.onDebug, nativeBridge.themeAppearance, showcaseReviewKey],
   );
 
   const handleSelectFile = useCallback(

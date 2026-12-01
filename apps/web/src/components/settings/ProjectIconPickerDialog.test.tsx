@@ -53,6 +53,6 @@ describe("ProjectIconPickerDialog", () => {
 
     expect(markup).toContain('data-current="lucide"');
     expect(markup.indexOf(">Icons<")).toBeLessThan(markup.indexOf(">Emoji<"));
-    expect(markup).toContain('aria-label="Icon color"');
+    expect(markup).not.toContain('aria-label="Icon color"');
   });
 });

@@ -2,16 +2,21 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
+import { ThreadId } from "./baseSchemas.ts";
 import { ProjectStatusUpdatedPayload } from "./orchestration.ts";
 
 import {
   answeredLabel,
+  composerReplyLabel,
+  statusReplyDisplayTitle,
   countStatusesNeedingUser,
   isStatusMessageId,
   isStatusNeedingUser,
   parseStatusReply,
   PROJECT_STATUS_STALL_MINUTES_DEFAULT,
   recommendedAnswerLabel,
+  isStatusRecommendationBody,
+  recommendationReplyText,
   sortProjectStatuses,
   STATUS_REFRESH_PROMPT,
   statusBoardSignature,
@@ -25,6 +30,22 @@ import {
 } from "./projectStatus.ts";
 
 describe("project status helpers", () => {
+  it("uses a single linked thread title and falls back when the destination is ambiguous or gone", () => {
+    const a = ThreadId.make("a");
+    const b = ThreadId.make("b");
+    const lookup = (id: ThreadId) => (id === a ? "NC repair requests (Derek)" : null);
+    const title = (agents: ThreadId[]) =>
+      statusReplyDisplayTitle("Review form", { agents }, lookup);
+    expect(composerReplyLabel(title([a]), "Coordinator")).toBe("NC repair requests (Derek)");
+    expect(composerReplyLabel(title([a, b]), "Coordinator")).toBe("Review form (Coordinator)");
+    expect(composerReplyLabel("Repair form (Derek)", "You")).toBe("Repair form (Derek) (You)");
+    expect(composerReplyLabel("Room scan (week goal: ship)", "Coordinator")).toBe(
+      "Room scan (week goal: ship) (Coordinator)",
+    );
+    expect(title([b])).toBe("Review form");
+    expect(title([])).toBe("Review form");
+  });
+
   it("round-trips a composer reply and leaves ordinary messages alone", () => {
     const text = statusReplyText("Payouts", "Pilot, but only three inspectors.\n\nHold 1099s.");
     expect(parseStatusReply(text)).toEqual({
@@ -47,6 +68,13 @@ describe("project status helpers", () => {
     expect(
       parseStatusReply(statusReplyText("PDF export", "Any update?", { statusId: "pdf" })),
     ).toEqual({ title: "PDF export", body: "Any update?", statusId: "pdf" });
+    const longTitle = "Repair scope ".repeat(10) + "and\nreview";
+    expect(parseStatusReply(statusReplyText(longTitle, "Ready", { statusId: "repairs" }))).toEqual({
+      title: longTitle.replace("\n", " "),
+      body: "Ready",
+      statusId: "repairs",
+    });
+    expect(parseStatusReply(statusReplyText(longTitle, "Ordinary email"))).toBeNull();
     expect(parseStatusReply("Where are we on payouts?")).toBeNull();
   });
 
@@ -217,8 +245,27 @@ describe("statusStallOf", () => {
 
 describe("answer labels", () => {
   it("labels the open question's button as an action, never a done state", () => {
-    expect(recommendedAnswerLabel({ answer: "Sent it" })).toBe("Answer: Sent it");
+    expect(recommendedAnswerLabel({ answer: "Sent it" })).toBe("Sent it");
     expect(recommendedAnswerLabel({})).toBe("Go with recommendation");
+  });
+
+  it("matches a button label for the current question including older client wording", () => {
+    const decision = {
+      answer: "Browser paired",
+      recommendation: "Pair the browser first",
+      openedAt: "2026-10-28T12:00:00.000Z",
+    };
+    expect(recommendationReplyText({ id: "browser", title: "Browser" }, decision)).toBe(
+      "Re: Browser [status:browser@1793188800000]\n\nBrowser paired",
+    );
+    expect(isStatusRecommendationBody("Browser paired", decision)).toBe(true);
+    expect(
+      isStatusRecommendationBody("Go with your recommendation: Pair the browser first", decision),
+    ).toBe(true);
+    expect(isStatusRecommendationBody("Go with your recommendation: another plan", decision)).toBe(
+      false,
+    );
+    expect(isStatusRecommendationBody("Answer: another plan", decision)).toBe(false);
   });
 
   it("shows an answered state only once the user actually answered", () => {

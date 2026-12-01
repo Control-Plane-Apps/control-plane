@@ -1,4 +1,3 @@
-import { AlertTriangleIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
@@ -47,20 +46,15 @@ export function SidebarAssistantRow({
             role="img"
             aria-label="Question list may be stale or incomplete"
             data-testid="assistant-needs-you-stale"
-            className="shrink-0 text-warning-foreground"
+            className="sr-only"
           >
-            <AlertTriangleIcon aria-hidden className="size-3" />
+            Question list may be stale or incomplete
           </span>
         ) : null}
         {needsYou > 0 ? (
           <span
             data-testid={incomplete ? "assistant-needs-you-stale" : undefined}
-            className={cn(
-              "inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1.5 text-[11.5px] font-semibold tabular-nums",
-              incomplete
-                ? "bg-warning/15 text-warning-foreground"
-                : "bg-primary text-primary-foreground",
-            )}
+            className="workbench-sidebar-row-count workbench-sidebar-assistant-count inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1"
             aria-label={`${needsYou} ${needsYou === 1 ? "question needs" : "questions need"} you${incomplete ? ". Question list may be stale or incomplete" : ""}`}
           >
             {needsYou}

@@ -6,23 +6,32 @@ import {
   pendingAskCards,
 } from "@t3tools/client-runtime/state/assistant-home";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { AssistantNeedsYouEntry, ProjectStatus, ThreadId } from "@t3tools/contracts";
-import { useNavigate } from "@tanstack/react-router";
+import {
+  projectSourceLabel,
+  type AssistantNeedsYouEntry,
+  type ProjectStatus,
+  type ThreadId,
+} from "@t3tools/contracts";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { CheckIcon, XIcon } from "lucide-react";
 import { useMemo, useState } from "react";
 
+import { useComposerHandleContext } from "~/composerHandleContext";
 import { cn } from "~/lib/utils";
-import { useProjects, useThreadShell } from "~/state/entities";
+import { useProjects, useThreadShells } from "~/state/entities";
+import { useTasks } from "~/state/tasks";
 import { useEnvironment } from "~/state/environments";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { formatStatusAge, recommendationButtonLabel } from "../status/projectStatus.logic";
-import { statusReplyTagFor, useStatusReplyStore } from "../status/statusReplyStore";
+import { setComposerReply } from "../chat/composerReplyContext";
+import { remoteStatusReplyTagFor, statusReplyTagFor } from "../status/statusReplyStore";
 import { useMinuteNow } from "../status/ProjectStatusPanel";
 import { Button } from "../ui/button";
+import { workingOnHandoffs } from "./workingOnHandoffs";
 import { useAssistantOverviewStore } from "./assistantOverviewStore";
 import { AssistantTodayTasks } from "./AssistantTodayTasks";
-import { recommendationTextFor, useSendToThread } from "./useAssistant";
+import { useSendStatusDecision } from "./useAssistant";
 
 import { AssistantRemoteNeedsYouRow } from "./AssistantRemoteNeedsYouRow";
 import type { AssistantNeedsYouState } from "./useAssistantNeedsYou";
@@ -33,6 +42,7 @@ import type { AssistantNeedsYouState } from "./useAssistantNeedsYou";
 
 export interface AssistantOverviewProps {
   readonly assistant: EnvironmentProject;
+  readonly composerThreadId?: ThreadId;
   readonly needsYou: ReadonlyArray<AssistantNeedsYouEntry>;
   readonly needsYouStatus?: Pick<
     AssistantNeedsYouState,
@@ -45,6 +55,7 @@ export interface AssistantOverviewProps {
 
 export function AssistantOverview(props: AssistantOverviewProps) {
   const { needsYou } = props;
+  const composer = useComposerHandleContext();
   const unavailableMachines =
     props.needsYouStatus?.machines.filter(
       (machine) =>
@@ -54,6 +65,13 @@ export function AssistantOverview(props: AssistantOverviewProps) {
   const now = useMinuteNow();
   const dismissedAskIds = useAssistantOverviewStore((state) => state.dismissedAskIds);
   const dismissAsk = useAssistantOverviewStore((state) => state.dismissAsk);
+  const { tasks, environmentId: taskEnvironmentId } = useTasks();
+  const projects = useProjects();
+  const threads = useThreadShells();
+  const handoffs = useMemo(
+    () => workingOnHandoffs(tasks, taskEnvironmentId, projects, threads),
+    [tasks, taskEnvironmentId, projects, threads],
+  );
   const working = useMemo(() => {
     const own = assistantWorkingOn(props.assistant).map((status) => ({
       key: `status:${status.id}`,
@@ -61,6 +79,7 @@ export function AssistantOverview(props: AssistantOverviewProps) {
       detail: status.summary,
       tone: status.state === "queued" ? ("idle" as const) : ("working" as const),
       askId: null,
+      threadRef: null,
     }));
     const waiting = pendingAskCards(props.asks, new Set(dismissedAskIds))
       .toReversed()
@@ -68,7 +87,10 @@ export function AssistantOverview(props: AssistantOverviewProps) {
         const pending = ask.targets.filter((target) => target.answer === null);
         const who =
           pending.length === 1
-            ? `${pending[0]!.title} coordinator`
+            ? projectSourceLabel(
+                pending[0]!.projectId === props.assistant.id ? props.assistant : pending[0]!,
+                "coordinator",
+              )
             : `${pending.length} coordinators`;
         return {
           key: `ask:${ask.askId}`,
@@ -76,10 +98,11 @@ export function AssistantOverview(props: AssistantOverviewProps) {
           detail: `Asked ${who} · ${formatStatusAge(ask.createdAt, now)}`,
           tone: "working" as const,
           askId: ask.askId,
+          threadRef: null,
         };
       });
-    return [...waiting, ...own];
-  }, [dismissedAskIds, now, props.asks, props.assistant]);
+    return [...waiting, ...handoffs, ...own];
+  }, [dismissedAskIds, handoffs, now, props.asks, props.assistant]);
 
   return (
     <section
@@ -129,6 +152,15 @@ export function AssistantOverview(props: AssistantOverviewProps) {
                 item.status.decision.openedAt,
               ])}
               item={item}
+              onRemoteReply={() => {
+                const id = props.composerThreadId ?? props.assistant.assistant?.coordinatorThreadId;
+                if (!id) return;
+                const threadKey = scopedThreadKey(
+                  scopeThreadRef(props.assistant.environmentId, id),
+                );
+                setComposerReply(threadKey, { kind: "status", tag: remoteStatusReplyTagFor(item) });
+                composer?.current?.focusAtEnd();
+              }}
               first={index === 0}
               live={props.needsYouStatus?.liveEnvironmentIds.has(item.environmentId) ?? false}
             />
@@ -161,7 +193,18 @@ export function AssistantOverview(props: AssistantOverviewProps) {
                 )}
               />
               <div className="min-w-0 flex-1">
-                <p className="truncate text-sm text-foreground">{entry.title}</p>
+                {entry.threadRef !== null ? (
+                  <Link
+                    to="/$environmentId/$threadId"
+                    params={buildThreadRouteParams(entry.threadRef)}
+                    aria-label={`Open thread for ${entry.title}, ${entry.detail}`}
+                    className="block truncate rounded-sm text-sm text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {entry.title}
+                  </Link>
+                ) : (
+                  <p className="truncate text-sm text-foreground">{entry.title}</p>
+                )}
                 <p className="truncate text-xs text-muted-foreground">{entry.detail}</p>
               </div>
               {entry.askId !== null ? (
@@ -193,7 +236,9 @@ function NeedsYouRow({
   item,
   first,
   live,
+  onRemoteReply,
 }: {
+  onRemoteReply: () => void;
   item: AssistantNeedsYouEntry;
   first: boolean;
   live: boolean;
@@ -212,7 +257,7 @@ function NeedsYouRow({
   ) {
     return <ConnectedNeedsYouRow item={{ project, status: item.status }} first={first} />;
   }
-  return <AssistantRemoteNeedsYouRow item={item} first={first} />;
+  return <AssistantRemoteNeedsYouRow item={item} first={first} onReply={onRemoteReply} />;
 }
 
 function ConnectedNeedsYouRow({
@@ -223,18 +268,14 @@ function ConnectedNeedsYouRow({
   first: boolean;
 }) {
   const navigate = useNavigate();
-  const send = useSendToThread();
+  const submitDecision = useSendStatusDecision();
   const { project, status } = item;
   const coordinatorId = project.assistant!.coordinatorThreadId;
   const coordinatorRef = scopeThreadRef(project.environmentId, coordinatorId);
-  const coordinator = useThreadShell(coordinatorRef);
   const [sent, setSent] = useState(false);
-  const busy =
-    coordinator?.session?.status === "running" || coordinator?.session?.status === "starting";
-
   const openCoordinator = (status: ProjectStatus) => {
     const key = scopedThreadKey(coordinatorRef);
-    useStatusReplyStore.getState().setTag(key, statusReplyTagFor(status));
+    setComposerReply(key, { kind: "status", tag: statusReplyTagFor(status) });
     void navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(coordinatorRef),
@@ -242,20 +283,8 @@ function ConnectedNeedsYouRow({
   };
 
   const accept = async () => {
-    const text = recommendationTextFor(status);
-    if (text === null) return;
-    // A busy coordinator would be steered mid-turn; its own composer queues instead.
-    if (busy || coordinator === null) {
-      openCoordinator(status);
-      return;
-    }
     setSent(true);
-    const ok = await send({
-      environmentId: project.environmentId,
-      threadId: coordinatorId as ThreadId,
-      text,
-      runtimeMode: coordinator.runtimeMode,
-    });
+    const ok = await submitDecision(project, status, recommendationButtonLabel(status.decision));
     if (!ok) setSent(false);
   };
 
@@ -266,7 +295,7 @@ function ConnectedNeedsYouRow({
     >
       <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
         <ProjectFavicon project={project} className="size-3.5 shrink-0" />
-        <span className="shrink-0">{project.title}</span>
+        <span className="shrink-0">{projectSourceLabel(project)}</span>
         <span aria-hidden>·</span>
         <span className="truncate font-medium text-foreground">{status.title}</span>
       </div>

@@ -2,7 +2,6 @@ import {
   askAnswerMessageIds,
   assistantWorkingOn,
   collectAskCards,
-  collectNeedsYou,
   isGlobalAssistant,
 } from "@t3tools/client-runtime/state/assistant-home";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -21,6 +20,7 @@ import {
   latestAssistantBrief,
   withoutAnsweredMessages,
 } from "./assistantScreen.logic";
+import { useMobileNeedsYou } from "./useMobileNeedsYou";
 import { useNeedsYouActions } from "./useNeedsYouActions";
 
 // Fork-owned. Turns the thread screen into the iPhone Assistant when the open
@@ -31,7 +31,10 @@ import { useNeedsYouActions } from "./useNeedsYouActions";
 export interface AssistantScreen<E> {
   readonly feed: ReadonlyArray<E>;
   readonly listHeader: ReactNode;
-  readonly renderEntryAccessory: (entry: { readonly id: string }) => ReactNode;
+  readonly renderEntryAccessory: (
+    entry: { readonly id: string },
+    renderMarkdown: (markdown: string) => ReactNode,
+  ) => ReactNode;
   readonly composerPlaceholder: string;
   readonly iosRightItems: ReadonlyArray<NativeStackHeaderItem>;
   readonly androidActions: ReadonlyArray<AndroidHeaderAction>;
@@ -59,7 +62,6 @@ export function useAssistantScreen<
   const projects = useProjects();
   const serverConfig = useEnvironmentServerConfig(active ? project.environmentId : null);
   const actions = useNeedsYouActions();
-  const reach = serverConfig?.settings.assistant?.projects ?? null;
   const environmentId = project?.environmentId ?? null;
 
   const environmentProjects = useMemo(
@@ -70,10 +72,7 @@ export function useAssistantScreen<
     () => new Map(environmentProjects.map((candidate) => [candidate.id as string, candidate])),
     [environmentProjects],
   );
-  const needsYou = useMemo(
-    () => (active ? collectNeedsYou(environmentProjects, reach) : []),
-    [active, environmentProjects, reach],
-  );
+  const needsYou = useMobileNeedsYou(active ? environmentId : null);
   const workingOn = useMemo(() => (active ? assistantWorkingOn(project) : []), [active, project]);
   const brief = useMemo(
     () => (active && detail !== null ? latestAssistantBrief(detail.messages, project.id) : null),
@@ -117,13 +116,14 @@ export function useAssistantScreen<
   }, [assistantProjectId, environmentId, navigation]);
 
   const renderEntryAccessory = useCallback(
-    (entry: { readonly id: string }) => {
+    (entry: { readonly id: string }, renderMarkdown: (markdown: string) => ReactNode) => {
       const cards = anchoredCards.get(entry.id);
       if (cards === undefined || environmentId === null) return null;
       return (
         <AssistantAskCards
           environmentId={environmentId}
           cards={cards}
+          renderMarkdown={renderMarkdown}
           projectsById={projectsById}
         />
       );

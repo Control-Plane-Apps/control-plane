@@ -1,3 +1,5 @@
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { AsyncResult } from "effect/unstable/reactivity";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { selectTaskProjectOptions } from "@t3tools/client-runtime/state/assistants";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -27,6 +29,7 @@ import {
   type TaskLifecycleProject,
 } from "@t3tools/client-runtime/state/projects";
 import {
+  recommendationReplyText,
   findGlobalAssistantProject,
   taskPeriodFor,
   TASK_INTENT_MAX,
@@ -43,9 +46,12 @@ import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
 import { ControlPillMenu } from "../../components/ControlPill";
 import { cn } from "../../lib/cn";
+import type { Preferences } from "../../persistence/mobile-preferences";
+import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
 import { useThreadShells } from "../../state/entities";
+import { AssistantMark } from "../assistant/AssistantMark";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
-import { recommendationReplyText, statusReplyTagFor } from "../status/projectStatus.logic";
+import { statusReplyTagFor } from "../status/projectStatus.logic";
 import { prepareStatusReply } from "../status/ProjectStatusRouteScreen";
 import { sendThreadMessage } from "../status/statusReplyStore";
 import { PlanTaskRow, type PlanTaskRowContext } from "./PlanTaskRow";
@@ -172,7 +178,21 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [selecting, setSelecting] = useState(false);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [showCompleted, setShowCompleted] = useState(false);
+  const preferences = useAtomValue(mobilePreferencesAtom);
+  const savePreferences = useAtomSet(updateMobilePreferencesAtom);
+  const showCompleted =
+    AsyncResult.isSuccess(preferences) &&
+    preferences.value.expandedCompletedTaskViews?.includes(view) === true;
+  const toggleCompleted = () => {
+    savePreferences(() => (current: Preferences) => {
+      const expanded = current.expandedCompletedTaskViews ?? [];
+      return {
+        expandedCompletedTaskViews: expanded.includes(view)
+          ? expanded.filter((key) => key !== view)
+          : [...expanded, view],
+      };
+    });
+  };
   const setView = useCallback((next: PlanTasksView) => {
     setViewState(next);
     setExpandedId(null);
@@ -299,8 +319,8 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
 
   const lifecycleProjects = projects as ReadonlyArray<TaskLifecycleProject>;
   const visible = useCallback(
-    (list: ReadonlyArray<Task>) => filterTasksByProject(list, projectFilter),
-    [projectFilter],
+    (list: ReadonlyArray<Task>) => filterTasksByProject(list, projectFilter, projects),
+    [projectFilter, projects],
   );
 
   const toggleExpanded = useCallback(
@@ -455,7 +475,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       <>
         <TextLink
           label={showCompleted ? "Hide completed" : `Show completed · ${done.length}`}
-          onPress={() => setShowCompleted((value) => !value)}
+          onPress={toggleCompleted}
           align="left"
         />
         {showCompleted ? <TaskCard>{renderList(done)}</TaskCard> : null}
@@ -1285,6 +1305,7 @@ function SelectionBar(props: {
       {hasAssistant ? (
         <BarButton
           label="Hand to Assistant"
+          leading={<AssistantMark size={15} />}
           disabled={disabled}
           onPress={props.onHandToAssistant}
         />
@@ -1308,6 +1329,7 @@ function SelectionBar(props: {
 function BarButton(props: {
   readonly label: string;
   readonly icon?: Parameters<typeof symbol>[0];
+  readonly leading?: ReactNode;
   readonly disabled?: boolean;
   readonly onPress?: () => void;
 }) {
@@ -1329,6 +1351,7 @@ function BarButton(props: {
         backgroundColor: palette.chip,
       })}
     >
+      {props.leading}
       {props.icon !== undefined ? (
         <SymbolView
           name={symbol(props.icon, "build")}

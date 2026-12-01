@@ -2,8 +2,7 @@ import { Pressable, View } from "react-native";
 import { ScopedTheme, ScopedVariables } from "uniwind";
 
 import { AppText as Text } from "../../../../components/AppText";
-import { type MobileThemeIds, type MobileThemeMode } from "../../../../lib/mobileTheme";
-import { getMobileUniwindThemeName } from "../../../../lib/mobileThemeRuntime";
+import { type MobileThemeMode } from "../../../../lib/mobileTheme";
 import { cn } from "../../../../lib/cn";
 import { useAppearancePreferences } from "../AppearancePreferencesProvider";
 
@@ -45,18 +44,18 @@ function PreviewPane(props: { readonly compact?: boolean }) {
   );
 }
 
-function ModePreview(props: { readonly mode: MobileThemeMode; readonly themeIds: MobileThemeIds }) {
+function ModePreview(props: { readonly mode: MobileThemeMode }) {
   const { themeVariablesByAppearance } = useAppearancePreferences();
   if (props.mode === "system") {
     return (
       <View className="h-24 w-14 self-center rounded-[16px] border-[1.5px] border-border bg-drawer p-[3px]">
         <View className="flex-1 flex-row overflow-hidden rounded-[11px]">
-          <ScopedTheme theme={getMobileUniwindThemeName(props.themeIds.light, "light")}>
+          <ScopedTheme theme="light">
             <ScopedVariables variables={themeVariablesByAppearance.light}>
               <PreviewPane compact />
             </ScopedVariables>
           </ScopedTheme>
-          <ScopedTheme theme={getMobileUniwindThemeName(props.themeIds.dark, "dark")}>
+          <ScopedTheme theme="dark">
             <ScopedVariables variables={themeVariablesByAppearance.dark}>
               <PreviewPane compact />
             </ScopedVariables>
@@ -68,7 +67,7 @@ function ModePreview(props: { readonly mode: MobileThemeMode; readonly themeIds:
   }
 
   return (
-    <ScopedTheme theme={getMobileUniwindThemeName(props.themeIds[props.mode], props.mode)}>
+    <ScopedTheme theme={props.mode}>
       <View className="h-24 w-14 self-center rounded-[16px] border-[1.5px] border-border bg-drawer p-[3px]">
         <View className="flex-1 flex-row overflow-hidden rounded-[11px]">
           <ScopedVariables variables={themeVariablesByAppearance[props.mode]}>
@@ -87,7 +86,6 @@ function ModeCard(props: {
   readonly mode: MobileThemeMode;
   readonly onPress: () => void;
   readonly selected: boolean;
-  readonly themeIds: MobileThemeIds;
 }) {
   return (
     <Pressable
@@ -101,7 +99,7 @@ function ModeCard(props: {
       disabled={props.disabled}
       onPress={props.onPress}
     >
-      <ModePreview mode={props.mode} themeIds={props.themeIds} />
+      <ModePreview mode={props.mode} />
       <Text
         className={
           props.selected
@@ -120,7 +118,7 @@ function SectionLabel({ children }: { readonly children: string }) {
 }
 
 export function ThemeAppearanceSection() {
-  const { isReady, setThemeMode, themeIds, themeMode } = useAppearancePreferences();
+  const { isReady, setThemeMode, themeMode } = useAppearancePreferences();
 
   return (
     <View className="gap-6">
@@ -135,7 +133,6 @@ export function ThemeAppearanceSection() {
               mode={mode.id}
               onPress={() => setThemeMode(mode.id)}
               selected={mode.id === themeMode}
-              themeIds={themeIds}
             />
           ))}
         </View>

@@ -1,20 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
-import { BUILT_IN_THEME_IDS, BUILT_IN_THEMES, T3_CHAT_THEME } from "@t3tools/shared/themePalettes";
 import { readDefaultMobileThemeVariables } from "./mobileTheme.test-support";
 
-import {
-  createMobileThemePairPatch,
-  createMobileThemeSelectionPatch,
-  createMobileThemeVariables,
-  DEFAULT_MOBILE_THEME_ID,
-  getMobileThemePreviewColors,
-  getMobileThemeVariables,
-  normalizeMobileThemeId,
-  normalizeMobileThemeMode,
-  resolveMobileThemeIds,
-  themeColorWithAlpha,
-  themeColorToNativeColor,
-} from "./mobileTheme";
+import { normalizeMobileThemeMode, themeColorWithAlpha } from "./mobileTheme";
 
 function relativeLuminance(hex: string): number {
   const channels = hex
@@ -48,24 +35,6 @@ function compositeOver(overlay: string, background: string): string {
 }
 
 describe("mobile themes", () => {
-  it("declares every runtime theme variable in the static stylesheet", () => {
-    const generatedVariables = createMobileThemeVariables(T3_CHAT_THEME.colors, "light");
-    expect(Object.keys(readDefaultMobileThemeVariables("light")).sort()).toEqual(
-      Object.keys(generatedVariables).sort(),
-    );
-    expect(Object.keys(readDefaultMobileThemeVariables("dark")).sort()).toEqual(
-      Object.keys(generatedVariables).sort(),
-    );
-  });
-
-  it("shares all built-in desktop palettes", () => {
-    expect(BUILT_IN_THEMES.map((theme) => theme.id)).toEqual(BUILT_IN_THEME_IDS);
-    for (const themeId of BUILT_IN_THEME_IDS) {
-      expect(getMobileThemeVariables(themeId, "light")["--color-screen"]).toMatch(/^#/);
-      expect(getMobileThemeVariables(themeId, "dark")["--color-screen"]).toMatch(/^#/);
-    }
-  });
-
   it("uses the Workbench palette as the default", () => {
     expect(readDefaultMobileThemeVariables("light")["--color-screen"]).toBe("#f2f2f0");
     expect(readDefaultMobileThemeVariables("dark")["--color-screen"]).toBe("#0d0e0f");
@@ -76,75 +45,9 @@ describe("mobile themes", () => {
     );
   });
 
-  it("applies palette overrides on top of the selected built-in theme", () => {
-    const variables = getMobileThemeVariables("ocean", "dark", {
-      "--color-primary": "#123456",
-    });
-
-    expect(variables["--color-primary"]).toBe("#123456");
-    expect(variables["--color-screen"]).toMatch(/^#/);
-  });
-
-  it("derives preview colors from the selected palette", () => {
-    expect(getMobileThemePreviewColors(DEFAULT_MOBILE_THEME_ID, "light")).toEqual({
-      canvas: "#f2f2f0",
-      accent: "#ecece9",
-      messageAction: "#1b1b19",
-    });
-    const desktopOcean = BUILT_IN_THEMES.find((theme) => theme.id === "ocean")!;
-    expect(getMobileThemePreviewColors("ocean", "light")).toEqual({
-      canvas: themeColorToNativeColor(desktopOcean.colors.canvas),
-      accent: themeColorToNativeColor(desktopOcean.colors.accent),
-      messageAction: themeColorToNativeColor(desktopOcean.colors.messageAction),
-    });
-  });
-
-  it("normalizes persisted theme preferences", () => {
-    // Workbench is the only palette: retired and unknown ids migrate to it.
-    expect(normalizeMobileThemeId("ocean")).toBe(DEFAULT_MOBILE_THEME_ID);
-    expect(normalizeMobileThemeId("material-you")).toBe(DEFAULT_MOBILE_THEME_ID);
-    expect(normalizeMobileThemeId("missing-theme")).toBe(DEFAULT_MOBILE_THEME_ID);
+  it("uses System for obsolete appearance values", () => {
+    expect(normalizeMobileThemeMode("grove")).toBe("system");
     expect(normalizeMobileThemeMode("dark")).toBe("dark");
-    expect(normalizeMobileThemeMode("sepia")).toBe("system");
-  });
-
-  it("migrates every saved theme choice to Workbench", () => {
-    const defaultPair = { light: DEFAULT_MOBILE_THEME_ID, dark: DEFAULT_MOBILE_THEME_ID };
-    expect(resolveMobileThemeIds({ themeId: "grove" })).toEqual(defaultPair);
-    expect(
-      resolveMobileThemeIds({ themeId: "grove", lightThemeId: "iris", darkThemeId: "ocean" }),
-    ).toEqual(defaultPair);
-    expect(resolveMobileThemeIds({ themeId: "grove", lightThemeId: "missing" })).toEqual(
-      defaultPair,
-    );
-  });
-
-  it("changes either theme without switching the active appearance", () => {
-    const themeIds = { light: "t3-chat", dark: "grove" } as const;
-    expect(createMobileThemeSelectionPatch(themeIds, "light", "dark", "ocean")).toEqual({
-      lightThemeId: "t3-chat",
-      darkThemeId: "ocean",
-      themeId: "t3-chat",
-    });
-    expect(createMobileThemeSelectionPatch(themeIds, "light", "light", "iris")).toEqual({
-      lightThemeId: "iris",
-      darkThemeId: "grove",
-      themeId: "iris",
-    });
-  });
-
-  it("changes both appearance themes from the card action", () => {
-    expect(createMobileThemePairPatch("ember")).toEqual({
-      lightThemeId: "ember",
-      darkThemeId: "ember",
-      themeId: "ember",
-    });
-  });
-
-  it("converts OKLCH colors to React Native sRGB ColorValues", () => {
-    expect(themeColorToNativeColor("oklch(1 0 0)")).toBe("#ffffff");
-    expect(themeColorToNativeColor("oklch(0 0 0)")).toBe("#000000");
-    expect(themeColorToNativeColor("#123456")).toBe("#123456");
   });
 
   it("changes native palette color opacity for fades", () => {
@@ -152,76 +55,6 @@ describe("mobile themes", () => {
     expect(themeColorWithAlpha("rgba(18, 52, 86, 0.98)", 0)).toBe("rgba(18, 52, 86, 0)");
   });
 
-  it("maps semantic palette roles onto every mobile color variable", () => {
-    const variables = createMobileThemeVariables(T3_CHAT_THEME.colors, "light");
-    expect(Object.keys(variables)).toHaveLength(90);
-    expect(variables["--color-sheet-solid"]).toBe(
-      themeColorToNativeColor(T3_CHAT_THEME.colors.chrome),
-    );
-    expect(variables["--color-warning"]).toBe(
-      themeColorToNativeColor(T3_CHAT_THEME.colors.warningSurface),
-    );
-    expect(variables["--color-warning-foreground"]).toBe(
-      themeColorToNativeColor(T3_CHAT_THEME.colors.warningForeground),
-    );
-    expect(variables["--color-primary"]).not.toBe(variables["--color-screen"]);
-    expect(variables["--color-primary-shadow"]).toBe("#000000");
-    expect(variables["--color-backdrop"]).toBe("rgba(0, 0, 0, 0.22)");
-    expect(variables["--color-drawer-shadow"]).toBe("rgba(0, 0, 0, 0.12)");
-    expect(variables["--color-user-bubble-foreground"]).toMatch(/^#/);
-  });
-
-  it("keeps every built-in shadow and backdrop black-based in dark mode", () => {
-    for (const themeId of BUILT_IN_THEME_IDS) {
-      const variables = getMobileThemeVariables(themeId, "dark");
-      expect(variables["--color-primary-shadow"]).toBe("#000000");
-      expect(variables["--color-backdrop"]).toBe("rgba(0, 0, 0, 0.48)");
-      expect(variables["--color-drawer-shadow"]).toBe("rgba(0, 0, 0, 0.32)");
-    }
-  });
-
-  it("keeps placeholders and selected-row labels readable on their mobile surfaces", () => {
-    for (const themeId of BUILT_IN_THEME_IDS) {
-      for (const appearance of ["light", "dark"] as const) {
-        const variables = getMobileThemeVariables(themeId, appearance);
-        expect(
-          contrastRatio(variables["--color-placeholder"], variables["--color-input"]),
-        ).toBeGreaterThanOrEqual(4.5);
-      }
-    }
-
-    for (const themeId of BUILT_IN_THEME_IDS) {
-      for (const appearance of ["light", "dark"] as const) {
-        const variables = getMobileThemeVariables(themeId, appearance);
-        expect(
-          contrastRatio(
-            variables["--color-user-bubble-foreground"],
-            variables["--color-user-bubble"],
-          ),
-        ).toBeGreaterThanOrEqual(4.5);
-        expect(
-          contrastRatio(
-            variables["--color-user-bubble-skill-foreground"],
-            variables["--color-user-bubble"],
-          ),
-        ).toBeGreaterThanOrEqual(4.5);
-        expect(variables["--color-user-bubble-skill-foreground"]).not.toBe(
-          variables["--color-user-bubble-foreground"],
-        );
-        const fenceSurface = compositeOver(
-          variables["--color-md-user-fence-bg"],
-          variables["--color-user-bubble"],
-        );
-        expect(fenceSurface).not.toBe(variables["--color-user-bubble"]);
-        expect(
-          contrastRatio(variables["--color-md-user-fence-text"], fenceSurface),
-        ).toBeGreaterThanOrEqual(4.5);
-      }
-    }
-  });
-
-  // The default palette lives in global.css rather than BUILT_IN_THEMES, so the loops above
-  // never reached it; it kept an unreadable hardcoded bubble until this covered it.
   it("keeps the default user bubble readable in both appearances", () => {
     for (const appearance of ["light", "dark"] as const) {
       const variables = readDefaultMobileThemeVariables(appearance);

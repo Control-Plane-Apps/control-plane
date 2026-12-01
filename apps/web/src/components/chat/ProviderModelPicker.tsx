@@ -46,7 +46,6 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   activeProviderIconClassName?: string;
   instanceIndicatorBackground?: string;
   size?: ComposerControlSize;
-  isComposerOwned?: boolean;
   disabled?: boolean;
   terminalOpen?: boolean;
   settingsMenu?: Omit<
@@ -218,12 +217,14 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       }}
     >
       <PopoverTrigger
+        ref={triggerRef}
         render={
           <ComposerControl
-            ref={triggerRef}
             data-composer-settings-trigger={props.settingsMenu ? "" : undefined}
             data-composer-shortcut={
-              props.settingsMenu ? "composer.mode composer.effort" : undefined
+              props.settingsMenu
+                ? "composer.host composer.effort composer.mode composer.workspace"
+                : undefined
             }
             aria-label={
               props.settingsMenu ? "Composer settings" : (props.triggerAriaLabel ?? allModelNames)
@@ -233,7 +234,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             data-chat-provider-model-picker="true"
             className={cn(
               "min-w-0 shrink justify-between whitespace-nowrap",
-              !props.isComposerOwned && "max-w-48 sm:max-w-56",
+              !props.settingsMenu && "max-w-48 sm:max-w-56",
               props.triggerClassName,
             )}
             disabled={props.disabled && !props.settingsMenu}
@@ -253,14 +254,13 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                       key={`${selection.instanceId}:${selection.model}`}
                       driverKind={selection.entry.driverKind}
                       displayName={selection.entry.displayName}
-                      accentColor={selection.entry.accentColor}
                       className="size-4 rounded-full bg-[var(--chat-composer-glass-surface,var(--background))] ring-2 ring-[var(--chat-composer-glass-surface,var(--background))]"
                       iconClassName="size-4"
                     />
                   ) : null,
                 )}
               {selectedEntries.length > 3 ? (
-                <span className="relative z-30 flex size-4 items-center justify-center rounded-full bg-[var(--chat-composer-glass-surface,var(--background))] text-[9px] ring-2 ring-[var(--chat-composer-glass-surface,var(--background))]">
+                <span className="relative z-30 flex size-4 items-center justify-center rounded-full bg-[var(--chat-composer-glass-surface,var(--background))] text-[0.5625rem] ring-2 ring-[var(--chat-composer-glass-surface,var(--background))]">
                   +{selectedEntries.length - 3}
                 </span>
               ) : null}
@@ -269,13 +269,12 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             <ProviderInstanceIcon
               driverKind={activeEntry.driverKind}
               displayName={activeEntry.displayName}
-              accentColor={activeEntry.accentColor}
               showBadge={showInstanceBadge}
               className="size-4"
               iconClassName={cn("size-4", props.activeProviderIconClassName)}
               indicatorBackground={props.instanceIndicatorBackground ?? "var(--contrast-input)"}
               badgeClassName={cn(
-                "right-[-0.125rem] bottom-[-0.125rem] h-3 min-w-3 px-0.5 text-[7px]",
+                "right-[-0.125rem] bottom-[-0.125rem] h-3 min-w-3 px-0.5 text-[0.4375rem]",
                 size === "xs" && "shadow-none",
               )}
             />
@@ -311,23 +310,35 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         </span>
       </PopoverTrigger>
       <PopoverPopup
-        {...(props.isComposerOwned ? composerFloatingLayerProps : {})}
+        {...(props.settingsMenu ? composerFloatingLayerProps : {})}
         align="start"
         {...(showSettings
           ? {
               side: "top" as const,
-              sideOffset: 8,
-              alignOffset: 12,
-              anchor: () =>
-                triggerRef.current?.closest<HTMLElement>("[data-chat-composer-form]") ??
-                triggerRef.current!,
+              collisionAvoidance: {
+                side: "flip",
+                align: "shift",
+                fallbackAxisSide: "none",
+              } as const,
+              sideOffset: ({ side }) => {
+                const chip = triggerRef.current;
+                const card = chip?.closest("[data-chat-composer-form]");
+                if (!chip || !card) return 8;
+                const triggerRect = chip.getBoundingClientRect();
+                const cardRect = card.getBoundingClientRect();
+                const inset =
+                  side === "top"
+                    ? triggerRect.top - cardRect.top
+                    : cardRect.bottom - triggerRect.bottom;
+                return 8 + Math.max(0, inset);
+              },
               "data-composer-settings-popup": true,
               "aria-label": "Composer settings",
             }
           : {})}
         className={cn(
           "before:hidden [--viewport-inline-padding:0]",
-          showSettings && "rounded-[14px] bg-(--surface)! shadow-(--shadow-pop)!",
+          showSettings && "rounded-[0.875rem] bg-(--surface)! shadow-(--shadow-pop)!",
         )}
         viewportClassName={
           showSettings
@@ -338,7 +349,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         {showSettings && props.settingsMenu ? (
           <ComposerSettings
             {...props.settingsMenu}
-            modelLabel={multipleLabel ?? triggerTitle}
+            modelLabel={props.triggerLabel ?? multipleLabel ?? triggerTitle}
             modelDisabled={props.disabled}
             onOpenModel={() => setSettingsVisible(false)}
             onClose={() => setIsMenuOpen(false)}

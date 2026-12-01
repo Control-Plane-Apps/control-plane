@@ -1,3 +1,4 @@
+import { useCompletedTaskVisibility } from "./useCompletedTaskVisibility";
 import { useTasksKeyboard } from "./useTasksKeyboard";
 import {
   allTasks,
@@ -21,6 +22,7 @@ import {
   type TaskLifecycleThread,
 } from "@t3tools/client-runtime/state/projects";
 import {
+  projectSourceLabel,
   findGlobalAssistantProject,
   taskPeriodFor,
   type Task,
@@ -115,14 +117,14 @@ function ProjectFilterMenu(props: {
   );
   return (
     <Menu>
-      <MenuTrigger className="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border border-(--border-strong) px-3 text-[13px] font-medium text-(--text-2) hover:bg-(--hover)">
+      <MenuTrigger className="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border border-(--border-strong) px-3 text-[0.8125rem] font-medium text-(--text-2) hover:bg-(--hover)">
         {selected}
         <ChevronDownIcon aria-hidden className="size-3 text-muted-foreground" />
       </MenuTrigger>
       <MenuPopup align="end" className="w-48">
         {item(null, "All projects")}
         <MenuSeparator />
-        {projects.map((project) => item(project.id, project.title))}
+        {projects.map((project) => item(project.id, projectSourceLabel(project)))}
         {item("none", "No project")}
       </MenuPopup>
     </Menu>
@@ -237,7 +239,7 @@ function RangeTab(props: {
       aria-selected={props.selected}
       aria-label={label}
       className={cn(
-        "inline-flex h-[30px] cursor-pointer items-center rounded-full border border-transparent px-[11px] text-[13px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "inline-flex h-[30px] cursor-pointer items-center rounded-full border border-transparent px-[11px] text-[0.8125rem] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
         props.selected
           ? "bg-(--selected) text-foreground"
           : "text-(--text-2) hover:bg-(--hover) hover:text-foreground",
@@ -275,8 +277,8 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
   const sync = taskSyncIndicator(useTaskSync().status);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const quickAddShortcut = shortcutLabelForCommand(keybindings, "tasks.quickAdd");
-  const { expandedId, toggle } = useExpandedTask();
-  const [showCompleted, setShowCompleted] = useState(true);
+  const { expandedId, toggle, open: openTask } = useExpandedTask();
+  const [showCompleted, setShowCompleted] = useCompletedTaskVisibility(view);
   // A link that names an excluded Project (the Assistant, an archived Project)
   // falls back to All projects, in the filter and in the URL.
   const projectFilterExcluded =
@@ -295,8 +297,8 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
     });
   }, [projectFilterExcluded, navigate, search, view]);
   const tasks = useMemo(
-    () => filterTasksByProject(allTaskRecords, projectFilter),
-    [allTaskRecords, projectFilter],
+    () => filterTasksByProject(allTaskRecords, projectFilter, projects),
+    [allTaskRecords, projectFilter, projects],
   );
   const visibleTasks = useMemo(() => {
     if (view === "today")
@@ -343,6 +345,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
     onMove: (id) => setMoveRequest((current) => ({ id, sequence: (current?.sequence ?? 0) + 1 })),
   });
   const context: TaskRowContext = {
+    environmentId,
     today,
     actions,
     projects,
@@ -393,14 +396,14 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
     return () => window.removeEventListener("keydown", onKeyDown, { capture: true });
   }, [keybindings, navigate, projectFilter]);
 
-  // Opened from a chat's proposal block: scroll to those rows and light them
-  // up briefly, then drop the param so a reload does not replay it.
-  const highlight = search.highlight;
+  // A proposal block highlights its rows. An Assistant card link also opens task details.
+  const { highlight, expand } = search;
   const mainRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const ids = decodeTaskHighlight(highlight);
+    const ids = expand ? [expand] : decodeTaskHighlight(highlight);
     const root = mainRef.current;
     if (ids.length === 0 || root === null) return;
+    if (expand) openTask(expand);
     const rows = ids.flatMap((id) => [
       ...root.querySelectorAll<HTMLElement>(`[data-task-id="${CSS.escape(id)}"]`),
     ]);
@@ -420,7 +423,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
       for (const row of rows) delete row.dataset.highlighted;
     };
     // Runs once per highlight request, not on every search change.
-  }, [highlight, view]);
+  }, [expand, highlight, openTask, view]);
 
   const shortcutFor = (index: number) => {
     const command = taskRangeCommandForIndex(index);
@@ -538,7 +541,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
               key={weekIntent?.text ?? ""}
               intent={weekIntent}
               placeholder="Set this week's intent"
-              className="text-[15px] leading-[23px]"
+              className="text-[0.9375rem] leading-[1.4375rem]"
               onSave={saveIntent("week")}
             />
           </AsideSection>
@@ -565,7 +568,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
           key={`${period.startsOn}:${intent?.text ?? ""}`}
           intent={intent}
           placeholder={`Set this ${horizon}'s intent`}
-          className="pt-4 text-[15px]"
+          className="pt-4 text-[0.9375rem]"
           onSave={saveIntent(horizon)}
         />
         {proposedHere.length > 0 ? (
@@ -587,7 +590,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
               key={taskIntentFor(intents, parent, today)?.text ?? ""}
               intent={taskIntentFor(intents, parent, today)}
               placeholder={`Set this ${parent}'s intent`}
-              className="text-[15px] leading-[23px]"
+              className="text-[0.9375rem] leading-[1.4375rem]"
               onSave={saveIntent(parent)}
             />
           </AsideSection>
@@ -621,7 +624,9 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
                 className="rounded-xl border border-transparent px-2.5 pt-3 pb-1 transition-colors data-[day-drop-over=true]:border-primary data-[day-drop-over=true]:border-dashed data-[day-drop-over=true]:bg-primary/5"
               >
                 <div className="flex items-baseline gap-2 pb-1">
-                  <h2 className="font-semibold text-[15px]">{formatTaskDayTitle(group.date)}</h2>
+                  <h2 className="font-semibold text-[0.9375rem]">
+                    {formatTaskDayTitle(group.date)}
+                  </h2>
                   <span className="text-muted-foreground text-xs">
                     {formatUpcomingOffset(group.date, today)}
                   </span>
@@ -654,7 +659,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
             key={weekIntent?.text ?? ""}
             intent={weekIntent}
             placeholder="Set this week's intent"
-            className="text-[15px] leading-[23px]"
+            className="text-[0.9375rem] leading-[1.4375rem]"
             onSave={saveIntent("week")}
           />
         </AsideSection>
@@ -751,7 +756,8 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
               <div
                 ref={mainRef}
                 className={cn(
-                  "mx-auto w-full max-w-[980px] px-5 pt-8 sm:px-10 sm:pt-10",
+                  "mx-auto w-full px-5 pt-8 sm:px-10 sm:pt-10",
+                  view === "today" ? "@container/today max-w-[1360px]" : "max-w-[980px]",
                   selectedTasks.length > 0 ? "pb-28" : "pb-16",
                 )}
               >
@@ -759,7 +765,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
                   electron={isElectron}
                   className="h-auto min-h-8 flex-wrap gap-x-3 gap-y-2 px-0 sm:px-0"
                 >
-                  <h1 className="min-w-0 flex-auto text-[26px] leading-8 font-semibold tracking-[-0.015em]">
+                  <h1 className="min-w-0 flex-auto text-[1.625rem] leading-8 font-semibold tracking-[-0.015em]">
                     {title}
                   </h1>
                   <div className="no-drag flex flex-wrap items-center gap-1.5">
@@ -793,8 +799,15 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
                     goTo(next, projectFilter === null ? {} : { project: projectFilter })
                   }
                 />
-                <div className="flex flex-col gap-9 lg:flex-row lg:gap-12">
-                  <div className="min-w-0 flex-1">
+                <div
+                  className={cn(
+                    "flex flex-col gap-9",
+                    view === "today"
+                      ? "@min-[54rem]/today:flex-row @min-[54rem]/today:justify-between"
+                      : "lg:flex-row lg:gap-12",
+                  )}
+                >
+                  <div className={cn("min-w-0 flex-1", view === "today" && "max-w-[760px]")}>
                     {environmentId !== null &&
                     !taskEnvironmentStatus.connected &&
                     taskEnvironmentStatus.phase !== null ? (
@@ -810,7 +823,14 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
                     {body}
                   </div>
                   {aside !== null ? (
-                    <aside className="flex shrink-0 flex-col gap-9 pt-1.5 lg:w-[260px]">
+                    <aside
+                      className={cn(
+                        "flex min-w-0 shrink-0 flex-col gap-9 pt-1.5",
+                        view === "today"
+                          ? "max-w-[760px] @min-[54rem]/today:w-[clamp(380px,36cqw,420px)]"
+                          : "lg:w-[260px]",
+                      )}
+                    >
                       {aside}
                     </aside>
                   ) : null}

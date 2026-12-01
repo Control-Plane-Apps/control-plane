@@ -96,18 +96,11 @@ export function ProviderIcon(props: ProviderIconProps) {
   );
 }
 
-/**
- * `ProviderIcon` plus the web sidebar's account badge: an accent-color
- * initials bubble in the bottom-right corner, drawn when `showBadge` is set
- * (accent color present, or several instances share this driver). The glyph
- * dims to 60% opacity while the badge stays fully saturated, matching
- * `apps/web/src/components/chat/ProviderInstanceIcon.tsx`.
- */
+/** Identifies an account when multiple provider instances share a driver. */
 export function ProviderInstanceIcon(props: {
   readonly provider: string | null | undefined;
   readonly size?: number;
   readonly displayName: string;
-  readonly accentColor?: string;
   readonly showBadge?: boolean;
   readonly surfaceColor: string;
 }) {
@@ -118,7 +111,7 @@ export function ProviderInstanceIcon(props: {
       </View>
       {props.showBadge ? (
         <View
-          className={props.accentColor ? undefined : "bg-card"}
+          className="bg-card"
           style={{
             position: "absolute",
             right: -3,
@@ -129,18 +122,16 @@ export function ProviderInstanceIcon(props: {
             borderRadius: 999,
             borderWidth: 1,
             borderColor: props.surfaceColor,
-            backgroundColor: props.accentColor,
             alignItems: "center",
             justifyContent: "center",
           }}
         >
           <Text
-            className={props.accentColor ? undefined : "text-foreground-muted"}
+            className="text-foreground-muted"
             style={{
               fontSize: 7,
               fontWeight: "600",
               lineHeight: 9,
-              color: props.accentColor ? "#ffffff" : undefined,
             }}
           >
             {providerInstanceInitials(props.displayName)}

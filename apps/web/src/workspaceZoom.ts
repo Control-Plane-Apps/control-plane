@@ -19,7 +19,6 @@ export const WORKSPACE_ZOOM_STORAGE_KEY = "t3code:workspace-zoom-level";
 export const WORKSPACE_ZOOM_STEP = 0.5;
 export const WORKSPACE_ZOOM_MIN_LEVEL = -4;
 export const WORKSPACE_ZOOM_MAX_LEVEL = 6;
-export const WORKSPACE_ZOOM_WHEEL_THRESHOLD = 40;
 
 export function clampWorkspaceZoomLevel(level: number): number {
   if (!Number.isFinite(level)) return 0;

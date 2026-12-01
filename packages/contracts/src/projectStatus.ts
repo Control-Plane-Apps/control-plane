@@ -278,7 +278,28 @@ export function statusReplyText(title: string, body: string, ref?: StatusReplyRe
     ref === undefined
       ? ""
       : ` [status:${ref.statusId}${ref.openedAt === undefined ? "" : `@${Date.parse(ref.openedAt)}`}]`;
-  return `Re: ${title}${tag}\n\n${body}`;
+  return `Re: ${title.replace(/[\r\n]+/g, " ")}${tag}\n\n${body}`;
+}
+
+/** When a workstream identifies a single conversation, show its thread title. */
+export function statusReplyDisplayTitle(
+  statusTitle: string,
+  status: Pick<ProjectStatus, "agents"> | undefined,
+  threadTitle: (id: ThreadId) => string | null,
+): string {
+  const agents = status?.agents;
+  const only = agents?.length === 1 ? agents[0] : undefined;
+  return (only && threadTitle(only)) || statusTitle;
+}
+
+export function composerReplyLabel(title: string, who: string): string {
+  const suffix = /\(([^()]+)\)\s*$/.exec(title)?.[1];
+  // Status titles can already credit the person who owns the workstream.
+  const creditedOwner =
+    who === "Coordinator" &&
+    suffix !== undefined &&
+    /^(?:@[\w.-]+|\p{Lu}[\p{Ll}’'-]+(?: \p{Lu}[\p{Ll}’'-]+)*)$/u.test(suffix);
+  return !who || suffix === who || creditedOwner ? title : `${title} (${who})`;
 }
 
 export interface ParsedStatusReply {
@@ -296,10 +317,10 @@ export interface ParsedStatusReply {
  */
 export function parseStatusReply(text: string): ParsedStatusReply | null {
   const match =
-    /^(?:Ultrathink:[ \t]*\n)?Re: ([^\n]{1,80}?)(?: \[status:([a-z0-9-]{1,40})(?:@(\d{1,16}))?\])?\n\n/.exec(
+    /^(?:Ultrathink:[ \t]*\n)?Re: ([^\n]+?)(?: \[status:([a-z0-9-]{1,40})(?:@(\d{1,16}))?\])?\n\n/.exec(
       text,
     );
-  if (match === null) return null;
+  if (!match || (!match[2] && match[1]!.length > 80)) return null;
   return {
     title: match[1]!.trim(),
     body: text.slice(match[0].length),
@@ -310,25 +331,45 @@ export function parseStatusReply(text: string): ParsedStatusReply | null {
 
 export const STATUS_RECOMMENDATION_BODY_PREFIX = "Go with your recommendation:";
 
-/**
- * The message "Go with recommendation" sends, naming the workstream and the
- * question's version. The Status panel and an iPhone notification's answer
- * button both send exactly this.
- */
+export function statusDecisionButtonReplyText(
+  status: { readonly id: string; readonly title: string },
+  decision: { readonly openedAt: string },
+  label: string,
+): string {
+  return statusReplyText(status.title, label, { statusId: status.id, openedAt: decision.openedAt });
+}
+
+export function recommendedAnswerLabel(decision: { readonly answer?: string | undefined }): string {
+  return decision.answer ?? "Go with recommendation";
+}
+
 export function recommendationReplyText(
   status: { readonly id: string; readonly title: string },
-  decision: { readonly recommendation: string; readonly openedAt: string },
+  decision: Pick<ProjectStatusDecision, "answer" | "openedAt">,
 ): string {
-  return statusReplyText(
-    status.title,
-    `${STATUS_RECOMMENDATION_BODY_PREFIX} ${decision.recommendation}`,
-    { statusId: status.id, openedAt: decision.openedAt },
+  return statusDecisionButtonReplyText(status, decision, recommendedAnswerLabel(decision));
+}
+
+/** New buttons send their visible label. Older clients included the full recommendation. */
+export function isStatusRecommendationBody(
+  body: string,
+  decision: Pick<ProjectStatusDecision, "recommendation" | "answer">,
+): boolean {
+  return (
+    body === recommendedAnswerLabel(decision) ||
+    body === `${STATUS_RECOMMENDATION_BODY_PREFIX} ${decision.recommendation}`
   );
 }
 
-/** The user's one-tap answer as the button shows it: an action, never a done state. */
-export function recommendedAnswerLabel(decision: { readonly answer?: string | undefined }): string {
-  return decision.answer === undefined ? "Go with recommendation" : `Answer: ${decision.answer}`;
+export function isStatusDecisionButtonBody(
+  body: string,
+  decision: Pick<ProjectStatusDecision, "recommendation" | "answer">,
+): boolean {
+  return (
+    body === "Decline" ||
+    body === "Decline this recommendation." ||
+    isStatusRecommendationBody(body, decision)
+  );
 }
 
 /**

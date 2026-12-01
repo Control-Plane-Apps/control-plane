@@ -3,8 +3,8 @@
 }
 
 [data-timeline-root] .chat-markdown {
-  font-size: calc(var(--fs-msg) + 1rem - 16px);
-  line-height: calc(var(--lh-msg) + 1.5625rem - 25px);
+  font-size: var(--fs-msg);
+  line-height: var(--lh-msg);
   color: var(--text);
 }
 

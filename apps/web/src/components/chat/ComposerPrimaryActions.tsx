@@ -1,8 +1,6 @@
 import { memo, type PointerEventHandler } from "react";
 import { ChevronDownIcon, ChevronLeftIcon } from "lucide-react";
-import { useEnvironmentIdentificationMode } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
-import { StageBackdropButtonArt, useSidebarStageBackdropVariant } from "../SidebarStageBackdrop";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Spinner } from "../ui/spinner";
@@ -76,17 +74,13 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   const pointerFocusProps = preserveComposerFocusOnPointerDown
     ? { onPointerDown: preventPointerFocus }
     : undefined;
-  const environmentIdentificationMode = useEnvironmentIdentificationMode();
   const isSendDisabled = sendDisabledReason !== null;
-  const stageBackdropVariant = useSidebarStageBackdropVariant(
-    environmentIdentificationMode === "artwork",
-  );
 
   const renderStopGenerationButton = (insidePendingAction: boolean) => (
     <button
       type="button"
       className={cn(
-        "flex cursor-pointer items-center justify-center rounded-full bg-(--primary) text-(--on-primary) transition-opacity hover:opacity-85",
+        "flex cursor-pointer items-center justify-center rounded-full bg-(--surface-3) text-(--text-2) transition-colors hover:bg-(--border-strong) hover:text-(--text)",
         insidePendingAction
           ? "size-8 sm:size-7"
           : hasSendableContent
@@ -97,7 +91,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       onClick={onInterrupt}
       aria-label="Stop generation"
     >
-      <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+      <svg className="size-3" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
         <rect x="2" y="2" width="8" height="8" rx="1.5" />
       </svg>
     </button>
@@ -226,9 +220,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           !isSendBusy &&
           !isEnvironmentUnavailable &&
           "disabled:opacity-100",
-        stageBackdropVariant
-          ? "bg-transparent text-white enabled:shadow-black/24 enabled:hover:brightness-110"
-          : "bg-(--primary) text-(--on-primary) enabled:hover:opacity-85",
+        "bg-(--primary) text-(--on-primary) enabled:hover:opacity-85",
       )}
       {...pointerFocusProps}
       disabled={
@@ -254,15 +246,10 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
                     : "Send message"
       }
     >
-      {stageBackdropVariant ? (
-        <span className="absolute inset-0 -z-10" aria-hidden="true">
-          <StageBackdropButtonArt variant={stageBackdropVariant} />
-        </span>
-      ) : null}
       {isConnecting || isSendBusy ? (
         <Spinner className="size-3.5" aria-hidden="true" />
       ) : (
-        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <svg className="size-3.5" viewBox="0 0 14 14" fill="none" aria-hidden="true">
           <path
             d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5"
             stroke="currentColor"

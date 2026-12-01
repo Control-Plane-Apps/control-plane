@@ -53,6 +53,7 @@ import {
 import { AndroidWorkspaceSidebarButton } from "../layout/workspace-sidebar-toolbar";
 import { LoadingScreen } from "../../components/LoadingScreen";
 import { scopedThreadKey } from "../../lib/scopedEntities";
+import { sidebarThreadReadAt } from "@t3tools/client-runtime/state/thread-status";
 import { markThreadVisited } from "../../state/thread-visits";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { connectionTone } from "../connection/connectionTone";
@@ -110,8 +111,8 @@ import {
   useAssistantFeedTimeline,
   useAssistantThreadHeader,
 } from "../projects/useAssistantThreadView";
-import { ThreadTasksFooter, StatusReplyChip } from "../tasks/ThreadTaskAccessories";
-import { QuoteReplyChip } from "./QuoteReplyChip";
+import { ReplyTitleProvider } from "./ComposerReplyBar";
+import { ThreadTasksFooter } from "../tasks/ThreadTaskAccessories";
 import { useThreadTaskProposalAccessory } from "../tasks/ThreadTaskProposals";
 import { ProjectStatusInspector } from "../status/ProjectStatusInspector";
 
@@ -269,18 +270,15 @@ function ThreadRouteContent(
   } = useThreadSelection();
   const selectedThreadDetailState = props.selectedThreadDetailState;
   const selectedThreadDetail = Option.getOrNull(selectedThreadDetailState.data);
+  const readAt = selectedThread ? sidebarThreadReadAt(selectedThread) : null;
   useFocusEffect(
     useCallback(() => {
       if (selectedThread === null) return;
       markThreadVisited(
         scopedThreadKey(selectedThread.environmentId, selectedThread.id),
-        selectedThread.latestTurn?.completedAt ?? new Date().toISOString(),
+        readAt ?? new Date().toISOString(),
       );
-    }, [
-      selectedThread?.environmentId,
-      selectedThread?.id,
-      selectedThread?.latestTurn?.completedAt,
-    ]),
+    }, [selectedThread?.environmentId, selectedThread?.id, readAt]),
   );
   // "Load earlier turns" header state for windowed (paginated) thread loads.
   const loadEarlierTurns = useMemo(() => {
@@ -366,6 +364,7 @@ function ThreadRouteContent(
             environmentId={phoneProject.environmentId}
             projectTitle={phoneProject.title}
             projectId={phoneProject.id}
+            assistant={phoneProject.assistant}
             mark={phoneProject.mark}
             projectIcon={phoneProject.projectIcon}
             workspaceRoot={phoneProject.workspaceRoot}
@@ -392,9 +391,9 @@ function ThreadRouteContent(
   const renderFeedEntryAccessory = useMemo(() => {
     if (proposalAccessory === null) return assistantAccessory;
     if (assistantAccessory === undefined) return proposalAccessory;
-    return (entry: { readonly id: string }) => (
+    return (entry: { readonly id: string }, renderMarkdown: (markdown: string) => ReactNode) => (
       <>
-        {assistantAccessory(entry)}
+        {assistantAccessory(entry, renderMarkdown)}
         {proposalAccessory(entry)}
       </>
     );
@@ -1140,103 +1139,97 @@ function ThreadRouteContent(
             : undefined
         }
       >
-        <ThreadDetailScreen
-          selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
-          repository={selectedThreadProject?.repositoryIdentity ?? null}
-          contentPresentation={contentPresentation}
-          screenTone={connectionTone(routeConnectionState)}
-          connectionError={routeConnectionError}
-          environmentLabel={selectedEnvironmentConnection?.environmentLabel ?? null}
-          feedbackSubmissions={composer.feedbackSubmissions}
-          onDismissFeedback={composer.dismissFeedback}
-          selectedThreadFeed={shownFeed}
-          checkpoints={selectedThreadDetail?.checkpoints ?? []}
-          proposedPlans={selectedThreadDetail?.proposedPlans ?? []}
-          activeWorkStartedAt={composer.activeWorkStartedAt}
-          isCompacting={composer.isCompacting}
-          creationState={creationState}
-          setupWorkingStartedAt={
-            composer.activeWorkStartedAt !== null &&
-            selectedThreadDetail?.activities.some(
-              (activity) => activity.kind === "worktree-setup",
-            ) &&
-            composer.selectedThreadFeed.filter(
-              (entry) => entry.type === "message" && entry.message.role === "user",
-            ).length <= 1
-              ? composer.activeWorkStartedAt
-              : null
-          }
-          worktreeSetup={
-            worktreeSetup
-              ? {
-                  snapshot: worktreeSetup,
-                  turnStartedAt: selectedThreadDetail?.latestTurn?.startedAt ?? null,
-                  working: composer.activeWorkStartedAt !== null,
-                  turnStarted: selectedThreadDetail?.latestTurn?.startedAt != null,
-                  onCancel: handleCancelWorktreeSetup,
-                  onWorkLocally:
-                    selectedThreadCreation?.outcome == null && selectedThreadCreation
-                      ? handleWorkLocally
-                      : null,
-                }
-              : null
-          }
-          activePendingApproval={requests.activePendingApproval}
-          respondingApprovalId={requests.respondingApprovalId}
-          activePendingUserInput={requests.activePendingUserInput}
-          activePendingUserInputDrafts={requests.activePendingUserInputDrafts}
-          activePendingUserInputAnswers={requests.activePendingUserInputAnswers}
-          respondingUserInputId={requests.respondingUserInputId}
-          draftMessage={composer.draftMessage}
-          draftAttachments={composer.draftAttachments}
-          connectionStateLabel={routeConnectionState}
-          threadSyncStatus={selectedThreadDetailState.status}
-          loadEarlier={loadEarlierTurns}
-          assistantTimeline={assistantTimeline}
-          feedListHeader={assistantScreen?.listHeader}
-          renderFeedEntryAccessory={renderFeedEntryAccessory}
-          composerPlaceholder={assistantScreen?.composerPlaceholder}
-          feedFooter={<ThreadTasksFooter threadId={selectedThread.id} />}
-          composerAccessory={
-            <>
-              <StatusReplyChip
-                environmentId={selectedThread.environmentId}
-                threadId={selectedThread.id}
-              />
-              <QuoteReplyChip
-                environmentId={selectedThread.environmentId}
-                threadId={selectedThread.id}
-              />
-            </>
-          }
+        <ReplyTitleProvider
+          threadTitle={selectedThread.title}
           environmentId={selectedThread.environmentId}
-          projectWorkspaceRoot={selectedThreadProject?.workspaceRoot ?? null}
-          threadCwd={selectedThreadCwd}
-          selectedThreadQueueCount={composer.selectedThreadQueueCount}
-          queuedMessages={composer.selectedThreadQueuedMessages}
-          dispatchingMessageId={composer.dispatchingQueuedMessageId}
-          layoutVariant={layout.variant}
-          usesAutomaticContentInsets={usesNativeHeaderGlass}
-          onOpenConnectionEditor={handleOpenConnectionEditor}
-          onChangeDraftMessage={composer.onChangeDraftMessage}
-          onPickDraftMedia={composer.onPickDraftMedia}
-          onPickDraftFiles={composer.onPickDraftFiles}
-          onNativePasteImages={composer.onNativePasteImages}
-          onNativePasteText={composer.onNativePasteText}
-          onRemoveDraftImage={composer.onRemoveDraftImage}
-          serverConfig={serverConfig}
-          onStopThread={awaitingBootstrapTurn ? handleCancelWorktreeSetup : handleStopThread}
-          onSendMessage={composer.onSendMessage}
-          onReconnectEnvironment={handleReconnectEnvironment}
-          onUpdateThreadModelSelection={composer.onUpdateModelSelection}
-          onUpdateThreadRuntimeMode={composer.onUpdateRuntimeMode}
-          onUpdateThreadInteractionMode={composer.onUpdateInteractionMode}
-          onRespondToApproval={requests.onRespondToApproval}
-          onSelectUserInputOption={requests.onSelectUserInputOption}
-          onChangeUserInputCustomAnswer={requests.onChangeUserInputCustomAnswer}
-          onSubmitUserInput={requests.onSubmitUserInput}
-          onDismissUserInput={requests.onDismissUserInput}
-        />
+          statuses={selectedThreadProject?.assistant?.statuses}
+        >
+          <ThreadDetailScreen
+            selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
+            repository={selectedThreadProject?.repositoryIdentity ?? null}
+            contentPresentation={contentPresentation}
+            screenTone={connectionTone(routeConnectionState)}
+            connectionError={routeConnectionError}
+            environmentLabel={selectedEnvironmentConnection?.environmentLabel ?? null}
+            feedbackSubmissions={composer.feedbackSubmissions}
+            onDismissFeedback={composer.dismissFeedback}
+            selectedThreadFeed={shownFeed}
+            checkpoints={selectedThreadDetail?.checkpoints ?? []}
+            proposedPlans={selectedThreadDetail?.proposedPlans ?? []}
+            activeWorkStartedAt={composer.activeWorkStartedAt}
+            isCompacting={composer.isCompacting}
+            creationState={creationState}
+            setupWorkingStartedAt={
+              composer.activeWorkStartedAt !== null &&
+              selectedThreadDetail?.activities.some(
+                (activity) => activity.kind === "worktree-setup",
+              ) &&
+              composer.selectedThreadFeed.filter(
+                (entry) => entry.type === "message" && entry.message.role === "user",
+              ).length <= 1
+                ? composer.activeWorkStartedAt
+                : null
+            }
+            worktreeSetup={
+              worktreeSetup
+                ? {
+                    snapshot: worktreeSetup,
+                    turnStartedAt: selectedThreadDetail?.latestTurn?.startedAt ?? null,
+                    working: composer.activeWorkStartedAt !== null,
+                    turnStarted: selectedThreadDetail?.latestTurn?.startedAt != null,
+                    onCancel: handleCancelWorktreeSetup,
+                    onWorkLocally:
+                      selectedThreadCreation?.outcome == null && selectedThreadCreation
+                        ? handleWorkLocally
+                        : null,
+                  }
+                : null
+            }
+            activePendingApproval={requests.activePendingApproval}
+            respondingApprovalId={requests.respondingApprovalId}
+            activePendingUserInput={requests.activePendingUserInput}
+            activePendingUserInputDrafts={requests.activePendingUserInputDrafts}
+            activePendingUserInputAnswers={requests.activePendingUserInputAnswers}
+            respondingUserInputId={requests.respondingUserInputId}
+            draftMessage={composer.draftMessage}
+            draftAttachments={composer.draftAttachments}
+            connectionStateLabel={routeConnectionState}
+            threadSyncStatus={selectedThreadDetailState.status}
+            loadEarlier={loadEarlierTurns}
+            assistantTimeline={assistantTimeline}
+            feedListHeader={assistantScreen?.listHeader}
+            renderFeedEntryAccessory={renderFeedEntryAccessory}
+            composerPlaceholder={assistantScreen?.composerPlaceholder}
+            feedFooter={<ThreadTasksFooter threadId={selectedThread.id} />}
+            environmentId={selectedThread.environmentId}
+            projectWorkspaceRoot={selectedThreadProject?.workspaceRoot ?? null}
+            threadCwd={selectedThreadCwd}
+            selectedThreadQueueCount={composer.selectedThreadQueueCount}
+            queuedMessages={composer.selectedThreadQueuedMessages}
+            dispatchingMessageId={composer.dispatchingQueuedMessageId}
+            layoutVariant={layout.variant}
+            usesAutomaticContentInsets={usesNativeHeaderGlass}
+            onOpenConnectionEditor={handleOpenConnectionEditor}
+            onChangeDraftMessage={composer.onChangeDraftMessage}
+            onPickDraftMedia={composer.onPickDraftMedia}
+            onPickDraftFiles={composer.onPickDraftFiles}
+            onNativePasteImages={composer.onNativePasteImages}
+            onNativePasteText={composer.onNativePasteText}
+            onRemoveDraftImage={composer.onRemoveDraftImage}
+            serverConfig={serverConfig}
+            onStopThread={awaitingBootstrapTurn ? handleCancelWorktreeSetup : handleStopThread}
+            onSendMessage={composer.onSendMessage}
+            onReconnectEnvironment={handleReconnectEnvironment}
+            onUpdateThreadModelSelection={composer.onUpdateModelSelection}
+            onUpdateThreadRuntimeMode={composer.onUpdateRuntimeMode}
+            onUpdateThreadInteractionMode={composer.onUpdateInteractionMode}
+            onRespondToApproval={requests.onRespondToApproval}
+            onSelectUserInputOption={requests.onSelectUserInputOption}
+            onChangeUserInputCustomAnswer={requests.onChangeUserInputCustomAnswer}
+            onSubmitUserInput={requests.onSubmitUserInput}
+            onDismissUserInput={requests.onDismissUserInput}
+          />
+        </ReplyTitleProvider>
       </View>
     </>
   );

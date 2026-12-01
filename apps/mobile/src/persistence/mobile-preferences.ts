@@ -7,7 +7,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import type { ProviderInstanceId, SidebarProjectGroupingMode } from "@t3tools/contracts";
 import type { ComposerEnterBehavior } from "../lib/composerEnterBehavior";
-import { MOBILE_THEME_IDS, type MobileThemeId, type MobileThemeMode } from "../lib/mobileTheme";
+import type { MobileThemeMode } from "../lib/mobileTheme";
 import { type UiFont } from "../lib/uiFont";
 import * as MobileDatabase from "./mobile-database";
 import * as MobileSecureStorage from "./mobile-secure-storage";
@@ -20,9 +20,6 @@ export interface Preferences {
   readonly liveActivitiesEnabled?: boolean;
   /** Which iPhone notifications the Mac sends. Absent means "needs-you". */
   readonly pushNotificationLevel?: "all" | "needs-you" | "off";
-  readonly themeId?: MobileThemeId;
-  readonly lightThemeId?: MobileThemeId;
-  readonly darkThemeId?: MobileThemeId;
   readonly themeMode?: MobileThemeMode;
   readonly baseFontSize?: number;
   readonly terminalFontSize?: number | null;
@@ -34,6 +31,8 @@ export interface Preferences {
   readonly connectOnboardingOptOutAccounts?: ReadonlyArray<string>;
   /** Collapsed Home sections ("home-section:projects", "home-section:tasks") and Tasks folders. */
   readonly collapsedProjectGroups?: readonly string[];
+  /** Tasks views whose Completed section is open. */
+  readonly expandedCompletedTaskViews?: readonly string[];
   /** Expanded Project rows, by `assistantExpansionKey`. Project rows start collapsed. */
   readonly expandedAssistantKeys?: readonly string[];
   /** What the Return key does in the composer on a hardware keyboard. iOS only. */
@@ -94,9 +93,6 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   const preferences: {
     liveActivitiesEnabled?: boolean;
     pushNotificationLevel?: "all" | "needs-you" | "off";
-    themeId?: MobileThemeId;
-    lightThemeId?: MobileThemeId;
-    darkThemeId?: MobileThemeId;
     themeMode?: MobileThemeMode;
     baseFontSize?: number;
     terminalFontSize?: number | null;
@@ -106,6 +102,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     uiFont?: UiFont;
     connectOnboardingOptOutAccounts?: ReadonlyArray<string>;
     collapsedProjectGroups?: readonly string[];
+    expandedCompletedTaskViews?: readonly string[];
     expandedAssistantKeys?: readonly string[];
     composerEnterBehavior?: ComposerEnterBehavior;
     projectGroupingEnabled?: boolean;
@@ -125,24 +122,6 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     parsed.pushNotificationLevel === "off"
   ) {
     preferences.pushNotificationLevel = parsed.pushNotificationLevel;
-  }
-  if (
-    typeof parsed.themeId === "string" &&
-    (MOBILE_THEME_IDS as readonly string[]).includes(parsed.themeId)
-  ) {
-    preferences.themeId = parsed.themeId as MobileThemeId;
-  }
-  if (
-    typeof parsed.lightThemeId === "string" &&
-    (MOBILE_THEME_IDS as readonly string[]).includes(parsed.lightThemeId)
-  ) {
-    preferences.lightThemeId = parsed.lightThemeId as MobileThemeId;
-  }
-  if (
-    typeof parsed.darkThemeId === "string" &&
-    (MOBILE_THEME_IDS as readonly string[]).includes(parsed.darkThemeId)
-  ) {
-    preferences.darkThemeId = parsed.darkThemeId as MobileThemeId;
   }
   if (
     parsed.themeMode === "system" ||
@@ -172,6 +151,11 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (Array.isArray(parsed.collapsedProjectGroups)) {
     preferences.collapsedProjectGroups = parsed.collapsedProjectGroups.filter(
+      (key): key is string => typeof key === "string",
+    );
+  }
+  if (Array.isArray(parsed.expandedCompletedTaskViews)) {
+    preferences.expandedCompletedTaskViews = parsed.expandedCompletedTaskViews.filter(
       (key): key is string => typeof key === "string",
     );
   }

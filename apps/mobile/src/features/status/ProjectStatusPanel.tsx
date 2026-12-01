@@ -20,7 +20,7 @@ import { AppText as Text } from "../../components/AppText";
 import { ControlPill } from "../../components/ControlPill";
 import { ThemedSwitch } from "../../components/ThemedSwitch";
 import { cn } from "../../lib/cn";
-import { scopedThreadKey } from "../../lib/scopedEntities";
+import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
 import { useServerConfigs, useThreadShells } from "../../state/entities";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -30,6 +30,7 @@ import { useMobileTasks } from "../tasks/useMobileTasks";
 import { RowSeparator, symbol, UndoBanner, useTaskPalette, useUndoNotice } from "../tasks/taskUi";
 import {
   ASK_FOR_UPDATE_PROMPT,
+  applyStatusDismissals,
   STATUS_GROUP_LABEL,
   canToggleAutoAccept,
   describeDecisionDeadline,
@@ -37,12 +38,12 @@ import {
   formatDeadlineShort,
   formatStatusAge,
   groupProjectStatuses,
-  holdReplyText,
+  HOLD_BUTTON_LABEL,
   isStatusStale,
   isRecommendationPending,
   recommendationButtonLabel,
   recommendationKey,
-  recommendationReplyText,
+  statusDecisionButtonReplyText,
   showsFullRecommendation,
   statusReplyPlacement,
   statusReplyTagFor,
@@ -68,7 +69,7 @@ export function useMinuteNow(): number {
 
 export interface ProjectStatusPanelProps {
   readonly project: EnvironmentProject;
-  /** Puts a "Re: <title>" chip on the coordinator composer, then shows it. */
+  /** Opens the coordinator composer with this workstream as the reply context. */
   readonly onReply: (tag: StatusReplyTag, draft?: string) => void;
   readonly onOpenThread: (threadId: ThreadId) => void;
   readonly contentInsetAdjustmentBehavior?: ScrollViewProps["contentInsetAdjustmentBehavior"];
@@ -134,7 +135,7 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
   };
 
   const inFlight = useRef(new Set<string>());
-  const answerDecision = async (status: ProjectStatus, choice: "recommendation" | "hold") => {
+  const answerDecision = async (status: ProjectStatus, label: string) => {
     const decision = status.decision;
     if (decision === undefined || decision.answeredAt !== undefined || coordinatorThreadId === null)
       return;
@@ -147,10 +148,7 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
       await sendThreadMessage({
         environmentId: project.environmentId,
         threadId: coordinatorThreadId,
-        text:
-          choice === "hold"
-            ? holdReplyText(status, decision)
-            : recommendationReplyText(status, decision),
+        text: statusDecisionButtonReplyText(status, decision, label),
       });
     } catch {
       setSentKeys((current) => {
@@ -183,26 +181,59 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
     }
   };
 
-  const setDismissed = async (status: ProjectStatus, dismissed: boolean): Promise<boolean> => {
-    const key = `dismiss:${status.id}`;
-    mark(key, true);
-    const result = await dismiss({
-      environmentId: project.environmentId,
-      input: { projectId: project.id, statusId: status.id, updatedAt: status.updatedAt, dismissed },
-    });
-    mark(key, false);
-    if (result._tag === "Success") return true;
-    reportFailure(
-      dismissed ? `Could not check off ${status.title}` : `Could not restore ${status.title}`,
-      result,
-      "The workstream changed since you saw it. Review it and try again.",
-    );
-    return false;
+  const dismissKey = `dismiss:${scopedProjectKey(project.environmentId, project.id)}`;
+  const clearingProjects = useRef(new Set<string>());
+  const setDismissed = async (rows: readonly ProjectStatus[], dismissed: boolean) => {
+    if (dismissed) {
+      if (clearingProjects.current.has(dismissKey)) return [];
+      clearingProjects.current.add(dismissKey);
+      mark(dismissKey, true);
+    }
+    try {
+      let firstFailure: Awaited<ReturnType<typeof dismiss>> | undefined;
+      const changed = await applyStatusDismissals(rows, async (status) => {
+        const result = await dismiss({
+          environmentId: project.environmentId,
+          input: {
+            projectId: project.id,
+            statusId: status.id,
+            updatedAt: status.updatedAt,
+            dismissed,
+          },
+        });
+        if (result._tag === "Success") return true;
+        if (!isAtomCommandInterrupted(result)) firstFailure ??= result;
+        return false;
+      });
+      if (firstFailure && (!dismissed || changed.length === 0)) {
+        const action = dismissed ? "check off" : "restore";
+        const target =
+          rows.length === 1 ? rows[0]!.title : `${rows.length - changed.length} done items`;
+        reportFailure(
+          `Could not ${action} ${target}`,
+          firstFailure,
+          "Review the workstreams and try again.",
+        );
+      }
+      return changed;
+    } finally {
+      if (dismissed) {
+        clearingProjects.current.delete(dismissKey);
+        mark(dismissKey, false);
+      }
+    }
   };
 
-  const checkOff = async (status: ProjectStatus) => {
-    if (!(await setDismissed(status, true))) return;
-    undo.show(`Checked off ${status.title}`, () => void setDismissed(status, false));
+  const checkOff = async (rows: readonly ProjectStatus[]) => {
+    const changed = await setDismissed(rows, true);
+    if (changed.length === 0) return;
+    const label =
+      changed.length < rows.length
+        ? `${changed.length} of ${rows.length} done items`
+        : changed.length === 1
+          ? changed[0]!.title
+          : `${changed.length} done items`;
+    undo.show(`Checked off ${label}`, () => void setDismissed(changed, false));
   };
 
   const toggle = (id: string) =>
@@ -252,6 +283,14 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
                 <Text className="flex-1 text-[13px] font-t3-medium tabular-nums text-foreground-tertiary">
                   {members.length}
                 </Text>
+                {group === "done" ? (
+                  <IconButton
+                    label="Clear all done"
+                    icon="checkmark.circle"
+                    disabled={busy.has(dismissKey)}
+                    onPress={() => void checkOff(members)}
+                  />
+                ) : null}
                 {groupIndex === 0 ? props.sectionAction : null}
               </View>
               <View className="mx-4 overflow-hidden rounded-[18px] border border-border bg-card">
@@ -268,12 +307,12 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
                       linkedTasks={tasksForStatus(tasks, project.id, status.id).map((t) => t.title)}
                       sending={isRecommendationPending({ status, queuedTexts, sentKeys })}
                       automating={busy.has(`automate:${status.id}`)}
-                      dismissing={busy.has(`dismiss:${status.id}`)}
+                      dismissing={busy.has(dismissKey)}
                       liveAgents={(status.agents ?? []).flatMap((threadId) => {
                         const live = describeLiveAgent(threadsById.get(threadId) ?? null);
                         return live === null ? [] : [{ threadId, ...live }];
                       })}
-                      onAnswer={(choice) => void answerDecision(status, choice)}
+                      onAnswer={(label) => void answerDecision(status, label)}
                       onReply={(withQuestion) =>
                         props.onReply(statusReplyTagFor(status, withQuestion))
                       }
@@ -281,7 +320,7 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
                         props.onReply(statusReplyTagFor(status, false), ASK_FOR_UPDATE_PROMPT)
                       }
                       onSetAutoAccept={(enabled) => void setAutoAccept(status, enabled)}
-                      onCheckOff={() => void checkOff(status)}
+                      onCheckOff={() => void checkOff([status])}
                       onOpenThread={props.onOpenThread}
                     />
                   </View>
@@ -312,7 +351,7 @@ function StatusRow(props: {
     readonly label: string;
     readonly tone: "working" | "attention" | "idle";
   }>;
-  readonly onAnswer: (choice: "recommendation" | "hold") => void;
+  readonly onAnswer: (label: string) => void;
   readonly onReply: (withQuestion: boolean) => void;
   readonly onAskForUpdate: () => void;
   readonly onSetAutoAccept: (enabled: boolean) => void;
@@ -326,6 +365,7 @@ function StatusRow(props: {
     (group === "needs-you" || group === "in-progress") && isStatusStale(status.updatedAt, now);
   const decision = status.decision;
   const placement = statusReplyPlacement(status, group);
+  const answerLabel = decision === undefined ? "" : recommendationButtonLabel(decision);
   const asking = placement === "question" && decision !== undefined;
   const answered = placement === "answered" ? decision : undefined;
   const headerReply = placement === "header";
@@ -511,23 +551,19 @@ function StatusRow(props: {
           </Text>
           <View className="flex-row flex-wrap items-center gap-1.5">
             <ControlPill
-              label={
-                props.sending
-                  ? "Sending..."
-                  : (decision.answer ?? recommendationButtonLabel(decision))
-              }
+              label={props.sending ? "Sending..." : answerLabel}
               variant="primary"
               className="max-w-full"
               disabled={props.sending}
-              accessibilityLabel={`${recommendationButtonLabel(decision)}, the recommended answer to ${status.title}`}
-              onPress={() => props.onAnswer("recommendation")}
+              accessibilityLabel={`${answerLabel}, the recommended answer to ${status.title}`}
+              onPress={() => props.onAnswer(answerLabel)}
             />
             <ControlPill
-              label="Hold"
+              label={HOLD_BUTTON_LABEL}
               variant="pill"
               disabled={props.sending}
               accessibilityLabel={`Hold the recommendation for ${status.title}`}
-              onPress={() => props.onAnswer("hold")}
+              onPress={() => props.onAnswer(HOLD_BUTTON_LABEL)}
             />
             <ControlPill
               label="Reply"
@@ -569,6 +605,7 @@ function IconButton(props: {
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={props.label}
+      accessibilityState={{ disabled: props.disabled }}
       disabled={props.disabled}
       onPress={props.onPress}
       className="size-11 items-center justify-center"

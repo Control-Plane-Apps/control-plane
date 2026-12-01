@@ -27,12 +27,18 @@ const testState = vi.hoisted(() => ({
   requests: [] as WorkerRequest[],
   pools: new Map<WorkerPoolManager, Promise<void>>(),
   renderPools: [] as (WorkerPoolManager | undefined)[],
+  fontSizeInterface: 16,
+  renderedOptions: undefined as CodeViewProps["options"],
   failWorkers: false,
   holdInitialization: false,
   heldResponses: [] as (() => void)[],
   onInitializationHeld: undefined as (() => void) | undefined,
 }));
 
+vi.mock("../../hooks/useSettings", () => ({
+  useClientSettings: (selector: (settings: { fontSizeInterface: number }) => unknown) =>
+    selector({ fontSizeInterface: testState.fontSizeInterface }),
+}));
 vi.mock("../../hooks/useTheme", () => ({ useTheme: () => ({ resolvedTheme: "dark" }) }));
 
 vi.mock("@pierre/diffs/worker/worker.js?worker", async () => {
@@ -99,6 +105,7 @@ vi.mock("@pierre/diffs/worker/worker.js?worker", async () => {
 vi.mock("@pierre/diffs/react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@pierre/diffs/react")>()),
   CodeView: (props: CodeViewProps) => {
+    testState.renderedOptions = props.options;
     return props.items?.map((item) =>
       item.type === "file" ? <FileOutput key={item.id} file={item.file} /> : null,
     );
@@ -162,6 +169,8 @@ describe("code-view worker lifecycle", () => {
     testState.requests = [];
     testState.pools.clear();
     testState.renderPools = [];
+    testState.fontSizeInterface = 16;
+    testState.renderedOptions = undefined;
     testState.failWorkers = false;
     testState.holdInitialization = false;
     testState.heldResponses = [];
@@ -193,6 +202,25 @@ describe("code-view worker lifecycle", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("matches virtual row, header and separator geometry to the interface size", async () => {
+    await act(async () => {
+      renderer = create(<StyledDiffCodeView items={[]} />);
+    });
+    await act(async () => {
+      await Promise.all(testState.pools.values());
+    });
+    const mounted = renderer!;
+    for (const size of [14, 16, 20]) {
+      testState.fontSizeInterface = size;
+      await act(async () => mounted.update(<StyledDiffCodeView items={[]} />));
+      expect(testState.renderedOptions?.itemMetrics).toMatchObject({
+        lineHeight: (20 * size) / 16,
+        diffHeaderHeight: (32 * size) / 16,
+        hunkSeparatorHeight: (24 * size) / 16,
+      });
+    }
   });
 
   it("starts on demand, keeps quick reopens warm, and expires the last closed pool", async () => {

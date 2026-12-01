@@ -11,16 +11,10 @@ import type { ReactNode } from "react";
 import { memo, useCallback } from "react";
 import { useCanGoBack, useLocation, useNavigate } from "@tanstack/react-router";
 
-import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
 import { shortcutLabelForCommand } from "../../keybindings";
 import { cn } from "../../lib/utils";
 import { useEnvironments } from "../../state/environments";
 import { primaryServerKeybindingsAtom } from "../../state/server";
-import {
-  resolveEnvironmentIdentificationPillLabel,
-  useEnvironmentStageLabel,
-} from "../SidebarStageBackdrop";
-import { Badge } from "../ui/badge";
 import {
   SidebarFooter,
   SidebarHeader,
@@ -43,13 +37,6 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
 }: {
   isElectron: boolean;
 }) {
-  const stageLabel = useEnvironmentStageLabel();
-  const environmentIdentificationMode = useEnvironmentIdentificationMode();
-  const pillLabel =
-    environmentIdentificationMode === "pill"
-      ? resolveEnvironmentIdentificationPillLabel(stageLabel)
-      : null;
-
   return (
     <SidebarHeader
       className={cn(
@@ -58,19 +45,6 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
       )}
     >
       <SidebarTrigger className="relative z-10 md:hidden" />
-      {pillLabel ? (
-        <Badge
-          className={cn(
-            "relative z-10 hidden rounded-full px-1.5 text-muted-foreground @[15rem]/sidebar-header:inline-flex",
-            "ml-[var(--workspace-controls-left)]",
-          )}
-          data-environment-identification="pill"
-          size="sm"
-          variant="secondary"
-        >
-          {pillLabel}
-        </Badge>
-      ) : null}
     </SidebarHeader>
   );
 });
@@ -98,6 +72,7 @@ function SidebarUtilityItem({
               aria-label={tooltip}
               isActive={isActive}
               onClick={onClick}
+              className="[&>svg]:text-(--text-3) hover:[&>svg]:text-(--text)"
               size="icon"
             >
               {icon}
@@ -179,7 +154,7 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
   }, [canGoBack, closeMobileSidebar, navigate]);
 
   return (
-    <SidebarMenu className="flex-row flex-wrap items-center">
+    <SidebarMenu className="flex-row flex-nowrap items-center [&>li]:flex [&>li]:items-center">
       {currentFooterPage ? (
         <SidebarMenuItem className="min-w-0 flex-1">
           <SidebarMenuButton onClick={handleBackClick}>
@@ -196,7 +171,15 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
       )}
       <SidebarMenuItem>
         <Menu>
-          <MenuTrigger render={<SidebarMenuButton size="icon" aria-label="More sidebar actions" />}>
+          <MenuTrigger
+            render={
+              <SidebarMenuButton
+                className="[&>svg]:text-(--text-3) hover:[&>svg]:text-(--text)"
+                size="icon"
+                aria-label="More sidebar actions"
+              />
+            }
+          >
             <EllipsisIcon />
           </MenuTrigger>
           <MenuPopup side="top" align="start">
@@ -232,12 +215,12 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
                 type="button"
                 aria-label="Open command palette"
                 onClick={() => openCommandPalette()}
-                className="inline-flex h-[26px] cursor-pointer items-center justify-center rounded-[7px] px-2 text-[var(--text-3)] outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex h-8 cursor-pointer items-center justify-center rounded-[0.4375rem] px-2 text-[var(--text-3)] outline-none hover:bg-sidebar-row-hover hover:text-(--text) focus-visible:ring-2 focus-visible:ring-ring"
               />
             }
           >
             {paletteShortcut ? (
-              <kbd className="rounded-[5px] border border-[var(--border-strong)] px-[5px] py-px font-sans text-[11px]">
+              <kbd className="rounded-[0.3125rem] border border-[var(--border-strong)] px-[0.3125rem] py-px font-sans text-[0.6875rem]">
                 {paletteShortcut}
               </kbd>
             ) : (

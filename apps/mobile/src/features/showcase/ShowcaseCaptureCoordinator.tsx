@@ -11,7 +11,6 @@ import { AsyncResult } from "effect/unstable/reactivity";
 
 import { useConnectionController } from "../connection/useConnectionController";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
-import type { MobileThemeId } from "../../lib/mobileTheme";
 import { useProjects, useThreadShells } from "../../state/entities";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
 import { holdEditingQueuedMessage } from "../../state/use-thread-outbox";
@@ -21,7 +20,6 @@ import {
   getNativeShowcaseOrientation,
   getNativeShowcasePairingUrls,
   getNativeShowcaseScene,
-  getNativeShowcaseTheme,
   markNativeShowcaseReady,
   type ShowcaseScene,
 } from "./nativeShowcaseScene";
@@ -57,12 +55,8 @@ function sceneFromPathname(pathname: string): ShowcaseScene | null {
 export function ShowcaseCaptureCoordinator(props: { readonly pathname: string }) {
   const navigation = useNavigation();
   const { connectPairingUrl } = useConnectionController();
-  const {
-    isReady: appearancePreferencesReady,
-    themeId,
-    themeIds,
-    setThemeIdForBothAppearances,
-  } = useAppearancePreferences();
+  const { themeAppearance: appearance, isReady: appearancePreferencesReady } =
+    useAppearancePreferences();
   const workspace = useWorkspaceState();
   const projects = useProjects();
   const threads = useThreadShells();
@@ -71,8 +65,6 @@ export function ShowcaseCaptureCoordinator(props: { readonly pathname: string })
   const [pairingUrls, setPairingUrls] = useState<ReadonlyArray<string>>([]);
   const [pendingTasksReady, setPendingTasksReady] = useState(false);
   const [requestedScene, setRequestedScene] = useState<ShowcaseScene | null>(null);
-  const [requestedTheme, setRequestedTheme] = useState<MobileThemeId | null>(null);
-  const [themeRequestSettled, setThemeRequestSettled] = useState(false);
   const [readyScene, setReadyScene] = useState<ShowcaseScene | null>(null);
   const [orientationSettled, setOrientationSettled] = useState(false);
   const requestedSceneRef = useRef<ShowcaseScene | null>(null);
@@ -88,11 +80,6 @@ export function ShowcaseCaptureCoordinator(props: { readonly pathname: string })
     const readLaunchRequest = () => {
       const values = getNativeShowcasePairingUrls();
       if (values.length === 0) return;
-      // The palette rides the same launch request as the pairing URLs, so
-      // reading it here settles it without a timeout that could expire while
-      // the request is still on its way.
-      setRequestedTheme(getNativeShowcaseTheme());
-      setThemeRequestSettled(true);
       setPairingUrls(values);
     };
     readLaunchRequest();
@@ -135,26 +122,6 @@ export function ShowcaseCaptureCoordinator(props: { readonly pathname: string })
     const interval = setInterval(readRequestedScene, 250);
     return () => clearInterval(interval);
   }, []);
-
-  // Captures pick a palette for both color schemes so the requested theme is
-  // used whichever system appearance the runner set on the device.
-  const themeApplied =
-    requestedTheme === null
-      ? themeRequestSettled
-      : themeIds.light === requestedTheme && themeIds.dark === requestedTheme;
-
-  useEffect(() => {
-    if (
-      !SHOWCASE_ENABLED ||
-      requestedTheme === null ||
-      themeApplied ||
-      // Writing before stored preferences load would be overwritten by them.
-      !appearancePreferencesReady
-    ) {
-      return;
-    }
-    setThemeIdForBothAppearances(requestedTheme);
-  }, [appearancePreferencesReady, requestedTheme, setThemeIdForBothAppearances, themeApplied]);
 
   useEffect(() => {
     if (!SHOWCASE_ENABLED || pairingUrls.length === 0) return;
@@ -274,9 +241,8 @@ export function ShowcaseCaptureCoordinator(props: { readonly pathname: string })
       // Never report a scene ready while the capture orientation is still
       // being applied — a screenshot taken early has the wrong dimensions.
       !orientationSettled ||
-      // Likewise for the palette: an early screenshot shows the default theme.
-      !themeApplied ||
-      !isShowcaseNativeContentReady({ scene, themeId, renderSignal })
+      !appearancePreferencesReady ||
+      !isShowcaseNativeContentReady({ scene, appearance, renderSignal })
     ) {
       setReadyScene(null);
       return;
@@ -298,7 +264,15 @@ export function ShowcaseCaptureCoordinator(props: { readonly pathname: string })
       if (renderFrame !== null) cancelAnimationFrame(renderFrame);
       if (readyFrame !== null) cancelAnimationFrame(readyFrame);
     };
-  }, [hasFixture, orientationSettled, renderSignal, requestedScene, scene, themeApplied, themeId]);
+  }, [
+    hasFixture,
+    orientationSettled,
+    renderSignal,
+    requestedScene,
+    scene,
+    appearancePreferencesReady,
+    appearance,
+  ]);
 
   if (!SHOWCASE_ENABLED || readyScene === null) return null;
 

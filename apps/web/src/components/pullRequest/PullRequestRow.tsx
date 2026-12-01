@@ -42,7 +42,7 @@ function PullRequestRowLabels({ labels }: { labels: EnvironmentPullRequestEntry[
           <span
             key={label.name}
             className={cn(
-              "inline-flex max-w-40 min-w-0 items-center gap-1 rounded-full border border-border/70 bg-muted/40 py-0 pl-1 pr-1.5 text-[10px] leading-3.5 text-muted-foreground",
+              "inline-flex max-w-40 min-w-0 items-center gap-1 rounded-full border border-border/70 bg-muted/40 py-0 pl-1 pr-1.5 text-[0.625rem] leading-3.5 text-muted-foreground",
               slot.pill,
             )}
           >
@@ -153,7 +153,7 @@ function PullRequestRowImpl({
           ) : null}
           <span
             className={cn(
-              "inline-flex max-w-36 items-center truncate rounded-md border px-2 py-0.5 text-[11px] font-normal",
+              "inline-flex max-w-36 items-center truncate rounded-md border px-2 py-0.5 text-[0.6875rem] font-normal",
               entry.reviewDecision === "changes-requested"
                 ? "border-warning/30 bg-warning/10 text-warning-foreground"
                 : entry.reviewDecision === "approved" || entry.state === "merged"
@@ -189,7 +189,7 @@ function PullRequestRowImpl({
           <PullRequestDiffStat
             additions={entry.additions}
             deletions={entry.deletions}
-            className="shrink-0 whitespace-nowrap text-[11px]"
+            className="shrink-0 whitespace-nowrap text-[0.6875rem]"
           />
         </span>
         <PullRequestMetaLine className="@container/pr-row-meta col-start-1 row-start-2 overflow-hidden text-xs text-muted-foreground">
@@ -197,7 +197,7 @@ function PullRequestRowImpl({
             <Tooltip>
               <TooltipTrigger
                 render={
-                  <span className="flex min-w-6 items-center gap-1 overflow-hidden rounded-full border border-border/60 px-1 text-[10px]" />
+                  <span className="flex min-w-6 items-center gap-1 overflow-hidden rounded-full border border-border/60 px-1 text-[0.625rem]" />
                 }
               >
                 <span className="sr-only">matched in the description</span>
@@ -249,11 +249,11 @@ function PullRequestRowImpl({
         {linkedThreadTitles.length > 0 ? (
           <span className="col-start-1 row-start-3 flex min-w-0 items-center gap-1.5 pt-1">
             <MessageSquareIcon aria-hidden className="size-3 text-muted-foreground" />
-            <span className="max-w-64 truncate rounded-md border border-border bg-background px-1.5 py-0.5 text-[11px] text-muted-foreground">
+            <span className="max-w-64 truncate rounded-md border border-border bg-background px-1.5 py-0.5 text-[0.6875rem] text-muted-foreground">
               {linkedThreadTitles[0]}
             </span>
             {linkedThreadTitles.length > 1 ? (
-              <span className="text-[11px] text-muted-foreground">
+              <span className="text-[0.6875rem] text-muted-foreground">
                 +{linkedThreadTitles.length - 1}
               </span>
             ) : null}

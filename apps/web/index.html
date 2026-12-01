@@ -21,25 +21,10 @@
           if (isMode(savedMode)) {
             mode = savedMode;
           } else if (storage.getItem("t3code:theme-follow-system") !== "true") {
-            if (isMode(theme)) {
-              mode = theme;
-            } else if (theme === "t3-chat-dark") {
-              mode = "dark";
-            } else if (theme !== null) {
-              // Recover only the appearance of an old single-mode palette.
-              const themes = JSON.parse(storage.getItem("t3code:themes:v1") ?? "null");
-              const legacy = Array.isArray(themes) && themes.find((entry) => entry?.id === theme);
-              if (legacy && !legacy.variants && isMode(legacy.appearance)) mode = legacy.appearance;
-            }
+            if (isMode(theme)) mode = theme;
           }
-          if (theme !== null && !isMode(theme)) {
-            storage.setItem("t3code:theme-appearance-mode", mode);
-            storage.setItem("t3code:theme", mode);
-          }
-          storage.removeItem("t3code:theme-halves:v1");
-          storage.removeItem("t3code:themes:v1");
         } catch {
-          // Unavailable storage and malformed legacy data cannot supply a palette.
+          // Use the system appearance when storage is unavailable.
         }
 
         let dark = mode === "dark";

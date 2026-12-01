@@ -15,6 +15,7 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import {
   assistantThreadRole,
+  projectSourceLabel,
   type EnvironmentId,
   type ProjectAssistant,
   type ThreadId,
@@ -59,7 +60,7 @@ export function buildCommandPaletteAssistantRows(input: {
     return [
       {
         key: `assistant:${scopedProjectKey(project.environmentId, project.id)}`,
-        title: project.title,
+        title: projectSourceLabel(project),
         ...(running > 0 ? { detail: `${running} running` } : {}),
         rollup: rollupAssistantsStatus(
           [

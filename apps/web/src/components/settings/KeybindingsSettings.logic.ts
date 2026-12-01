@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts";
 import {
   DEFAULT_RESOLVED_KEYBINDINGS,
+  isRetiredThemeCommand,
   parseKeybindingWhenExpression,
 } from "@t3tools/shared/keybindings";
 
@@ -275,7 +276,7 @@ export function buildKeybindingCommandOptions(
 ): ReadonlyArray<KeybindingCommandOption> {
   const commands = new Set<KeybindingCommand>(STATIC_KEYBINDING_COMMANDS);
   for (const binding of keybindings) {
-    commands.add(binding.command);
+    if (!isRetiredThemeCommand(binding.command)) commands.add(binding.command);
   }
   return [...commands].toSorted((left, right) =>
     commandLabel(left).localeCompare(commandLabel(right)),

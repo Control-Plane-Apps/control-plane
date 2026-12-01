@@ -60,6 +60,7 @@ import {
   TaskDeleteResult,
   TaskIntentSetResult,
   TaskListResult,
+  TaskProposeResult,
   TaskReorderResult,
   TaskRestoreResult,
   TaskUpdateResult,
@@ -374,6 +375,81 @@ const run = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   );
 
 describe("Assistant task tools on a Lucive-synced account", () => {
+  it.effect("keeps Assistant tasks unassigned through acceptance, sync and a fresh device", () =>
+    Effect.gen(function* () {
+      const cloud = new FakeCloud();
+      yield* run(
+        Effect.gen(function* () {
+          const pump = yield* connect(cloud);
+          const toolkit = yield* AgentsToolkit;
+          const projectId = ProjectId.make("travel");
+          yield* dispatch({
+            type: "project.create",
+            commandId: cid(),
+            projectId,
+            title: "Travel",
+            workspaceRoot: "/tmp/travel",
+            createdAt: T0,
+          });
+          const plain = (yield* call(
+            toolkit.handle("cp_task_propose", { title: "Book the appointment", when: "today" }),
+            TaskProposeResult,
+          )).task;
+          const assigned = (yield* call(
+            toolkit.handle("cp_task_propose", {
+              title: "Book travel",
+              links: { projectId },
+            }),
+            TaskProposeResult,
+          )).task;
+          expect(plain.links).toBeUndefined();
+          expect(plain.proposal?.projectId).toBe(HOME);
+          expect(assigned.links).toEqual({ projectId });
+          yield* pump;
+          expect(cloud.tasks.size).toBe(0);
+
+          yield* tools.respond({ taskIds: [plain.id, assigned.id], accept: true });
+          yield* pump;
+          for (const task of [plain, assigned]) {
+            const uploaded = cloud.tasks.get(task.id);
+            expect(uploaded?.title).toBe(task.title);
+            cloud.seedTask({
+              ...uploaded,
+              id: task.id,
+              title: task.title + " (confirmed)",
+              updatedAt: "2026-11-15T12:00:00.000Z",
+            });
+          }
+          yield* pump;
+          const pulled = (yield* tools.list({ text: "(confirmed)" })).tasks;
+          expect(pulled).toHaveLength(2);
+          expect(pulled.every((task) => task.synced)).toBe(true);
+          expect(pulled.find((task) => task.id === plain.id)?.links).toBeUndefined();
+          expect(pulled.find((task) => task.id === assigned.id)?.links).toEqual({ projectId });
+          for (const task of pulled) {
+            expect(task.proposal).toMatchObject({
+              projectId: HOME,
+              threadId: ASSISTANT,
+              acceptedAt: expect.any(String),
+            });
+          }
+        }),
+      );
+      // A second client reads the account with its own event store and no local metadata.
+      yield* run(
+        Effect.gen(function* () {
+          const pump = yield* connect(cloud);
+          yield* pump;
+          const [received] = (yield* tools.list({ text: "Book the appointment (confirmed)" }))
+            .tasks;
+          expect(received?.synced).toBe(true);
+          expect(received?.links).toBeUndefined();
+          expect(received?.proposal).toBeUndefined();
+        }),
+      );
+    }),
+  );
+
   it.effect("a synced series ending after a count stops where Lucive would", () =>
     run(
       Effect.gen(function* () {

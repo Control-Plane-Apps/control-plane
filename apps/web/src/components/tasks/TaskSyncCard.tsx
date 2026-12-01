@@ -139,7 +139,7 @@ function ComingSoon(props: { readonly onPreview: () => void }) {
         if (event.altKey) setShowPreview(true);
       }}
     >
-      <h3 className="flex items-center gap-1.5 font-medium text-[15px]">
+      <h3 className="flex items-center gap-1.5 font-medium text-[0.9375rem]">
         <CloudIcon aria-hidden className="size-4 text-muted-foreground" />
         Task Sync is coming soon
       </h3>
@@ -183,7 +183,7 @@ export function TaskSyncCard(props: {
     );
   }
 
-  const title = cn(compact ? "text-sm" : "text-[15px]", "font-medium");
+  const title = cn(compact ? "text-sm" : "text-[0.9375rem]", "font-medium");
   const body = cn("text-muted-foreground", compact ? "text-xs" : "text-sm");
   const act = async (run: () => Promise<{ ok: boolean; message?: string }>) => {
     setError(null);

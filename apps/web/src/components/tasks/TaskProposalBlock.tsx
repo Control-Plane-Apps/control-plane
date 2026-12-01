@@ -80,7 +80,7 @@ export function TaskProposalCard(props: {
         {summary.items.length > 0 ? (
           <span className="flex min-w-0 flex-col gap-0.5 pt-1.5 pl-5">
             {summary.items.map((item) => (
-              <span key={item.id} className="truncate text-[13px] text-foreground/85">
+              <span key={item.id} className="truncate text-[0.8125rem] text-foreground/85">
                 {item.title}
               </span>
             ))}

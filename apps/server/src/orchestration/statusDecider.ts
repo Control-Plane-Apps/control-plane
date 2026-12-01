@@ -30,7 +30,7 @@ import {
   isAutoAcceptArmed,
   isStatusNeedingUser,
   parseStatusReply,
-  STATUS_RECOMMENDATION_BODY_PREFIX,
+  isStatusRecommendationBody,
   type ThreadId,
 } from "@t3tools/contracts";
 import type * as Crypto from "effect/Crypto";
@@ -517,9 +517,10 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
             ...(input.source?.kind === "remote-user" ? { answerSource: input.source } : {}),
             // The one-tap answer (or a notification's) sends exactly this body;
             // anything else is the user's own words.
-            answeredWith: reply.body.startsWith(STATUS_RECOMMENDATION_BODY_PREFIX)
-              ? ("recommendation" as const)
-              : ("reply" as const),
+            answeredWith:
+              reply.statusId !== undefined && isStatusRecommendationBody(reply.body, decision)
+                ? ("recommendation" as const)
+                : ("reply" as const),
           },
         },
       },

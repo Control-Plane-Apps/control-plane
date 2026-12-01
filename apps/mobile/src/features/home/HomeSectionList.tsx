@@ -1,3 +1,4 @@
+import type { SidebarTitleState } from "@t3tools/client-runtime/state/thread-status";
 import type { SidebarRollupStatus } from "@t3tools/client-runtime/state/assistant-lists";
 import type {
   EnvironmentProject,
@@ -176,7 +177,6 @@ const HomeSectionHeader = memo(function HomeSectionHeader(props: {
             type="monochrome"
             weight="semibold"
           />
-          {dotColor !== null ? <ThreadStatusDot color={dotColor} grouped /> : null}
         </Pressable>
       </View>
     );
@@ -469,6 +469,7 @@ export function HomeSectionList(
         readonly snoozed: boolean;
         readonly pinned: boolean;
         readonly snoozeWakeLabelText: string | undefined;
+        readonly titleState?: SidebarTitleState;
         readonly standing: boolean;
         readonly agent: boolean;
         /** A standing or active agent, which Move up/down arranges in its Project. */
@@ -497,6 +498,7 @@ export function HomeSectionList(
           searchQuery={searchQuery}
           pane={rowPane}
           grouped={grouped}
+          titleState={options.titleState}
           selected={scopedThreadKey(thread.environmentId, thread.id) === selectedThreadKey}
           {...(fullSwipeWidth !== undefined ? { fullSwipeWidth } : {})}
           onSelectThread={handleSelectThread}
@@ -608,6 +610,7 @@ export function HomeSectionList(
               pane={rowPane}
               grouped={grouped}
               project={item.project}
+              titleState={item.titleState}
               expansionKey={item.expansionKey}
               expanded={item.expanded}
               forcedOpen={item.forcedOpen}
@@ -638,6 +641,7 @@ export function HomeSectionList(
                 pinned: item.item.pinned,
                 snoozeWakeLabelText: item.snoozeWakeLabelText,
                 standing: item.standing,
+                titleState: item.titleState,
                 agent: true,
                 agentMovable: item.move !== null,
                 canMoveUp: item.move?.canMoveUp === true,

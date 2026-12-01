@@ -37,8 +37,10 @@ export const ComposerPendingApprovalPanel = memo(function ComposerPendingApprova
       className={cn("flex min-w-0 flex-1 flex-col items-start gap-2.5", className)}
       role="group"
     >
-      <span className="flex w-full min-w-0 items-center gap-2 text-[13.5px] text-(--text-2)">
-        <span className="shrink-0 font-medium text-(--text)">{fallbackLabel}</span>
+      <span className="flex w-full min-w-0 items-center gap-2 text-[length:var(--fs-status)] text-(--text-2)">
+        <span className="text-[length:var(--fs-row)] font-semibold text-(--text)">
+          {fallbackLabel}
+        </span>
         {approval.appName ? <span className="min-w-0 truncate">{approval.appName}</span> : null}
         {pendingCount > 1 ? (
           <span className="ml-auto shrink-0 tabular-nums">1/{pendingCount}</span>
@@ -47,7 +49,7 @@ export const ComposerPendingApprovalPanel = memo(function ComposerPendingApprova
       <Detail
         aria-label={detailAriaLabel}
         className={cn(
-          "block max-h-20 w-full min-w-0 overflow-auto rounded-lg bg-(--surface-2) px-2.5 py-1.5 text-[12.5px] text-(--text) [scrollbar-width:thin] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70 [&::-webkit-scrollbar]:h-1.5",
+          "block max-h-20 w-full min-w-0 overflow-auto rounded-[0.5625rem] bg-(--surface-2) px-3 py-[0.5625rem] text-[length:var(--fs-secondary)] text-(--text) [scrollbar-width:thin] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70 [&::-webkit-scrollbar]:h-1.5",
           approval.requestKind === "mcp-elicitation"
             ? "whitespace-pre-wrap font-sans wrap-break-word"
             : "whitespace-pre font-mono",

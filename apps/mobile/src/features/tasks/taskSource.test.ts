@@ -1,4 +1,8 @@
-import type { Task, TaskId, TaskPatch } from "@t3tools/contracts";
+import {
+  filterTasksByProject,
+  resolveTaskAssignedProject,
+} from "@t3tools/client-runtime/state/projects";
+import { ProjectId, ThreadId, type Task, type TaskId, type TaskPatch } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -72,6 +76,30 @@ describe("layerMacFields", () => {
       links: { projectId: "p1" },
       handoff: { threadId: "t1" },
     });
+  });
+
+  it("treats cached global Assistant links as unassigned when showing the phone's synced tasks", () => {
+    const assistant = {
+      id: ProjectId.make("global"),
+      assistant: { scope: "global" as const, coordinatorThreadId: ThreadId.make("coordinator") },
+    };
+    const project = { id: ProjectId.make("ordinary"), title: "Assistant" };
+    const phone = [task("legacy"), task("new"), task("explicit")];
+    const mac = [
+      task("legacy", {
+        links: { projectId: assistant.id, threadId: assistant.assistant.coordinatorThreadId },
+      }),
+      task("explicit", { links: { projectId: project.id } }),
+    ];
+    const projects = [assistant, project];
+    const layered = layerMacFields(phone, mac);
+    expect(filterTasksByProject(layered, "none", projects).map((t) => t.id)).toEqual([
+      "legacy",
+      "new",
+    ]);
+    expect(resolveTaskAssignedProject(layered[0]!, projects)).toBeUndefined();
+    expect(resolveTaskAssignedProject(layered[2]!, projects)).toBe(project);
+    expect(layered[0]?.links?.threadId).toBe(assistant.assistant.coordinatorThreadId);
   });
 
   it("adds the Mac's proposals, but not Mac tasks the phone has deleted", () => {

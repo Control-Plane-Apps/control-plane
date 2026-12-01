@@ -113,6 +113,7 @@ export const TaskFolderHeader = memo(function TaskFolderHeader(props: {
         <ProjectFavicon
           environmentId={props.project.environmentId}
           projectId={props.project.id}
+          assistant={props.project.assistant}
           mark={props.project.mark}
           projectIcon={props.project.projectIcon}
           projectTitle={props.project.title}
@@ -179,6 +180,7 @@ export const TaskFolderHeader = memo(function TaskFolderHeader(props: {
         folderTintClassName="accent-foreground-muted"
         open={!props.collapsed}
         projectId={props.project.id}
+        assistant={props.project.assistant}
         mark={props.project.mark}
         projectIcon={props.project.projectIcon}
         projectTitle={props.project.title}

@@ -380,6 +380,7 @@ function ProjectGroupLabel(props: {
         environmentId={props.project.environmentId}
         faviconPath={props.project.faviconPath}
         projectId={props.project.id}
+        assistant={props.project.assistant}
         mark={props.project.mark}
         projectIcon={props.project.projectIcon}
         projectTitle={props.project.title}

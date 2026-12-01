@@ -608,12 +608,20 @@ export const makeTaskHandlers = Effect.gen(function* () {
         const notes = input.notes !== undefined ? { notes: input.notes } : {};
         // The Assistant adds directly only when it may also edit tasks.
         const direct = settings?.newTasks === "create" && settings.tasks === "edit";
-        if (!direct && (input.recurrence !== undefined || input.links !== undefined)) {
+        const projectOnly =
+          settings !== null &&
+          input.links?.projectId !== undefined &&
+          input.links.threadId === undefined &&
+          input.links.statusId === undefined;
+        if (
+          !direct &&
+          (input.recurrence !== undefined || (input.links !== undefined && !projectOnly))
+        ) {
           return yield* new AgentToolFailedError({
             detail:
               settings === null
                 ? "A proposal cannot repeat or carry links. Propose the plain task; the user sets the rest."
-                : "Repeating tasks and links need the Assistant to add tasks directly (Assistant settings: New tasks 'Add directly', Tasks 'Read and edit'). Propose the plain task instead, and tell the user.",
+                : "Repeating tasks and thread or workstream links need the Assistant to add tasks directly (Assistant settings: New tasks 'Add directly', Tasks 'Read and edit'). Propose the plain task instead, and tell the user.",
           });
         }
         if (input.recurrence !== undefined && home.kind !== "date") {
@@ -642,6 +650,9 @@ export const makeTaskHandlers = Effect.gen(function* () {
           yield* dispatch(
             {
               type: "task.propose",
+              ...(input.links?.projectId !== undefined
+                ? { targetProjectId: input.links.projectId }
+                : {}),
               commandId: CommandId.make(`mcp-task:${uuid}`),
               taskId,
               projectId,

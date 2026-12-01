@@ -3,14 +3,12 @@ import {
   startTransition,
   use,
   useCallback,
-  useEffect,
-  useState,
   useLayoutEffect,
   useMemo,
   useRef,
   type ReactNode,
 } from "react";
-import { AppState, Appearance, Platform, useColorScheme } from "react-native";
+import { Appearance, Platform, useColorScheme } from "react-native";
 
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/unstable/reactivity";
@@ -24,47 +22,29 @@ import {
 } from "../../../lib/appearancePreferences";
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../../state/preferences";
 import type { Preferences } from "../../../persistence/mobile-preferences";
-import { isSystemColorsAvailable, readSystemColorPalettes } from "../../../lib/materialYouPalette";
-import { materialYouPaletteToMobileThemeVariables } from "../../../lib/materialYouTheme";
 import { getMobileThemeRuntimeVariables } from "../../../lib/mobileThemeVariables";
 import type { MobileThemeVariables } from "../../../lib/mobileTheme";
 import type { UiFont } from "../../../lib/uiFont";
 import {
-  createMobileThemePairPatch,
-  createMobileThemeSelectionPatch,
   normalizeMobileThemeMode,
-  resolveMobileThemeIds,
   type MobileThemeAppearance,
-  type MobileThemeId,
-  type MobileThemeIds,
   type MobileThemeMode,
 } from "../../../lib/mobileTheme";
 import {
   createMobileThemeRuntimeOperations,
-  getMobileUniwindThemeName,
   type MobileThemeRuntimeState,
 } from "../../../lib/mobileThemeRuntime";
 
 interface AppearancePreferencesContextValue {
   /** Effective values with base-size derivation applied. Use this for rendering. */
   readonly appearance: ResolvedAppearance;
-  readonly themeId: MobileThemeId;
-  readonly themeIds: MobileThemeIds;
   readonly themeMode: MobileThemeMode;
   readonly themeAppearance: MobileThemeAppearance;
-  readonly systemColorsAvailable: boolean;
-  readonly systemColorsActive: boolean;
   readonly themeVariables: MobileThemeVariables;
   readonly themeVariablesByAppearance: Readonly<
     Record<MobileThemeAppearance, MobileThemeVariables>
   >;
-  readonly systemColorPalettes: ReturnType<typeof readSystemColorPalettes>;
   readonly isReady: boolean;
-  readonly setThemeIdForAppearance: (
-    appearance: MobileThemeAppearance,
-    value: MobileThemeId,
-  ) => void;
-  readonly setThemeIdForBothAppearances: (value: MobileThemeId) => void;
   readonly setThemeMode: (value: MobileThemeMode) => void;
   readonly setBaseFontSize: (value: number) => void;
   /** Pass null to clear the override and follow the base font size. */
@@ -90,46 +70,14 @@ export function AppearancePreferencesProvider(props: { readonly children: ReactN
   );
   const themeMode = normalizeMobileThemeMode(storedPreferences?.themeMode);
   const themeAppearance = themeMode === "system" ? systemColorScheme : themeMode;
-  const resolvedThemeIds = resolveMobileThemeIds(storedPreferences ?? {});
-  const themeIds = useMemo<MobileThemeIds>(
-    () => ({ light: resolvedThemeIds.light, dark: resolvedThemeIds.dark }),
-    [resolvedThemeIds.dark, resolvedThemeIds.light],
+  const themeVariablesByAppearance = useMemo(
+    () => ({
+      light: getMobileThemeRuntimeVariables("light", Platform.OS),
+      dark: getMobileThemeRuntimeVariables("dark", Platform.OS),
+    }),
+    [],
   );
-  const themeId = themeIds[themeAppearance];
-  const systemColorsActive = themeId === "material-you" && isSystemColorsAvailable;
-  const [systemColorPalettes, setSystemColorPalettes] = useState(readSystemColorPalettes);
-  useEffect(() => {
-    if (!isSystemColorsAvailable) return;
-    const refresh = () => {
-      const next = readSystemColorPalettes();
-      setSystemColorPalettes((previous) =>
-        JSON.stringify(previous) === JSON.stringify(next) ? previous : next,
-      );
-    };
-    const subscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") refresh();
-    });
-    const focusSubscription = AppState.addEventListener("focus", refresh);
-    return () => {
-      subscription.remove();
-      focusSubscription.remove();
-    };
-  }, []);
-  const themeVariablesByAppearance = useMemo(() => {
-    const resolve = (appearance: MobileThemeAppearance) => {
-      const base = getMobileThemeRuntimeVariables(themeIds[appearance], appearance, Platform.OS);
-      return themeIds[appearance] === "material-you" && systemColorPalettes
-        ? materialYouPaletteToMobileThemeVariables(
-            systemColorPalettes[appearance],
-            appearance,
-            base,
-          )
-        : base;
-    };
-    return { light: resolve("light"), dark: resolve("dark") };
-  }, [themeIds, systemColorPalettes]);
   const themeVariables = themeVariablesByAppearance[themeAppearance];
-  const activeThemeName = getMobileUniwindThemeName(themeId, themeAppearance);
   const { baseFontSize, codeFontSize, codeWordBreak, terminalFontSize, uiFont } = preferences;
   const appearance = useMemo(
     () =>
@@ -156,7 +104,6 @@ export function AppearancePreferencesProvider(props: { readonly children: ReactN
     [baseFontSize, uiFont, themeAppearance, themeMode],
   );
   const appliedRuntimeStateRef = useRef<MobileThemeRuntimeState | null>(null);
-  const selectedThemeIdsRef = useRef(themeIds);
 
   const applyThemeRuntime = useCallback((next: MobileThemeRuntimeState) => {
     const operations = createMobileThemeRuntimeOperations(appliedRuntimeStateRef.current, next);
@@ -174,11 +121,6 @@ export function AppearancePreferencesProvider(props: { readonly children: ReactN
     appliedRuntimeStateRef.current = next;
   }, []);
 
-  const syncThemeRuntime = useCallback(
-    (next: MobileThemeRuntimeState) => applyThemeRuntime(next),
-    [applyThemeRuntime],
-  );
-
   const updatePreferences = useCallback(
     (patch: Partial<Preferences>) => {
       startTransition(() => savePreferences(patch));
@@ -186,43 +128,9 @@ export function AppearancePreferencesProvider(props: { readonly children: ReactN
     [savePreferences],
   );
 
-  const updateThemePreferences = useCallback(
-    (patch: Partial<Preferences>) => {
-      // Theme selection owns the visible root ScopedTheme value. Keep its
-      // optimistic atom update urgent so the first frame after a press is the
-      // complete new palette rather than a deferred transition render.
-      savePreferences(patch);
-    },
-    [savePreferences],
-  );
-
   useLayoutEffect(() => {
-    selectedThemeIdsRef.current = themeIds;
-    syncThemeRuntime(runtimeState);
-  }, [runtimeState, syncThemeRuntime, themeIds]);
-
-  const setThemeIdForAppearance = useCallback(
-    (appearance: MobileThemeAppearance, value: MobileThemeId) => {
-      const patch = createMobileThemeSelectionPatch(
-        selectedThemeIdsRef.current,
-        themeAppearance,
-        appearance,
-        value,
-      );
-      selectedThemeIdsRef.current = resolveMobileThemeIds(patch);
-      updateThemePreferences(patch);
-    },
-    [themeAppearance, updateThemePreferences],
-  );
-
-  const setThemeIdForBothAppearances = useCallback(
-    (value: MobileThemeId) => {
-      const patch = createMobileThemePairPatch(value);
-      selectedThemeIdsRef.current = resolveMobileThemeIds(patch);
-      updateThemePreferences(patch);
-    },
-    [updateThemePreferences],
-  );
+    applyThemeRuntime(runtimeState);
+  }, [runtimeState, applyThemeRuntime]);
 
   const setThemeMode = useCallback(
     (value: MobileThemeMode) => {
@@ -243,23 +151,24 @@ export function AppearancePreferencesProvider(props: { readonly children: ReactN
         themeMode: value,
       };
 
-      updateThemePreferences({ themeMode: value });
+      // Publish the selected mode immediately with the native appearance change.
+      savePreferences({ themeMode: value });
       if (value === "system") {
         appliedRuntimeStateRef.current = next;
       } else {
-        syncThemeRuntime(next);
+        applyThemeRuntime(next);
       }
     },
-    [runtimeState, syncThemeRuntime, updateThemePreferences],
+    [runtimeState, applyThemeRuntime, savePreferences],
   );
 
   const setBaseFontSize = useCallback(
     (value: number) => {
       const current = appliedRuntimeStateRef.current ?? runtimeState;
-      syncThemeRuntime({ ...current, baseFontSize: value });
+      applyThemeRuntime({ ...current, baseFontSize: value });
       updatePreferences({ baseFontSize: value });
     },
-    [runtimeState, syncThemeRuntime, updatePreferences],
+    [runtimeState, applyThemeRuntime, updatePreferences],
   );
 
   const setTerminalFontSize = useCallback(
@@ -286,27 +195,20 @@ export function AppearancePreferencesProvider(props: { readonly children: ReactN
   const setUiFont = useCallback(
     (value: UiFont) => {
       const current = appliedRuntimeStateRef.current ?? runtimeState;
-      syncThemeRuntime({ ...current, uiFont: value });
+      applyThemeRuntime({ ...current, uiFont: value });
       updatePreferences({ uiFont: value });
     },
-    [runtimeState, syncThemeRuntime, updatePreferences],
+    [runtimeState, applyThemeRuntime, updatePreferences],
   );
 
   const value = useMemo(
     (): AppearancePreferencesContextValue => ({
       appearance,
-      themeId,
-      themeIds,
       themeMode,
       themeAppearance,
-      systemColorsAvailable: isSystemColorsAvailable,
-      systemColorsActive,
       themeVariables,
       themeVariablesByAppearance,
-      systemColorPalettes,
       isReady,
-      setThemeIdForAppearance,
-      setThemeIdForBothAppearances,
       setThemeMode,
       setBaseFontSize,
       setTerminalFontSize,
@@ -316,17 +218,11 @@ export function AppearancePreferencesProvider(props: { readonly children: ReactN
     }),
     [
       appearance,
-      themeId,
-      themeIds,
       themeMode,
       themeAppearance,
-      systemColorsActive,
       themeVariables,
       themeVariablesByAppearance,
-      systemColorPalettes,
       isReady,
-      setThemeIdForAppearance,
-      setThemeIdForBothAppearances,
       setThemeMode,
       setBaseFontSize,
       setTerminalFontSize,
@@ -338,7 +234,7 @@ export function AppearancePreferencesProvider(props: { readonly children: ReactN
 
   return (
     <AppearancePreferencesContext.Provider value={value}>
-      <ScopedTheme theme={activeThemeName}>
+      <ScopedTheme theme={themeAppearance}>
         <ScopedVariables variables={themeVariables}>{props.children}</ScopedVariables>
       </ScopedTheme>
     </AppearancePreferencesContext.Provider>

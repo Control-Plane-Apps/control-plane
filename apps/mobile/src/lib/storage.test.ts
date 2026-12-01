@@ -177,7 +177,7 @@ describe("mobile connection storage", () => {
     await expect(loadPreferences()).resolves.toEqual({ baseFontSize: 17 });
   });
 
-  it("persists independent light and dark theme choices", async () => {
+  it("keeps the appearance mode and ignores legacy palette choices", async () => {
     mocks.setPreferencesJson(
       JSON.stringify({
         themeId: "grove",
@@ -188,20 +188,7 @@ describe("mobile connection storage", () => {
       10,
     );
 
-    await expect(loadPreferences()).resolves.toEqual({
-      themeId: "grove",
-      lightThemeId: "iris",
-      darkThemeId: "ocean",
-      themeMode: "system",
-    });
-  });
-
-  it("persists Material You independently for each appearance", async () => {
-    const themes = { lightThemeId: "material-you", darkThemeId: "ocean" } as const;
-    await savePreferencesPatch(themes);
-    await expect(loadPreferences()).resolves.toEqual(themes);
-    await savePreferencesPatch({ lightThemeId: "t3-chat" });
-    await expect(loadPreferences()).resolves.toEqual({ ...themes, lightThemeId: "t3-chat" });
+    await expect(loadPreferences()).resolves.toEqual({ themeMode: "system" });
   });
 
   it.each([true, false])("drops the removed Android layout preference (%s)", async (enabled) => {
@@ -212,7 +199,7 @@ describe("mobile connection storage", () => {
       }),
       10,
     );
-    await expect(loadPreferences()).resolves.toEqual({ lightThemeId: "t3-chat" });
+    await expect(loadPreferences()).resolves.toEqual({});
   });
 
   it("drops the removed theme transition preference", async () => {
@@ -230,6 +217,18 @@ describe("mobile connection storage", () => {
     };
     expect(JSON.parse(fallback.payload)).toEqual({ baseFontSize: 19 });
     expect(fallback.updatedAt).toEqual(expect.any(Number));
+  });
+
+  it("restores the expanded Completed views separately and ignores invalid entries", async () => {
+    mocks.setPreferencesJson(
+      JSON.stringify({ expandedCompletedTaskViews: ["today", 2, "week"] }),
+      10,
+    );
+    await expect(loadPreferences()).resolves.toEqual({
+      expandedCompletedTaskViews: ["today", "week"],
+    });
+    await savePreferencesPatch({ expandedCompletedTaskViews: ["week"] });
+    await expect(loadPreferences()).resolves.toEqual({ expandedCompletedTaskViews: ["week"] });
   });
 
   it("persists thread list shelf expansion preferences", async () => {

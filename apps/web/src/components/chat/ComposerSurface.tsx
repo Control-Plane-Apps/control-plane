@@ -1,15 +1,10 @@
 import type { ComponentProps } from "react";
 import { cn } from "~/lib/utils";
 
-function Shell({
-  contextStrip = false,
-  className,
-  ...props
-}: ComponentProps<"div"> & { contextStrip?: boolean }) {
+function Shell({ className, ...props }: ComponentProps<"div">) {
   return (
     <div
       data-slot="composer-shell"
-      data-with-context={contextStrip || undefined}
       className={cn(
         "@container/composer-surface group/composer-surface relative isolate mx-auto w-full max-w-(--msg-width) [--chat-composer-drawer-inset:0px] [--chat-composer-glass-surface:var(--composer)] [--chat-composer-outline:var(--border)]",
         className,
@@ -50,7 +45,7 @@ function ContextStrip({ className, ...props }: ComponentProps<"div">) {
     <div
       data-slot="composer-context-strip"
       className={cn(
-        "group/composer-context relative mx-auto flex w-full items-center gap-2 px-[18px] pt-1.5 text-(--text-3)",
+        "relative mx-auto flex w-full items-center gap-2 px-[1.125rem] has-[:is(button,a)]:pt-1 text-(--text-3)",
         className,
       )}
       {...props}

@@ -338,6 +338,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                           environmentId={scope.representative.environmentId}
                           faviconPath={scope.representative.faviconPath}
                           projectId={scope.representative.id}
+                          assistant={scope.representative.assistant}
                           mark={scope.representative.mark}
                           projectIcon={scope.representative.projectIcon}
                           size={24}
@@ -365,6 +366,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                           environmentId={scope.representative.environmentId}
                           faviconPath={scope.representative.faviconPath}
                           projectId={scope.representative.id}
+                          assistant={scope.representative.assistant}
                           mark={scope.representative.mark}
                           projectIcon={scope.representative.projectIcon}
                           size={20}

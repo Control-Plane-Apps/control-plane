@@ -5,21 +5,16 @@ import {
   deriveLocalBranchNameFromRemoteRef,
   resolveEnvironmentOptionLabel,
   resolveBranchSelectionTarget,
-  resolveCurrentWorkspaceLabel,
   resolveDraftEnvModeAfterBranchChange,
   resolveEffectiveEnvMode,
   resolveEnvModeLabel,
-  resolveBranchTriggerLabel,
   resolveBranchToolbarPrBranch,
   resolveBranchToolbarValue,
-  resolveLockedWorkspaceLabel,
   resolveLocalCheckoutBranchMismatch,
   resolvePreviousWorktreeLabel,
   resolvePreviousWorktreeSeed,
   sanitizeNewRefName,
   shouldIncludeBranchPickerItem,
-  shouldShowComposerContextStrip,
-  shouldShowEnvironmentIndicator,
 } from "./BranchToolbar.logic";
 
 const localEnvironmentId = EnvironmentId.make("environment-local");
@@ -177,101 +172,6 @@ describe("resolveBranchToolbarValue", () => {
   });
 });
 
-describe("resolveBranchTriggerLabel", () => {
-  it("shows the origin ref when a new worktree will start from origin", () => {
-    expect(
-      resolveBranchTriggerLabel({
-        activeWorktreePath: null,
-        effectiveEnvMode: "worktree",
-        resolvedActiveBranch: "main",
-        resolvedActiveBranchIsRemote: false,
-        startFromOrigin: true,
-      }),
-    ).toBe("From origin/main");
-  });
-
-  it("shows the origin ref for local branch names that contain slashes", () => {
-    expect(
-      resolveBranchTriggerLabel({
-        activeWorktreePath: null,
-        effectiveEnvMode: "worktree",
-        resolvedActiveBranch: "feature/demo",
-        resolvedActiveBranchIsRemote: false,
-        startFromOrigin: true,
-      }),
-    ).toBe("From origin/feature/demo");
-  });
-
-  it("shows the local ref when start from origin is disabled", () => {
-    expect(
-      resolveBranchTriggerLabel({
-        activeWorktreePath: null,
-        effectiveEnvMode: "worktree",
-        resolvedActiveBranch: "main",
-        resolvedActiveBranchIsRemote: false,
-        startFromOrigin: false,
-      }),
-    ).toBe("From main");
-  });
-
-  it("does not duplicate the origin prefix for an explicit remote ref", () => {
-    expect(
-      resolveBranchTriggerLabel({
-        activeWorktreePath: null,
-        effectiveEnvMode: "worktree",
-        resolvedActiveBranch: "origin/feature/demo",
-        resolvedActiveBranchIsRemote: true,
-        startFromOrigin: true,
-      }),
-    ).toBe("From origin/feature/demo");
-  });
-
-  it("preserves an explicit ref from a non-origin remote", () => {
-    expect(
-      resolveBranchTriggerLabel({
-        activeWorktreePath: null,
-        effectiveEnvMode: "worktree",
-        resolvedActiveBranch: "upstream/feature/demo",
-        resolvedActiveBranchIsRemote: true,
-        startFromOrigin: true,
-      }),
-    ).toBe("From upstream/feature/demo");
-  });
-
-  it("keeps current-checkout labels and empty state unchanged", () => {
-    expect(
-      resolveBranchTriggerLabel({
-        activeWorktreePath: null,
-        effectiveEnvMode: "local",
-        resolvedActiveBranch: "main",
-        resolvedActiveBranchIsRemote: false,
-        startFromOrigin: true,
-      }),
-    ).toBe("main");
-    expect(
-      resolveBranchTriggerLabel({
-        activeWorktreePath: null,
-        effectiveEnvMode: "worktree",
-        resolvedActiveBranch: null,
-        resolvedActiveBranchIsRemote: null,
-        startFromOrigin: true,
-      }),
-    ).toBe("Select ref");
-  });
-
-  it("does not fabricate an origin ref while branch metadata is loading", () => {
-    expect(
-      resolveBranchTriggerLabel({
-        activeWorktreePath: null,
-        effectiveEnvMode: "worktree",
-        resolvedActiveBranch: "upstream/feature/demo",
-        resolvedActiveBranchIsRemote: null,
-        startFromOrigin: true,
-      }),
-    ).toBe("From upstream/feature/demo");
-  });
-});
-
 describe("resolveBranchToolbarPrBranch", () => {
   it("uses the explicit thread branch when it matches the displayed branch", () => {
     expect(
@@ -385,100 +285,6 @@ describe("resolveEnvironmentOptionLabel", () => {
   });
 });
 
-describe("shouldShowEnvironmentIndicator", () => {
-  it("shows the indicator whenever multiple environments are pickable", () => {
-    expect(
-      shouldShowEnvironmentIndicator({
-        activeEnvironment: { isPrimary: true },
-        canPickEnvironment: true,
-      }),
-    ).toBe(true);
-  });
-
-  it("shows a sole remote environment so the user knows where the project runs", () => {
-    expect(
-      shouldShowEnvironmentIndicator({
-        activeEnvironment: { isPrimary: false },
-        canPickEnvironment: false,
-      }),
-    ).toBe(true);
-  });
-
-  it("hides a sole primary (this-device) environment", () => {
-    expect(
-      shouldShowEnvironmentIndicator({
-        activeEnvironment: { isPrimary: true },
-        canPickEnvironment: false,
-      }),
-    ).toBe(false);
-  });
-
-  it("always shows for agent threads, even for a sole primary environment", () => {
-    expect(
-      shouldShowEnvironmentIndicator({
-        activeEnvironment: { isPrimary: true },
-        canPickEnvironment: false,
-        alwaysShow: true,
-      }),
-    ).toBe(true);
-  });
-
-  it("hides the indicator when the active environment is unknown", () => {
-    expect(
-      shouldShowEnvironmentIndicator({
-        activeEnvironment: null,
-        canPickEnvironment: false,
-      }),
-    ).toBe(false);
-  });
-});
-
-describe("shouldShowComposerContextStrip", () => {
-  it("keeps the environment indicator visible for a non-Git project", () => {
-    expect(
-      shouldShowComposerContextStrip({
-        hasActiveProject: true,
-        isGitRepo: false,
-        showEnvironmentIndicator: true,
-        hostsRestingComposerControls: false,
-      }),
-    ).toBe(true);
-  });
-
-  it("hides the strip when a non-Git project has nothing to show", () => {
-    expect(
-      shouldShowComposerContextStrip({
-        hasActiveProject: true,
-        isGitRepo: false,
-        showEnvironmentIndicator: false,
-        hostsRestingComposerControls: false,
-      }),
-    ).toBe(false);
-  });
-
-  it("keeps the strip for visible resting composer controls in a non-Git thread", () => {
-    expect(
-      shouldShowComposerContextStrip({
-        hasActiveProject: true,
-        isGitRepo: false,
-        showEnvironmentIndicator: false,
-        hostsRestingComposerControls: true,
-      }),
-    ).toBe(true);
-  });
-
-  it("shows Git controls without requiring an environment indicator", () => {
-    expect(
-      shouldShowComposerContextStrip({
-        hasActiveProject: true,
-        isGitRepo: true,
-        showEnvironmentIndicator: false,
-        hostsRestingComposerControls: false,
-      }),
-    ).toBe(true);
-  });
-});
-
 describe("resolveEffectiveEnvMode", () => {
   it("treats draft threads already attached to a worktree as current-checkout mode", () => {
     expect(
@@ -505,26 +311,6 @@ describe("resolveEnvModeLabel", () => {
   it("uses explicit workspace labels", () => {
     expect(resolveEnvModeLabel("local")).toBe("Current checkout");
     expect(resolveEnvModeLabel("worktree")).toBe("New worktree");
-  });
-});
-
-describe("resolveCurrentWorkspaceLabel", () => {
-  it("describes the main repo checkout when no worktree path is active", () => {
-    expect(resolveCurrentWorkspaceLabel(null)).toBe("Current checkout");
-  });
-
-  it("describes the active checkout as a worktree when one is attached", () => {
-    expect(resolveCurrentWorkspaceLabel("/repo/.t3/worktrees/feature-a")).toBe("Current worktree");
-  });
-});
-
-describe("resolveLockedWorkspaceLabel", () => {
-  it("uses a shorter label for the main repo checkout", () => {
-    expect(resolveLockedWorkspaceLabel(null)).toBe("Local checkout");
-  });
-
-  it("uses a shorter label for an attached worktree", () => {
-    expect(resolveLockedWorkspaceLabel("/repo/.t3/worktrees/feature-a")).toBe("Worktree");
   });
 });
 

@@ -207,6 +207,7 @@ function buildProps() {
     latestTurn: null,
     runningTurnId: null,
     turnDiffSummaries: [],
+    threadTitle: "Payout schedule",
     routeThreadKey: "environment-local:thread-1",
     onOpenTurnDiff: () => {},
     supportsConversationRollback: false,
@@ -289,6 +290,42 @@ function buildSnapShotTimelineEntry(previewUrl?: string) {
 }
 
 describe("MessagesTimeline", () => {
+  it("renders ordered queued user bubbles and replaces them by message ID on dispatch", () => {
+    const first = buildUserTimelineEntry("First queued follow-up");
+    const second = buildUserTimelineEntry("Second queued follow-up");
+    second.id = "entry-2";
+    second.message.id = MessageId.make("message-2");
+    const queuedMessages = [first, second].map(({ message }) => ({
+      id: message.id,
+      prompt: message.text,
+      images: [],
+      files: [],
+      terminalContexts: [],
+      previewAnnotations: [],
+      reviewComments: [],
+      submissionIntent: "foreground" as const,
+      queuedAfterToolActivityId: null,
+      createdAt: MESSAGE_CREATED_AT,
+    }));
+    // A server acknowledgement can reach the timeline before the queue snapshot updates.
+    for (const sentCount of [0, 1, 2]) {
+      const markup = renderToStaticMarkup(
+        <MessagesTimeline
+          {...buildProps()}
+          timelineEntries={[first, second].slice(0, sentCount)}
+          queuedMessages={queuedMessages}
+        />,
+      );
+      expect(markup.match(/data-user-message-bubble/g)).toHaveLength(2);
+      expect(markup.indexOf(first.message.text)).toBeLessThan(markup.indexOf(second.message.text));
+      expect(markup.match(/>Queued</g) ?? []).toHaveLength(2 - sentCount);
+      expect(markup.match(/aria-label="Send now"/g) ?? []).toHaveLength(2 - sentCount);
+      expect(markup.match(/aria-label="Cancel and return to the composer"/g) ?? []).toHaveLength(
+        2 - sentCount,
+      );
+    }
+  });
+
   it("renders previous and next controls with the minimap", () => {
     const first = buildUserTimelineEntry("First turn");
     const secondBase = buildUserTimelineEntry("Second turn");
@@ -729,14 +766,15 @@ describe("MessagesTimeline", () => {
     expect(markup).not.toContain("h-28 w-52 max-w-full");
   });
 
-  it("shows the status reply title as a separate header without the hidden marker", () => {
+  it("shows the linked thread title above the bubble and keeps the status reference out of the text", () => {
     const markup = renderToStaticMarkup(
       <MessagesTimeline
         {...buildProps()}
         assistantTimeline={
           {
             role: "coordinator",
-            projectThreadTitle: () => null,
+            statuses: [{ id: "outreach", agents: ["drafting"] }],
+            projectThreadTitle: (id: string) => (id === "drafting" ? "Draft outreach (Ada)" : null),
             onOpenThread: () => {},
           } as unknown as AssistantTimeline
         }
@@ -748,8 +786,12 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("data-status-reply-header");
-    expect(markup).toContain("Spring inspector outreach drafts");
+    expect(markup).toContain("data-sent-reply-title");
+    expect(markup).toContain("Draft outreach (Ada)");
+    expect(markup).not.toContain("Spring inspector outreach drafts");
+    expect(markup.indexOf("data-sent-reply-title")).toBeLessThan(
+      markup.indexOf("data-user-message-bubble"),
+    );
     expect(markup).toContain("Keep the referral line.");
     expect(markup).not.toContain("[status:");
     expect(markup).not.toContain("1794324000000");
@@ -785,17 +827,17 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("data-quote-reply-quote");
-    expect(markup).not.toContain("data-quote-reply-orphan");
+    expect(markup).toContain("data-sent-reply-title");
+    expect(markup).toContain("Payout schedule");
     expect(markup).toContain('aria-label="Show the message from Assistant"');
-    expect(markup).toContain("Option B keeps weekly payouts");
+    expect(markup).not.toContain("Option B keeps weekly payouts");
     expect(markup).toContain("Go with B.");
     expect(markup).not.toContain("[reply:");
     expect(markup).not.toContain("Replying to your earlier message");
     expect(markup).toContain("data-quote-reply-button");
   });
 
-  it("keeps a quote's stored text when its original is gone", () => {
+  it("shows the thread title without a jump action when the original is gone", () => {
     const markup = renderToStaticMarkup(
       <MessagesTimeline
         {...buildProps()}
@@ -810,14 +852,14 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("data-quote-reply-orphan");
-    expect(markup).toContain("Ada");
-    expect(markup).toContain("Migration finished");
+    expect(markup).toContain("Payout schedule");
+    expect(markup).not.toContain("Show the message from Ada");
+    expect(markup).not.toContain("Migration finished");
     expect(markup).toContain("Thanks.");
     expect(markup).not.toContain("data-quote-reply-button");
   });
 
-  it("shows both a Status reply header and a quote in the coordinator", () => {
+  it("shows one reply title for historical messages with nested Status and quote references", () => {
     const markup = renderToStaticMarkup(
       <MessagesTimeline
         {...buildProps()}
@@ -839,11 +881,10 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("data-status-reply-header");
+    expect(markup).toContain("data-sent-reply-title");
     expect(markup).toContain("Payouts");
-    expect(markup).toContain("data-quote-reply-quote");
-    expect(markup).toContain("Coordinator");
-    expect(markup).toContain("Pick one");
+    expect(markup.match(/data-sent-reply-title/g)).toHaveLength(1);
+    expect(markup).not.toContain("Pick one");
     expect(markup).toContain("Weekly.");
     expect(markup).not.toContain("[status:");
     expect(markup).not.toContain("[reply:");

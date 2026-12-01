@@ -174,7 +174,9 @@ describe("answering a Status question from an iPhone notification", () => {
         const notifier = yield* PushNotifier;
         const outcome = yield* notifier.runAction(yield* tokenFor(decision.openedAt), "answer");
         expect(outcome).toEqual({ ok: true });
-        expect(yield* coordinatorTexts).toContain(recommendationReplyText(status, decision));
+        expect(yield* coordinatorTexts).toContain(
+          `Re: ${status.title} [status:${status.id}@${Date.parse(decision.openedAt)}]\n\nRetry 3 times`,
+        );
         expect((yield* currentDecision).decision.answeredAt).toBeDefined();
         // A second tap, here or on another phone, sends nothing new.
         const again = yield* notifier.runAction(yield* tokenFor(decision.openedAt), "answer");

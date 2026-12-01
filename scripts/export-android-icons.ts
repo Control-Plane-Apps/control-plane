@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 
 // Renders the Android launcher, splash, and notification artwork, and the iOS splash
-// icon, from each variant's Control Plane jet SVG.
+// icon, from the Control Plane jet SVG.
 //
 // Android masks the central 72dp of a 108dp adaptive canvas, so the iOS tiles cannot be
-// used as a foreground: their square gets framed again. Each variant instead gets a
+// used as a foreground: their square gets framed again. The launcher uses a
 // transparent foreground with the jet inside the safe zone, over the clay background
 // color set in apps/mobile/app.config.ts, matching the clay iOS tiles.
 //
@@ -24,7 +24,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import sharp from "sharp";
 
-import { BRAND_ASSET_PATHS } from "./lib/brand-assets.ts";
+import { BRAND_ASSET_PATHS } from "./lib/release-brand-assets.ts";
 
 // 108dp at xxxhdpi. Expo's prebuild derives every launcher density bucket from this.
 const ADAPTIVE_CANVAS = 432;
@@ -47,12 +47,6 @@ const IOS_SPLASH_JET_FRACTION = 0.71;
 const NOTIFICATION_JET_FRACTION = 0.92;
 const OUTPUT_DIRECTORY = "apps/mobile/assets";
 
-const VARIANT_MARKS = {
-  dev: BRAND_ASSET_PATHS.developmentMarkSvg,
-  nightly: BRAND_ASSET_PATHS.nightlyMarkSvg,
-  prod: BRAND_ASSET_PATHS.productionMarkSvg,
-} as const;
-
 export class AndroidIconRenderError extends Schema.TaggedError<AndroidIconRenderError>()(
   "AndroidIconRenderError",
   { layer: Schema.String, cause: Schema.Defect() },
@@ -72,13 +66,12 @@ const rasterize = (layer: string, svg: string) =>
     catch: (cause) => new AndroidIconRenderError({ layer, cause }),
   });
 
-const readJetPaths = Effect.fn("androidIcons.readJetPaths")(function* (
-  repositoryRoot: string,
-  variant: keyof typeof VARIANT_MARKS,
-) {
+const readJetPaths = Effect.fn("androidIcons.readJetPaths")(function* (repositoryRoot: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const svg = yield* fs.readFileString(path.join(repositoryRoot, VARIANT_MARKS[variant]));
+  const svg = yield* fs.readFileString(
+    path.join(repositoryRoot, BRAND_ASSET_PATHS.productionMarkSvg),
+  );
   return svg.match(/<path[^>]*\/>/g) ?? [];
 });
 
@@ -90,32 +83,24 @@ const exportAndroidIcons = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const repositoryRoot = path.resolve(import.meta.dirname, "..");
-  const outputs: Array<readonly [string, Buffer]> = [];
-  for (const variant of ["dev", "nightly", "prod"] as const) {
-    const paths = yield* readJetPaths(repositoryRoot, variant);
-    outputs.push(
-      [
-        `android-icon-foreground-${variant}.png`,
-        yield* rasterize(
-          `${variant}-foreground`,
-          jetSvg(silhouette(paths), ADAPTIVE_CANVAS, LAUNCHER_JET_FRACTION),
-        ),
-      ],
-      [
-        `android-splash-icon-${variant}.png`,
-        yield* rasterize(`${variant}-splash`, jetSvg(paths, SPLASH_CANVAS, LAUNCHER_JET_FRACTION)),
-      ],
-      [
-        `ios-splash-icon-${variant}.png`,
-        yield* rasterize(
-          `${variant}-ios-splash`,
-          jetSvg(paths, IOS_SPLASH_CANVAS, IOS_SPLASH_JET_FRACTION),
-        ),
-      ],
-    );
-  }
-  const productionSilhouette = silhouette(yield* readJetPaths(repositoryRoot, "prod"));
-  outputs.push(
+  const paths = yield* readJetPaths(repositoryRoot);
+  const productionSilhouette = silhouette(paths);
+  const outputs: Array<readonly [string, Buffer]> = [
+    [
+      "android-icon-foreground-prod.png",
+      yield* rasterize(
+        "foreground",
+        jetSvg(productionSilhouette, ADAPTIVE_CANVAS, LAUNCHER_JET_FRACTION),
+      ),
+    ],
+    [
+      "android-splash-icon-prod.png",
+      yield* rasterize("android-splash", jetSvg(paths, SPLASH_CANVAS, LAUNCHER_JET_FRACTION)),
+    ],
+    [
+      "ios-splash-icon-prod.png",
+      yield* rasterize("ios-splash", jetSvg(paths, IOS_SPLASH_CANVAS, IOS_SPLASH_JET_FRACTION)),
+    ],
     [
       "android-icon-mark.png",
       yield* rasterize(
@@ -130,7 +115,7 @@ const exportAndroidIcons = Effect.gen(function* () {
         jetSvg(productionSilhouette, NOTIFICATION_CANVAS, NOTIFICATION_JET_FRACTION),
       ),
     ],
-  );
+  ];
   for (const [name, contents] of outputs) {
     yield* fs.writeFile(path.join(repositoryRoot, OUTPUT_DIRECTORY, name), contents);
     yield* Console.log(`wrote ${OUTPUT_DIRECTORY}/${name}`);

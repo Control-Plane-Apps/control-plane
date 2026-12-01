@@ -22,7 +22,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { tasksForStatus } from "@t3tools/client-runtime/state/projects";
 import type { Task } from "@t3tools/contracts";
 import { ChevronRightIcon, CircleCheckIcon, ListTodoIcon, ReplyIcon } from "lucide-react";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { cn } from "../../lib/utils";
 import { useRightPanelStore } from "../../rightPanelStore";
@@ -35,7 +35,10 @@ import { statusTextClasses } from "../ui/status-pill";
 import { ScrollArea } from "../ui/scroll-area";
 import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { checkOffStatusRows } from "./checkOffStatusRows";
 import {
+  DECLINE_RECOMMENDATION,
   STATUS_GROUP_LABEL,
   canToggleAutoAccept,
   decisionKey,
@@ -78,14 +81,13 @@ export interface ProjectStatusActions {
   readonly onRequestRefresh?: () => boolean | Promise<boolean>;
 }
 
-/** A minute tick while `active`: ages and deadlines move, nothing animates. */
-export function useMinuteNow(active = true): number {
+/** Refresh relative ages and deadlines once per minute. */
+export function useMinuteNow(): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!active) return;
     const interval = window.setInterval(() => setNow(Date.now()), MINUTE_MS);
     return () => window.clearInterval(interval);
-  }, [active]);
+  }, []);
   return now;
 }
 
@@ -204,9 +206,16 @@ export function ProjectStatusPanelContent(
     reportFailure: false,
   });
   // Rows being checked off or restored, by workstream id.
+  const pendingDismissals = useRef(new Set<string>());
   const [dismissing, setDismissing] = useState<ReadonlySet<string>>(() => new Set());
+  const dismissalKey = (status: ProjectStatus) =>
+    JSON.stringify([project.environmentId, project.id, status.id]);
   const setDismissed = async (status: ProjectStatus, dismissed: boolean): Promise<boolean> => {
-    setDismissing((current) => new Set(current).add(status.id));
+    const pending = pendingDismissals.current;
+    const key = dismissalKey(status);
+    if (pending.has(key)) return false;
+    pending.add(key);
+    setDismissing(new Set(pending));
     const result = await dismissStatusCommand({
       environmentId: project.environmentId,
       input: {
@@ -216,11 +225,8 @@ export function ProjectStatusPanelContent(
         dismissed,
       },
     });
-    setDismissing((current) => {
-      const next = new Set(current);
-      next.delete(status.id);
-      return next;
-    });
+    pending.delete(key);
+    setDismissing(new Set(pending));
     if (result._tag === "Success") return true;
     if (isAtomCommandInterrupted(result)) return false;
     const error = squashAtomCommandFailure(result);
@@ -235,20 +241,6 @@ export function ProjectStatusPanelContent(
           : "The workstream changed since you saw it. Review it and try again.",
     });
     return false;
-  };
-  const checkOff = async (status: ProjectStatus) => {
-    if (!(await setDismissed(status, true))) return;
-    const toastId = toastManager.add({
-      type: "success",
-      title: `Checked off ${status.title}`,
-      actionProps: {
-        children: "Undo",
-        onClick: () => {
-          toastManager.close(toastId);
-          void setDismissed(status, false);
-        },
-      },
-    });
   };
   const openThread = (threadId: ThreadId) =>
     void navigate({
@@ -291,7 +283,7 @@ export function ProjectStatusPanelContent(
             {groups.map(({ group, statuses: members }, index) => (
               <section key={group} aria-labelledby={`${groupIdPrefix}-${group}`}>
                 {/* The refresh icon rides the first heading's line: no header row of its own. */}
-                <div className="flex min-h-[46px] items-center justify-between gap-1.5 ps-2.5 pe-1 pt-4 pb-1.5">
+                <div className="group/heading flex min-h-[46px] items-center justify-between gap-1.5 ps-2.5 pe-1 pt-4 pb-1.5">
                   <h3
                     id={`${groupIdPrefix}-${group}`}
                     className="flex items-center gap-1.5 text-(length:--fs-secondary) font-semibold leading-(--lh-secondary) text-(--text)"
@@ -306,6 +298,28 @@ export function ProjectStatusPanelContent(
                       {members.length}
                     </span>
                   </h3>
+                  {group === "done" ? (
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label="Clear all done"
+                            className="ms-auto text-muted-foreground opacity-0 hover:text-foreground group-hover/heading:opacity-100 group-focus-within/heading:opacity-100 [@media(hover:none)]:opacity-100"
+                            disabled={members.some((status) =>
+                              dismissing.has(dismissalKey(status)),
+                            )}
+                            onClick={() => void checkOffStatusRows(members, setDismissed)}
+                          >
+                            <CircleCheckIcon />
+                          </Button>
+                        }
+                      />
+                      <TooltipPopup side="bottom">Clear all done</TooltipPopup>
+                    </Tooltip>
+                  ) : null}
                   {index === 0 ? refreshButton : null}
                 </div>
                 <ul className="flex flex-col gap-px">
@@ -333,8 +347,8 @@ export function ProjectStatusPanelContent(
                         return live === null ? [] : [{ threadId, ...live }];
                       })}
                       onOpenThread={openThread}
-                      dismissing={dismissing.has(status.id)}
-                      onCheckOff={() => void checkOff(status)}
+                      dismissing={dismissing.has(dismissalKey(status))}
+                      onCheckOff={() => void checkOffStatusRows([status], setDismissed)}
                       linkedTasks={tasksForStatus(tasks, project.id, status.id)}
                       onCompleteTask={(task) => void taskActions.setCompleted(task, true)}
                       actions={props}
@@ -420,7 +434,7 @@ function StatusRow(props: {
               {status.title}
             </span>
             {stall !== null ? (
-              <span className="shrink-0 rounded-sm bg-destructive/10 px-1 py-px font-medium text-[11px] text-destructive-foreground">
+              <span className="shrink-0 rounded-sm bg-destructive/10 px-1 py-px font-medium text-[0.6875rem] text-destructive-foreground">
                 Stalled
               </span>
             ) : null}
@@ -622,9 +636,7 @@ function StatusRow(props: {
               onClick={() => actions.onGoWithRecommendation(status)}
             >
               <span className="truncate">
-                {props.sending
-                  ? "Sending..."
-                  : (decision.answer ?? recommendationButtonLabel(decision))}
+                {props.sending ? "Sending..." : recommendationButtonLabel(decision)}
               </span>
             </Button>
             <Button
@@ -636,7 +648,7 @@ function StatusRow(props: {
               aria-label={`Decline the recommended answer to ${status.title}`}
               onClick={() => actions.onDecline(status)}
             >
-              Decline
+              {DECLINE_RECOMMENDATION}
             </Button>
             <Button
               type="button"

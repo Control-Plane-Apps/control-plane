@@ -1,3 +1,4 @@
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { orderProjectsByKey } from "@t3tools/client-runtime/state/project-order";
 import type { DraftId } from "~/composerDraftStore";
 import { useComposerDraftStore } from "~/composerDraftStore";
@@ -16,7 +17,7 @@ import {
 } from "~/sidebarProjectGrouping";
 import { useThreadShells, useWorkspaceProjects } from "~/state/entities";
 import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
-import { ProjectFavicon } from "../ProjectFavicon";
+import { ProjectMark } from "../ProjectMark";
 import { sortLogicalProjectsForSidebar } from "../Sidebar.logic";
 import {
   Menu,
@@ -33,13 +34,13 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 interface DraftHeroHeadlineProps {
   readonly draftId: DraftId | null;
   readonly activeProjectRef: ScopedProjectRef | null;
-  readonly activeProjectTitle: string | null;
+  readonly activeProject: EnvironmentProject | null;
 }
 
 export function DraftHeroHeadline({
   draftId,
   activeProjectRef,
-  activeProjectTitle,
+  activeProject,
 }: DraftHeroHeadlineProps) {
   // The picker switches a draft between workspaces; Projects are reached from their own rows.
   const projects = useWorkspaceProjects();
@@ -107,11 +108,14 @@ export function DraftHeroHeadline({
           ),
         ) ?? null);
   const activeProjectKey = activeProjectGroup?.projectKey ?? "";
-  const activeProjectDisplayName = activeProjectGroup?.displayName ?? activeProjectTitle;
-  const hasResolvedProject = activeProjectTitle !== null;
+  const activeProjectDisplayName = activeProjectGroup?.displayName ?? activeProject?.title;
+  const hasResolvedProject = activeProject !== null;
   const canChooseProject = projectPickerEntries.length > 0;
   const shouldShowProjectMenu = canChooseProject;
 
+  const activeMark = activeProject ? (
+    <ProjectMark project={activeProject} className="size-4" />
+  ) : null;
   const projectSelector = shouldShowProjectMenu ? (
     <Menu>
       <Tooltip>
@@ -123,6 +127,7 @@ export function DraftHeroHeadline({
             />
           }
         >
+          {activeMark}
           {activeProjectDisplayName ?? "Choose a workspace"}
           <ChevronDownIcon className="size-3.5 shrink-0 opacity-70" />
         </TooltipTrigger>
@@ -170,7 +175,7 @@ export function DraftHeroHeadline({
             }
           }}
         >
-          {projectPickerEntries.map(({ group }) => {
+          {projectPickerEntries.map(({ group, targetProject }) => {
             return (
               <MenuRadioItem
                 key={group.projectKey}
@@ -178,7 +183,7 @@ export function DraftHeroHeadline({
                 closeOnClick
                 className="[&>span:last-child]:flex [&>span:last-child]:min-w-0 [&>span:last-child]:items-center [&>span:last-child]:gap-2"
               >
-                <ProjectFavicon project={group} className="size-4 shrink-0" />
+                <ProjectMark project={targetProject} className="size-4 shrink-0" />
                 <Tooltip>
                   <TooltipTrigger render={<span className="block min-w-0 truncate" />}>
                     {group.displayName}
@@ -204,7 +209,8 @@ export function DraftHeroHeadline({
       onClick={openAddProject}
       className="pointer-events-auto inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-sm text-muted-foreground/60 transition-colors hover:bg-muted/60 hover:text-muted-foreground/80 focus-visible:rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
     >
-      {activeProjectTitle ?? "Add a workspace"}
+      {activeMark}
+      {activeProject?.title ?? "Add a workspace"}
     </button>
   );
 
