@@ -204,7 +204,8 @@ import {
   snoozeWakeLabel,
   type SnoozePreset,
 } from "./Sidebar.snooze";
-import { ProjectFavicon, type ProjectFaviconProject } from "./ProjectFavicon";
+import type { ProjectFaviconProject } from "./ProjectFavicon";
+import { ProjectMark } from "./ProjectMark";
 import { makeWorkspaceFileDropHandlers } from "./chat/workspaceFileDrop";
 import { ProviderInstanceIcon } from "./chat/ProviderInstanceIcon";
 import { getTriggerDisplayModelLabel } from "./chat/providerIconUtils";
@@ -363,7 +364,7 @@ function SidebarThreadTooltip({
         <div className="grid gap-1.5 pl-0.5 text-xs text-muted-foreground">
           {projectDisplayName ? (
             <div className="flex min-w-0 items-center gap-2">
-              {project ? <ProjectFavicon project={project} className="size-3 shrink-0" /> : null}
+              {project ? <ProjectMark project={project} className="size-3 shrink-0" /> : null}
               <div className="min-w-0 truncate text-foreground/75">{projectDisplayName}</div>
             </div>
           ) : null}
@@ -1714,7 +1715,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
             <div className="flex h-5 min-w-0 items-center gap-1.5">
               {draftIndicator}
               {props.project ? (
-                <ProjectFavicon project={props.project} className="size-5 shrink-0" />
+                <ProjectMark project={props.project} className="size-5 shrink-0" />
               ) : null}
               {props.projectDisplayName ? (
                 <span
@@ -2040,7 +2041,7 @@ const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
           }
         >
           {props.project ? (
-            <ProjectFavicon project={props.project} className="size-5 shrink-0" />
+            <ProjectMark project={props.project} className="size-5 shrink-0" />
           ) : null}
           <span className="min-w-0 flex-1 truncate">{thread.title}</span>
           <span className="shrink-0 text-xs text-muted-foreground/55 tabular-nums">
@@ -4707,7 +4708,7 @@ export default function Sidebar() {
                               projectKey={`settled-${model.key}`}
                               displayName={model.entry.project.title}
                               leadingIcon={
-                                <ProjectFavicon
+                                <ProjectMark
                                   project={model.entry.project}
                                   className="size-5 shrink-0"
                                 />

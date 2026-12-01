@@ -143,10 +143,10 @@ describe("ProjectFavicon", () => {
   it("uses the project mark without requesting a discovered workspace favicon", () => {
     const element = ProjectFavicon({
       project: makeProject({ workspaceRoot: "/workspace/analytics-db", title: "analytics-db" }),
-    }) as ReactElement<{ projectName: string }>;
+    }) as ReactElement<{ project: ProjectFaviconProject }>;
 
     expect(element.type).toBe(ProjectMark);
-    expect(element.props.projectName).toBe("analytics-db");
+    expect(element.props.project.title).toBe("analytics-db");
     expect(testState.lastTarget).toBeNull();
   });
 
@@ -158,11 +158,11 @@ describe("ProjectFavicon", () => {
         mark: "drop",
         faviconPath: "old.svg",
       }),
-    }) as ReactElement<{ projectId: string; mark: string }>;
+    }) as ReactElement<{ project: ProjectFaviconProject }>;
 
     expect(element.type).toBe(ProjectMark);
-    expect(element.props.projectId).toBe("project-test");
-    expect(element.props.mark).toBe("drop");
+    expect(element.props.project.id).toBe("project-test");
+    expect(element.props.project.mark).toBe("drop");
     expect(testState.lastTarget).toBeNull();
   });
 
@@ -177,7 +177,7 @@ describe("ProjectFavicon", () => {
     );
 
     expect(element.type).toBe(ProjectMark);
-    expect(element.props).toMatchObject({ projectName: "agent-runtime" });
+    expect(element.props).toMatchObject({ project: { title: "agent-runtime" } });
   });
 
   it("renders a saved Lucide icon and color ahead of an uploaded favicon", () => {

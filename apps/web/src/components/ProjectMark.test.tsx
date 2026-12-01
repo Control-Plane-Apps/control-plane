@@ -5,9 +5,7 @@ import { AssistantMark } from "./assistant/AssistantMark";
 import { ProjectMark } from "./ProjectMark";
 
 function renderMark(title: string, mark?: ProjectMarkId) {
-  return renderToStaticMarkup(
-    <ProjectMark projectName={title} projectId="project-24" mark={mark} />,
-  );
+  return renderToStaticMarkup(<ProjectMark project={{ id: "project-24", title, mark }} />);
 }
 
 describe("ProjectMark", () => {
@@ -18,6 +16,21 @@ describe("ProjectMark", () => {
       expect(svg).toContain('filter="url(#cp-rough-s)"');
       expect(svg).not.toContain("<defs>");
     }
+  });
+
+  it("renders the synced mark or its named fallback on a project with legacy artwork", () => {
+    const remoteProject = {
+      id: "project-24",
+      title: "Hometrace",
+      projectIcon: { kind: "lucide", name: "chevron-up", color: "purple" },
+      faviconPath: "legacy.svg",
+    };
+    expect(renderToStaticMarkup(<ProjectMark project={remoteProject} />)).toBe(
+      renderMark("Project", "arch"),
+    );
+    expect(renderToStaticMarkup(<ProjectMark project={{ ...remoteProject, mark: "leaf" }} />)).toBe(
+      renderMark("Project", "leaf"),
+    );
   });
 
   it("retains automatic artwork through renames and honors a saved selection", () => {

@@ -35,14 +35,7 @@ export function ProjectFavicon(input: {
 }) {
   const { project } = input;
   if (project.mark || (!project.projectIcon && !project.faviconPath)) {
-    return (
-      <ProjectMark
-        projectId={project.id}
-        projectName={project.title}
-        mark={project.mark}
-        className={input.className}
-      />
-    );
+    return <ProjectMark project={project} className={input.className} />;
   }
   if (project.projectIcon?.kind === "monogram") {
     return (
@@ -106,14 +99,7 @@ function SavedProjectFavicon({
     }),
   );
   if (!src || isProjectFaviconFallbackUrl(src)) {
-    return (
-      <ProjectMark
-        projectId={project.id}
-        projectName={project.title}
-        mark={project.mark}
-        className={className}
-      />
-    );
+    return <ProjectMark project={project} className={className} />;
   }
 
   const cacheKey = getProjectFaviconResourceKey(
@@ -162,14 +148,7 @@ function ProjectFaviconImage({
 
   return (
     <>
-      {displayedSrc === null ? (
-        <ProjectMark
-          projectId={project.id}
-          projectName={project.title}
-          mark={project.mark}
-          className={className}
-        />
-      ) : null}
+      {displayedSrc === null ? <ProjectMark project={project} className={className} /> : null}
       {displayedSrc ? (
         <img
           src={displayedSrc}

@@ -486,7 +486,7 @@ export default function NewProjectDialog(props: {
       className="size-8"
     />
   ) : (
-    <ProjectMark projectId={projectId} projectName={name} mark={mark} className="size-8" />
+    <ProjectMark project={{ id: projectId, title: name, mark }} className="size-8" />
   );
   const showWorkspaceChoices = existingWorkspace !== null;
 

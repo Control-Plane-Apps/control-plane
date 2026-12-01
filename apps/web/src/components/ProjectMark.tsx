@@ -211,16 +211,12 @@ export function MarkArtwork({
 }
 
 export function ProjectMark({
-  projectName,
-  projectId,
-  mark,
+  project,
   className,
 }: {
-  projectName: string;
-  projectId: string;
-  mark?: string | null | undefined;
+  project: Parameters<typeof resolveProjectMark>[0];
   className?: string | undefined;
 }) {
-  const shape = resolveProjectMark({ id: projectId, title: projectName, mark });
+  const shape = resolveProjectMark(project);
   return <MarkArtwork className={className}>{shapes[shape]}</MarkArtwork>;
 }

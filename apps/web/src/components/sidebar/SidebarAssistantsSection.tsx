@@ -29,6 +29,7 @@ import {
 } from "react";
 
 import { cn } from "~/lib/utils";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import {
   resolveSectionExpanded,
@@ -37,7 +38,7 @@ import {
 } from "../../uiStateStore";
 import { AssistantStatusDot } from "../assistants/AssistantStatusDot";
 import { useAssistantProjectMenu } from "../assistants/useAssistantActions";
-import { ProjectFavicon } from "../ProjectFavicon";
+import { ProjectMark } from "../ProjectMark";
 import { animateSidebarLayoutChanges, type SidebarSection } from "../Sidebar.logic";
 import {
   assistantExpansionKey,
@@ -364,6 +365,8 @@ function SidebarAssistantRow(props: {
       })
     : { rows: [] };
 
+  const projectLabel = <span className="min-w-0 flex-1 truncate font-medium">{project.title}</span>;
+
   return (
     <li
       ref={setNodeRef}
@@ -377,6 +380,7 @@ function SidebarAssistantRow(props: {
         tabIndex={0}
         aria-current={props.isActive ? "page" : undefined}
         aria-label={`Open ${project.title}`}
+        aria-description={props.environmentLabel ?? undefined}
         aria-keyshortcuts={props.sortable ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
         className={cn(
           "group/assistant relative flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-row)] pl-2.5 pr-2 text-left workbench-sidebar-row-type leading-tight text-sidebar-foreground outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
@@ -391,21 +395,21 @@ function SidebarAssistantRow(props: {
           props.onContextMenu(model, { x: event.clientX, y: event.clientY });
         }}
       >
-        <ProjectFavicon project={project} className="size-5 shrink-0" />
+        <ProjectMark project={project} className="size-5 shrink-0" />
         {props.isRenaming ? (
           <AssistantRenameInput
             title={project.title}
             onCommit={(title) => props.onRename(project, title)}
             onCancel={props.onCancelRename}
           />
+        ) : props.environmentLabel ? (
+          <Tooltip>
+            <TooltipTrigger render={projectLabel} />
+            <TooltipPopup side="right">{props.environmentLabel}</TooltipPopup>
+          </Tooltip>
         ) : (
-          <span className="min-w-0 flex-1 truncate font-medium">{project.title}</span>
+          projectLabel
         )}
-        {props.environmentLabel ? (
-          <span className="max-w-24 shrink-0 truncate text-xs text-muted-foreground/70">
-            {props.environmentLabel}
-          </span>
-        ) : null}
         {running > 0 || (status && status !== "ready") ? (
           <span className="workbench-sidebar-row-count inline-flex h-5 shrink-0 items-center gap-2">
             {running > 0 ? <span>{running} running</span> : null}

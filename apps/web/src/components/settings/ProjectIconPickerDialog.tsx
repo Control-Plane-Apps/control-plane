@@ -263,9 +263,7 @@ export function ProjectIconPickerDialog({
                 <ProjectImageIcon dataUrl={imageDataUrl} className="size-12" />
               ) : (
                 <ProjectMark
-                  projectId={projectId}
-                  projectName={projectName}
-                  mark={mark}
+                  project={{ id: projectId, title: projectName, mark }}
                   className="size-12 opacity-50"
                 />
               )}

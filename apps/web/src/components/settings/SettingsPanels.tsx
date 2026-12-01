@@ -172,7 +172,7 @@ import {
   useSettingsSearchTargetId,
 } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
-import { ProjectFavicon } from "../ProjectFavicon";
+import { ProjectMark } from "../ProjectMark";
 import { ArchivedProjectsSection } from "../assistants/ArchivedProjectsSection";
 import { PanelAnimationsPreview } from "./PanelAnimationsPreview";
 
@@ -3486,7 +3486,7 @@ export function ArchivedThreadsPanel() {
             key={`${project.environmentId}:${project.id}`}
             id={index === 0 ? searchableSetting("archive").id : undefined}
             title={project.title}
-            icon={<ProjectFavicon project={project} />}
+            icon={<ProjectMark project={project} />}
           >
             {projectThreads.map((thread) => (
               <SettingsRow

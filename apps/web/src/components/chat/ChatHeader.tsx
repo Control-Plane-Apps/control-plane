@@ -41,7 +41,7 @@ import { useThreadActionMenu } from "~/hooks/useThreadActionMenu";
 import { readLocalApi } from "~/localApi";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { ProjectFavicon } from "../ProjectFavicon";
+import { ProjectMark } from "../ProjectMark";
 import { Button } from "../ui/button";
 import { useAssistantActions, useAssistantProjectMenu } from "../assistants/useAssistantActions";
 import {
@@ -372,7 +372,7 @@ export const ChatHeader = memo(function ChatHeader({
                     />
                   }
                 >
-                  <ProjectFavicon project={activeProject} className="size-5" />
+                  <ProjectMark project={activeProject} className="size-5" />
                   <span className="max-w-40 truncate">{activeProjectName}</span>
                 </TooltipTrigger>
                 <TooltipPopup side="top">{projectCrumbLabel}</TooltipPopup>
@@ -602,7 +602,7 @@ function CoordinatorCrumb({ project }: { project: EnvironmentProject }) {
               />
             }
           >
-            <ProjectFavicon project={project} className="size-5" />
+            <ProjectMark project={project} className="size-5" />
             <span className="flex min-w-0 items-center gap-1">
               <h2 className="min-w-0 truncate text-[15px] font-semibold">{project.title}</h2>
               <ChevronDownIcon
