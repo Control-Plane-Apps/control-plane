@@ -5,9 +5,9 @@ import {
   derivePendingUserInputProgress,
   type PendingUserInputDraftAnswer,
 } from "../../pendingUserInput";
-import { CheckIcon } from "lucide-react";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { cn } from "~/lib/utils";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ComposerBanner } from "./ComposerBanner";
 
 interface PendingUserInputPanelProps {
@@ -187,7 +187,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
           }
           data-pending-user-input-toggle={isCollapsed ? "collapsed" : "expanded"}
         >
-          <span className="min-w-0 text-[length:var(--fs-status)] font-medium text-(--text)">
+          <span className="min-w-0 text-[length:var(--fs-row)] leading-5 font-semibold text-(--text)">
             <span className="sr-only">{activeQuestion.header}. </span>
             {activeQuestion.question}
           </span>
@@ -214,7 +214,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
             {activeQuestion.multiSelect ? (
               <p className="mt-1 text-secondary-label text-xs">Select one or more options.</p>
             ) : null}
-            <div className="mt-2 flex flex-wrap gap-1.5">
+            <div className="mt-3 flex flex-wrap gap-1.5">
               {activeQuestion.options.map((option, index) => {
                 const optionValue = option.value ?? option.label;
                 const isOptimisticallySelected =
@@ -225,50 +225,44 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
                   (!customAnswerActive && progress.selectedOptionValues.includes(optionValue));
                 const shortcutKey = index < 9 ? index + 1 : null;
                 const className = cn(
-                  "group flex min-h-8 max-w-full items-center gap-2 rounded-2xl border px-3 py-1 text-left outline-none transition-colors duration-150 focus-visible:ring-1 focus-visible:ring-primary/25",
+                  "group flex min-h-8 max-w-full items-center gap-2 rounded-full border px-[0.8125rem] py-1 text-left outline-none transition-colors duration-150 focus-visible:ring-1 focus-visible:ring-primary/25",
                   isSelected
-                    ? "border-(--text) bg-(--text) text-(--on-primary)"
+                    ? "border-primary bg-primary text-primary-foreground"
                     : "border-(--border-strong) bg-transparent text-(--text) hover:bg-(--hover)",
                   isResponding && "opacity-50 cursor-not-allowed",
                   !isResponding && "cursor-pointer",
                 );
                 const content = (
-                  <>
-                    <div className="min-w-0 flex-1 flex flex-col gap-0.5">
-                      <span className="text-[length:var(--fs-chip)] font-medium">
-                        {option.label}
-                      </span>
-                      {option.description && option.description !== option.label ? (
-                        <span className="text-current/75 text-[0.6875rem]">
-                          {option.description}
-                        </span>
-                      ) : null}
-                    </div>
-                    {isSelected ? (
-                      <CheckIcon className="size-3.5 shrink-0" />
-                    ) : shortcutKey !== null ? (
-                      <span
-                        aria-hidden="true"
-                        className="shrink-0 font-sans text-[0.625rem] text-(--text-3) tabular-nums"
-                      >
-                        {shortcutKey}
-                      </span>
+                  <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                    <span className="text-[length:var(--fs-chip)] font-medium">{option.label}</span>
+                    {option.description && option.description !== option.label ? (
+                      <span className="text-current/75 text-[0.6875rem]">{option.description}</span>
                     ) : null}
-                  </>
+                  </div>
                 );
                 return (
-                  <button
-                    key={`${activeQuestion.id}:${optionValue}`}
-                    type="button"
-                    disabled={isResponding}
-                    aria-pressed={isSelected}
-                    onClick={() => {
-                      handleOptionSelection(activeQuestion.id, optionValue);
-                    }}
-                    className={className}
-                  >
-                    {content}
-                  </button>
+                  <Tooltip key={`${activeQuestion.id}:${optionValue}`}>
+                    <TooltipTrigger
+                      render={
+                        <button
+                          type="button"
+                          disabled={isResponding}
+                          aria-pressed={isSelected}
+                          aria-keyshortcuts={shortcutKey === null ? undefined : String(shortcutKey)}
+                          onClick={() => {
+                            handleOptionSelection(activeQuestion.id, optionValue);
+                          }}
+                          className={className}
+                        />
+                      }
+                    >
+                      {content}
+                    </TooltipTrigger>
+                    <TooltipPopup>
+                      {option.label}
+                      {shortcutKey === null ? "" : ` (${shortcutKey})`}
+                    </TooltipPopup>
+                  </Tooltip>
                 );
               })}
             </div>

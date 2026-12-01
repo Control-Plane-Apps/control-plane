@@ -2,10 +2,13 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
+import { ThreadId } from "./baseSchemas.ts";
 import { ProjectStatusUpdatedPayload } from "./orchestration.ts";
 
 import {
   answeredLabel,
+  composerReplyLabel,
+  statusReplyDisplayTitle,
   countStatusesNeedingUser,
   isStatusMessageId,
   isStatusNeedingUser,
@@ -27,6 +30,22 @@ import {
 } from "./projectStatus.ts";
 
 describe("project status helpers", () => {
+  it("uses a single linked thread title and falls back when the destination is ambiguous or gone", () => {
+    const a = ThreadId.make("a");
+    const b = ThreadId.make("b");
+    const lookup = (id: ThreadId) => (id === a ? "NC repair requests (Derek)" : null);
+    const title = (agents: ThreadId[]) =>
+      statusReplyDisplayTitle("Review form", { agents }, lookup);
+    expect(composerReplyLabel(title([a]), "Coordinator")).toBe("NC repair requests (Derek)");
+    expect(composerReplyLabel(title([a, b]), "Coordinator")).toBe("Review form (Coordinator)");
+    expect(composerReplyLabel("Repair form (Derek)", "You")).toBe("Repair form (Derek) (You)");
+    expect(composerReplyLabel("Room scan (week goal: ship)", "Coordinator")).toBe(
+      "Room scan (week goal: ship) (Coordinator)",
+    );
+    expect(title([b])).toBe("Review form");
+    expect(title([])).toBe("Review form");
+  });
+
   it("round-trips a composer reply and leaves ordinary messages alone", () => {
     const text = statusReplyText("Payouts", "Pilot, but only three inspectors.\n\nHold 1099s.");
     expect(parseStatusReply(text)).toEqual({
@@ -49,6 +68,13 @@ describe("project status helpers", () => {
     expect(
       parseStatusReply(statusReplyText("PDF export", "Any update?", { statusId: "pdf" })),
     ).toEqual({ title: "PDF export", body: "Any update?", statusId: "pdf" });
+    const longTitle = "Repair scope ".repeat(10) + "and\nreview";
+    expect(parseStatusReply(statusReplyText(longTitle, "Ready", { statusId: "repairs" }))).toEqual({
+      title: longTitle.replace("\n", " "),
+      body: "Ready",
+      statusId: "repairs",
+    });
+    expect(parseStatusReply(statusReplyText(longTitle, "Ordinary email"))).toBeNull();
     expect(parseStatusReply("Where are we on payouts?")).toBeNull();
   });
 

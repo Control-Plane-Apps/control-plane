@@ -1,5 +1,4 @@
 import type { AssistantNeedsYouEntry } from "@t3tools/contracts";
-import * as Cause from "effect/Cause";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
@@ -10,7 +9,6 @@ vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => mocks.reply }
 vi.mock("./useAssistant", () => ({
   useAssistantHomeEnvironment: () => ({ environmentId: "home" }),
 }));
-vi.mock("../ui/textarea", () => ({ Textarea: (props: object) => <textarea {...props} /> }));
 import { AssistantRemoteNeedsYouRow } from "./AssistantRemoteNeedsYouRow";
 
 const item = {
@@ -45,7 +43,9 @@ it.each([
   mocks.reply.mockResolvedValue({ _tag: "Success", value: { queued: true } });
   let renderer!: ReactTestRenderer;
   await act(async () => {
-    renderer = create(<AssistantRemoteNeedsYouRow item={{ ...item, status }} first />);
+    renderer = create(
+      <AssistantRemoteNeedsYouRow item={{ ...item, status }} first onReply={() => {}} />,
+    );
   });
   const button = renderer.root.findAllByType("button")[0]!;
   expect(button.children).toContain(label);
@@ -66,34 +66,23 @@ it.each([
   await act(async () => renderer.unmount());
 });
 
-it("keeps free text on failure and only reports success after a confirmed reply", async () => {
-  mocks.reply.mockResolvedValueOnce({
-    _tag: "Failure",
-    cause: Cause.fail(new Error("Machine offline")),
-  });
+it("starts a composer reply without sending the recommended answer", async () => {
+  const open = vi.fn();
   let renderer!: ReactTestRenderer;
   await act(async () => {
-    renderer = create(<AssistantRemoteNeedsYouRow item={item} first />);
+    renderer = create(<AssistantRemoteNeedsYouRow item={item} first onReply={open} />);
   });
   await act(async () => renderer.root.findAllByType("button")[1]!.props.onClick());
-  await act(async () =>
-    renderer.root.findByType("textarea").props.onChange({ target: { value: "Please wait" } }),
-  );
-  await act(async () => renderer.root.findByType("form").props.onSubmit({ preventDefault() {} }));
-  expect(mocks.reply.mock.lastCall?.[0].input.text).toBe("Please wait");
-  expect(renderer.root.findByType("textarea").props.value).toBe("Please wait");
-  expect(renderer.root.findAllByProps({ role: "alert" })).toHaveLength(1);
-  expect(JSON.stringify(renderer.toJSON())).not.toContain("You answered");
-  mocks.reply.mockResolvedValueOnce({ _tag: "Success", value: { queued: false } });
-  await act(async () => renderer.root.findByType("form").props.onSubmit({ preventDefault() {} }));
-  expect(JSON.stringify(renderer.toJSON())).toContain("You answered");
+  expect(open).toHaveBeenCalledTimes(1);
   await act(async () => renderer.unmount());
 });
 
 it("shows stale questions without allowing an answer", async () => {
   let renderer!: ReactTestRenderer;
   await act(async () => {
-    renderer = create(<AssistantRemoteNeedsYouRow item={{ ...item, stale: true }} first />);
+    renderer = create(
+      <AssistantRemoteNeedsYouRow item={{ ...item, stale: true }} first onReply={() => {}} />,
+    );
   });
   expect(renderer.root.findAllByType("button").every((button) => button.props.disabled)).toBe(true);
   expect(JSON.stringify(renderer.toJSON())).toContain("Last known question");

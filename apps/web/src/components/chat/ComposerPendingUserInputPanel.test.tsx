@@ -66,5 +66,8 @@ describe("ComposerPendingUserInputPanel", () => {
     expect(markup).toContain("Which approach should the migration take?");
     expect(markup).toContain("Incremental");
     expect(markup).toContain("Big bang");
+    expect(markup).toContain('aria-keyshortcuts="1"');
+    expect(markup).toContain('aria-keyshortcuts="2"');
+    expect(markup).toContain('data-slot="tooltip-trigger"');
   });
 });

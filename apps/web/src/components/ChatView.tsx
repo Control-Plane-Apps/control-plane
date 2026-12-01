@@ -23,6 +23,8 @@ import { useAttachmentUploadStore } from "../lib/attachmentUploadQueue";
 import {
   assistantThreadRole,
   countStatusesNeedingUser,
+  composerReplyLabel,
+  statusReplyDisplayTitle,
   isStandingAgent,
   type ProjectStatus,
   type AssistantCitation,
@@ -230,7 +232,8 @@ import { RightPanelTabs } from "./RightPanelTabs";
 import { AgentsPanel } from "./AgentsPanel";
 import { SchedulesPanel } from "./schedules/SchedulesPanel";
 import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
-import { StatusReplyChip } from "./status/StatusReplyChip";
+import { ComposerReplyBar } from "./chat/ComposerReplyBar";
+import { setComposerReply, clearComposerReply } from "./chat/composerReplyContext";
 import { ThreadTaskBar } from "./tasks/ThreadTaskBar";
 import {
   ASK_FOR_UPDATE_PROMPT,
@@ -248,7 +251,6 @@ import {
   useStatusReplyStore,
   useStatusReplyTag,
 } from "./status/statusReplyStore";
-import { QuoteReplyChip } from "./chat/QuoteReply";
 import { latestReplyableAssistantMessage } from "./chat/quoteReply.logic";
 import {
   applyQuoteReply,
@@ -257,7 +259,6 @@ import {
   readQuoteReplyDraft,
   restoreQuoteReplyPrompts,
   useQuoteReplyDraft,
-  useQuoteReplyStore,
 } from "./chat/quoteReplyStore";
 import type { QuoteReplyRequest } from "./chat/MessagesTimeline";
 import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialog";
@@ -4844,7 +4845,10 @@ export default function ChatView(props: ChatViewProps) {
       .getState()
       .open(activeThreadRef, statusSurfaceAvailable ? "status" : "overview");
   }, [activeThreadRef, overviewSurfaceAvailable, shouldUseRightPanelSheet, statusSurfaceAvailable]);
-  const statusReplyTag = useStatusReplyTag(statusBoardEnabled ? activeThreadKey : null);
+  const statusReplyTag = useStatusReplyTag(activeThreadKey);
+  const sendRelayedReply = useAtomCommand(serverEnvironment.assistantNeedsYouReply, {
+    reportFailure: false,
+  });
   // "Go with recommendation" messages already in the thread, by question version.
   const sentStatusRecommendations = useMemo(
     () =>
@@ -4857,7 +4861,7 @@ export default function ChatView(props: ChatViewProps) {
   const startStatusReply = useCallback(
     (status: ProjectStatus, prefillWhenEmpty?: string) => {
       if (!activeThreadKey) return;
-      useStatusReplyStore.getState().setTag(activeThreadKey, statusReplyTagFor(status));
+      setComposerReply(activeThreadKey, { kind: "status", tag: statusReplyTagFor(status) });
       if (prefillWhenEmpty !== undefined && promptRef.current.trim().length === 0) {
         composerRef.current?.insertTextAtEnd(prefillWhenEmpty);
       }
@@ -4869,8 +4873,8 @@ export default function ChatView(props: ChatViewProps) {
     (status: ProjectStatus) => startStatusReply(status, ASK_FOR_UPDATE_PROMPT),
     [startStatusReply],
   );
-  const clearStatusReply = useCallback(() => {
-    if (activeThreadKey) useStatusReplyStore.getState().clearTag(activeThreadKey);
+  const clearReply = useCallback(() => {
+    if (activeThreadKey) clearComposerReply(activeThreadKey);
   }, [activeThreadKey]);
   // "Go with recommendation" queues an ordinary message, so it leaves through
   // the same send path, now when the coordinator is idle or at its next
@@ -4920,43 +4924,51 @@ export default function ChatView(props: ChatViewProps) {
     });
     return true;
   }, [activeThreadKey, threadActivities]);
-  const statusReplyChip = useMemo(
-    () =>
-      statusReplyTag === null ? null : (
-        <StatusReplyChip
-          title={statusReplyTag.title}
-          drift={statusReplyTagDrift(statusReplyTag, projectStatuses)}
-          onRemove={clearStatusReply}
-        />
-      ),
-    [clearStatusReply, projectStatuses, statusReplyTag],
-  );
   const quoteReplyDraft = useQuoteReplyDraft(activeThreadKey ?? null);
-  const clearQuoteReply = useCallback(() => {
-    if (activeThreadKey) useQuoteReplyStore.getState().clearDraft(activeThreadKey);
-  }, [activeThreadKey]);
   const startQuoteReply = useCallback(
     (request: QuoteReplyRequest) => {
       if (!activeThreadKey) return;
       const draft = quoteReplyDraftFor(request);
       if (draft === null) return;
-      useQuoteReplyStore.getState().setDraft(activeThreadKey, draft);
+      setComposerReply(activeThreadKey, { kind: "quote", draft });
       composerRef.current?.focusAtEnd();
     },
     [activeThreadKey],
   );
-  const composerReplyChips = useMemo(
-    () =>
-      statusReplyChip === null && quoteReplyDraft === null ? null : (
-        <>
-          {statusReplyChip}
-          {quoteReplyDraft !== null ? (
-            <QuoteReplyChip draft={quoteReplyDraft} onRemove={clearQuoteReply} />
-          ) : null}
-        </>
-      ),
-    [clearQuoteReply, quoteReplyDraft, statusReplyChip],
+  const statusReplySource = projectStatuses.find(
+    (status) => status.id === statusReplyTag?.statusId,
   );
+  const replyLabel =
+    statusReplyTag !== null
+      ? composerReplyLabel(
+          statusReplyDisplayTitle(statusReplyTag.title, statusReplySource, (id) => {
+            if (!activeProject) return null;
+            const thread = readThreadShell(scopeThreadRef(activeProject.environmentId, id));
+            return thread?.projectId === activeProject.id ? thread.title : null;
+          }),
+          "Coordinator",
+        )
+      : quoteReplyDraft !== null
+        ? composerReplyLabel(
+            activeThread?.title || quoteReplyDraft.text,
+            quoteReplyDraft.displayLabel,
+          )
+        : null;
+  const composerReplyBar =
+    replyLabel !== null ? (
+      <ComposerReplyBar
+        label={replyLabel}
+        drift={
+          statusReplyTag && !statusReplyTag.relay
+            ? statusReplyTagDrift(statusReplyTag, projectStatuses)
+            : null
+        }
+        onRemove={() => {
+          clearReply();
+          focusComposer();
+        }}
+      />
+    ) : null;
   // Handoff links can outlive their thread, since rows re-read the shell only
   // when they render.
   const openLinkedThread = useCallback(
@@ -4993,6 +5005,7 @@ export default function ChatView(props: ChatViewProps) {
     const { environmentId: projectEnvironmentId, id: projectId } = timelineProject;
     return {
       role: timelineAssistantRole,
+      statuses: timelineProject.assistant?.statuses ?? EMPTY_PROJECT_STATUSES,
       coordinatorThreadId,
       project: timelineProject,
       projectThreadTitle: (threadId) => {
@@ -7030,6 +7043,31 @@ export default function ChatView(props: ChatViewProps) {
       const shortcutContext = getShortcutContext();
 
       if (
+        event.key === "Escape" &&
+        event.target instanceof HTMLElement &&
+        event.target.closest('[data-composer-menu-open="true"]')
+      )
+        return;
+      if (
+        event.key === "Escape" &&
+        !event.isComposing &&
+        !event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        replyLabel !== null &&
+        promptRef.current.length === 0 &&
+        !shortcutContext.modelPickerOpen &&
+        event.target instanceof HTMLElement &&
+        event.target.closest('[data-reply-prompt="true"] [contenteditable="true"]')
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        clearReply();
+        return;
+      }
+
+      if (
         !shortcutContext.terminalFocus &&
         !shortcutContext.modelPickerOpen &&
         shouldTypeToFocusComposer(event)
@@ -7335,6 +7373,8 @@ export default function ChatView(props: ChatViewProps) {
     composerRef,
     timelineEntries,
     startQuoteReply,
+    clearReply,
+    replyLabel,
     assistantRole,
   ]);
 
@@ -7613,28 +7653,30 @@ export default function ChatView(props: ChatViewProps) {
       statusBoardEnabled && activeThreadKey
         ? (useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey] ?? null)
         : null;
-    const restoredReplies = statusBoardEnabled
-      ? restoreStatusReplyPrompts(
-          messages.map((message) => message.prompt),
-          liveTag,
-          promptRef.current.trim().length === 0,
-        )
-      : { prompts: messages.map((message) => message.prompt), tag: null };
+    const liveQuote = readQuoteReplyDraft(activeThreadKey ?? null);
+    const restoredReplies =
+      statusBoardEnabled && !liveQuote
+        ? restoreStatusReplyPrompts(
+            messages.map((message) => message.prompt),
+            liveTag,
+            promptRef.current.trim().length === 0,
+          )
+        : { prompts: messages.map((message) => message.prompt), tag: null };
     if (restoredReplies.tag !== null && activeThreadKey) {
-      useStatusReplyStore.getState().setTag(activeThreadKey, restoredReplies.tag);
+      setComposerReply(activeThreadKey, { kind: "status", tag: restoredReplies.tag });
     }
     // A queued quote reply's header goes back to being the composer's chip.
-    const restoredQuotes = restoreQuoteReplyPrompts(
-      restoredReplies.prompts,
-      readQuoteReplyDraft(activeThreadKey ?? null),
-      (reply) =>
-        quoteReplyDisplayLabelFromStored(
-          reply.label,
-          assistantRole === "coordinator" ? "Coordinator" : "Assistant",
-        ),
-    );
+    const restoredQuotes =
+      liveTag || restoredReplies.tag
+        ? { prompts: restoredReplies.prompts, draft: null }
+        : restoreQuoteReplyPrompts(restoredReplies.prompts, liveQuote, (reply) =>
+            quoteReplyDisplayLabelFromStored(
+              reply.label,
+              assistantRole === "coordinator" ? "Coordinator" : "Assistant",
+            ),
+          );
     if (restoredQuotes.draft !== null && activeThreadKey) {
-      useQuoteReplyStore.getState().setDraft(activeThreadKey, restoredQuotes.draft);
+      setComposerReply(activeThreadKey, { kind: "quote", draft: restoredQuotes.draft });
     }
     const prompts = [promptRef.current, ...restoredQuotes.prompts]
       .map((prompt) => prompt.trim())
@@ -7717,6 +7759,64 @@ export default function ChatView(props: ChatViewProps) {
     queuedMessage?: QueuedComposerMessage,
   ) => {
     e?.preventDefault();
+    // Some Projects are reachable only through the Assistant's home server.
+    // Its RPC adds the coordinator reference and queues at the remote thread.
+    const relayTag = activeThreadKey
+      ? useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey]
+      : null;
+    if (
+      !directAnnotation &&
+      !queuedMessage &&
+      relayTag?.relay &&
+      activeThreadKey &&
+      !activePendingProgress
+    ) {
+      if (!environmentId || activePendingApproval || sendInFlightRef.current) return;
+      const prompt = promptRef.current;
+      if (composerHasNonPromptContent || prompt.trim().length > 20_000) {
+        toastManager.add({
+          type: "warning",
+          title: "This Project accepts text replies up to 20,000 characters.",
+        });
+        return;
+      }
+      if (!prompt.trim()) return;
+      sendInFlightRef.current = true;
+      try {
+        const result = await sendRelayedReply({
+          environmentId,
+          input: { ...relayTag.relay, text: prompt.trim() },
+        });
+        if (result._tag === "Failure") {
+          if (!isAtomCommandInterrupted(result)) {
+            toastManager.add({
+              type: "error",
+              title: "Could not send reply",
+              description: chatActionErrorMessage(squashAtomCommandFailure(result)),
+            });
+          }
+          return;
+        }
+        if (useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey] === relayTag) {
+          clearComposerReply(activeThreadKey);
+          const current = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+          if (current?.prompt === prompt) {
+            setComposerDraftPrompt(composerDraftTarget, "");
+            if (currentRouteThreadKeyRef.current === routeThreadKey) {
+              promptRef.current = "";
+              composerRef.current?.resetCursorState();
+            }
+          }
+        }
+        toastManager.add({
+          type: "success",
+          title: result.value.queued ? "Reply queued" : "Reply sent",
+        });
+      } finally {
+        sendInFlightRef.current = false;
+      }
+      return;
+    }
     // Typed out in full rather than picked from the menu. Attachments or contexts
     // mean the user is sending a prompt, so those go through as usual.
     if (
@@ -7952,25 +8052,31 @@ export default function ChatView(props: ChatViewProps) {
     }
     // The composer's "Re: <workstream>" tag rides on the live draft only.
     const statusReplyTagForSend =
-      !queuedMessage && !directAnnotation && statusBoardEnabled && activeThreadKey
+      !queuedMessage && !directAnnotation && activeThreadKey
         ? (useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey] ?? null)
         : null;
-    // So does the quote-reply chip. The quote header sits inside the Re: header.
+    // Existing drafts may have both legacy contexts. Show and send the status reply in that case.
     const quoteReplyDraftForSend =
-      !queuedMessage && !directAnnotation ? readQuoteReplyDraft(activeThreadKey ?? null) : null;
+      !queuedMessage && !directAnnotation && statusReplyTagForSend === null
+        ? readQuoteReplyDraft(activeThreadKey ?? null)
+        : null;
     const withReplyHeaders = (text: string) =>
       applyStatusReplyTag(applyQuoteReply(text, quoteReplyDraftForSend), statusReplyTagForSend);
     const clearReplyHeaders = () => {
-      if (statusReplyTagForSend !== null) clearStatusReply();
-      if (quoteReplyDraftForSend !== null) clearQuoteReply();
+      if (statusReplyTagForSend !== null || quoteReplyDraftForSend !== null) clearReply();
     };
     const restoreReplyHeaders = () => {
-      if (!activeThreadKey) return;
+      if (
+        !activeThreadKey ||
+        readQuoteReplyDraft(activeThreadKey) ||
+        useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey]
+      )
+        return;
       if (statusReplyTagForSend !== null) {
-        useStatusReplyStore.getState().setTag(activeThreadKey, statusReplyTagForSend);
+        setComposerReply(activeThreadKey, { kind: "status", tag: statusReplyTagForSend });
       }
       if (quoteReplyDraftForSend !== null) {
-        useQuoteReplyStore.getState().setDraft(activeThreadKey, quoteReplyDraftForSend);
+        setComposerReply(activeThreadKey, { kind: "quote", draft: quoteReplyDraftForSend });
       }
     };
     if (
@@ -10481,6 +10587,7 @@ export default function ChatView(props: ChatViewProps) {
                   {...(draftId ? { onWorktreeSetupWorkLocally } : {})}
                   {...(onOpenWorktreeSetupTerminal ? { onOpenWorktreeSetupTerminal } : {})}
                   listRef={legendListRef}
+                  threadTitle={heldTimelineShell?.title ?? activeThread.title}
                   timelineEntries={displayedTimeline.entries}
                   latestTurn={paintOnlyDisplayedTimeline ? null : activeLatestTurn}
                   runningTurnId={paintOnlyDisplayedTimeline ? null : activeRunningTurnId}
@@ -10723,7 +10830,7 @@ export default function ChatView(props: ChatViewProps) {
                             }
                             isPreparingWorktree={isPreparingWorktree}
                             bannerItems={composerBannerItems}
-                            leadingContent={composerReplyChips}
+                            replyBar={composerReplyBar}
                             // With attachments or contexts aboard the pick just inserts the
                             // text, so it sends as a prompt like the typed path would.
                             onUsageLimitsCommand={

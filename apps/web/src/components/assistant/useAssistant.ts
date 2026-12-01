@@ -1,4 +1,4 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   findGlobalAssistantProject,
   withoutGlobalAssistant,
@@ -11,6 +11,7 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   type EnvironmentId,
+  statusDecisionButtonReplyText,
   type ProjectStatus,
   type RuntimeMode,
   type ThreadId,
@@ -20,12 +21,12 @@ import { useCallback, useMemo, useState } from "react";
 
 import { newMessageId } from "~/lib/utils";
 import { useEnvironment, useEnvironments, usePrimaryEnvironment } from "~/state/environments";
-import { useProjects } from "~/state/entities";
+import { readThreadShell, useProjects } from "~/state/entities";
 import { serverEnvironment } from "~/state/server";
 import { threadEnvironment } from "~/state/threads";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { buildThreadRouteParams } from "../../threadRoutes";
-import { recommendationReplyText } from "../status/projectStatus.logic";
+import { useQueuedMessageStore } from "~/queuedMessageStore";
 import { toastManager } from "../ui/toast";
 
 // Fork-owned. Hooks that find, open and act for the cross-Project Assistant.
@@ -163,8 +164,43 @@ export function useSendToThread() {
   );
 }
 
-/** The "go with the recommendation" text for a Status question. */
-export function recommendationTextFor(status: ProjectStatus): string | null {
-  if (status.decision === undefined) return null;
-  return recommendationReplyText(status, status.decision);
+/** Queue on the destination connection when its coordinator is busy, even if the Assistant server cannot reach it. */
+export function useSendStatusDecision() {
+  const navigate = useNavigate();
+  const send = useSendToThread();
+  return async (project: EnvironmentProject, status: ProjectStatus, answer: string) => {
+    const threadId = project.assistant?.coordinatorThreadId;
+    if (!threadId || !status.decision || status.decision.answeredAt !== undefined) return false;
+    const ref = scopeThreadRef(project.environmentId, threadId);
+    const coordinator = readThreadShell(ref);
+    const text = statusDecisionButtonReplyText(status, status.decision, answer);
+    if (
+      coordinator &&
+      coordinator.session?.status !== "running" &&
+      coordinator.session?.status !== "starting"
+    ) {
+      return send({
+        environmentId: project.environmentId,
+        threadId,
+        text,
+        runtimeMode: coordinator.runtimeMode,
+      });
+    }
+    const key = scopedThreadKey(ref);
+    const queue = useQueuedMessageStore.getState();
+    if (!queue.queuesByThreadKey[key]?.some((entry) => entry.prompt === text)) {
+      queue.enqueue(key, {
+        prompt: text,
+        images: [],
+        files: [],
+        terminalContexts: [],
+        previewAnnotations: [],
+        reviewComments: [],
+        submissionIntent: "foreground",
+        createdAt: new Date().toISOString(),
+      });
+    }
+    await navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
+    return true;
+  };
 }

@@ -14,7 +14,7 @@ export function PlanDecisionButtons({ actions }: { actions: ProposedPlanActions 
     <>
       <Button
         size="compact"
-        className="rounded-full bg-(--text) px-3 text-[length:var(--fs-secondary)] text-(--on-primary) hover:bg-(--text)"
+        className="rounded-full px-3 text-[length:var(--fs-secondary)]"
         disabled={actions.disabled}
         onClick={actions.onBuild}
       >
@@ -43,7 +43,9 @@ export function ComposerPlanFollowUpBanner({
   const floatingLayerProps = useComposerMenuProps();
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-      <span className="mr-auto font-medium text-(--text)">Plan ready</span>
+      <span className="mr-auto text-[length:var(--fs-status)] font-medium text-(--text)">
+        Plan ready
+      </span>
       <PlanDecisionButtons actions={actions} />
       <Menu>
         <MenuTrigger

@@ -207,6 +207,7 @@ function buildProps() {
     latestTurn: null,
     runningTurnId: null,
     turnDiffSummaries: [],
+    threadTitle: "Payout schedule",
     routeThreadKey: "environment-local:thread-1",
     onOpenTurnDiff: () => {},
     supportsConversationRollback: false,
@@ -765,14 +766,15 @@ describe("MessagesTimeline", () => {
     expect(markup).not.toContain("h-28 w-52 max-w-full");
   });
 
-  it("shows the status reply title as a separate header without the hidden marker", () => {
+  it("shows the linked thread title above the bubble and keeps the status reference out of the text", () => {
     const markup = renderToStaticMarkup(
       <MessagesTimeline
         {...buildProps()}
         assistantTimeline={
           {
             role: "coordinator",
-            projectThreadTitle: () => null,
+            statuses: [{ id: "outreach", agents: ["drafting"] }],
+            projectThreadTitle: (id: string) => (id === "drafting" ? "Draft outreach (Ada)" : null),
             onOpenThread: () => {},
           } as unknown as AssistantTimeline
         }
@@ -784,8 +786,12 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("data-status-reply-header");
-    expect(markup).toContain("Spring inspector outreach drafts");
+    expect(markup).toContain("data-sent-reply-title");
+    expect(markup).toContain("Draft outreach (Ada)");
+    expect(markup).not.toContain("Spring inspector outreach drafts");
+    expect(markup.indexOf("data-sent-reply-title")).toBeLessThan(
+      markup.indexOf("data-user-message-bubble"),
+    );
     expect(markup).toContain("Keep the referral line.");
     expect(markup).not.toContain("[status:");
     expect(markup).not.toContain("1794324000000");
@@ -821,17 +827,17 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("data-quote-reply-quote");
-    expect(markup).not.toContain("data-quote-reply-orphan");
+    expect(markup).toContain("data-sent-reply-title");
+    expect(markup).toContain("Payout schedule");
     expect(markup).toContain('aria-label="Show the message from Assistant"');
-    expect(markup).toContain("Option B keeps weekly payouts");
+    expect(markup).not.toContain("Option B keeps weekly payouts");
     expect(markup).toContain("Go with B.");
     expect(markup).not.toContain("[reply:");
     expect(markup).not.toContain("Replying to your earlier message");
     expect(markup).toContain("data-quote-reply-button");
   });
 
-  it("keeps a quote's stored text when its original is gone", () => {
+  it("shows the thread title without a jump action when the original is gone", () => {
     const markup = renderToStaticMarkup(
       <MessagesTimeline
         {...buildProps()}
@@ -846,14 +852,14 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("data-quote-reply-orphan");
-    expect(markup).toContain("Ada");
-    expect(markup).toContain("Migration finished");
+    expect(markup).toContain("Payout schedule");
+    expect(markup).not.toContain("Show the message from Ada");
+    expect(markup).not.toContain("Migration finished");
     expect(markup).toContain("Thanks.");
     expect(markup).not.toContain("data-quote-reply-button");
   });
 
-  it("shows both a Status reply header and a quote in the coordinator", () => {
+  it("shows one reply title for historical messages with nested Status and quote references", () => {
     const markup = renderToStaticMarkup(
       <MessagesTimeline
         {...buildProps()}
@@ -875,11 +881,10 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("data-status-reply-header");
+    expect(markup).toContain("data-sent-reply-title");
     expect(markup).toContain("Payouts");
-    expect(markup).toContain("data-quote-reply-quote");
-    expect(markup).toContain("Coordinator");
-    expect(markup).toContain("Pick one");
+    expect(markup.match(/data-sent-reply-title/g)).toHaveLength(1);
+    expect(markup).not.toContain("Pick one");
     expect(markup).toContain("Weekly.");
     expect(markup).not.toContain("[status:");
     expect(markup).not.toContain("[reply:");

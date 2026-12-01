@@ -278,7 +278,28 @@ export function statusReplyText(title: string, body: string, ref?: StatusReplyRe
     ref === undefined
       ? ""
       : ` [status:${ref.statusId}${ref.openedAt === undefined ? "" : `@${Date.parse(ref.openedAt)}`}]`;
-  return `Re: ${title}${tag}\n\n${body}`;
+  return `Re: ${title.replace(/[\r\n]+/g, " ")}${tag}\n\n${body}`;
+}
+
+/** When a workstream identifies a single conversation, show its thread title. */
+export function statusReplyDisplayTitle(
+  statusTitle: string,
+  status: Pick<ProjectStatus, "agents"> | undefined,
+  threadTitle: (id: ThreadId) => string | null,
+): string {
+  const agents = status?.agents;
+  const only = agents?.length === 1 ? agents[0] : undefined;
+  return (only && threadTitle(only)) || statusTitle;
+}
+
+export function composerReplyLabel(title: string, who: string): string {
+  const suffix = /\(([^()]+)\)\s*$/.exec(title)?.[1];
+  // Status titles can already credit the person who owns the workstream.
+  const creditedOwner =
+    who === "Coordinator" &&
+    suffix !== undefined &&
+    /^(?:@[\w.-]+|\p{Lu}[\p{Ll}’'-]+(?: \p{Lu}[\p{Ll}’'-]+)*)$/u.test(suffix);
+  return !who || suffix === who || creditedOwner ? title : `${title} (${who})`;
 }
 
 export interface ParsedStatusReply {
@@ -296,10 +317,10 @@ export interface ParsedStatusReply {
  */
 export function parseStatusReply(text: string): ParsedStatusReply | null {
   const match =
-    /^(?:Ultrathink:[ \t]*\n)?Re: ([^\n]{1,80}?)(?: \[status:([a-z0-9-]{1,40})(?:@(\d{1,16}))?\])?\n\n/.exec(
+    /^(?:Ultrathink:[ \t]*\n)?Re: ([^\n]+?)(?: \[status:([a-z0-9-]{1,40})(?:@(\d{1,16}))?\])?\n\n/.exec(
       text,
     );
-  if (match === null) return null;
+  if (!match || (!match[2] && match[1]!.length > 80)) return null;
   return {
     title: match[1]!.trim(),
     body: text.slice(match[0].length),

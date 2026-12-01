@@ -89,6 +89,7 @@ vi.mock("./useAssistant", () => ({
   useGlobalAssistantProject: () => ({}),
   useOpenAssistant: () => ({ open: vi.fn(), opening: false }),
   useSendToThread: () => vi.fn(),
+  useSendStatusDecision: () => vi.fn(),
   useAssistantHomeEnvironment: () => ({
     environmentId: "mini",
     connection: { phase: source.homePhase },

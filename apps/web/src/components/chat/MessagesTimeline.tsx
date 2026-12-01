@@ -22,6 +22,7 @@ import {
   isAgentOriginatedUserMessage,
   parseQuoteReply,
   parseStatusReply,
+  statusReplyDisplayTitle,
   type AssistantCitation,
   type EnvironmentId,
   MessageId,
@@ -182,7 +183,7 @@ import { MessageCopyButton } from "./MessageCopyButton";
 import { PierreEntryIcon } from "./PierreEntryIcon";
 import { inferEntryKindFromPath } from "../../pierre-icons";
 import { AssistantSelectionToolbar } from "./AssistantSelectionToolbar";
-import { ReplyToMessageButton, SentMessageQuote } from "./QuoteReply";
+import { ReplyToMessageButton } from "./QuoteReply";
 import { flashTimelineRow, resolveQuoteJumpTarget } from "./quoteReply.logic";
 import { quoteReplyDisplayLabelFromStored, type QuoteReplyAuthor } from "./quoteReplyStore";
 import { toastManager } from "../ui/toast";
@@ -305,6 +306,7 @@ interface TimelineRowSharedState {
   resolvedTheme: "light" | "dark";
   workspaceRoot: string | undefined;
   skills: ReadonlyArray<Pick<ServerProviderSkill, "name" | "displayName">>;
+  threadTitle: string;
   activeThreadEnvironmentId: EnvironmentId;
   onRevertToTurnCount: (targetTurnCount: number, messageId: MessageId) => void;
   onUseArtifactTemplate: (template: CodexArtifactTemplate) => void;
@@ -481,6 +483,7 @@ interface MessagesTimelineProps {
   onImageExpand: (preview: ExpandedImagePreview) => void;
   onFileOpen?: (attachment: ChatFileAttachment) => void;
   onFileDownload?: (attachment: ChatFileAttachment) => void;
+  threadTitle: string;
   activeThreadEnvironmentId: EnvironmentId;
   markdownCwd: string | undefined;
   resolvedTheme: "light" | "dark";
@@ -561,6 +564,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   onImageExpand,
   onFileOpen = NOOP_OPEN_ATTACHMENT,
   onFileDownload = NOOP_OPEN_ATTACHMENT,
+  threadTitle,
   activeThreadEnvironmentId,
   markdownCwd,
   resolvedTheme,
@@ -1287,6 +1291,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       resolvedTheme,
       workspaceRoot,
       skills,
+      threadTitle,
       activeThreadEnvironmentId,
       onRevertToTurnCount,
       planActions,
@@ -1330,6 +1335,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       resolvedTheme,
       workspaceRoot,
       skills,
+      threadTitle,
       activeThreadEnvironmentId,
       onRevertToTurnCount,
       planActions,
@@ -1956,9 +1962,11 @@ function QueuedMessageTimelineRow({
   }, [queuedMessage]);
   const statusLabel = queuedMessage.holdUntilUserAction
     ? "Waits for Send now"
-    : row.isNext
-      ? "Sends after the next tool call or when the turn ends"
-      : "Sends after the messages above it";
+    : row.isNext && queuedMessage.queuedAfterToolActivityId === undefined
+      ? "Sends when the turn ends"
+      : row.isNext
+        ? "Sends after the next tool call or when the turn ends"
+        : "Sends after the messages above it";
   return (
     <UserTimelineRow
       row={{ message }}
@@ -2175,16 +2183,13 @@ function UserTimelineRow({
     (attachment) => !isImageAttachment(attachment) && !isFileAttachment(attachment),
   );
   const resolvedContext = useMemo(() => resolveUserMessageContext(row.message), [row.message]);
-  // A reply to a coordinator's workstream: the composer's Re: tag, shown as a label.
   const inCoordinator = ctx.assistantTimeline?.role === "coordinator";
-  const statusReply = useMemo(
-    () =>
-      inCoordinator && attribution === null && scheduledLabel === null
-        ? parseStatusReply(resolvedContext.text)
-        : null,
-    [attribution, inCoordinator, resolvedContext.text, scheduledLabel],
-  );
-  // A quote reply: the quoted line or excerpt, shown above the text it answers.
+  const statusReply = useMemo(() => {
+    if (attribution !== null || scheduledLabel !== null) return null;
+    const parsed = parseStatusReply(resolvedContext.text);
+    // Unmarked legacy replies are only meaningful in coordinator conversations.
+    return parsed?.statusId || inCoordinator ? parsed : null;
+  }, [attribution, inCoordinator, resolvedContext.text, scheduledLabel]);
   const quoteReply = useMemo(
     () => parseQuoteReply(statusReply?.body ?? resolvedContext.text),
     [resolvedContext.text, statusReply],
@@ -2192,6 +2197,18 @@ function UserTimelineRow({
   const messageBodyText = quoteReply?.body ?? statusReply?.body ?? resolvedContext.text;
   const quoteReplyOriginalPresent =
     quoteReply !== null && ctx.hasTimelineMessage(quoteReply.messageId);
+  const quoteAuthor =
+    quoteReply &&
+    quoteReplyDisplayLabelFromStored(quoteReply.label, inCoordinator ? "Coordinator" : "Assistant");
+  const board = ctx.assistantTimeline;
+  const replyTitle =
+    statusReply && board
+      ? statusReplyDisplayTitle(
+          statusReply.title,
+          board.statuses?.find((status) => status.id === statusReply.statusId),
+          board.projectThreadTitle,
+        )
+      : (statusReply?.title ?? (quoteReply ? ctx.threadTitle : null));
   const replyAuthor: QuoteReplyAuthor = attribution
     ? { kind: "agent", name: attribution.displayName }
     : { kind: "self" };
@@ -2375,6 +2392,33 @@ function UserTimelineRow({
             ? `Scheduled: ${scheduledLabel}`
             : "You"}
       </MessageAuthorHeading>
+      {replyTitle !== null ? (
+        <div
+          data-sent-reply-title
+          className="flex min-w-0 max-w-[82%] items-center gap-1 text-[0.78125rem] text-(--text-3)"
+        >
+          <ReplyIcon aria-hidden className="size-3 shrink-0" />
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                quoteReply && quoteReplyOriginalPresent ? (
+                  <button
+                    type="button"
+                    className="truncate hover:text-foreground"
+                    aria-label={`Show the message from ${quoteAuthor}`}
+                    onClick={() => ctx.jumpToMessage(quoteReply.messageId)}
+                  />
+                ) : (
+                  <span className="truncate" />
+                )
+              }
+            >
+              {replyTitle}
+            </TooltipTrigger>
+            <TooltipPopup>{replyTitle}</TooltipPopup>
+          </Tooltip>
+        </div>
+      ) : null}
       {regularImages.length > 0 || userVideos.length > 0 ? (
         <div className="flex max-w-[80%] flex-wrap justify-end gap-2">
           {regularImages.map((image) => (
@@ -2487,39 +2531,6 @@ function UserTimelineRow({
             </div>
           ) : null}
           <div onCopyCapture={onBodyCopyCapture}>
-            {statusReply !== null ? (
-              <p
-                data-status-reply-header
-                className="mb-2 flex min-w-0 items-start gap-1.5 border-b pb-1.5 text-xs"
-              >
-                <ReplyIcon
-                  aria-hidden
-                  className="mt-px size-3.5 shrink-0"
-                  data-status-reply-muted
-                />
-                {/* Long titles wrap to two lines instead of hiding behind an ellipsis. */}
-                <span className="line-clamp-2 min-w-0 break-words">
-                  <span data-status-reply-muted>Re: </span>
-                  <span className="font-medium">{statusReply.title}</span>
-                </span>
-              </p>
-            ) : null}
-            {quoteReply !== null ? (
-              <SentMessageQuote
-                displayLabel={quoteReplyDisplayLabelFromStored(
-                  quoteReply.label,
-                  inCoordinator ? "Coordinator" : "Assistant",
-                )}
-                text={quoteReply.text}
-                onJump={
-                  quoteReplyOriginalPresent
-                    ? () => {
-                        ctx.jumpToMessage(quoteReply.messageId);
-                      }
-                    : null
-                }
-              />
-            ) : null}
             <CollapsibleUserMessageBody
               text={messageBodyText}
               renderContextReference={renderContextReference}

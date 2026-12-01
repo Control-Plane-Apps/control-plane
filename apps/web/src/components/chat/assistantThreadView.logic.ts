@@ -1,4 +1,4 @@
-import type { AssistantThreadRole, ThreadId } from "@t3tools/contracts";
+import type { AssistantThreadRole, ProjectStatus, ThreadId } from "@t3tools/contracts";
 
 import type { ProjectFaviconProject } from "../ProjectFavicon";
 
@@ -17,6 +17,7 @@ export function showsTurnMinimap(role: AssistantThreadRole | null): boolean {
 /** The Project a timeline belongs to, for handoff rows between its threads. */
 export interface AssistantTimeline {
   readonly role: AssistantThreadRole;
+  readonly statuses?: ReadonlyArray<ProjectStatus>;
   readonly coordinatorThreadId: ThreadId;
   readonly project: ProjectFaviconProject;
   /** The current title of a live thread in this Project, else null. Read when a row renders. */

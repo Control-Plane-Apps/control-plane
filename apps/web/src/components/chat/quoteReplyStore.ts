@@ -13,9 +13,8 @@ import { createJSONStorage, persist } from "zustand/middleware";
 import { resolveStorage } from "../../lib/storage";
 
 /**
- * The composer's quote-reply chip, per thread, persisted so a reload keeps it.
- * Sits beside the Status "Re:" tag: a send wraps the text in the quote header
- * first, then the Status header outermost (see `@t3tools/contracts` quoteReply).
+ * The message reference behind a thread's reply bar. Keep the original
+ * message and excerpt across reloads so the coordinator sees the same quote.
  */
 export const QUOTE_REPLY_STORAGE_KEY = "t3code:quote-reply:v1";
 const MAX_DRAFTS = 100;
@@ -24,7 +23,7 @@ export interface QuoteReplyDraft {
   readonly messageId: string;
   /** What the model reads, e.g. "your earlier message". */
   readonly label: string;
-  /** What the chip and the sent quote show, e.g. "Assistant", "You", an agent's name. */
+  /** Who the reply bar names, e.g. "Assistant", "You", an agent's name. */
   readonly displayLabel: string;
   /** The first line, or the selected excerpt. */
   readonly text: string;

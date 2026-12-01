@@ -12,18 +12,21 @@ import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useMemo, useState } from "react";
 
 import { useServerConfigs, useThreadShell } from "~/state/entities";
-import { serverEnvironment } from "~/state/server";
-import { useAtomCommand } from "~/state/use-atom-command";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { ProjectStatusPanelContent } from "../status/ProjectStatusPanel";
-import { DECLINE_RECOMMENDATION, recommendationKey } from "../status/projectStatus.logic";
+import {
+  DECLINE_RECOMMENDATION,
+  recommendationButtonLabel,
+  recommendationKey,
+} from "../status/projectStatus.logic";
 import { StatusRefreshButton } from "../status/StatusRefreshButton";
 import { useStatusRefresh } from "../status/useStatusRefresh";
-import { statusReplyTagFor, useStatusReplyStore } from "../status/statusReplyStore";
+import { setComposerReply } from "../chat/composerReplyContext";
+import { statusReplyTagFor } from "../status/statusReplyStore";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { useAssistantOverviewStore } from "./assistantOverviewStore";
-import { recommendationTextFor, useSendToThread } from "./useAssistant";
+import { useSendStatusDecision, useSendToThread } from "./useAssistant";
 
 // Fork-owned. The Status tab in the Assistant. The Assistant has no board of
 // its own worth reading (its workstreams show under Overview's Working on), so
@@ -146,80 +149,42 @@ function CoordinatorRefresh({ project }: { project: EnvironmentProject }) {
 
 function CoordinatorBoard({ project }: { project: EnvironmentProject }) {
   const navigate = useNavigate();
-  const send = useSendToThread();
   const serverConfig = useServerConfigs().get(project.environmentId) ?? null;
   const coordinatorId = project.assistant!.coordinatorThreadId as ThreadId;
   const coordinatorRef = useMemo(
     () => scopeThreadRef(project.environmentId, coordinatorId),
     [coordinatorId, project.environmentId],
   );
-  const coordinator = useThreadShell(coordinatorRef);
-  const replyToDecision = useAtomCommand(serverEnvironment.assistantNeedsYouReply);
+  const submitDecision = useSendStatusDecision();
   // Answers sent from here this session; the row reads as pending
   // until the coordinator records the answer.
   const [sent, setSent] = useState<ReadonlySet<string>>(() => new Set());
 
   const openCoordinator = (status: ProjectStatus) => {
-    useStatusReplyStore
-      .getState()
-      .setTag(scopedThreadKey(coordinatorRef), statusReplyTagFor(status));
+    setComposerReply(scopedThreadKey(coordinatorRef), {
+      kind: "status",
+      tag: statusReplyTagFor(status),
+    });
     void navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(coordinatorRef),
     });
   };
 
-  const decline = async (status: ProjectStatus) => {
+  const answer = async (status: ProjectStatus, label: string) => {
     const decision = status.decision;
     if (!decision || decision.answeredAt !== undefined) return;
     const key = recommendationKey(status, decision);
     if (sent.has(key)) return;
     setSent((current) => new Set(current).add(key));
-    const result = await replyToDecision({
-      environmentId: project.environmentId,
-      input: {
-        environmentId: project.environmentId,
-        projectId: project.id,
-        coordinatorThreadId: coordinatorId,
-        statusId: status.id,
-        openedAt: decision.openedAt,
-        text: DECLINE_RECOMMENDATION,
-      },
-    });
-    if (result._tag === "Failure") {
+    const ok = await submitDecision(project, status, label);
+    if (!ok) {
       setSent((current) => {
         const next = new Set(current);
         next.delete(key);
         return next;
       });
     }
-  };
-
-  const goWithRecommendation = async (status: ProjectStatus) => {
-    const decision = status.decision;
-    const text = recommendationTextFor(status);
-    if (decision === undefined || text === null) return;
-    const busy =
-      coordinator?.session?.status === "running" || coordinator?.session?.status === "starting";
-    // A busy coordinator would be steered mid-turn; its own composer queues instead.
-    if (busy || coordinator === null) {
-      openCoordinator(status);
-      return;
-    }
-    const key = recommendationKey(status, decision);
-    setSent((current) => new Set(current).add(key));
-    const ok = await send({
-      environmentId: project.environmentId,
-      threadId: coordinatorId,
-      text,
-      runtimeMode: coordinator.runtimeMode,
-    });
-    if (!ok)
-      setSent((current) => {
-        const next = new Set(current);
-        next.delete(key);
-        return next;
-      });
   };
 
   if (serverConfig?.environment.capabilities.projectStatus !== true) {
@@ -237,8 +202,10 @@ function CoordinatorBoard({ project }: { project: EnvironmentProject }) {
       stallMinutes={statusStallMinutesOf(serverConfig.settings?.statusStallMinutes)}
       onReply={openCoordinator}
       onAskForUpdate={openCoordinator}
-      onGoWithRecommendation={(status) => void goWithRecommendation(status)}
-      onDecline={(status) => void decline(status)}
+      onGoWithRecommendation={(status) => {
+        if (status.decision) void answer(status, recommendationButtonLabel(status.decision));
+      }}
+      onDecline={(status) => void answer(status, DECLINE_RECOMMENDATION)}
       sentRecommendations={sent}
     />
   );

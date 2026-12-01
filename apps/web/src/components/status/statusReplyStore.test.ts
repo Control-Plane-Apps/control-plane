@@ -43,6 +43,24 @@ describe("statusReplyStore", () => {
     });
   });
 
+  it("restores a remote destination and drops broken routing data instead of sending locally", () => {
+    const relay = {
+      environmentId: "linked",
+      projectId: "project",
+      coordinatorThreadId: "coordinator",
+      statusId: "payouts",
+      openedAt: OPENED,
+    };
+    const remote = { ...statusReplyTagFor(payouts), relay };
+    const state = mergeStatusReplyState(
+      {
+        tagsByThreadKey: { good: remote, bad: { ...remote, relay: { environmentId: "linked" } } },
+      },
+      useStatusReplyStore.getState(),
+    );
+    expect(state.tagsByThreadKey).toEqual({ good: remote });
+  });
+
   it("restores persisted tags, keeps older title-only ones and drops malformed entries", () => {
     const merged = mergeStatusReplyState(
       {

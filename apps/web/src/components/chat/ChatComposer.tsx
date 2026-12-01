@@ -1314,8 +1314,7 @@ export interface ChatComposerProps {
   sendDisabledReason: string | null;
   isPreparingWorktree: boolean;
   bannerItems: readonly ComposerBannerStackItem[];
-  /** Shown above the attachments and the prompt, e.g. the coordinator's Re: tag. */
-  leadingContent?: React.ReactNode;
+  replyBar?: React.ReactNode;
   /** Picking /usage-limits from the menu is the action itself; the draft keeps nothing of it. */
   onUsageLimitsCommand?: (() => void) | undefined;
   environmentUnavailable: {
@@ -6357,6 +6356,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               composerProviderState.composerSurfaceClassName,
             )}
           >
+            {!isComposerApprovalState && pendingUserInputs.length === 0 ? props.replyBar : null}
             {showCollapsedMobilePromptRow ? (
               <div className="flex items-center justify-between gap-2 px-3 py-2">
                 <button
@@ -6412,6 +6412,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             <div
               ref={setComposerMenuAnchor}
               data-chat-composer-body="true"
+              data-composer-menu-open={isStashMenuOpen || composerMenuOpen || undefined}
+              data-reply-prompt={
+                (Boolean(props.replyBar) &&
+                  !isComposerApprovalState &&
+                  pendingUserInputs.length === 0) ||
+                undefined
+              }
               className={cn(
                 "relative px-[1.125rem] pb-2.5 pt-3.5",
                 isComposerApprovalState && "pb-3 sm:pb-4",
@@ -6451,10 +6458,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   />
                 </ComposerCommandMenuLayer>
               )}
-
-              {!isComposerCollapsedMobile && !isComposerApprovalState && props.leadingContent
-                ? props.leadingContent
-                : null}
 
               {!isComposerCollapsedMobile &&
                 !isComposerApprovalState &&

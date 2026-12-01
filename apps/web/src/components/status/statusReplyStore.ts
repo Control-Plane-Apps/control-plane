@@ -1,12 +1,19 @@
-import { parseStatusReply, statusReplyText, type ProjectStatus } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+import {
+  AssistantNeedsYouReplyInput,
+  type AssistantNeedsYouEntry,
+  parseStatusReply,
+  statusReplyText,
+  type ProjectStatus,
+} from "@t3tools/contracts";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
 import { resolveStorage } from "../../lib/storage";
 
 /**
- * The coordinator composer's "Re: <workstream>" tag, per thread, persisted so
- * a reload keeps it; the draft text itself stays in the composer draft store.
+ * The workstream reference behind a thread's reply bar. Persist it separately
+ * from the draft text so clearing the reply leaves the typed message intact.
  */
 export const STATUS_REPLY_STORAGE_KEY = "t3code:status-reply:v1";
 const MAX_TAGS = 100;
@@ -18,6 +25,8 @@ const MAX_TAGS = 100;
  */
 export interface StatusReplyTag {
   readonly title: string;
+  /** A Project reachable only through the Assistant home server. */
+  readonly relay?: Omit<AssistantNeedsYouReplyInput, "text">;
   readonly statusId?: string;
   readonly openedAt?: string;
 }
@@ -35,7 +44,13 @@ function boundedRecord<T>(record: Record<string, T>, max: number): Record<string
 
 function sameTag(a: StatusReplyTag | undefined, b: StatusReplyTag): boolean {
   return (
-    a !== undefined && a.title === b.title && a.statusId === b.statusId && a.openedAt === b.openedAt
+    a !== undefined &&
+    a.title === b.title &&
+    a.statusId === b.statusId &&
+    a.openedAt === b.openedAt &&
+    a.relay?.environmentId === b.relay?.environmentId &&
+    a.relay?.projectId === b.relay?.projectId &&
+    a.relay?.coordinatorThreadId === b.relay?.coordinatorThreadId
   );
 }
 
@@ -68,14 +83,33 @@ export const useStatusReplyStore = create<StatusReplyState>()(
   ),
 );
 
+const { text: _text, ...relayFields } = AssistantNeedsYouReplyInput.fields;
+const isRelayTarget = Schema.is(Schema.Struct(relayFields));
+
+export function remoteStatusReplyTagFor(item: AssistantNeedsYouEntry): StatusReplyTag {
+  return {
+    ...statusReplyTagFor(item.status),
+    relay: {
+      environmentId: item.environmentId,
+      projectId: item.projectId,
+      coordinatorThreadId: item.coordinatorThreadId,
+      statusId: item.status.id,
+      openedAt: item.status.decision.openedAt,
+    },
+  };
+}
+
 function readTag(value: unknown): StatusReplyTag | null {
   // Tags saved before workstream ids were plain titles: keep them title-only.
   if (typeof value === "string") return value.trim().length > 0 ? { title: value } : null;
   if (value === null || typeof value !== "object") return null;
-  const { title, statusId, openedAt } = value as Record<string, unknown>;
+  const { title, statusId, openedAt, relay } = value as Record<string, unknown>;
   if (typeof title !== "string" || title.trim().length === 0) return null;
+  // Never degrade a damaged remote target into a local Assistant message.
+  if (relay !== undefined && !isRelayTarget(relay)) return null;
   return {
     title,
+    ...(relay ? { relay } : {}),
     ...(typeof statusId === "string" && statusId.length > 0 ? { statusId } : {}),
     ...(typeof statusId === "string" &&
     typeof openedAt === "string" &&
@@ -151,7 +185,7 @@ function tagOfReply(reply: NonNullable<ReturnType<typeof parseStatusReply>>): St
 /**
  * Whether the question a tag was started on is gone from the board
  * (`removed`) or was reworded or replaced since (`changed`). The reply still
- * sends; the chip just says so.
+ * sends; the reply bar explains the change.
  */
 export function statusReplyTagDrift(
   tag: StatusReplyTag,
