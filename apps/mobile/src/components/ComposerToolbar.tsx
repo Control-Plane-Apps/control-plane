@@ -50,12 +50,15 @@ export function ComposerInlineControl(props: {
       }
       className={cn(
         "flex-row items-center gap-2 rounded-xl px-2 active:bg-subtle",
-        props.chip ? "h-[30px] bg-subtle px-2.5" : "h-11",
+        props.chip ? "min-h-[30px] shrink bg-subtle px-2.5" : "h-11",
       )}
       hitSlop={props.chip ? { top: 7, bottom: 7 } : undefined}
       disabled={props.disabled || props.static}
       onPress={props.onPress}
-      style={{ maxWidth: props.maxWidth ?? 190, opacity: props.disabled ? 0.45 : 1 }}
+      style={{
+        maxWidth: props.maxWidth ?? (props.chip ? undefined : 190),
+        opacity: props.disabled ? 0.45 : 1,
+      }}
     >
       {props.iconNode ? (
         <View className="size-4 shrink-0 items-center justify-center">{props.iconNode}</View>
@@ -74,7 +77,7 @@ export function ComposerInlineControl(props: {
           "shrink text-sm font-t3-medium",
           props.emphasized || props.selected ? "text-foreground" : "text-foreground-muted",
         )}
-        numberOfLines={1}
+        numberOfLines={props.chip ? undefined : 1}
       >
         {props.label}
       </Text>

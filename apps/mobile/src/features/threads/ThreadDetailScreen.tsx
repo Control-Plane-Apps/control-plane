@@ -53,6 +53,7 @@ import {
   KeyboardController,
   KeyboardStickyView,
   useKeyboardState,
+  useReanimatedKeyboardAnimation,
 } from "react-native-keyboard-controller";
 import Animated, {
   Easing,
@@ -339,19 +340,16 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   const [anchorMessageId, setAnchorMessageId] = useState<MessageId | null>(null);
   const [submittedMessageId, setSubmittedMessageId] = useState<MessageId | null>(null);
   const [endFollowEnabled, setEndFollowEnabled] = useState(true);
-  // Android keys the safe-area padding on keyboard visibility (#5988): the
-  // back gesture closes the keyboard while the editor stays focused, and a
-  // focus-keyed inset would leave the toolbar under the gesture bar. iOS must
-  // NOT use visibility — it only flips on keyboardDidHide, after the hide
-  // animation, so the composer would ride down flush to the screen edge and
-  // then snap up into the inset. On iOS blur precedes the hide, so the
-  // focus-keyed inset is already in place while the composer rides down.
-  // Dictation keeps that focus while the composer switches to its compact pill.
-  const composerBottomInset = (
-    Platform.OS === "android" ? isKeyboardVisible : composerExpanded || composerFocused
-  )
-    ? 0
-    : Math.max(insets.bottom, 12);
+  // On iPhone keep the safe area in the measured dock. Translate it below
+  // the keyboard as it opens, so the card follows the keyboard frame.
+  const phoneComposer = Platform.OS === "ios" && !Platform.isPad;
+  const keyboardDockOffset = phoneComposer ? insets.bottom : 0;
+  const { progress: keyboardProgress } = useReanimatedKeyboardAnimation();
+  const composerBottomInset = phoneComposer
+    ? insets.bottom
+    : (Platform.OS === "android" ? isKeyboardVisible : composerExpanded || composerFocused)
+      ? 0
+      : Math.max(insets.bottom, 12);
   const contentPresentationKind = props.contentPresentation.kind;
   // The raw sync status enters "synchronizing" on every full fetch, cached or
   // not. Whether messages are already on screen decides the pill label: no
@@ -583,13 +581,14 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   );
   useAnimatedReaction(
     () =>
-      contentInsetEndAdjustment.value +
+      contentInsetEndAdjustment.value -
+      keyboardDockOffset * keyboardProgress.value +
       floatingControlCoverage.value +
       (userInputCoverageApplies ? userInputInsetProgress.value * userInputCardCoverage.value : 0),
     (value) => {
       combinedContentInsetEndAdjustment.value = value;
     },
-    [userInputCoverageApplies],
+    [userInputCoverageApplies, keyboardDockOffset, keyboardProgress],
   );
   const { freeze, scrollMessageToEnd } = useKeyboardScrollToEnd({ listRef });
   const endFollowEnabledRef = useRef(true);
@@ -979,7 +978,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
           enabled={Platform.OS === "ios" || (isKeyboardVisible && !keyboardStateSuspect)}
           pointerEvents="box-none"
           style={{ position: "absolute", bottom: 0, left: 0, right: 0, top: 0 }}
-          offset={{ closed: 0, opened: 0 }}
+          offset={{ closed: 0, opened: keyboardDockOffset }}
         >
           {/* The fixed sticky host gives this bottom-anchored child a stable
               coordinate space. Its top and height can then animate together

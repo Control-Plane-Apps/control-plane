@@ -99,6 +99,7 @@ interface NativeComposerEditorProps extends ViewProps {
   readonly onComposerPasteText?: (event: NativePasteTextEvent) => void;
   readonly onComposerFocus?: () => void;
   readonly onComposerBlur?: () => void;
+  readonly onComposerContentSizeChange?: (event: NativeSyntheticEvent<{ height: number }>) => void;
   readonly onComposerSubmit?: () => void;
 }
 
@@ -300,6 +301,11 @@ export function ComposerEditor({
       spellCheck={props.spellCheck ?? true}
       textPasteThresholdBytes={onPasteText ? PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES : 0}
       maxInputChars={PROVIDER_SEND_TURN_MAX_INPUT_CHARS}
+      onComposerContentSizeChange={
+        props.onContentHeightChange
+          ? (event) => props.onContentHeightChange?.(Math.ceil(event.nativeEvent.height))
+          : undefined
+      }
       style={style as StyleProp<ViewStyle>}
       onComposerChange={(event) => {
         const acknowledgedEventCount = acceptNativeEvent(

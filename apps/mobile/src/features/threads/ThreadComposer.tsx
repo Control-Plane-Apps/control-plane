@@ -32,7 +32,15 @@ import {
   useState,
   type RefObject,
 } from "react";
-import { Alert, Keyboard, Platform, Pressable, View, type ViewStyle } from "react-native";
+import {
+  Alert,
+  Keyboard,
+  Platform,
+  Pressable,
+  useWindowDimensions,
+  View,
+  type ViewStyle,
+} from "react-native";
 import { FilePreviewModal, type FilePreviewSource } from "../../components/FilePreviewModal";
 import {
   composerAttachmentUploadBlockReason,
@@ -419,6 +427,13 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   // An open draft stays visible; only a collapsed composer becomes a voice strip.
   const isExpanded = isFocused || settingsSheetPresentation.keepsComposerExpanded;
   const phoneComposer = Platform.OS === "ios" && !Platform.isPad;
+  const { height: windowHeight } = useWindowDimensions();
+  const [contentHeight, setContentHeight] = useState(0);
+  const phoneEditorHeight = Math.min(
+    Math.max(bodyText.lineHeight * 2, contentHeight),
+    bodyText.lineHeight * 7,
+    windowHeight / 3,
+  );
   const showsToolbarLayout = phoneComposer || isExpanded;
   const showsCompactDictation = isVoiceInputPresented && !showsToolbarLayout;
   const isToolbarVisible = showsToolbarLayout || isVoiceInputPresented;
@@ -646,7 +661,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       className="px-[12px]"
       style={{
         paddingTop: isExpanded ? 8 : 6,
-        paddingBottom: (props.bottomInset ?? 0) + (isExpanded ? 8 : 6),
+        paddingBottom: (props.bottomInset ?? 0) + (phoneComposer ? 0 : isExpanded ? 8 : 6),
         backgroundColor:
           Platform.OS === "android" ? themeColorWithAlpha(composerPanel, 1) : undefined,
       }}
@@ -694,8 +709,8 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                   borderRadius: phoneComposer ? 24 : 26,
                   minHeight: phoneComposer ? 88 : 140,
                   overflow: "hidden" as const,
-                  paddingBottom: phoneComposer ? 2 : 6,
-                  paddingTop: props.approvalPanel || props.replyBar ? 0 : phoneComposer ? 10 : 14,
+                  paddingBottom: phoneComposer ? 12 : 6,
+                  paddingTop: props.approvalPanel || props.replyBar ? 0 : phoneComposer ? 12 : 14,
                 }
               : {
                   // Keep the numeric radius close to the expanded card so the
@@ -749,7 +764,8 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
               </Animated.View>
             ) : null}
             <Animated.View
-              className={showsToolbarLayout ? "px-[14px]" : "min-w-0 flex-1 px-[4px]"}
+              className={showsToolbarLayout ? undefined : "min-w-0 flex-1 px-[4px]"}
+              style={showsToolbarLayout ? { paddingHorizontal: 14 } : undefined}
               layout={COMPOSER_LAYOUT_TRANSITION}
             >
               <ComposerEditor
@@ -851,21 +867,24 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 onFocus={handleFocus}
                 onBlur={handleBlur}
                 onSubmit={handleSend}
+                onContentHeightChange={phoneComposer ? setContentHeight : undefined}
                 scrollEnabled={showsToolbarLayout}
                 // Android: collapsed single line centers natively (gravity) in
                 // a pill-height box matching the send button; iOS keeps insets.
                 singleLineCentered={!showsToolbarLayout}
                 contentInsetVertical={showsToolbarLayout || Platform.OS === "android" ? 0 : 6}
                 style={
-                  showsToolbarLayout
-                    ? {
-                        minHeight: phoneComposer ? 28 : 72,
-                        maxHeight: 160,
-                        paddingVertical: 4,
-                      }
-                    : {
-                        height: 36,
-                      }
+                  phoneComposer
+                    ? { height: phoneEditorHeight }
+                    : showsToolbarLayout
+                      ? {
+                          minHeight: 72,
+                          maxHeight: 160,
+                          paddingVertical: 4,
+                        }
+                      : {
+                          height: 36,
+                        }
                 }
                 textStyle={{
                   ...bodyText,
@@ -942,12 +961,13 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
             }
           >
             <ComposerDictationToolbar
+              fitsContent={phoneComposer}
               showsDictation={isVoiceInputPresented}
               visible={isToolbarVisible}
             >
               <ComposerToolbarRow
                 paddingBottom={0}
-                paddingHorizontal={0}
+                paddingHorizontal={phoneComposer ? 14 : 0}
                 paddingTop={0}
                 style={{ gap: 0 }}
               >
@@ -977,11 +997,13 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                       emphasized
                       chip={phoneComposer}
                       label={
-                        phoneComposer && effortLabel ? `${modelLabel} · ${effortLabel}` : modelLabel
+                        phoneComposer && effortLabel
+                          ? `${modelLabel.replace(/^Claude /i, "")} · ${effortLabel}`
+                          : modelLabel
                       }
                       onPress={openSettings}
                     />
-                    <View className="flex-1" />
+                    {phoneComposer ? null : <View className="flex-1" />}
                   </View>
                 )}
                 <View className="shrink-0 flex-row items-center">
