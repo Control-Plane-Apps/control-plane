@@ -20,6 +20,7 @@ import {
   TaskId,
   agentManagerRole,
   isAssistantChannel,
+  isGlobalAssistant,
   isTaskLocalDate,
   isProposedTask,
   followingTaskOccurrence,
@@ -165,6 +166,14 @@ function resolveLinks(
       !(project.assistant?.statuses ?? []).some((status) => status.id === links.statusId)
     ) {
       return `There is no workstream '${links.statusId}' in that Project.`;
+    }
+    // The Assistant can be a task's source without being its assigned Project.
+    if (
+      isGlobalAssistant(project) &&
+      links.threadId === undefined &&
+      links.statusId === undefined
+    ) {
+      projectId = undefined;
     }
   } else if (links.statusId !== undefined) {
     return "A workstream link needs its Project.";
@@ -547,8 +556,11 @@ export const decideTaskPropose = Effect.fn("decideTaskPropose")(function* (
   }
   const problem = textError(command.title, command.notes) ?? homeError(command.home);
   if (problem !== null) return yield* invariant(command.type, problem);
+  if (command.targetProjectId !== undefined && !isGlobalAssistant(project)) {
+    return yield* invariant(command.type, "A coordinator proposes tasks for its own Project.");
+  }
   const links = resolveLinks(readModel, {
-    projectId: command.projectId,
+    projectId: command.targetProjectId ?? command.projectId,
     ...(command.statusId !== undefined ? { statusId: command.statusId } : {}),
   });
   if (typeof links === "string") return yield* invariant(command.type, links);

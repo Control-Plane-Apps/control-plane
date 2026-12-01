@@ -373,6 +373,7 @@ describe("cp_task_propose", () => {
           reminderTime: "09:00",
         });
         expect(result.task.proposal?.projectId).toBe(ACME);
+        expect(result.task.links?.projectId).toBe(ACME);
         expect(result.task.proposal?.acceptedAt).toBeUndefined();
       }),
     ),
@@ -443,6 +444,16 @@ describe("cp_task_propose", () => {
         const result = yield* tools.propose(ASSISTANT, { title: "Call the bank", when: "today" });
         expect(result.added).toBe(false);
         expect(result.task.proposal?.projectId).toBe(HOME);
+        expect(result.task.links).toBeUndefined();
+        const explicit = yield* tools.propose(ASSISTANT_CHANNEL, {
+          title: "Plan the Acme launch",
+          links: { projectId: ACME },
+        });
+        expect(explicit.task.links).toEqual({ projectId: ACME });
+        expect(explicit.task.proposal).toMatchObject({
+          projectId: HOME,
+          threadId: ASSISTANT_CHANNEL,
+        });
       }),
     ),
   );
@@ -460,6 +471,13 @@ describe("cp_task_propose", () => {
         expect(result.task.home).toEqual({ kind: "date", date: "2026-11-16" });
         const fromChannel = yield* tools.propose(ASSISTANT_CHANNEL, { title: "Book flights" });
         expect(fromChannel.added).toBe(true);
+        expect(result.task.links).toBeUndefined();
+        expect(fromChannel.task.links).toBeUndefined();
+        const withHome = yield* tools.propose(ASSISTANT_CHANNEL, {
+          title: "Personal follow-up",
+          links: { projectId: HOME },
+        });
+        expect(withHome.task.links).toBeUndefined();
       }),
     ),
   );
