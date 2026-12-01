@@ -6859,11 +6859,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     skills={selectedProviderSkills}
                     containerClassName={cn(isComposerResting && "min-w-0 flex-1")}
                     className={cn(
-                      "min-h-[22px] leading-[1.47]",
+                      "leading-[1.47]",
+                      isComposerResting || isComposerApprovalState
+                        ? "min-h-8"
+                        : "min-h-[22px] sm:min-h-[46px]",
                       showMobilePendingAnswerActions && "max-sm:pb-11",
-                      isComposerResting &&
-                        "max-h-8 min-h-8 overflow-hidden whitespace-pre! leading-8",
-                      isComposerApprovalState && "min-h-8",
+                      isComposerResting && "max-h-8 overflow-hidden whitespace-pre! leading-8",
                     )}
                     placeholderClassName={cn(
                       "leading-[1.47] text-(--text-3)",
