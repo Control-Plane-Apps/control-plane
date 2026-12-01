@@ -1,6 +1,7 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
+  projectSourceLabel,
   countStatusesNeedingUser,
   type ProjectStatus,
   STATUS_REFRESH_PROMPT,
@@ -72,7 +73,10 @@ export function AssistantStatusBoard(props: {
         <Select
           value={projectKey(selected)}
           items={Object.fromEntries(
-            options.map((option) => [projectKey(option.project), option.project.title]),
+            options.map((option) => [
+              projectKey(option.project),
+              projectSourceLabel(option.project),
+            ]),
           )}
           onValueChange={(value) => {
             if (value) setStoredKey(value);
@@ -86,7 +90,7 @@ export function AssistantStatusBoard(props: {
               <SelectItem key={projectKey(option.project)} value={projectKey(option.project)}>
                 <span className="flex items-center gap-1.5">
                   <ProjectFavicon project={option.project} className="size-3.5 shrink-0" />
-                  {option.project.title}
+                  {projectSourceLabel(option.project)}
                   {option.waiting > 0 ? (
                     <span className="text-xs text-(--you-text) tabular-nums">{option.waiting}</span>
                   ) : null}

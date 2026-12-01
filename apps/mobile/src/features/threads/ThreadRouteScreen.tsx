@@ -366,6 +366,7 @@ function ThreadRouteContent(
             environmentId={phoneProject.environmentId}
             projectTitle={phoneProject.title}
             projectId={phoneProject.id}
+            assistant={phoneProject.assistant}
             mark={phoneProject.mark}
             projectIcon={phoneProject.projectIcon}
             workspaceRoot={phoneProject.workspaceRoot}

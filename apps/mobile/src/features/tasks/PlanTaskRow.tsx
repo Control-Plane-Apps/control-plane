@@ -1,3 +1,4 @@
+import { projectSourceLabel } from "@t3tools/contracts";
 import { selectTaskProjectOptions } from "@t3tools/client-runtime/state/assistants";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
@@ -473,12 +474,13 @@ function ExpandedTask(props: {
                 <ProjectMark
                   projectId={project.id}
                   projectTitle={project.title}
+                  assistant={project.assistant}
                   mark={project.mark}
                   size={15}
                 />
               )
             }
-            label={project?.title ?? "Project"}
+            label={project ? projectSourceLabel(project) : "Project"}
           />
         </ControlPillMenu>
       </View>
@@ -596,7 +598,7 @@ function ExpandedTask(props: {
           <TaskChip
             active
             icon={symbol("bubble.left", "chat_bubble")}
-            label={handoffChipLabel(task.handoff, assistantThreadId, project.title)}
+            label={handoffChipLabel(task.handoff, assistantThreadId, project)}
             onPress={() => context.onOpenThread(project, task.handoff!.threadId)}
           />
         ) : null}

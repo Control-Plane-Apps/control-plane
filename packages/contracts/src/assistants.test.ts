@@ -15,6 +15,7 @@ import {
   isScheduleMessageId,
   isStandingAgent,
   ProjectAssistant,
+  projectSourceLabel,
   ProjectScheduleAgentChange,
   withoutSchedulePrompts,
 } from "./assistants.ts";
@@ -37,6 +38,22 @@ const COORDINATOR = ThreadId.make("coordinator");
 const AGENT = ThreadId.make("agent");
 const project = { assistant: { coordinatorThreadId: COORDINATOR } };
 const workspace = { assistant: null };
+
+describe("projectSourceLabel", () => {
+  it("names the global Assistant by scope, including when acting as coordinator", () => {
+    const global = { title: "Work hub", assistant: { scope: "global" as const } };
+    assert.equal(projectSourceLabel(global), "Assistant");
+    assert.equal(projectSourceLabel(global, "coordinator"), "Assistant");
+    assert.equal(
+      projectSourceLabel({ title: "Assistant", ...project }, "coordinator"),
+      "Assistant coordinator",
+    );
+    assert.equal(
+      projectSourceLabel({ title: "Control Plane" }, "coordinator"),
+      "Control Plane coordinator",
+    );
+  });
+});
 
 describe("ProjectAssistantPatch", () => {
   it.effect("keeps absent (unchanged) distinct from null (clear)", () =>

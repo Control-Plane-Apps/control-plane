@@ -1,6 +1,6 @@
 import type { Dispatch, ReactElement, SetStateAction } from "react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { ProjectId, type EnvironmentId } from "@t3tools/contracts";
+import { ProjectId, ThreadId, type EnvironmentId } from "@t3tools/contracts";
 import { PROJECT_FAVICON_FALLBACK_MARKER } from "@t3tools/shared/projectFavicon";
 
 const testState = vi.hoisted(() => ({
@@ -147,6 +147,19 @@ describe("ProjectFavicon", () => {
 
     expect(element.type).toBe(ProjectMark);
     expect(element.props.project.title).toBe("analytics-db");
+    expect(testState.lastTarget).toBeNull();
+  });
+
+  it("preserves the global Assistant identity even with a saved custom icon", () => {
+    const project = makeProject({
+      workspaceRoot: "/hub",
+      title: "Work hub",
+      assistant: { scope: "global", coordinatorThreadId: ThreadId.make("home") },
+      projectIcon: { kind: "emoji", emoji: "🟢" },
+    });
+    const element = ProjectFavicon({ project }) as ReactElement<{ project: ProjectFaviconProject }>;
+    expect(element.type).toBe(ProjectMark);
+    expect(element.props.project).toBe(project);
     expect(testState.lastTarget).toBeNull();
   });
 

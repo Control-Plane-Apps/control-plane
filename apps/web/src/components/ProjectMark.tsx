@@ -1,6 +1,12 @@
-import { resolveProjectMark, type ProjectMarkId } from "@t3tools/contracts";
+import {
+  isGlobalAssistant,
+  resolveProjectMark,
+  type ProjectSource,
+  type ProjectMarkId,
+} from "@t3tools/contracts";
 import type { ReactNode } from "react";
-import { cn } from "~/lib/utils";
+import { AssistantMark } from "./assistant/AssistantMark";
+import { MarkArtwork } from "./MarkArtwork";
 
 const shapes = {
   twin: (
@@ -190,33 +196,14 @@ const shapes = {
   ),
 } satisfies Record<ProjectMarkId, ReactNode>;
 
-export function MarkArtwork({
-  children,
-  className,
-}: {
-  children: ReactNode;
-  className?: string | undefined;
-}) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      aria-hidden="true"
-      className={cn("block size-5 shrink-0 overflow-visible", className)}
-    >
-      <g filter="url(#cp-rough-s)" className="isolate">
-        {children}
-      </g>
-    </svg>
-  );
-}
-
 export function ProjectMark({
   project,
   className,
 }: {
-  project: Parameters<typeof resolveProjectMark>[0];
+  project: Parameters<typeof resolveProjectMark>[0] & ProjectSource;
   className?: string | undefined;
 }) {
+  if (isGlobalAssistant(project)) return <AssistantMark className={className} />;
   const shape = resolveProjectMark(project);
   return <MarkArtwork className={className}>{shapes[shape]}</MarkArtwork>;
 }

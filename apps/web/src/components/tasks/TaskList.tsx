@@ -7,7 +7,7 @@ import {
   type TaskLifecycleProject,
   type TaskLifecycleThread,
 } from "@t3tools/client-runtime/state/projects";
-import type { Task } from "@t3tools/contracts";
+import { projectSourceLabel, type Task } from "@t3tools/contracts";
 import { PlusIcon } from "lucide-react";
 import { useId, useMemo, useState, type ReactNode, type MouseEvent } from "react";
 
@@ -226,7 +226,7 @@ function ProposedTaskRow(props: {
     task.links?.statusId === undefined
       ? undefined
       : project?.assistant?.statuses?.find((s) => s.id === task.links!.statusId);
-  const sourceLabel = source ? `${source.title} coordinator` : "Coordinator";
+  const sourceLabel = source ? projectSourceLabel(source, "coordinator") : "Coordinator";
   const homeLabel = props.showHome ? formatTaskHome(task.home, context.today) : null;
   return (
     <li

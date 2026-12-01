@@ -5,7 +5,12 @@ import { LucideProjectIcon } from "./LucideProjectIcon";
 import { Image } from "expo-image";
 import { useLayoutEffect, useMemo, useState } from "react";
 import { View } from "react-native";
-import type { EnvironmentId, ProjectIconOverride } from "@t3tools/contracts";
+import {
+  isGlobalAssistant,
+  type EnvironmentId,
+  type ProjectIconOverride,
+  type ProjectSource,
+} from "@t3tools/contracts";
 import {
   getProjectFaviconCacheKey,
   getProjectFaviconResourceKey,
@@ -38,6 +43,7 @@ export function ProjectFavicon(props: {
   readonly size?: number;
   readonly projectTitle: string;
   readonly projectId: string;
+  readonly assistant?: ProjectSource["assistant"];
   readonly mark?: string | null | undefined;
   readonly workspaceRoot?: string | null;
   readonly faviconPath?: string | null;
@@ -50,7 +56,9 @@ export function ProjectFavicon(props: {
   const size = props.size ?? 30;
   const glyph = resolveProjectIconGlyph(props.projectIcon, props.projectTitle);
   const useMark =
-    Boolean(props.mark) || (glyph === null && !props.faviconPath && props.fallback !== "folder");
+    isGlobalAssistant(props) ||
+    Boolean(props.mark) ||
+    (glyph === null && !props.faviconPath && props.fallback !== "folder");
   const faviconUrl = useAtomValue(
     props.workspaceRoot == null || glyph !== null || useMark
       ? EMPTY_FAVICON_URL
@@ -73,6 +81,7 @@ export function ProjectFavicon(props: {
   if (useMark) {
     return (
       <ProjectMark
+        assistant={props.assistant}
         projectTitle={props.projectTitle}
         projectId={props.projectId}
         mark={props.mark}

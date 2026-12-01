@@ -1,3 +1,4 @@
+import { projectSourceLabel } from "@t3tools/contracts";
 import type {
   AssistantAskCard,
   AssistantAskTargetView,
@@ -100,7 +101,7 @@ export function AssistantOverview(props: {
               <Pressable
                 key={`${item.project.id}:${item.status.id}`}
                 accessibilityRole="button"
-                accessibilityLabel={`${item.status.title}, ${item.project.title}`}
+                accessibilityLabel={`${item.status.title}, ${projectSourceLabel(item.project)}`}
                 accessibilityHint="Opens the Project coordinator"
                 onPress={() => props.actions.open(item)}
                 className="flex-row items-start gap-2.5"
@@ -113,6 +114,7 @@ export function AssistantOverview(props: {
                   faviconPath={item.project.faviconPath}
                   workspaceRoot={item.project.workspaceRoot}
                   projectTitle={item.project.title}
+                  assistant={item.project.assistant}
                   mark={item.project.mark}
                   size={22}
                 />
@@ -148,6 +150,7 @@ function AskTargetIcon(props: {
       faviconPath={project?.faviconPath ?? null}
       fallback="letter"
       projectId={props.target.projectId}
+      assistant={project?.assistant}
       mark={project?.mark}
       projectIcon={project?.projectIcon ?? null}
       projectTitle={props.target.title}
@@ -174,7 +177,7 @@ export function AssistantAskCards(props: {
             {card.targets.map((target, index) => (
               <View
                 key={target.coordinatorThreadId}
-                accessibilityLabel={`Asked ${target.title}: ${card.title}. ${
+                accessibilityLabel={`Asked ${projectSourceLabel(props.projectsById.get(target.projectId) ?? target)}: ${card.title}. ${
                   target.answer !== null ? "Answered" : "Waiting"
                 }`}
                 accessible
@@ -218,7 +221,10 @@ export function AssistantAskCards(props: {
                     size={13}
                   />
                   <Text className="text-base text-foreground-secondary">
-                    {`${target.title} coordinator`}
+                    {projectSourceLabel(
+                      props.projectsById.get(target.projectId) ?? target,
+                      "coordinator",
+                    )}
                   </Text>
                 </View>
                 <Text className="mt-1 text-base text-foreground">{target.answer.text}</Text>

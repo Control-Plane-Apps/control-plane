@@ -1,4 +1,4 @@
-import { PROJECT_MARK_IDS, type ProjectMarkId } from "@t3tools/contracts";
+import { PROJECT_MARK_IDS, ThreadId, type ProjectMarkId } from "@t3tools/contracts";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vite-plus/test";
 import { AssistantMark } from "./assistant/AssistantMark";
@@ -30,6 +30,21 @@ describe("ProjectMark", () => {
     );
     expect(renderToStaticMarkup(<ProjectMark project={{ ...remoteProject, mark: "leaf" }} />)).toBe(
       renderMark("Project", "leaf"),
+    );
+  });
+
+  it("uses the sidebar Assistant mark for a global source before legacy or synced artwork", () => {
+    const project = {
+      id: "work-hub",
+      title: "Work hub",
+      assistant: { scope: "global" as const, coordinatorThreadId: ThreadId.make("home") },
+      mark: "trio" as const,
+      projectIcon: { kind: "emoji" as const, emoji: "🟢" },
+    };
+    const assistant = renderToStaticMarkup(<AssistantMark />);
+    expect(renderToStaticMarkup(<ProjectMark project={project} />)).toBe(assistant);
+    expect(renderToStaticMarkup(<ProjectMark project={{ ...project, assistant: null }} />)).toBe(
+      renderMark("Project", "trio"),
     );
   });
 

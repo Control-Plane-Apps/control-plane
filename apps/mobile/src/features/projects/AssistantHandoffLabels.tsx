@@ -30,6 +30,7 @@ export function AssistantAttributionLabel(props: {
         environmentId={project.environmentId}
         faviconPath={project.faviconPath}
         projectId={project.id}
+        assistant={project.assistant}
         mark={project.mark}
         projectIcon={project.projectIcon}
         projectTitle={project.title}

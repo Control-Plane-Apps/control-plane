@@ -88,6 +88,7 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
                 faviconPath={project.faviconPath}
                 fallback="letter"
                 projectId={project.id}
+                assistant={project.assistant}
                 mark={project.mark}
                 projectIcon={project.projectIcon}
                 projectTitle={project.title}
@@ -165,6 +166,7 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
                   : "accent-foreground"
               }
               projectId={project.id}
+              assistant={project.assistant}
               mark={project.mark}
               projectIcon={project.projectIcon}
               projectTitle={project.title}

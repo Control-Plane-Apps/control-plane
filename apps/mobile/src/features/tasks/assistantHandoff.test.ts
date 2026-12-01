@@ -66,20 +66,28 @@ describe("Hand to Assistant on iOS", () => {
   });
 
   it("labels a task handed to the Assistant", () => {
-    const at = "2026-11-16T10:00:00.000Z";
+    const coordinator = { kind: "coordinator" as const, threadId: "project-coord" as ThreadId };
+    expect(handoffChipLabel(coordinator, null, { title: "Assistant" })).toBe(
+      "Assistant coordinator",
+    );
     expect(
-      handoffChipLabel({ kind: "coordinator", threadId: ASSISTANT }, ASSISTANT, "Assistant"),
+      handoffChipLabel(coordinator, null, {
+        title: "Personal workspace",
+        assistant: { scope: "global" },
+      }),
+    ).toBe("Assistant");
+    expect(
+      handoffChipLabel({ kind: "coordinator", threadId: ASSISTANT }, ASSISTANT, {
+        title: "Assistant",
+      }),
     ).toBe("Handed to Assistant");
     expect(
-      handoffChipLabel(
-        { kind: "coordinator", threadId: "acme-coord" as ThreadId },
-        ASSISTANT,
-        "Acme",
-      ),
+      handoffChipLabel({ kind: "coordinator", threadId: "acme-coord" as ThreadId }, ASSISTANT, {
+        title: "Acme",
+      }),
     ).toBe("Acme coordinator");
-    expect(handoffChipLabel({ kind: "agent", threadId: "x" as ThreadId }, ASSISTANT, "Acme")).toBe(
-      "Agent thread",
-    );
-    void at;
+    expect(
+      handoffChipLabel({ kind: "agent", threadId: "x" as ThreadId }, ASSISTANT, { title: "Acme" }),
+    ).toBe("Agent thread");
   });
 });

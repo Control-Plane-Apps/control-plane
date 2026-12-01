@@ -1,6 +1,6 @@
-import { MarkArtwork } from "../ProjectMark";
+import { MarkArtwork } from "../MarkArtwork";
 
-export function AssistantMark({ className }: { className?: string }) {
+export function AssistantMark({ className }: { className?: string | undefined }) {
   return (
     <MarkArtwork className={className}>
       <circle cx="9.4" cy="12" r="7" fill="var(--assistant)" />

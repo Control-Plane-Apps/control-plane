@@ -1,3 +1,4 @@
+import { isGlobalAssistant } from "@t3tools/contracts";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   getProjectFaviconResourceKey,
@@ -27,14 +28,25 @@ function DynamicProjectIconFallback() {
 // changes the automatic icon, which is how the command palette drifted once.
 export type ProjectFaviconProject = Pick<
   EnvironmentProject,
-  "id" | "environmentId" | "workspaceRoot" | "title" | "mark" | "faviconPath" | "projectIcon"
+  | "id"
+  | "environmentId"
+  | "workspaceRoot"
+  | "title"
+  | "assistant"
+  | "mark"
+  | "faviconPath"
+  | "projectIcon"
 >;
 export function ProjectFavicon(input: {
   project: ProjectFaviconProject;
   className?: string | undefined;
 }) {
   const { project } = input;
-  if (project.mark || (!project.projectIcon && !project.faviconPath)) {
+  if (
+    isGlobalAssistant(project) ||
+    project.mark ||
+    (!project.projectIcon && !project.faviconPath)
+  ) {
     return <ProjectMark project={project} className={input.className} />;
   }
   if (project.projectIcon?.kind === "monogram") {

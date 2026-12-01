@@ -1,3 +1,4 @@
+import { projectSourceLabel } from "@t3tools/contracts";
 import type { ReactNode } from "react";
 import { Pressable, View } from "react-native";
 
@@ -55,7 +56,7 @@ export function AssistantLinkedBrief(props: {
             key={key}
             accessibilityRole="link"
             accessibilityLabel={`${label} ${text ?? ""}`}
-            accessibilityHint={`Opens ${target.title} in ${project.title}`}
+            accessibilityHint={`Opens ${target.title} in ${projectSourceLabel(project)}`}
             onPress={() => props.timeline.onOpenThread(target.id)}
             className="flex-row items-start gap-2.5"
           >
@@ -66,6 +67,7 @@ export function AssistantLinkedBrief(props: {
                 projectId={project.id}
                 projectIcon={project.projectIcon}
                 projectTitle={project.title}
+                assistant={project.assistant}
                 mark={project.mark}
                 size={22}
                 workspaceRoot={project.workspaceRoot}

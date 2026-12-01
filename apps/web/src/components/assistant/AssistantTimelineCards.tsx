@@ -1,5 +1,6 @@
 import type { AssistantAskCard, AssistantPing } from "@t3tools/client-runtime/state/assistant-home";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { projectSourceLabel } from "@t3tools/contracts";
 import { ArrowRightIcon, BellIcon, CornerDownLeftIcon } from "lucide-react";
 import { createContext, use, useState } from "react";
 
@@ -38,6 +39,9 @@ export function AssistantTimelineCard({ workEntry }: { workEntry: WorkLogEntry }
 function AskCard({ card, value }: { card: AssistantAskCard; value: AssistantTimelineCardsValue }) {
   const count = card.targets.length;
   const onlyTarget = count === 1 ? card.targets[0] : undefined;
+  const onlyTargetLabel = onlyTarget
+    ? projectSourceLabel(value.projectsById.get(onlyTarget.projectId) ?? onlyTarget)
+    : null;
   return (
     <section
       aria-label="Asked across your work"
@@ -51,11 +55,11 @@ function AskCard({ card, value }: { card: AssistantAskCard; value: AssistantTime
           {onlyTarget ? (
             <button
               type="button"
-              aria-label={`Open ${onlyTarget.title}`}
+              aria-label={`Open ${onlyTargetLabel}`}
               onClick={() => value.onOpenCoordinator(onlyTarget.projectId)}
               className="cursor-pointer hover:text-foreground hover:underline"
             >
-              {onlyTarget.title}
+              {onlyTargetLabel}
             </button>
           ) : (
             `${count} coordinators`
@@ -72,6 +76,7 @@ function AskCard({ card, value }: { card: AssistantAskCard; value: AssistantTime
         {card.targets.map((target) => {
           if (onlyTarget && !target.answer) return null;
           const project = value.projectsById.get(target.projectId);
+          const label = projectSourceLabel(project ?? target);
           return (
             <li key={target.projectId} className="mt-2">
               {!onlyTarget ? (
@@ -81,11 +86,11 @@ function AskCard({ card, value }: { card: AssistantAskCard; value: AssistantTime
                   ) : null}
                   <button
                     type="button"
-                    aria-label={`Open ${target.title}`}
+                    aria-label={`Open ${label}`}
                     className="min-w-0 cursor-pointer truncate text-left font-medium text-muted-foreground hover:text-foreground hover:underline"
                     onClick={() => value.onOpenCoordinator(target.projectId)}
                   >
-                    {target.title}
+                    {label}
                   </button>
                   {target.answer === null ? (
                     <span className="ms-auto shrink-0 text-xs text-muted-foreground">Waiting</span>

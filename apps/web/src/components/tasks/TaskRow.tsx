@@ -11,6 +11,7 @@ import {
   type TaskAgentState,
 } from "@t3tools/client-runtime/state/projects";
 import {
+  projectSourceLabel,
   findGlobalAssistantProject,
   isProposedTask,
   type Task,
@@ -582,7 +583,7 @@ function ExpandedTask(props: {
         <Menu>
           <MenuTrigger className={chipClass(project !== null)} aria-label="Project">
             {project !== null ? <ProjectFavicon project={project} className="size-3.5" /> : null}
-            {project?.title ?? "Project"}
+            {project ? projectSourceLabel(project) : "Project"}
           </MenuTrigger>
           <MenuPopup align="start" className="w-52">
             {assistantProjects.map((candidate) => (
@@ -592,7 +593,7 @@ function ExpandedTask(props: {
                   void context.actions.patch(task, { links: { projectId: candidate.id } })
                 }
               >
-                {candidate.title}
+                {projectSourceLabel(candidate)}
               </MenuItem>
             ))}
             {project !== null ? (

@@ -6,7 +6,12 @@ import {
   pendingAskCards,
 } from "@t3tools/client-runtime/state/assistant-home";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { AssistantNeedsYouEntry, ProjectStatus, ThreadId } from "@t3tools/contracts";
+import {
+  projectSourceLabel,
+  type AssistantNeedsYouEntry,
+  type ProjectStatus,
+  type ThreadId,
+} from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { CheckIcon, XIcon } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -68,7 +73,10 @@ export function AssistantOverview(props: AssistantOverviewProps) {
         const pending = ask.targets.filter((target) => target.answer === null);
         const who =
           pending.length === 1
-            ? `${pending[0]!.title} coordinator`
+            ? projectSourceLabel(
+                pending[0]!.projectId === props.assistant.id ? props.assistant : pending[0]!,
+                "coordinator",
+              )
             : `${pending.length} coordinators`;
         return {
           key: `ask:${ask.askId}`,
@@ -266,7 +274,7 @@ function ConnectedNeedsYouRow({
     >
       <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
         <ProjectFavicon project={project} className="size-3.5 shrink-0" />
-        <span className="shrink-0">{project.title}</span>
+        <span className="shrink-0">{projectSourceLabel(project)}</span>
         <span aria-hidden>·</span>
         <span className="truncate font-medium text-foreground">{status.title}</span>
       </div>

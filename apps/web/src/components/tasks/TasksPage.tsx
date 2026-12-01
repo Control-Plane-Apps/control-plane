@@ -21,6 +21,7 @@ import {
   type TaskLifecycleThread,
 } from "@t3tools/client-runtime/state/projects";
 import {
+  projectSourceLabel,
   findGlobalAssistantProject,
   taskPeriodFor,
   type Task,
@@ -122,7 +123,7 @@ function ProjectFilterMenu(props: {
       <MenuPopup align="end" className="w-48">
         {item(null, "All projects")}
         <MenuSeparator />
-        {projects.map((project) => item(project.id, project.title))}
+        {projects.map((project) => item(project.id, projectSourceLabel(project)))}
         {item("none", "No project")}
       </MenuPopup>
     </Menu>

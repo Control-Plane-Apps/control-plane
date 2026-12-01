@@ -1,7 +1,7 @@
 import { useNavigation } from "@react-navigation/native";
 import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
 import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
-import { THREAD_JUMP_KEYBINDING_COMMANDS } from "@t3tools/contracts";
+import { projectSourceLabel, THREAD_JUMP_KEYBINDING_COMMANDS } from "@t3tools/contracts";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -115,6 +115,7 @@ function PaletteRow(props: {
             environmentId={assistant.project.environmentId}
             faviconPath={assistant.project.faviconPath}
             projectId={assistant.project.id}
+            assistant={assistant.project.assistant}
             mark={assistant.project.mark}
             projectIcon={assistant.project.projectIcon}
             projectTitle={assistant.project.title}
@@ -435,15 +436,16 @@ export function CommandPalette(props: {
       )
       .map((thread) => {
         const project = projectByKey.get(scopedProjectKey(thread.environmentId, thread.projectId));
+        const projectLabel = project ? projectSourceLabel(project) : "";
         const environment =
           savedConnectionsById[thread.environmentId]?.environmentLabel ?? thread.environmentId;
         return {
           key: scopedThreadKey(thread.environmentId, thread.id),
           kind: "thread",
           title: thread.title || "Untitled thread",
-          detail: [project?.title, environment].filter(Boolean).join(" · "),
+          detail: [projectLabel, environment].filter(Boolean).join(" · "),
           searchTerms: [
-            project?.title ?? "",
+            projectLabel,
             environment,
             thread.branch ?? "",
             ...threadPullRequestSearchTerms(thread),

@@ -1,5 +1,12 @@
-import { resolveProjectMark, type ProjectMarkId } from "@t3tools/contracts";
+import {
+  isGlobalAssistant,
+  resolveProjectMark,
+  type ProjectMarkId,
+  type ProjectSource,
+} from "@t3tools/contracts";
 import { Image } from "expo-image";
+
+import { AssistantMark } from "../features/assistant/AssistantMark";
 
 const marks = {
   twin: require("../../assets/project-marks/twin.png"),
@@ -26,16 +33,19 @@ const marks = {
 
 /** Both appearances use the same transparent art, printed edges and multiply-blended overlaps. */
 export function ProjectMark({
+  assistant,
   projectTitle,
   projectId,
   mark,
   size = 30,
 }: {
+  readonly assistant?: ProjectSource["assistant"];
   readonly projectTitle: string;
   readonly projectId: string;
   readonly mark?: string | null | undefined;
   readonly size?: number;
 }) {
+  if (isGlobalAssistant({ assistant })) return <AssistantMark size={size} />;
   return (
     <Image
       accessible={false}

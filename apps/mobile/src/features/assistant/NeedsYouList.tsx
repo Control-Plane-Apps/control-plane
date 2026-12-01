@@ -1,3 +1,4 @@
+import { projectSourceLabel } from "@t3tools/contracts";
 import { Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
@@ -49,7 +50,7 @@ function NeedsYouCard(props: {
   return (
     <FoundationCard className="gap-2.5" style={{ borderRadius: mobileRadii.bubble }}>
       <Pressable
-        accessibilityLabel={`Open ${status.title} in ${project.title}`}
+        accessibilityLabel={`Open ${status.title} in ${projectSourceLabel(project)}`}
         accessibilityRole="button"
         className="flex-row items-center gap-2 self-start"
         hitSlop={6}
@@ -60,13 +61,14 @@ function NeedsYouCard(props: {
           environmentId={project.environmentId}
           faviconPath={project.faviconPath}
           projectId={project.id}
+          assistant={project.assistant}
           mark={project.mark}
           projectIcon={project.projectIcon}
           projectTitle={project.title}
           size={16}
           workspaceRoot={project.workspaceRoot}
         />
-        <Text className="shrink text-xs text-foreground-muted">{project.title}</Text>
+        <Text className="shrink text-xs text-foreground-muted">{projectSourceLabel(project)}</Text>
         <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-subtle" />
       </Pressable>
       <Text className="text-base leading-[22px] font-t3-semibold">{status.title}</Text>
