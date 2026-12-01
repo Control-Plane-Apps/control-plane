@@ -44,8 +44,8 @@ export function AssistantHeader(props: AssistantHeaderProps) {
               />
             }
           >
-            <AssistantMark className="size-5 shrink-0 text-attention-foreground" />
-            <span className="truncate text-sm leading-[17px] font-semibold text-foreground">
+            <AssistantMark className="size-[22px] shrink-0" />
+            <span className="truncate text-(length:--fs-heading) leading-(--lh-heading) font-semibold text-foreground">
               Assistant
             </span>
           </TooltipTrigger>
@@ -68,7 +68,7 @@ export function AssistantHeader(props: AssistantHeaderProps) {
               <span
                 data-testid="assistant-inbox-badge"
                 aria-label={`${props.inboxCount} unread pings`}
-                className="absolute -top-1 -right-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-attention/12 px-1 text-[10px] font-semibold text-attention-foreground tabular-nums"
+                className="absolute -top-1 -right-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-(--you-surface) px-1 text-[10px] font-semibold text-(--you-text) tabular-nums"
               >
                 {props.inboxCount > 9 ? "9+" : props.inboxCount}
               </span>

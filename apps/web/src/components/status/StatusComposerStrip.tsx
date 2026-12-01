@@ -17,7 +17,7 @@ import {
 import { useMinuteNow } from "./ProjectStatusPanel";
 
 /**
- * The amber bar above the coordinator's composer while workstreams wait on
+ * The one-line bar above the coordinator's composer while workstreams wait on
  * the user: one line, "6 need you · <first title> +5", that opens a list of
  * every waiting question with its recommended answer and a Reply action. Open
  * status shows when the panel is closed. Null when nothing waits.
@@ -54,9 +54,10 @@ export function useStatusComposerBanner(input: {
     if (waiting.length === 0) return null;
     return {
       id: `status-needs-you:${threadKey}`,
-      variant: "warning",
+      variant: "default",
+      compact: true,
       priority: "notice",
-      icon: <span aria-hidden className="size-1.5 rounded-full bg-warning" />,
+      icon: <span aria-hidden className="size-1.5 rounded-full bg-(--you)" />,
       title: (
         <StatusNeedsBar
           threadKey={threadKey}
@@ -76,7 +77,7 @@ export function useStatusComposerBanner(input: {
                 type="button"
                 size="xs"
                 variant="ghost"
-                className="text-warning-foreground"
+                className="text-(--you-text)"
                 onClick={onOpenStatus}
               >
                 Open status
@@ -136,7 +137,7 @@ function StatusNeedsBar(props: {
         className="flex h-6 min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-md text-start outline-none focus-visible:ring-2 focus-visible:ring-ring"
         aria-label={`${countLabel}: ${waiting.map((status) => status.title).join(", ")}. Show all`}
       >
-        <span className="shrink-0 font-medium text-warning-foreground">{countLabel}</span>
+        <span className="shrink-0 font-medium text-(--you-text)">{countLabel}</span>
         <span aria-hidden className="shrink-0 text-muted-foreground">
           ·
         </span>
@@ -186,14 +187,15 @@ function StatusNeedsBar(props: {
                     <Button
                       type="button"
                       size="xs"
-                      variant="outline"
-                      className="max-w-full border-warning/32 bg-warning/8 font-normal dark:bg-warning/16"
+                      className="max-w-full"
                       disabled={sending}
                       aria-label={`${recommendationButtonLabel(decision)}, the recommended answer to ${status.title}`}
                       onClick={() => onGoWithRecommendation(status)}
                     >
                       <span className="truncate">
-                        {sending ? "Sending..." : recommendationButtonLabel(decision)}
+                        {sending
+                          ? "Sending..."
+                          : (decision.answer ?? recommendationButtonLabel(decision))}
                       </span>
                     </Button>
                   ) : null}
@@ -243,7 +245,7 @@ export function StatusReplyChip(props: {
 }) {
   return (
     <div className="mb-2 flex">
-      <span className="inline-flex max-w-full items-center gap-1 rounded-md border border-warning/24 bg-warning/8 py-0.5 ps-2 pe-0.5 text-warning-foreground text-xs dark:bg-warning/16">
+      <span className="inline-flex max-w-full items-center gap-1 rounded-md border border-(--border) bg-(--you-surface) py-0.5 ps-2 pe-0.5 text-(--you-text) text-xs">
         <span className="min-w-0 truncate">Re: {props.title}</span>
         {props.drift !== null ? (
           <span className="shrink-0 text-muted-foreground">
@@ -254,7 +256,7 @@ export function StatusReplyChip(props: {
           type="button"
           variant="ghost"
           size="icon-xs"
-          className="size-5 text-warning-foreground hover:bg-warning/16"
+          className="size-5 text-(--you-text) hover:bg-(--hover)"
           aria-label={`Stop replying to ${props.title}`}
           onClick={props.onRemove}
         >

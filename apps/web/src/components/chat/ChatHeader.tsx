@@ -479,8 +479,11 @@ export const ChatHeader = memo(function ChatHeader({
               <ListChecksIcon />
               <span className="hidden @3xl/header-actions:inline">Status</span>
               {statusNeedsCount > 0 ? (
-                <Badge variant="warning" size="sm" className="gap-1 tabular-nums">
-                  <span aria-hidden className="size-1.5 rounded-full bg-warning" />
+                <Badge
+                  variant="secondary"
+                  size="sm"
+                  className="gap-1 bg-(--you-surface) font-semibold text-(--you-text) tabular-nums"
+                >
                   {statusNeedsCount}
                   <span className="hidden @3xl/header-actions:inline">need you</span>
                 </Badge>

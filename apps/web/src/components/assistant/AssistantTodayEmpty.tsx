@@ -1,5 +1,5 @@
-import { ClipboardListIcon, CircleAlertIcon, SunriseIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { AssistantMark } from "./AssistantMark";
+import { ProjectMark } from "../ProjectMark";
 
 import { Button } from "../ui/button";
 
@@ -15,7 +15,19 @@ export interface AssistantTodayEmptyProps {
   /** The brief schedule's time ("07:00") when it is on, else null. */
   readonly briefTime: string | null;
   readonly briefDays: "weekdays" | "every-day";
-  readonly needsYouCount: number;
+  readonly items: ReadonlyArray<{
+    readonly key: string;
+    readonly title: string;
+    readonly summary: string;
+    readonly projectTitle: string;
+    readonly projectId: string;
+    readonly mark?: string | null | undefined;
+    readonly onOpen: () => void;
+  }>;
+  readonly questions: number;
+  readonly onOpenQuestions: () => void;
+  readonly loading: boolean;
+  readonly incomplete: boolean;
   readonly tasksTodayCount: number | null;
   readonly now: Date;
   readonly onOpenSettings: () => void;
@@ -47,73 +59,87 @@ export function AssistantTodayEmpty(props: AssistantTodayEmptyProps) {
       </div>
     );
   }
-  const lines: Array<{ key: string; icon: ReactNode; text: ReactNode }> = [];
-  lines.push({
-    key: "needs",
-    icon: <CircleAlertIcon aria-hidden className="size-4" />,
-    text:
-      props.needsYouCount === 0
-        ? "Nothing needs you across your Projects right now."
-        : `${props.needsYouCount} ${props.needsYouCount === 1 ? "question needs" : "questions need"} you across your Projects.`,
-  });
-  if (props.tasksTodayCount !== null) {
-    lines.push({
-      key: "tasks",
-      icon: <ClipboardListIcon aria-hidden className="size-4" />,
-      text: (
-        <>
-          {props.tasksTodayCount === 0
-            ? "No tasks today."
-            : `${props.tasksTodayCount} ${props.tasksTodayCount === 1 ? "task" : "tasks"} today.`}{" "}
-          <button
-            type="button"
-            className="cursor-pointer font-medium text-foreground underline-offset-2 hover:underline"
-            onClick={props.onOpenTasks}
-          >
-            Open Tasks
-          </button>
-        </>
-      ),
-    });
-  }
+  const hasItems = props.items.length > 0 || props.questions > 0;
   return (
     <div
-      className="mx-auto flex w-full max-w-3xl flex-col gap-3 px-5 pt-10"
+      className="h-full min-h-0 overflow-y-auto bg-(--surface)"
       data-testid="assistant-today-empty"
     >
-      <div className="flex items-baseline gap-2">
-        <h2 className="text-lg font-semibold text-foreground">{greetingFor(props.now)}</h2>
-        <span className="text-xs text-muted-foreground">
-          {props.briefTime === null
-            ? "No brief yet"
-            : `Brief · ${formatBriefTime(props.briefTime)}${props.briefDays === "weekdays" ? " on weekdays" : ""}`}
-        </span>
-      </div>
-      <ul className="flex flex-col gap-2">
-        {lines.map((line) => (
-          <li key={line.key} className="flex items-start gap-2.5 text-sm text-foreground">
-            <span className="mt-0.5 shrink-0 text-muted-foreground">{line.icon}</span>
-            <span>{line.text}</span>
-          </li>
-        ))}
-        <li className="flex items-start gap-2.5 text-sm text-foreground">
-          <span className="mt-0.5 shrink-0 text-muted-foreground">
-            <SunriseIcon aria-hidden className="size-4" />
-          </span>
-          <span>
-            {props.briefTime === null
-              ? "Turn on the morning brief and the Assistant writes one here each morning: what needs you, what moved, and today's tasks."
-              : `Your next brief lands here at ${formatBriefTime(props.briefTime)}. Until then, ask anything across your Projects and tasks.`}
-          </span>
-        </li>
-      </ul>
-      {props.briefTime === null ? (
-        <div>
-          <Button size="sm" variant="outline" onClick={props.onOpenSettings}>
-            Turn on morning brief
-          </Button>
+      <div className="mx-auto flex w-full max-w-(--msg-width) flex-col gap-4 px-7 py-6 text-(length:--fs-msg) leading-(--lh-msg) text-(--text)">
+        <p>
+          {greetingFor(props.now)}.{" "}
+          {hasItems
+            ? "Here’s what needs you today."
+            : props.loading
+              ? "Checking your Projects…"
+              : props.incomplete
+                ? "Some Project updates are unavailable."
+                : "Nothing needs you across your Projects right now."}
+        </p>
+        {hasItems ? (
+          <ul className="flex flex-col gap-3">
+            {props.items.map((item) => (
+              <li key={item.key} className="flex items-start gap-2.5">
+                <ProjectMark
+                  projectName={item.projectTitle}
+                  projectId={item.projectId}
+                  mark={item.mark}
+                />
+                <span className="min-w-0 break-words">
+                  <button
+                    type="button"
+                    className="cursor-pointer text-start font-semibold hover:underline"
+                    onClick={item.onOpen}
+                  >
+                    {item.title}
+                  </button>
+                  {": "}
+                  {item.summary}
+                </span>
+              </li>
+            ))}
+            {props.questions > 0 ? (
+              <li className="flex items-start gap-2.5">
+                <AssistantMark />
+                <span>
+                  <button
+                    type="button"
+                    className="cursor-pointer font-semibold hover:underline"
+                    onClick={props.onOpenQuestions}
+                  >
+                    {props.questions === 1 ? "One question" : `${props.questions} questions`}
+                  </button>{" "}
+                  {props.questions === 1 ? "is" : "are"} waiting on you.
+                </span>
+              </li>
+            ) : null}
+          </ul>
+        ) : null}
+        <div className="flex flex-col items-start gap-2 text-(length:--fs-secondary) leading-(--lh-secondary) text-(--text-3)">
+          {props.tasksTodayCount !== null ? (
+            <button
+              type="button"
+              className="cursor-pointer hover:text-foreground hover:underline"
+              onClick={props.onOpenTasks}
+            >
+              {props.tasksTodayCount === 0
+                ? "No tasks today"
+                : `${props.tasksTodayCount} ${props.tasksTodayCount === 1 ? "task" : "tasks"} today`}{" "}
+              · Open Tasks
+            </button>
+          ) : null}
+          {props.briefTime === null ? (
+            <Button size="xs" variant="outline" onClick={props.onOpenSettings}>
+              Turn on morning brief
+            </Button>
+          ) : (
+            <p>
+              Next brief at {formatBriefTime(props.briefTime)}
+              {props.briefDays === "weekdays" ? " on weekdays" : ""}.
+            </p>
+          )}
         </div>
-      ) : null}
+      </div>
     </div>
   );
 }

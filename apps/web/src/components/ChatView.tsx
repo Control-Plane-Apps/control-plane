@@ -233,6 +233,7 @@ import { StatusReplyChip, useStatusComposerBanner } from "./status/StatusCompose
 import { ThreadTaskBar } from "./tasks/ThreadTaskBar";
 import {
   ASK_FOR_UPDATE_PROMPT,
+  declineReplyText,
   isRecommendationPending,
   recommendationKey,
   recommendationReplyText,
@@ -4832,16 +4833,17 @@ export default function ChatView(props: ChatViewProps) {
       useRightPanelStore.getState().open(activeThreadRef, "overview");
     }
   }, [activeThreadRef, overviewSurfaceAvailable]);
-  // The Assistant opens on its Overview, where the rail used to sit. Once per
-  // thread: after that the tab persists or stays closed like any other.
+  // Seed the Assistant panel once. Subsequent tab and visibility choices persist.
   useEffect(() => {
     if (!activeThreadRef || !overviewSurfaceAvailable || shouldUseRightPanelSheet) return;
     const threadKey = scopedThreadKey(activeThreadRef);
     const overview = useAssistantOverviewStore.getState();
     if (overview.seededThreadKeys.includes(threadKey)) return;
     overview.markSeeded(threadKey);
-    useRightPanelStore.getState().open(activeThreadRef, "overview");
-  }, [activeThreadRef, overviewSurfaceAvailable, shouldUseRightPanelSheet]);
+    useRightPanelStore
+      .getState()
+      .open(activeThreadRef, statusSurfaceAvailable ? "status" : "overview");
+  }, [activeThreadRef, overviewSurfaceAvailable, shouldUseRightPanelSheet, statusSurfaceAvailable]);
   const statusReplyTag = useStatusReplyTag(statusBoardEnabled ? activeThreadKey : null);
   // "Go with recommendation" messages already in the thread, by question version.
   const sentStatusRecommendations = useMemo(
@@ -4870,8 +4872,8 @@ export default function ChatView(props: ChatViewProps) {
   // "Go with recommendation" queues an ordinary message, so it leaves through
   // the same send path, now when the coordinator is idle or at its next
   // boundary when it is busy. The live draft and its Re: tag stay as they are.
-  const goWithStatusRecommendation = useCallback(
-    (status: ProjectStatus) => {
+  const sendStatusAnswer = useCallback(
+    (status: ProjectStatus, answer: "recommendation" | "decline" = "recommendation") => {
       const decision = status.decision;
       if (!activeThreadKey || decision === undefined || decision.answeredAt !== undefined) return;
       const queue = useQueuedMessageStore.getState().queuesByThreadKey[activeThreadKey] ?? [];
@@ -4882,7 +4884,10 @@ export default function ChatView(props: ChatViewProps) {
       if (recommendationsInFlightRef.current.has(key) && sendInFlightRef.current) return;
       recommendationsInFlightRef.current.add(key);
       useQueuedMessageStore.getState().enqueue(activeThreadKey, {
-        prompt: recommendationReplyText(status, decision),
+        prompt:
+          answer === "decline"
+            ? declineReplyText(status, decision)
+            : recommendationReplyText(status, decision),
         images: [],
         files: [],
         terminalContexts: [],
@@ -4918,7 +4923,7 @@ export default function ChatView(props: ChatViewProps) {
     statuses: projectStatuses,
     panelOpen: statusPanelOpen,
     onReply: startStatusReply,
-    onGoWithRecommendation: goWithStatusRecommendation,
+    onGoWithRecommendation: sendStatusAnswer,
     sentRecommendations: sentStatusRecommendations,
     onOpenStatus: openStatusSurface,
   });
@@ -10148,7 +10153,8 @@ export default function ChatView(props: ChatViewProps) {
         project={activeProject}
         onReply={startStatusReply}
         onAskForUpdate={askStatusUpdate}
-        onGoWithRecommendation={goWithStatusRecommendation}
+        onGoWithRecommendation={sendStatusAnswer}
+        onDecline={(status) => sendStatusAnswer(status, "decline")}
         sentRecommendations={sentStatusRecommendations}
         onRequestRefresh={requestStatusRefresh}
       />
