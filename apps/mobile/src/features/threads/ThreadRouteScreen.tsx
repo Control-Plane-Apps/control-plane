@@ -1139,6 +1139,7 @@ function ThreadRouteContent(
       >
         <ThreadDetailScreen
           selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
+          repository={selectedThreadProject?.repositoryIdentity ?? null}
           contentPresentation={contentPresentation}
           screenTone={connectionTone(routeConnectionState)}
           connectionError={routeConnectionError}

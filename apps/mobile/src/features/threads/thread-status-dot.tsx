@@ -39,10 +39,9 @@ export function useThreadStatusDot(thread: EnvironmentThreadShell) {
   const getVisit = useCallback(() => getThreadVisitMap()[threadKey], [threadKey]);
   const lastVisitedAt = useSyncExternalStore(subscribeThreadVisits, getVisit);
   const status = resolveSidebarThreadStatus(thread);
-  if (status === "ready" && hasUnseenCompletion({ latestTurn: thread.latestTurn, lastVisitedAt })) {
-    return UNREAD_DOT;
-  }
-  return STATUS_DOTS[status];
+  const unread = hasUnseenCompletion({ latestTurn: thread.latestTurn, lastVisitedAt });
+  const dot = status === "ready" && unread ? UNREAD_DOT : STATUS_DOTS[status];
+  return { ...dot, unread };
 }
 
 const GROUPED_DOT_STYLE = { width: 7, height: 7, borderRadius: 3.5 } as const;

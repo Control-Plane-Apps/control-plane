@@ -13,6 +13,7 @@ import type { PendingApproval } from "../../lib/threadActivity";
 
 export interface PendingApprovalCardProps {
   readonly approval: PendingApproval;
+  readonly embedded?: boolean;
   readonly respondingApprovalId: ApprovalRequestId | null;
   readonly onRespond: (
     requestId: ApprovalRequestId,
@@ -35,6 +36,7 @@ const headings = {
 
 export function PendingApprovalCard({
   approval,
+  embedded,
   respondingApprovalId,
   onRespond,
 }: PendingApprovalCardProps) {
@@ -45,7 +47,13 @@ export function PendingApprovalCard({
   );
   const busy = respondingApprovalId === approval.requestId;
   return (
-    <View className="gap-3 rounded-[26px] border border-border bg-composer-surface p-4">
+    <View
+      className={
+        embedded
+          ? "mb-2.5 gap-3 border-b border-border p-4"
+          : "gap-3 rounded-[26px] border border-border bg-composer-surface p-4"
+      }
+    >
       <Text className="font-t3-medium text-[15.5px] text-foreground">
         {approval.appName ? `${approval.appName}: ` : ""}
         {headings[approval.requestKind]}

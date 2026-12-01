@@ -924,11 +924,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             <Text
               className={cn(
                 "flex-shrink text-[15px]",
-                status === "input" || status === "approval" || status === "failed"
-                  ? "font-semibold text-foreground"
-                  : status === "working" || status === "monitoring" || standing
-                    ? "font-t3-medium text-foreground"
-                    : "text-foreground-secondary",
+                statusDot.unread ? "font-t3-semibold text-foreground" : "text-foreground-secondary",
               )}
               numberOfLines={1}
             >
@@ -956,7 +952,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             </Text>
           ) : null}
         </View>
-        {statusDot.color !== null ? <ThreadStatusDot color={statusDot.color} grouped /> : null}
+        {status === "working" ? (
+          <View accessible={false} className="size-1.5 rounded-full bg-agent/65" />
+        ) : null}
         {props.hasQueuedMessages ? <QueuedMessageIcon selected={false} /> : null}
         {snoozedRow ? (
           <Text className="text-xs tabular-nums text-foreground-secondary">{timeText}</Text>

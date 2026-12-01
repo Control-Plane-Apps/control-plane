@@ -19,6 +19,7 @@ import {
   type ChatImageAttachment,
   type EnvironmentId,
   type MessageId,
+  type RepositoryIdentity,
   type OrchestrationCheckpointSummary,
   type OrchestrationProposedPlan,
   type OrchestrationThreadShell,
@@ -26,6 +27,7 @@ import {
   type ThreadId,
   type TurnId,
 } from "@t3tools/contracts";
+import { changeRequestUrlFor } from "@t3tools/shared/changeRequestUrl";
 import { renderAssistantCitationsAsText } from "@t3tools/shared/assistantCitations";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import {
@@ -274,6 +276,8 @@ function isFreshTimestamp(input: string): boolean {
 }
 
 export interface ThreadFeedProps {
+  readonly repository: RepositoryIdentity | null;
+  readonly linkedPullRequestUrl: string | null;
   readonly worktreeSetup?: WorktreeSetupCardProps | null;
   readonly setupWorkingStartedAt?: string | null;
   readonly queuedMessages: ReadonlyArray<QueuedThreadMessage>;
@@ -663,6 +667,7 @@ interface MarkdownStyleSets {
 }
 
 interface MarkdownStyleSet {
+  readonly pullRequestUrl: string | null;
   readonly theme: PartialMarkdownTheme;
   readonly styles: NodeStyleOverrides;
   readonly renderers: CustomRenderers;
@@ -858,6 +863,7 @@ const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
     return hasNativeSelectableMarkdownText() ? (
       <SelectableMarkdownText
         key={`markdown:${segment.sourceOffset}`}
+        pullRequestUrl={props.markdownStyles.pullRequestUrl}
         markdown={markdown}
         skills={props.skills}
         textStyle={props.markdownStyles.nativeTextStyle}
@@ -998,6 +1004,7 @@ function MarkdownCodeBlock(props: {
 function useMarkdownStyles(
   onLinkPress: (href: string) => void,
   renderImage: MarkdownImageRenderer,
+  pullRequestUrl: string | null,
 ): MarkdownStyleSets {
   const { appearance, themeAppearance } = useAppearancePreferences();
   const markdownFontSizes = useMemo(
@@ -1314,6 +1321,7 @@ function useMarkdownStyles(
           true,
           false,
         ),
+        pullRequestUrl,
         nativeTextStyle: {
           color: markdownUserBodyColor,
           strongColor: markdownUserBodyColor,
@@ -1350,6 +1358,7 @@ function useMarkdownStyles(
           false,
           true,
         ),
+        pullRequestUrl,
         nativeTextStyle: {
           color: markdownBodyColor,
           strongColor: markdownStrongColor,
@@ -1376,6 +1385,7 @@ function useMarkdownStyles(
       },
     };
   }, [
+    pullRequestUrl,
     boldFontFamily,
     contextChipBorderColor,
     iconSubtleColor,
@@ -2554,7 +2564,25 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     },
     [props.environmentId, props.threadId, props.workspaceRoot],
   );
-  const markdownStyles = useMarkdownStyles(onMarkdownLinkPress, renderMarkdownImage);
+  const pullRequestUrl = useMemo(() => {
+    if (props.linkedPullRequestUrl) return props.linkedPullRequestUrl;
+    if (!props.repository) return null;
+    const [host, ...path] = props.repository.canonicalKey.split("/");
+    return host && path.length
+      ? changeRequestUrlFor(
+          props.repository.provider,
+          host,
+          path.join("/"),
+          1,
+          props.repository.locator.remoteUrl,
+        )
+      : null;
+  }, [props.linkedPullRequestUrl, props.repository]);
+  const markdownStyles = useMarkdownStyles(
+    onMarkdownLinkPress,
+    renderMarkdownImage,
+    pullRequestUrl,
+  );
   const reviewCommentColors = useReviewCommentColors();
   // One definition of "still live", shared with the fold derivation: two
   // copies of this test are what let a row and the fold beside it disagree.

@@ -69,7 +69,7 @@ function NeedsYouCard(props: {
         <Text className="shrink text-xs text-foreground-muted">{project.title}</Text>
         <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-subtle" />
       </Pressable>
-      <Text className="text-base leading-[22px] font-semibold">{status.title}</Text>
+      <Text className="text-base leading-[22px] font-t3-semibold">{status.title}</Text>
       <Text className="text-[15px] leading-[22px] text-foreground-secondary">
         {status.decision.question}
       </Text>

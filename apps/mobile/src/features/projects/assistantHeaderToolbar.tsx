@@ -23,6 +23,7 @@ export function assistantHeaderToolbarItems(
           key={key}
           accessibilityLabel={item.accessibilityLabel}
           icon={symbolName(item.icon)}
+          label={item.icon ? undefined : item.label}
           onPress={item.onPress}
           separateBackground
         />,

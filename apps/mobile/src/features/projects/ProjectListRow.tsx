@@ -10,6 +10,7 @@ import { ControlPillMenu } from "../../components/ControlPill";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { RowPressable } from "../../components/RowPressable";
 import { cn } from "../../lib/cn";
+import { HomeCountBadge } from "../home/HomeCountBadge";
 import { NeedsYouPill } from "../tasks/taskUi";
 import { rollupDotColor, rollupDotLabel, ThreadStatusDot } from "../threads/thread-status-dot";
 import {
@@ -96,11 +97,7 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
               <Text className="flex-1 text-base font-t3-medium text-foreground" numberOfLines={1}>
                 {project.title}
               </Text>
-              {needsYou > 0 ? <NeedsYouPill count={needsYou} compact countOnly /> : null}
-              {dotColor !== null ? <ThreadStatusDot color={dotColor} grouped /> : null}
-              {running > 0 ? (
-                <Text className="text-xs tabular-nums text-foreground-muted">{running}</Text>
-              ) : null}
+              <HomeCountBadge count={needsYou} />
             </View>
           </RowPressable>
         </ControlPillMenu>

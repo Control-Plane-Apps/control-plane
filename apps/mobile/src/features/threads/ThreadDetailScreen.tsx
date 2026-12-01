@@ -115,6 +115,7 @@ export interface ThreadDetailScreenProps {
   readonly worktreeSetup?: WorktreeSetupCardProps | null;
   readonly setupWorkingStartedAt?: string | null;
   readonly selectedThread: OrchestrationThreadShell;
+  readonly repository: ThreadFeedProps["repository"];
   readonly contentPresentation: ThreadContentPresentation;
   readonly screenTone: StatusTone;
   readonly connectionError: string | null;
@@ -899,6 +900,20 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     feedTouchStartRef.current = null;
   }, []);
 
+  const approvalInComposer =
+    Platform.OS === "ios" &&
+    !Platform.isPad &&
+    props.activePendingUserInput === null &&
+    props.creationState?.kind !== "failed";
+  const approvalPanel = props.activePendingApproval ? (
+    <PendingApprovalCard
+      approval={props.activePendingApproval}
+      embedded={approvalInComposer}
+      respondingApprovalId={props.respondingApprovalId}
+      onRespond={props.onRespondToApproval}
+    />
+  ) : null;
+
   return (
     <View className="flex-1">
       {showContent ? (
@@ -920,6 +935,8 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
             key={selectedThreadKey}
             environmentId={props.environmentId}
             threadId={props.selectedThread.id}
+            repository={props.repository}
+            linkedPullRequestUrl={props.selectedThread.linkedPullRequest?.url ?? null}
             workspaceRoot={props.threadCwd}
             feed={props.selectedThreadFeed}
             checkpoints={props.checkpoints}
@@ -1030,7 +1047,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                     />
                   </Animated.View>
                 ) : null}
-                {props.activePendingApproval || props.activePendingUserInput ? (
+                {(!approvalInComposer && approvalPanel) || props.activePendingUserInput ? (
                   <Animated.View
                     className="shrink-0 gap-3 px-4 pb-3"
                     // The questionnaire replaces the composer, so it must pad
@@ -1043,13 +1060,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                     entering={FadeInDown.duration(220)}
                     exiting={FadeOut.duration(140)}
                   >
-                    {props.activePendingApproval ? (
-                      <PendingApprovalCard
-                        approval={props.activePendingApproval}
-                        respondingApprovalId={props.respondingApprovalId}
-                        onRespond={props.onRespondToApproval}
-                      />
-                    ) : null}
+                    {!approvalInComposer ? approvalPanel : null}
                     {props.activePendingUserInput ? (
                       <PendingUserInputCard
                         pendingUserInput={props.activePendingUserInput}
@@ -1086,6 +1097,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
               >
                 {props.composerAccessory}
                 <ThreadComposer
+                  approvalPanel={approvalInComposer ? approvalPanel : null}
                   editorRef={composerEditorRef}
                   draftMessage={props.draftMessage}
                   draftAttachments={props.draftAttachments}

@@ -191,7 +191,7 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
         <ControlPill
           accessibilityLabel="Stop"
           icon="stop.fill"
-          variant="danger"
+          variant="primary"
           className="h-9 w-9"
           onPress={props.onStopThread}
         />

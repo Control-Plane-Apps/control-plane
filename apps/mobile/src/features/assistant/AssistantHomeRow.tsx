@@ -4,6 +4,7 @@ import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { RowPressable } from "../../components/RowPressable";
 import { cn } from "../../lib/cn";
+import { HomeCountBadge } from "../home/HomeCountBadge";
 import { AssistantMark } from "./AssistantMark";
 import type { AssistantEntry } from "./useAssistantEntry";
 
@@ -29,13 +30,7 @@ export function AssistantHomeRow({ entry }: { readonly entry: AssistantEntry }) 
           Assistant
         </Text>
         {entry.opening ? <ActivityIndicator colorClassName="accent-icon-muted" /> : null}
-        {count > 0 ? (
-          <View className="min-h-[22px] min-w-[22px] items-center justify-center rounded-full bg-primary px-1.5">
-            <Text className="text-2xs font-semibold tabular-nums text-primary-foreground">
-              {count}
-            </Text>
-          </View>
-        ) : null}
+        <HomeCountBadge count={count} />
         <SymbolView
           name="chevron.right"
           size={16}
