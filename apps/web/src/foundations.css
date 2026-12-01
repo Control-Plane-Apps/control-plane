@@ -31,7 +31,7 @@
   --fs-status: calc(13.5px * var(--ui-scale));
   --age-font: var(--font-sans);
   --age-size: 12px;
-  --msg-width: 700px;
+  --msg-width: calc(760px * var(--ui-scale));
   --status-pad: 8px;
   --composer-pad: 14px 14px 10px 18px;
   --card-border: 1px solid var(--border);
