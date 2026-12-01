@@ -1,6 +1,19 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+
+const stageArtworkState = vi.hoisted(() => ({
+  mode: "none" as "artwork" | "none",
+  variant: null as "nightly" | "dev" | null,
+}));
+
+vi.mock("~/hooks/useSettings", () => ({
+  useEnvironmentIdentificationMode: () => stageArtworkState.mode,
+}));
+vi.mock("../SidebarStageBackdrop", () => ({
+  StageBackdropButtonArt: ({ variant }: { variant: string }) => `stage-${variant}`,
+  useSidebarStageBackdropVariant: (enabled = true) => (enabled ? stageArtworkState.variant : null),
+}));
 
 import { ComposerPrimaryActions } from "./ComposerPrimaryActions";
 
@@ -73,6 +86,11 @@ function renderSendButton(sendDisabledReason: string | null = null) {
   );
 }
 
+afterEach(() => {
+  stageArtworkState.mode = "none";
+  stageArtworkState.variant = null;
+});
+
 describe("ComposerPrimaryActions", () => {
   it("disables and labels the send button while feedback is uploading", () => {
     const markup = renderSendButton("Sending feedback");
@@ -89,8 +107,28 @@ describe("ComposerPrimaryActions", () => {
     expect(renderPendingActions(false)).not.toContain('aria-label="Stop generation"');
   });
 
-  it("uses the primary surface for Send", () => {
-    expect(renderSendButton()).toContain("bg-(--primary)");
+  it("uses the solid primary color on a stable channel even with artwork enabled", () => {
+    stageArtworkState.mode = "artwork";
+    const markup = renderSendButton();
+    expect(markup).toContain("bg-(--primary)");
+    expect(markup).not.toContain("bg-transparent");
+  });
+
+  it("renders stage artwork inside the send button when artwork identification is active", () => {
+    stageArtworkState.mode = "artwork";
+    stageArtworkState.variant = "nightly";
+
+    const markup = renderSendButton();
+
+    expect(markup).toContain("stage-nightly");
+  });
+
+  it("hides stage artwork when artwork identification is inactive", () => {
+    stageArtworkState.variant = "nightly";
+
+    const markup = renderSendButton();
+
+    expect(markup).not.toContain("stage-nightly");
   });
 
   it("renders a queue action alongside stop while running with a sendable draft", () => {
