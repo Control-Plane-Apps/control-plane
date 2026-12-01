@@ -14,6 +14,7 @@ import { useId, useMemo, useState, type ReactNode, type MouseEvent } from "react
 import { cn } from "../../lib/utils";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Button } from "../ui/button";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   applyTaskOrder,
   overrideAfterWrites,
@@ -236,12 +237,18 @@ function ProposedTaskRow(props: {
           : "flex flex-col gap-2.5 p-3",
       )}
     >
-      <span
-        className={cn("break-words text-sm leading-5", props.compact && "col-span-2 line-clamp-2")}
-        title={props.compact ? task.title : undefined}
-      >
-        {task.title}
-      </span>
+      {props.compact ? (
+        <Tooltip>
+          <TooltipTrigger
+            render={<span className="col-span-2 line-clamp-2 break-words text-sm leading-5" />}
+          >
+            {task.title}
+          </TooltipTrigger>
+          <TooltipPopup>{task.title}</TooltipPopup>
+        </Tooltip>
+      ) : (
+        <span className="break-words text-sm leading-5">{task.title}</span>
+      )}
       <div
         className={cn(
           "flex min-w-0 items-center gap-x-1.5 gap-y-1 text-[12.5px] leading-[17px] text-(--text-3)",
@@ -249,13 +256,9 @@ function ProposedTaskRow(props: {
         )}
       >
         {source ? <ProjectFavicon project={source} className="size-4 shrink-0" /> : null}
-        <span className={props.compact ? "truncate" : undefined} title={sourceLabel}>
-          {sourceLabel}
-        </span>
+        <span className={props.compact ? "truncate" : undefined}>{sourceLabel}</span>
         {homeLabel !== null ? (
-          <span className={props.compact ? "truncate" : undefined} title={homeLabel}>
-            · {homeLabel}
-          </span>
+          <span className={props.compact ? "truncate" : undefined}>· {homeLabel}</span>
         ) : null}
         {props.showWorkstream && status ? (
           <span className="inline-flex items-center gap-1">
