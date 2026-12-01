@@ -31,7 +31,10 @@ import { useNeedsYouActions } from "./useNeedsYouActions";
 export interface AssistantScreen<E> {
   readonly feed: ReadonlyArray<E>;
   readonly listHeader: ReactNode;
-  readonly renderEntryAccessory: (entry: { readonly id: string }) => ReactNode;
+  readonly renderEntryAccessory: (
+    entry: { readonly id: string },
+    renderMarkdown: (markdown: string) => ReactNode,
+  ) => ReactNode;
   readonly composerPlaceholder: string;
   readonly iosRightItems: ReadonlyArray<NativeStackHeaderItem>;
   readonly androidActions: ReadonlyArray<AndroidHeaderAction>;
@@ -113,13 +116,14 @@ export function useAssistantScreen<
   }, [assistantProjectId, environmentId, navigation]);
 
   const renderEntryAccessory = useCallback(
-    (entry: { readonly id: string }) => {
+    (entry: { readonly id: string }, renderMarkdown: (markdown: string) => ReactNode) => {
       const cards = anchoredCards.get(entry.id);
       if (cards === undefined || environmentId === null) return null;
       return (
         <AssistantAskCards
           environmentId={environmentId}
           cards={cards}
+          renderMarkdown={renderMarkdown}
           projectsById={projectsById}
         />
       );

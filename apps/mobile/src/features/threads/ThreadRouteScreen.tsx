@@ -391,9 +391,9 @@ function ThreadRouteContent(
   const renderFeedEntryAccessory = useMemo(() => {
     if (proposalAccessory === null) return assistantAccessory;
     if (assistantAccessory === undefined) return proposalAccessory;
-    return (entry: { readonly id: string }) => (
+    return (entry: { readonly id: string }, renderMarkdown: (markdown: string) => ReactNode) => (
       <>
-        {assistantAccessory(entry)}
+        {assistantAccessory(entry, renderMarkdown)}
         {proposalAccessory(entry)}
       </>
     );

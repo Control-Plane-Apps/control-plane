@@ -5,7 +5,7 @@ import type {
 } from "@t3tools/client-runtime/state/assistant-home";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, ProjectStatus } from "@t3tools/contracts";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
@@ -162,78 +162,108 @@ function AskTargetIcon(props: {
   );
 }
 
-/**
- * The asks the Assistant made in one reply: a row per coordinator it asked,
- * Answered or Waiting, then a card per answer that came back.
- */
-export function AssistantAskCards(props: {
+interface AskCardProps {
   readonly environmentId: EnvironmentId;
-  readonly cards: ReadonlyArray<AssistantAskCard>;
   readonly projectsById: ReadonlyMap<string, EnvironmentProject>;
+  readonly renderMarkdown: (markdown: string) => ReactNode;
+}
+
+function AskCard({
+  card,
+  environmentId,
+  projectsById,
+  renderMarkdown,
+}: AskCardProps & {
+  readonly card: AssistantAskCard;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const count = card.targets.length;
+  const single = count === 1 ? card.targets[0] : undefined;
+  const who = single
+    ? projectSourceLabel(projectsById.get(single.projectId) ?? single)
+    : `${count} coordinators`;
+  const status =
+    count > 0 && card.answeredCount === 0 ? "Waiting" : `${card.answeredCount} answered`;
+  return (
+    <View className="mt-2.5 rounded-xl bg-card">
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Asked ${who}: ${card.title}. ${status}`}
+        accessibilityState={{ expanded }}
+        onPress={() => setExpanded((open) => !open)}
+        className="min-h-11 justify-center px-3 py-2"
+        style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
+      >
+        <View className="flex-row items-center gap-2">
+          {single && (
+            <AskTargetIcon
+              environmentId={environmentId}
+              projectsById={projectsById}
+              target={single}
+              size={16}
+            />
+          )}
+          <Text className="min-w-0 flex-1 text-[15px]" numberOfLines={1}>
+            Asked {who}
+          </Text>
+          <Text className="text-[13px] text-foreground-muted">{status}</Text>
+          <SymbolView
+            name={expanded ? "chevron.down" : "chevron.right"}
+            size={14}
+            tintColorClassName="accent-icon-subtle"
+            type="monochrome"
+            weight="semibold"
+          />
+        </View>
+        {!expanded && (
+          <Text className="mt-1 text-base text-foreground-secondary" numberOfLines={1}>
+            {card.title}
+          </Text>
+        )}
+      </Pressable>
+      {expanded && (
+        <View className="gap-2 px-3 pb-3">
+          {renderMarkdown(card.question || card.title)}
+          {card.targets.map((target) => (
+            <View key={target.coordinatorThreadId} className="gap-1">
+              {!single && (
+                <View className="flex-row items-center gap-2">
+                  <AskTargetIcon
+                    environmentId={environmentId}
+                    projectsById={projectsById}
+                    target={target}
+                    size={14}
+                  />
+                  <Text
+                    className="min-w-0 flex-1 text-sm text-foreground-secondary"
+                    numberOfLines={1}
+                  >
+                    {projectSourceLabel(projectsById.get(target.projectId) ?? target)}
+                  </Text>
+                  {!target.answer && (
+                    <Text className="text-[13px] text-foreground-muted">Waiting</Text>
+                  )}
+                </View>
+              )}
+              {target.answer && renderMarkdown(target.answer.text)}
+            </View>
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
+export function AssistantAskCards({
+  cards,
+  ...props
+}: AskCardProps & {
+  readonly cards: ReadonlyArray<AssistantAskCard>;
 }) {
   return (
     <View className="pb-2">
-      {props.cards.map((card) => (
-        <View key={card.askId}>
-          <View className="mt-2.5 overflow-hidden rounded-xl bg-card">
-            {card.targets.map((target, index) => (
-              <View
-                key={target.coordinatorThreadId}
-                accessibilityLabel={`Asked ${projectSourceLabel(props.projectsById.get(target.projectId) ?? target)}: ${card.title}. ${
-                  target.answer !== null ? "Answered" : "Waiting"
-                }`}
-                accessible
-                className="min-h-11 flex-row items-center gap-2.5 px-3"
-              >
-                {index === 0 ? null : (
-                  <View className="absolute top-0 right-0 left-3 h-px bg-border" />
-                )}
-                <AskTargetIcon
-                  environmentId={props.environmentId}
-                  target={target}
-                  projectsById={props.projectsById}
-                  size={16}
-                />
-                <Text className="flex-1 text-[15px] text-foreground" numberOfLines={1}>
-                  {card.title}
-                </Text>
-                <Text
-                  className={
-                    target.answer !== null
-                      ? "text-[13px] text-foreground-secondary"
-                      : "text-[13px] text-foreground-muted"
-                  }
-                >
-                  {target.answer !== null ? "Answered" : "Waiting"}
-                </Text>
-              </View>
-            ))}
-          </View>
-          {card.targets.map((target) =>
-            target.answer === null ? null : (
-              <View
-                key={`answer:${target.coordinatorThreadId}`}
-                className="mt-2.5 rounded-xl bg-card px-3 py-2.5"
-              >
-                <View className="flex-row items-center gap-1.5">
-                  <AskTargetIcon
-                    environmentId={props.environmentId}
-                    target={target}
-                    projectsById={props.projectsById}
-                    size={13}
-                  />
-                  <Text className="text-base text-foreground-secondary">
-                    {projectSourceLabel(
-                      props.projectsById.get(target.projectId) ?? target,
-                      "coordinator",
-                    )}
-                  </Text>
-                </View>
-                <Text className="mt-1 text-base text-foreground">{target.answer.text}</Text>
-              </View>
-            ),
-          )}
-        </View>
+      {cards.map((card) => (
+        <AskCard key={card.askId} card={card} {...props} />
       ))}
     </View>
   );

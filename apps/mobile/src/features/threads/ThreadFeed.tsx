@@ -322,7 +322,10 @@ export interface ThreadFeedProps {
    */
   readonly listHeader?: ReactNode;
   /** Extra content drawn under an entry (the Assistant's ask cards). */
-  readonly renderEntryAccessory?: (entry: { readonly id: string }) => ReactNode;
+  readonly renderEntryAccessory?: (
+    entry: { readonly id: string },
+    renderMarkdown: (markdown: string) => ReactNode,
+  ) => ReactNode;
   /** Rendered after the last row, inside the scroll content. */
   readonly footer?: ReactElement | null;
 }
@@ -3157,6 +3160,26 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       ),
     [props.proposedPlans],
   );
+  const renderCardMarkdown = useCallback(
+    (markdown: string) => (
+      <MarkdownImageAvailableWidthContext value={Math.max(0, markdownContentWidth - 32)}>
+        <AssistantMarkdownContent
+          markdown={markdown}
+          markdownStyles={markdownStyles.assistant}
+          linkHandlers={markdownLinkHandlers}
+          renderImage={renderMarkdownImage}
+          skills={props.skills}
+        />
+      </MarkdownImageAvailableWidthContext>
+    ),
+    [
+      markdownContentWidth,
+      markdownStyles.assistant,
+      markdownLinkHandlers,
+      renderMarkdownImage,
+      props.skills,
+    ],
+  );
   const renderResults = useCallback(
     (anchor: string | null) =>
       resultsByAnchor.get(anchor)?.map((result) =>
@@ -3177,15 +3200,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             environmentId={props.environmentId}
             threadId={props.threadId}
           >
-            <MarkdownImageAvailableWidthContext value={Math.max(0, markdownContentWidth - 32)}>
-              <AssistantMarkdownContent
-                markdown={result.plan.planMarkdown}
-                markdownStyles={markdownStyles.assistant}
-                linkHandlers={markdownLinkHandlers}
-                renderImage={renderMarkdownImage}
-                skills={props.skills}
-              />
-            </MarkdownImageAvailableWidthContext>
+            {renderCardMarkdown(result.plan.planMarkdown)}
           </PlanCard>
         ),
       ),
@@ -3196,11 +3211,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       props.threadId,
       props.planActionsDisabled,
       props.planSettings,
-      props.skills,
-      markdownContentWidth,
-      markdownStyles.assistant,
-      markdownLinkHandlers,
-      renderMarkdownImage,
+      renderCardMarkdown,
     ],
   );
 
@@ -3250,7 +3261,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             assistantTimeline: props.assistantTimeline ?? null,
           })}
           {renderResults(info.item.id)}
-          {props.renderEntryAccessory?.(info.item) ?? null}
+          {props.renderEntryAccessory?.(info.item, renderCardMarkdown) ?? null}
           {props.worktreeSetup && info.index === setupAnchorIndex ? (
             <WorktreeSetupCard key={props.threadId} {...props.worktreeSetup} />
           ) : props.setupWorkingStartedAt && info.index === setupAnchorIndex ? (
@@ -3298,6 +3309,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       props.skills,
       props.assistantTimeline,
       props.renderEntryAccessory,
+      renderCardMarkdown,
       renderResults,
       renderMarkdownImage,
       renderViewedImage,
