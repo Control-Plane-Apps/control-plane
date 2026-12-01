@@ -14,7 +14,7 @@ import * as Schema from "effect/Schema";
 import { Command, Flag } from "effect/unstable/cli";
 import sharp from "sharp";
 
-import { BRAND_ASSET_PATHS, resolveWebIconOverrides } from "./lib/brand-assets.ts";
+import { BRAND_ASSET_PATHS, resolveWebIconOverrides } from "./lib/release-brand-assets.ts";
 import { encodePngIco, WINDOWS_ICON_SIZES } from "./lib/icon-export.ts";
 
 const MASTER_SIZE = 1024;

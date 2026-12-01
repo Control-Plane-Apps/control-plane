@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { BRAND_ASSET_PATHS, resolveWebIconOverrides } from "./brand-assets.ts";
+import { BRAND_ASSET_PATHS, resolveWebIconOverrides } from "./release-brand-assets.ts";
 
 describe("brand-assets", () => {
   it("maps production web assets into the server package", () => {

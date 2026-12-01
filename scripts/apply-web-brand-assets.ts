@@ -7,7 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import { Argument, Command } from "effect/unstable/cli";
-import { resolveWebIconOverrides } from "./lib/brand-assets.ts";
+import { resolveWebIconOverrides } from "./lib/release-brand-assets.ts";
 
 export const applyWebBrandAssets = Effect.fn("applyWebBrandAssets")(function* (
   targetDirectory: string,

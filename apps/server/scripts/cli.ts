@@ -9,7 +9,7 @@ import * as Path from "effect/Path";
 import { Command, Flag } from "effect/unstable/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 
-import { resolveWebIconOverrides } from "../../../scripts/lib/brand-assets.ts";
+import { resolveWebIconOverrides } from "../../../scripts/lib/release-brand-assets.ts";
 import { findEsmImportsOfExternalPackages } from "../../../scripts/lib/cli-executable-imports.ts";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {

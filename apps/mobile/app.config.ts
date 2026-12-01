@@ -1,5 +1,6 @@
 import type { ExpoConfig } from "expo/config";
 
+// The installed iOS runtime fingerprints this config dependency.
 import { BRAND_ASSET_PATHS } from "../../scripts/lib/brand-assets.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 
