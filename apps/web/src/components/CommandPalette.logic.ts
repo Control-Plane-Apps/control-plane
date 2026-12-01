@@ -413,18 +413,21 @@ export function filterCommandPaletteGroups(input: {
   const searchQuery = isActionsFilter ? input.query.slice(1) : input.query;
   const normalizedQuery = normalizeSearchText(searchQuery);
 
-  if (normalizedQuery.length === 0) {
-    if (isActionsFilter) {
-      return input.activeGroups.filter((group) => group.value === "actions");
-    }
-    return [...input.activeGroups];
-  }
-  const queryTokens = normalizedQuery.split(" ");
-
   let baseGroups = [...input.activeGroups];
   if (isActionsFilter) {
-    baseGroups = baseGroups.filter((group) => group.value === "actions");
-  } else if (!input.isInSubmenu) {
+    // Navigation includes both commands and project records. The > prefix
+    // keeps only commands even when they now appear outside the Actions group.
+    baseGroups = baseGroups.flatMap((group) => {
+      const items =
+        group.value === "actions"
+          ? group.items
+          : group.items.filter((item) => item.value.startsWith("action:"));
+      return items.length ? [{ ...group, items }] : [];
+    });
+  }
+  if (!normalizedQuery) return baseGroups;
+  const queryTokens = normalizedQuery.split(" ");
+  if (!input.isInSubmenu && !isActionsFilter) {
     baseGroups = baseGroups.filter((group) => group.value !== "recent-threads");
   }
 
@@ -560,12 +563,30 @@ export function buildRootGroups(input: {
   recentThreadItems: ReadonlyArray<CommandPaletteActionItem>;
 }): CommandPaletteGroup[] {
   const groups: CommandPaletteGroup[] = [];
-  if (input.projectItems && input.projectItems.length > 0) {
-    groups.push({ value: "assistants", label: "Projects", items: input.projectItems });
-  }
-  if (input.actionItems.length > 0) {
-    groups.push({ value: "actions", label: "Actions", items: input.actionItems });
-  }
+  const navigation = input.actionItems.filter(
+    (item) => item.value === "action:open-assistant" || item.value === "action:open-tasks",
+  );
+  const panels = input.actionItems.filter((item) => item.value.startsWith("action:panel:"));
+  const app = [
+    "action:sidebar",
+    "action:pull-requests",
+    "action:usage",
+    "action:settled-threads",
+    "action:settings",
+  ].flatMap((value) => input.actionItems.filter((item) => item.value === value));
+  const destinations = [
+    ...navigation,
+    ...(input.projectItems ?? []).filter((item) => item.value !== "action:new-project"),
+  ];
+  const grouped = new Set([...navigation, ...panels, ...app]);
+  const actions = [
+    ...(input.projectItems ?? []).filter((item) => item.value === "action:new-project"),
+    ...input.actionItems.filter((item) => !grouped.has(item)),
+  ];
+  if (destinations.length) groups.push({ value: "go-to", label: "Go to", items: destinations });
+  if (panels.length) groups.push({ value: "panels", label: "Panels", items: panels });
+  if (app.length) groups.push({ value: "app", label: "App", items: app });
+  if (actions.length) groups.push({ value: "actions", label: "Actions", items: actions });
   if (input.recentThreadItems.length > 0) {
     groups.push({
       value: "recent-threads",
@@ -579,7 +600,7 @@ export function buildRootGroups(input: {
 export function getCommandPaletteInputPlaceholder(mode: CommandPaletteMode): string {
   switch (mode) {
     case "root":
-      return "Search threads, projects and commands...";
+      return "Search or jump to…";
     case "root-browse":
       return "Enter workspace path (e.g. ~/projects/my-app)";
     case "submenu":

@@ -850,7 +850,7 @@ describe("buildRootGroups", () => {
       run: async () => undefined,
     }) satisfies CommandPaletteActionItem;
 
-  it("leads with the Projects group, which a search keeps filtering", () => {
+  it("leads with the Go to group, which a search keeps filtering", () => {
     const projectItems = [
       item("assistant:env:personal", "Personal"),
       item("action:new-project", "New Project…"),
@@ -860,7 +860,12 @@ describe("buildRootGroups", () => {
       actionItems: [item("action:settings", "Open settings")],
       recentThreadItems: [item("thread:1", "Fix hero")],
     });
-    expect(groups.map((group) => group.label)).toEqual(["Projects", "Actions", "Recent Threads"]);
+    expect(groups.map((group) => group.label)).toEqual([
+      "Go to",
+      "App",
+      "Actions",
+      "Recent Threads",
+    ]);
 
     const filtered = filterCommandPaletteGroups({
       activeGroups: groups,
@@ -869,17 +874,15 @@ describe("buildRootGroups", () => {
       projectSearchItems: [],
       threadSearchItems: [],
     });
-    expect(filtered).toEqual([
-      { value: "assistants", label: "Projects", items: [projectItems[0]] },
-    ]);
+    expect(filtered).toEqual([{ value: "go-to", label: "Go to", items: [projectItems[0]] }]);
   });
 
-  it("omits the Projects group when there is nothing to list", () => {
+  it("omits Go to when there are no destinations", () => {
     const groups = buildRootGroups({
       projectItems: [],
       actionItems: [item("action:settings", "Open settings")],
       recentThreadItems: [],
     });
-    expect(groups.map((group) => group.value)).toEqual(["actions"]);
+    expect(groups.map((group) => group.value)).toEqual(["app"]);
   });
 });

@@ -423,6 +423,7 @@ import { MessagesTimeline } from "./chat/MessagesTimeline";
 import type { AssistantCitationRequest } from "./chat/AssistantCitationSource";
 import { resolveTimelineIsAtEnd, worktreeSetupAgentStarted } from "./chat/MessagesTimeline.logic";
 import { resolveComposerTimelineInset, resolveScrollToEndClearance } from "./composerFooterLayout";
+import { useWorkbenchCommandStore } from "../workbenchCommandStore";
 import { ChatHeader } from "./chat/ChatHeader";
 import { PanelLayoutControls, RightPanelMaximizeControl } from "./chat/PanelLayoutControls";
 import { expandedImageKey, type ExpandedImagePreview } from "./chat/ExpandedImagePreview";
@@ -9990,6 +9991,28 @@ export default function ChatView(props: ChatViewProps) {
   ]);
 
   // Empty state: no active thread
+  useEffect(() => {
+    if (!activeThread || !activeProject) return;
+    useWorkbenchCommandStore.setState({
+      panels: {
+        browser: isPreviewSupportedInRuntime() ? togglePreviewPanel : undefined,
+        terminal: toggleTerminalVisibility,
+        diff: isServerThread && isGitRepo ? onToggleDiff : undefined,
+        toggle: toggleRightPanel,
+      },
+    });
+    return () => useWorkbenchCommandStore.setState({ panels: null });
+  }, [
+    activeProject,
+    activeThread,
+    isGitRepo,
+    isServerThread,
+    onToggleDiff,
+    togglePreviewPanel,
+    toggleRightPanel,
+    toggleTerminalVisibility,
+  ]);
+
   if (!activeThread) {
     return <NoActiveThreadState />;
   }
@@ -10229,7 +10252,7 @@ export default function ChatView(props: ChatViewProps) {
   return (
     <div
       className={cn(
-        "relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background",
+        "workbench-panes relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background",
         // The Assistant's two-line title gets a taller bar. The panel toggles and
         // the right panel's header read the same variable, so they stay aligned.
         globalAssistantChrome && "[--workspace-topbar-height:60px]",
@@ -10271,7 +10294,7 @@ export default function ChatView(props: ChatViewProps) {
           data-chat-header
           electron={isElectron}
           reserveNativeControls={reserveTitleBarControlInset && !inlineRightPanelOwnsTitleBar}
-          className="relative border-b border-border bg-background"
+          className="relative bg-background"
         >
           {isElectron && rightPanelControlsAtRoot ? (
             <span

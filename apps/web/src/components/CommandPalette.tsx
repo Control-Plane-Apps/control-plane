@@ -45,6 +45,11 @@ import { useLocation, useNavigate, useParams } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import {
   ArrowLeftIcon,
+  Globe2Icon,
+  TerminalIcon,
+  FileDiffIcon,
+  PanelLeftIcon,
+  PanelRightIcon,
   ChartNoAxesColumnIcon,
   CircleCheckIcon,
   ListPlusIcon,
@@ -109,6 +114,7 @@ import {
   isUnsupportedWindowsProjectPath,
   resolveProjectPathForDispatch,
 } from "../lib/projectPaths";
+import { useWorkbenchCommandStore } from "../workbenchCommandStore";
 import { onOpenCommandPalette } from "../commandPaletteBus";
 import { useSidebarSettledViewStore } from "../sidebarSettledViewStore";
 import { isPreviewFocused } from "../lib/previewFocus";
@@ -1650,7 +1656,44 @@ function OpenCommandPaletteDialog(props: {
     pushPaletteView,
   ]);
 
+  const { panels, sidebar } = useWorkbenchCommandStore();
   const actionItems: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> = [];
+
+  if (panels) {
+    for (const [title, shortcutCommand, Icon, toggle] of [
+      ["Browser", "preview.toggle", Globe2Icon, panels.browser],
+      ["Terminal", "terminal.toggle", TerminalIcon, panels.terminal],
+      ["Diff", "diff.toggle", FileDiffIcon, panels.diff],
+      ["Toggle right panel", "rightPanel.toggle", PanelRightIcon, panels.toggle],
+    ] as const) {
+      actionItems.push({
+        kind: "action",
+        value: `action:panel:${shortcutCommand}`,
+        searchTerms: [title, "panel"],
+        title,
+        shortcutCommand,
+        icon: <Icon className={ITEM_ICON_CLASS} />,
+        disabled: !toggle,
+        run: async () => {
+          toggle?.();
+        },
+      });
+    }
+  }
+
+  if (sidebar) {
+    actionItems.push({
+      kind: "action",
+      value: "action:sidebar",
+      title: sidebar.open ? "Hide sidebar" : "Show sidebar",
+      searchTerms: ["sidebar", "toggle sidebar"],
+      shortcutCommand: "sidebar.toggle",
+      icon: <PanelLeftIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        sidebar.toggle();
+      },
+    });
+  }
 
   for (const [direction, command, title] of [
     [1, "composer.nextFavoriteModel", "Next favorite model"],
@@ -1874,7 +1917,7 @@ function OpenCommandPaletteDialog(props: {
       kind: "action",
       value: "action:pull-requests",
       searchTerms: ["pull requests", "prs", "pr", "github", "review", "merge", "branch"],
-      title: "Open pull requests",
+      title: "Pull requests",
       icon: <PullRequestGlyph.pullRequest className={ITEM_ICON_CLASS} />,
       shortcutCommand: "pullRequests.toggle",
       run: async () => {
@@ -1911,7 +1954,7 @@ function OpenCommandPaletteDialog(props: {
     kind: "action",
     value: "action:usage",
     searchTerms: ["usage", "use", "tokens", "cost", "spend", "limits", "stats", "analytics"],
-    title: "Open usage",
+    title: "Usage",
     icon: <ChartNoAxesColumnIcon className={ITEM_ICON_CLASS} />,
     shortcutCommand: "usage.toggle",
     run: async () => {
@@ -1923,7 +1966,7 @@ function OpenCommandPaletteDialog(props: {
     kind: "action",
     value: "action:open-assistant",
     searchTerms: ["assistant", "open assistant", "chat", "status"],
-    title: "Open Assistant",
+    title: "Assistant",
     icon: <AssistantMark className={ITEM_ICON_CLASS} />,
     shortcutCommand: "assistant.open",
     run: async () => {
@@ -1935,7 +1978,7 @@ function OpenCommandPaletteDialog(props: {
     kind: "action",
     value: "action:open-tasks",
     searchTerms: ["tasks", "open tasks", "todo", "plan", "today"],
-    title: "Open Tasks",
+    title: "Tasks",
     icon: <ListTodoIcon className={ITEM_ICON_CLASS} />,
     shortcutCommand: "tasks.open",
     run: async () => {
@@ -1959,7 +2002,7 @@ function OpenCommandPaletteDialog(props: {
     kind: "action",
     value: "action:settled-threads",
     searchTerms: ["settled", "archive", "done", "completed", "closed"],
-    title: "Toggle settled threads",
+    title: "Settled threads",
     icon: <CircleCheckIcon className={ITEM_ICON_CLASS} />,
     shortcutCommand: "settled.toggle",
     run: async () => {
@@ -1975,7 +2018,7 @@ function OpenCommandPaletteDialog(props: {
     kind: "action",
     value: "action:settings",
     searchTerms: ["settings", "preferences", "configuration", "keybindings"],
-    title: "Open settings",
+    title: "Settings",
     icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
       await navigate({ to: "/settings" });
@@ -3024,7 +3067,19 @@ function OpenCommandPaletteDialog(props: {
       autoHighlight={isBrowsing || isRemoteProjectCloneFlow ? false : "always"}
       footerActionLabel={footerActionLabel}
       footerTrailing={footerTrailing}
-      inputAccessory={inputAccessory}
+      inputAccessory={
+        inputAccessory ??
+        (paletteMode === "root" ? (
+          <button
+            type="button"
+            aria-label="Close command palette"
+            onClick={() => setOpen(false)}
+            className="absolute right-[18px] top-1/2 -translate-y-1/2 rounded px-1 text-[11.5px] text-(--text-3) hover:bg-(--hover)"
+          >
+            esc
+          </button>
+        ) : undefined)
+      }
       inputProps={{
         // The submit button is absolutely positioned over the field, so the
         // inner input must reserve enough room for the full action label.
@@ -3064,7 +3119,8 @@ function OpenCommandPaletteDialog(props: {
         setHighlightedItemValue(typeof value === "string" ? value : null);
       }}
       onValueChange={handleQueryChange}
-      panelClassName="max-h-[min(28rem,70vh)]"
+      panelClassName="max-h-[min(38rem,68dvh)]"
+      hideFooter={paletteMode === "root"}
       showBackHint={isSubmenu}
       value={query}
     >

@@ -32,19 +32,19 @@ export function SidebarTasksSection(props: {
   const active = pathname.startsWith("/tasks/");
 
   return (
-    <li className="relative mb-1.5 list-none" data-testid="sidebar-section-tasks">
+    <li className="relative list-none" data-testid="sidebar-section-tasks">
       <Link
         to="/tasks/$view"
         params={{ view: "today" }}
         aria-current={active ? "page" : undefined}
         className={cn(
-          "flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[length:1em] leading-tight text-sidebar-foreground outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
+          "flex h-8 w-full items-center gap-2.5 rounded-[var(--r-row)] pl-2.5 pr-2 text-left workbench-sidebar-row-type leading-tight text-sidebar-foreground outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
           active ? "bg-sidebar-row-active" : "hover:bg-sidebar-row-hover",
           dropping && "ring-1 ring-primary ring-dashed",
         )}
         data-task-drop-today=""
       >
-        <ListTodoIcon aria-hidden className="size-4 text-sidebar-muted-foreground" />
+        <ListTodoIcon aria-hidden className="mx-[1.5px] size-[17px] text-[var(--text-2)]" />
         <span className="min-w-0 flex-1 truncate font-medium">Tasks</span>
         {unavailableLabel !== null ? (
           <WifiOffIcon
@@ -57,7 +57,7 @@ export function SidebarTasksSection(props: {
         ) : null}
         {count > 0 ? (
           <span
-            className="text-sidebar-muted-foreground text-xs tabular-nums"
+            className="inline-flex h-5 min-w-5 items-center justify-center px-1.5 text-xs font-semibold text-[var(--text-3)] tabular-nums"
             aria-label={`${count} open today`}
           >
             {count}

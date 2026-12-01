@@ -23,7 +23,7 @@ const PREVIEW_PANEL_MIN_WIDTH = 360;
  * sibling column's space.
  */
 const PREVIEW_PANEL_MAX_WIDTH_FRACTION = 0.7;
-const PREVIEW_PANEL_DEFAULT_WIDTH = 540;
+const PREVIEW_PANEL_DEFAULT_WIDTH = 372;
 /**
  * Width reserved for the sibling column (chat, pull-request list) sharing the
  * panel's flex row. The viewport fraction alone is not enough: the app
@@ -141,6 +141,7 @@ export function PreviewPanelShell(props: {
           : undefined
       }
       data-preview-panel-mode={props.mode}
+      data-preview-panel-open={open}
       data-preview-panel-maximized={maximized ? "true" : "false"}
     >
       {isInline && !maximized ? <RightPanelResizeHandle handlers={handlers} /> : null}

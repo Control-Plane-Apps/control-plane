@@ -29,20 +29,20 @@ export function SidebarAssistantRow({
         machine.state !== "online" && !state.liveEnvironmentIds.has(machine.environmentId),
     );
   return (
-    <li className="relative mb-1.5 list-none" data-testid="sidebar-global-assistant">
+    <li className="relative list-none" data-testid="sidebar-global-assistant">
       <button
         type="button"
         aria-current={isActive ? "page" : undefined}
         aria-busy={opening}
         className={cn(
-          "flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[length:1em] leading-tight text-sidebar-foreground outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
+          "flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-row)] pl-2.5 pr-2 text-left workbench-sidebar-row-type leading-tight text-sidebar-foreground outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
           isActive ? "bg-sidebar-row-active" : "hover:bg-sidebar-row-hover",
         )}
         onClick={() => void open()}
       >
         <AssistantMark className="size-5" />
         <span className="min-w-0 flex-1 truncate font-medium">Assistant</span>
-        {incomplete ? (
+        {incomplete && needsYou === 0 ? (
           <span
             role="img"
             aria-label="Question list may be stale or incomplete"
@@ -54,8 +54,14 @@ export function SidebarAssistantRow({
         ) : null}
         {needsYou > 0 ? (
           <span
-            className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-sm bg-attention/12 px-1 text-[11px] font-medium text-attention-foreground tabular-nums"
-            aria-label={`${needsYou} ${needsYou === 1 ? "question needs" : "questions need"} you`}
+            data-testid={incomplete ? "assistant-needs-you-stale" : undefined}
+            className={cn(
+              "inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1.5 text-[11.5px] font-semibold tabular-nums",
+              incomplete
+                ? "bg-warning/15 text-warning-foreground"
+                : "bg-primary text-primary-foreground",
+            )}
+            aria-label={`${needsYou} ${needsYou === 1 ? "question needs" : "questions need"} you${incomplete ? ". Question list may be stale or incomplete" : ""}`}
           >
             {needsYou}
           </span>
