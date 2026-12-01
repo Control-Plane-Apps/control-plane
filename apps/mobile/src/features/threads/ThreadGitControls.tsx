@@ -418,6 +418,7 @@ export function useThreadGitRightHeaderItems(
         accessibilityLabel: "More",
         icon: { name: "ellipsis", type: "sfSymbol" },
         identifier: "thread-right-more",
+        sharesBackground: projectItems === null,
         label: "",
         menu: {
           items: [
