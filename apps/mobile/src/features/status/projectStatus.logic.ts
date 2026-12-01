@@ -243,6 +243,17 @@ export function describeLiveAgent(
 }
 
 export const ASK_FOR_UPDATE_PROMPT = "Any update?";
+const HOLD_RECOMMENDATION = "Decline this recommendation.";
+
+export function holdReplyText(
+  status: Pick<ProjectStatus, "id" | "title">,
+  decision: Pick<ProjectStatusDecision, "openedAt">,
+): string {
+  return statusReplyText(status.title, HOLD_RECOMMENDATION, {
+    statusId: status.id,
+    openedAt: decision.openedAt,
+  });
+}
 
 // Shared with the server, which sends the same answer from an iPhone notification.
 export { recommendationReplyText } from "@t3tools/contracts";
@@ -260,7 +271,8 @@ export function recommendationKeyOfText(text: string): string | null {
     reply === null ||
     reply.statusId === undefined ||
     reply.revision === undefined ||
-    !reply.body.startsWith(STATUS_RECOMMENDATION_BODY_PREFIX)
+    (!reply.body.startsWith(STATUS_RECOMMENDATION_BODY_PREFIX) &&
+      reply.body !== HOLD_RECOMMENDATION)
   ) {
     return null;
   }
