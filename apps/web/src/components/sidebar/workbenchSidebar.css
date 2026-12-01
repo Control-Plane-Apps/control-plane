@@ -8,6 +8,14 @@
   font-size: calc(var(--fs-row) + var(--sidebar-font-adjustment, 0px));
 }
 
+.workbench-sidebar-row-count {
+  font-size: inherit;
+  font-weight: 500;
+  line-height: inherit;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+
 .workbench-sidebar-thread-type {
   font-size: calc(var(--fs-thread) + var(--sidebar-font-adjustment, 0px));
 }

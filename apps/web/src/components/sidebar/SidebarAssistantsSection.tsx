@@ -407,7 +407,7 @@ function SidebarAssistantRow(props: {
           </span>
         ) : null}
         {running > 0 || (status && status !== "ready") ? (
-          <span className="inline-flex h-5 shrink-0 items-center gap-2 text-xs leading-none text-muted-foreground tabular-nums">
+          <span className="workbench-sidebar-row-count inline-flex h-5 shrink-0 items-center gap-2">
             {running > 0 ? <span>{running} running</span> : null}
             {status && status !== "ready" ? <AssistantStatusDot status={status} /> : null}
           </span>
