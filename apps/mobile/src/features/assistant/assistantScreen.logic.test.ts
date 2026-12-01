@@ -1,5 +1,5 @@
 import type { AssistantAskCard } from "@t3tools/client-runtime/state/assistant-home";
-import { EnvironmentId, parseStatusReply, statusDecisionButtonReplyText } from "@t3tools/contracts";
+import { EnvironmentId, statusDecisionButtonReplyText } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -9,7 +9,6 @@ import {
   needsYouKey,
   isAssistantPending,
   pickAssistantEnvironment,
-  statusReplyDraft,
   withoutAnsweredMessages,
   withoutAskActivities,
 } from "./assistantScreen.logic";
@@ -41,11 +40,6 @@ describe("Needs You reply text", () => {
       );
     },
   );
-
-  it("starts a Reply draft with the same header and no body", () => {
-    const draft = statusReplyDraft(status, decision);
-    expect(parseStatusReply(draft)).toMatchObject({ statusId: "payments-retry", body: "" });
-  });
 
   it("keys one version of one question", () => {
     expect(needsYouKey(status, decision)).toBe(`payments-retry@${Date.parse(decision.openedAt)}`);

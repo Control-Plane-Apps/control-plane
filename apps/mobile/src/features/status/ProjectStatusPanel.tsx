@@ -69,7 +69,7 @@ export function useMinuteNow(): number {
 
 export interface ProjectStatusPanelProps {
   readonly project: EnvironmentProject;
-  /** Puts a "Re: <title>" chip on the coordinator composer, then shows it. */
+  /** Opens the coordinator composer with this workstream as the reply context. */
   readonly onReply: (tag: StatusReplyTag, draft?: string) => void;
   readonly onOpenThread: (threadId: ThreadId) => void;
   readonly contentInsetAdjustmentBehavior?: ScrollViewProps["contentInsetAdjustmentBehavior"];

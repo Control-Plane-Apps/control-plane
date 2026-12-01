@@ -17,11 +17,11 @@ import { scopedThreadKey } from "../../lib/scopedEntities";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useThreadShells } from "../../state/entities";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
-import { getComposerDraftSnapshot, setComposerDraftText } from "../../state/use-composer-drafts";
+import { setStatusReplyTag } from "../status/statusReplyStore";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
 import { needsYouAnswerRoute } from "./needsYouAnswerRoute";
-import { statusReplyDraft } from "./assistantScreen.logic";
+import { statusReplyTagFor } from "../status/projectStatus.logic";
 
 // Fork-owned. What a Needs-you card does: answer with the recommendation (a
 // message to that Project's coordinator, as the web's Status panel sends),
@@ -55,7 +55,7 @@ export function useOpenThread(): (environmentId: EnvironmentId, threadId: Thread
 }
 
 export interface NeedsYouActions {
-  readonly answer: (item: NeedsYouItem, label: string) => void;
+  readonly answer: (item: NeedsYouItem, label: string) => Promise<boolean>;
   readonly reply: (item: NeedsYouItem) => void;
   readonly open: (item: NeedsYouItem) => void;
 }
@@ -69,13 +69,13 @@ export function useNeedsYouActions(): NeedsYouActions {
   });
 
   const answer = useCallback(
-    (item: NeedsYouItem, label: string) => {
+    async (item: NeedsYouItem, label: string) => {
       const coordinatorThreadId = item.coordinatorThreadId;
       const route = needsYouAnswerRoute(item, label);
-      if (route === null) return;
+      if (route === null) return false;
       const key = sentNeedsYouKey(item);
       const sent = appAtomRegistry.get(sentNeedsYouKeysAtom);
-      if (sent.has(key)) return;
+      if (sent.has(key)) return false;
       const coordinator =
         threads.find(
           (thread) =>
@@ -84,32 +84,35 @@ export function useNeedsYouActions(): NeedsYouActions {
         ) ?? null;
       const metadata = makeQueuedMessageMetadata();
       appAtomRegistry.set(sentNeedsYouKeysAtom, new Set([...sent, key]));
-      const delivery =
-        route.kind === "direct"
-          ? enqueueThreadOutboxMessage({
-              environmentId: item.project.environmentId,
-              threadId: coordinatorThreadId,
-              messageId: MessageId.make(metadata.messageId),
-              commandId: CommandId.make(metadata.commandId),
-              text: route.text,
-              attachments: [],
-              ...(coordinator !== null
-                ? {
-                    modelSelection: coordinator.modelSelection,
-                    runtimeMode: coordinator.runtimeMode,
-                    interactionMode: coordinator.interactionMode,
-                  }
-                : {}),
-              createdAt: metadata.createdAt,
-            })
-          : sendRemote(route.request).then((result) => {
-              if (result._tag !== "Success") {
-                if (isAtomCommandInterrupted(result))
-                  throw new Error("The answer was interrupted.");
-                throw squashAtomCommandFailure(result);
-              }
-            });
-      delivery.catch((error: unknown) => {
+      try {
+        const delivery =
+          route.kind === "direct"
+            ? enqueueThreadOutboxMessage({
+                environmentId: item.project.environmentId,
+                threadId: coordinatorThreadId,
+                messageId: MessageId.make(metadata.messageId),
+                commandId: CommandId.make(metadata.commandId),
+                text: route.text,
+                attachments: [],
+                ...(coordinator !== null
+                  ? {
+                      modelSelection: coordinator.modelSelection,
+                      runtimeMode: coordinator.runtimeMode,
+                      interactionMode: coordinator.interactionMode,
+                    }
+                  : {}),
+                createdAt: metadata.createdAt,
+              })
+            : sendRemote(route.request).then((result) => {
+                if (result._tag !== "Success") {
+                  if (isAtomCommandInterrupted(result))
+                    throw new Error("The answer was interrupted.");
+                  throw squashAtomCommandFailure(result);
+                }
+              });
+        await delivery;
+        return true;
+      } catch (error) {
         const current = appAtomRegistry.get(sentNeedsYouKeysAtom);
         appAtomRegistry.set(
           sentNeedsYouKeysAtom,
@@ -119,7 +122,8 @@ export function useNeedsYouActions(): NeedsYouActions {
           "Could not send the answer",
           error instanceof Error ? error.message : "An error occurred.",
         );
-      });
+        return false;
+      }
     },
     [sendRemote, threads],
   );
@@ -129,10 +133,7 @@ export function useNeedsYouActions(): NeedsYouActions {
       const coordinatorThreadId = item.coordinatorThreadId;
       if (!item.direct) return;
       const draftKey = scopedThreadKey(item.project.environmentId, coordinatorThreadId);
-      // Never overwrite words the user already typed there.
-      if (getComposerDraftSnapshot(draftKey).text.trim().length === 0) {
-        setComposerDraftText(draftKey, statusReplyDraft(item.status, item.status.decision));
-      }
+      setStatusReplyTag(draftKey, statusReplyTagFor(item.status, true));
       openThread(item.project.environmentId, coordinatorThreadId);
     },
     [openThread],

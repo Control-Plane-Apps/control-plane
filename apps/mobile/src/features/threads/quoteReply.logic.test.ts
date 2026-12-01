@@ -16,8 +16,6 @@ import {
   quoteReplyDisplayLabelFromLabel,
   quoteReplyLabelsFor,
   wholeMessageQuote,
-  withoutQuoteReply,
-  withQuoteReply,
   type QuoteReplyDraft,
 } from "./quoteReply.logic";
 
@@ -250,20 +248,5 @@ describe("findFeedMessage", () => {
     ];
     expect(findFeedMessage(feed, "m1")).toEqual({ id: "m1", turnId: null });
     expect(findFeedMessage(feed, "nope")).toBeNull();
-  });
-});
-
-describe("quote drafts", () => {
-  it("sets and clears per thread without touching others", () => {
-    const other = { ...QUOTE, messageId: "msg-2" };
-    const set = withQuoteReply(withQuoteReply({}, "env:t1", QUOTE), "env:t2", other);
-    expect(set).toEqual({ "env:t1": QUOTE, "env:t2": other });
-    const cleared = withoutQuoteReply(set, "env:t1");
-    expect(cleared).toEqual({ "env:t2": other });
-  });
-
-  it("returns the same record when clearing a thread without a quote", () => {
-    const drafts = { "env:t1": QUOTE };
-    expect(withoutQuoteReply(drafts, "env:none")).toBe(drafts);
   });
 });

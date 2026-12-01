@@ -1,6 +1,10 @@
-import { parseQuoteReply, PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts";
+import {
+  parseStatusReply,
+  parseQuoteReply,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+} from "@t3tools/contracts";
 import { quoteReplyDisplayLabelFromLabel } from "../features/threads/quoteReply.logic";
-import { setQuoteReply } from "../features/threads/quoteReplyStore";
+import { setQuoteReply, setStatusReplyTag } from "../features/threads/replyContextStore";
 import { scopedThreadKey } from "../lib/scopedEntities";
 import { appAtomRegistry } from "./atom-registry";
 import {
@@ -49,14 +53,14 @@ export async function editPendingThreadMessage(message: QueuedThreadMessage): Pr
     if (attachmentIds.size > PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
       throw new Error("Remove attachments from the composer before editing this message.");
     }
-    // A quote-reply goes back on the composer chip, not into the text as a
-    // raw "> Replying to" header (a Status header still wraps it; left as is).
-    const quote = parseQuoteReply(message.text);
+    const parsed = parseStatusReply(message.text);
+    const revisionDate = parsed?.revision === undefined ? null : new Date(parsed.revision);
+    // Keep malformed legacy headers editable as ordinary text.
+    const status = revisionDate && !Number.isFinite(revisionDate.getTime()) ? null : parsed;
+    const quote = parseQuoteReply(status?.body ?? message.text);
+    const body = quote?.body ?? status?.body ?? message.text;
     try {
-      await mergeComposerDraftContent(
-        draftKey,
-        quote === null ? message : { ...message, text: quote.body },
-      );
+      await mergeComposerDraftContent(draftKey, { ...message, text: body });
     } finally {
       rollback = { snapshot, merged: getComposerDraftSnapshot(draftKey) };
     }
@@ -69,7 +73,13 @@ export async function editPendingThreadMessage(message: QueuedThreadMessage): Pr
     await flushComposerDrafts();
     if (!(await removeThreadOutboxMessage(message, revision))) return false;
     rollback = null;
-    if (quote !== null) {
+    if (status !== null) {
+      setStatusReplyTag(draftKey, {
+        title: status.title,
+        ...(status.statusId ? { statusId: status.statusId } : {}),
+        ...(revisionDate ? { openedAt: revisionDate.toISOString() } : {}),
+      });
+    } else if (quote !== null) {
       setQuoteReply(draftKey, {
         messageId: quote.messageId,
         label: quote.label,

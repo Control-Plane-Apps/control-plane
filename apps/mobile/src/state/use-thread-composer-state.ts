@@ -70,9 +70,9 @@ import { useThreadSelection } from "../state/use-thread-selection";
 import { enqueueThreadOutboxMessage } from "./thread-outbox";
 import { dispatchingQueuedMessageIdAtom, useThreadOutboxMessages } from "./use-thread-outbox";
 import { threadEnvironment } from "./threads";
-import { clearStatusReplyTag, readStatusReplyTag } from "../features/status/statusReplyStore";
+
 import { composeReplyText } from "../features/threads/quoteReply.logic";
-import { clearQuoteReply, readQuoteReply } from "../features/threads/quoteReplyStore";
+import { clearReplyContext, readReplyContext } from "../features/threads/replyContextStore";
 import { useAtomCommand } from "./use-atom-command";
 import {
   composerAttachmentUploadBlockReason,
@@ -439,12 +439,9 @@ export function useThreadComposerState() {
     // the tap frame instead of after file I/O. If the write fails the message
     // is rolled out of the queue and the content is merged back into the
     // draft, preserving anything typed since.
-    // A Status "Re:" chip names the workstream (and question version) this
-    // message answers; the coordinator reads it from the header.
-    const replyTag = readStatusReplyTag(threadKey);
-    // A quote-reply chip wraps the text in a "> Replying to ..." header; the
-    // Status header, when both are set, goes outside it.
-    const quote = readQuoteReply(threadKey);
+    const reply = readReplyContext(threadKey);
+    const replyTag = reply?.kind === "status" ? reply.tag : null;
+    const quote = reply?.kind === "quote" ? reply.quote : null;
     const enqueuePromise = enqueueThreadOutboxMessage({
       environmentId: selectedThreadShell.environmentId,
       threadId: selectedThreadShell.id,
@@ -464,11 +461,7 @@ export function useThreadComposerState() {
     clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
     enqueuePromise.then(
       () => {
-        if (replyTag !== null) clearStatusReplyTag(threadKey);
-        // Only the quote this send carried: a reply started while the write was
-        // in flight stays. On failure the quote is never cleared, so it is
-        // still there when the text is merged back into the draft.
-        if (quote !== null && readQuoteReply(threadKey) === quote) clearQuoteReply(threadKey);
+        if (reply && readReplyContext(threadKey) === reply) clearReplyContext(threadKey);
         // The queued message owns the files now; the sweep sees that and
         // spares them. Deferred to here so a failed write cannot roll the
         // message out of the queue mid-sweep and lose the bytes.

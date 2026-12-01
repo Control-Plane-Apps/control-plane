@@ -1,4 +1,5 @@
-import type { ParsedQuoteReply } from "@t3tools/contracts";
+import { useReplyTitle } from "./ComposerReplyBar";
+import type { ParsedQuoteReply, ParsedStatusReply } from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
 import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
 import { ActionSheetIOS, Alert, Platform, Pressable, StyleSheet, View } from "react-native";
@@ -191,51 +192,30 @@ export function QuoteReplySwipeRow(props: {
   );
 }
 
-/** The quote at the top of a sent reply's bubble: author, two lines, tap to jump. */
-export function QuoteReplyBlock(props: { readonly quote: ParsedQuoteReply }) {
+/** Caption above a reply. Message quotes retain their jump to the original. */
+export function SentReplyLine(props: {
+  status: ParsedStatusReply | null;
+  quote: ParsedQuoteReply | null;
+}) {
   const actions = useContext(QuoteReplyFeedContext);
-  const resolved = actions?.resolveQuote(props.quote) ?? {
-    displayLabel: props.quote.label,
-    canJump: false,
-  };
-  const { messageId } = props.quote;
-  const text = props.quote.text.trim();
+  const title = useReplyTitle(props.status);
+  const quote = props.quote;
+  const jump =
+    quote && actions?.resolveQuote(quote).canJump
+      ? () => actions.jumpToMessage(quote.messageId)
+      : undefined;
   return (
     <Pressable
-      testID="quote-reply-block"
-      accessibilityRole={resolved.canJump ? "button" : "text"}
-      accessibilityLabel={`Replying to ${resolved.displayLabel}${text ? `: ${text}` : ""}`}
-      accessibilityHint={resolved.canJump ? "Shows the original message" : undefined}
-      disabled={!resolved.canJump}
-      onPress={() => actions?.jumpToMessage(messageId)}
-      className="mb-1 flex-row gap-2 pt-0.5"
-      style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
+      accessibilityRole={jump ? "button" : "text"}
+      accessibilityLabel={`Reply to ${title}`}
+      accessibilityHint={jump ? "Shows the original message" : undefined}
+      disabled={!jump}
+      onPress={jump}
+      className="max-w-full pb-1"
     >
-      <View className="w-[3px] rounded-full bg-user-bubble-foreground-muted opacity-60" />
-      <View className="min-w-0 flex-1 gap-0.5">
-        <View className="flex-row items-center gap-1">
-          <SymbolView
-            name="arrowshape.turn.up.left"
-            size={11}
-            tintColorClassName="accent-user-bubble-foreground-muted"
-            type="monochrome"
-          />
-          <Text
-            className="shrink font-t3-medium text-[12px] text-user-bubble-foreground-muted"
-            numberOfLines={1}
-          >
-            {resolved.displayLabel}
-          </Text>
-        </View>
-        {text ? (
-          <Text
-            className="text-[13px] leading-[18px] text-user-bubble-foreground-muted"
-            numberOfLines={2}
-          >
-            {text}
-          </Text>
-        ) : null}
-      </View>
+      <Text className="text-[13px] text-foreground-muted" numberOfLines={1}>
+        ↩ {title}
+      </Text>
     </Pressable>
   );
 }

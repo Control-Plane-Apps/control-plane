@@ -33,7 +33,7 @@ type ProjectStatusRouteParams = {
   readonly projectId: string;
 };
 
-/** Puts the Re: chip (and an optional starter line) on the coordinator's composer. */
+/** Opens a Status reply in the coordinator composer, preserving existing draft text. */
 export function prepareStatusReply(
   project: EnvironmentProject,
   tag: StatusReplyTag,

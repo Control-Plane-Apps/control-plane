@@ -39,7 +39,6 @@ import {
   useRef,
   useState,
   type ReactElement,
-  type ReactNode,
 } from "react";
 import {
   Alert,
@@ -93,8 +92,8 @@ import {
   FloatingWorkingControl,
 } from "./floating-working-control";
 import { connectionFloatingStatus, type FloatingWorkingStatus } from "./floating-working-status";
-import { useStatusReplyTag } from "../status/statusReplyStore";
-import { useQuoteReply } from "./quoteReplyStore";
+import { ComposerReplyBar } from "./ComposerReplyBar";
+import { useReplyContext } from "./replyContextStore";
 import {
   derivePendingUserInputMaxHeight,
   ESTIMATED_KEYBOARD_HEIGHT,
@@ -155,7 +154,6 @@ export interface ThreadDetailScreenProps {
   /** The Assistant's ask cards under their replies. */
   readonly renderFeedEntryAccessory?: ThreadFeedProps["renderEntryAccessory"];
   /** Drawn right above the composer (the Assistant's Needs-you pill). */
-  readonly composerAccessory?: ReactNode;
   readonly composerPlaceholder?: string;
   /** After the last message: a coordinator's proposed tasks, a thread's linked task. */
   readonly feedFooter?: ReactElement | null;
@@ -316,24 +314,12 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   const agentLabel = `${props.selectedThread.modelSelection.instanceId} agent`;
   const selectedThreadKey = scopedThreadKey(props.environmentId, props.selectedThread.id);
   const composerEditorRef = useRef<ComposerEditorHandle>(null);
-  // Reply on a Status row lands here with a "Re:" chip; open the keyboard so
-  // the answer can be typed straight away.
-  const statusReplyTag = useStatusReplyTag(selectedThreadKey);
-  const statusReplyLabel =
-    statusReplyTag === null ? null : `${statusReplyTag.title}:${statusReplyTag.openedAt ?? ""}`;
+  const reply = useReplyContext(selectedThreadKey);
   useEffect(() => {
-    if (statusReplyLabel === null) return;
+    if (!reply) return;
     const timer = setTimeout(() => composerEditorRef.current?.focus(), 350);
     return () => clearTimeout(timer);
-  }, [statusReplyLabel]);
-  // Starting a quote-reply (swipe or the message menu) opens the keyboard too.
-  const quoteReply = useQuoteReply(selectedThreadKey);
-  const quoteReplyKey = quoteReply === null ? null : `${quoteReply.messageId}:${quoteReply.text}`;
-  useEffect(() => {
-    if (quoteReplyKey === null) return;
-    const timer = setTimeout(() => composerEditorRef.current?.focus(), 120);
-    return () => clearTimeout(timer);
-  }, [quoteReplyKey]);
+  }, [reply]);
   const draftMessageRef = useRef(props.draftMessage);
   draftMessageRef.current = props.draftMessage;
   const composerOverlayRef = useRef<View>(null);
@@ -1095,8 +1081,16 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                     : undefined
                 }
               >
-                {props.composerAccessory}
                 <ThreadComposer
+                  replyBar={
+                    reply ? (
+                      <ComposerReplyBar
+                        threadKey={selectedThreadKey}
+                        reply={reply}
+                        empty={props.draftMessage.length === 0}
+                      />
+                    ) : null
+                  }
                   approvalPanel={approvalInComposer ? approvalPanel : null}
                   editorRef={composerEditorRef}
                   draftMessage={props.draftMessage}

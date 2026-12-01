@@ -1,10 +1,12 @@
-import { projectSourceLabel } from "@t3tools/contracts";
+import { composerReplyLabel, projectSourceLabel } from "@t3tools/contracts";
 import { useState } from "react";
 import { sentNeedsYouKey } from "./useMobileNeedsYou";
-import { Pressable, View } from "react-native";
+import { KeyboardAvoidingView, Modal, Platform, Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
+import { ReplyBar } from "../threads/ComposerReplyBar";
+import { T3KeyboardCommands } from "../../native/T3KeyboardCommands";
 import { FoundationCard } from "../../components/FoundationSurfaces";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { mobileRadii } from "../../lib/mobileFoundations";
@@ -47,7 +49,8 @@ function NeedsYouCard(props: {
   readonly actions: NeedsYouActions;
 }) {
   const { item, actions, sent } = props;
-  const [reply, setReply] = useState<string | null>(null);
+  const [reply, setReply] = useState("");
+  const [composing, setComposing] = useState(false);
   const disabled = sent || item.stale;
   const { project, status } = item;
   const label = needsYouAnswerLabel(status.decision);
@@ -116,31 +119,62 @@ function NeedsYouCard(props: {
           accessibilityRole="button"
           className="min-h-[38px] justify-center px-4"
           hitSlop={{ top: 3, bottom: 3 }}
-          disabled={item.stale}
-          onPress={() => (item.direct ? actions.reply(item) : setReply(""))}
+          disabled={disabled}
+          onPress={() => (item.direct ? actions.reply(item) : setComposing(true))}
           style={pressedOpacity}
         >
           <Text className="text-[14.5px] font-t3-medium text-foreground-secondary">Reply</Text>
         </Pressable>
       </View>
-      {reply !== null && !sent && !item.stale ? (
-        <View className="gap-2">
-          <AppTextInput
-            accessibilityLabel="Reply"
-            autoFocus
-            multiline
-            value={reply}
-            onChangeText={setReply}
-          />
-          <Pressable
-            accessibilityRole="button"
-            disabled={!reply.trim()}
-            onPress={() => actions.answer(item, reply.trim())}
-            className="min-h-11 justify-center"
+      {composing && !item.stale ? (
+        <Modal visible transparent animationType="slide" onRequestClose={() => setComposing(false)}>
+          <T3KeyboardCommands
+            enabledCommands={reply.length ? [] : ["paletteDismiss"]}
+            onCommand={() => setComposing(false)}
           >
-            <Text>Send reply</Text>
-          </Pressable>
-        </View>
+            <KeyboardAvoidingView
+              behavior={Platform.OS === "ios" ? "padding" : undefined}
+              className="flex-1 justify-end bg-black/25"
+            >
+              <View className="mx-2 mb-3 overflow-hidden rounded-[22px] border border-border bg-card">
+                <ReplyBar
+                  label={composerReplyLabel(status.title, "Coordinator")}
+                  empty={!reply.length}
+                  onClear={() => setComposing(false)}
+                />
+                <AppTextInput
+                  accessibilityLabel="Reply"
+                  placeholder="Ask anything"
+                  autoFocus
+                  multiline
+                  value={reply}
+                  onChangeText={setReply}
+                  className="max-h-48 min-h-16 px-3 py-2 text-base"
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Send reply"
+                  disabled={sent || !reply.trim()}
+                  onPress={async () => {
+                    if (await actions.answer(item, reply.trim())) {
+                      setComposing(false);
+                      setReply("");
+                    }
+                  }}
+                  className="mb-2 mr-2 size-9 items-center justify-center self-end rounded-full bg-primary"
+                  style={{ opacity: reply.trim() ? 1 : 0.5 }}
+                >
+                  <SymbolView
+                    name="arrow.up"
+                    size={18}
+                    tintColorClassName="accent-primary-foreground"
+                    type="monochrome"
+                  />
+                </Pressable>
+              </View>
+            </KeyboardAvoidingView>
+          </T3KeyboardCommands>
+        </Modal>
       ) : null}
     </FoundationCard>
   );
@@ -155,7 +189,7 @@ export function NeedsYouList(props: {
     <View className="gap-3">
       {props.items.map((item) => (
         <NeedsYouCard
-          key={`${item.project.environmentId}:${item.project.id}:${item.status.id}`}
+          key={`${item.project.environmentId}:${item.project.id}:${item.status.id}:${item.status.decision.openedAt}`}
           item={item}
           sent={props.sentKeys.has(sentNeedsYouKey(item))}
           actions={props.actions}

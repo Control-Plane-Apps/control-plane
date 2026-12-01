@@ -155,21 +155,3 @@ export function quoteReplyAuthorOf(input: {
   }
   return { kind: "self" };
 }
-
-// The composer's per-thread quote, as plain record updates.
-
-export type QuoteReplyDrafts = Readonly<Record<string, QuoteReplyDraft>>;
-
-export function withQuoteReply(
-  drafts: QuoteReplyDrafts,
-  threadKey: string,
-  quote: QuoteReplyDraft,
-): QuoteReplyDrafts {
-  return { ...drafts, [threadKey]: quote };
-}
-
-export function withoutQuoteReply(drafts: QuoteReplyDrafts, threadKey: string): QuoteReplyDrafts {
-  if (!(threadKey in drafts)) return drafts;
-  const { [threadKey]: _removed, ...rest } = drafts;
-  return rest;
-}

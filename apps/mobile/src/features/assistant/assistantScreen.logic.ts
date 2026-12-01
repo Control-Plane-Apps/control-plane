@@ -4,7 +4,6 @@ import {
   SCHEDULE_MESSAGE_PREFIX,
   findGlobalAssistantProject,
   recommendedAnswerLabel,
-  statusReplyText,
   type EnvironmentId,
   type OrchestrationProjectShell,
   type ProjectStatus,
@@ -16,14 +15,6 @@ import {
 // feed, and the text a one-tap answer sends.
 
 export { recommendedAnswerLabel as needsYouAnswerLabel };
-
-/** The draft "Reply" starts in the coordinator's composer: the same header, empty body. */
-export function statusReplyDraft(
-  status: Pick<ProjectStatus, "id" | "title">,
-  decision: Pick<ProjectStatusDecision, "openedAt">,
-): string {
-  return statusReplyText(status.title, "", { statusId: status.id, openedAt: decision.openedAt });
-}
 
 /** `<statusId>@<revision>`: one version of one workstream's question. */
 export function needsYouKey(
