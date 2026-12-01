@@ -1,3 +1,6 @@
+import type { QueuedComposerMessage } from "../../queuedMessageStore";
+import { WorkingTimer } from "./WorkingTimer";
+import type { ComposerCheckoutSettings, ComposerMachineSettings } from "./ComposerSettings";
 import { DESKTOP_PASTE_AS_TEXT_EVENT } from "../../lib/desktopPasteAsText";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import { usePrimaryEnvironmentId } from "../../state/environments";
@@ -253,7 +256,7 @@ import { ComposerImageThumbnail } from "./ComposerImageThumbnail";
 import { ComposerPrimaryActions } from "./ComposerPrimaryActions";
 import { ComposerPendingApprovalPanel } from "./ComposerPendingApprovalPanel";
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
-import { ComposerPlanFollowUpBanner } from "./ComposerPlanFollowUpBanner";
+import { ComposerPlanFollowUpBanner, type ProposedPlanActions } from "./ComposerPlanFollowUpBanner";
 import {
   ComposerControl,
   ComposerControlIcon,
@@ -861,21 +864,12 @@ function ComposerCommandMenuLayer(props: { anchor: HTMLElement | null; children:
         '[data-chat-composer-main-surface="true"]',
       );
       const rect = (mainSurface ?? form ?? anchor).getBoundingClientRect();
-      const rootFontSizePx =
-        Number.parseFloat(window.getComputedStyle(document.documentElement).fontSize) || 16;
-      const drawerInsetRem = Number.parseFloat(
-        window.getComputedStyle(form ?? anchor).getPropertyValue("--chat-composer-drawer-inset"),
-      );
-      const drawerInset = drawerInsetRem * rootFontSizePx;
-      // One extra pixel prevents fractional layout coordinates from exposing
-      // the canvas between the drawer mask and the composer's foreground edge.
-      // Mirrors --chat-composer-attachment-overlap: calc(1rem + 1px).
-      const composerOverlap = rootFontSizePx + 1;
+      const gap = 8;
       const next = {
-        bottom: window.innerHeight - rect.top - composerOverlap,
-        left: rect.left + drawerInset,
-        maxHeight: Math.max(96, rect.top - 24 + composerOverlap),
-        width: Math.max(0, rect.width - drawerInset * 2),
+        bottom: window.innerHeight - rect.top + gap,
+        left: rect.left,
+        maxHeight: Math.max(96, rect.top - 24 - gap),
+        width: rect.width,
       };
       setPosition((current) =>
         current && composerCommandMenuPositionsEqual(current, next) ? current : next,
@@ -932,13 +926,11 @@ import {
   FileIcon,
   BotIcon,
   CircleAlertIcon,
-  PaperclipIcon,
+  PlusIcon,
   PencilRulerIcon,
   PlayIcon,
-  ShieldIcon,
   XIcon,
 } from "lucide-react";
-import { proposedPlanTitle } from "../../proposedPlan";
 import { hasProviderSetup } from "./ProviderStatusBanner";
 import {
   applyProviderInstanceSettings,
@@ -1356,11 +1348,18 @@ export interface ChatComposerProps {
   // Plan
   showPlanFollowUpPrompt: boolean;
   activeProposedPlan: Thread["proposedPlans"][number] | null;
+  planActions: ProposedPlanActions | null;
   activeTasksProgress: ComposerTasksProgress | null;
   activeTaskSteps: readonly ComposerTaskStep[] | null;
   threadSyncPhase: ThreadSyncPhase | null;
+  activeWorkStartedAt: string | null;
+  nextQueuedMessage: QueuedComposerMessage | null;
+  queuedSendDisabled: boolean;
+  onSendQueuedMessage: (id: string) => void;
 
   // Mode
+  checkoutSettings?: ComposerCheckoutSettings;
+  machineSettings?: ComposerMachineSettings | undefined;
   runtimeMode: RuntimeMode;
   interactionMode: ProviderInteractionMode;
 
@@ -2533,7 +2532,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const showComposerTopDrawer =
     isComposerApprovalState ||
     pendingUserInputs.length > 0 ||
-    (!isComposerCollapsedMobile && showPlanFollowUpPrompt && activeProposedPlan !== null);
+    (!isComposerCollapsedMobile && props.planActions !== null);
   const showCollapsedMobilePromptRow =
     isComposerCollapsedMobile && !isComposerApprovalState && pendingUserInputs.length === 0;
   const showComposerAttachAction =
@@ -2623,18 +2622,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     [composerDraftTarget, promptRef, scheduleComposerFocus, setComposerDraftPrompt],
   );
 
-  const providerTraitsMenuContent = renderProviderTraitsMenuContent({
-    provider: selectedProvider,
-    instanceId: selectedInstanceId,
-    ...(routeKind === "server" ? { threadRef: routeThreadRef } : {}),
-    ...(routeKind === "draft" && draftId ? { draftId } : {}),
-    model: selectedModel,
-    models: selectedProviderModels,
-    modelOptions: composerModelOptions?.[selectedInstanceId],
-    prompt,
-    onPromptChange: setPromptFromTraits,
-    planModeEnabled: settings.planModeEnabled,
-  });
   const providerTraitsPickerInput = {
     provider: selectedProvider,
     instanceId: selectedInstanceId,
@@ -4932,6 +4919,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   ]);
 
   const restingHiddenBlockCount = composerControlsInStrip ? restingControlsHiddenBlockCount : 0;
+  const showDesktopSettings = !isMobileViewport && !composerControlsInStrip;
+  const providerTraitsMenuContent = renderProviderTraitsMenuContent({
+    ...providerTraitsPickerInput,
+    segmented: showDesktopSettings,
+  });
   const composerControlsCompact = !composerControlsInStrip && isComposerFooterCompact;
   const restingProviderTraitsPicker = renderProviderTraitsPicker({
     ...providerTraitsPickerInput,
@@ -4998,6 +4990,26 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ) : null}
       <ProviderModelPicker
         isComposerOwned
+        {...(showDesktopSettings
+          ? {
+              effortLabel:
+                composerPromptInjectionState === "ultrathink"
+                  ? "Ultrathink"
+                  : composerProviderState.promptEffort,
+              settingsMenu: {
+                traits: providerTraitsMenuContent,
+                interactionMode,
+                supportsPlan:
+                  selectedProviderStatus != null &&
+                  selectedProviderStatus.showInteractionModeToggle !== false,
+                onModeChange: handleInteractionModeChange,
+                runtimeMode,
+                onRuntimeModeChange: handleRuntimeModeChange,
+                checkout: props.checkoutSettings,
+                machine: props.machineSettings,
+              },
+            }
+          : {})}
         disabled={providerCatalogPending || isSendBusy}
         {...(routeKind === "draft" && supportsMultipleModels
           ? {
@@ -5053,7 +5065,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         triggerClassName={
           composerControlsInStrip
             ? "min-w-13 shrink text-xs! @max-[640px]/composer-surface:[&_[data-chat-provider-model-picker-label]]:w-0 @max-[640px]/composer-surface:[&_[data-chat-provider-model-picker-label]]:flex-none"
-            : "-ms-2.5"
+            : "h-[30px] min-h-[30px] rounded-full px-2.5 text-[13px] font-medium data-popup-open:bg-(--selected)"
         }
         terminalOpen={terminalOpen}
         open={isComposerModelPickerOpen}
@@ -5080,7 +5092,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         onOpenProviderSetup={onOpenProviderSetup}
       />
 
-      {composerControlsCompact ? (
+      {showDesktopSettings ? null : composerControlsCompact ? (
         <CompactComposerControlsMenu
           interactionMode={interactionMode}
           runtimeMode={runtimeMode}
@@ -6141,7 +6153,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         if (isInsideRestingComposerControlScope(event.target)) return;
         composerMentionDragHandlers.onDrop(event);
       }}
-      className="mx-auto w-full min-w-0 max-w-3xl"
+      className="mx-auto w-full min-w-0 max-w-(--msg-width)"
       data-chat-composer-form="true"
     >
       {composerControlsInStrip && restingControlsHost
@@ -6187,20 +6199,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 density={activePendingApproval ? "spacious" : "default"}
               >
                 {activePendingApproval ? (
-                  <ComposerBanner.Row
-                    layout="approval"
+                  <div
+                    className="flex min-w-0 flex-col gap-2.5"
                     data-chat-composer-collapsed-controls="true"
                   >
-                    <ComposerBanner.Icon>
-                      <ShieldIcon />
-                    </ComposerBanner.Icon>
-                    <ComposerBanner.Content>
-                      <ComposerPendingApprovalPanel
-                        approval={activePendingApproval}
-                        pendingCount={pendingApprovals.length}
-                      />
-                    </ComposerBanner.Content>
-                    <ComposerBanner.Actions>
+                    <ComposerPendingApprovalPanel
+                      approval={activePendingApproval}
+                      pendingCount={pendingApprovals.length}
+                    />
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <ComposerPendingApprovalActions
                         requestId={activePendingApproval.requestId}
                         isResponding={respondingRequestIds.includes(
@@ -6209,8 +6216,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         options={activePendingApproval.options}
                         onRespondToApproval={onRespondToApproval}
                       />
-                    </ComposerBanner.Actions>
-                  </ComposerBanner.Row>
+                    </div>
+                  </div>
                 ) : !isComposerCollapsedMobile && pendingUserInputs.length > 0 ? (
                   <ComposerPendingUserInputPanel
                     pendingUserInputs={pendingUserInputs}
@@ -6225,10 +6232,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onAdvance={onAdvanceActivePendingUserInput}
                     onDismiss={onDismissActivePendingUserInput}
                   />
-                ) : !isComposerCollapsedMobile && showPlanFollowUpPrompt && activeProposedPlan ? (
+                ) : !isComposerCollapsedMobile && props.planActions ? (
                   <ComposerPlanFollowUpBanner
-                    key={activeProposedPlan.id}
-                    planTitle={proposedPlanTitle(activeProposedPlan.planMarkdown) ?? null}
+                    actions={props.planActions}
+                    onNewThread={handleImplementPlanInNewThreadPrimaryAction}
                   />
                 ) : isComposerCollapsedMobile && pendingUserInputs.length > 0 ? (
                   <div data-chat-composer-collapsed-controls="true">
@@ -6353,6 +6360,46 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               composerProviderState.composerSurfaceClassName,
             )}
           >
+            {!isMobileViewport &&
+              !hasBlockingComposerTopDrawer &&
+              (props.nextQueuedMessage ? (
+                <div
+                  data-chat-composer-queue="true"
+                  className="flex min-h-11 items-center gap-2.5 border-b py-2 ps-4 pe-2.5"
+                >
+                  <span className="text-[12.5px] text-(--text-3)">Queued</span>
+                  <span className="min-w-0 flex-1 truncate text-[13.5px] text-(--text)">
+                    {props.nextQueuedMessage.prompt.trim() ||
+                      props.nextQueuedMessage.files[0]?.name ||
+                      props.nextQueuedMessage.images[0]?.name ||
+                      "Attached context"}
+                  </span>
+                  <button
+                    type="button"
+                    className="h-7 shrink-0 rounded-full px-3 text-[12.5px] font-medium text-(--text-2) hover:bg-(--hover) disabled:opacity-50"
+                    disabled={props.queuedSendDisabled}
+                    onPointerDown={(event) => event.preventDefault()}
+                    onClick={() =>
+                      props.nextQueuedMessage &&
+                      props.onSendQueuedMessage(props.nextQueuedMessage.id)
+                    }
+                  >
+                    Send now
+                  </button>
+                </div>
+              ) : phase === "running" ? (
+                <div
+                  data-chat-composer-working="true"
+                  className="flex min-h-11 items-center gap-2.5 border-b py-2 ps-4 pe-2.5"
+                >
+                  <span className="flex-1 text-[13.5px] text-(--text-2)">Working</span>
+                  {props.activeWorkStartedAt && (
+                    <span className="text-xs text-(--text-3)">
+                      <WorkingTimer createdAt={props.activeWorkStartedAt} />
+                    </span>
+                  )}
+                </div>
+              ) : null)}
             {showCollapsedMobilePromptRow ? (
               <div className="flex items-center justify-between gap-2 px-3 py-2">
                 <button
@@ -6409,8 +6456,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               ref={setComposerMenuAnchor}
               data-chat-composer-body="true"
               className={cn(
-                "relative px-3 pb-2 sm:px-4",
-                "pt-3.5 sm:pt-4",
+                "relative px-[18px] pb-2.5 pt-3.5",
                 isComposerApprovalState && "pb-3 sm:pb-4",
                 isComposerCollapsedMobile && "hidden",
                 isComposerResting && "py-2 sm:py-2",
@@ -6712,7 +6758,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               {!isComposerCollapsedMobile &&
                 !isComposerApprovalState &&
                 composerOtherFiles.length > 0 && (
-                  <div className="mb-3 flex flex-col gap-1">
+                  <div className="mb-3 flex flex-wrap gap-1.5">
                     {composerOtherFiles.map((file) => {
                       const fileCanUpload =
                         supportsAttachmentUploads &&
@@ -6725,7 +6771,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       return (
                         <div
                           key={file.id}
-                          className="flex min-w-0 items-center gap-2 py-1 text-sm text-foreground"
+                          className="flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border bg-(--surface) px-2 py-0.5 font-mono text-[12.5px] text-(--text-2)"
                         >
                           <PierreEntryIcon
                             pathValue={file.name}
@@ -6859,12 +6905,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     skills={selectedProviderSkills}
                     containerClassName={cn(isComposerResting && "min-w-0 flex-1")}
                     className={cn(
+                      "min-h-[22px] leading-[1.47]",
                       showMobilePendingAnswerActions && "max-sm:pb-11",
                       isComposerResting &&
                         "max-h-8 min-h-8 overflow-hidden whitespace-pre! leading-8",
                       isComposerApprovalState && "min-h-8",
                     )}
                     placeholderClassName={cn(
+                      "leading-[1.47] text-(--text-3)",
                       isComposerResting &&
                         "flex items-center overflow-hidden whitespace-nowrap leading-8",
                     )}
@@ -6891,7 +6939,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                 ? "Enable a provider in Settings to send a message"
                                 : phase === "disconnected"
                                   ? DISCONNECTED_COMPOSER_PLACEHOLDER
-                                  : "Ask anything, @tag files/folders, $use skills, or / for commands"
+                                  : "Ask anything"
                     }
                     disabled={
                       isConnecting ||
@@ -6944,7 +6992,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 data-chat-composer-footer="true"
                 data-chat-composer-footer-compact={isComposerFooterCompact ? "true" : "false"}
                 className={cn(
-                  "flex min-w-0 flex-nowrap items-center justify-between gap-2 overflow-visible px-3 pb-3 sm:px-4 sm:pb-4",
+                  "flex min-w-0 flex-nowrap items-center justify-between gap-2 overflow-visible ps-2.5 pe-3.5 pb-2.5",
                   pendingUserInputs.length > 0 && "pt-2",
                   isComposerFooterCompact ? "gap-1.5" : "gap-2 sm:gap-0",
                   showMobilePendingAnswerActions && "hidden sm:flex",
@@ -6952,6 +7000,43 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     "absolute bottom-px right-px z-10 h-12 w-auto gap-0 py-0 sm:gap-0 sm:py-0",
                 )}
               >
+                {showComposerAttachAction ? (
+                  <>
+                    <input
+                      ref={attachmentInputRef}
+                      type="file"
+                      multiple
+                      className="hidden"
+                      onChange={(event) => {
+                        const files = Array.from(event.currentTarget.files ?? []);
+                        event.currentTarget.value = "";
+                        // Inserting a chip refocuses the editor after the draft renders;
+                        // focusing synchronously here would report the editor's stale text
+                        // over the prompt that was just written.
+                        void addComposerAttachments(files).then((inserted) => {
+                          if (!inserted) focusComposer();
+                        });
+                      }}
+                    />
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            onPointerDown={(event) => event.preventDefault()}
+                            onClick={() => attachmentInputRef.current?.click()}
+                            aria-label="Attach files"
+                          />
+                        }
+                      >
+                        <PlusIcon className="size-[17px]" />
+                      </TooltipTrigger>
+                      <TooltipPopup>Attach files</TooltipPopup>
+                    </Tooltip>
+                  </>
+                ) : null}
                 <div
                   ref={composerFooterControlsRef}
                   data-chat-composer-controls="left"
@@ -6973,43 +7058,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   }
                   className="flex shrink-0 flex-nowrap items-center justify-end gap-2"
                 >
-                  {showComposerAttachAction ? (
-                    <>
-                      <input
-                        ref={attachmentInputRef}
-                        type="file"
-                        multiple
-                        className="hidden"
-                        onChange={(event) => {
-                          const files = Array.from(event.currentTarget.files ?? []);
-                          event.currentTarget.value = "";
-                          // Inserting a chip refocuses the editor after the draft renders;
-                          // focusing synchronously here would report the editor's stale text
-                          // over the prompt that was just written.
-                          void addComposerAttachments(files).then((inserted) => {
-                            if (!inserted) focusComposer();
-                          });
-                        }}
-                      />
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              onPointerDown={(event) => event.preventDefault()}
-                              onClick={() => attachmentInputRef.current?.click()}
-                              aria-label="Attach files"
-                            />
-                          }
-                        >
-                          <PaperclipIcon />
-                        </TooltipTrigger>
-                        <TooltipPopup>Attach files</TooltipPopup>
-                      </Tooltip>
-                    </>
-                  ) : null}
                   <ComposerFooterPrimaryActions
                     compact={isComposerResting || isComposerPrimaryActionsCompact}
                     activeContextWindow={
@@ -7020,7 +7068,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     pendingAction={pendingPrimaryAction}
                     isRunning={phase === "running"}
                     showPlanFollowUpPrompt={
-                      pendingUserInputs.length === 0 && showPlanFollowUpPrompt
+                      pendingUserInputs.length === 0 && showPlanFollowUpPrompt && !props.planActions
                     }
                     promptHasText={prompt.trim().length > 0}
                     isSendBusy={isSendBusy}

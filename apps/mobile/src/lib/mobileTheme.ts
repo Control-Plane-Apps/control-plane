@@ -9,10 +9,8 @@ import {
   type ThemeAppearance,
   type ThemeColors,
 } from "@t3tools/shared/themePalettes";
-import {
-  STANDARD_THEME_PREVIEW_COLORS,
-  type ThemePreviewColors,
-} from "@t3tools/shared/themePreview";
+import defaults from "../../generated-uniwind-default-theme-variables.json" with { type: "json" };
+import type { ThemePreviewColors } from "@t3tools/shared/themePreview";
 
 export const DEFAULT_MOBILE_THEME_ID = MOBILE_DEFAULT_THEME_ID;
 export const MOBILE_THEME_IDS = [...SHARED_MOBILE_THEME_IDS, "material-you"] as const;
@@ -27,7 +25,7 @@ export type MobileThemeVariable = keyof ReturnType<typeof createMobileThemeVaria
 export type MobileThemeVariables = Readonly<Record<MobileThemeVariable, string>>;
 
 /**
- * Paper and clay is the only palette: every saved theme id, including the
+ * The default mobile theme is the only selectable palette: every saved theme id, including the
  * retired built-in themes and Material You, resolves to it.
  */
 export function normalizeMobileThemeId(_value: unknown): MobileThemeId {
@@ -223,6 +221,18 @@ export function themeColorWithAlpha(color: string, alpha: number): string {
 export function createMobileThemeVariables(colors: ThemeColors, appearance: MobileThemeAppearance) {
   const c = nativeColors(colors);
   return {
+    "--color-you": c.text,
+    "--color-you-text": c.text,
+    "--color-you-surface": c.secondary,
+    "--color-agent": c.accent,
+    "--color-agent-text": c.accentSurfaceForeground,
+    "--color-agent-surface": c.accentSurface,
+    "--color-ok": appearance === "dark" ? "#4cc27a" : "#2e9a57",
+    "--color-ok-text": appearance === "dark" ? "#62d18e" : "#1d7841",
+    "--color-ok-surface": appearance === "dark" ? "#172b20" : "#e7f5ec",
+    "--color-bad": c.error,
+    "--color-bad-text": c.errorForeground,
+    "--color-bad-surface": c.errorSurface,
     "--color-screen": c.canvas,
     "--color-sheet": withAlpha(c.chrome, 0.98),
     "--color-sheet-solid": c.chrome,
@@ -332,8 +342,14 @@ export function getMobileThemePreviewColors(
   themeId: MobileThemeId,
   appearance: MobileThemeAppearance,
 ): ThemePreviewColors {
-  if (themeId === DEFAULT_MOBILE_THEME_ID || themeId === "material-you")
-    return STANDARD_THEME_PREVIEW_COLORS[appearance];
+  if (themeId === DEFAULT_MOBILE_THEME_ID || themeId === "material-you") {
+    const palette = defaults[appearance];
+    return {
+      canvas: palette["--color-screen"],
+      accent: palette["--color-subtle-strong"],
+      messageAction: palette["--color-primary"],
+    };
+  }
   const theme = BUILT_IN_THEMES.find((candidate) => candidate.id === themeId) ?? T3_CHAT_THEME;
   const colors = getThemeColorsForAppearance(theme, appearance) ?? theme.colors;
   return {

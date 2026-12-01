@@ -5,11 +5,10 @@ import {
 } from "@t3tools/shared/projectFavicon";
 import { FolderCodeIcon } from "lucide-react";
 import type { IconName } from "lucide-react/dynamic";
-import type { ComponentType } from "react";
 import { lazy, Suspense, useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import { projectFaviconUrlAtom } from "../state/assets";
-import { deriveProjectIdentity } from "../projectIdentity";
+import { ProjectMark } from "./ProjectMark";
 import { projectIconColorClassName } from "../projectIconColors";
 import { ProjectMonogram } from "./ProjectMonogram";
 import { cn } from "~/lib/utils";
@@ -28,21 +27,23 @@ function DynamicProjectIconFallback() {
 // changes the automatic icon, which is how the command palette drifted once.
 export type ProjectFaviconProject = Pick<
   EnvironmentProject,
-  "environmentId" | "workspaceRoot" | "title" | "faviconPath" | "projectIcon"
+  "id" | "environmentId" | "workspaceRoot" | "title" | "mark" | "faviconPath" | "projectIcon"
 >;
 export function ProjectFavicon(input: {
   project: ProjectFaviconProject;
   className?: string | undefined;
-  fallbackIcon?: ComponentType<{ className?: string }>;
 }) {
   const { project } = input;
-  const src = useAtomValue(
-    projectFaviconUrlAtom({
-      environmentId: project.environmentId,
-      cwd: project.workspaceRoot,
-      faviconPath: project.faviconPath,
-    }),
-  );
+  if (project.mark || (!project.projectIcon && !project.faviconPath)) {
+    return (
+      <ProjectMark
+        projectId={project.id}
+        projectName={project.title}
+        mark={project.mark}
+        className={input.className}
+      />
+    );
+  }
   if (project.projectIcon?.kind === "monogram") {
     return (
       <ProjectMonogram
@@ -57,11 +58,15 @@ export function ProjectFavicon(input: {
   }
   if (project.projectIcon?.kind === "emoji") {
     return (
-      <ProjectFaviconFallback
-        className={input.className}
-        icon={FolderCodeIcon}
-        emoji={project.projectIcon.emoji}
-      />
+      <span
+        aria-hidden="true"
+        className={cn(
+          "inline-flex size-3.5 shrink-0 items-center justify-center leading-none [container-type:size]",
+          input.className,
+        )}
+      >
+        <span className="text-[length:80cqh] leading-none">{project.projectIcon.emoji}</span>
+      </span>
     );
   }
   if (project.projectIcon?.kind === "lucide") {
@@ -83,14 +88,30 @@ export function ProjectFavicon(input: {
       </span>
     );
   }
-  const FallbackIcon = input.fallbackIcon ?? FolderCodeIcon;
+  return <SavedProjectFavicon project={project} className={input.className} />;
+}
 
+function SavedProjectFavicon({
+  project,
+  className,
+}: {
+  project: ProjectFaviconProject;
+  className?: string | undefined;
+}) {
+  const src = useAtomValue(
+    projectFaviconUrlAtom({
+      environmentId: project.environmentId,
+      cwd: project.workspaceRoot,
+      faviconPath: project.faviconPath,
+    }),
+  );
   if (!src || isProjectFaviconFallbackUrl(src)) {
     return (
-      <ProjectFaviconFallback
-        className={input.className}
-        icon={FallbackIcon}
+      <ProjectMark
+        projectId={project.id}
         projectName={project.title}
+        mark={project.mark}
+        className={className}
       />
     );
   }
@@ -101,15 +122,7 @@ export function ProjectFavicon(input: {
     project.faviconPath,
   );
 
-  return (
-    <ProjectFaviconImage
-      key={cacheKey}
-      src={src}
-      className={input.className}
-      fallbackIcon={FallbackIcon}
-      fallbackProjectName={project.title}
-    />
-  );
+  return <ProjectFaviconImage key={cacheKey} src={src} className={className} project={project} />;
 }
 
 // Sized and clipped like ProjectMonogram so an uploaded image sits where a letter badge would.
@@ -130,51 +143,14 @@ export function ProjectImageIcon({
   );
 }
 
-function ProjectFaviconFallback({
-  className,
-  icon: Icon,
-  emoji,
-  projectName,
-}: {
-  readonly className?: string | undefined;
-  readonly icon: ComponentType<{ className?: string }>;
-  readonly emoji?: string | undefined;
-  readonly projectName?: string | undefined;
-}) {
-  if (projectName && projectName.trim().length > 0) {
-    const identity = deriveProjectIdentity(projectName);
-    return (
-      <ProjectMonogram text={identity.monogram} color={identity.color} className={className} />
-    );
-  }
-
-  if (emoji) {
-    return (
-      <span
-        aria-hidden="true"
-        className={cn(
-          "inline-flex size-3.5 shrink-0 items-center justify-center leading-none [container-type:size]",
-          className,
-        )}
-      >
-        <span className="text-[length:80cqh] leading-none">{emoji}</span>
-      </span>
-    );
-  }
-
-  return <Icon className={cn("size-3.5 shrink-0 text-icon-muted", className)} />;
-}
-
 function ProjectFaviconImage({
   src,
   className,
-  fallbackIcon: FallbackIcon,
-  fallbackProjectName,
+  project,
 }: {
   readonly src: string;
   readonly className?: string | undefined;
-  readonly fallbackIcon: ComponentType<{ className?: string }>;
-  readonly fallbackProjectName?: string | undefined;
+  readonly project: ProjectFaviconProject;
 }) {
   const [displayedSrc, setDisplayedSrc] = useState<string | null>(() =>
     src.startsWith("data:image/") ? src : null,
@@ -187,10 +163,11 @@ function ProjectFaviconImage({
   return (
     <>
       {displayedSrc === null ? (
-        <ProjectFaviconFallback
+        <ProjectMark
+          projectId={project.id}
+          projectName={project.title}
+          mark={project.mark}
           className={className}
-          icon={FallbackIcon}
-          projectName={fallbackProjectName}
         />
       ) : null}
       {displayedSrc ? (

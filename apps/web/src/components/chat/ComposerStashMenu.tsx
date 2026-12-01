@@ -113,7 +113,7 @@ export const ComposerStashMenu = memo(function ComposerStashMenu(props: {
   }, [entries, highlightedEntry, onClose, onDelete, onRestore]);
 
   return (
-    <ComposerBanner.Root ref={drawerRef} data-composer-stash-drawer="true">
+    <ComposerBanner.Root placement="floating" ref={drawerRef} data-composer-stash-drawer="true">
       <ComposerBanner.Row
         render={<button type="button" />}
         aria-label="Close stash"

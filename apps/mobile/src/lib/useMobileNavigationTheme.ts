@@ -1,7 +1,9 @@
 import { DarkTheme, DefaultTheme, type Theme } from "@react-navigation/native";
 import { useMemo } from "react";
+import { Platform } from "react-native";
 
 import { useAppearancePreferences } from "../features/settings/appearance/AppearancePreferencesProvider";
+import { resolveUiFontFamilies } from "./uiFont";
 import { useUniwindTheme } from "./useUniwindTheme";
 
 /**
@@ -11,12 +13,22 @@ import { useUniwindTheme } from "./useUniwindTheme";
  * publishes this matching navigation palette through React.
  */
 export function useMobileNavigationTheme(): Theme {
-  const { themeAppearance: appearance } = useAppearancePreferences();
+  const {
+    themeAppearance: appearance,
+    appearance: { uiFont },
+  } = useAppearancePreferences();
   const variables = useUniwindTheme();
   return useMemo(() => {
     const base = appearance === "dark" ? DarkTheme : DefaultTheme;
+    const families = resolveUiFontFamilies(uiFont, Platform.OS);
     return {
       ...base,
+      fonts: {
+        regular: { ...base.fonts.regular, fontFamily: families.regular },
+        medium: { ...base.fonts.medium, fontFamily: families.medium },
+        bold: { ...base.fonts.bold, fontFamily: families.bold },
+        heavy: { ...base.fonts.heavy, fontFamily: families.bold },
+      },
       colors: {
         ...base.colors,
         primary: variables["--color-primary"],
@@ -27,5 +39,5 @@ export function useMobileNavigationTheme(): Theme {
         notification: variables["--color-danger-foreground"],
       },
     };
-  }, [appearance, variables]);
+  }, [appearance, uiFont, variables]);
 }

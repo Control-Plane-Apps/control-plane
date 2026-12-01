@@ -1,3 +1,4 @@
+import { ComposerSettingSegments } from "./ComposerSettings";
 import {
   type ProviderDriverKind,
   type ProviderInstanceId,
@@ -270,6 +271,7 @@ export function shouldRenderTraitsControls(input: {
 }
 
 export interface TraitsMenuContentProps {
+  segmented?: boolean;
   provider: ProviderDriverKind;
   instanceId?: ProviderInstanceId;
   models: ReadonlyArray<ServerProviderModel>;
@@ -294,6 +296,7 @@ export const TraitsMenuContent = memo(function TraitsMenuContentImpl({
   modelOptions,
   allowPromptInjectedEffort = true,
   planModeEnabled,
+  segmented = false,
   ...persistence
 }: TraitsMenuContentProps & TraitsPersistence) {
   const setProviderModelOptions = useComposerDraftStore((store) => store.setProviderModelOptions);
@@ -360,6 +363,52 @@ export const TraitsMenuContent = memo(function TraitsMenuContentImpl({
 
   if (!hasAnyControls) {
     return null;
+  }
+
+  if (segmented) {
+    return (
+      <>
+        {selectDescriptors.map((descriptor) => (
+          <ComposerSettingSegments
+            key={descriptor.id}
+            label={descriptor.label}
+            value={
+              ultrathinkPromptControlled && descriptor.id === primarySelectDescriptor?.id
+                ? "ultrathink"
+                : (getDescriptorStringValue(descriptor) ?? "")
+            }
+            options={descriptor.options}
+            disabled={
+              modelIsUnavailable ||
+              (ultrathinkInBodyText && descriptor.id === primarySelectDescriptor?.id)
+            }
+            onChange={(value) => handleSelectChange(descriptor, value)}
+          />
+        ))}
+        {booleanDescriptors.map((descriptor) => (
+          <ComposerSettingSegments
+            key={descriptor.id}
+            label={descriptor.label}
+            value={descriptor.currentValue ? "on" : "off"}
+            options={[
+              { id: "off", label: "Off" },
+              { id: "on", label: "On" },
+            ]}
+            disabled={modelIsUnavailable}
+            onChange={(value) =>
+              updateDescriptors(
+                replaceDescriptorCurrentValue(descriptors, descriptor.id, value === "on"),
+              )
+            }
+          />
+        ))}
+        {ultrathinkInBodyText && (
+          <p className="px-2.5 text-xs text-(--text-3)">
+            Remove “ultrathink” from the prompt to change effort.
+          </p>
+        )}
+      </>
+    );
   }
 
   if (modelIsUnavailable) {

@@ -32,6 +32,7 @@ type BootResult = {
 function runBootScript(options: {
   storage?: Record<string, string>;
   storageThrows?: boolean;
+  readOnlyStorage?: boolean;
   prefersDark: boolean;
 }): BootResult {
   const classes = new Set<string>();
@@ -73,9 +74,11 @@ function runBootScript(options: {
         return store[key] ?? null;
       },
       setItem: (key: string, value: string) => {
+        if (options.readOnlyStorage) throw new Error("storage is read-only");
         store[key] = value;
       },
       removeItem: (key: string) => {
+        if (options.readOnlyStorage) throw new Error("storage is read-only");
         delete store[key];
       },
     },
@@ -256,7 +259,7 @@ describe("index.html boot script", () => {
     expect(boot.isDark).toBe(true);
   });
 
-  it("migrates saved themes to Paper and clay, keeping the appearance mode", () => {
+  it("migrates saved themes to Workbench, keeping the appearance mode", () => {
     const boot = runBootScript({
       storage: {
         [THEME_STORAGE_KEY]: "ocean",
@@ -268,6 +271,8 @@ describe("index.html boot script", () => {
     });
     expect(boot.themeId).toBeUndefined();
     expect(boot.isDark).toBe(true);
+    expect(boot.backgroundColor).toBe("#0d0e0f");
+    expect(boot.metaContent).toBe("#0d0e0f");
     expect(boot.storage[THEME_STORAGE_KEY]).toBe("dark");
     expect(boot.storage["t3code:theme-halves:v1"]).toBeUndefined();
     expect(boot.storage[CUSTOM_THEMES_STORAGE_KEY]).toBeUndefined();
@@ -283,7 +288,25 @@ describe("index.html boot script", () => {
     });
     expect(boot.themeId).toBeUndefined();
     expect(boot.isDark).toBe(true);
+    expect(boot.backgroundColor).toBe("#0d0e0f");
+    expect(boot.metaContent).toBe("#0d0e0f");
     expect(boot.storage[THEME_STORAGE_KEY]).toBe("dark");
+  });
+
+  it("paints Workbench even when a saved palette cannot be removed", () => {
+    const boot = runBootScript({
+      storage: {
+        [THEME_STORAGE_KEY]: "aurora",
+        [CUSTOM_THEMES_STORAGE_KEY]: JSON.stringify([AURORA_DUAL]),
+        [THEME_APPEARANCE_MODE_STORAGE_KEY]: "light",
+      },
+      readOnlyStorage: true,
+      prefersDark: true,
+    });
+    expect(boot.storage[THEME_STORAGE_KEY]).toBe("aurora");
+    expect(boot.themeId).toBeUndefined();
+    expect(boot.isDark).toBe(false);
+    expect(boot.backgroundColor).toBe("#f2f2f0");
   });
 
   it("follows the OS appearance when storage is unavailable", () => {

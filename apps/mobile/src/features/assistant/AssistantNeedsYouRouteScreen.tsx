@@ -40,7 +40,11 @@ export function AssistantNeedsYouRouteScreen({
     <ScrollView
       className="flex-1 bg-screen"
       contentInsetAdjustmentBehavior="automatic"
-      contentContainerStyle={{ padding: 16, paddingBottom: Math.max(insets.bottom, 24) }}
+      contentContainerStyle={{
+        paddingHorizontal: 16,
+        paddingTop: 8,
+        paddingBottom: Math.max(insets.bottom, 24),
+      }}
     >
       {items.length === 0 ? (
         <View className="pt-24">

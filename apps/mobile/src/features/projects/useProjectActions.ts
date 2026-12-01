@@ -8,7 +8,12 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
-import { isRunningAgent, type ModelSelection, type ProjectIconOverride } from "@t3tools/contracts";
+import {
+  isRunningAgent,
+  type ModelSelection,
+  type ProjectIconOverride,
+  type ProjectMarkId,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { useMemo } from "react";
 import { Alert, Platform } from "react-native";
@@ -28,7 +33,7 @@ import { leadingEmoji, matchesProjectName, type ProjectMenuAction } from "./proj
 
 export type ProjectActionTarget = Pick<
   EnvironmentProject,
-  "environmentId" | "id" | "title" | "projectIcon" | "assistant"
+  "environmentId" | "id" | "title" | "projectIcon" | "mark" | "assistant"
 >;
 
 /** The Project files mobile opens in the file sheet. */
@@ -164,14 +169,23 @@ export function useProjectActions() {
     const writeIcon = async (
       project: ProjectActionTarget,
       projectIcon: ProjectIconOverride | null,
+      mark: ProjectMarkId | null = null,
     ): Promise<boolean> => {
-      if (JSON.stringify(projectIcon) === JSON.stringify(project.projectIcon ?? null)) {
+      if (
+        (project.mark ?? null) === mark &&
+        JSON.stringify(projectIcon) === JSON.stringify(project.projectIcon ?? null)
+      ) {
         return true;
       }
       return reportResult(
         await updateProject({
           environmentId: project.environmentId,
-          input: { projectId: project.id, faviconPath: null, projectIcon },
+          input: {
+            projectId: project.id,
+            faviconPath: null,
+            projectIcon,
+            ...(mark !== null || project.mark != null ? { mark } : {}),
+          },
         }),
         "Could not change the icon",
         "The Project icon could not be changed.",
@@ -225,7 +239,10 @@ export function useProjectActions() {
         return writeIcon(project, { kind: "emoji", emoji });
       },
 
-      /** Back to the automatic icon (a monogram of the name). */
+      setMark: (project: ProjectActionTarget, mark: ProjectMarkId) =>
+        writeIcon(project, null, mark),
+
+      /** Restore the automatic project mark. */
       resetIcon: (project: ProjectActionTarget) => writeIcon(project, null),
 
       /**

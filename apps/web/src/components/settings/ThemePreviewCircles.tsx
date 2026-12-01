@@ -1,12 +1,10 @@
 import { MoonIcon, SunIcon } from "lucide-react";
 import type { CSSProperties } from "react";
-import {
-  STANDARD_THEME_PREVIEW_COLORS as SHARED_STANDARD_THEME_PREVIEW_COLORS,
-  THEME_PREVIEW_RENDER_SPECS,
-} from "@t3tools/shared/themePreview";
+import { THEME_PREVIEW_RENDER_SPECS } from "@t3tools/shared/themePreview";
 import { cn } from "../../lib/utils";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
+  getStandardThemeColors,
   getThemeColorsForMode,
   getThemeModes,
   type ThemeAppearance,
@@ -39,20 +37,8 @@ const STANDARD_THEME_PREVIEW_COLORS: Record<
   ThemeAppearance,
   Readonly<Record<ThemePreviewRole, string>>
 > = {
-  light: {
-    sidebar: "#f3efe9",
-    surface: "#fffdfa",
-    accentSurface: "#efe9e0",
-    messageSurface: "#2b231d",
-    ...SHARED_STANDARD_THEME_PREVIEW_COLORS.light,
-  },
-  dark: {
-    sidebar: "#181512",
-    surface: "#1c1916",
-    accentSurface: "#211d19",
-    messageSurface: "#27211c",
-    ...SHARED_STANDARD_THEME_PREVIEW_COLORS.dark,
-  },
+  light: getStandardThemeColors("light"),
+  dark: getStandardThemeColors("dark"),
 };
 
 export const STANDARD_THEME_CARDS: ReadonlyArray<ThemeCardDefinition> = [

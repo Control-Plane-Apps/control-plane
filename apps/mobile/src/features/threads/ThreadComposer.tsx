@@ -123,6 +123,7 @@ export const COMPOSER_COLLAPSED_CHROME = 60;
 export const COMPOSER_EXPANDED_CHROME = 156;
 
 export interface ThreadComposerProps {
+  readonly approvalPanel?: ReactNode;
   readonly draftMessage: string;
   readonly draftAttachments: ReadonlyArray<DraftComposerAttachment>;
   readonly placeholder: string;
@@ -208,6 +209,7 @@ export function ComposerSurface(props: {
   readonly style: ViewStyle;
   /** Morphs between the compact and expanded composer layouts. */
   readonly animateLayout?: boolean;
+  readonly solid?: boolean;
 }) {
   const colors = useUniwindTheme();
   const targetBorderRadius =
@@ -242,24 +244,31 @@ export function ComposerSurface(props: {
         },
       ]}
     >
-      <AnimatedGlassSurface
-        chrome="none"
-        fallbackColor={
-          Platform.OS === "android" ? colors["--color-composer-surface"] : colors["--color-card"]
-        }
-        fallbackClassName={
-          Platform.OS === "android" ? "border border-composer-border" : "border border-border"
-        }
-        glassEffectStyle="regular"
-        // The composer is a passive material containing interactive controls.
-        // Keep native glass out of the interactive content's layout path.
-        pointerEvents="none"
-        tintColor="transparent"
-        layout={layoutTransition}
-        style={[{ position: "absolute", inset: 0 }, animatedShapeStyle]}
-      >
-        {null}
-      </AnimatedGlassSurface>
+      {props.solid ? (
+        <View
+          pointerEvents="none"
+          className="absolute inset-0 rounded-[24px] border border-border bg-composer-surface"
+        />
+      ) : (
+        <AnimatedGlassSurface
+          chrome="none"
+          fallbackColor={
+            Platform.OS === "android" ? colors["--color-composer-surface"] : colors["--color-card"]
+          }
+          fallbackClassName={
+            Platform.OS === "android" ? "border border-composer-border" : "border border-border"
+          }
+          glassEffectStyle="regular"
+          // The composer is a passive material containing interactive controls.
+          // Keep native glass out of the interactive content's layout path.
+          pointerEvents="none"
+          tintColor="transparent"
+          layout={layoutTransition}
+          style={[{ position: "absolute", inset: 0 }, animatedShapeStyle]}
+        >
+          {null}
+        </AnimatedGlassSurface>
+      )}
       <Animated.View
         collapsable={false}
         layout={layoutTransition}
@@ -408,8 +417,10 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   const isVoiceInputPresented = voicePresentation.statusLabel !== null;
   // An open draft stays visible; only a collapsed composer becomes a voice strip.
   const isExpanded = isFocused || settingsSheetPresentation.keepsComposerExpanded;
-  const showsCompactDictation = isVoiceInputPresented && !isExpanded;
-  const isToolbarVisible = isExpanded || isVoiceInputPresented;
+  const phoneComposer = Platform.OS === "ios" && !Platform.isPad;
+  const showsToolbarLayout = phoneComposer || isExpanded;
+  const showsCompactDictation = isVoiceInputPresented && !showsToolbarLayout;
+  const isToolbarVisible = showsToolbarLayout || isVoiceInputPresented;
   const attachmentBlockReason = composerAttachmentUploadBlockReason({
     environmentId: props.environmentId,
     attachments: props.draftAttachments,
@@ -553,6 +564,14 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       }),
     [currentModelOption?.capabilities, currentModelSelection.options],
   );
+  const effort = providerOptionDescriptors.find(
+    (option) => option.id === "reasoningEffort" || option.id === "effort",
+  );
+  const effortLabel =
+    effort?.type === "select"
+      ? effort.options.find((choice) => choice.id === effort.currentValue)?.label
+      : undefined;
+  const modelLabel = currentModelOption?.label ?? currentModelSelection.model;
   const settingsOwnerId = composerOwnerKey;
   const settingsRouteSession = useMemo<ExistingThreadSettingsRouteSession>(
     () => ({
@@ -667,14 +686,15 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
         ) : null}
 
         <ComposerSurface
+          solid={phoneComposer}
           style={
-            isExpanded
+            showsToolbarLayout
               ? {
-                  borderRadius: 26,
-                  minHeight: 140,
+                  borderRadius: phoneComposer ? 24 : 26,
+                  minHeight: phoneComposer ? 88 : 140,
                   overflow: "hidden" as const,
-                  paddingBottom: 6,
-                  paddingTop: 14,
+                  paddingBottom: phoneComposer ? 2 : 6,
+                  paddingTop: props.approvalPanel ? 0 : phoneComposer ? 10 : 14,
                 }
               : {
                   // Keep the numeric radius close to the expanded card so the
@@ -685,12 +705,13 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 }
           }
         >
+          {props.approvalPanel}
           <ComposerDictationDraftContent
-            className={isExpanded ? undefined : "flex-row items-center"}
-            compact={!isExpanded}
+            className={showsToolbarLayout ? undefined : "flex-row items-center"}
+            compact={!showsToolbarLayout}
             hidden={showsCompactDictation}
           >
-            {!isExpanded ? (
+            {!showsToolbarLayout ? (
               <ComposerAttachmentButton
                 supportsFiles={Boolean(
                   props.serverConfig?.environment.capabilities.fileAttachments,
@@ -699,7 +720,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 onPickFiles={props.onPickDraftFiles}
               />
             ) : null}
-            {isExpanded && stripAttachments.length > 0 ? (
+            {showsToolbarLayout && stripAttachments.length > 0 ? (
               <Animated.View
                 className="px-[14px] pb-2.5"
                 entering={COMPOSER_ATTACHMENT_ENTERING}
@@ -726,7 +747,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
               </Animated.View>
             ) : null}
             <Animated.View
-              className={isExpanded ? "px-[14px]" : "min-w-0 flex-1 px-[4px]"}
+              className={showsToolbarLayout ? "px-[14px]" : "min-w-0 flex-1 px-[4px]"}
               layout={COMPOSER_LAYOUT_TRANSITION}
             >
               <ComposerEditor
@@ -743,7 +764,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 onOpenAttachment={openDraftDocument}
                 // A rested composer full of chips left almost nowhere to tap to start typing:
                 // every chip opened its file instead. Collapsed, they focus the editor.
-                chipsInert={!isExpanded}
+                chipsInert={!showsToolbarLayout}
                 onInertChipPress={() => inputRef.current?.focus()}
                 ref={inputRef}
                 multiline
@@ -828,15 +849,15 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 onFocus={handleFocus}
                 onBlur={handleBlur}
                 onSubmit={handleSend}
-                scrollEnabled={isExpanded}
+                scrollEnabled={showsToolbarLayout}
                 // Android: collapsed single line centers natively (gravity) in
                 // a pill-height box matching the send button; iOS keeps insets.
-                singleLineCentered={!isExpanded}
-                contentInsetVertical={isExpanded || Platform.OS === "android" ? 0 : 6}
+                singleLineCentered={!showsToolbarLayout}
+                contentInsetVertical={showsToolbarLayout || Platform.OS === "android" ? 0 : 6}
                 style={
-                  isExpanded
+                  showsToolbarLayout
                     ? {
-                        minHeight: 72,
+                        minHeight: phoneComposer ? 28 : 72,
                         maxHeight: 160,
                         paddingVertical: 4,
                       }
@@ -850,7 +871,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 }}
               />
             </Animated.View>
-            {!isExpanded && stripAttachments.length > 0 ? (
+            {!showsToolbarLayout && stripAttachments.length > 0 ? (
               <View className="flex-row gap-1 pl-1">
                 {stripAttachments.slice(0, 3).map((attachment) => (
                   <ComposerAttachmentThumbnail
@@ -873,7 +894,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 ) : null}
               </View>
             ) : null}
-            {!isExpanded ? (
+            {!showsToolbarLayout ? (
               <View className="flex-row items-center">
                 <ComposerDictationStartAction
                   state={voiceInput.state}
@@ -885,7 +906,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                   <ComposerActionButton
                     accessibilityLabel="Stop agent"
                     icon="stop.fill"
-                    variant="danger"
+                    variant="primary"
                     onPress={props.onStopThread}
                   />
                 ) : (
@@ -899,7 +920,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 )}
               </View>
             ) : null}
-            {isExpanded ? <View className="h-1" /> : null}
+            {showsToolbarLayout ? <View className="h-1" /> : null}
           </ComposerDictationDraftContent>
           <Animated.View
             accessibilityElementsHidden={!isToolbarVisible}
@@ -908,7 +929,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
             layout={COMPOSER_LAYOUT_TRANSITION}
             pointerEvents={isToolbarVisible ? "auto" : "none"}
             style={
-              isExpanded
+              showsToolbarLayout
                 ? undefined
                 : {
                     position: "absolute",
@@ -952,7 +973,10 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                     <ComposerInlineControl
                       accessibilityLabel="Model and reasoning settings"
                       emphasized
-                      label={currentModelOption?.label ?? currentModelSelection.model}
+                      chip={phoneComposer}
+                      label={
+                        phoneComposer && effortLabel ? `${modelLabel} · ${effortLabel}` : modelLabel
+                      }
                       onPress={openSettings}
                     />
                     <View className="flex-1" />
@@ -960,6 +984,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 )}
                 <View className="shrink-0 flex-row items-center">
                   <ComposerDictationPrimaryAction
+                    showUnavailable={phoneComposer}
                     state={voiceInput.state}
                     presentation={voicePresentation}
                     isAvailable={voiceInput.isAvailable}
@@ -971,7 +996,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                     <ComposerActionButton
                       accessibilityLabel="Stop agent"
                       icon="stop.fill"
-                      variant="danger"
+                      variant="primary"
                       onPress={props.onStopThread}
                     />
                   ) : voicePresentation.showsSend ? (

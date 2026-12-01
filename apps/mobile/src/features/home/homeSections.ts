@@ -178,7 +178,8 @@ export type HomeSectionItem =
   | ThreadListV2SnoozedShelfListItem
   | ThreadListV2SettledShelfListItem
   | HomeShowMoreItem
-  | HomeSectionActionItem;
+  | HomeSectionActionItem
+  | { readonly type: "new-agent"; readonly key: string; readonly project: EnvironmentProject };
 
 export interface HomeSectionsInput {
   readonly partition: AssistantPartition<EnvironmentProject, EnvironmentThreadShell>;
@@ -936,6 +937,8 @@ export function homeSectionItemsAreEqual(
       );
     case "v2-show-more":
       return item.type === "v2-show-more" && previous.hiddenCount === item.hiddenCount;
+    case "new-agent":
+      return item.type === "new-agent" && previous.project === item.project;
     case "section-action":
       return item.type === "section-action" && previous.action === item.action;
   }
@@ -987,7 +990,20 @@ export function withSectionActions(
     if (pending !== null) result.push(pending);
     pending = null;
   };
+  let expandedProject: HomeProjectItem | undefined;
+  const closeProject = () => {
+    if (expandedProject) {
+      result.push({
+        type: "new-agent",
+        key: `new-agent:${expandedProject.key}`,
+        project: expandedProject.project,
+      });
+      expandedProject = undefined;
+    }
+  };
   for (const item of items) {
+    if (item.type !== "agent" && item.type !== "agent-pending") closeProject();
+    if (item.type === "project" && item.expanded) expandedProject = item;
     if (isSectionEnd(item)) flush();
     if (item.type === "section") {
       pending = item.collapsed
@@ -1004,6 +1020,7 @@ export function withSectionActions(
     if (item.type === "projects-empty" && item.unsupported) pending = null;
     result.push(item);
   }
+  closeProject();
   flush();
   return result;
 }

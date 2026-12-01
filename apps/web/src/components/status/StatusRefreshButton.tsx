@@ -24,7 +24,7 @@ export function StatusRefreshButton(props: { readonly refresh: StatusRefresh }) 
             variant="ghost"
             size="icon-sm"
             className={cn(
-              "text-muted-foreground hover:text-foreground",
+              "size-[26px] rounded-(--r-row) text-(--text-3) hover:text-(--text)",
               blockedReason !== null && "opacity-50",
             )}
             aria-label={STATUS_REFRESH_LABEL}

@@ -609,7 +609,7 @@ export const BranchToolbar = memo(function BranchToolbar({
       ref={setStripElement}
       data-compact={labelsOverflow ? "" : undefined}
       className={cn(
-        "gap-1 text-xs font-normal text-muted-foreground/70",
+        "gap-1 text-xs font-normal text-muted-foreground/70 group-has-data-[composer-settings-trigger]/composer-surface:pt-0",
         // A non-Git strip with no visible composer controls should occupy no
         // space, but its host must retain a prospective width so controls can
         // become visible again when the chat view grows.
@@ -617,7 +617,7 @@ export const BranchToolbar = memo(function BranchToolbar({
       )}
     >
       {showGitControls ? (
-        <div className="contents @3xl/composer-surface:hidden">
+        <div className="contents @3xl/composer-surface:hidden group-has-data-[composer-settings-trigger]/composer-surface:hidden">
           <MobileRunContextSelector
             forceNewWorktree={forceNewWorktree}
             autoEnvironmentLabel={autoEnvironmentLabel}
@@ -640,7 +640,7 @@ export const BranchToolbar = memo(function BranchToolbar({
       {showGitControls || showEnvironmentIndicator ? (
         <div
           className={cn(
-            "min-h-7 min-w-10 items-center gap-1 sm:min-h-6",
+            "min-h-7 min-w-10 items-center gap-1 sm:min-h-6 group-has-data-[composer-settings-trigger]/composer-surface:hidden",
             showGitControls ? "hidden @3xl/composer-surface:flex" : "flex",
             composerControlsHostRef ? "shrink" : "flex-1",
           )}
@@ -676,6 +676,17 @@ export const BranchToolbar = memo(function BranchToolbar({
             />
           ) : null}
         </div>
+      ) : null}
+
+      {showGitControls && previousWorktreeLabel ? (
+        <button
+          type="button"
+          onClick={onUsePreviousWorktree}
+          className="mt-1 hidden min-w-0 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-accent group-has-data-[composer-settings-trigger]/composer-surface:inline-flex"
+        >
+          <HistoryIcon aria-hidden className="size-3 shrink-0" />
+          <span className="truncate">{previousWorktreeLabel}</span>
+        </button>
       ) : null}
 
       {composerControlsHostRef ? (

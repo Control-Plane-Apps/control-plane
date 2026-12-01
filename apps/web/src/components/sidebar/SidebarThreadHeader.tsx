@@ -1,22 +1,15 @@
 /**
- * Sidebar nav. New Chat and Search sit as icons in the title bar, right of the
- * collapse toggle; the search field opens under them on demand.
+ * The sidebar thread search field opens above the pinned navigation rows.
  */
-import { SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
+import { SearchIcon, XIcon } from "lucide-react";
 import {
-  type ComponentProps,
   type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
-  type ReactNode,
   type RefObject,
 } from "react";
 
-import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
-import { SidebarMenuButton } from "../ui/sidebar";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 /** "New Chat (⌘N)", or the bare label when the command has no shortcut. */
 export function sidebarActionTooltip(label: string, shortcutLabel: string | null): string {
@@ -26,48 +19,6 @@ export function sidebarActionTooltip(label: string, shortcutLabel: string | null
 /** The search field shows while opened from its icon, and always while it holds a query. */
 export function isSidebarSearchFieldVisible(open: boolean, query: string): boolean {
   return open || query.length > 0;
-}
-
-/** New Chat and Search as icon buttons, for the title bar beside the collapse toggle. */
-export function SidebarTitlebarActions({
-  onNewChat,
-  newChatDisabled = false,
-  newChatTooltip,
-  searchOpen,
-  onToggleSearch,
-  searchTooltip,
-}: {
-  onNewChat: (event?: ReactMouseEvent<HTMLButtonElement>) => void;
-  newChatDisabled?: boolean;
-  newChatTooltip: string;
-  searchOpen: boolean;
-  onToggleSearch: () => void;
-  searchTooltip: string;
-}) {
-  return (
-    <div className="flex items-center gap-[var(--workspace-titlebar-icon-gap)]">
-      <SidebarHeaderIconButton
-        label="New Chat"
-        tooltip={newChatTooltip}
-        tooltipSide="bottom"
-        disabled={newChatDisabled}
-        onClick={() => onNewChat()}
-        data-testid="sidebar-new-chat"
-      >
-        <SquarePenIcon aria-hidden className="size-4" />
-      </SidebarHeaderIconButton>
-      <SidebarHeaderIconButton
-        label="Search"
-        tooltip={searchTooltip}
-        tooltipSide="bottom"
-        aria-pressed={searchOpen}
-        onClick={onToggleSearch}
-        data-testid="sidebar-search"
-      >
-        <SearchIcon aria-hidden className="size-4" />
-      </SidebarHeaderIconButton>
-    </div>
-  );
 }
 
 export interface SidebarThreadHeaderProps {
@@ -151,56 +102,5 @@ export function SidebarThreadHeader({
         </div>
       </div>
     </div>
-  );
-}
-
-/**
- * Icon button with a tooltip, sized for the header's segmented pair. Spreads
- * unknown props through so it can serve as a popup trigger's render target,
- * which injects its own handlers, ref and aria state.
- */
-export function SidebarHeaderIconButton({
-  label,
-  tooltip = label,
-  tooltipSide = "top",
-  className,
-  children,
-  ...rest
-}: {
-  /** Accessible name; also the tooltip unless `tooltip` says more. */
-  label: string;
-  tooltip?: ReactNode;
-  tooltipSide?: "top" | "bottom";
-  className?: string | undefined;
-  children?: ReactNode;
-} & Omit<
-  ComponentProps<typeof SidebarMenuButton>,
-  "children" | "className" | "tooltip" | "isActive" | "aria-label"
->) {
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <SidebarMenuButton
-            size="icon"
-            type="button"
-            aria-label={label}
-            {...rest}
-            className={cn(
-              "relative size-7 shrink-0 focus-visible:ring-offset-2 focus-visible:ring-offset-sidebar",
-              className,
-            )}
-          />
-        }
-      >
-        {children}
-        {/* Coarse-pointer hit area, matching the rest of the sidebar chrome. */}
-        <span
-          aria-hidden
-          className="pointer-events-none absolute left-1/2 top-1/2 size-[max(100%,3rem)] -translate-1/2 pointer-fine:hidden"
-        />
-      </TooltipTrigger>
-      <TooltipPopup side={tooltipSide}>{tooltip}</TooltipPopup>
-    </Tooltip>
   );
 }

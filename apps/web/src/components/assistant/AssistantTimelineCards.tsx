@@ -37,47 +37,68 @@ export function AssistantTimelineCard({ workEntry }: { workEntry: WorkLogEntry }
 
 function AskCard({ card, value }: { card: AssistantAskCard; value: AssistantTimelineCardsValue }) {
   const count = card.targets.length;
+  const onlyTarget = count === 1 ? card.targets[0] : undefined;
   return (
     <section
       aria-label="Asked across your work"
       className="my-1 overflow-hidden rounded-xl border border-border bg-card"
       data-testid="assistant-ask-card"
     >
-      <div className="flex items-center gap-1.5 px-3.5 py-2 text-xs text-muted-foreground">
+      <div className="flex items-center gap-2 px-3.5 pt-3 text-xs text-muted-foreground">
         <ArrowRightIcon className="size-3.5 shrink-0" aria-hidden />
-        Asked {count} {count === 1 ? "coordinator" : "coordinators"}
-        <span className="flex-1" />
-        <span className="tabular-nums">{card.answeredCount} answered</span>
+        <span className="flex-1">
+          Asked{" "}
+          {onlyTarget ? (
+            <button
+              type="button"
+              aria-label={`Open ${onlyTarget.title}`}
+              onClick={() => value.onOpenCoordinator(onlyTarget.projectId)}
+              className="cursor-pointer hover:text-foreground hover:underline"
+            >
+              {onlyTarget.title}
+            </button>
+          ) : (
+            `${count} coordinators`
+          )}
+        </span>
+        <span className={cn("tabular-nums", card.answeredCount < count && "live-tool-shine")}>
+          {card.answeredCount === 0 && count > 0 ? "Waiting" : `${card.answeredCount} answered`}
+        </span>
       </div>
-      <ul>
+      <p className="px-3.5 pt-2 text-[0.90625rem] leading-[1.3125rem] whitespace-pre-wrap">
+        {card.question || card.title}
+      </p>
+      <ul className="px-3.5 pb-3">
         {card.targets.map((target) => {
+          if (onlyTarget && !target.answer) return null;
           const project = value.projectsById.get(target.projectId);
           return (
-            <li key={target.projectId} className="border-t border-border px-3.5 py-2.5">
-              <div className="flex min-w-0 items-center gap-2 text-[13px]">
-                {project ? (
-                  <ProjectFavicon project={project} className="size-3.5 shrink-0" />
-                ) : null}
-                <span className="shrink-0 font-medium text-foreground">{target.title}</span>
-                <span className="min-w-0 flex-1 truncate text-muted-foreground">{card.title}</span>
-                {target.answer === null ? (
-                  <span className="shrink-0 text-xs text-info-foreground">Waiting</span>
-                ) : null}
-                <button
-                  type="button"
-                  className="h-6 shrink-0 cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground"
-                  onClick={() => value.onOpenCoordinator(target.projectId)}
-                >
-                  Open
-                </button>
-              </div>
-              {target.answer !== null ? (
-                <div className="mt-2 flex gap-2 pl-[22px]">
+            <li key={target.projectId} className="mt-2">
+              {!onlyTarget ? (
+                <div className="flex min-w-0 items-center gap-2 text-xs">
+                  {project ? (
+                    <ProjectFavicon project={project} className="size-3.5 shrink-0" />
+                  ) : null}
+                  <button
+                    type="button"
+                    aria-label={`Open ${target.title}`}
+                    className="min-w-0 cursor-pointer truncate text-left font-medium text-muted-foreground hover:text-foreground hover:underline"
+                    onClick={() => value.onOpenCoordinator(target.projectId)}
+                  >
+                    {target.title}
+                  </button>
+                  {target.answer === null ? (
+                    <span className="ms-auto shrink-0 text-xs text-muted-foreground">Waiting</span>
+                  ) : null}
+                </div>
+              ) : null}
+              {target.answer ? (
+                <div className="mt-2 flex gap-2">
                   <CornerDownLeftIcon
                     className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
                     aria-hidden
                   />
-                  <p className="text-[13px] leading-normal whitespace-pre-wrap text-muted-foreground">
+                  <p className="text-[0.84375rem] leading-5 whitespace-pre-wrap text-secondary-label">
                     {target.answer.text}
                   </p>
                 </div>
@@ -95,7 +116,7 @@ function PingCard({ ping, onReply }: { ping: AssistantPing; onReply: (reply: str
   return (
     <section
       aria-label="Assistant ping"
-      className="my-1 flex gap-2.5 rounded-xl border border-border bg-card px-3.5 py-3"
+      className="my-1 flex gap-2.5 rounded-(--r-panel) border border-border bg-(--surface-2) p-3"
       data-testid="assistant-ping-card"
     >
       <BellIcon className="mt-0.5 size-4 shrink-0 text-attention-foreground" aria-hidden />
@@ -103,11 +124,18 @@ function PingCard({ ping, onReply }: { ping: AssistantPing; onReply: (reply: str
         <p className="text-sm font-medium text-foreground">{ping.title}</p>
         {ping.body ? <p className="mt-0.5 text-sm text-muted-foreground">{ping.body}</p> : null}
         {ping.actions.length > 0 ? (
-          <div className={cn("mt-2 flex items-center gap-1.5", done !== null && "opacity-70")}>
-            {ping.actions.map((action) => (
+          <div
+            className={cn(
+              "mt-2.5 flex flex-wrap items-center gap-1.5",
+              done !== null && "opacity-70",
+            )}
+          >
+            {ping.actions.map((action, index) => (
               <Button
                 key={action.label}
-                size="xs"
+                size="compact"
+                className="px-3"
+                variant={index === 0 ? "default" : "outline"}
                 disabled={done !== null}
                 onClick={() => {
                   setDone(action.label);

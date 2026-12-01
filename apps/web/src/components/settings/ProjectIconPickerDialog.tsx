@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import { deriveProjectIdentity } from "../../projectIdentity";
 import { ProjectImageIcon } from "../ProjectFavicon";
+import { ProjectMark } from "../ProjectMark";
 import { ProjectMonogram } from "../ProjectMonogram";
 import {
   ProjectMonogramText,
@@ -48,6 +49,8 @@ function iconLabel(name: string): string {
 
 export function ProjectIconPickerDialog({
   current,
+  projectId,
+  mark,
   projectName,
   open,
   onOpenChange,
@@ -56,6 +59,8 @@ export function ProjectIconPickerDialog({
 }: {
   readonly current: ProjectIconOverride | null;
   readonly projectName: string;
+  readonly projectId: string;
+  readonly mark?: string | null | undefined;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onSelect: (icon: ProjectIconOverride) => void;
@@ -257,9 +262,10 @@ export function ProjectIconPickerDialog({
               {imageDataUrl ? (
                 <ProjectImageIcon dataUrl={imageDataUrl} className="size-12" />
               ) : (
-                <ProjectMonogram
-                  text={automatic.monogram}
-                  color={automatic.color}
+                <ProjectMark
+                  projectId={projectId}
+                  projectName={projectName}
+                  mark={mark}
                   className="size-12 opacity-50"
                 />
               )}
@@ -353,7 +359,7 @@ export function ProjectIconPickerDialog({
           )}
         </DialogPanel>
         <DialogFooter>
-          {current && onClear ? (
+          {(current || mark) && onClear ? (
             <Button
               variant="ghost"
               className="sm:mr-auto"

@@ -1,7 +1,7 @@
 import { View } from "react-native";
 
-import { AppText as Text } from "./AppText";
 import { cn } from "../lib/cn";
+import { AppText as Text } from "./AppText";
 
 export interface StatusTone {
   readonly label: string;
@@ -9,25 +9,26 @@ export interface StatusTone {
   readonly textClassName: string;
 }
 
+const tones = {
+  you: { pillClassName: "bg-you-surface", textClassName: "text-you-text" },
+  agent: { pillClassName: "bg-agent-surface", textClassName: "text-agent-text" },
+  ok: { pillClassName: "bg-ok-surface", textClassName: "text-ok-text" },
+  bad: { pillClassName: "bg-bad-surface", textClassName: "text-bad-text" },
+} as const;
+
 export function StatusPill(
-  props: StatusTone & {
+  props: (StatusTone | { readonly tone: keyof typeof tones; readonly label: string }) & {
     readonly size?: "default" | "compact";
   },
 ) {
-  const size = props.size ?? "default";
+  const { pillClassName, textClassName } = "tone" in props ? tones[props.tone] : props;
   return (
-    <View
-      className={cn(
-        "rounded-full",
-        size === "compact" ? "px-2.5 py-1" : "px-3 py-1.5",
-        props.pillClassName,
-      )}
-    >
+    <View className={cn("self-start rounded-full px-2 py-1", pillClassName)}>
       <Text
         className={cn(
-          "font-t3-bold",
-          size === "compact" ? "text-2xs" : "text-xs",
-          props.textClassName,
+          "font-t3-medium",
+          props.size === "compact" ? "text-xs" : "text-[13.5px]",
+          textClassName,
         )}
       >
         {props.label}

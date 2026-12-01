@@ -1,3 +1,6 @@
+import type { ProposedPlanActions } from "./ComposerPlanFollowUpBanner";
+import { WorkingTimer } from "./WorkingTimer";
+import "./timeline.css";
 import { ArrowUpIcon, ClockIcon, ReplyIcon } from "lucide-react";
 import { AssistantTimelineCard } from "../assistant/AssistantTimelineCards";
 import { TaskProposalBlock } from "../tasks/TaskProposalBlock";
@@ -286,7 +289,12 @@ import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 // components (WorkingTimer, LiveElapsed) handle it.
 // ---------------------------------------------------------------------------
 
+interface TimelinePlanActions extends ProposedPlanActions {
+  planId: string;
+}
+
 interface TimelineRowSharedState {
+  planActions: TimelinePlanActions | null;
   citationRequest: AssistantCitationTarget | null;
   listRef: React.RefObject<LegendListRef | null>;
   timestampFormat: TimestampFormat;
@@ -385,7 +393,7 @@ function TimelineLoadEarlierHeader({
 }) {
   return (
     <div className={fade ? "pt-[var(--workspace-titlebar-scroll-fade-height)]" : "pt-3 sm:pt-4"}>
-      <div className="mx-auto w-full max-w-3xl pb-2">
+      <div className="mx-auto w-full max-w-(--msg-width) pb-2">
         <button
           type="button"
           onClick={onLoadEarlier}
@@ -464,6 +472,7 @@ interface MessagesTimelineProps {
   onOpenTurnDiff: (turnId: TurnId, filePath?: string) => void;
   supportsConversationRollback: boolean;
   onRevertToTurnCount: (targetTurnCount: number, messageId: MessageId) => void;
+  planActions?: TimelinePlanActions | null;
   onUseArtifactTemplate?: (template: CodexArtifactTemplate) => void;
   isRevertingCheckpoint: boolean;
   onImageExpand: (preview: ExpandedImagePreview) => void;
@@ -541,6 +550,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   onOpenTurnDiff,
   supportsConversationRollback,
   onRevertToTurnCount,
+  planActions = null,
   onUseArtifactTemplate = NOOP_USE_ARTIFACT_TEMPLATE,
   isRevertingCheckpoint,
   onImageExpand,
@@ -1272,6 +1282,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       skills,
       activeThreadEnvironmentId,
       onRevertToTurnCount,
+      planActions,
       onUseArtifactTemplate,
       onImageExpand,
       onFileOpen,
@@ -1312,6 +1323,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       skills,
       activeThreadEnvironmentId,
       onRevertToTurnCount,
+      planActions,
       onUseArtifactTemplate,
       onImageExpand,
       onFileOpen,
@@ -1379,7 +1391,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   // from TimelineRowCtx, which propagates through LegendList's memo.
   const renderItem = useCallback(
     ({ item }: { item: MessagesTimelineRow }) => (
-      <div className="mx-auto w-full min-w-0 max-w-3xl overflow-x-clip" data-timeline-root="true">
+      <div
+        className="mx-auto w-full min-w-0 max-w-(--msg-width) overflow-x-clip px-3 sm:px-7"
+        data-timeline-root="true"
+      >
         <TimelineRowContent row={item} />
       </div>
     ),
@@ -1390,7 +1405,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     if (hideEmptyPlaceholder) {
       // Occupy the pane with the theme surface so a thread switch cannot
       // punch a hole through to the window chrome (white in light mode).
-      return <div className="h-full min-h-0 bg-background" data-timeline-loading="true" />;
+      return <div className="h-full min-h-0 bg-(--surface)" data-timeline-loading="true" />;
     }
     if (emptyPlaceholder) {
       return emptyPlaceholder;
@@ -1454,7 +1469,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
             onScroll={handleScroll}
             onItemSizeChanged={reportContentOverflow}
             className={cn(
-              "scrollbar-gutter-both h-full min-h-0 overflow-x-hidden overscroll-y-contain px-3 [overflow-anchor:none] sm:px-5",
+              "scrollbar-gutter-both h-full min-h-0 overflow-x-hidden overscroll-y-contain [overflow-anchor:none]",
               topFadeEnabled && "topbar-scroll-fade",
             )}
             ListHeaderComponent={
@@ -1922,9 +1937,11 @@ function QueuedMessageTimelineRow({
       : "Sends after the messages above it";
   return (
     <div className="flex flex-col items-end" data-queued-message-id={queuedMessage.id}>
-      <div className="max-w-[80%] rounded-2xl border border-dashed border-foreground p-3 text-foreground dark:border-border dark:text-message-foreground/80">
+      <div className="max-w-[82%] rounded-(--r-bubble) border border-dashed border-(--border-strong) bg-(--surface-2) px-[15px] py-[9px] text-foreground">
         {text.length > 0 ? (
-          <div className="whitespace-pre-wrap break-words text-sm">{text}</div>
+          <div className="whitespace-pre-wrap break-words text-[0.9375rem] leading-[1.375rem]">
+            {text}
+          </div>
         ) : null}
         {attachmentCount > 0 || contextCount > 0 ? (
           <div className={cn("text-secondary-label text-xs", text.length > 0 && "mt-1.5")}>
@@ -2009,7 +2026,7 @@ function TimelineDividerRow({ row }: { row: Extract<TimelineRow, { kind: "divide
     <div
       role="separator"
       aria-label={row.label}
-      className="mx-auto flex w-full max-w-3xl items-center gap-3 py-1 text-muted-foreground text-xs"
+      className="mx-auto flex w-full max-w-(--msg-width) items-center gap-3 py-1 text-muted-foreground text-xs"
     >
       <span className="h-px flex-1 bg-border/70" />
       <span className="flex shrink-0 items-center gap-1.5">
@@ -2316,7 +2333,7 @@ function UserTimelineRow({
   );
 
   return (
-    <div className="group flex flex-col items-end gap-1">
+    <div className="group relative flex flex-col items-end gap-1">
       {attribution && ctx.assistantTimeline ? (
         <button
           type="button"
@@ -2398,11 +2415,8 @@ function UserTimelineRow({
       {showBubble ? (
         <div
           data-quote-reply-flash-target
-          className={
-            scheduledLabel === null
-              ? "relative max-w-[80%] rounded-2xl bg-message p-3 text-message-foreground"
-              : "relative max-w-[80%] rounded-2xl border border-border p-3 text-foreground"
-          }
+          data-user-message-bubble
+          className="relative max-w-[82%] rounded-(--r-bubble) bg-message px-[15px] py-[9px] text-message-foreground"
         >
           {unchippedFiles.length > 0 || unknownAttachments.length > 0 ? (
             <div className="mb-2 flex flex-col gap-1">
@@ -2505,7 +2519,7 @@ function UserTimelineRow({
           </div>
         </div>
       ) : null}
-      <div className="flex w-full max-w-[80%] items-center justify-end pe-1 text-xs tabular-nums opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover:opacity-100">
+      <div className="absolute end-0 top-full flex max-w-full items-center justify-end pe-1 text-xs tabular-nums opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover:opacity-100">
         <div className="flex shrink-0 items-center gap-2">
           <Tooltip>
             <TooltipTrigger render={<p className="text-muted-foreground text-xs tabular-nums" />}>
@@ -2651,13 +2665,13 @@ function TurnFoldTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "turn-
   const Icon = row.expanded ? ChevronDownIcon : ChevronRightIcon;
 
   return (
-    <div className="group/timeline-row relative flex items-center gap-1 border-b border-border/60 pb-2 pe-0.5 pt-1">
+    <div className="group/timeline-row relative flex items-center gap-1 pe-0.5 pt-1">
       <button
         type="button"
         aria-expanded={row.expanded}
         data-scroll-anchor-ignore
         onClick={() => ctx.onToggleTurnFold(row.turnId)}
-        className="flex cursor-pointer select-none items-center gap-1 rounded-md px-1 text-sm leading-relaxed text-muted-foreground tabular-nums transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+        className="flex cursor-pointer select-none items-center gap-1 rounded-md text-xs leading-5 text-muted-foreground tabular-nums transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
       >
         <span>{row.label}</span>
         <Icon className="size-3.5" />
@@ -2685,7 +2699,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
 
   return (
     <>
-      <div className="relative min-w-0 rounded-md px-1 py-0.5" data-quote-reply-flash-target>
+      <div className="relative min-w-0 rounded-md" data-quote-reply-flash-target>
         <MessageAuthorHeading>Control Plane</MessageAuthorHeading>
         {canReply && !row.showAssistantMeta ? (
           // Commentary rows have no meta row, so their Reply floats at the top corner.
@@ -2851,6 +2865,7 @@ function ProposedPlanTimelineRow({
   return (
     <div className="min-w-0 px-1 py-0.5">
       <ProposedPlanCard
+        actions={ctx.planActions?.planId === row.proposedPlan.id ? ctx.planActions : null}
         planMarkdown={row.proposedPlan.planMarkdown}
         environmentId={ctx.activeThreadEnvironmentId}
         threadRef={ctx.threadRef ?? undefined}
@@ -2879,7 +2894,7 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
     "Working..."
   );
   return (
-    <div className="border-b border-border/60 pb-2 pt-1">
+    <div className="pt-1">
       <div className="flex h-6 min-w-0 items-baseline gap-2 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
         <span
           ref={shimmer ? observeVisibleAnimation : undefined}
@@ -3211,29 +3226,6 @@ function CompactingLabel() {
 // Self-ticking labels — update their own text nodes so elapsed-time display
 // does not create a React commit every second while a response is streaming.
 // ---------------------------------------------------------------------------
-
-/** Live elapsed time for the "Working for" label. */
-function WorkingTimer({ createdAt }: { createdAt: string }) {
-  const textRef = useRef<HTMLSpanElement>(null);
-  const initialText = formatWorkingTimerNow(createdAt);
-
-  useEffect(() => {
-    const updateText = () => {
-      if (textRef.current) {
-        textRef.current.textContent = formatWorkingTimerNow(createdAt);
-      }
-    };
-    updateText();
-    const id = setInterval(updateText, 1000);
-    return () => clearInterval(id);
-  }, [createdAt]);
-
-  return (
-    <span ref={textRef} className="tabular-nums">
-      {initialText}
-    </span>
-  );
-}
 
 // ---------------------------------------------------------------------------
 // Extracted row sections — own their state / store subscriptions so changes
@@ -4335,14 +4327,30 @@ const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(prop
 }) {
   const [expanded, setExpanded] = useState(false);
   const hasVisibleBody = props.text.trim().length > 0;
-  const canCollapse = hasVisibleBody && shouldCollapseUserMessage(props.text);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [overflows, setOverflows] = useState<boolean | null>(null);
+  useLayoutEffect(() => {
+    if (!hasVisibleBody) return;
+    const content = bodyRef.current?.firstElementChild;
+    if (!content || !(content instanceof HTMLElement)) return;
+    const measure = () => {
+      const lineHeight = Number.parseFloat(getComputedStyle(content).lineHeight);
+      setOverflows(content.offsetHeight > lineHeight * 3 + 1);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [hasVisibleBody]);
+  const canCollapse = hasVisibleBody && (overflows ?? shouldCollapseUserMessage(props.text));
   const isCollapsed = canCollapse && !expanded;
 
   return (
     <div>
       {hasVisibleBody ? (
         <div
-          className={cn("relative", isCollapsed && "max-h-44 overflow-hidden")}
+          className={cn("relative", isCollapsed && "max-h-[4.125rem] overflow-hidden")}
+          ref={bodyRef}
           data-user-message-body="true"
           data-user-message-collapsed={isCollapsed ? "true" : "false"}
           data-user-message-collapsible={canCollapse ? "true" : "false"}
@@ -4505,25 +4513,6 @@ function useStableRows(rows: MessagesTimelineRow[], identity: string): MessagesT
 // ---------------------------------------------------------------------------
 // Pure helpers
 // ---------------------------------------------------------------------------
-
-function formatWorkingTimer(startIso: string, endIso: string): string | null {
-  const startedAtMs = Date.parse(startIso);
-  const endedAtMs = Date.parse(endIso);
-  if (!Number.isFinite(startedAtMs) || !Number.isFinite(endedAtMs)) {
-    return null;
-  }
-
-  const elapsedSeconds = Math.max(0, Math.floor((endedAtMs - startedAtMs) / 1000));
-  if (elapsedSeconds < 60) {
-    return `${elapsedSeconds}s`;
-  }
-
-  return formatDuration(elapsedSeconds * 1_000);
-}
-
-function formatWorkingTimerNow(startIso: string): string {
-  return formatWorkingTimer(startIso, new Date().toISOString()) ?? "0s";
-}
 
 type WorkEntryIconName =
   | "bot"
@@ -4976,7 +4965,7 @@ const AgentSpawnRow = memo(function AgentSpawnRow(props: {
         />
       </button>
       {expanded ? (
-        <div className="ms-7 mt-0.5 flex flex-col">
+        <div className="mt-1.5 flex flex-col rounded-(--r-panel) border border-border p-1">
           {agents.map((agent) => (
             <AgentSpawnMemberRow key={agent.id} agent={agent} onToggleEntry={props.onToggleEntry} />
           ))}
@@ -5068,7 +5057,7 @@ function AgentSpawnMemberRow({
           : undefined
       }
       className={cn(
-        "flex flex-col rounded-md px-1 py-0.5 transition-colors",
+        "flex min-h-[34px] flex-col justify-center rounded-(--r-row) px-2.5 py-1 transition-colors",
         canExpand &&
           "cursor-pointer hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
       )}
@@ -5269,6 +5258,28 @@ const AgentMessageTimelineRow = memo(function AgentMessageTimelineRow({
   );
 });
 
+function toolActionLabel(entry: TimelineWorkEntry, preview: string, failed: boolean) {
+  const action = toolGroupAction(entry);
+  const running = entry.toolLifecycleStatus === "inProgress";
+  let label: string;
+  if (action === "command" && preview === entry.command) {
+    label = running ? "Running" : "Ran";
+  } else if (
+    action === "edit" &&
+    entry.changedFiles?.length &&
+    !/^Changed |^Edited /i.test(preview)
+  ) {
+    label = running ? "Editing" : "Edited";
+  } else if (action === "read" && preview === entry.detail) {
+    label = running ? "Reading" : "Read";
+  } else {
+    return null;
+  }
+  if (entry.toolLifecycleStatus === "stopped") return "Stopped";
+  if (entry.toolLifecycleStatus === "declined") return "Declined";
+  return failed ? "Failed" : label;
+}
+
 const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
   workEntry: TimelineWorkEntry;
   workspaceRoot: string | undefined;
@@ -5316,6 +5327,7 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
       ? undefined
       : (workEntry.toolIcon ?? workEntry.toolSource?.icon);
   const previewText = displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot);
+  const actionLabel = toolActionLabel(workEntry, previewText, showFailedIndicator);
   const answerPreview = workEntry.questionAnswer
     ? getQuestionAnswerPreview(workEntry.questionAnswer)
     : null;
@@ -5398,18 +5410,29 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
       {...rowToggleProps}
     >
       <div className="flex select-none items-center gap-1.5 transition-[opacity,translate] duration-200">
-        <span
-          className={iconWrapperClass}
-          role={showFailedIndicator ? "img" : undefined}
-          aria-label={showFailedIndicator ? "Tool call failed" : undefined}
-        >
-          <ToolActivityIconView
-            icon={entryToolIcon}
-            fallbackName={entryIconName}
-            className="block size-4 shrink-0 stroke-[1.8]"
-            muted
-          />
-        </span>
+        {actionLabel ? (
+          <span
+            className={cn(
+              "w-14 shrink-0 text-[0.8125rem]",
+              showFailedIndicator ? "text-destructive" : "text-muted-foreground",
+            )}
+          >
+            {actionLabel}
+          </span>
+        ) : (
+          <span
+            className={iconWrapperClass}
+            role={showFailedIndicator ? "img" : undefined}
+            aria-label={showFailedIndicator ? "Tool call failed" : undefined}
+          >
+            <ToolActivityIconView
+              icon={entryToolIcon}
+              fallbackName={entryIconName}
+              className="block size-4 shrink-0 stroke-[1.8]"
+              muted
+            />
+          </span>
+        )}
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <div className="min-w-0 flex-1 overflow-hidden">
             <p className="flex min-w-0 w-full items-baseline gap-1.5 text-sm leading-relaxed">
@@ -5418,6 +5441,7 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
                   answerPreview ? "shrink-0" : "min-w-0 flex-1",
                   expanded ? "whitespace-pre-wrap break-words select-text" : "truncate",
                   headingClass,
+                  actionLabel && "font-mono text-[0.78125rem] leading-5",
                 )}
                 onClick={expanded ? stopRowToggleWhileSelectingText : undefined}
                 onPointerDown={expanded ? stopRowToggle : undefined}

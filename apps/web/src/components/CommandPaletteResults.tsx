@@ -106,55 +106,19 @@ export function CommandPaletteResults(props: CommandPaletteResultsProps) {
         <CommandGroup items={group.items} key={group.value}>
           <CommandGroupLabel className="ps-[9px]">{group.label}</CommandGroupLabel>
           <CommandCollection>
-            {(item) =>
-              item.disabled ? (
-                <DisabledCommandPaletteResultRow item={item} key={item.value} />
-              ) : (
-                <CommandPaletteResultRow
-                  item={item}
-                  key={item.value}
-                  keybindings={props.keybindings}
-                  isActive={props.highlightedItemValue === item.value}
-                  onExecuteItem={props.onExecuteItem}
-                />
-              )
-            }
+            {(item) => (
+              <CommandPaletteResultRow
+                item={item}
+                key={item.value}
+                keybindings={props.keybindings}
+                isActive={props.highlightedItemValue === item.value}
+                onExecuteItem={props.onExecuteItem}
+              />
+            )}
           </CommandCollection>
         </CommandGroup>
       ))}
     </CommandList>
-  );
-}
-
-function DisabledCommandPaletteResultRow(props: {
-  item: CommandPaletteActionItem | CommandPaletteSubmenuItem;
-}) {
-  return (
-    <div className="flex min-h-8 select-none items-center gap-2 rounded-sm px-2 py-1.5 text-base opacity-64 sm:min-h-7 sm:text-sm">
-      {props.item.icon}
-      {props.item.description || props.item.threadContentMatch ? (
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="flex min-w-0 items-center gap-1.5 text-sm text-foreground">
-            {props.item.titleLeadingContent}
-            <span className="truncate">{props.item.title}</span>
-          </span>
-          {props.item.threadContentMatch ? (
-            <ThreadContentMatch match={props.item.threadContentMatch} />
-          ) : null}
-          {props.item.description ? (
-            <span className="min-w-0 text-muted-foreground/70 text-xs">
-              {props.item.description}
-            </span>
-          ) : null}
-        </span>
-      ) : (
-        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm text-foreground">
-          {props.item.titleLeadingContent}
-          <span className="truncate">{props.item.title}</span>
-        </span>
-      )}
-      {props.item.titleTrailingContent}
-    </div>
   );
 }
 
@@ -168,8 +132,17 @@ function CommandPaletteResultRow(props: {
     ? shortcutLabelForCommand(props.keybindings, props.item.shortcutCommand)
     : null;
 
+  const command = props.item.shortcutCommand;
+  const desktopShortcut =
+    !shortcutLabel && (command === "assistant.open" || command === "tasks.open")
+      ? shortcutLabelForCommand(props.keybindings, command, {
+          context: { isDesktop: true, isWeb: false },
+        })
+      : null;
+
   return (
     <CommandItem
+      disabled={props.item.disabled ?? false}
       value={props.item.value}
       className={cn(
         "cursor-pointer gap-2 hover:bg-transparent hover:text-inherit data-highlighted:bg-transparent data-highlighted:text-inherit data-selected:bg-transparent data-selected:text-inherit [&[data-highlighted][data-selected]]:bg-transparent [&[data-highlighted][data-selected]]:text-inherit",
@@ -182,7 +155,9 @@ function CommandPaletteResultRow(props: {
         props.onExecuteItem(props.item);
       }}
     >
-      {props.item.icon}
+      <span className="inline-flex w-5 shrink-0 items-center justify-center [&>svg]:size-4">
+        {props.item.icon}
+      </span>
       {props.item.description || props.item.threadContentMatch ? (
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="flex min-w-0 items-center gap-1.5 text-sm text-foreground">
@@ -210,7 +185,12 @@ function CommandPaletteResultRow(props: {
           {props.item.timestamp}
         </span>
       ) : null}
-      {shortcutLabel ? <CommandShortcut>{shortcutLabel}</CommandShortcut> : null}
+      {shortcutLabel || desktopShortcut ? (
+        <CommandShortcut>
+          {desktopShortcut ? <span className="text-(--text-3)">Desktop · </span> : null}
+          {shortcutLabel ?? desktopShortcut}
+        </CommandShortcut>
+      ) : null}
       {props.item.kind === "submenu" ? (
         <ChevronRightIcon className="-me-0.5 ms-auto size-4 shrink-0 text-muted-foreground/70" />
       ) : null}

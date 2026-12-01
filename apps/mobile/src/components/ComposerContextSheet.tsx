@@ -31,6 +31,7 @@ import { VideoPreviewModal } from "./VideoPreviewModal";
 import { ComposerContextAttachment } from "./ComposerContextAttachment";
 import { AppText as Text } from "./AppText";
 import { SymbolView } from "./AppSymbol";
+import { FoundationSheetSurface } from "./FoundationSurfaces";
 import { ContextSheetSize } from "./ContextSheetSize";
 import { useAppearancePreferences } from "../features/settings/appearance/AppearancePreferencesProvider";
 import { getMobileTerminalTheme } from "../features/terminal/terminalTheme";
@@ -201,8 +202,7 @@ export function ComposerContextSheet(props: {
             style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}
           />
         ) : null}
-        <View
-          className="overflow-hidden rounded-t-3xl bg-sheet-solid"
+        <FoundationSheetSurface
           style={
             Platform.OS === "android"
               ? {
@@ -428,7 +428,7 @@ export function ComposerContextSheet(props: {
               </Pressable>
             ) : null}
           </ScrollView>
-        </View>
+        </FoundationSheetSurface>
       </View>
     </Modal>
   );

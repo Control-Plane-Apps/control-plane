@@ -6,6 +6,7 @@ import {
   describeDecisionDeadline,
   formatStatusAge,
   groupProjectStatuses,
+  holdReplyText,
   isRecommendationPending,
   recommendationKey,
   recommendationReplyText,
@@ -53,6 +54,19 @@ describe("groupProjectStatuses", () => {
 });
 
 describe("one-tap answer", () => {
+  it("keeps a queued Hold tied to the question the user saw", () => {
+    const row = status({ id: "payments", state: "needs-you", decision });
+    const text = holdReplyText(row, decision);
+    expect(parseStatusReply(text)).toMatchObject({
+      statusId: row.id,
+      revision: Date.parse(OPENED),
+      body: "Decline this recommendation.",
+    });
+    expect(isRecommendationPending({ status: row, queuedTexts: [text], sentKeys: new Set() })).toBe(
+      true,
+    );
+  });
+
   it("sends the recommendation with the workstream and question version", () => {
     const row = status({ id: "payments", title: "Payments retry", state: "needs-you", decision });
     const text = recommendationReplyText(row, decision);

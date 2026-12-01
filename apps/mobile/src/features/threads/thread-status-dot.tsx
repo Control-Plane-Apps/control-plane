@@ -7,19 +7,19 @@ import {
 import { useCallback, useSyncExternalStore } from "react";
 import { View } from "react-native";
 
+import { cn } from "../../lib/cn";
 import { getThreadVisitMap, subscribeThreadVisits } from "../../state/thread-visits";
 
-// Paper and clay status hues, mid-tones that read on both light and dark rows.
 const STATUS_DOTS = {
-  approval: { label: "Approval", color: "#d97706" },
-  input: { label: "Input", color: "#c2622f" },
-  working: { label: "Working", color: "#3d8fb0" },
-  monitoring: { label: "Monitoring", color: "#3d8fb0" },
-  failed: { label: "Failed", color: "#d14b3a" },
+  approval: { label: "Approval", color: "bg-you" },
+  input: { label: "Input", color: "bg-you" },
+  working: { label: "Working", color: "bg-agent" },
+  monitoring: { label: "Monitoring", color: "bg-agent" },
+  failed: { label: "Failed", color: "bg-bad" },
   ready: { label: "Ready", color: null },
 } as const;
 
-const UNREAD_DOT = { label: "Unread completion", color: "#5f8c1f" } as const;
+const UNREAD_DOT = { label: "Unread completion", color: "bg-ok" } as const;
 
 /** The static dot of a Project row or a collapsed section or folder. Null draws none. */
 export function rollupDotColor(status: SidebarRollupStatus): string | null {
@@ -39,10 +39,9 @@ export function useThreadStatusDot(thread: EnvironmentThreadShell) {
   const getVisit = useCallback(() => getThreadVisitMap()[threadKey], [threadKey]);
   const lastVisitedAt = useSyncExternalStore(subscribeThreadVisits, getVisit);
   const status = resolveSidebarThreadStatus(thread);
-  if (status === "ready" && hasUnseenCompletion({ latestTurn: thread.latestTurn, lastVisitedAt })) {
-    return UNREAD_DOT;
-  }
-  return STATUS_DOTS[status];
+  const unread = hasUnseenCompletion({ latestTurn: thread.latestTurn, lastVisitedAt });
+  const dot = status === "ready" && unread ? UNREAD_DOT : STATUS_DOTS[status];
+  return { ...dot, unread };
 }
 
 const GROUPED_DOT_STYLE = { width: 7, height: 7, borderRadius: 3.5 } as const;
@@ -58,25 +57,15 @@ export function ThreadStatusDot({
   readonly color: string | null;
   readonly grouped?: boolean;
 }) {
+  const background = color ?? "bg-foreground-muted/40";
   if (grouped) {
     return (
-      <View
-        accessible={false}
-        className={color === null ? "shrink-0 bg-foreground-muted/40" : "shrink-0"}
-        style={
-          color === null ? GROUPED_DOT_STYLE : { ...GROUPED_DOT_STYLE, backgroundColor: color }
-        }
-      />
+      <View accessible={false} className={cn("shrink-0", background)} style={GROUPED_DOT_STYLE} />
     );
   }
   return (
     <View className="size-4 shrink-0 items-center justify-center" accessible={false}>
-      <View
-        className={
-          color === null ? "size-1.5 rounded-full bg-foreground-muted/40" : "size-1.5 rounded-full"
-        }
-        style={color === null ? undefined : { backgroundColor: color }}
-      />
+      <View className={cn("size-1.5 rounded-full", background)} />
     </View>
   );
 }

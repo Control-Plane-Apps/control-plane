@@ -9,9 +9,8 @@ const MODES: ReadonlyArray<{ id: ThemePreferenceMode; label: string; ariaLabel: 
   { id: "dark", label: "Dark", ariaLabel: "Use dark mode" },
 ];
 
-const PAPER_AND_CLAY = STANDARD_THEME_CARDS[0]!;
+const WORKBENCH = STANDARD_THEME_CARDS[0]!;
 
-/** Light, dark, or follow the system. Paper and clay is the only palette. */
 export function AppearanceModePicker({
   appearanceMode,
   setAppearanceMode,
@@ -19,8 +18,8 @@ export function AppearanceModePicker({
   appearanceMode: ThemePreferenceMode;
   setAppearanceMode: (mode: ThemePreferenceMode) => boolean;
 }) {
-  const light = previewColorsOf(PAPER_AND_CLAY, "light");
-  const dark = previewColorsOf(PAPER_AND_CLAY, "dark");
+  const light = previewColorsOf(WORKBENCH, "light");
+  const dark = previewColorsOf(WORKBENCH, "dark");
   return (
     <div aria-label="Appearance mode" className="grid w-full grid-cols-3 gap-3" role="group">
       {MODES.map((mode) => {

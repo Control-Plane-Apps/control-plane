@@ -13,13 +13,15 @@ import {
   DEFAULT_SERVER_SETTINGS,
   type EnvironmentId,
   type ModelSelection,
+  resolveProjectMark,
   type ProjectIconOverride,
+  type ProjectMarkId,
   type ThreadId,
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { useNavigate } from "@tanstack/react-router";
-import { FolderOpenIcon } from "lucide-react";
+import { ChevronDownIcon, FolderOpenIcon, FolderPlusIcon, GitForkIcon, XIcon } from "lucide-react";
 import {
   lazy,
   Suspense,
@@ -36,7 +38,6 @@ import { findProjectByPath } from "../../lib/projectPaths";
 import { cn, newProjectId, newThreadId } from "../../lib/utils";
 import { readLocalApi } from "../../localApi";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
-import { deriveProjectIdentity } from "../../projectIdentity";
 import {
   applyProviderInstanceSettings,
   deriveProviderInstanceEntries,
@@ -46,6 +47,7 @@ import {
 import { useProjects, useThreadShells } from "../../state/entities";
 import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
 import { filesystemEnvironment } from "../../state/filesystem";
+import { sourceControlEnvironment } from "../../state/sourceControl";
 import { projectEnvironment } from "../../state/projects";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { threadEnvironment } from "../../state/threads";
@@ -54,11 +56,12 @@ import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { ProjectFavicon } from "../ProjectFavicon";
-import { ProjectMonogram } from "../ProjectMonogram";
+import { ProjectMarkPicker } from "../ProjectMarkPicker";
+import { ProjectMark } from "../ProjectMark";
 import { Button } from "../ui/button";
 import {
   Dialog,
-  DialogDescription,
+  DialogClose,
   DialogFooter,
   DialogHeader,
   DialogPanel,
@@ -135,6 +138,9 @@ export default function NewProjectDialog(props: {
       readShowsFilePresent(await readFile({ environmentId, input: { cwd, relativePath } })),
     [readFile],
   );
+  const cloneRepository = useAtomCommand(sourceControlEnvironment.cloneRepository, {
+    reportFailure: false,
+  });
   const createProject = useAtomCommand(projectEnvironment.create, { reportFailure: false });
   const updateProject = useAtomCommand(projectEnvironment.update, { reportFailure: false });
   const writeFile = useAtomCommand(projectEnvironment.writeFile, { reportFailure: false });
@@ -183,14 +189,19 @@ export default function NewProjectDialog(props: {
     environment?.connection.phase === "connected" &&
     serverConfig?.environment.capabilities.assistants === true;
 
+  const [draftProjectId] = useState(newProjectId);
   const [name, setName] = useState(convertProject?.title ?? "");
   // Null until the user picks one, so an existing workspace keeps its icon.
-  const [chosenIcon, setChosenIcon] = useState<ProjectIconOverride | null>(null);
+  const [artwork, setArtwork] = useState<
+    { mark: ProjectMarkId } | { icon: ProjectIconOverride } | null
+  >(null);
   const [iconPickerOpen, setIconPickerOpen] = useState(false);
   const [folderMode, setFolderMode] = useState<FolderMode>(isConvert ? "existing" : "new");
   // Null follows the default folder; a string is the user's own path.
   const [typedNewPath, setTypedNewPath] = useState<string | null>(null);
   const [existingPath, setExistingPath] = useState(convertProject?.workspaceRoot ?? "");
+  const [cloning, setCloning] = useState(false);
+  const [cloneUrl, setCloneUrl] = useState<string | null>(null);
   const [coordinatorMode, setCoordinatorMode] = useState<"new" | "existing">("new");
   const [chosenCoordinatorId, setChosenCoordinatorId] = useState<ThreadId | null>(null);
   const [chosenModel, setChosenModel] = useState<ModelSelection | null>(null);
@@ -306,7 +317,19 @@ export default function NewProjectDialog(props: {
   // Submit converts exactly when the resolved folder is a live workspace. Until
   // the folder resolves, keep the kind the dialog was opened as.
   const convertsWorkspace = folder.kind === "ok" ? existingWorkspace !== null : isConvert;
-  const icon = chosenIcon ?? existingWorkspace?.projectIcon ?? null;
+  const sourceWorkspace = existingWorkspace ?? (folder.kind === "pending" ? convertProject : null);
+  const icon = artwork
+    ? "icon" in artwork
+      ? artwork.icon
+      : null
+    : (sourceWorkspace?.projectIcon ?? null);
+  const mark = artwork ? ("mark" in artwork ? artwork.mark : null) : sourceWorkspace?.mark;
+  const projectId = sourceWorkspace?.id ?? draftProjectId;
+  const faviconPath = sourceWorkspace?.faviconPath ?? null;
+  const selectedMark =
+    mark || (!icon && !faviconPath)
+      ? resolveProjectMark({ id: projectId, title: name, mark })
+      : null;
   const hasAgentsFile = folder.kind === "ok" && folder.hasAgentsFile;
 
   // ----- model -----
@@ -350,7 +373,12 @@ export default function NewProjectDialog(props: {
             ? "No providers are available on this environment."
             : null;
   const canSubmit =
-    !isSubmitting && trimmedName.length > 0 && folder.kind === "ok" && blocker === null;
+    !isSubmitting &&
+    !cloning &&
+    cloneUrl === null &&
+    trimmedName.length > 0 &&
+    folder.kind === "ok" &&
+    blocker === null;
 
   const reportError = (title: string, description: string) =>
     toastManager.add(stackedThreadToast({ type: "error", title, description }));
@@ -361,11 +389,12 @@ export default function NewProjectDialog(props: {
     }
     setIsSubmitting(true);
     const plan = planNewProjectCommands({
-      newProjectId: newProjectId(),
+      newProjectId: draftProjectId,
       newThreadId: newThreadId(),
       name: trimmedName,
       resolvedPath: folder.path,
       projectIcon: icon,
+      mark,
       modelSelection,
       runtimeMode: settings.defaultRuntimeMode,
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
@@ -422,40 +451,58 @@ export default function NewProjectDialog(props: {
     if (picked) setExistingPath(picked);
   };
 
-  const automaticIdentity = deriveProjectIdentity(trimmedName || "Project");
-  const iconPreview =
-    environmentId !== null && icon !== null ? (
-      <ProjectFavicon
-        project={{
-          environmentId,
-          workspaceRoot:
-            existingWorkspace?.workspaceRoot ??
-            (environmentBase?.kind === "ok" ? environmentBase.parentPath : ""),
-          title: trimmedName || "Project",
-          faviconPath: null,
-          projectIcon: icon,
-        }}
-        className="size-5"
-      />
-    ) : existingWorkspace !== null ? (
-      <ProjectFavicon project={existingWorkspace} className="size-5" />
-    ) : (
-      <ProjectMonogram
-        text={automaticIdentity.monogram}
-        color={automaticIdentity.color}
-        className="size-5"
-      />
-    );
+  const cloneFolder = async () => {
+    if (!environmentReady || !environmentId || !cloneUrl?.trim() || folder.kind !== "ok" || cloning)
+      return;
+    setCloning(true);
+    try {
+      const result = await cloneRepository({
+        environmentId,
+        input: { remoteUrl: cloneUrl.trim(), destinationPath: folder.path },
+      });
+      if (result._tag === "Failure") {
+        if (!isAtomCommandInterrupted(result)) reportError("Clone failed", describeFailure(result));
+        return;
+      }
+      setExistingPath(result.value.cwd);
+      setFolderMode("existing");
+      setCloneUrl(null);
+    } finally {
+      setCloning(false);
+    }
+  };
+
+  const iconPreview = environmentId ? (
+    <ProjectFavicon
+      project={{
+        id: projectId,
+        environmentId,
+        workspaceRoot: sourceWorkspace?.workspaceRoot ?? "",
+        title: name,
+        mark,
+        faviconPath,
+        projectIcon: icon,
+      }}
+      className="size-8"
+    />
+  ) : (
+    <ProjectMark projectId={projectId} projectName={name} mark={mark} className="size-8" />
+  );
   const showWorkspaceChoices = existingWorkspace !== null;
 
   return (
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !isSubmitting) props.onClose();
+        if (!open && !isSubmitting && !cloning) props.onClose();
       }}
     >
-      <DialogPopup className="sm:max-w-lg">
+      <DialogPopup
+        className="border-0 bg-(--surface)! shadow-(--shadow-pop)! sm:max-w-[540px] sm:rounded-[18px]"
+        backdropClassName="bg-[color-mix(in_srgb,var(--canvas)_55%,transparent)]! backdrop-blur-[2px]!"
+        viewportClassName="sm:grid-rows-[min(10dvh,90px)_minmax(0,auto)_1fr] sm:py-0"
+        showCloseButton={false}
+      >
         <form
           className="flex min-h-0 flex-col"
           onSubmit={(event) => {
@@ -463,16 +510,24 @@ export default function NewProjectDialog(props: {
             void submit();
           }}
         >
-          <DialogHeader>
-            <DialogTitle>{convertsWorkspace ? "Convert to Project" : "New Project"}</DialogTitle>
-            <DialogDescription>
-              A coordinator thread and its agents, working in one folder.
-            </DialogDescription>
+          <DialogHeader className="flex-row items-center gap-3">
+            {iconPreview}
+            <DialogTitle className="flex-1 text-[18px]">
+              {convertsWorkspace ? "Convert to project" : "New project"}
+            </DialogTitle>
+            <DialogClose
+              aria-label="Close"
+              disabled={isSubmitting || cloning}
+              render={<Button size="icon-sm" variant="ghost-muted" />}
+            >
+              <XIcon />
+            </DialogClose>
           </DialogHeader>
-          <DialogPanel className="flex flex-col gap-4 text-base sm:text-sm">
+          <DialogPanel className="flex flex-col gap-5 text-sm [&_label]:text-[12.5px] [&_label]:font-medium [&_label]:text-(--text-2)">
             {assistantEnvironments.length > 1 && !isConvert ? (
               <Field label="Environment" htmlFor={`${id}-environment`}>
                 <Select
+                  disabled={cloning || isSubmitting}
                   value={environmentId ?? ""}
                   items={Object.fromEntries(
                     assistantEnvironments.map((entry) => [entry.environmentId, entry.label]),
@@ -498,69 +553,116 @@ export default function NewProjectDialog(props: {
               </Field>
             ) : null}
 
-            <div className="flex items-end gap-3">
-              <div className="flex flex-col gap-1.5">
-                <Label>Icon</Label>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="icon"
-                  aria-label="Choose a Project icon"
-                  onClick={() => setIconPickerOpen(true)}
-                >
-                  {iconPreview}
-                </Button>
-              </div>
-              <Field label="Name" htmlFor={`${id}-name`} className="flex-1">
-                <Input
-                  nativeInput
-                  id={`${id}-name`}
-                  autoFocus
-                  autoComplete="off"
-                  placeholder="Personal"
-                  value={name}
-                  onChange={(event) => setName(event.target.value)}
-                />
-              </Field>
+            <Field label="Name" htmlFor={`${id}-name`}>
+              <Input
+                className="h-10 items-center rounded-[10px] border-(--border-strong) bg-(--surface) text-[15px] shadow-none sm:text-[15px]"
+                nativeInput
+                id={`${id}-name`}
+                autoFocus
+                autoComplete="off"
+                placeholder="Personal"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+              />
+            </Field>
+            <div className="flex flex-col gap-2">
+              <span className="text-[12.5px] font-medium text-(--text-2)">Mark</span>
+              <ProjectMarkPicker value={selectedMark} onSelect={(mark) => setArtwork({ mark })} />
             </div>
 
-            <div className="flex flex-col gap-1.5">
+            <div className="flex flex-col gap-2">
               <Label htmlFor={`${id}-folder`}>Folder</Label>
-              <ToggleGroup
-                aria-label="Folder"
-                variant="segmented"
-                value={[folderMode]}
-                onValueChange={(next) => {
-                  const value = next[0];
-                  if (value === "new" || value === "existing") setFolderMode(value);
-                }}
-              >
-                <Toggle value="new">New folder</Toggle>
-                <Toggle value="existing">Existing folder</Toggle>
-              </ToggleGroup>
-              <div className="flex items-center gap-2">
-                <Input
-                  nativeInput
-                  id={`${id}-folder`}
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder={folderMode === "new" ? "~/Projects/personal" : "~/code/website"}
-                  value={
-                    folderMode === "new" ? (typedNewPath ?? defaultNewPath ?? "") : existingPath
-                  }
-                  onChange={(event) =>
-                    folderMode === "new"
-                      ? setTypedNewPath(event.target.value)
-                      : setExistingPath(event.target.value)
-                  }
-                />
-                {folderMode === "existing" && canBrowse ? (
-                  <Button type="button" variant="outline" onClick={() => void pickFolder()}>
-                    <FolderOpenIcon />
+              <div className="flex min-h-11 items-center gap-2.5 rounded-[10px] border px-3 focus-within:border-(--border-strong)">
+                <FolderOpenIcon className="size-4 shrink-0 text-(--text-3)" />
+                <div className="min-w-0 flex-1 py-1">
+                  <input
+                    id={`${id}-folder`}
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={isSubmitting || cloning}
+                    className="block w-full min-w-0 bg-transparent font-mono text-[13.5px] text-(--text) outline-none"
+                    placeholder={folderMode === "new" ? "~/Projects/personal" : "~/code/website"}
+                    value={
+                      folderMode === "new" ? (typedNewPath ?? defaultNewPath ?? "") : existingPath
+                    }
+                    onChange={(event) =>
+                      folderMode === "new"
+                        ? setTypedNewPath(event.target.value)
+                        : setExistingPath(event.target.value)
+                    }
+                  />
+                  {environment && (
+                    <span className="block text-xs text-(--text-3)">{environment.label}</span>
+                  )}
+                </div>
+                <span className="rounded-full bg-(--surface-3) px-2 py-0.5 text-[11.5px] font-medium text-(--text-2)">
+                  Home
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <Button
+                  variant="outline"
+                  className="h-8 px-3 text-[13px]"
+                  disabled={cloning || isSubmitting}
+                  onClick={() => {
+                    setCloneUrl(null);
+                    setFolderMode(folderMode === "new" ? "existing" : "new");
+                    if (folderMode === "new" && canBrowse) void pickFolder();
+                  }}
+                >
+                  <FolderPlusIcon />
+                  {folderMode === "new" ? "Existing folder" : "New folder"}
+                </Button>
+                {folderMode === "existing" && canBrowse && (
+                  <Button
+                    variant="outline"
+                    className="h-8 px-3 text-[13px]"
+                    disabled={isSubmitting}
+                    onClick={() => void pickFolder()}
+                  >
                     Browse
                   </Button>
-                ) : null}
+                )}
+                {!isConvert && (
+                  <Button
+                    variant="outline"
+                    className="h-8 px-3 text-[13px]"
+                    aria-expanded={cloneUrl !== null}
+                    disabled={cloning || isSubmitting}
+                    onClick={() => {
+                      setFolderMode("new");
+                      setCloneUrl(cloneUrl === null ? "" : null);
+                    }}
+                  >
+                    <GitForkIcon />
+                    Clone a repo
+                  </Button>
+                )}
               </div>
+              {cloneUrl !== null && (
+                <Field label="Repository URL" htmlFor={`${id}-clone`}>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      id={`${id}-clone`}
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder="https://github.com/owner/repo.git"
+                      value={cloneUrl}
+                      disabled={cloning}
+                      onChange={(event) => setCloneUrl(event.target.value)}
+                    />
+                    <Button
+                      variant="outline"
+                      disabled={
+                        !environmentReady || !cloneUrl.trim() || cloning || folder.kind !== "ok"
+                      }
+                      onClick={() => void cloneFolder()}
+                    >
+                      {cloning ? "Cloning…" : "Clone"}
+                    </Button>
+                  </div>
+                </Field>
+              )}
               {folder.kind === "error" ? (
                 <p role="alert" className="text-destructive">
                   {folder.message}
@@ -627,48 +729,66 @@ export default function NewProjectDialog(props: {
               </div>
             ) : null}
 
-            <div className="flex flex-col gap-1.5">
-              <Label>
-                {existingCoordinator !== null ? "Default model for new agents" : "Model"}
-              </Label>
-              {modelSelection !== null ? (
-                <ProviderModelPicker
-                  activeInstanceId={modelSelection.instanceId}
-                  model={modelSelection.model}
-                  lockedProvider={null}
-                  instanceEntries={instanceEntries}
-                  modelOptionsByInstance={modelOptions}
-                  triggerVariant="outline"
-                  triggerClassName="w-full justify-between"
-                  onInstanceModelChange={(instanceId, model) =>
-                    setChosenModel(createModelSelection(instanceId, model))
-                  }
-                />
-              ) : (
-                <p className="text-muted-foreground">No providers available.</p>
-              )}
-            </div>
+            <details className="group/options">
+              <summary className="flex w-fit cursor-pointer list-none items-center gap-1 text-[13px] font-medium text-(--text-2) [&::-webkit-details-marker]:hidden">
+                <ChevronDownIcon className="size-3.5 -rotate-90 group-open/options:rotate-0" />
+                Options
+              </summary>
+              <div className="mt-3 flex flex-col gap-4">
+                <div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    aria-label="Choose a Project icon"
+                    onClick={() => setIconPickerOpen(true)}
+                  >
+                    Custom icon
+                  </Button>
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <Label>
+                    {existingCoordinator !== null ? "Default model for new agents" : "Model"}
+                  </Label>
+                  {modelSelection !== null ? (
+                    <ProviderModelPicker
+                      activeInstanceId={modelSelection.instanceId}
+                      model={modelSelection.model}
+                      lockedProvider={null}
+                      instanceEntries={instanceEntries}
+                      modelOptionsByInstance={modelOptions}
+                      triggerVariant="outline"
+                      triggerClassName="w-full justify-between"
+                      onInstanceModelChange={(instanceId, model) =>
+                        setChosenModel(createModelSelection(instanceId, model))
+                      }
+                    />
+                  ) : (
+                    <p className="text-muted-foreground">No providers available.</p>
+                  )}
+                </div>
 
-            {hasAgentsFile ? (
-              <div className="flex flex-col gap-1.5">
-                <Label>Shared instructions (coordinator and all agents)</Label>
-                <p className="text-muted-foreground">AGENTS.md exists and is kept.</p>
+                {hasAgentsFile ? (
+                  <div className="flex flex-col gap-1.5">
+                    <Label>Shared instructions (coordinator and all agents)</Label>
+                    <p className="text-muted-foreground">AGENTS.md exists and is kept.</p>
+                  </div>
+                ) : (
+                  <Field
+                    label="Shared instructions (coordinator and all agents)"
+                    htmlFor={`${id}-instructions`}
+                    hint="Saved as AGENTS.md in the folder."
+                  >
+                    <Textarea
+                      id={`${id}-instructions`}
+                      rows={4}
+                      placeholder="Write concisely. Cite sources. Never send email or spend money without asking."
+                      value={instructions}
+                      onChange={(event) => setInstructions(event.target.value)}
+                    />
+                  </Field>
+                )}
               </div>
-            ) : (
-              <Field
-                label="Shared instructions (coordinator and all agents)"
-                htmlFor={`${id}-instructions`}
-                hint="Saved as AGENTS.md in the folder."
-              >
-                <Textarea
-                  id={`${id}-instructions`}
-                  rows={4}
-                  placeholder="Write concisely. Cite sources. Never send email or spend money without asking."
-                  value={instructions}
-                  onChange={(event) => setInstructions(event.target.value)}
-                />
-              </Field>
-            )}
+            </details>
 
             {blocker !== null && folder.kind !== "error" && !isAlreadyProject ? (
               <p role="alert" className="text-destructive">
@@ -676,12 +796,18 @@ export default function NewProjectDialog(props: {
               </p>
             ) : null}
           </DialogPanel>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={props.onClose} disabled={isSubmitting}>
+          <DialogFooter variant="bare" className="pt-5 pb-6">
+            <Button
+              type="button"
+              variant="ghost-muted"
+              className="h-9"
+              onClick={props.onClose}
+              disabled={isSubmitting || cloning}
+            >
               Cancel
             </Button>
-            <Button type="submit" disabled={!canSubmit}>
-              {convertsWorkspace ? "Convert" : "Create Project"}
+            <Button type="submit" className="h-9 px-[18px]" disabled={!canSubmit}>
+              {convertsWorkspace ? "Convert" : "Create"}
             </Button>
           </DialogFooter>
         </form>
@@ -689,10 +815,12 @@ export default function NewProjectDialog(props: {
           <Suspense fallback={null}>
             <ProjectIconPickerDialog
               current={icon}
+              projectId={existingWorkspace?.id ?? draftProjectId}
+              mark={mark}
               projectName={trimmedName || "Project"}
               open
               onOpenChange={setIconPickerOpen}
-              onSelect={setChosenIcon}
+              onSelect={(icon) => setArtwork({ icon })}
             />
           </Suspense>
         ) : null}

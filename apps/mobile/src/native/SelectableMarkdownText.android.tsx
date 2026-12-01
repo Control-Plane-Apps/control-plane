@@ -8,7 +8,9 @@ import { highlightCodeSnippet } from "../features/review/shikiReviewHighlighter"
 import { themeColorWithAlpha } from "../lib/mobileTheme";
 import { useUniwindTheme } from "../lib/useUniwindTheme";
 
-type MobileSelectableMarkdownTextProps = Omit<SelectableMarkdownTextProps, "highlightCode">;
+type MobileSelectableMarkdownTextProps = Omit<SelectableMarkdownTextProps, "highlightCode"> & {
+  readonly pullRequestUrl?: string | null;
+};
 
 export type {
   MarkdownImageRequest,

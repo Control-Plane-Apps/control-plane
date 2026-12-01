@@ -43,6 +43,7 @@ describe("ProjectIconPickerDialog", () => {
     const markup = renderToStaticMarkup(
       <ProjectIconPickerDialog
         current={null}
+        projectId="test-id"
         projectName="Test"
         open
         onOpenChange={() => {}}

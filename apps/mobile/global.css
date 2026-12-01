@@ -5,250 +5,274 @@
 /* ─── Theme tokens ──────────────────────────────────────────────────── */
 @layer theme {
   :root {
-    @variant android {
-      --font-mono: "monospace";
-    }
-
     @variant light {
       /* Page backgrounds */
-      --color-screen: #f3efe9;
-      --color-sheet: rgba(243, 239, 233, 0.98);
-      --color-sheet-solid: #f3efe9;
+      --color-screen: #f2f2f0;
+      --color-sheet: #f7f7f5;
+      --color-sheet-solid: #f7f7f5;
 
       /* Card / surface */
-      --color-card: #fffdfa;
-      --color-card-alt: #faf8f5;
-      --color-card-translucent: rgba(255, 253, 250, 0.8);
-      --color-thread-canvas: #faf8f5;
-      --color-thread-selected: #fffdfa;
-      --color-thread-selected-foreground: #1f1a16;
-      --color-thread-selected-foreground-muted: #6b6156;
-      --color-composer-panel: rgba(250, 248, 245, 0.88);
-      --color-composer-surface: rgba(255, 253, 250, 0.94);
-      --color-composer-border: #d6ccbf;
+      --color-card: #ffffff;
+      --color-card-alt: #f7f7f5;
+      --color-card-translucent: rgba(255, 255, 255, 0.8);
+      --color-thread-canvas: #ffffff;
+      --color-thread-selected: rgba(27, 27, 25, 0.07);
+      --color-thread-selected-foreground: #1b1b19;
+      --color-thread-selected-foreground-muted: #6e6e69;
+      --color-composer-panel: #ffffff;
+      --color-composer-surface: #ffffff;
+      --color-composer-border: #e6e6e3;
 
       /* Text */
-      --color-foreground: #1f1a16;
-      --color-foreground-secondary: #4a4038;
-      --color-foreground-muted: #6b6156;
-      --color-foreground-tertiary: #6b6156;
+      --color-foreground: #1b1b19;
+      --color-foreground-secondary: #55554f;
+      --color-foreground-muted: #6e6e69;
+      --color-foreground-tertiary: #6e6e69;
 
       /* Borders & separators */
-      --color-border: #e8e1d8;
-      --color-border-subtle: rgba(61, 42, 26, 0.06);
-      --color-separator: rgba(61, 42, 26, 0.05);
+      --color-border: #e6e6e3;
+      --color-border-subtle: #e6e6e3;
+      --color-separator: #e6e6e3;
 
       /* Subtle backgrounds (badges, pills, overlays) */
-      --color-subtle: rgba(61, 42, 26, 0.04);
-      --color-subtle-strong: #efe9e0;
-      --color-inline-skill-background: rgba(217, 70, 239, 0.12);
-      --color-inline-skill-border: rgba(217, 70, 239, 0.25);
-      --color-inline-skill-foreground: #a21caf;
+      --color-subtle: rgba(27, 27, 25, 0.045);
+      --color-subtle-strong: #ecece9;
+      --color-inline-skill-background: #efeafb;
+      --color-inline-skill-border: #6a43c7;
+      --color-inline-skill-foreground: #6a43c7;
 
       /* Primary action */
-      --color-primary: #b04f26;
-      --color-primary-foreground: #ffffff;
-      --color-primary-shadow: #3d2a1a;
-
-      /* Secondary action */
-      --color-secondary: #fffdfa;
-      --color-secondary-foreground: #1f1a16;
-      --color-secondary-border: #e8e1d8;
-      --color-switch-active-track: #4d7c0f;
-      --color-switch-active-thumb: #ffffff;
-      --color-switch-inactive-track: #efe9e0;
-      --color-switch-inactive-thumb: #6b6156;
-
-      /* Warning */
-      --color-warning: #fbf0e1;
-      --color-warning-border: rgba(245, 158, 11, 0.28);
-      --color-warning-foreground: #9a4409;
-
-      /* Status dots (solid accents) */
-      --color-warning-accent: #d97706;
-      --color-info-accent: #2f7f9f;
-      --color-success-accent: #4d7c0f;
-
-      /* Danger */
-      --color-danger: #fbecea;
-      --color-danger-border: rgba(180, 35, 24, 0.14);
-      --color-danger-foreground: #b42318;
-
-      /* Inputs */
-      --color-input: #fffdfa;
-      --color-input-border: #d6ccbf;
-      --color-sidebar-search: #efe9e0;
-      --color-placeholder: #6b6156;
-
-      /* Icons */
-      --color-icon: #1f1a16;
-      --color-icon-muted: #4a4038;
-      --color-icon-subtle: #8a7e71;
-
-      /* Header / glass chrome */
-      --color-header: #f3efe9;
-      --color-header-border: #e8e1d8;
-      --color-glass-surface: rgba(255, 253, 250, 0.72);
-      --color-glass-tint: rgba(255, 253, 250, 0.18);
-
-      /* StatusBar */
-      --color-status-bar: #f3efe9;
-
-      /* Markdown */
-      --color-md-body: #1f1a16;
-      --color-md-strong: #14100d;
-      --color-md-link: #963f1c;
-      --color-md-blockquote-border: #e8e1d8;
-      --color-md-blockquote-bg: rgba(61, 42, 26, 0.03);
-      --color-md-code-bg: rgba(61, 42, 26, 0.05);
-      --color-md-code-text: #1f1a16;
-      --color-md-user-code-bg: rgba(255, 255, 255, 0.18);
-      --color-md-user-code-text: #fffdfa;
-      --color-md-user-fence-bg: rgba(255, 255, 255, 0.14);
-      --color-md-user-fence-text: #fffdfa;
-      --color-md-hr: #e8e1d8;
-
-      /* User bubble */
-      --color-user-bubble: #2b231d;
-      --color-user-bubble-foreground: #fffdfa;
-      --color-user-bubble-foreground-muted: rgba(255, 253, 250, 0.78);
-      --color-user-bubble-skill-foreground: #f0b48f;
-
-      /* Drawer / modal backdrop */
-      --color-backdrop: rgba(31, 26, 22, 0.22);
-      --color-drawer: rgba(255, 253, 250, 0.99);
-      --color-drawer-shadow: rgba(61, 42, 26, 0.12);
-
-      /* Misc */
-      --color-dot-separator: rgba(61, 42, 26, 0.2);
-      --color-wordmark: #1f1a16;
-      --color-chevron: rgba(61, 42, 26, 0.22);
-    }
-
-    @variant dark {
-      /* Page backgrounds */
-      --color-screen: #181512;
-      --color-sheet: rgba(24, 21, 18, 0.98);
-      --color-sheet-solid: #181512;
-
-      /* Card / surface */
-      --color-card: #1c1916;
-      --color-card-alt: #211d19;
-      --color-card-translucent: rgba(28, 25, 22, 0.8);
-      --color-thread-canvas: #13110f;
-      --color-thread-selected: #1c1916;
-      --color-thread-selected-foreground: #f2ece4;
-      --color-thread-selected-foreground-muted: #a69a8c;
-      --color-composer-panel: rgba(19, 17, 15, 0.92);
-      --color-composer-surface: rgba(28, 25, 22, 0.9);
-      --color-composer-border: rgba(255, 235, 210, 0.14);
-
-      /* Text */
-      --color-foreground: #f2ece4;
-      --color-foreground-secondary: #c9bdaf;
-      --color-foreground-muted: #a69a8c;
-      --color-foreground-tertiary: #a69a8c;
-
-      /* Borders & separators */
-      --color-border: rgba(255, 235, 210, 0.08);
-      --color-border-subtle: rgba(255, 235, 210, 0.05);
-      --color-separator: rgba(255, 235, 210, 0.04);
-
-      /* Subtle backgrounds (badges, pills, overlays) */
-      --color-subtle: rgba(255, 235, 210, 0.04);
-      --color-subtle-strong: rgba(255, 235, 210, 0.08);
-      --color-inline-skill-background: rgba(217, 70, 239, 0.12);
-      --color-inline-skill-border: rgba(217, 70, 239, 0.25);
-      --color-inline-skill-foreground: #f0abfc;
-
-      /* Primary action */
-      --color-primary: #b4552a;
+      --color-primary: #1b1b19;
       --color-primary-foreground: #ffffff;
       --color-primary-shadow: #000000;
 
       /* Secondary action */
-      --color-secondary: rgba(255, 235, 210, 0.06);
-      --color-secondary-foreground: #f2ece4;
-      --color-secondary-border: rgba(255, 235, 210, 0.08);
-      --color-switch-active-track: #86b04a;
+      --color-secondary: #ffffff;
+      --color-secondary-foreground: #1b1b19;
+      --color-secondary-border: #e6e6e3;
+      --color-switch-active-track: #1b1b19;
       --color-switch-active-thumb: #ffffff;
-      --color-switch-inactive-track: rgba(255, 235, 210, 0.08);
-      --color-switch-inactive-thumb: #a69a8c;
+      --color-switch-inactive-track: #ecece9;
+      --color-switch-inactive-thumb: #6e6e69;
 
       /* Warning */
-      --color-warning: rgba(229, 154, 46, 0.14);
-      --color-warning-border: rgba(245, 158, 11, 0.28);
-      --color-warning-foreground: #f2b35b;
+      --color-warning: #fbeedd;
+      --color-warning-border: #9a5410;
+      --color-warning-foreground: #9a5410;
 
       /* Status dots (solid accents) */
-      --color-warning-accent: #e59a2e;
-      --color-info-accent: #5fa8c9;
-      --color-success-accent: #86b04a;
+      --color-warning-accent: #9a5410;
+      --color-info-accent: #2b6fe8;
+      --color-success-accent: #2e9a57;
 
       /* Danger */
-      --color-danger: rgba(229, 83, 75, 0.14);
-      --color-danger-border: rgba(248, 113, 113, 0.2);
-      --color-danger-foreground: #f87171;
+      --color-danger: #fcebeb;
+      --color-danger-border: #d93636;
+      --color-danger-foreground: #b32525;
 
       /* Inputs */
-      --color-input: #1c1916;
-      --color-input-border: rgba(255, 235, 210, 0.14);
-      --color-sidebar-search: rgba(255, 235, 210, 0.06);
-      --color-placeholder: #a69a8c;
+      --color-input: #ffffff;
+      --color-input-border: #d5d5d1;
+      --color-sidebar-search: #f7f7f5;
+      --color-placeholder: #6e6e69;
 
       /* Icons */
-      --color-icon: #f2ece4;
-      --color-icon-muted: #c9bdaf;
-      --color-icon-subtle: #a69a8c;
+      --color-icon: #1b1b19;
+      --color-icon-muted: #55554f;
+      --color-icon-subtle: #6e6e69;
 
       /* Header / glass chrome */
-      --color-header: #181512;
-      --color-header-border: rgba(255, 235, 210, 0.08);
-      --color-glass-surface: rgba(28, 25, 22, 0.78);
-      --color-glass-tint: rgba(28, 25, 22, 0.24);
+      --color-header: #f2f2f0;
+      --color-header-border: #e6e6e3;
+      --color-glass-surface: rgba(255, 255, 255, 0.72);
+      --color-glass-tint: rgba(255, 255, 255, 0.18);
 
       /* StatusBar */
-      --color-status-bar: #181512;
+      --color-status-bar: #f2f2f0;
 
       /* Markdown */
-      --color-md-body: #e9e2d8;
-      --color-md-strong: #f2ece4;
-      --color-md-link: #d9774a;
-      --color-md-blockquote-border: rgba(255, 235, 210, 0.1);
-      --color-md-blockquote-bg: rgba(255, 235, 210, 0.03);
-      --color-md-code-bg: rgba(255, 235, 210, 0.06);
-      --color-md-code-text: #e9e2d8;
-      --color-md-user-code-bg: rgba(255, 235, 210, 0.06);
-      --color-md-user-code-text: #e9e2d8;
-      --color-md-user-fence-bg: rgba(255, 235, 210, 0.09);
-      --color-md-user-fence-text: #e9e2d8;
-      --color-md-hr: rgba(255, 235, 210, 0.08);
+      --color-md-body: #1b1b19;
+      --color-md-strong: #1b1b19;
+      --color-md-link: #1f5bc9;
+      --color-md-blockquote-border: #e6e6e3;
+      --color-md-blockquote-bg: #f7f7f5;
+      --color-md-code-bg: #ecece9;
+      --color-md-code-text: #1b1b19;
+      --color-md-user-code-bg: rgba(27, 27, 25, 0.06);
+      --color-md-user-code-text: #1b1b19;
+      --color-md-user-fence-bg: rgba(27, 27, 25, 0.06);
+      --color-md-user-fence-text: #1b1b19;
+      --color-md-hr: #e6e6e3;
+
+      /* User bubble */
+      --color-user-bubble: #efefec;
+      --color-user-bubble-foreground: #1b1b19;
+      --color-user-bubble-foreground-muted: #55554f;
+      --color-user-bubble-skill-foreground: #1f5bc9;
+
+      /* Drawer / modal backdrop */
+      --color-backdrop: rgba(0, 0, 0, 0.22);
+      --color-drawer: #ffffff;
+      --color-drawer-shadow: rgba(0, 0, 0, 0.12);
+
+      /* Misc */
+      --color-dot-separator: #d5d5d1;
+      --color-wordmark: #1b1b19;
+      --color-chevron: #6e6e69;
+
+      /* Workbench status roles */
+      --color-you: #1b1b19;
+      --color-you-text: #1b1b19;
+      --color-you-surface: #ecece9;
+      --color-agent: #2b6fe8;
+      --color-agent-text: #1f5bc9;
+      --color-agent-surface: #e9f0fd;
+      --color-ok: #2e9a57;
+      --color-ok-text: #1d7841;
+      --color-ok-surface: #e7f5ec;
+      --color-bad: #d93636;
+      --color-bad-text: #b32525;
+      --color-bad-surface: #fcebeb;
+    }
+
+    @variant dark {
+      /* Page backgrounds */
+      --color-screen: #0d0e0f;
+      --color-sheet: #1c1d1f;
+      --color-sheet-solid: #1c1d1f;
+
+      /* Card / surface */
+      --color-card: #161718;
+      --color-card-alt: #1c1d1f;
+      --color-card-translucent: rgba(22, 23, 24, 0.8);
+      --color-thread-canvas: #161718;
+      --color-thread-selected: rgba(255, 255, 255, 0.08);
+      --color-thread-selected-foreground: #ececeb;
+      --color-thread-selected-foreground-muted: #8a8b8e;
+      --color-composer-panel: #1e1f21;
+      --color-composer-surface: #1e1f21;
+      --color-composer-border: #26272a;
+
+      /* Text */
+      --color-foreground: #ececeb;
+      --color-foreground-secondary: #b0b1b3;
+      --color-foreground-muted: #8a8b8e;
+      --color-foreground-tertiary: #8a8b8e;
+
+      /* Borders & separators */
+      --color-border: #26272a;
+      --color-border-subtle: #26272a;
+      --color-separator: #26272a;
+
+      /* Subtle backgrounds (badges, pills, overlays) */
+      --color-subtle: rgba(255, 255, 255, 0.045);
+      --color-subtle-strong: #26272a;
+      --color-inline-skill-background: #2a2340;
+      --color-inline-skill-border: #b9a3f5;
+      --color-inline-skill-foreground: #b9a3f5;
+
+      /* Primary action */
+      --color-primary: #ececeb;
+      --color-primary-foreground: #111213;
+      --color-primary-shadow: #000000;
+
+      /* Secondary action */
+      --color-secondary: #161718;
+      --color-secondary-foreground: #ececeb;
+      --color-secondary-border: #26272a;
+      --color-switch-active-track: #ececeb;
+      --color-switch-active-thumb: #111213;
+      --color-switch-inactive-track: #26272a;
+      --color-switch-inactive-thumb: #8a8b8e;
+
+      /* Warning */
+      --color-warning: #35271a;
+      --color-warning-border: #f2b067;
+      --color-warning-foreground: #f2b067;
+
+      /* Status dots (solid accents) */
+      --color-warning-accent: #f2b067;
+      --color-info-accent: #5b9bff;
+      --color-success-accent: #4cc27a;
+
+      /* Danger */
+      --color-danger: #361b1c;
+      --color-danger-border: #ff6363;
+      --color-danger-foreground: #ff8a8a;
+
+      /* Inputs */
+      --color-input: #161718;
+      --color-input-border: #35363a;
+      --color-sidebar-search: #1c1d1f;
+      --color-placeholder: #8a8b8e;
+
+      /* Icons */
+      --color-icon: #ececeb;
+      --color-icon-muted: #b0b1b3;
+      --color-icon-subtle: #8a8b8e;
+
+      /* Header / glass chrome */
+      --color-header: #0d0e0f;
+      --color-header-border: #26272a;
+      --color-glass-surface: rgba(22, 23, 24, 0.78);
+      --color-glass-tint: rgba(22, 23, 24, 0.24);
+
+      /* StatusBar */
+      --color-status-bar: #0d0e0f;
+
+      /* Markdown */
+      --color-md-body: #ececeb;
+      --color-md-strong: #ececeb;
+      --color-md-link: #82b2ff;
+      --color-md-blockquote-border: #26272a;
+      --color-md-blockquote-bg: #1c1d1f;
+      --color-md-code-bg: #26272a;
+      --color-md-code-text: #ececeb;
+      --color-md-user-code-bg: rgba(236, 236, 235, 0.06);
+      --color-md-user-code-text: #ececeb;
+      --color-md-user-fence-bg: rgba(236, 236, 235, 0.06);
+      --color-md-user-fence-text: #ececeb;
+      --color-md-hr: #26272a;
 
       /* User bubble: matches web's message surface */
-      --color-user-bubble: #27211c;
-      --color-user-bubble-foreground: #f2ece4;
-      --color-user-bubble-foreground-muted: rgba(242, 236, 228, 0.78);
-      --color-user-bubble-skill-foreground: #d9774a;
+      --color-user-bubble: #26272a;
+      --color-user-bubble-foreground: #ececeb;
+      --color-user-bubble-foreground-muted: #b0b1b3;
+      --color-user-bubble-skill-foreground: #82b2ff;
 
       /* Drawer / modal backdrop */
       --color-backdrop: rgba(0, 0, 0, 0.48);
-      --color-drawer: rgba(24, 21, 18, 0.99);
+      --color-drawer: #161718;
       --color-drawer-shadow: rgba(0, 0, 0, 0.32);
 
       /* Misc */
-      --color-dot-separator: rgba(255, 235, 210, 0.2);
-      --color-wordmark: #f2ece4;
-      --color-chevron: rgba(255, 235, 210, 0.22);
+      --color-dot-separator: #35363a;
+      --color-wordmark: #ececeb;
+      --color-chevron: #8a8b8e;
+
+      /* Workbench status roles */
+      --color-you: #ececeb;
+      --color-you-text: #ececeb;
+      --color-you-surface: #26272a;
+      --color-agent: #5b9bff;
+      --color-agent-text: #82b2ff;
+      --color-agent-surface: #1a2539;
+      --color-ok: #4cc27a;
+      --color-ok-text: #62d18e;
+      --color-ok-surface: #172b20;
+      --color-bad: #ff6363;
+      --color-bad-text: #ff8a8a;
+      --color-bad-surface: #361b1c;
     }
   }
 }
 
 /* ─── Typography ────────────────────────────────────────────────────── */
 @theme {
-  /* Default to the platform UI font. DM Sans is an Appearance option. */
-  --font-sans: System;
-  --font-medium: System;
-  --font-bold: System;
+  --font-sans: "Inter-Regular";
+  --font-medium: "Inter-Medium";
+  --font-bold: "Inter-Bold";
+  --font-mono: "GeistMono-Regular";
 
   /* Keep this scale aligned with src/lib/typography.ts for native style props. */
   --text-3xs: 11px;
@@ -260,7 +284,7 @@
   --text-sm: 14px;
   --text-sm--line-height: 19px;
   --text-base: 16px;
-  --text-base--line-height: 23px;
+  --text-base--line-height: 25px;
   --text-lg: 18px;
   --text-lg--line-height: 23px;
   --text-xl: 21px;
@@ -278,11 +302,11 @@
 }
 
 @utility font-t3-bold {
-  font-family: var(--font-medium);
-  font-weight: 500;
+  font-family: var(--font-bold);
+  font-weight: 700;
 }
 
 @utility font-t3-extrabold {
-  font-family: var(--font-medium);
-  font-weight: 500;
+  font-family: var(--font-bold);
+  font-weight: 700;
 }

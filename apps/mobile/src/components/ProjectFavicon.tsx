@@ -1,4 +1,5 @@
 import { SymbolView } from "./AppSymbol";
+import { ProjectMark } from "./ProjectMark";
 import { AppText } from "./AppText";
 import { LucideProjectIcon } from "./LucideProjectIcon";
 import { Image } from "expo-image";
@@ -16,7 +17,6 @@ import { projectFaviconUrlAtom } from "../state/assets";
 import {
   countGlyphs,
   projectIconColorClassNames,
-  projectMonogram,
   resolveProjectIconGlyph,
   type ProjectIconGlyph,
 } from "../lib/projectIcon";
@@ -37,18 +37,22 @@ export function ProjectFavicon(props: {
   readonly open?: boolean;
   readonly size?: number;
   readonly projectTitle: string;
+  readonly projectId: string;
+  readonly mark?: string | null | undefined;
   readonly workspaceRoot?: string | null;
   readonly faviconPath?: string | null;
   readonly projectIcon?: ProjectIconOverride | null;
   /** Tint of the folder fallback, so a row can match its title's color. */
   readonly folderTintClassName?: string;
-  /** What shows without an icon or favicon: a folder, or a Project's letter tile. */
+  /** What shows without an icon or favicon: a folder, or the project mark. */
   readonly fallback?: "folder" | "letter";
 }) {
-  const size = props.size ?? 42;
+  const size = props.size ?? 30;
   const glyph = resolveProjectIconGlyph(props.projectIcon, props.projectTitle);
+  const useMark =
+    Boolean(props.mark) || (glyph === null && !props.faviconPath && props.fallback !== "folder");
   const faviconUrl = useAtomValue(
-    props.workspaceRoot == null || glyph !== null
+    props.workspaceRoot == null || glyph !== null || useMark
       ? EMPTY_FAVICON_URL
       : projectFaviconUrlAtom({
           environmentId: props.environmentId,
@@ -66,6 +70,17 @@ export function ProjectFavicon(props: {
         : getProjectFaviconCacheKey(props.environmentId, props.workspaceRoot, renderableFaviconUrl)
       : null;
 
+  if (useMark) {
+    return (
+      <ProjectMark
+        projectTitle={props.projectTitle}
+        projectId={props.projectId}
+        mark={props.mark}
+        size={size}
+      />
+    );
+  }
+
   if (glyph !== null) {
     return <ProjectIconGlyphView glyph={glyph} size={size} />;
   }
@@ -76,8 +91,9 @@ export function ProjectFavicon(props: {
       cacheKey={cacheKey}
       faviconUrl={renderableFaviconUrl}
       folderTintClassName={props.folderTintClassName}
-      fallback={props.fallback ?? "folder"}
+      fallback={props.fallback ?? "letter"}
       open={props.open}
+      projectId={props.projectId}
       projectTitle={props.projectTitle}
       size={size}
     />
@@ -151,36 +167,6 @@ function ProjectIconGlyphView(props: { readonly glyph: ProjectIconGlyph; readonl
   );
 }
 
-/** A Project without an icon: its initial, knocked out of a foreground tile. */
-function ProjectLetterTile(props: { readonly projectTitle: string; readonly size: number }) {
-  const initial = Array.from(projectMonogram(props.projectTitle))[0] ?? "P";
-  return (
-    <View
-      className="bg-foreground"
-      style={{
-        width: props.size,
-        height: props.size,
-        borderRadius: props.size * 0.25,
-        alignItems: "center",
-        justifyContent: "center",
-      }}
-    >
-      <AppText
-        allowFontScaling={false}
-        className="font-t3-medium text-card"
-        style={{
-          fontSize: props.size * 0.6,
-          lineHeight: props.size,
-          textAlign: "center",
-          includeFontPadding: false,
-        }}
-      >
-        {initial.toLocaleUpperCase()}
-      </AppText>
-    </View>
-  );
-}
-
 function ProjectFaviconImage(props: {
   readonly cacheKey: string | null;
   readonly faviconUrl: string | null;
@@ -188,6 +174,7 @@ function ProjectFaviconImage(props: {
   readonly fallback: "folder" | "letter";
   readonly open?: boolean;
   readonly projectTitle: string;
+  readonly projectId: string;
   readonly size: number;
 }) {
   const faviconRequest = useMemo(
@@ -221,9 +208,12 @@ function ProjectFaviconImage(props: {
         justifyContent: "center",
       }}
     >
-      {/* Folder icon fallback (matches web's FolderIcon) */}
       {!showImage && props.fallback === "letter" ? (
-        <ProjectLetterTile projectTitle={props.projectTitle} size={props.size} />
+        <ProjectMark
+          projectId={props.projectId}
+          projectTitle={props.projectTitle}
+          size={props.size}
+        />
       ) : !showImage ? (
         <SymbolView
           name={{ ios: "folder", android: props.open ? "folder_open" : "folder" }}

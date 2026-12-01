@@ -433,6 +433,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           autoPull: false,
           faviconPath: null,
           projectIcon: null,
+          mark: null,
           orderKey: null,
           scripts: [
             {
@@ -561,6 +562,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           autoPull: false,
           faviconPath: null,
           projectIcon: null,
+          mark: null,
           orderKey: null,
           scripts: [
             {

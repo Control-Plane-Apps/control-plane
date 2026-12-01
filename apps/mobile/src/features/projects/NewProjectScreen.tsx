@@ -446,6 +446,7 @@ export function NewProjectScreen({ route }: StaticScreenProps<NewProjectRoutePar
       name: trimmedName,
       resolvedPath: folder.path,
       projectIcon: icon,
+      ...(chosenIcon && existingWorkspace?.mark ? { mark: null } : {}),
       modelSelection,
       runtimeMode: settings.defaultRuntimeMode,
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
@@ -645,6 +646,8 @@ export function NewProjectScreen({ route }: StaticScreenProps<NewProjectRoutePar
                 <ProjectFavicon
                   environmentId={environmentId}
                   projectTitle={previewTitle}
+                  projectId={existingWorkspace?.id ?? previewTitle}
+                  mark={chosenIcon ? null : existingWorkspace?.mark}
                   projectIcon={icon}
                   workspaceRoot={existingWorkspace?.workspaceRoot ?? null}
                   faviconPath={existingWorkspace?.faviconPath ?? null}

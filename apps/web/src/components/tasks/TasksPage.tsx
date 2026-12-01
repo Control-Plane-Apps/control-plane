@@ -12,7 +12,6 @@ import {
   decodeTaskHighlight,
   proposedTasksForView,
   proposedTasksOnDate,
-  taskCounts,
   taskIntentFor,
   todayTasks,
   upcomingTasks,
@@ -31,7 +30,7 @@ import {
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { CheckIcon, ChevronDownIcon, ListFilterIcon, PlusIcon } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, PlusIcon } from "lucide-react";
 import { useDroppable } from "@dnd-kit/core";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
@@ -116,8 +115,7 @@ function ProjectFilterMenu(props: {
   );
   return (
     <Menu>
-      <MenuTrigger className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs hover:bg-accent">
-        <ListFilterIcon aria-hidden className="size-3.5 text-muted-foreground" />
+      <MenuTrigger className="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border border-(--border-strong) px-3 text-[13px] font-medium text-(--text-2) hover:bg-(--hover)">
         {selected}
         <ChevronDownIcon aria-hidden className="size-3 text-muted-foreground" />
       </MenuTrigger>
@@ -166,9 +164,11 @@ function IntentEditor(props: {
 
 function AsideSection(props: { readonly title?: string; readonly children: ReactNode }) {
   return (
-    <section className="flex flex-col gap-1.5">
+    <section className="flex flex-col gap-2">
       {props.title !== undefined ? (
-        <h3 className="text-muted-foreground text-xs">{props.title}</h3>
+        <h3 className="text-[length:var(--fs-secondary)] font-medium text-(--text-3)">
+          {props.title}
+        </h3>
       ) : null}
       {props.children}
     </section>
@@ -183,7 +183,6 @@ function AsideSection(props: { readonly title?: string; readonly children: React
 function RangeTabs(props: {
   readonly view: TasksView;
   readonly today: string;
-  /** Open today, the only count the switcher shows. */
   readonly todayCount: number;
   readonly shortcutFor: (index: number) => string | null;
   readonly onSelect: (view: TasksView) => void;
@@ -192,22 +191,18 @@ function RangeTabs(props: {
     <div
       role="tablist"
       aria-label="Task ranges"
-      className="flex shrink-0 items-center gap-0.5 rounded-lg bg-muted/70 p-0.5"
+      className="-ms-0.5 mt-[18px] mb-[22px] flex flex-wrap items-center gap-0.5"
     >
       {TASK_VIEWS.map((entry, index) => (
-        <span key={entry} className="contents">
-          {entry === "upcoming" ? (
-            <span aria-hidden className="mx-1 h-4 w-px shrink-0 bg-border" />
-          ) : null}
-          <RangeTab
-            entry={entry}
-            selected={entry === props.view}
-            today={props.today}
-            count={entry === "today" ? props.todayCount : 0}
-            shortcut={props.shortcutFor(index)}
-            onSelect={() => props.onSelect(entry)}
-          />
-        </span>
+        <RangeTab
+          key={entry}
+          entry={entry}
+          selected={entry === props.view}
+          today={props.today}
+          count={entry === "today" ? props.todayCount : 0}
+          shortcut={props.shortcutFor(index)}
+          onSelect={() => props.onSelect(entry)}
+        />
       ))}
     </div>
   );
@@ -228,30 +223,29 @@ function RangeTab(props: {
     data: { type: TASK_RANGE_DROP, view: entry },
     disabled: dropTargetForView(entry) === null,
   });
+  const label = props.count > 0 ? `${VIEW_LABEL[entry]} · ${props.count} open` : VIEW_LABEL[entry];
   const tooltip = dropping
     ? dropLabelForView(entry, props.today)
     : props.shortcut !== null
-      ? `${VIEW_LABEL[entry]} ${props.shortcut}`
-      : null;
+      ? `${label} ${props.shortcut}`
+      : label;
   const tab = (
     <button
       ref={setNodeRef}
       type="button"
       role="tab"
       aria-selected={props.selected}
+      aria-label={label}
       className={cn(
-        "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-transparent px-2.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "inline-flex h-[30px] cursor-pointer items-center rounded-full border border-transparent px-[11px] text-[13px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
         props.selected
-          ? "bg-background font-medium text-foreground shadow-xs"
-          : "text-muted-foreground hover:text-foreground",
+          ? "bg-(--selected) text-foreground"
+          : "text-(--text-2) hover:bg-(--hover) hover:text-foreground",
         dropping && "border-primary border-dashed",
       )}
       onClick={props.onSelect}
     >
       {VIEW_LABEL[entry]}
-      {props.count > 0 ? (
-        <span className="text-muted-foreground text-xs tabular-nums">{props.count}</span>
-      ) : null}
     </button>
   );
   return tooltip !== null ? (
@@ -282,7 +276,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const quickAddShortcut = shortcutLabelForCommand(keybindings, "tasks.quickAdd");
   const { expandedId, toggle } = useExpandedTask();
-  const [showCompleted, setShowCompleted] = useState(false);
+  const [showCompleted, setShowCompleted] = useState(true);
   // A link that names an excluded Project (the Assistant, an archived Project)
   // falls back to All projects, in the filter and in the URL.
   const projectFilterExcluded =
@@ -348,7 +342,6 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
     onNew: openTaskQuickAdd,
     onMove: (id) => setMoveRequest((current) => ({ id, sequence: (current?.sequence ?? 0) + 1 })),
   });
-  const counts = taskCounts(tasks, today);
   const context: TaskRowContext = {
     today,
     actions,
@@ -403,7 +396,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
   // Opened from a chat's proposal block: scroll to those rows and light them
   // up briefly, then drop the param so a reload does not replay it.
   const highlight = search.highlight;
-  const mainRef = useRef<HTMLElement>(null);
+  const mainRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const ids = decodeTaskHighlight(highlight);
     const root = mainRef.current;
@@ -484,16 +477,18 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
   const saveIntent = (horizon: TaskHorizon) => (text: string) =>
     void actions.setIntent(horizon, taskPeriodFor(horizon, today).startsOn, text);
 
+  let title = VIEW_LABEL[view];
   let body: ReactNode;
   const completedSection = (done: ReadonlyArray<Task>, label = "Completed") =>
     done.length > 0 ? (
       <>
         <button
           type="button"
-          className="mt-3 cursor-pointer text-muted-foreground text-xs hover:text-foreground"
+          aria-expanded={showCompleted}
+          className="mt-5 mb-1 cursor-pointer rounded-sm px-2.5 text-[length:var(--fs-secondary)] font-medium text-(--text-3) hover:text-foreground"
           onClick={() => setShowCompleted((value) => !value)}
         >
-          {showCompleted ? "Hide completed" : `Show completed · ${done.length}`}
+          {showCompleted ? "Completed" : "Show completed"} · {done.length}
         </button>
         {showCompleted ? list(done, label, false) : null}
       </>
@@ -507,14 +502,14 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
       </p>
     );
   } else if (view === "today") {
+    title = formatTaskDayTitle(today);
     const open = todayTasks(tasks, today);
     const done = completedToday(tasks, today);
     const proposals = proposedTasksForView(tasks, "today", today);
     const firstRun = allTaskRecords.length === 0;
     if (firstRun) {
       body = (
-        <div className="mx-auto flex max-w-sm flex-col pt-[22vh]">
-          <h1 className="font-semibold text-2xl">{formatTaskDayTitle(today)}</h1>
+        <div>
           <div className="pt-4">
             <AddTaskRow onAdd={add({ kind: "date", date: today })} />
           </div>
@@ -527,22 +522,14 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
       );
     } else {
       body = (
-        <>
-          <h1 className="font-semibold text-2xl">{formatTaskDayTitle(today)}</h1>
-          {proposals.length > 0 ? (
-            <div className="pt-5">
-              <ProposedTasks tasks={proposals} context={context} />
-            </div>
+        <div>
+          {open.length === 0 && proposals.length === 0 ? (
+            <p className="py-6 text-muted-foreground text-sm">Nothing on today's plate.</p>
           ) : null}
-          <div className="pt-4">
-            {open.length === 0 && proposals.length === 0 ? (
-              <p className="py-6 text-muted-foreground text-sm">Nothing on today's plate.</p>
-            ) : null}
-            {list(open, "Today")}
-            <AddTaskRow onAdd={add({ kind: "date", date: today })} />
-            {completedSection(done, "Completed today")}
-          </div>
-        </>
+          {list(open, "Today")}
+          <AddTaskRow onAdd={add({ kind: "date", date: today })} />
+          {completedSection(done, "Completed today")}
+        </div>
       );
       aside = (
         <>
@@ -551,16 +538,18 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
               key={weekIntent?.text ?? ""}
               intent={weekIntent}
               placeholder="Set this week's intent"
-              className="text-sm"
+              className="text-[15px] leading-[23px]"
               onSave={saveIntent("week")}
             />
           </AsideSection>
+          <ProposedTasks tasks={proposals} context={context} variant="card" />
         </>
       );
     }
   } else if (view === "week" || view === "month" || view === "year") {
     const horizon: TaskHorizon = view;
     const period = taskPeriodFor(horizon, today);
+    title = formatTaskPeriodTitle(horizon, period.startsOn);
     const committed = committedTasks(tasks, horizon, today);
     const backlog = backlogTasks(tasks, horizon);
     const proposedHere = proposedTasksForView(tasks, horizon, today);
@@ -569,9 +558,6 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
       horizon === "week" ? "month" : horizon === "month" ? "year" : null;
     body = (
       <>
-        <h1 className="font-semibold text-2xl">
-          {formatTaskPeriodTitle(horizon, period.startsOn)}
-        </h1>
         <p className="pt-1 text-muted-foreground text-sm">
           {formatTaskRange(period.startsOn, period.endsOn)}
         </p>
@@ -601,7 +587,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
               key={taskIntentFor(intents, parent, today)?.text ?? ""}
               intent={taskIntentFor(intents, parent, today)}
               placeholder={`Set this ${parent}'s intent`}
-              className="text-sm"
+              className="text-[15px] leading-[23px]"
               onSave={saveIntent(parent)}
             />
           </AsideSection>
@@ -623,7 +609,6 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
     const completedGroups = upcomingTasks(tasks, today, 7, "completed");
     body = (
       <>
-        <h1 className="font-semibold text-2xl">Upcoming</h1>
         <p className="pt-1 text-muted-foreground text-sm">Next 7 days</p>
         <div className="flex flex-col gap-3 pt-5">
           {groups.map((group) => {
@@ -633,7 +618,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
                 key={group.date}
                 date={group.date}
                 label={formatTaskDayTitle(group.date)}
-                className="overflow-hidden rounded-xl border border-border bg-card px-4 pt-3 pb-1 transition-colors data-[day-drop-over=true]:border-primary data-[day-drop-over=true]:border-dashed data-[day-drop-over=true]:bg-primary/5"
+                className="rounded-xl border border-transparent px-2.5 pt-3 pb-1 transition-colors data-[day-drop-over=true]:border-primary data-[day-drop-over=true]:border-dashed data-[day-drop-over=true]:bg-primary/5"
               >
                 <div className="flex items-baseline gap-2 pb-1">
                   <h2 className="font-semibold text-[15px]">{formatTaskDayTitle(group.date)}</h2>
@@ -669,7 +654,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
             key={weekIntent?.text ?? ""}
             intent={weekIntent}
             placeholder="Set this week's intent"
-            className="text-sm"
+            className="text-[15px] leading-[23px]"
             onSave={saveIntent("week")}
           />
         </AsideSection>
@@ -690,7 +675,6 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
     const proposedHere = proposedTasksForView(tasks, "all", today, filter);
     body = (
       <>
-        <h1 className="font-semibold text-2xl">All tasks</h1>
         <div role="tablist" aria-label="Backlog filter" className="flex flex-wrap gap-1.5 pt-4">
           {filters.map((entry) => (
             <button
@@ -751,8 +735,8 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
   }
 
   return (
-    <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none bg-background text-foreground isolate">
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground">
+    <SidebarInset className="min-h-0 overflow-hidden overscroll-y-none bg-(--surface) text-foreground isolate md:my-2 md:me-2 md:rounded-(--r-panel) md:[border:var(--panel-border)] md:shadow-(--panel-shadow)">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-(--surface) text-foreground">
         <TaskDragProvider
           tasks={allTaskRecords}
           onDropOnRange={onDropOnRange}
@@ -762,60 +746,75 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
           }
           renderOverlay={(task) => <TaskDragPreview task={task} />}
         >
-          <WorkspacePageHeader electron={isElectron} className="border-b border-border">
-            <RangeTabs
-              view={view}
-              today={today}
-              todayCount={counts.today}
-              shortcutFor={shortcutFor}
-              onSelect={(next) =>
-                goTo(next, projectFilter === null ? {} : { project: projectFilter })
-              }
-            />
-            <div className="ms-auto flex items-center gap-2">
-              {environmentId !== null ? <TaskSyncChip indicator={sync} /> : null}
-              <ProjectFilterMenu value={projectFilter} onChange={setFilter} />
-              <button
-                type="button"
-                className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 text-sm outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
-                onClick={() => openTaskQuickAdd()}
-              >
-                <PlusIcon aria-hidden className="size-4" />
-                Add task
-                {quickAddShortcut ? (
-                  <span className="text-muted-foreground text-xs">{quickAddShortcut}</span>
-                ) : null}
-              </button>
-            </div>
-          </WorkspacePageHeader>
           <div className="relative flex min-h-0 flex-1 flex-col">
             <ScrollArea className="min-h-0 flex-1">
               <div
+                ref={mainRef}
                 className={cn(
-                  "mx-auto flex w-full max-w-5xl gap-12 px-6 pt-8 sm:px-12",
+                  "mx-auto w-full max-w-[980px] px-5 pt-8 sm:px-10 sm:pt-10",
                   selectedTasks.length > 0 ? "pb-28" : "pb-16",
                 )}
               >
-                <main ref={mainRef} className="min-w-0 max-w-2xl flex-1">
-                  {environmentId !== null &&
-                  !taskEnvironmentStatus.connected &&
-                  taskEnvironmentStatus.phase !== null ? (
-                    <p
-                      role="status"
-                      data-testid="tasks-reconnecting"
-                      className="mb-4 rounded-md border border-border bg-muted/40 px-3 py-2 text-muted-foreground text-sm"
-                    >
-                      {taskEnvironmentStatus.remoteLabel ?? "This Mac's server"} is reconnecting.
-                      Showing the last synced Tasks; changes will fail until it is back.
-                    </p>
+                <WorkspacePageHeader
+                  electron={isElectron}
+                  className="h-auto min-h-8 flex-wrap gap-x-3 gap-y-2 px-0 sm:px-0"
+                >
+                  <h1 className="min-w-0 flex-auto text-[26px] leading-8 font-semibold tracking-[-0.015em]">
+                    {title}
+                  </h1>
+                  <div className="no-drag flex flex-wrap items-center gap-1.5">
+                    {environmentId !== null ? <TaskSyncChip indicator={sync} /> : null}
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <button
+                            type="button"
+                            className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 text-sm outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                            onClick={() => openTaskQuickAdd()}
+                          >
+                            <PlusIcon aria-hidden className="size-4" />
+                            <span className="sr-only">Add task</span>
+                          </button>
+                        }
+                      />
+                      <TooltipPopup>
+                        {quickAddShortcut ? `Add task (${quickAddShortcut})` : "Add task"}
+                      </TooltipPopup>
+                    </Tooltip>
+                    <ProjectFilterMenu value={projectFilter} onChange={setFilter} />
+                  </div>
+                </WorkspacePageHeader>
+                <RangeTabs
+                  view={view}
+                  today={today}
+                  todayCount={todayTasks(tasks, today).length}
+                  shortcutFor={shortcutFor}
+                  onSelect={(next) =>
+                    goTo(next, projectFilter === null ? {} : { project: projectFilter })
+                  }
+                />
+                <div className="flex flex-col gap-9 lg:flex-row lg:gap-12">
+                  <div className="min-w-0 flex-1">
+                    {environmentId !== null &&
+                    !taskEnvironmentStatus.connected &&
+                    taskEnvironmentStatus.phase !== null ? (
+                      <p
+                        role="status"
+                        data-testid="tasks-reconnecting"
+                        className="mb-4 rounded-md border border-border bg-muted/40 px-3 py-2 text-muted-foreground text-sm"
+                      >
+                        {taskEnvironmentStatus.remoteLabel ?? "This Mac's server"} is reconnecting.
+                        Showing the last synced Tasks; changes will fail until it is back.
+                      </p>
+                    ) : null}
+                    {body}
+                  </div>
+                  {aside !== null ? (
+                    <aside className="flex shrink-0 flex-col gap-9 pt-1.5 lg:w-[260px]">
+                      {aside}
+                    </aside>
                   ) : null}
-                  {body}
-                </main>
-                {aside !== null ? (
-                  <aside className="hidden w-52 shrink-0 flex-col gap-6 pt-1 lg:flex">
-                    {aside}
-                  </aside>
-                ) : null}
+                </div>
               </div>
             </ScrollArea>
             {selectedTasks.length > 0 ? (

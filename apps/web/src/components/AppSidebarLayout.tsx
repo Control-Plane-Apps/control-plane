@@ -10,6 +10,8 @@ import {
 } from "react";
 import { useLocation, useNavigate, useCanGoBack } from "@tanstack/react-router";
 
+import { useWorkbenchCommandStore } from "../workbenchCommandStore";
+import "./workbenchShell.css";
 import { isCommandPaletteOpen } from "../commandPaletteBus";
 import { isElectron } from "../env";
 import { getLocalStorageItem, removeLocalStorageItem } from "../hooks/useLocalStorage";
@@ -113,11 +115,8 @@ function SidebarControl() {
   }, [keybindings, toggleSidebar]);
 
   return (
-    // The right-side layout controls carry mr-px (border compensation inside
-    // the panel), so the trigger mirrors it: both clusters sit one extra pixel
-    // off their edge and the titlebar reads symmetric.
     <div
-      className="pointer-events-none fixed left-[var(--workspace-controls-left)] top-[var(--workspace-controls-top)] z-50 ml-px flex h-[var(--workspace-topbar-height)] items-center"
+      className="pointer-events-none fixed left-[var(--workspace-controls-left)] top-[var(--workspace-controls-top)] z-50 flex h-11 items-center md:group-data-[sidebar-state=expanded]/sidebar-wrapper:left-[calc(var(--sidebar-width)-42px)] md:group-data-[sidebar-state=expanded]/sidebar-wrapper:h-12"
       data-sidebar-control=""
     >
       <Tooltip>
@@ -132,6 +131,17 @@ function SidebarControl() {
       </Tooltip>
     </div>
   );
+}
+
+function SidebarPaletteCommand() {
+  const { open, isMobile, openMobile, toggleSidebar } = useSidebar();
+  useEffect(() => {
+    useWorkbenchCommandStore.setState({
+      sidebar: { open: isMobile ? openMobile : open, toggle: toggleSidebar },
+    });
+    return () => useWorkbenchCommandStore.setState({ sidebar: null });
+  }, [isMobile, open, openMobile, toggleSidebar]);
+  return null;
 }
 
 function WorkspaceZoomFrame({ children }: { children: ReactNode }) {
@@ -429,6 +439,7 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
         </Sidebar>
         <WorkspaceZoomFrame>{children}</WorkspaceZoomFrame>
         <SidebarControl />
+        <SidebarPaletteCommand />
         <WorkspaceViewShortcuts />
         <WorkspaceZoomInput />
       </SidebarProvider>

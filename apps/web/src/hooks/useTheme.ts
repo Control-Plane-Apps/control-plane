@@ -62,7 +62,7 @@ export function readThemeHalvesRaw(): { light?: string; dark?: string } {
   return readStoredThemeHalvesRaw();
 }
 
-// Paper and clay is the only palette, so there is never a per-appearance mix.
+// Workbench is the only palette, so there is never a per-appearance mix.
 function readStoredThemeHalves(): ThemeHalves | null {
   return null;
 }
@@ -200,7 +200,7 @@ export function readThemePreference(): Theme {
 }
 
 /**
- * Paper and clay replaced the theme library. Anyone who saved a built-in,
+ * Workbench replaced the theme library. Anyone who saved a built-in,
  * custom, or environment theme (or a light/dark mix) keeps their appearance
  * mode and drops the theme selection. Safe to run repeatedly; storage
  * failures leave the preference alone because reads already ignore theme ids.

@@ -123,6 +123,15 @@ describe("planNewProjectCommands", () => {
     ]);
   });
 
+  it("creates a mark or updates it on conversion only when selected", () => {
+    expect(plan({ mark: "arch" }).commands[0]?.input).toMatchObject({ mark: "arch" });
+    const existingWorkspace = { id: ProjectId.make("w"), title: "Personal", mark: "future-mark" };
+    expect(plan({ existingWorkspace }).commands.at(-1)?.input).not.toHaveProperty("mark");
+    expect(plan({ existingWorkspace, mark: null }).commands.at(-1)?.input).toMatchObject({
+      mark: null,
+    });
+  });
+
   it("sends the icon only when it changes", () => {
     const icon = { kind: "monogram", text: "P", color: "blue" } as never;
     expect(plan({ projectIcon: icon }).commands.at(-1)?.input).toMatchObject({

@@ -659,19 +659,19 @@ describe("MessagesTimeline", () => {
         itemBounds: [{ top: 80, height: 20 }],
       }),
     ).toBeNull();
-    expect(resolveTimelineMinimapHasPersistentGutter(832)).toBe(false);
-    expect(resolveTimelineMinimapHasPersistentGutter(863)).toBe(false);
-    expect(resolveTimelineMinimapHasPersistentGutter(864)).toBe(true);
+    expect(resolveTimelineMinimapHasPersistentGutter(764)).toBe(false);
+    expect(resolveTimelineMinimapHasPersistentGutter(795)).toBe(false);
+    expect(resolveTimelineMinimapHasPersistentGutter(796)).toBe(true);
 
     // No usable gutter (zoomed in / narrow pane): the strip must go inert
     // instead of overlaying the centered content column.
-    expect(resolveTimelineMinimapHitStripWidth(768)).toBe(0);
-    expect(resolveTimelineMinimapHitStripWidth(792)).toBe(0);
+    expect(resolveTimelineMinimapHitStripWidth(700)).toBe(0);
+    expect(resolveTimelineMinimapHitStripWidth(724)).toBe(0);
     // Partial gutter: strip shrinks to what fits between the viewport edge
     // and the content column.
-    expect(resolveTimelineMinimapHitStripWidth(820)).toBe(14);
+    expect(resolveTimelineMinimapHitStripWidth(752)).toBe(14);
     // Full gutter: unchanged 40px-wide strip.
-    expect(resolveTimelineMinimapHitStripWidth(872)).toBe(40);
+    expect(resolveTimelineMinimapHitStripWidth(804)).toBe(40);
     expect(resolveTimelineMinimapHitStripWidth(1400)).toBe(40);
     expect(resolveTimelineMinimapHitStripWidth(0)).toBe(0);
     expect(resolveTimelineMinimapHitStripWidth(Number.NaN)).toBe(0);
@@ -1245,7 +1245,7 @@ describe("MessagesTimeline", () => {
 
     expect(markup).not.toContain("Show full message");
     expect(markup).toContain('data-user-message-collapsible="false"');
-    expect(markup).toContain("rounded-2xl bg-message p-3");
+    expect(markup).toContain("data-user-message-bubble");
   });
 
   it("attributes a forwarded user answer to the Assistant machine without rendering an agent tool", () => {
@@ -1294,7 +1294,7 @@ describe("MessagesTimeline", () => {
 
     expect(markup).toContain("messaged Coordinator");
     expect(markup).toContain('data-agent-message="true"');
-    expect(markup).not.toContain("rounded-2xl bg-message p-3");
+    expect(markup).not.toContain("data-user-message-bubble");
     expect(markup).not.toContain("Show full message");
     expect(markup).not.toContain(text);
   });

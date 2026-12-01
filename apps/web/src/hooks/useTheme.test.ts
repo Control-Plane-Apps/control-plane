@@ -70,7 +70,7 @@ describe("theme failure handling", () => {
     }
   });
 
-  it("reads a saved theme id as System now that Paper and clay is the only palette", async () => {
+  it("reads a saved theme id as System now that Workbench is the only palette", async () => {
     vi.stubGlobal("window", {
       localStorage: createStorage({
         getItem: () => "t3-chat",

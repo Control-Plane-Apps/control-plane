@@ -14,6 +14,7 @@ import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView } from "../../components/AppSymbol";
+import { ProjectMark } from "../../components/ProjectMark";
 import { AppText as Text } from "../../components/AppText";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useProject } from "../../state/entities";
@@ -100,38 +101,41 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
       {project === null ? null : (
         <>
           <GestureDetector gesture={swipeToClose}>
-            <View className="flex-row items-start px-5 pb-1 pt-4">
-              <View className="flex-1">
+            <View className="h-[52px] flex-row items-center gap-2.5 px-3.5">
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close Status"
+                hitSlop={4}
+                onPress={close}
+                className="size-9 items-center justify-center rounded-full border border-border bg-card"
+              >
+                <SymbolView
+                  name={symbol("xmark", "close")}
+                  size={17}
+                  tintColorClassName="accent-foreground"
+                  type="monochrome"
+                />
+              </Pressable>
+              <View className="flex-1 flex-row items-center justify-center gap-2">
+                <ProjectMark
+                  projectId={project.id}
+                  projectTitle={project.title}
+                  mark={project.mark}
+                  size={22}
+                />
                 <Text
-                  className="text-[30px] font-t3-bold text-foreground"
                   accessibilityRole="header"
+                  accessibilityLabel={`${project.title} Status`}
+                  className="text-[16px] font-t3-semibold"
                 >
                   Status
                 </Text>
-                <Text className="text-[15px] text-foreground-muted">
-                  {project.title} coordinator
-                </Text>
               </View>
-              <View className="flex-row items-center gap-2">
-                <ProjectStatusRefreshButton project={project} variant="filled" />
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Close Status"
-                  onPress={() => navigation.goBack()}
-                  className="size-11 items-center justify-center rounded-full bg-subtle-strong"
-                >
-                  <SymbolView
-                    name={symbol("xmark", "close")}
-                    size={15}
-                    tintColorClassName="accent-foreground"
-                    type="monochrome"
-                    weight="semibold"
-                  />
-                </Pressable>
-              </View>
+              <View className="w-9" />
             </View>
           </GestureDetector>
           <ProjectStatusPanel
+            sectionAction={<ProjectStatusRefreshButton project={project} variant="section" />}
             project={project}
             onReply={(tag, draft) => {
               const threadId = prepareStatusReply(project, tag, draft);

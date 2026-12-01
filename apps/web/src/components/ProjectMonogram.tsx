@@ -4,6 +4,17 @@ import { cn } from "~/lib/utils";
 
 const monogramSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
+const tileColors: Partial<Record<ProjectIconColor, string>> = {
+  orange: "clay",
+  purple: "plum",
+  lime: "sage",
+  sky: "sky",
+  violet: "violet",
+  green: "green",
+  blue: "blue",
+  amber: "amber",
+};
+
 export function ProjectMonogram({
   text,
   color,
@@ -13,6 +24,7 @@ export function ProjectMonogram({
   readonly color: ProjectIconColor;
   readonly className?: string | undefined;
 }) {
+  const tile = tileColors[color];
   // Wrapped like the emoji and Lucide branches so the monogram sits where an
   // <img> favicon would. Menu items, buttons and the like pull every bare svg
   // in with [&_svg]:-mx-0.5 to trim the padding stroke icons carry, and this
@@ -29,7 +41,10 @@ export function ProjectMonogram({
           projectIconColorClassName(color),
         )}
         style={{
-          backgroundColor: "color-mix(in srgb, currentColor 14%, transparent)",
+          color: tile ? `var(--tile-${tile}-fg)` : undefined,
+          backgroundColor: tile
+            ? `var(--tile-${tile}-bg)`
+            : "color-mix(in srgb, currentColor 14%, transparent)",
         }}
       >
         <text

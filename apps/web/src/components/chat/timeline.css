@@ -1,0 +1,105 @@
+[data-timeline-root] [data-message-role="user"] {
+  padding-bottom: 1.5rem;
+}
+
+[data-timeline-root] .chat-markdown {
+  font-size: calc(var(--fs-msg) + 1rem - 16px);
+  line-height: calc(var(--lh-msg) + 1.5625rem - 25px);
+  color: var(--text);
+}
+
+[data-timeline-root] [data-user-message-body] .chat-markdown,
+[data-timeline-root] .timeline-plan .chat-markdown {
+  line-height: 1.375rem;
+}
+
+[data-timeline-root] .timeline-plan .chat-markdown {
+  font-size: 0.90625rem;
+}
+
+[data-timeline-root] .chat-markdown > :first-child {
+  margin-top: 0;
+}
+
+[data-timeline-root] .chat-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+[data-timeline-root] .chat-markdown strong {
+  font-weight: 600;
+}
+
+[data-timeline-root] .chat-markdown li + li {
+  margin-top: 0.5rem;
+}
+
+[data-timeline-root] .timeline-plan .chat-markdown li + li {
+  margin-top: 0.25rem;
+}
+
+[data-timeline-root] .chat-markdown a:not(.chat-markdown-file-link) {
+  color: var(--agent-text);
+}
+
+[data-timeline-root] .chat-markdown :not(pre) > code {
+  padding: 1px 5px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--surface-3);
+  font-size: 0.8125rem;
+}
+
+[data-timeline-root] [data-user-message-body] :not(pre) > code {
+  background: var(--surface);
+}
+
+[data-timeline-root] .chat-markdown .chat-markdown-codeblock {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+[data-timeline-root] .chat-markdown .chat-markdown-codeblock pre {
+  padding: 0.75rem 0.875rem;
+  line-height: 1.25rem;
+}
+
+/* Keep the code readable at rest and the controls reachable by keyboard and touch. */
+@media (hover: hover) {
+  [data-timeline-root] .chat-markdown-codeblock {
+    position: relative;
+  }
+
+  [data-timeline-root]
+    .chat-markdown-codeblock:not([data-has-title])
+    .chat-markdown-codeblock-header {
+    position: absolute;
+    inset: 0 0 auto auto;
+    gap: 0.25rem;
+    border-radius: 0 0 0 6px;
+    background: var(--surface-2);
+  }
+
+  [data-timeline-root]
+    .chat-markdown-codeblock:not(:hover):not(:focus-within)
+    .chat-markdown-codeblock-header
+    [role="toolbar"] {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  [data-timeline-root]
+    .chat-markdown-codeblock:not([data-has-title]):not(:hover):not(:focus-within)
+    .chat-markdown-codeblock-header {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+[data-timeline-root] [data-assistant-citation-chip] {
+  height: 20px;
+  border-radius: var(--r-chip);
+  background: var(--surface-3);
+  color: var(--text-2);
+  font-size: 0.71875rem;
+}

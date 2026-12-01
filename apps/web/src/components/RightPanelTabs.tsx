@@ -1205,10 +1205,10 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   onAuxClick={(event) => handleTabAuxClick(event, surface)}
                   onContextMenu={(event) => void handleTabContextMenu(event, surface)}
                   className={cn(
-                    "cursor-pointer group/tab flex h-6 max-w-36 shrink-0 items-center gap-0.5 rounded-md pr-2 pl-1.5 text-xs",
+                    "cursor-pointer group/tab flex h-7 max-w-40 shrink-0 items-center gap-1.5 rounded-(--r-row) px-2.5 text-[13px] font-medium",
                     ownsDesktopTitleBar && "[-webkit-app-region:no-drag]",
                     active
-                      ? "bg-accent text-foreground"
+                      ? "bg-(--selected) text-foreground"
                       : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
                   )}
                 >
@@ -1310,7 +1310,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   render={
                     <Button
                       aria-label="Add panel surface"
-                      className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
+                      className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
                       size="icon-xs"
                       variant="ghost"
                     />
@@ -1322,7 +1322,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   align="start"
                   side="bottom"
                   sideOffset={6}
-                  className="min-w-44"
+                  className="w-60 rounded-(--r-panel) bg-(--surface) p-1.5 shadow-(--shadow-pop) [&_[role=menuitem]]:min-h-8"
                   onKeyDownCapture={handleAddSurfaceMenuKeyDown}
                 >
                   {addSurfaceActions.map((action) => {

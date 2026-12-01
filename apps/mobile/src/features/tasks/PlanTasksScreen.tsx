@@ -10,7 +10,6 @@ import {
   formatTaskPeriodTitle,
   formatTaskRange,
   formatTaskShortDate,
-  formatTaskMonthDay,
   formatTaskWeekday,
   formatUpcomingOffset,
   formatTaskDayTitle,
@@ -493,13 +492,26 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   let content: ReactNode;
   switch (view) {
     case "today": {
-      title = formatTaskWeekday(today);
-      subtitle = formatTaskMonthDay(today);
+      title = formatTaskDayTitle(today);
       const open = visible(todayTasks(listTasks, today));
       const proposals = visible(proposedTasksForView(tasks, "today", today));
       const done = visible(completedToday(tasks, today));
       content = (
         <>
+          <TaskCard>
+            {renderList(open, { reorderable: true })}
+            {open.length > 0 ? <RowSeparator /> : null}
+            {addRow("Add a task", "today")}
+          </TaskCard>
+          {open.length === 0 && proposals.length === 0 && tasks.length > 0 ? (
+            <View className="items-center gap-1 pt-28">
+              <Text className="pb-3 text-[17px] text-foreground-muted">
+                Nothing on today's plate.
+              </Text>
+              <TextLink label="View upcoming tasks" onPress={() => setView("upcoming")} />
+              <TextLink label="View all tasks" onPress={() => setView("all")} />
+            </View>
+          ) : null}
           <ProposedTasks
             tasks={proposals}
             projects={projects}
@@ -507,32 +519,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
             actions={actions}
             highlightIds={highlightIds}
           />
-          {open.length === 0 && proposals.length === 0 ? (
-            <>
-              <View className="pt-4">
-                <TaskCard>{addRow("Add a task", "today")}</TaskCard>
-              </View>
-              {/* First run shows only the add row; later, an empty day points elsewhere. */}
-              {tasks.length === 0 ? null : (
-                <View className="items-center gap-1 pt-28">
-                  <Text className="pb-3 text-[17px] text-foreground-muted">
-                    Nothing on today's plate.
-                  </Text>
-                  <TextLink label="View upcoming tasks" onPress={() => setView("upcoming")} />
-                  <TextLink label="View all tasks" onPress={() => setView("all")} />
-                </View>
-              )}
-            </>
-          ) : (
-            <>
-              <SectionLabel>Today</SectionLabel>
-              <TaskCard>
-                {renderList(open, { hidePeriod: false, reorderable: true })}
-                {open.length > 0 ? <RowSeparator /> : null}
-                {addRow("Add a task", "today")}
-              </TaskCard>
-            </>
-          )}
           {renderCompleted(done)}
         </>
       );
@@ -675,6 +661,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
           ) : (
             <>
               <ProposedTasks
+                showHome
                 tasks={proposals}
                 projects={projects}
                 today={today}
@@ -738,15 +725,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       </Text>
     </View>
   ) : (
-    <View className="min-h-11 flex-row items-center px-1">
-      <View
-        pointerEvents="none"
-        className="absolute inset-x-0 top-0 min-h-11 items-center justify-center"
-      >
-        <Text className="text-[17px] font-t3-bold text-foreground" accessibilityRole="header">
-          Tasks
-        </Text>
-      </View>
+    <View className="min-h-[44px] flex-row items-center px-[14px]">
       {!usesSplitView ? (
         <Pressable
           accessibilityRole="button"
@@ -756,7 +735,8 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
               ? navigation.goBack()
               : navigation.dispatch(StackActions.replace("Home"))
           }
-          className="min-h-11 flex-row items-center gap-1 px-2"
+          className="size-9 items-center justify-center rounded-full border border-border bg-card"
+          hitSlop={4}
         >
           <SymbolView
             name={symbol("chevron.left", "keyboard_arrow_down")}
@@ -765,7 +745,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
             type="monochrome"
             weight="semibold"
           />
-          <Text className="text-[17px] text-foreground">Home</Text>
         </Pressable>
       ) : (
         <Pressable
@@ -788,6 +767,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         <ControlPillMenu
           title={filterLabel}
           actions={[
+            { id: "add-task", title: "Add a task" },
             {
               id: "all",
               title: "All projects",
@@ -804,43 +784,48 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
               state: projectFilter === "none" ? "on" : undefined,
             },
           ]}
-          onPressAction={({ nativeEvent }) =>
-            setProjectFilter(nativeEvent.event === "all" ? null : nativeEvent.event)
-          }
+          onPressAction={({ nativeEvent }) => {
+            if (nativeEvent.event === "add-task") openQuickAdd(quickAddHorizon);
+            else setProjectFilter(nativeEvent.event === "all" ? null : nativeEvent.event);
+          }}
         >
           <View
             accessible
             accessibilityRole="button"
             accessibilityLabel={`Filter by project, ${filterLabel}`}
-            className="size-11 items-center justify-center"
+            className="h-9 max-w-60 flex-row items-center justify-center gap-1.5 rounded-full border border-border bg-card px-3.5"
           >
+            <Text
+              className="shrink text-[14px] font-t3-medium text-foreground-secondary"
+              numberOfLines={1}
+            >
+              {filterLabel}
+            </Text>
             <SymbolView
-              name={symbol(
-                projectFilter === null
-                  ? "line.3.horizontal.decrease"
-                  : "line.3.horizontal.decrease.circle.fill",
-                "visibility",
-              )}
-              size={19}
-              tintColorClassName="accent-foreground"
+              name={symbol("chevron.down", "keyboard_arrow_down")}
+              size={12}
+              tintColorClassName="accent-foreground-secondary"
               type="monochrome"
             />
           </View>
         </ControlPillMenu>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Add a task"
-          onPress={() => openQuickAdd(quickAddHorizon)}
-          className="size-11 items-center justify-center"
-        >
-          <SymbolView
-            name={symbol("plus", "edit")}
-            size={19}
-            tintColorClassName="accent-foreground"
-            type="monochrome"
-          />
-        </Pressable>
       </View>
+    </View>
+  );
+
+  const heading = (
+    <View className="px-5 pb-1 pt-2.5">
+      <View className="flex-row items-center">
+        <Text
+          className="flex-1 text-[28px] leading-[34px] tracking-[-0.56px] font-t3-semibold text-foreground"
+          accessibilityRole="header"
+        >
+          {title}
+        </Text>
+      </View>
+      {subtitle !== null ? (
+        <Text className="text-[16px] text-foreground-muted">{subtitle}</Text>
+      ) : null}
     </View>
   );
 
@@ -872,19 +857,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
           alignSelf: "center",
         }}
       >
-        <View className="px-5 pb-1 pt-2">
-          <View className="flex-row items-center">
-            <Text
-              className="flex-1 text-[32px] font-t3-bold text-foreground"
-              accessibilityRole="header"
-            >
-              {title}
-            </Text>
-          </View>
-          {subtitle !== null ? (
-            <Text className="text-[16px] text-foreground-muted">{subtitle}</Text>
-          ) : null}
-        </View>
+        {wide ? heading : null}
         {!available ? (
           <View className="items-center gap-1 px-6 pt-24">
             <Text className="text-center text-[17px] text-foreground-muted">
@@ -924,10 +897,11 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   return (
     <View
       className="flex-1 bg-screen"
-      style={{ paddingTop: insets.top }}
+      style={{ paddingTop: !wide && !usesSplitView ? Math.max(54, insets.top) : insets.top }}
       onLayout={(event) => setPaneWidth(event.nativeEvent.layout.width)}
     >
       {header}
+      {!wide ? heading : null}
       {!wide && !selecting ? (
         <RangeChips
           view={view}
@@ -954,28 +928,23 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
 }
 
 function AddTaskRow(props: { readonly label: string; readonly onPress: () => void }) {
-  const palette = useTaskPalette();
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={props.label}
       onPress={props.onPress}
-      className="min-h-[52px] flex-row items-center"
+      className="min-h-12 flex-row items-center gap-3.5 px-4 py-3"
       style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
     >
-      <View className="size-11 items-center justify-center" style={{ marginLeft: 6 }}>
-        <View
-          style={{
-            width: 22,
-            height: 22,
-            borderRadius: 5,
-            borderWidth: 1.5,
-            borderStyle: "dashed",
-            borderColor: palette.dashed,
-          }}
+      <View className="w-[22px] items-center">
+        <SymbolView
+          name="plus"
+          size={17}
+          tintColorClassName="accent-foreground-muted"
+          type="monochrome"
         />
       </View>
-      <Text className="text-[17px] text-foreground-muted">{props.label}</Text>
+      <Text className="text-[16px] text-foreground-muted">{props.label}</Text>
     </Pressable>
   );
 }
@@ -1188,7 +1157,7 @@ function RangeChips(props: {
         onScroll={measure}
         scrollEventThrottle={64}
         onLayout={measure}
-        contentContainerStyle={{ gap: 8, paddingHorizontal: 16, paddingTop: 4, paddingBottom: 10 }}
+        contentContainerStyle={{ gap: 2, paddingHorizontal: 14, paddingTop: 8, paddingBottom: 14 }}
       >
         {RANGES.map((range) => {
           const active = props.view === range.view;
@@ -1201,41 +1170,32 @@ function RangeChips(props: {
                 refs.current.set(range.view, node);
               }}
               onLayout={measure}
+              className={active ? "bg-thread-selected" : "bg-transparent"}
+              hitSlop={{ top: 5, bottom: 5 }}
               accessibilityRole="tab"
               accessibilityLabel={count > 0 ? `${range.label}, ${count}` : range.label}
               accessibilityState={{ selected: active }}
               onPress={() => props.onSelect(range.view)}
               style={({ pressed }) => ({
                 opacity: pressed ? 0.7 : 1,
-                minHeight: 44,
-                paddingHorizontal: 16,
-                borderRadius: 22,
+                minHeight: 34,
+                paddingHorizontal: 14,
+                borderRadius: 17,
                 flexDirection: "row",
                 alignItems: "center",
-                gap: 6,
-                backgroundColor: active ? palette.selectedChip : palette.card,
-                borderWidth: 1.5,
+                borderWidth: hovering ? 1 : 0,
                 borderStyle: hovering ? "dashed" : "solid",
                 borderColor: hovering ? palette.accent : "transparent",
               })}
             >
               <Text
-                className={cn("text-[16px] font-t3-medium", !active && "text-foreground")}
-                style={active ? { color: palette.selectedChipForeground } : undefined}
+                className={cn(
+                  "text-[14.5px] font-t3-medium",
+                  active ? "text-foreground" : "text-foreground-secondary",
+                )}
               >
                 {range.label}
               </Text>
-              {count > 0 ? (
-                <Text
-                  className="text-[14px] tabular-nums"
-                  style={{
-                    color: active ? palette.selectedChipForeground : palette.mutedForeground,
-                    opacity: active ? 0.7 : 1,
-                  }}
-                >
-                  {count}
-                </Text>
-              ) : null}
             </Pressable>
           );
         })}

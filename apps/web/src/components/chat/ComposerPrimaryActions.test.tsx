@@ -107,6 +107,13 @@ describe("ComposerPrimaryActions", () => {
     expect(renderPendingActions(false)).not.toContain('aria-label="Stop generation"');
   });
 
+  it("uses the solid primary color on a stable channel even with artwork enabled", () => {
+    stageArtworkState.mode = "artwork";
+    const markup = renderSendButton();
+    expect(markup).toContain("bg-(--primary)");
+    expect(markup).not.toContain("bg-transparent");
+  });
+
   it("renders stage artwork inside the send button when artwork identification is active", () => {
     stageArtworkState.mode = "artwork";
     stageArtworkState.variant = "nightly";

@@ -1,3 +1,4 @@
+import { AssistantLinkedBrief } from "../assistant/AssistantLinkedBrief";
 import {
   WorktreeWorkingHeader,
   WorktreeSetupCard,
@@ -18,10 +19,15 @@ import {
   type ChatImageAttachment,
   type EnvironmentId,
   type MessageId,
+  type RepositoryIdentity,
+  type OrchestrationCheckpointSummary,
+  type OrchestrationProposedPlan,
+  type OrchestrationThreadShell,
   type OrchestrationMessageContext,
   type ThreadId,
   type TurnId,
 } from "@t3tools/contracts";
+import { changeRequestUrlFor } from "@t3tools/shared/changeRequestUrl";
 import { renderAssistantCitationsAsText } from "@t3tools/shared/assistantCitations";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import {
@@ -188,6 +194,7 @@ import {
   THREAD_DISCLOSURE_TRANSITION_MS,
   WORK_GROUP_TOGGLE_HEIGHT,
 } from "./thread-work-log";
+import { CheckpointCard, PlanCard, indexTurnResults } from "./TurnResultCards";
 import { appendPendingThreadMessages, type PendingThreadFeedEntry } from "./pending-thread-feed";
 import {
   findFeedMessage,
@@ -252,7 +259,7 @@ const WIDE_MARKDOWN_BLOCK_OPTIONS = {
 const TURN_FOLD_HEIGHT = 42; // min-h-11 (38.5) + mb-1 (3.5), with the mobile 14px rem
 // Tailwind spacing on the mobile 14px rem: px-3.5 on the user bubble, px-1 on
 // assistant rows. Images size their frame from these before their own layout.
-const USER_BUBBLE_HORIZONTAL_PADDING = 3.5 * 3.5;
+const USER_BUBBLE_HORIZONTAL_PADDING = 15;
 const ASSISTANT_ROW_HORIZONTAL_PADDING = 3.5;
 // Let neighboring rows move out of the new rows' space before showing their text.
 const THREAD_FEED_DISCLOSURE_ENTER_TRANSITION = FadeIn.delay(
@@ -269,6 +276,8 @@ function isFreshTimestamp(input: string): boolean {
 }
 
 export interface ThreadFeedProps {
+  readonly repository: RepositoryIdentity | null;
+  readonly linkedPullRequestUrl: string | null;
   readonly worktreeSetup?: WorktreeSetupCardProps | null;
   readonly setupWorkingStartedAt?: string | null;
   readonly queuedMessages: ReadonlyArray<QueuedThreadMessage>;
@@ -278,6 +287,10 @@ export interface ThreadFeedProps {
   readonly threadId: ThreadId;
   readonly workspaceRoot?: string | null;
   readonly feed: ReadonlyArray<ThreadFeedEntry>;
+  readonly checkpoints: ReadonlyArray<OrchestrationCheckpointSummary>;
+  readonly proposedPlans: ReadonlyArray<OrchestrationProposedPlan>;
+  readonly planSettings: Pick<OrchestrationThreadShell, "runtimeMode" | "modelSelection">;
+  readonly planActionsDisabled: boolean;
   readonly contentPresentation: ThreadContentPresentation;
   readonly agentLabel: string;
   readonly latestTurn: ThreadFeedLatestTurn | null;
@@ -654,6 +667,7 @@ interface MarkdownStyleSets {
 }
 
 interface MarkdownStyleSet {
+  readonly pullRequestUrl: string | null;
   readonly theme: PartialMarkdownTheme;
   readonly styles: NodeStyleOverrides;
   readonly renderers: CustomRenderers;
@@ -849,6 +863,7 @@ const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
     return hasNativeSelectableMarkdownText() ? (
       <SelectableMarkdownText
         key={`markdown:${segment.sourceOffset}`}
+        pullRequestUrl={props.markdownStyles.pullRequestUrl}
         markdown={markdown}
         skills={props.skills}
         textStyle={props.markdownStyles.nativeTextStyle}
@@ -989,6 +1004,7 @@ function MarkdownCodeBlock(props: {
 function useMarkdownStyles(
   onLinkPress: (href: string) => void,
   renderImage: MarkdownImageRenderer,
+  pullRequestUrl: string | null,
 ): MarkdownStyleSets {
   const { appearance, themeAppearance } = useAppearancePreferences();
   const markdownFontSizes = useMemo(
@@ -1015,7 +1031,7 @@ function useMarkdownStyles(
     theme["--color-border"],
     theme["--color-user-bubble"],
   );
-  const screenColor = theme["--color-screen"];
+  const screenColor = theme["--color-thread-canvas"];
   const userBubbleColor = theme["--color-user-bubble"];
   const markdownUserBodyColor = theme["--color-user-bubble-foreground"];
   const markdownUserCodeBg = theme["--color-md-user-code-bg"];
@@ -1305,6 +1321,7 @@ function useMarkdownStyles(
           true,
           false,
         ),
+        pullRequestUrl,
         nativeTextStyle: {
           color: markdownUserBodyColor,
           strongColor: markdownUserBodyColor,
@@ -1341,6 +1358,7 @@ function useMarkdownStyles(
           false,
           true,
         ),
+        pullRequestUrl,
         nativeTextStyle: {
           color: markdownBodyColor,
           strongColor: markdownStrongColor,
@@ -1367,6 +1385,7 @@ function useMarkdownStyles(
       },
     };
   }, [
+    pullRequestUrl,
     boldFontFamily,
     contextChipBorderColor,
     iconSubtleColor,
@@ -1532,24 +1551,25 @@ function renderFeedEntry(
     return (
       <Pressable
         accessibilityRole="button"
+        accessibilityLabel={entry.label}
         accessibilityState={{ expanded: entry.expanded }}
         onPress={() => props.onToggleTurnFold(entry.turnId)}
         hitSlop={4}
-        className="mb-1 min-h-11 flex-row items-center gap-2 border-b border-adaptive-neutral-200-a80-white-a8 px-2"
+        className="mb-1 min-h-11 flex-row items-center gap-1 self-start"
         style={{
           minHeight: Math.max(TURN_FOLD_HEIGHT - 3.5, props.workRowSizing.estimatedRowHeight),
         }}
       >
         <Text
           key={props.workRowSizing.textSizeKey}
-          className="font-t3-medium text-sm tabular-nums text-foreground-muted"
+          className="text-[13px] tabular-nums text-foreground-muted"
         >
-          {entry.label}
+          {entry.label.replace(/^Worked for /, "")}
         </Text>
         <ThreadDisclosureChevron
           expanded={entry.expanded}
           collapsedDirection="right"
-          size={15}
+          size={12}
           tintColor={iconSubtleColor}
         />
       </Pressable>
@@ -1765,7 +1785,7 @@ function renderFeedEntry(
       };
       return (
         <QuoteReplySwipeRow messageId={message.id} iconColor={iconSubtleColor}>
-          <View className="mb-5 items-end">
+          <View className="mb-4 items-end">
             {attribution && assistantTimeline ? (
               <AssistantAttributionLabel timeline={assistantTimeline} attribution={attribution} />
             ) : scheduled ? (
@@ -1827,9 +1847,10 @@ function renderFeedEntry(
                     onCopy: message.text.trim().length > 0 ? copyUserMessage : null,
                   })
                 }
-                className="min-w-0 gap-2 rounded-[20px] px-3.5 py-2.5"
+                className="min-w-0 gap-2 rounded-[18px] py-[9px]"
                 style={{
                   backgroundColor: userBubbleColor,
+                  paddingHorizontal: USER_BUBBLE_HORIZONTAL_PADDING,
                   maxWidth: props.userBubbleMaxWidth,
                   ...(hasReviewCommentContext
                     ? { width: props.reviewCommentBubbleWidth }
@@ -1919,6 +1940,18 @@ function renderFeedEntry(
       if (renderedText.trim().length === 0) return;
       copyTextWithHaptic(renderedText, { target: "thread-message", feedback: "selection" });
     };
+    const markdownBody = (
+      <MarkdownImageAvailableWidthContext value={props.markdownContentWidth}>
+        <AssistantMarkdownContent
+          markdown={renderedText}
+          markdownStyles={styles}
+          linkHandlers={props.markdownLinkHandlers}
+          onUseArtifactTemplate={props.onUseArtifactTemplate}
+          renderImage={props.renderMarkdownImage}
+          skills={props.skills}
+        />
+      </MarkdownImageAvailableWidthContext>
+    );
     return (
       <QuoteReplySwipeRow messageId={message.id} iconColor={iconSubtleColor}>
         <Animated.View
@@ -1936,16 +1969,13 @@ function renderFeedEntry(
                 })
               }
             >
-              <MarkdownImageAvailableWidthContext value={props.markdownContentWidth}>
-                <AssistantMarkdownContent
-                  markdown={renderedText}
-                  markdownStyles={styles}
-                  linkHandlers={props.markdownLinkHandlers}
-                  onUseArtifactTemplate={props.onUseArtifactTemplate}
-                  renderImage={props.renderMarkdownImage}
-                  skills={props.skills}
-                />
-              </MarkdownImageAvailableWidthContext>
+              {assistantTimeline?.globalAssistant && renderedText.includes("/threads/") ? (
+                <AssistantLinkedBrief text={renderedText} timeline={assistantTimeline}>
+                  {markdownBody}
+                </AssistantLinkedBrief>
+              ) : (
+                markdownBody
+              )}
             </Pressable>
           ) : null}
           {attachments.map((attachment) => {
@@ -2297,7 +2327,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     setExpandedVideo(null);
     setExpandedFile(null);
   }, [props.environmentId, props.threadId, props.contentPresentation.kind]);
-  const horizontalPadding = props.layoutVariant === "split" ? 20 : 16;
+  const horizontalPadding = 20;
   const contentHorizontalPadding = deriveCenteredContentHorizontalPadding({
     viewportWidth,
     maxContentWidth: props.contentMaxWidth ?? null,
@@ -2331,7 +2361,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
 
   const theme = useUniwindTheme();
   const iconSubtleColor = theme["--color-icon-subtle"];
-  const screenColor = theme["--color-screen"];
+  const screenColor = theme["--color-thread-canvas"];
   const userBubbleColor = theme["--color-user-bubble"];
   const onMarkdownLinkPress = useCallback(
     (href: string) => {
@@ -2534,7 +2564,25 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     },
     [props.environmentId, props.threadId, props.workspaceRoot],
   );
-  const markdownStyles = useMarkdownStyles(onMarkdownLinkPress, renderMarkdownImage);
+  const pullRequestUrl = useMemo(() => {
+    if (props.linkedPullRequestUrl) return props.linkedPullRequestUrl;
+    if (!props.repository) return null;
+    const [host, ...path] = props.repository.canonicalKey.split("/");
+    return host && path.length
+      ? changeRequestUrlFor(
+          props.repository.provider,
+          host,
+          path.join("/"),
+          1,
+          props.repository.locator.remoteUrl,
+        )
+      : null;
+  }, [props.linkedPullRequestUrl, props.repository]);
+  const markdownStyles = useMarkdownStyles(
+    onMarkdownLinkPress,
+    renderMarkdownImage,
+    pullRequestUrl,
+  );
   const reviewCommentColors = useReviewCommentColors();
   // One definition of "still live", shared with the fold derivation: two
   // copies of this test are what let a row and the fold beside it disagree.
@@ -3112,6 +3160,65 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     [findQuoteMessage, onReplyToMessage, quoteAuthorOf, scrollToQuoteTarget],
   );
 
+  const resultsByAnchor = useMemo(
+    () => indexTurnResults(presentedFeed, props.checkpoints, props.proposedPlans),
+    [presentedFeed, props.checkpoints, props.proposedPlans],
+  );
+  const latestPlan = useMemo(
+    () =>
+      props.proposedPlans.reduce<OrchestrationProposedPlan | null>(
+        (latest, plan) => (!latest || plan.createdAt > latest.createdAt ? plan : latest),
+        null,
+      ),
+    [props.proposedPlans],
+  );
+  const renderResults = useCallback(
+    (anchor: string | null) =>
+      resultsByAnchor.get(anchor)?.map((result) =>
+        result.kind === "changes" ? (
+          <CheckpointCard
+            key={`changes:${result.checkpoint.turnId}`}
+            environmentId={props.environmentId}
+            threadId={props.threadId}
+            checkpoint={result.checkpoint}
+          />
+        ) : (
+          <PlanCard
+            key={`plan:${result.plan.id}:${result.plan.updatedAt}`}
+            plan={result.plan}
+            actionable={result.plan.id === latestPlan?.id && !result.plan.implementedAt}
+            busy={props.planActionsDisabled}
+            settings={props.planSettings}
+            environmentId={props.environmentId}
+            threadId={props.threadId}
+          >
+            <MarkdownImageAvailableWidthContext value={Math.max(0, markdownContentWidth - 32)}>
+              <AssistantMarkdownContent
+                markdown={result.plan.planMarkdown}
+                markdownStyles={markdownStyles.assistant}
+                linkHandlers={markdownLinkHandlers}
+                renderImage={renderMarkdownImage}
+                skills={props.skills}
+              />
+            </MarkdownImageAvailableWidthContext>
+          </PlanCard>
+        ),
+      ),
+    [
+      resultsByAnchor,
+      latestPlan,
+      props.environmentId,
+      props.threadId,
+      props.planActionsDisabled,
+      props.planSettings,
+      props.skills,
+      markdownContentWidth,
+      markdownStyles.assistant,
+      markdownLinkHandlers,
+      renderMarkdownImage,
+    ],
+  );
+
   // Disclosures can mount existing offscreen rows as well as new work rows.
   // Fade those in after movement; never retain removed rows over replacements.
   const renderItem = useCallback(
@@ -3157,6 +3264,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             onUseArtifactTemplate: props.onUseArtifactTemplate,
             assistantTimeline: props.assistantTimeline ?? null,
           })}
+          {renderResults(info.item.id)}
           {props.renderEntryAccessory?.(info.item) ?? null}
           {props.worktreeSetup && info.index === setupAnchorIndex ? (
             <WorktreeSetupCard key={props.threadId} {...props.worktreeSetup} />
@@ -3205,6 +3313,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       props.skills,
       props.assistantTimeline,
       props.renderEntryAccessory,
+      renderResults,
       renderMarkdownImage,
       renderViewedImage,
     ],
@@ -3338,13 +3447,12 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                 // user overscroll back to the adjusted rest position.
                 scrollToOverflowEnabled
                 estimatedItemSize={180}
-                // Chat-style bottom alignment: when a thread is shorter than the
-                // viewport, pad above the content so messages rest just above the
-                // composer instead of under the header. No effect on threads that
-                // overflow the viewport (the padding clamps to zero).
-                // An empty conversation with a list header (the Assistant's
-                // overview) reads from the top, like a home screen.
-                alignItemsAtEnd={props.listHeader == null || presentedFeed.length > 0}
+                // On iPhone a short conversation starts below its header. Long
+                // conversations still open on the latest message.
+                alignItemsAtEnd={
+                  (Platform.OS !== "ios" || Platform.isPad) &&
+                  (props.listHeader == null || presentedFeed.length > 0)
+                }
                 initialScrollAtEnd
                 onScroll={handleScroll}
                 onScrollBeginDrag={handleScrollBeginDrag}
@@ -3376,7 +3484,12 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                     {props.listHeader ?? null}
                   </>
                 }
-                ListFooterComponent={props.footer ?? null}
+                ListFooterComponent={
+                  <>
+                    {renderResults(null)}
+                    {props.footer}
+                  </>
+                }
                 contentContainerStyle={{
                   paddingTop: 12,
                   paddingHorizontal: contentHorizontalPadding,
@@ -3384,6 +3497,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
               />
             </View>
             {presentedFeed.length === 0 &&
+            !resultsByAnchor.has(null) &&
             props.listHeader == null &&
             !props.worktreeSetup &&
             props.activeWorkStartedAt === null &&

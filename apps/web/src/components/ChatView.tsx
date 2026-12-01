@@ -233,6 +233,7 @@ import { StatusReplyChip, useStatusComposerBanner } from "./status/StatusCompose
 import { ThreadTaskBar } from "./tasks/ThreadTaskBar";
 import {
   ASK_FOR_UPDATE_PROMPT,
+  declineReplyText,
   isRecommendationPending,
   recommendationKey,
   recommendationReplyText,
@@ -304,6 +305,7 @@ import {
 import {
   useClientSettings,
   useClientSettingsHydrated,
+  useUpdateClientSettings,
   useEnvironmentSettings,
 } from "../hooks/useSettings";
 import { useNowMinute } from "../hooks/useNowMinute";
@@ -423,6 +425,7 @@ import { MessagesTimeline } from "./chat/MessagesTimeline";
 import type { AssistantCitationRequest } from "./chat/AssistantCitationSource";
 import { resolveTimelineIsAtEnd, worktreeSetupAgentStarted } from "./chat/MessagesTimeline.logic";
 import { resolveComposerTimelineInset, resolveScrollToEndClearance } from "./composerFooterLayout";
+import { useWorkbenchCommandStore } from "../workbenchCommandStore";
 import { ChatHeader } from "./chat/ChatHeader";
 import { PanelLayoutControls, RightPanelMaximizeControl } from "./chat/PanelLayoutControls";
 import { expandedImageKey, type ExpandedImagePreview } from "./chat/ExpandedImagePreview";
@@ -1641,6 +1644,7 @@ export default function ChatView(props: ChatViewProps) {
   }, [routeKind, routeThreadRef, routeThreadState]);
   const markThreadVisited = useUiStateStore((store) => store.markThreadVisited);
   const settings = useEnvironmentSettings(environmentId);
+  const updateClientSettings = useUpdateClientSettings();
   const setStickyComposerModelSelection = useComposerDraftStore(
     (store) => store.setStickyModelSelection,
   );
@@ -4609,7 +4613,11 @@ export default function ChatView(props: ChatViewProps) {
 
   const handleInteractionModeChange = useCallback(
     (mode: ProviderInteractionMode) => {
-      if (mode === "plan" && !interactionModeEnabled) return;
+      if (mode === "plan" && !interactionModeEnabled) {
+        if (!activeProviderStatus || activeProviderStatus.showInteractionModeToggle === false)
+          return;
+        void updateClientSettings({ planModeEnabled: true });
+      }
       if (mode === interactionMode) return;
       setComposerDraftInteractionMode(composerDraftTarget, mode);
       if (isLocalDraftThread) {
@@ -4620,6 +4628,8 @@ export default function ChatView(props: ChatViewProps) {
     [
       interactionMode,
       interactionModeEnabled,
+      activeProviderStatus,
+      updateClientSettings,
       isLocalDraftThread,
       scheduleComposerFocus,
       composerDraftTarget,
@@ -4832,16 +4842,17 @@ export default function ChatView(props: ChatViewProps) {
       useRightPanelStore.getState().open(activeThreadRef, "overview");
     }
   }, [activeThreadRef, overviewSurfaceAvailable]);
-  // The Assistant opens on its Overview, where the rail used to sit. Once per
-  // thread: after that the tab persists or stays closed like any other.
+  // Seed the Assistant panel once. Subsequent tab and visibility choices persist.
   useEffect(() => {
     if (!activeThreadRef || !overviewSurfaceAvailable || shouldUseRightPanelSheet) return;
     const threadKey = scopedThreadKey(activeThreadRef);
     const overview = useAssistantOverviewStore.getState();
     if (overview.seededThreadKeys.includes(threadKey)) return;
     overview.markSeeded(threadKey);
-    useRightPanelStore.getState().open(activeThreadRef, "overview");
-  }, [activeThreadRef, overviewSurfaceAvailable, shouldUseRightPanelSheet]);
+    useRightPanelStore
+      .getState()
+      .open(activeThreadRef, statusSurfaceAvailable ? "status" : "overview");
+  }, [activeThreadRef, overviewSurfaceAvailable, shouldUseRightPanelSheet, statusSurfaceAvailable]);
   const statusReplyTag = useStatusReplyTag(statusBoardEnabled ? activeThreadKey : null);
   // "Go with recommendation" messages already in the thread, by question version.
   const sentStatusRecommendations = useMemo(
@@ -4870,8 +4881,8 @@ export default function ChatView(props: ChatViewProps) {
   // "Go with recommendation" queues an ordinary message, so it leaves through
   // the same send path, now when the coordinator is idle or at its next
   // boundary when it is busy. The live draft and its Re: tag stay as they are.
-  const goWithStatusRecommendation = useCallback(
-    (status: ProjectStatus) => {
+  const sendStatusAnswer = useCallback(
+    (status: ProjectStatus, answer: "recommendation" | "decline" = "recommendation") => {
       const decision = status.decision;
       if (!activeThreadKey || decision === undefined || decision.answeredAt !== undefined) return;
       const queue = useQueuedMessageStore.getState().queuesByThreadKey[activeThreadKey] ?? [];
@@ -4882,7 +4893,10 @@ export default function ChatView(props: ChatViewProps) {
       if (recommendationsInFlightRef.current.has(key) && sendInFlightRef.current) return;
       recommendationsInFlightRef.current.add(key);
       useQueuedMessageStore.getState().enqueue(activeThreadKey, {
-        prompt: recommendationReplyText(status, decision),
+        prompt:
+          answer === "decline"
+            ? declineReplyText(status, decision)
+            : recommendationReplyText(status, decision),
         images: [],
         files: [],
         terminalContexts: [],
@@ -4918,7 +4932,7 @@ export default function ChatView(props: ChatViewProps) {
     statuses: projectStatuses,
     panelOpen: statusPanelOpen,
     onReply: startStatusReply,
-    onGoWithRecommendation: goWithStatusRecommendation,
+    onGoWithRecommendation: sendStatusAnswer,
     sentRecommendations: sentStatusRecommendations,
     onOpenStatus: openStatusSurface,
   });
@@ -9990,6 +10004,28 @@ export default function ChatView(props: ChatViewProps) {
   ]);
 
   // Empty state: no active thread
+  useEffect(() => {
+    if (!activeThread || !activeProject) return;
+    useWorkbenchCommandStore.setState({
+      panels: {
+        browser: isPreviewSupportedInRuntime() ? togglePreviewPanel : undefined,
+        terminal: toggleTerminalVisibility,
+        diff: isServerThread && isGitRepo ? onToggleDiff : undefined,
+        toggle: toggleRightPanel,
+      },
+    });
+    return () => useWorkbenchCommandStore.setState({ panels: null });
+  }, [
+    activeProject,
+    activeThread,
+    isGitRepo,
+    isServerThread,
+    onToggleDiff,
+    togglePreviewPanel,
+    toggleRightPanel,
+    toggleTerminalVisibility,
+  ]);
+
   if (!activeThread) {
     return <NoActiveThreadState />;
   }
@@ -10148,7 +10184,8 @@ export default function ChatView(props: ChatViewProps) {
         project={activeProject}
         onReply={startStatusReply}
         onAskForUpdate={askStatusUpdate}
-        onGoWithRecommendation={goWithStatusRecommendation}
+        onGoWithRecommendation={sendStatusAnswer}
+        onDecline={(status) => sendStatusAnswer(status, "decline")}
         sentRecommendations={sentStatusRecommendations}
         onRequestRefresh={requestStatusRefresh}
       />
@@ -10220,6 +10257,40 @@ export default function ChatView(props: ChatViewProps) {
     ) : null
   ) : null;
 
+  const planActions =
+    activeProposedPlan &&
+    hasActionableProposedPlan(activeProposedPlan) &&
+    (showPlanFollowUpPrompt ||
+      (activeLatestTurn && activeProposedPlan.turnId === activeLatestTurn.turnId)) &&
+    !composerHasAttachments &&
+    pendingUserInputs.length === 0 &&
+    !activePendingApproval
+      ? {
+          planId: activeProposedPlan.id,
+          disabled:
+            !interactionModeEnabled ||
+            isConnecting ||
+            isSendBusy ||
+            isRevertingCheckpoint ||
+            activeEnvironmentUnavailable ||
+            feedbackUploading ||
+            threadDetailLoading ||
+            worktreeSetupBlocksSend ||
+            projectCloneSendBlockReason !== null ||
+            activeProviderStatus === null,
+          onBuild: () => {
+            void onSubmitPlanFollowUp({
+              text: buildPlanImplementationPrompt(activeProposedPlan.planMarkdown),
+              interactionMode: "default",
+            });
+          },
+          onRevise: () => {
+            handleInteractionModeChange("plan");
+            focusComposer();
+          },
+        }
+      : null;
+
   const workspaceFileDropHandlers = makeWorkspaceFileDropHandlers({
     setDragActive: setIsWorkspaceFileDragActive,
     addFiles: (files) => composerRef.current?.addDroppedFiles(files),
@@ -10229,7 +10300,7 @@ export default function ChatView(props: ChatViewProps) {
   return (
     <div
       className={cn(
-        "relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background",
+        "workbench-panes relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background",
         // The Assistant's two-line title gets a taller bar. The panel toggles and
         // the right panel's header read the same variable, so they stay aligned.
         globalAssistantChrome && "[--workspace-topbar-height:60px]",
@@ -10271,7 +10342,7 @@ export default function ChatView(props: ChatViewProps) {
           data-chat-header
           electron={isElectron}
           reserveNativeControls={reserveTitleBarControlInset && !inlineRightPanelOwnsTitleBar}
-          className="relative border-b border-border bg-background"
+          className="relative bg-background"
         >
           {isElectron && rightPanelControlsAtRoot ? (
             <span
@@ -10376,7 +10447,7 @@ export default function ChatView(props: ChatViewProps) {
             {/* Messages Wrapper */}
             <div
               className={cn(
-                "relative flex min-h-0 flex-1 flex-col bg-background",
+                "relative flex min-h-0 flex-1 flex-col bg-(--surface)",
                 globalAssistantChrome?.inbox ? "hidden" : null,
               )}
             >
@@ -10460,6 +10531,7 @@ export default function ChatView(props: ChatViewProps) {
                   hideEmptyPlaceholder={isDraftHeroState || threadDetailLoading}
                   topFadeEnabled={!hasTimelineTopBanner}
                   showTurnMinimap={showsTurnMinimap(timelineAssistantRole)}
+                  planActions={paintOnlyDisplayedTimeline ? null : planActions}
                   assistantTimeline={assistantTimeline}
                   loadEarlier={paintOnlyDisplayedTimeline ? null : loadEarlierTurns}
                   queuedMessages={
@@ -10522,7 +10594,7 @@ export default function ChatView(props: ChatViewProps) {
               >
                 <div
                   data-chat-composer-stack="true"
-                  className="group/composer-stack pointer-events-auto relative z-10 mx-auto w-full max-w-3xl"
+                  className="group/composer-stack pointer-events-auto relative z-10 mx-auto w-full max-w-(--msg-width)"
                 >
                   {isDraftHeroState ? (
                     <div className="absolute inset-x-0 bottom-full z-0">
@@ -10556,6 +10628,49 @@ export default function ChatView(props: ChatViewProps) {
                       <ComposerSurface.Host>
                         <div ref={attachDraftHeroComposerAnchorRef} className="relative z-10">
                           <ChatComposer
+                            activeWorkStartedAt={activeWorkStartedAt}
+                            nextQueuedMessage={nextQueuedMessage}
+                            queuedSendDisabled={
+                              isSendBusy || queueBlockedByPendingRequest || queueSendGate
+                            }
+                            onSendQueuedMessage={onSteerQueuedMessage}
+                            {...(assistantChrome.showGitControls && mountComposerContextStrip
+                              ? {
+                                  checkoutSettings: {
+                                    branch: activeThreadBranch,
+                                    mode: multipleModelSelections !== null ? "worktree" : envMode,
+                                    locked:
+                                      envLocked ||
+                                      multipleModelSelections !== null ||
+                                      (isServerThread && activeWorktreePath !== null),
+                                    onModeChange: onEnvModeChange,
+                                    onOpenBranch: () =>
+                                      branchToolbarRef.current?.openBranchPicker(),
+                                  },
+                                }
+                              : {})}
+                            machineSettings={
+                              activeEnvironmentOption
+                                ? {
+                                    label: autoEnvironmentLabel ?? activeEnvironmentOption.label,
+                                    options: logicalProjectEnvironments,
+                                    selected: autoEnvironmentLabel
+                                      ? "auto"
+                                      : activeThread.environmentId,
+                                    onSelect:
+                                      !envLocked && draftId && hasMultipleEnvironments
+                                        ? onEnvironmentChange
+                                        : undefined,
+                                    onAuto:
+                                      !envLocked &&
+                                      draftId &&
+                                      hasMultipleEnvironments &&
+                                      loadBalancingSettings.loadBalancingEnabled
+                                        ? onAutoEnvironment
+                                        : undefined,
+                                  }
+                                : undefined
+                            }
                             multipleModelSelections={
                               assistantChrome.supportsMultipleModels
                                 ? multipleModelSelections
@@ -10622,6 +10737,7 @@ export default function ChatView(props: ChatViewProps) {
                             activePendingDraftAnswers={activePendingDraftAnswers}
                             activePendingQuestionIndex={activePendingQuestionIndex}
                             respondingRequestIds={respondingRequestIds}
+                            planActions={planActions}
                             showPlanFollowUpPrompt={showPlanFollowUpPrompt}
                             activeProposedPlan={activeProposedPlan}
                             activeTasksProgress={activeComposerTasksProgress}

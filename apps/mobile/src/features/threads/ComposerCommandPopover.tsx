@@ -9,7 +9,7 @@ import type {
 } from "@t3tools/contracts";
 import type { ComposerTriggerKind } from "@t3tools/shared/composerTrigger";
 import { memo } from "react";
-import { Pressable, ScrollView, StyleSheet, View, type ViewStyle } from "react-native";
+import { Platform, Pressable, ScrollView, StyleSheet, View, type ViewStyle } from "react-native";
 
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
@@ -140,6 +140,7 @@ const CommandRow = memo(function CommandRow(props: {
   readonly onPress: () => void;
   readonly isLast: boolean;
   readonly isSlashSkill: boolean;
+  readonly phoneSlash: boolean;
 }) {
   const iconName = itemIcon(props.item);
 
@@ -152,7 +153,7 @@ const CommandRow = memo(function CommandRow(props: {
     >
       {props.item.type === "path" ? (
         <PierreEntryIcon path={props.item.path} kind={props.item.kind} size={16} />
-      ) : iconName ? (
+      ) : iconName && !props.phoneSlash ? (
         <SymbolView
           name={iconName}
           size={14}
@@ -160,7 +161,14 @@ const CommandRow = memo(function CommandRow(props: {
           type="monochrome"
         />
       ) : null}
-      <Text className="shrink-0 text-base font-t3-medium text-foreground" numberOfLines={1}>
+      <Text
+        className={
+          props.phoneSlash
+            ? "shrink-0 font-mono text-[14px] text-foreground"
+            : "shrink-0 text-base font-t3-medium text-foreground"
+        }
+        numberOfLines={1}
+      >
         {props.isSlashSkill && props.item.type === "skill" ? (
           <>
             <Text className="text-foreground-muted">skill:</Text>
@@ -182,10 +190,13 @@ const CommandRow = memo(function CommandRow(props: {
 export const ComposerCommandPopover = memo(function ComposerCommandPopover(
   props: ComposerCommandPopoverProps,
 ) {
-  const label = groupLabel(props.triggerKind);
+  const phoneSlash =
+    Platform.OS === "ios" && !Platform.isPad && props.triggerKind === "slash-command";
+  const Surface = phoneSlash ? View : PopoverSurface;
+  const label = phoneSlash ? null : groupLabel(props.triggerKind);
 
   return (
-    <PopoverSurface>
+    <Surface className="overflow-hidden rounded-2xl border border-border bg-composer-surface">
       {label ? (
         <View className="px-3.5 pt-2.5 pb-1">
           <Text className="text-3xs font-t3-bold tracking-[0.8px] uppercase text-foreground-muted">
@@ -205,6 +216,7 @@ export const ComposerCommandPopover = memo(function ComposerCommandPopover(
               item={item}
               onPress={() => props.onSelect(item)}
               isLast={index === props.items.length - 1}
+              phoneSlash={phoneSlash}
               isSlashSkill={props.triggerKind === "slash-command" && item.type === "skill"}
             />
           ))}
@@ -216,6 +228,6 @@ export const ComposerCommandPopover = memo(function ComposerCommandPopover(
           </Text>
         </View>
       )}
-    </PopoverSurface>
+    </Surface>
   );
 });

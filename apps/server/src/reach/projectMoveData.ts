@@ -404,6 +404,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
       autoPull,
       faviconPath,
       projectIcon,
+      mark,
       orderKey,
       scripts,
       updatedAt,
@@ -420,6 +421,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
         autoPull,
         faviconPath,
         projectIcon,
+        ...(mark != null ? { mark } : {}),
         orderKey,
         scripts,
         assistant: project.assistant
@@ -643,7 +645,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
         projectId,
         removeThreads,
         events: pending.map((e) => encodeHistoricalEvent(e)),
-        meta: { ...bundle.project, projectId },
+        meta: { ...bundle.project, mark: bundle.project.mark ?? null, projectId },
       }),
     );
     yield* sql.withTransaction(

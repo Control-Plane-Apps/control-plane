@@ -12,6 +12,7 @@ type CommandPaletteContentProps = Omit<ComponentProps<typeof Command>, "children
   readonly inputAccessory?: ReactNode;
   readonly inputProps: ComponentProps<typeof CommandInput>;
   readonly panelClassName?: string;
+  readonly hideFooter?: boolean;
   readonly showBackHint?: boolean;
   readonly testId?: string;
 };
@@ -29,6 +30,7 @@ export function CommandPaletteContent({
   inputAccessory,
   inputProps,
   panelClassName,
+  hideFooter,
   showBackHint,
   testId,
   ...commandProps
@@ -50,36 +52,38 @@ export function CommandPaletteContent({
           {inputAccessory}
         </div>
         <CommandPanel className={panelClassName}>{children}</CommandPanel>
-        <CommandFooter className="gap-3 max-sm:flex-col max-sm:items-start">
-          <div className="flex items-center gap-3">
-            <KbdGroup className="items-center gap-1.5">
-              <Kbd>
-                <ArrowUpIcon />
-              </Kbd>
-              <Kbd>
-                <ArrowDownIcon />
-              </Kbd>
-              <span>Navigate</span>
-            </KbdGroup>
-            {footerActionLabel !== undefined ? (
+        {!hideFooter && (
+          <CommandFooter className="gap-3 max-sm:flex-col max-sm:items-start">
+            <div className="flex items-center gap-3">
               <KbdGroup className="items-center gap-1.5">
-                <Kbd>Enter</Kbd>
-                <span>{footerActionLabel}</span>
+                <Kbd>
+                  <ArrowUpIcon />
+                </Kbd>
+                <Kbd>
+                  <ArrowDownIcon />
+                </Kbd>
+                <span>Navigate</span>
               </KbdGroup>
-            ) : null}
-            {showBackHint ? (
+              {footerActionLabel !== undefined ? (
+                <KbdGroup className="items-center gap-1.5">
+                  <Kbd>Enter</Kbd>
+                  <span>{footerActionLabel}</span>
+                </KbdGroup>
+              ) : null}
+              {showBackHint ? (
+                <KbdGroup className="items-center gap-1.5">
+                  <Kbd>Backspace</Kbd>
+                  <span>Back</span>
+                </KbdGroup>
+              ) : null}
               <KbdGroup className="items-center gap-1.5">
-                <Kbd>Backspace</Kbd>
-                <span>Back</span>
+                <Kbd>Esc</Kbd>
+                <span>{escapeLabel}</span>
               </KbdGroup>
-            ) : null}
-            <KbdGroup className="items-center gap-1.5">
-              <Kbd>Esc</Kbd>
-              <span>{escapeLabel}</span>
-            </KbdGroup>
-          </div>
-          {footerTrailing}
-        </CommandFooter>
+            </div>
+            {footerTrailing}
+          </CommandFooter>
+        )}
       </Command>
     </div>
   );

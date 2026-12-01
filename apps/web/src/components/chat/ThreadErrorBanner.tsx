@@ -42,17 +42,20 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
 }) {
   if (!error) return null;
   return (
-    <div className="pointer-events-auto mx-auto w-fit max-w-[min(48rem,calc(100%-2rem))] pt-3">
+    <div className="pointer-events-auto mx-auto w-fit max-w-[min(var(--msg-width),calc(100%-2rem))] pt-3">
       <Alert
         variant="error"
         controlAlignment="first-line"
-        className="alert-glass"
+        className="border-border bg-(--surface) px-3 py-1.5 shadow-xs [&_[data-slot=alert-description]]:text-secondary-label"
         data-variant="error"
       >
         <CircleAlertIcon />
         <AlertDescription>
           <Tooltip>
-            <TooltipTrigger render={<div className="line-clamp-3" />}>{error}</TooltipTrigger>
+            <TooltipTrigger render={<div className="line-clamp-3 text-[0.84375rem] leading-5" />}>
+              <span className="me-2 font-medium text-(--bad-text)">Failed</span>
+              <span className="font-mono text-[0.78125rem]">{error}</span>
+            </TooltipTrigger>
             <TooltipPopup side="top" className="max-w-96 whitespace-pre-wrap">
               {error}
             </TooltipPopup>

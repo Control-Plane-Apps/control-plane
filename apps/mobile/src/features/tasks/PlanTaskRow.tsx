@@ -24,6 +24,8 @@ import ReanimatedSwipeable, {
 
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
+import { AssistantMark } from "../assistant/AssistantMark";
+import { ProjectMark } from "../../components/ProjectMark";
 import { ControlPillMenu } from "../../components/ControlPill";
 import { assistantChip, handoffChipLabel } from "./assistantHandoff";
 import { cn } from "../../lib/cn";
@@ -90,21 +92,13 @@ export const PlanTaskRow = memo(function PlanTaskRow(props: {
   const body = (
     <View
       className={cn(
-        "rounded-lg bg-card",
-        // Desktop's selection color (bg-accent, #efe9e0 in light). bg-secondary
-        // is the card color in light, so a selected row looked unselected.
+        "pl-[5px] pr-4",
+        expanded ? "bg-card-alt pt-[3px]" : "bg-card pt-px",
         !expanded && (selected || props.highlighted === true) && "bg-subtle-strong",
       )}
-      style={{
-        marginHorizontal: 8,
-        marginVertical: 2,
-        paddingVertical: 8,
-        paddingRight: 16,
-        paddingLeft: 2,
-      }}
     >
-      <View className="flex-row items-start">
-        <View className="pl-1.5">
+      <View className="min-h-[46px] flex-row items-start gap-[3px]">
+        <View>
           {selecting ? (
             <TaskCheckbox
               checked={selected}
@@ -124,7 +118,7 @@ export const PlanTaskRow = memo(function PlanTaskRow(props: {
             />
           )}
         </View>
-        <View className="min-w-0 flex-1 pt-[9px]">
+        <View className="min-w-0 flex-1 pb-3 pt-[11px]">
           {expanded && !selecting ? (
             <TitleInput task={task} actions={context.actions} />
           ) : (
@@ -135,11 +129,12 @@ export const PlanTaskRow = memo(function PlanTaskRow(props: {
               onPress={() =>
                 selecting ? props.onToggleSelected(task.id) : props.onToggleExpanded(task.id)
               }
-              className="min-h-[26px] flex-row items-center gap-2"
+              hitSlop={{ top: 8, bottom: 8 }}
+              className="min-h-[23px] flex-row items-center gap-2"
             >
               <Text
                 className={cn(
-                  "shrink text-[17px] font-t3-bold text-foreground",
+                  "shrink text-[16px] leading-[23px] text-foreground",
                   completed && "font-t3 text-foreground-muted line-through",
                 )}
               >
@@ -194,9 +189,7 @@ export const PlanTaskRow = memo(function PlanTaskRow(props: {
               context={context}
               onClose={() => props.onToggleExpanded(task.id)}
             />
-          ) : (
-            <View className="h-2" />
-          )}
+          ) : null}
         </View>
       </View>
     </View>
@@ -319,9 +312,9 @@ function TitleInput(props: { readonly task: Task; readonly actions: TaskActions 
         accessibilityRole="button"
         accessibilityLabel={`Rename ${props.task.title}`}
         onPress={() => setEditing(true)}
-        className="min-h-[26px] justify-center"
+        className="min-h-[23px] justify-center"
       >
-        <Text className="text-[17px] font-t3-bold text-foreground">{value}</Text>
+        <Text className="text-[16px] leading-[23px] text-foreground">{value}</Text>
       </Pressable>
     );
   }
@@ -330,7 +323,7 @@ function TitleInput(props: { readonly task: Task; readonly actions: TaskActions 
       accessibilityLabel="Task title"
       autoFocus
       style={BARE_INPUT_STYLE}
-      className="min-h-[26px] rounded-none border-0 bg-transparent p-0 text-[17px] font-t3-bold text-foreground"
+      className="min-h-[23px] rounded-none border-0 bg-transparent p-0 text-[16px] leading-[23px] text-foreground"
       value={value}
       maxLength={TASK_TITLE_MAX}
       multiline
@@ -349,7 +342,7 @@ function NotesInput(props: { readonly task: Task; readonly actions: TaskActions 
       accessibilityLabel="Notes"
       style={BARE_INPUT_STYLE}
       className="min-h-0 rounded-none border-0 bg-transparent p-0 text-[15px] leading-[21px] text-foreground-muted"
-      placeholder="Notes"
+      placeholder="Add a note"
       value={value}
       maxLength={TASK_NOTES_MAX}
       multiline
@@ -448,9 +441,9 @@ function ExpandedTask(props: {
   const handChip = assistantChip(task, assistantThreadId);
 
   return (
-    <View className="gap-3 pb-3 pt-1">
+    <View className="gap-3 pt-1.5">
       <NotesInput key={task.notes ?? ""} task={task} actions={context.actions} />
-      <View className="flex-row flex-wrap gap-2">
+      <View className="flex-row flex-wrap gap-1.5">
         <TaskChip
           active
           icon={symbol("calendar", "folder")}
@@ -458,50 +451,6 @@ function ExpandedTask(props: {
           accessibilityLabel={`Move task, now ${formatTaskHome(task.home, context.today)}`}
           onPress={() => context.onMove(task)}
         />
-        {task.home.kind === "date" ? (
-          <ControlPillMenu
-            actions={[
-              ...REMINDER_TIMES.map((time) => ({
-                id: time,
-                title: formatTaskTime(time),
-                state: reminder === time ? ("on" as const) : undefined,
-              })),
-              ...(reminder !== undefined ? [{ id: "none", title: "No reminder" }] : []),
-            ]}
-            onPressAction={({ nativeEvent }) => {
-              if (task.home.kind !== "date") return;
-              const { reminderTime: _drop, ...rest } = task.home;
-              void context.actions.move(
-                task,
-                nativeEvent.event === "none" ? rest : { ...rest, reminderTime: nativeEvent.event },
-              );
-            }}
-          >
-            <TaskChip
-              active={reminder !== undefined}
-              icon={symbol("bell", "check")}
-              label={reminder !== undefined ? formatTaskTime(reminder) : "Remind"}
-            />
-          </ControlPillMenu>
-        ) : null}
-        {task.home.kind === "date" ? (
-          <ControlPillMenu
-            actions={[...repeatMenuActions(task.recurrence, context.today)]}
-            onPressAction={({ nativeEvent }) =>
-              void context.actions.patch(task, {
-                recurrence: repeatMenuChoice(task.recurrence, nativeEvent.event, context.today),
-              })
-            }
-          >
-            <TaskChip
-              active={task.recurrence !== undefined}
-              icon={symbol("repeat", "check")}
-              label={
-                task.recurrence !== undefined ? formatTaskRecurrence(task.recurrence) : "Repeat"
-              }
-            />
-          </ControlPillMenu>
-        ) : null}
         <ControlPillMenu
           actions={[
             ...assistantProjects.map((candidate) => ({ id: candidate.id, title: candidate.title })),
@@ -518,54 +467,123 @@ function ExpandedTask(props: {
         >
           <TaskChip
             active={project !== null}
-            icon={symbol("folder", "folder")}
+            icon={project === null ? "folder" : undefined}
+            leading={
+              project === null ? undefined : (
+                <ProjectMark
+                  projectId={project.id}
+                  projectTitle={project.title}
+                  mark={project.mark}
+                  size={15}
+                />
+              )
+            }
             label={project?.title ?? "Project"}
           />
         </ControlPillMenu>
-        {project !== null && statuses.length > 0 ? (
-          <ControlPillMenu
-            actions={[
-              ...statuses.map((candidate) => ({ id: candidate.id, title: candidate.title })),
-              ...(status !== undefined ? [{ id: "none", title: "Unlink workstream" }] : []),
-            ]}
-            onPressAction={({ nativeEvent }) => {
-              if (nativeEvent.event === "none") {
-                const { statusId: _drop, ...rest } = task.links ?? {};
-                void context.actions.patch(task, { links: rest });
-                return;
+      </View>
+      {task.home.kind === "date" || (project !== null && statuses.length > 0) ? (
+        <View className="flex-row flex-wrap gap-1.5">
+          {task.home.kind === "date" ? (
+            <ControlPillMenu
+              actions={[...repeatMenuActions(task.recurrence, context.today)]}
+              onPressAction={({ nativeEvent }) =>
+                void context.actions.patch(task, {
+                  recurrence: repeatMenuChoice(task.recurrence, nativeEvent.event, context.today),
+                })
               }
-              void context.actions.patch(task, {
-                links: {
-                  ...task.links,
-                  projectId: project.id,
-                  statusId: nativeEvent.event as ProjectStatus["id"],
-                },
-              });
-            }}
-          >
-            <TaskChip
-              active={status !== undefined}
-              icon={status === undefined ? symbol("link", "check") : undefined}
-              leading={
-                status !== undefined ? (
-                  <View
-                    style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: palette.done }}
-                  />
-                ) : undefined
-              }
-              label={status?.title ?? "Link"}
-            />
-          </ControlPillMenu>
-        ) : null}
+            >
+              <TaskChip
+                active={task.recurrence !== undefined}
+                icon={symbol("repeat", "check")}
+                label={
+                  task.recurrence !== undefined ? formatTaskRecurrence(task.recurrence) : "Repeat"
+                }
+              />
+            </ControlPillMenu>
+          ) : null}
+          {task.home.kind === "date" ? (
+            <ControlPillMenu
+              actions={[
+                ...REMINDER_TIMES.map((time) => ({
+                  id: time,
+                  title: formatTaskTime(time),
+                  state: reminder === time ? ("on" as const) : undefined,
+                })),
+                ...(reminder !== undefined ? [{ id: "none", title: "No reminder" }] : []),
+              ]}
+              onPressAction={({ nativeEvent }) => {
+                if (task.home.kind !== "date") return;
+                const { reminderTime: _drop, ...rest } = task.home;
+                void context.actions.move(
+                  task,
+                  nativeEvent.event === "none"
+                    ? rest
+                    : { ...rest, reminderTime: nativeEvent.event },
+                );
+              }}
+            >
+              <TaskChip
+                active={reminder !== undefined}
+                icon="clock"
+                label={reminder !== undefined ? formatTaskTime(reminder) : "Remind"}
+              />
+            </ControlPillMenu>
+          ) : null}
+          {project !== null && statuses.length > 0 ? (
+            <ControlPillMenu
+              actions={[
+                ...statuses.map((candidate) => ({ id: candidate.id, title: candidate.title })),
+                ...(status !== undefined ? [{ id: "none", title: "Unlink workstream" }] : []),
+              ]}
+              onPressAction={({ nativeEvent }) => {
+                if (nativeEvent.event === "none") {
+                  const { statusId: _drop, ...rest } = task.links ?? {};
+                  void context.actions.patch(task, { links: rest });
+                  return;
+                }
+                void context.actions.patch(task, {
+                  links: {
+                    ...task.links,
+                    projectId: project.id,
+                    statusId: nativeEvent.event as ProjectStatus["id"],
+                  },
+                });
+              }}
+            >
+              <TaskChip
+                active={status !== undefined}
+                icon={status === undefined ? symbol("link", "check") : undefined}
+                leading={
+                  status !== undefined ? (
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: palette.done,
+                      }}
+                    />
+                  ) : undefined
+                }
+                label={status?.title ?? "Link"}
+              />
+            </ControlPillMenu>
+          ) : null}
+        </View>
+      ) : null}
+      <View className="flex-row flex-wrap gap-1.5">
         {handChip === "handed" && globalAssistant !== null ? (
           <TaskChip
             active
+            leading={<AssistantMark size={15} />}
             label="Handed to Assistant"
             onPress={() => context.onOpenThread(globalAssistant, task.handoff!.threadId)}
           />
         ) : handChip === "offer" ? (
           <TaskChip
             active={false}
+            leading={<AssistantMark size={15} />}
             label={
               context.actions.macReachable
                 ? "Hand to Assistant"
@@ -582,20 +600,9 @@ function ExpandedTask(props: {
             onPress={() => context.onOpenThread(project, task.handoff!.threadId)}
           />
         ) : null}
-      </View>
-      {state.kind === "needs-you" && project !== null ? (
-        <StatusInlineCard
-          status={state.status}
-          onAnswer={() => context.onAnswerStatus(project, state.status)}
-          onReply={() => context.onReplyStatus(project, state.status)}
-          onOpen={() => context.onOpenStatus(project)}
-        />
-      ) : null}
-      <View className="flex-row flex-wrap items-center gap-2">
-        <PillButton label="Done" tone="secondary" onPress={props.onClose} />
-        <View className="flex-1" />
         <ControlPillMenu
           actions={[
+            { id: "close", title: "Done editing" },
             ...(task.handoff !== undefined ? [{ id: "unlink", title: "Unlink agent thread" }] : []),
             { id: "cancel", title: "Cancel task" },
             ...(task.recurrence !== undefined && task.home.kind === "date"
@@ -614,6 +621,7 @@ function ExpandedTask(props: {
               : [{ id: "delete", title: "Delete task", attributes: { destructive: true } }]),
           ]}
           onPressAction={({ nativeEvent }) => {
+            if (nativeEvent.event === "close") props.onClose();
             if (nativeEvent.event === "unlink") void context.actions.handOff(task, null);
             if (nativeEvent.event === "cancel") {
               void context.actions.patch(
@@ -633,7 +641,7 @@ function ExpandedTask(props: {
             accessible
             accessibilityRole="button"
             accessibilityLabel={`More actions for ${task.title}`}
-            className="size-11 items-center justify-center"
+            className="size-8 items-center justify-center rounded-full border border-border"
           >
             <SymbolView
               name={symbol("ellipsis", "more_vert")}
@@ -644,6 +652,14 @@ function ExpandedTask(props: {
           </View>
         </ControlPillMenu>
       </View>
+      {state.kind === "needs-you" && project !== null ? (
+        <StatusInlineCard
+          status={state.status}
+          onAnswer={() => context.onAnswerStatus(project, state.status)}
+          onReply={() => context.onReplyStatus(project, state.status)}
+          onOpen={() => context.onOpenStatus(project)}
+        />
+      ) : null}
     </View>
   );
 }

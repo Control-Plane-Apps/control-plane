@@ -1,6 +1,6 @@
-import type { ComponentType, Dispatch, ReactElement, SetStateAction } from "react";
+import type { Dispatch, ReactElement, SetStateAction } from "react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import type { EnvironmentId } from "@t3tools/contracts";
+import { ProjectId, type EnvironmentId } from "@t3tools/contracts";
 import { PROJECT_FAVICON_FALLBACK_MARKER } from "@t3tools/shared/projectFavicon";
 
 const testState = vi.hoisted(() => ({
@@ -67,19 +67,23 @@ vi.mock("../state/assets", () => ({
 }));
 
 import { ProjectFavicon, type ProjectFaviconProject } from "./ProjectFavicon";
+import { ProjectMark } from "./ProjectMark";
 
 function makeProject(
   overrides: Partial<ProjectFaviconProject> &
     Pick<ProjectFaviconProject, "workspaceRoot" | "title">,
 ): ProjectFaviconProject {
-  return { environmentId: "environment-test" as EnvironmentId, ...overrides };
+  return {
+    id: ProjectId.make("project-test"),
+    environmentId: "environment-test" as EnvironmentId,
+    ...overrides,
+  };
 }
 
 type ProjectFaviconImageProps = {
-  readonly cacheKey: string;
   readonly src: string;
   readonly className?: string | undefined;
-  readonly fallbackIcon: ComponentType<{ className?: string }>;
+  readonly project: ProjectFaviconProject;
 };
 
 type ImageElement = ReactElement<{
@@ -92,14 +96,27 @@ type ProjectFaviconImageElement = ReactElement<{
   readonly children: [ReactElement | null, ImageElement | null, ImageElement | null];
 }>;
 
+function renderSavedFavicon(project: ProjectFaviconProject) {
+  hooks.beginRender();
+  const saved = ProjectFavicon({ project }) as ReactElement<{ project: ProjectFaviconProject }>;
+  hooks.reset();
+  const render = saved.type as (
+    props: typeof saved.props,
+  ) => ReactElement<ProjectFaviconImageProps>;
+  return render(saved.props);
+}
+
 function resolveImageComponent(): {
   readonly Component: (props: ProjectFaviconImageProps) => ProjectFaviconImageElement;
   readonly props: ProjectFaviconImageProps;
 } {
-  hooks.beginRender();
-  const element = ProjectFavicon({
-    project: makeProject({ workspaceRoot: "/workspace-test", title: "workspace-test" }),
-  }) as ReactElement<ProjectFaviconImageProps>;
+  const element = renderSavedFavicon(
+    makeProject({
+      workspaceRoot: "/workspace-test",
+      title: "workspace-test",
+      faviconPath: "brand/icon.svg",
+    }),
+  );
   hooks.reset();
 
   return {
@@ -119,31 +136,48 @@ function renderImage(
 describe("ProjectFavicon", () => {
   beforeEach(() => {
     hooks.reset();
+    testState.lastTarget = null;
     testState.faviconUrl = "https://environment.test/api/assets/token-a/v1-20-favicon.svg";
   });
 
-  it("shows the project monogram when no favicon exists", () => {
-    testState.faviconUrl = `https://environment.test/api/assets/token/${PROJECT_FAVICON_FALLBACK_MARKER}`;
-
+  it("uses the project mark without requesting a discovered workspace favicon", () => {
     const element = ProjectFavicon({
       project: makeProject({ workspaceRoot: "/workspace/analytics-db", title: "analytics-db" }),
-    }) as ReactElement<{
-      readonly projectName?: string;
-    }>;
+    }) as ReactElement<{ projectName: string }>;
 
+    expect(element.type).toBe(ProjectMark);
     expect(element.props.projectName).toBe("analytics-db");
+    expect(testState.lastTarget).toBeNull();
   });
 
-  it("uses the same monogram fallback for every project category", () => {
-    testState.faviconUrl = `https://environment.test/api/assets/token/${PROJECT_FAVICON_FALLBACK_MARKER}`;
-
+  it("passes an explicit mark and the immutable project ID through to rendering", () => {
     const element = ProjectFavicon({
-      project: makeProject({ workspaceRoot: "/workspace/agent-runtime", title: "agent-runtime" }),
-    }) as ReactElement<{
-      readonly projectName?: string;
-    }>;
+      project: makeProject({
+        workspaceRoot: "/repo",
+        title: "Renamed",
+        mark: "drop",
+        faviconPath: "old.svg",
+      }),
+    }) as ReactElement<{ projectId: string; mark: string }>;
 
-    expect(element.props.projectName).toBe("agent-runtime");
+    expect(element.type).toBe(ProjectMark);
+    expect(element.props.projectId).toBe("project-test");
+    expect(element.props.mark).toBe("drop");
+    expect(testState.lastTarget).toBeNull();
+  });
+
+  it("uses the project mark when a saved favicon is missing", () => {
+    testState.faviconUrl = `https://environment.test/api/assets/token/${PROJECT_FAVICON_FALLBACK_MARKER}`;
+    const element = renderSavedFavicon(
+      makeProject({
+        workspaceRoot: "/workspace/agent-runtime",
+        title: "agent-runtime",
+        faviconPath: "brand/icon.svg",
+      }),
+    );
+
+    expect(element.type).toBe(ProjectMark);
+    expect(element.props).toMatchObject({ projectName: "agent-runtime" });
   });
 
   it("renders a saved Lucide icon and color ahead of an uploaded favicon", () => {
@@ -174,9 +208,9 @@ describe("ProjectFavicon", () => {
         faviconPath: "brand/icon.svg",
         projectIcon: { kind: "emoji", emoji: "🦄" },
       }),
-    }) as ReactElement<{ readonly emoji: string }>;
+    }) as ReactElement<{ children: ReactElement<{ children: string }> }>;
 
-    expect(element.props.emoji).toBe("🦄");
+    expect(element.props.children.props.children).toBe("🦄");
   });
 
   it("falls back when the displayed favicon fails without discarding a valid older image early", () => {
@@ -202,13 +236,13 @@ describe("ProjectFavicon", () => {
   });
 
   it("requests a saved favicon path when one is set", () => {
-    ProjectFavicon({
-      project: makeProject({
+    renderSavedFavicon(
+      makeProject({
         workspaceRoot: "/workspace-test",
         title: "workspace-test",
         faviconPath: "brand/icon.svg",
       }),
-    });
+    );
 
     expect(testState.lastTarget).toMatchObject({
       environmentId: "environment-test",

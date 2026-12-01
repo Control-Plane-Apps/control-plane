@@ -21,7 +21,7 @@ import {
 } from "@t3tools/contracts";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { ChevronRightIcon, PlusIcon } from "lucide-react";
+import { ChevronRightIcon } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -197,26 +197,6 @@ function useAssistantSectionRollup(
 ): SidebarRollupStatus {
   return useUiStateStore((state) =>
     enabled ? rollupAssistantsStatus(models, state.threadLastVisitedAtById) : null,
-  );
-}
-
-/**
- * The Projects section with no Projects: one quiet "Add project" row that opens
- * the New Project dialog. Renders nothing where Projects can't be created.
- */
-export function SidebarAssistantsEmptyRow(props: { readonly onNewProject: (() => void) | null }) {
-  if (props.onNewProject === null) return null;
-  return (
-    <li className="list-none" data-testid="sidebar-assistants-empty">
-      <button
-        type="button"
-        onClick={props.onNewProject}
-        className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-sidebar-muted-foreground outline-none transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        <PlusIcon aria-hidden className="size-3.5 shrink-0" />
-        <span className="min-w-0 flex-1 truncate">Add project</span>
-      </button>
-    </li>
   );
 }
 
@@ -408,8 +388,10 @@ function SidebarAssistantRow(props: {
         aria-label={`Open ${project.title}`}
         aria-keyshortcuts={props.sortable ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
         className={cn(
-          "group/assistant relative flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[length:1em] leading-tight text-sidebar-foreground outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
-          props.isActive ? "bg-sidebar-row-active" : "hover:bg-sidebar-row-hover",
+          "group/assistant relative flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-row)] pl-2.5 pr-2 text-left workbench-sidebar-row-type leading-tight text-sidebar-foreground outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
+          props.isActive || props.containsRoute
+            ? "bg-sidebar-row-active"
+            : "hover:bg-sidebar-row-hover",
         )}
         onClick={handleClick}
         onKeyDown={handleKeyDown}
@@ -418,7 +400,7 @@ function SidebarAssistantRow(props: {
           props.onContextMenu(model, { x: event.clientX, y: event.clientY });
         }}
       >
-        <ProjectFavicon project={project} className="size-4 shrink-0" />
+        <ProjectFavicon project={project} className="size-5 shrink-0" />
         {props.isRenaming ? (
           <AssistantRenameInput
             title={project.title}
@@ -426,7 +408,7 @@ function SidebarAssistantRow(props: {
             onCancel={props.onCancelRename}
           />
         ) : (
-          <span className="min-w-0 flex-1 truncate">{project.title}</span>
+          <span className="min-w-0 flex-1 truncate font-medium">{project.title}</span>
         )}
         {props.environmentLabel ? (
           <span className="max-w-24 shrink-0 truncate text-xs text-muted-foreground/70">
@@ -448,13 +430,13 @@ function SidebarAssistantRow(props: {
             {needsYou}
           </Badge>
         ) : null}
-        <AssistantStatusDot status={status} />
+        {status && status !== "ready" ? <AssistantStatusDot status={status} /> : null}
         <button
           type="button"
           data-testid="sidebar-assistant-toggle"
           aria-expanded={expanded}
           aria-label={`${expanded ? "Hide" : "Show"} agents in ${project.title}`}
-          className="-mr-1 inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--sidebar-icon-color)] outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          className="-mr-1 inline-flex opacity-0 group-hover/assistant:opacity-100 group-focus-within/assistant:opacity-100 pointer-coarse:opacity-100 size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--sidebar-icon-color)] outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
           onClick={() => onSetExpanded(model.key, !expanded)}
         >
           <ChevronRightIcon
@@ -466,7 +448,7 @@ function SidebarAssistantRow(props: {
       </div>
       {expanded ? (
         <SortableContext items={agentSortableIds} strategy={verticalListSortingStrategy}>
-          <ul className="flex flex-col gap-px pl-4">
+          <ul className="flex flex-col gap-px pl-2">
             {props.snapshot !== null ? props.renderDrafts(props.snapshot) : null}
             {rows.map((row) => props.renderThreadRow(row.thread, row.section))}
           </ul>
