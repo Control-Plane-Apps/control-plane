@@ -229,7 +229,7 @@ import { RightPanelTabs } from "./RightPanelTabs";
 import { AgentsPanel } from "./AgentsPanel";
 import { SchedulesPanel } from "./schedules/SchedulesPanel";
 import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
-import { StatusReplyChip, useStatusComposerBanner } from "./status/StatusComposerStrip";
+import { StatusReplyChip } from "./status/StatusReplyChip";
 import { ThreadTaskBar } from "./tasks/ThreadTaskBar";
 import {
   ASK_FOR_UPDATE_PROMPT,
@@ -4929,16 +4929,6 @@ export default function ChatView(props: ChatViewProps) {
     });
     return true;
   }, [activeThreadKey, threadActivities]);
-  const statusComposerBannerItem = useStatusComposerBanner({
-    enabled: statusBoardEnabled,
-    threadKey: activeThreadKey,
-    statuses: projectStatuses,
-    panelOpen: statusPanelOpen,
-    onReply: startStatusReply,
-    onGoWithRecommendation: sendStatusAnswer,
-    sentRecommendations: sentStatusRecommendations,
-    onOpenStatus: openStatusSurface,
-  });
   const statusReplyChip = useMemo(
     () =>
       statusReplyTag === null ? null : (
@@ -6860,13 +6850,11 @@ export default function ChatView(props: ChatViewProps) {
     // The user asked for this one, so it leads the notice tier instead of trailing it.
     const usageLimitsItems = usageLimitsBanner === null ? [] : [usageLimitsBanner];
     const projectCloneItems = projectCloneBannerItem === null ? [] : [projectCloneBannerItem];
-    const statusItems = statusComposerBannerItem === null ? [] : [statusComposerBannerItem];
     if (!localCheckoutBranchMismatch || !showBranchMismatchBanner || !activeBranchMismatchKey) {
       return [
         ...feedbackBannerItems,
         ...usageLimitsItems,
         ...projectCloneItems,
-        ...statusItems,
         ...systemComposerBannerItems,
         ...backgroundLivenessItems,
         ...resumeCompactionItems,
@@ -6878,7 +6866,6 @@ export default function ChatView(props: ChatViewProps) {
       ...feedbackBannerItems,
       ...usageLimitsItems,
       ...projectCloneItems,
-      ...statusItems,
       ...systemComposerBannerItems,
       ...backgroundLivenessItems,
       ...resumeCompactionItems,
@@ -6932,7 +6919,6 @@ export default function ChatView(props: ChatViewProps) {
     localCheckoutBranchMismatch,
     parkedThreadBannerItem,
     projectCloneBannerItem,
-    statusComposerBannerItem,
     resumeCompactionBannerItem,
     showBranchMismatchBanner,
     systemComposerBannerItems,
@@ -10393,6 +10379,7 @@ export default function ChatView(props: ChatViewProps) {
                 ? {
                     onToggleStatus: toggleStatusSurface,
                     statusNeedsCount,
+                    statusNeedsCountStale: activeEnvironmentShell.data?.status !== "live",
                     statusOpen: statusPanelOpen,
                   }
                 : {})}

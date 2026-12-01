@@ -81,14 +81,13 @@ export interface ProjectStatusActions {
   readonly onRequestRefresh?: () => boolean | Promise<boolean>;
 }
 
-/** A minute tick while `active`: ages and deadlines move, nothing animates. */
-export function useMinuteNow(active = true): number {
+/** Refresh relative ages and deadlines once per minute. */
+export function useMinuteNow(): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!active) return;
     const interval = window.setInterval(() => setNow(Date.now()), MINUTE_MS);
     return () => window.clearInterval(interval);
-  }, [active]);
+  }, []);
   return now;
 }
 

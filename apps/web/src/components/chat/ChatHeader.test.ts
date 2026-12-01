@@ -1,7 +1,9 @@
 import { EnvironmentId } from "@t3tools/contracts";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveRenameCommit, shouldShowOpenInPicker } from "./ChatHeader";
+import { ProjectStatusButton, resolveRenameCommit, shouldShowOpenInPicker } from "./ChatHeader";
 
 describe("shouldShowOpenInPicker", () => {
   const primaryEnvironmentId = EnvironmentId.make("environment-primary");
@@ -80,5 +82,39 @@ describe("resolveRenameCommit", () => {
     expect(resolveRenameCommit({ title: " Old ", originalTitle: "Old" })).toEqual({
       action: "noop",
     });
+  });
+});
+
+describe("Project Status button", () => {
+  const renderStatus = (needsCount: number, stale = false) =>
+    renderToStaticMarkup(
+      createElement(ProjectStatusButton, {
+        needsCount,
+        stale,
+        open: true,
+        onToggle: () => {},
+      }),
+    );
+
+  it.each([1, 12])("shows a live count of %i on the checklist", (needsCount) => {
+    const markup = renderStatus(needsCount);
+    expect(markup).toContain(
+      `aria-label="Status, ${needsCount} ${needsCount === 1 ? "workstream needs" : "workstreams need"} you"`,
+    );
+    expect(markup).toContain(`>${needsCount}</span>`);
+    expect(markup).toContain('aria-pressed="true"');
+  });
+
+  it("uses a dot for a previously positive count while the board is stale", () => {
+    const markup = renderStatus(3, true);
+    expect(markup).toContain('aria-label="Status, Last known: 3 workstreams need you"');
+    expect(markup).toContain("rounded-full bg-primary");
+    expect(markup).not.toContain(">3</span>");
+  });
+
+  it.each([false, true])("omits the badge when no items need attention (stale: %s)", (stale) => {
+    const markup = renderStatus(0, stale);
+    expect(markup).toContain('aria-label="Status"');
+    expect(markup).not.toContain("rounded-full bg-primary");
   });
 });
