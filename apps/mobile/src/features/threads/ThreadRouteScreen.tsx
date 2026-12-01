@@ -1292,10 +1292,15 @@ function ThreadRouteContent(
             Platform.OS === "ios" && assistantScreen !== null
               ? () => [...assistantScreen.iosRightItems]
               : Platform.OS === "ios"
-                ? () => [
-                    ...assistantHeader.iosItems,
-                    ...(layout.usesSplitView ? threadCenterHeaderItems : compactRightHeaderItems),
-                  ]
+                ? () =>
+                    assistantHeader.compactProjectItems !== null
+                      ? [...compactRightHeaderItems, ...assistantHeader.iosItems]
+                      : [
+                          ...assistantHeader.iosItems,
+                          ...(layout.usesSplitView
+                            ? threadCenterHeaderItems
+                            : compactRightHeaderItems),
+                        ]
                 : undefined,
           unstable_headerSubtitle:
             assistantScreen !== null || phoneProject
