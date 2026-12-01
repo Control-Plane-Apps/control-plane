@@ -438,7 +438,8 @@ describe("Assistant task tools on a Lucive-synced account", () => {
       // A second client reads the account with its own event store and no local metadata.
       yield* run(
         Effect.gen(function* () {
-          yield* connect(cloud);
+          const pump = yield* connect(cloud);
+          yield* pump;
           const [received] = (yield* tools.list({ text: "Book the appointment (confirmed)" }))
             .tasks;
           expect(received?.synced).toBe(true);
