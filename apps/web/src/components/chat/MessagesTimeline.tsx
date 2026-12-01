@@ -24,7 +24,7 @@ import {
   parseStatusReply,
   type AssistantCitation,
   type EnvironmentId,
-  type MessageId,
+  MessageId,
   type ScopedThreadRef,
   type ServerProviderSkill,
   type ToolActivityIcon,
@@ -237,6 +237,7 @@ import {
 } from "../contextChipParts";
 import {
   asKnownContextRecord,
+  buildMessageContext,
   isPullRequestSummaryContext,
   pullRequestContextDisplayState,
   pullRequestContextKindLabel,
@@ -325,6 +326,8 @@ interface TimelineRowSharedState {
   onCancelWorktreeSetup: (() => void) | null;
   onWorktreeSetupWorkLocally: (() => void) | null;
   onOpenWorktreeSetupTerminal: ((terminalId: string) => void) | null;
+  queuedSendDisabled: boolean;
+  claimedQueueId: string | null;
   onSteerQueuedMessage: (id: string) => void;
   steerQueuedMessageShortcutLabel: string | null;
   onRemoveQueuedMessage: (id: string) => void;
@@ -510,8 +513,10 @@ interface MessagesTimelineProps {
   roomyTop?: boolean;
   /** Non-null when older turns exist beyond the loaded window. */
   loadEarlier?: CitationHistoryPage | null;
-  /** Messages sent during the running turn. They render as ghost bubbles after the live rows. */
+  /** Messages sent during the running turn. They render after the live rows. */
   queuedMessages?: ReadonlyArray<QueuedComposerMessage>;
+  queuedSendDisabled?: boolean;
+  claimedQueueId?: string | null;
   onSteerQueuedMessage?: (id: string) => void;
   steerQueuedMessageShortcutLabel?: string | null;
   onRemoveQueuedMessage?: (id: string) => void;
@@ -577,6 +582,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   roomyTop = false,
   loadEarlier = null,
   queuedMessages = EMPTY_QUEUED_MESSAGES,
+  queuedSendDisabled = false,
+  claimedQueueId = null,
   onSteerQueuedMessage = NOOP_QUEUED_MESSAGE_ACTION,
   steerQueuedMessageShortcutLabel = null,
   onRemoveQueuedMessage = NOOP_QUEUED_MESSAGE_ACTION,
@@ -1302,6 +1309,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       onCancelWorktreeSetup: onCancelWorktreeSetup ?? null,
       onWorktreeSetupWorkLocally: onWorktreeSetupWorkLocally ?? null,
       onOpenWorktreeSetupTerminal: onOpenWorktreeSetupTerminal ?? null,
+      queuedSendDisabled,
+      claimedQueueId,
       onSteerQueuedMessage,
       steerQueuedMessageShortcutLabel,
       onRemoveQueuedMessage,
@@ -1343,6 +1352,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       onCancelWorktreeSetup,
       onWorktreeSetupWorkLocally,
       onOpenWorktreeSetupTerminal,
+      queuedSendDisabled,
+      claimedQueueId,
       onSteerQueuedMessage,
       steerQueuedMessageShortcutLabel,
       onRemoveQueuedMessage,
@@ -1916,7 +1927,6 @@ function WorktreeSetupTimelineRow({
   );
 }
 
-/** A message waiting for the running turn: a dashed user bubble with icon actions inside it. */
 function QueuedMessageTimelineRow({
   row,
 }: {
@@ -1924,54 +1934,41 @@ function QueuedMessageTimelineRow({
 }) {
   const ctx = use(TimelineRowCtx);
   const { queuedMessage } = row;
-  const attachmentCount = queuedMessage.images.length + queuedMessage.files.length;
-  const contextCount =
-    queuedMessage.terminalContexts.length +
-    queuedMessage.previewAnnotations.length +
-    queuedMessage.reviewComments.length;
-  const text = queuedMessage.prompt.trim();
+  const message = useMemo<ChatMessage>(() => {
+    const attachments = [
+      ...queuedMessage.images,
+      ...queuedMessage.files.map((file) => ({ ...file, downloadable: false })),
+    ];
+    return {
+      id: MessageId.make(queuedMessage.id),
+      role: "user",
+      text: queuedMessage.prompt,
+      createdAt: queuedMessage.createdAt,
+      updatedAt: queuedMessage.createdAt,
+      turnId: null,
+      streaming: false,
+      attachments,
+      context: buildMessageContext({
+        ...queuedMessage,
+        attachments: attachments.map((attachment) => ({ attachment, attachmentId: attachment.id })),
+      }),
+    };
+  }, [queuedMessage]);
   const statusLabel = queuedMessage.holdUntilUserAction
     ? "Waits for Send now"
     : row.isNext
       ? "Sends after the next tool call or when the turn ends"
       : "Sends after the messages above it";
   return (
-    <div className="flex flex-col items-end" data-queued-message-id={queuedMessage.id}>
-      <div className="max-w-[82%] rounded-(--r-bubble) border border-dashed border-(--border-strong) bg-(--surface-2) px-[15px] py-[9px] text-foreground">
-        {text.length > 0 ? (
-          <div className="whitespace-pre-wrap break-words text-[0.9375rem] leading-[1.375rem]">
-            {text}
-          </div>
-        ) : null}
-        {attachmentCount > 0 || contextCount > 0 ? (
-          <div className={cn("text-secondary-label text-xs", text.length > 0 && "mt-1.5")}>
-            {[
-              attachmentCount > 0
-                ? `${attachmentCount} attachment${attachmentCount === 1 ? "" : "s"}`
-                : null,
-              contextCount > 0
-                ? `${contextCount} context item${contextCount === 1 ? "" : "s"}`
-                : null,
-            ]
-              .filter(Boolean)
-              .join(", ")}
-          </div>
-        ) : null}
+    <UserTimelineRow
+      row={{ message }}
+      queuedFooter={
         <div
-          className="mt-2 flex items-center gap-4 text-secondary-label text-xs"
+          className="flex items-center gap-1 pe-1"
+          data-queued-message-id={queuedMessage.id}
           data-scroll-anchor-ignore
         >
-          <Tooltip>
-            <TooltipTrigger
-              render={<span className="inline-flex h-6 items-center gap-1" />}
-              aria-label={`Queued. ${statusLabel}.`}
-            >
-              <ClockIcon className="size-3.5" aria-hidden />
-              Queued
-            </TooltipTrigger>
-            <TooltipPopup side="bottom">{statusLabel}</TooltipPopup>
-          </Tooltip>
-          <div className="ml-auto flex items-center gap-0.5">
+          <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -1981,6 +1978,7 @@ function QueuedMessageTimelineRow({
                     variant="ghost-muted"
                     className="size-6"
                     onPointerDown={(event) => event.preventDefault()}
+                    disabled={ctx.queuedSendDisabled}
                     onClick={() => ctx.onSteerQueuedMessage(queuedMessage.id)}
                     aria-label="Send now"
                   />
@@ -2004,6 +2002,7 @@ function QueuedMessageTimelineRow({
                     variant="ghost-muted"
                     className="size-6"
                     onPointerDown={(event) => event.preventDefault()}
+                    disabled={ctx.claimedQueueId === queuedMessage.id}
                     onClick={() => ctx.onRemoveQueuedMessage(queuedMessage.id)}
                     aria-label="Cancel and return to the composer"
                   />
@@ -2014,9 +2013,18 @@ function QueuedMessageTimelineRow({
               <TooltipPopup side="bottom">Cancel and return to the composer</TooltipPopup>
             </Tooltip>
           </div>
+          <Tooltip>
+            <TooltipTrigger
+              render={<span className="text-[12.5px] text-(--text-3)" />}
+              aria-label={`Queued. ${statusLabel}.`}
+            >
+              Queued
+            </TooltipTrigger>
+            <TooltipPopup side="bottom">{statusLabel}</TooltipPopup>
+          </Tooltip>
         </div>
-      </div>
-    </div>
+      }
+    />
   );
 }
 
@@ -2126,8 +2134,10 @@ function UserTimelineRow({
   row,
   attribution = null,
   scheduledLabel = null,
+  queuedFooter,
 }: {
-  row: Extract<TimelineRow, { kind: "message" }>;
+  row: Pick<Extract<TimelineRow, { kind: "message" }>, "message" | "revertTurnCount">;
+  queuedFooter?: ReactNode;
   attribution?: Extract<AgentMessagePresentation, { kind: "attributed-user" }> | null;
   /** A schedule's name: a quiet "Scheduled" row above an outlined bubble. */
   scheduledLabel?: string | null;
@@ -2519,53 +2529,57 @@ function UserTimelineRow({
           </div>
         </div>
       ) : null}
-      <div className="absolute end-0 top-full flex max-w-full items-center justify-end pe-1 text-xs tabular-nums opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover:opacity-100">
-        <div className="flex shrink-0 items-center gap-2">
-          <Tooltip>
-            <TooltipTrigger render={<p className="text-muted-foreground text-xs tabular-nums" />}>
-              {formatDayAwareTimestamp(row.message.createdAt, ctx.timestampFormat)}
-            </TooltipTrigger>
-            <TooltipPopup>
-              {formatChatTimestampTooltip(row.message.createdAt, ctx.timestampFormat)}
-            </TooltipPopup>
-          </Tooltip>
-          <div className="flex items-center gap-0.5">
-            {ctx.onReplyToMessage !== null && resolvedContext.text ? (
-              <ReplyToMessageButton
-                onReply={() =>
-                  ctx.onReplyToMessage?.({
-                    messageId: row.message.id,
-                    messageText: resolvedContext.text,
-                    author: replyAuthor,
-                  })
-                }
-              />
-            ) : null}
-            {typeof revertTurnCount === "number" && (
-              <RevertUserMessageButton turnCount={revertTurnCount} messageId={row.message.id} />
-            )}
-            {resolvedContext.text && (
-              <MessageCopyButton
-                // Structured paste needs the canonical links to retain their positions.
-                text={
-                  contextClipboardFragment
-                    ? resolvedContext.text
-                    : replaceComposerContextReferences(
-                        resolvedContext.text,
-                        (reference) => reference.label,
-                      )
-                }
-                {...(contextClipboardFragment
-                  ? {
-                      extraFlavors: { [COMPOSER_CONTEXT_CLIPBOARD_MIME]: contextClipboardFragment },
-                    }
-                  : {})}
-                variant="ghost"
-              />
-            )}
+      {queuedFooter ?? (
+        <div className="absolute end-0 top-full flex max-w-full items-center justify-end pe-1 text-xs tabular-nums opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover:opacity-100">
+          <div className="flex shrink-0 items-center gap-2">
+            <Tooltip>
+              <TooltipTrigger render={<p className="text-muted-foreground text-xs tabular-nums" />}>
+                {formatDayAwareTimestamp(row.message.createdAt, ctx.timestampFormat)}
+              </TooltipTrigger>
+              <TooltipPopup>
+                {formatChatTimestampTooltip(row.message.createdAt, ctx.timestampFormat)}
+              </TooltipPopup>
+            </Tooltip>
+            <div className="flex items-center gap-0.5">
+              {ctx.onReplyToMessage !== null && resolvedContext.text ? (
+                <ReplyToMessageButton
+                  onReply={() =>
+                    ctx.onReplyToMessage?.({
+                      messageId: row.message.id,
+                      messageText: resolvedContext.text,
+                      author: replyAuthor,
+                    })
+                  }
+                />
+              ) : null}
+              {typeof revertTurnCount === "number" && (
+                <RevertUserMessageButton turnCount={revertTurnCount} messageId={row.message.id} />
+              )}
+              {resolvedContext.text && (
+                <MessageCopyButton
+                  // Structured paste needs the canonical links to retain their positions.
+                  text={
+                    contextClipboardFragment
+                      ? resolvedContext.text
+                      : replaceComposerContextReferences(
+                          resolvedContext.text,
+                          (reference) => reference.label,
+                        )
+                  }
+                  {...(contextClipboardFragment
+                    ? {
+                        extraFlavors: {
+                          [COMPOSER_CONTEXT_CLIPBOARD_MIME]: contextClipboardFragment,
+                        },
+                      }
+                    : {})}
+                  variant="ghost"
+                />
+              )}
+            </div>
           </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

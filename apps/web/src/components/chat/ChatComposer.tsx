@@ -1,5 +1,3 @@
-import type { QueuedComposerMessage } from "../../queuedMessageStore";
-import { WorkingTimer } from "./WorkingTimer";
 import type { ComposerCheckoutSettings, ComposerMachineSettings } from "./ComposerSettings";
 import { DESKTOP_PASTE_AS_TEXT_EVENT } from "../../lib/desktopPasteAsText";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
@@ -1352,10 +1350,6 @@ export interface ChatComposerProps {
   activeTasksProgress: ComposerTasksProgress | null;
   activeTaskSteps: readonly ComposerTaskStep[] | null;
   threadSyncPhase: ThreadSyncPhase | null;
-  activeWorkStartedAt: string | null;
-  nextQueuedMessage: QueuedComposerMessage | null;
-  queuedSendDisabled: boolean;
-  onSendQueuedMessage: (id: string) => void;
 
   // Mode
   checkoutSettings?: ComposerCheckoutSettings;
@@ -6360,46 +6354,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               composerProviderState.composerSurfaceClassName,
             )}
           >
-            {!isMobileViewport &&
-              !hasBlockingComposerTopDrawer &&
-              (props.nextQueuedMessage ? (
-                <div
-                  data-chat-composer-queue="true"
-                  className="flex min-h-11 items-center gap-2.5 border-b py-2 ps-4 pe-2.5"
-                >
-                  <span className="text-[12.5px] text-(--text-3)">Queued</span>
-                  <span className="min-w-0 flex-1 truncate text-[13.5px] text-(--text)">
-                    {props.nextQueuedMessage.prompt.trim() ||
-                      props.nextQueuedMessage.files[0]?.name ||
-                      props.nextQueuedMessage.images[0]?.name ||
-                      "Attached context"}
-                  </span>
-                  <button
-                    type="button"
-                    className="h-7 shrink-0 rounded-full px-3 text-[12.5px] font-medium text-(--text-2) hover:bg-(--hover) disabled:opacity-50"
-                    disabled={props.queuedSendDisabled}
-                    onPointerDown={(event) => event.preventDefault()}
-                    onClick={() =>
-                      props.nextQueuedMessage &&
-                      props.onSendQueuedMessage(props.nextQueuedMessage.id)
-                    }
-                  >
-                    Send now
-                  </button>
-                </div>
-              ) : phase === "running" ? (
-                <div
-                  data-chat-composer-working="true"
-                  className="flex min-h-11 items-center gap-2.5 border-b py-2 ps-4 pe-2.5"
-                >
-                  <span className="flex-1 text-[13.5px] text-(--text-2)">Working</span>
-                  {props.activeWorkStartedAt && (
-                    <span className="text-xs text-(--text-3)">
-                      <WorkingTimer createdAt={props.activeWorkStartedAt} />
-                    </span>
-                  )}
-                </div>
-              ) : null)}
             {showCollapsedMobilePromptRow ? (
               <div className="flex items-center justify-between gap-2 px-3 py-2">
                 <button

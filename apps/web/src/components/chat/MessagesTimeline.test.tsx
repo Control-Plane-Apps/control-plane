@@ -289,6 +289,42 @@ function buildSnapShotTimelineEntry(previewUrl?: string) {
 }
 
 describe("MessagesTimeline", () => {
+  it("renders ordered queued user bubbles and replaces them by message ID on dispatch", () => {
+    const first = buildUserTimelineEntry("First queued follow-up");
+    const second = buildUserTimelineEntry("Second queued follow-up");
+    second.id = "entry-2";
+    second.message.id = MessageId.make("message-2");
+    const queuedMessages = [first, second].map(({ message }) => ({
+      id: message.id,
+      prompt: message.text,
+      images: [],
+      files: [],
+      terminalContexts: [],
+      previewAnnotations: [],
+      reviewComments: [],
+      submissionIntent: "foreground" as const,
+      queuedAfterToolActivityId: null,
+      createdAt: MESSAGE_CREATED_AT,
+    }));
+    // A server acknowledgement can reach the timeline before the queue snapshot updates.
+    for (const sentCount of [0, 1, 2]) {
+      const markup = renderToStaticMarkup(
+        <MessagesTimeline
+          {...buildProps()}
+          timelineEntries={[first, second].slice(0, sentCount)}
+          queuedMessages={queuedMessages}
+        />,
+      );
+      expect(markup.match(/data-user-message-bubble/g)).toHaveLength(2);
+      expect(markup.indexOf(first.message.text)).toBeLessThan(markup.indexOf(second.message.text));
+      expect(markup.match(/>Queued</g) ?? []).toHaveLength(2 - sentCount);
+      expect(markup.match(/aria-label="Send now"/g) ?? []).toHaveLength(2 - sentCount);
+      expect(markup.match(/aria-label="Cancel and return to the composer"/g) ?? []).toHaveLength(
+        2 - sentCount,
+      );
+    }
+  });
+
   it("renders previous and next controls with the minimap", () => {
     const first = buildUserTimelineEntry("First turn");
     const secondBase = buildUserTimelineEntry("Second turn");

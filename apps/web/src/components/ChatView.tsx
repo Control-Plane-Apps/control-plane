@@ -31,7 +31,7 @@ import {
   DEFAULT_RUNTIME_MODE,
   type EnvironmentId,
   type OrchestrationMessage,
-  type MessageId,
+  MessageId,
   type ModelSelection,
   type ProjectScript,
   type ProjectId,
@@ -7613,6 +7613,20 @@ export default function ChatView(props: ChatViewProps) {
   };
 
   const queuedMessages = useQueuedMessages(activeThreadKey ?? "");
+  // A claimed message can spend time uploading before its optimistic bubble exists.
+  // Keep it visible in its original position without giving delivery a second owner.
+  const [claimedQueueRow, setClaimedQueueRow] = useState<{
+    threadKey: string;
+    message: QueuedComposerMessage;
+    precedingIds: ReadonlySet<string>;
+  } | null>(null);
+  const visibleQueuedMessages = useMemo(() => {
+    if (!claimedQueueRow || claimedQueueRow.threadKey !== activeThreadKey) return queuedMessages;
+    const insertion = queuedMessages.filter((message) =>
+      claimedQueueRow.precedingIds.has(message.id),
+    ).length;
+    return queuedMessages.toSpliced(insertion, 0, claimedQueueRow.message);
+  }, [activeThreadKey, claimedQueueRow, queuedMessages]);
   // Puts queued messages back into the composer, e.g. after Stop or a failed
   // send. Prompts join with blank lines; attachments and contexts are added.
   const restoreQueuedMessagesToComposer = (messages: ReadonlyArray<QueuedComposerMessage>) => {
@@ -8264,19 +8278,26 @@ export default function ChatView(props: ChatViewProps) {
     // Every early return above leaves a queued message in the queue for a
     // later retry. From here on a failure hands it back to the composer.
     if (queuedMessage) {
-      const taken = activeThreadKey
-        ? useQueuedMessageStore
-            .getState()
-            .take(
-              activeThreadKey,
-              queuedMessage.id,
-              latestCompletedToolActivityId(threadActivities),
-            )
-        : null;
+      if (!activeThreadKey) {
+        sendInFlightRef.current = false;
+        return;
+      }
+      const store = useQueuedMessageStore.getState();
+      const queue = store.queuesByThreadKey[activeThreadKey] ?? [];
+      const taken = store.take(
+        activeThreadKey,
+        queuedMessage.id,
+        latestCompletedToolActivityId(threadActivities),
+      );
       if (!taken) {
         sendInFlightRef.current = false;
         return;
       }
+      setClaimedQueueRow({
+        threadKey: activeThreadKey,
+        message: taken,
+        precedingIds: new Set(queue.slice(0, queue.indexOf(taken)).map((message) => message.id)),
+      });
     }
     // Stop drains the queue. A queued send whose upload was still running at
     // that moment must not start a turn afterwards; it checks this before
@@ -8288,6 +8309,7 @@ export default function ChatView(props: ChatViewProps) {
     // thread's draft. The user retries with Send now or edits with Cancel.
     const abortQueuedReplay = () => {
       if (queuedMessage && activeThreadKey) {
+        setClaimedQueueRow(null);
         useQueuedMessageStore.getState().holdAtFront(activeThreadKey, queuedMessage);
       }
     };
@@ -8331,6 +8353,7 @@ export default function ChatView(props: ChatViewProps) {
       useQueuedMessageStore.getState().drainGeneration !== drainGenerationAtTake
     ) {
       sendInFlightRef.current = false;
+      setClaimedQueueRow(null);
       restoreQueuedMessagesToComposer([queuedMessage]);
       return;
     }
@@ -8377,7 +8400,7 @@ export default function ChatView(props: ChatViewProps) {
       submissionIntent: resolvedSubmissionIntent,
     });
 
-    const messageIdForSend = newMessageId();
+    const messageIdForSend = queuedMessage ? MessageId.make(queuedMessage.id) : newMessageId();
     const messageCreatedAt = new Date().toISOString();
     const turnAttachmentsPromise = Promise.all(
       composerAttachmentsSnapshot.map(async (attachment) => {
@@ -8710,6 +8733,7 @@ export default function ChatView(props: ChatViewProps) {
     } else {
       scrollToEnd();
     }
+    if (queuedMessage) setClaimedQueueRow(null);
     setOptimisticUserMessages((existing) => [
       ...existing,
       {
@@ -10538,8 +10562,15 @@ export default function ChatView(props: ChatViewProps) {
                   assistantTimeline={assistantTimeline}
                   loadEarlier={paintOnlyDisplayedTimeline ? null : loadEarlierTurns}
                   queuedMessages={
-                    paintOnlyDisplayedTimeline ? EMPTY_QUEUED_MESSAGES : queuedMessages
+                    paintOnlyDisplayedTimeline ? EMPTY_QUEUED_MESSAGES : visibleQueuedMessages
                   }
+                  queuedSendDisabled={
+                    isSendBusy ||
+                    queueBlockedByPendingRequest ||
+                    queueSendGate ||
+                    claimedQueueRow !== null
+                  }
+                  claimedQueueId={claimedQueueRow?.message.id ?? null}
                   onSteerQueuedMessage={onSteerQueuedMessage}
                   steerQueuedMessageShortcutLabel={shortcutLabelForCommand(
                     keybindings,
@@ -10631,12 +10662,6 @@ export default function ChatView(props: ChatViewProps) {
                       <ComposerSurface.Host>
                         <div ref={attachDraftHeroComposerAnchorRef} className="relative z-10">
                           <ChatComposer
-                            activeWorkStartedAt={activeWorkStartedAt}
-                            nextQueuedMessage={nextQueuedMessage}
-                            queuedSendDisabled={
-                              isSendBusy || queueBlockedByPendingRequest || queueSendGate
-                            }
-                            onSendQueuedMessage={onSteerQueuedMessage}
                             {...(assistantChrome.showGitControls && mountComposerContextStrip
                               ? {
                                   checkoutSettings: {

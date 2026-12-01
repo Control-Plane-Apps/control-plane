@@ -1124,8 +1124,8 @@ describe("deriveMessagesTimelineRows", () => {
       "queued-message",
     ]);
     expect(rows.slice(2)).toMatchObject([
-      { id: "queued-message:q1", isNext: true, queuedMessage: { prompt: "first" } },
-      { id: "queued-message:q2", isNext: false, queuedMessage: { prompt: "second" } },
+      { id: "q1", isNext: true, queuedMessage: { prompt: "first" } },
+      { id: "q2", isNext: false, queuedMessage: { prompt: "second" } },
     ]);
   });
 
