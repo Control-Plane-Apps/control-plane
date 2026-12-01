@@ -611,6 +611,7 @@ export function HomeSectionList(
               grouped={grouped}
               project={item.project}
               titleState={item.titleState}
+              showWorkingDot={item.showWorkingDot}
               expansionKey={item.expansionKey}
               expanded={item.expanded}
               forcedOpen={item.forcedOpen}

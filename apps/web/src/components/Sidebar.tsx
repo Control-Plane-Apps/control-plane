@@ -1,3 +1,5 @@
+import { SidebarWorkingDot } from "./sidebar/SidebarWorkingDot";
+import { useShallow } from "zustand/react/shallow";
 import {
   resolveSidebarTitleState,
   SIDEBAR_TITLE_LABEL,
@@ -1497,6 +1499,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           onKeyDown={handleKeyDown}
           onContextMenu={handleContextMenu}
         >
+          {titleState === "working" && <SidebarWorkingDot className="absolute left-5" />}
           {title}
           {isRegeneratingTitle ? (
             <span role="status" className="sr-only">
@@ -1745,7 +1748,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                 </span>
               )}
             </div>
-            <div className="mt-1 flex min-w-0">
+            <div className="mt-1 flex min-w-0 items-center gap-1">
+              {titleState === "working" && <SidebarWorkingDot />}
               {title}
               {isRegeneratingTitle ? (
                 <span role="status" className="sr-only">
@@ -1930,6 +1934,7 @@ const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
           {props.project ? (
             <ProjectMark project={props.project} className="size-5 shrink-0" />
           ) : null}
+          {titleState === "working" && <SidebarWorkingDot />}
           <span className="workbench-sidebar-title min-w-0 flex-1 truncate" data-state={titleState}>
             {thread.title}
           </span>
@@ -2103,19 +2108,23 @@ const SidebarProjectFolderBlock = memo(function SidebarProjectFolderBlock({
     resolveProjectExpanded(state.projectExpandedById, preferenceKeys),
   );
   const setProjectExpanded = useUiStateStore((state) => state.setProjectExpanded);
-  const titleState = useUiStateStore((state) =>
-    expanded
-      ? undefined
-      : rollupSidebarTitleState(
-          rollupThreads.map((thread) =>
+  const { titleState, hasWorking } = useUiStateStore(
+    useShallow((state) => {
+      const states = expanded
+        ? []
+        : rollupThreads.map((thread) =>
             resolveSidebarTitleState(
               thread,
               state.threadLastVisitedAtById[
                 scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))
               ],
             ),
-          ),
-        ),
+          );
+      return {
+        titleState: expanded ? undefined : rollupSidebarTitleState(states),
+        hasWorking: states.includes("working"),
+      };
+    }),
   );
   const wasActiveRef = useRef(false);
   const showNewThread = project !== null && onNewThreadInProject !== undefined;
@@ -2199,6 +2208,7 @@ const SidebarProjectFolderBlock = memo(function SidebarProjectFolderBlock({
             )}
           />
         </button>
+        {hasWorking && <SidebarWorkingDot announce className="mr-2" />}
         {showNewThread ? (
           <Tooltip>
             <TooltipTrigger

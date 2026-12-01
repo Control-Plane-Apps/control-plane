@@ -14,7 +14,7 @@ import { ControlPillMenu } from "../../components/ControlPill";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { RowPressable } from "../../components/RowPressable";
 import { cn } from "../../lib/cn";
-import { HomeStateTitle } from "../home/HomeStateTitle";
+import { HomeStateTitle, HomeWorkingDot } from "../home/HomeStateTitle";
 import { NeedsYouPill } from "../tasks/taskUi";
 import { rollupDotColor, rollupDotLabel, ThreadStatusDot } from "../threads/thread-status-dot";
 import {
@@ -39,6 +39,7 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
   readonly grouped?: boolean;
   readonly project: EnvironmentProject;
   readonly expansionKey: string;
+  readonly showWorkingDot: boolean;
   readonly titleState: SidebarTitleState;
   readonly expanded: boolean;
   /** Search holds the Project open; the chevron does nothing meanwhile. */
@@ -83,11 +84,13 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
         >
           <RowPressable
             accessibilityHint="Opens the coordinator. Long-press for Project actions"
-            accessibilityLabel={
-              expanded || props.titleState === "idle"
-                ? project.title
-                : `${project.title}, ${SIDEBAR_TITLE_LABEL[props.titleState]}`
-            }
+            accessibilityLabel={[
+              project.title,
+              props.titleState !== "idle" && SIDEBAR_TITLE_LABEL[props.titleState],
+              props.showWorkingDot && props.titleState !== "working" && SIDEBAR_TITLE_LABEL.working,
+            ]
+              .filter(Boolean)
+              .join(", ")}
             accessibilityRole="button"
             onPress={() => props.onOpen(project)}
           >
@@ -105,6 +108,7 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
                 workspaceRoot={project.workspaceRoot}
               />
               <HomeStateTitle project title={project.title} state={props.titleState} />
+              {props.showWorkingDot && <HomeWorkingDot />}
             </View>
           </RowPressable>
         </ControlPillMenu>

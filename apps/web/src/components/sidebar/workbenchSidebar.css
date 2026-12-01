@@ -29,10 +29,8 @@
   font-weight: 500;
 }
 
-:is(.workbench-sidebar-title, .workbench-sidebar-project-title)[data-state="working"] {
+.workbench-sidebar-title[data-state="working"] {
   color: var(--text);
-  font-weight: 400;
-  animation: var(--animate-status-pulse);
 }
 
 :is(.workbench-sidebar-title, .workbench-sidebar-project-title):is(
@@ -48,9 +46,24 @@
   font-weight: 500;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  :is(.workbench-sidebar-title, .workbench-sidebar-project-title)[data-state="working"] {
-    animation: none;
+.workbench-working-dot {
+  width: calc(6px * var(--ui-scale));
+  height: calc(6px * var(--ui-scale));
+  flex: none;
+  border-radius: 50%;
+  background: var(--text-2);
+  pointer-events: none;
+}
+
+@keyframes workbench-dot-pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .workbench-working-dot {
+    animation: workbench-dot-pulse 1.6s ease-in-out infinite;
   }
 }
 

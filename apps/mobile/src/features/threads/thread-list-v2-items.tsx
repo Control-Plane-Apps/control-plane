@@ -3,7 +3,7 @@ import {
   SIDEBAR_TITLE_LABEL,
   resolveSidebarTitleState,
 } from "@t3tools/client-runtime/state/thread-status";
-import { HomeStateTitle } from "../home/HomeStateTitle";
+import { HomeStateTitle, HomeWorkingDot } from "../home/HomeStateTitle";
 import { ThreadStatusDot, useThreadStatusDot } from "./thread-status-dot";
 import { RowPressable } from "../../components/RowPressable";
 import { CustomSnoozeSheet } from "./CustomSnoozeSheet";
@@ -922,8 +922,13 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         onSelectThread(thread);
       }}
     >
-      <View className="min-h-[44px] justify-center py-2 pl-3.5 pr-4">
+      <View className="min-h-[44px] justify-center py-2 pl-10 pr-4">
         <View className="flex-row items-center">
+          {titleState === "working" && (
+            <View className="absolute -left-10 w-10 items-center justify-center">
+              <HomeWorkingDot />
+            </View>
+          )}
           <HomeStateTitle title={thread.title} state={titleState} />
         </View>
         {props.searchMatch ? (

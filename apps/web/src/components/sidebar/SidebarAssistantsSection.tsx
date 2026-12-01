@@ -1,3 +1,5 @@
+import { SidebarWorkingDot } from "./SidebarWorkingDot";
+import { useShallow } from "zustand/react/shallow";
 import type { EnvironmentPresentation } from "@t3tools/client-runtime/connection";
 import {
   scopedThreadKey,
@@ -289,22 +291,32 @@ function SidebarAssistantRow(props: {
     animateLayoutChanges: animateSidebarLayoutChanges,
   });
   const { project } = model.entry;
-  const titleState = useUiStateStore((state) => {
-    if (expanded) return undefined;
-    const threads = [...model.sections.standing, ...model.sections.active];
-    if (model.coordinator) threads.push(model.coordinator);
-    const states = threads.map((thread) => {
-      const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-      return resolveSidebarTitleState(
-        thread,
-        state.threadLastVisitedAtById[key],
-        key === props.routeThreadKey,
-        project,
-      );
-    });
-    if (countStatusesNeedingUser(project.assistant?.statuses) > 0) states.push("needs-you");
-    return rollupSidebarTitleState(states);
-  });
+  const { titleState, hasWorking } = useUiStateStore(
+    useShallow((state) => {
+      if (expanded) return { titleState: undefined, hasWorking: false };
+      const threads = [...model.sections.standing, ...model.sections.active];
+      if (model.coordinator) threads.push(model.coordinator);
+      const threadState = (thread: EnvironmentThreadShell) => {
+        const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+        return resolveSidebarTitleState(
+          thread,
+          state.threadLastVisitedAtById[key],
+          key === props.routeThreadKey,
+          project,
+        );
+      };
+      const states = threads.map(threadState);
+      if (countStatusesNeedingUser(project.assistant?.statuses) > 0) states.push("needs-you");
+      return {
+        titleState: rollupSidebarTitleState(states),
+        hasWorking:
+          states.includes("working") ||
+          [...model.sections.snoozed, ...model.sections.settled].some(
+            (thread) => threadState(thread) === "working",
+          ),
+      };
+    }),
+  );
   // Each Project's agents sort in their own context, so a drag never shifts
   // another Project's rows. The sidebar's collision detection keeps the drop
   // inside the dragged agent's block.
@@ -421,6 +433,12 @@ function SidebarAssistantRow(props: {
           </Tooltip>
         ) : (
           projectLabel
+        )}
+        {hasWorking && (
+          <SidebarWorkingDot
+            announce
+            className="absolute right-3 group-hover/assistant:invisible group-focus-within/assistant:invisible"
+          />
         )}
         <button
           type="button"

@@ -351,22 +351,38 @@ describe("buildHomeSections Project rows", () => {
 
   it("shows a hidden agent’s state on the closed project and keeps the open project plain", () => {
     const threads = fixtureThreads.map((thread) =>
-      thread.id === "flights" ? { ...thread, hasPendingUserInput: true } : thread,
+      thread.id === "sales" ? { ...thread, hasPendingUserInput: true } : thread,
     );
     const closed = buildHomeSections(input({ threads }));
     expect(closed.items.find((item) => item.type === "project")).toMatchObject({
       titleState: "needs-you",
+      showWorkingDot: true,
     });
     const open = buildHomeSections(
       input({ threads, expandedAssistantKeys: new Set([personalKey]) }),
     );
     expect(open.items.find((item) => item.type === "project")).toMatchObject({
       titleState: "idle",
+      showWorkingDot: false,
     });
     expect(
-      open.items.find((item) => item.type === "agent" && item.item.thread.id === "flights"),
+      open.items.find((item) => item.type === "agent" && item.item.thread.id === "sales"),
     ).toMatchObject({ titleState: "needs-you" });
   });
+  it.each(["later", "done"])(
+    "includes a working parked agent %s in the closed Project dot",
+    (id) => {
+      const threads = fixtureThreads
+        .filter((thread) => thread.id !== "flights")
+        .map((thread) => (thread.id === id ? { ...thread, session: running } : thread));
+      const { items } = buildHomeSections(input({ threads }));
+      expect(items.find((item) => item.type === "project")).toMatchObject({
+        titleState: "idle",
+        showWorkingDot: true,
+      });
+    },
+  );
+
   it("starts collapsed, counts running agents without the coordinator, and rolls up a dot", () => {
     const threads = fixtureThreads.map((value) =>
       value.id === "coordinator" ? { ...value, session: running } : value,
