@@ -1074,25 +1074,6 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 /* The non-empty marker adds enough specificity to outrank the generated root
    dark variant without reintroducing raw `.dark` selectors. */
 html[data-theme-id]:not([data-theme-id=""]) {
-  --canvas: var(--app-theme-canvas);
-  --surface: var(--app-theme-surface);
-  --surface-2: var(--app-theme-muted);
-  --surface-3: var(--app-theme-accent-surface);
-  --composer: var(--app-theme-surface-overlay);
-  --bubble: var(--app-theme-message-surface);
-  --hover: var(--app-theme-sidebar-row-hover);
-  --selected: var(--app-theme-sidebar-row-selected);
-  --text: var(--app-theme-text);
-  --text-2: var(--app-theme-secondary-label);
-  --text-3: var(--app-theme-muted-foreground);
-  --border-strong: var(--app-theme-input);
-  --on-primary: var(--app-theme-message-action-foreground);
-  --you: var(--app-theme-message-action);
-  --you-text: var(--app-theme-text);
-  --you-surface: var(--app-theme-accent-surface);
-  --bad: var(--app-theme-error);
-  --bad-text: var(--app-theme-error-foreground);
-  --bad-surface: var(--app-theme-error-surface);
   --background: var(--app-theme-canvas);
   --app-chrome-background: var(--app-theme-chrome);
   --toolbar-background: var(--app-theme-toolbar);
