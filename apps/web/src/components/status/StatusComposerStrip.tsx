@@ -193,9 +193,7 @@ function StatusNeedsBar(props: {
                       onClick={() => onGoWithRecommendation(status)}
                     >
                       <span className="truncate">
-                        {sending
-                          ? "Sending..."
-                          : (decision.answer ?? recommendationButtonLabel(decision))}
+                        {sending ? "Sending..." : recommendationButtonLabel(decision)}
                       </span>
                     </Button>
                   ) : null}

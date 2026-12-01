@@ -4856,8 +4856,11 @@ export default function ChatView(props: ChatViewProps) {
   const statusReplyTag = useStatusReplyTag(statusBoardEnabled ? activeThreadKey : null);
   // "Go with recommendation" messages already in the thread, by question version.
   const sentStatusRecommendations = useMemo(
-    () => (statusBoardEnabled ? sentRecommendationKeys(timelineMessages) : EMPTY_KEY_SET),
-    [statusBoardEnabled, timelineMessages],
+    () =>
+      statusBoardEnabled
+        ? sentRecommendationKeys(timelineMessages, projectStatuses)
+        : EMPTY_KEY_SET,
+    [statusBoardEnabled, timelineMessages, projectStatuses],
   );
   const recommendationsInFlightRef = useRef(new Set<string>());
   const startStatusReply = useCallback(

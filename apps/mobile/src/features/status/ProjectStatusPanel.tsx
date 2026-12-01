@@ -37,12 +37,12 @@ import {
   formatDeadlineShort,
   formatStatusAge,
   groupProjectStatuses,
-  holdReplyText,
+  HOLD_BUTTON_LABEL,
   isStatusStale,
   isRecommendationPending,
   recommendationButtonLabel,
   recommendationKey,
-  recommendationReplyText,
+  statusDecisionButtonReplyText,
   showsFullRecommendation,
   statusReplyPlacement,
   statusReplyTagFor,
@@ -134,7 +134,7 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
   };
 
   const inFlight = useRef(new Set<string>());
-  const answerDecision = async (status: ProjectStatus, choice: "recommendation" | "hold") => {
+  const answerDecision = async (status: ProjectStatus, label: string) => {
     const decision = status.decision;
     if (decision === undefined || decision.answeredAt !== undefined || coordinatorThreadId === null)
       return;
@@ -147,10 +147,7 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
       await sendThreadMessage({
         environmentId: project.environmentId,
         threadId: coordinatorThreadId,
-        text:
-          choice === "hold"
-            ? holdReplyText(status, decision)
-            : recommendationReplyText(status, decision),
+        text: statusDecisionButtonReplyText(status, decision, label),
       });
     } catch {
       setSentKeys((current) => {
@@ -273,7 +270,7 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
                         const live = describeLiveAgent(threadsById.get(threadId) ?? null);
                         return live === null ? [] : [{ threadId, ...live }];
                       })}
-                      onAnswer={(choice) => void answerDecision(status, choice)}
+                      onAnswer={(label) => void answerDecision(status, label)}
                       onReply={(withQuestion) =>
                         props.onReply(statusReplyTagFor(status, withQuestion))
                       }
@@ -312,7 +309,7 @@ function StatusRow(props: {
     readonly label: string;
     readonly tone: "working" | "attention" | "idle";
   }>;
-  readonly onAnswer: (choice: "recommendation" | "hold") => void;
+  readonly onAnswer: (label: string) => void;
   readonly onReply: (withQuestion: boolean) => void;
   readonly onAskForUpdate: () => void;
   readonly onSetAutoAccept: (enabled: boolean) => void;
@@ -326,6 +323,7 @@ function StatusRow(props: {
     (group === "needs-you" || group === "in-progress") && isStatusStale(status.updatedAt, now);
   const decision = status.decision;
   const placement = statusReplyPlacement(status, group);
+  const answerLabel = decision === undefined ? "" : recommendationButtonLabel(decision);
   const asking = placement === "question" && decision !== undefined;
   const answered = placement === "answered" ? decision : undefined;
   const headerReply = placement === "header";
@@ -511,23 +509,19 @@ function StatusRow(props: {
           </Text>
           <View className="flex-row flex-wrap items-center gap-1.5">
             <ControlPill
-              label={
-                props.sending
-                  ? "Sending..."
-                  : (decision.answer ?? recommendationButtonLabel(decision))
-              }
+              label={props.sending ? "Sending..." : answerLabel}
               variant="primary"
               className="max-w-full"
               disabled={props.sending}
-              accessibilityLabel={`${recommendationButtonLabel(decision)}, the recommended answer to ${status.title}`}
-              onPress={() => props.onAnswer("recommendation")}
+              accessibilityLabel={`${answerLabel}, the recommended answer to ${status.title}`}
+              onPress={() => props.onAnswer(answerLabel)}
             />
             <ControlPill
-              label="Hold"
+              label={HOLD_BUTTON_LABEL}
               variant="pill"
               disabled={props.sending}
               accessibilityLabel={`Hold the recommendation for ${status.title}`}
-              onPress={() => props.onAnswer("hold")}
+              onPress={() => props.onAnswer(HOLD_BUTTON_LABEL)}
             />
             <ControlPill
               label="Reply"

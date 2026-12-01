@@ -1,4 +1,4 @@
-import { STATUS_RECOMMENDATION_BODY_PREFIX, type AssistantNeedsYouEntry } from "@t3tools/contracts";
+import type { AssistantNeedsYouEntry } from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -31,6 +31,7 @@ export function AssistantRemoteNeedsYouRow({
   const [queued, setQueued] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { status } = item;
+  const answerLabel = recommendationButtonLabel(status.decision);
   const disabled = item.stale || sending || sent || home === null;
 
   const send = async (body: string) => {
@@ -76,21 +77,9 @@ export function AssistantRemoteNeedsYouRow({
       </p>
       <p className="mt-1.5 mb-2 text-sm leading-snug text-foreground">{status.decision.question}</p>
       <div className="flex flex-wrap items-center gap-1.5">
-        <Button
-          size="sm"
-          disabled={disabled}
-          onClick={() =>
-            void send(`${STATUS_RECOMMENDATION_BODY_PREFIX} ${status.decision.recommendation}`)
-          }
-        >
+        <Button size="sm" disabled={disabled} onClick={() => void send(answerLabel)}>
           {sent ? <CheckIcon aria-hidden /> : null}
-          {sending
-            ? "Sending…"
-            : sent
-              ? queued
-                ? "Answer queued"
-                : "You answered"
-              : recommendationButtonLabel(status.decision)}
+          {sending ? "Sending…" : sent ? (queued ? "Answer queued" : "You answered") : answerLabel}
         </Button>
         <Button
           size="sm"

@@ -87,7 +87,7 @@ function NeedsYouCard(props: {
           }
           disabled={sent}
           hitSlop={{ top: 3, bottom: 3 }}
-          onPress={() => actions.answer(item)}
+          onPress={() => actions.answer(item, label)}
           style={pressedOpacity}
         >
           <Text

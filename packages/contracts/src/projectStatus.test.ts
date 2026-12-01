@@ -12,6 +12,8 @@ import {
   parseStatusReply,
   PROJECT_STATUS_STALL_MINUTES_DEFAULT,
   recommendedAnswerLabel,
+  isStatusRecommendationBody,
+  recommendationReplyText,
   sortProjectStatuses,
   STATUS_REFRESH_PROMPT,
   statusBoardSignature,
@@ -217,8 +219,27 @@ describe("statusStallOf", () => {
 
 describe("answer labels", () => {
   it("labels the open question's button as an action, never a done state", () => {
-    expect(recommendedAnswerLabel({ answer: "Sent it" })).toBe("Answer: Sent it");
+    expect(recommendedAnswerLabel({ answer: "Sent it" })).toBe("Sent it");
     expect(recommendedAnswerLabel({})).toBe("Go with recommendation");
+  });
+
+  it("matches a button label for the current question including older client wording", () => {
+    const decision = {
+      answer: "Browser paired",
+      recommendation: "Pair the browser first",
+      openedAt: "2026-10-28T12:00:00.000Z",
+    };
+    expect(recommendationReplyText({ id: "browser", title: "Browser" }, decision)).toBe(
+      "Re: Browser [status:browser@1793188800000]\n\nBrowser paired",
+    );
+    expect(isStatusRecommendationBody("Browser paired", decision)).toBe(true);
+    expect(
+      isStatusRecommendationBody("Go with your recommendation: Pair the browser first", decision),
+    ).toBe(true);
+    expect(isStatusRecommendationBody("Go with your recommendation: another plan", decision)).toBe(
+      false,
+    );
+    expect(isStatusRecommendationBody("Answer: another plan", decision)).toBe(false);
   });
 
   it("shows an answered state only once the user actually answered", () => {

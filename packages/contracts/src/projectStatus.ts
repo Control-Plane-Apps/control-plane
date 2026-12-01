@@ -310,25 +310,45 @@ export function parseStatusReply(text: string): ParsedStatusReply | null {
 
 export const STATUS_RECOMMENDATION_BODY_PREFIX = "Go with your recommendation:";
 
-/**
- * The message "Go with recommendation" sends, naming the workstream and the
- * question's version. The Status panel and an iPhone notification's answer
- * button both send exactly this.
- */
+export function statusDecisionButtonReplyText(
+  status: { readonly id: string; readonly title: string },
+  decision: { readonly openedAt: string },
+  label: string,
+): string {
+  return statusReplyText(status.title, label, { statusId: status.id, openedAt: decision.openedAt });
+}
+
+export function recommendedAnswerLabel(decision: { readonly answer?: string | undefined }): string {
+  return decision.answer ?? "Go with recommendation";
+}
+
 export function recommendationReplyText(
   status: { readonly id: string; readonly title: string },
-  decision: { readonly recommendation: string; readonly openedAt: string },
+  decision: Pick<ProjectStatusDecision, "answer" | "openedAt">,
 ): string {
-  return statusReplyText(
-    status.title,
-    `${STATUS_RECOMMENDATION_BODY_PREFIX} ${decision.recommendation}`,
-    { statusId: status.id, openedAt: decision.openedAt },
+  return statusDecisionButtonReplyText(status, decision, recommendedAnswerLabel(decision));
+}
+
+/** New buttons send their visible label. Older clients included the full recommendation. */
+export function isStatusRecommendationBody(
+  body: string,
+  decision: Pick<ProjectStatusDecision, "recommendation" | "answer">,
+): boolean {
+  return (
+    body === recommendedAnswerLabel(decision) ||
+    body === `${STATUS_RECOMMENDATION_BODY_PREFIX} ${decision.recommendation}`
   );
 }
 
-/** The user's one-tap answer as the button shows it: an action, never a done state. */
-export function recommendedAnswerLabel(decision: { readonly answer?: string | undefined }): string {
-  return decision.answer === undefined ? "Go with recommendation" : `Answer: ${decision.answer}`;
+export function isStatusDecisionButtonBody(
+  body: string,
+  decision: Pick<ProjectStatusDecision, "recommendation" | "answer">,
+): boolean {
+  return (
+    body === "Decline" ||
+    body === "Decline this recommendation." ||
+    isStatusRecommendationBody(body, decision)
+  );
 }
 
 /**

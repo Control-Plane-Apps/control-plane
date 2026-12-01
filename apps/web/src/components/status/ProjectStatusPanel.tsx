@@ -36,6 +36,7 @@ import { ScrollArea } from "../ui/scroll-area";
 import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
 import {
+  DECLINE_RECOMMENDATION,
   STATUS_GROUP_LABEL,
   canToggleAutoAccept,
   decisionKey,
@@ -622,9 +623,7 @@ function StatusRow(props: {
               onClick={() => actions.onGoWithRecommendation(status)}
             >
               <span className="truncate">
-                {props.sending
-                  ? "Sending..."
-                  : (decision.answer ?? recommendationButtonLabel(decision))}
+                {props.sending ? "Sending..." : recommendationButtonLabel(decision)}
               </span>
             </Button>
             <Button
@@ -636,7 +635,7 @@ function StatusRow(props: {
               aria-label={`Decline the recommended answer to ${status.title}`}
               onClick={() => actions.onDecline(status)}
             >
-              Decline
+              {DECLINE_RECOMMENDATION}
             </Button>
             <Button
               type="button"

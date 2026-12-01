@@ -27,6 +27,7 @@ import {
   type TaskLifecycleProject,
 } from "@t3tools/client-runtime/state/projects";
 import {
+  recommendationReplyText,
   findGlobalAssistantProject,
   taskPeriodFor,
   TASK_INTENT_MAX,
@@ -45,7 +46,7 @@ import { ControlPillMenu } from "../../components/ControlPill";
 import { cn } from "../../lib/cn";
 import { useThreadShells } from "../../state/entities";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
-import { recommendationReplyText, statusReplyTagFor } from "../status/projectStatus.logic";
+import { statusReplyTagFor } from "../status/projectStatus.logic";
 import { prepareStatusReply } from "../status/ProjectStatusRouteScreen";
 import { sendThreadMessage } from "../status/statusReplyStore";
 import { PlanTaskRow, type PlanTaskRowContext } from "./PlanTaskRow";

@@ -34,13 +34,22 @@ const item = {
   },
 } as AssistantNeedsYouEntry;
 
-it("routes recommendation through the Assistant home with exact question and coordinator identity", async () => {
+it.each([
+  { answer: "Browser paired", label: "Browser paired" },
+  { answer: undefined, label: "Go with recommendation" },
+])("sends the visible $label button through the Assistant home", async ({ answer, label }) => {
+  const status = {
+    ...item.status,
+    decision: { ...item.status.decision, ...(answer ? { answer } : {}) },
+  };
   mocks.reply.mockResolvedValue({ _tag: "Success", value: { queued: true } });
   let renderer!: ReactTestRenderer;
   await act(async () => {
-    renderer = create(<AssistantRemoteNeedsYouRow item={item} first />);
+    renderer = create(<AssistantRemoteNeedsYouRow item={{ ...item, status }} first />);
   });
-  await act(async () => renderer.root.findAllByType("button")[0]!.props.onClick());
+  const button = renderer.root.findAllByType("button")[0]!;
+  expect(button.children).toContain(label);
+  await act(async () => button.props.onClick());
   expect(mocks.reply).toHaveBeenLastCalledWith({
     environmentId: "home",
     input: {
@@ -49,7 +58,7 @@ it("routes recommendation through the Assistant home with exact question and coo
       coordinatorThreadId: "coordinator",
       statusId: "question",
       openedAt: item.status.decision.openedAt,
-      text: "Go with your recommendation: Continue",
+      text: label,
     },
   });
   expect(JSON.stringify(renderer.toJSON())).toContain("Answer queued");
