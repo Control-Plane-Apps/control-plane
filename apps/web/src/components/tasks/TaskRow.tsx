@@ -731,8 +731,19 @@ function TaskRowMenu(props: {
           <MoreHorizontalIcon aria-hidden className="size-4" />
         </MenuTrigger>
         <MenuPopup align="end" className="w-44">
-          {task.handoff !== undefined ? (
-            <MenuItem onClick={() => void context.actions.handOff(task, null)}>
+          {task.handoff !== undefined || task.links?.threadId !== undefined ? (
+            <MenuItem
+              onClick={async () => {
+                if (task.handoff && !(await context.actions.handOff(task, null))) return;
+                const { threadId, ...links } = task.links ?? {};
+                if (
+                  threadId !== undefined &&
+                  (!task.handoff || (!task.handoff.machine && task.handoff.threadId === threadId))
+                ) {
+                  await context.actions.patch(task, { links });
+                }
+              }}
+            >
               Unlink agent thread
             </MenuItem>
           ) : null}

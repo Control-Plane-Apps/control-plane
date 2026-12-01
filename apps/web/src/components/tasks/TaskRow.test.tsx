@@ -37,9 +37,9 @@ vi.mock("./TaskMenus", () => ({
   TaskRepeatMenu: () => null,
 }));
 vi.mock("../ui/menu", () => ({
-  Menu: () => null,
+  Menu: (props: { children: ReactNode }) => props.children,
   MenuItem: () => null,
-  MenuPopup: () => null,
+  MenuPopup: (props: { children: ReactNode }) => props.children,
   MenuSeparator: () => null,
   MenuTrigger: () => null,
 }));
@@ -53,6 +53,7 @@ const { AssistantTodayTasks } = await import("../assistant/AssistantTodayTasks")
 const { Link } = await import("@tanstack/react-router");
 const { TaskMoveMenu, TaskRepeatMenu } = await import("./TaskMenus");
 const { TooltipPopup, TooltipTrigger } = await import("../ui/tooltip");
+const { MenuItem } = await import("../ui/menu");
 type Props = ComponentProps<typeof TaskRow>;
 const listeners = new Map<string, (event: unknown) => void>();
 class Target {
@@ -84,6 +85,7 @@ async function mount(
   const onSelectClick = vi.fn();
   const onToggleExpanded = vi.fn();
   const patch = vi.fn();
+  const handOff = vi.fn().mockResolvedValue(true);
   const onHandToAssistant = vi.fn();
   const props = {
     task: {
@@ -101,7 +103,7 @@ async function mount(
     context: {
       today: "2026-11-16",
       projects: extra.projects ?? [],
-      actions: { patch },
+      actions: { patch, handOff },
       onHandToAssistant,
     },
   } as unknown as Props;
@@ -110,7 +112,14 @@ async function mount(
       createNodeMock: () => ({ contains: (target: Target) => target.inside }),
     });
   });
-  return { root: renderer!.root, onSelectClick, onToggleExpanded, patch, onHandToAssistant };
+  return {
+    root: renderer!.root,
+    onSelectClick,
+    onToggleExpanded,
+    patch,
+    handOff,
+    onHandToAssistant,
+  };
 }
 afterEach(async () => {
   await act(async () => renderer?.unmount());
@@ -166,6 +175,34 @@ describe("TaskRow desktop interactions", () => {
     expect(root.findByType(TaskRepeatMenu).props.children).toContain("Weekly");
   });
 
+  it.each([
+    { handoff: { threadId: "assigned" }, linked: "assigned", removeLink: true },
+    {
+      handoff: { threadId: "assigned", machine: { id: "remote" } },
+      linked: "assigned",
+      removeLink: false,
+    },
+    { handoff: undefined, linked: "context-only", removeLink: true },
+  ])(
+    "can unlink threads from the expanded task menu, preserving independent links: %o",
+    async ({ handoff, linked, removeLink }) => {
+      const links = { projectId: "project", statusId: "workstream", threadId: linked };
+      const { root, patch, handOff } = await mount(true, { task: { handoff, links } });
+      const unlink = root
+        .findAllByType(MenuItem)
+        .find((item) => item.props.children === "Unlink agent thread");
+      expect(unlink).toBeDefined();
+      await act(async () => unlink!.props.onClick());
+      expect(handOff).toHaveBeenCalledTimes(handoff ? 1 : 0);
+      if (removeLink) {
+        expect(patch).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
+          links: { projectId: "project", statusId: "workstream" },
+        });
+      } else {
+        expect(patch).not.toHaveBeenCalled();
+      }
+    },
+  );
   it("pads a neutral selected surface inside the row", async () => {
     const { root } = await mount(false, { selected: true });
     const row = root.findByType("li");

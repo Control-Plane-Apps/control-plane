@@ -234,7 +234,6 @@ import { SchedulesPanel } from "./schedules/SchedulesPanel";
 import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
 import { ComposerReplyBar } from "./chat/ComposerReplyBar";
 import { setComposerReply, clearComposerReply } from "./chat/composerReplyContext";
-import { ThreadTaskBar } from "./tasks/ThreadTaskBar";
 import {
   ASK_FOR_UPDATE_PROMPT,
   declineReplyText,
@@ -10486,7 +10485,6 @@ export default function ChatView(props: ChatViewProps) {
             />
           )}
         </WorkspacePageHeader>
-        {isServerThread ? <ThreadTaskBar threadId={activeThread.id} /> : null}
 
         {/* Main content area with optional plan sidebar */}
         <div className="flex min-h-0 min-w-0 flex-1">

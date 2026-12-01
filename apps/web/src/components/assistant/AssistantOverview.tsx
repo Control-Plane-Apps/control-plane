@@ -12,13 +12,14 @@ import {
   type ProjectStatus,
   type ThreadId,
 } from "@t3tools/contracts";
-import { useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { CheckIcon, XIcon } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { useComposerHandleContext } from "~/composerHandleContext";
 import { cn } from "~/lib/utils";
-import { useProjects } from "~/state/entities";
+import { useProjects, useThreadShells } from "~/state/entities";
+import { useTasks } from "~/state/tasks";
 import { useEnvironment } from "~/state/environments";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { ProjectFavicon } from "../ProjectFavicon";
@@ -27,6 +28,7 @@ import { setComposerReply } from "../chat/composerReplyContext";
 import { remoteStatusReplyTagFor, statusReplyTagFor } from "../status/statusReplyStore";
 import { useMinuteNow } from "../status/ProjectStatusPanel";
 import { Button } from "../ui/button";
+import { workingOnHandoffs } from "./workingOnHandoffs";
 import { useAssistantOverviewStore } from "./assistantOverviewStore";
 import { AssistantTodayTasks } from "./AssistantTodayTasks";
 import { useSendStatusDecision } from "./useAssistant";
@@ -63,6 +65,13 @@ export function AssistantOverview(props: AssistantOverviewProps) {
   const now = useMinuteNow();
   const dismissedAskIds = useAssistantOverviewStore((state) => state.dismissedAskIds);
   const dismissAsk = useAssistantOverviewStore((state) => state.dismissAsk);
+  const { tasks, environmentId: taskEnvironmentId } = useTasks();
+  const projects = useProjects();
+  const threads = useThreadShells();
+  const handoffs = useMemo(
+    () => workingOnHandoffs(tasks, taskEnvironmentId, projects, threads),
+    [tasks, taskEnvironmentId, projects, threads],
+  );
   const working = useMemo(() => {
     const own = assistantWorkingOn(props.assistant).map((status) => ({
       key: `status:${status.id}`,
@@ -90,8 +99,8 @@ export function AssistantOverview(props: AssistantOverviewProps) {
           askId: ask.askId,
         };
       });
-    return [...waiting, ...own];
-  }, [dismissedAskIds, now, props.asks, props.assistant]);
+    return [...waiting, ...handoffs, ...own];
+  }, [dismissedAskIds, handoffs, now, props.asks, props.assistant]);
 
   return (
     <section
@@ -182,7 +191,18 @@ export function AssistantOverview(props: AssistantOverviewProps) {
                 )}
               />
               <div className="min-w-0 flex-1">
-                <p className="truncate text-sm text-foreground">{entry.title}</p>
+                {"threadRef" in entry ? (
+                  <Link
+                    to="/$environmentId/$threadId"
+                    params={buildThreadRouteParams(entry.threadRef)}
+                    aria-label={`Open thread for ${entry.title}, ${entry.detail}`}
+                    className="block truncate rounded-sm text-sm text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {entry.title}
+                  </Link>
+                ) : (
+                  <p className="truncate text-sm text-foreground">{entry.title}</p>
+                )}
                 <p className="truncate text-xs text-muted-foreground">{entry.detail}</p>
               </div>
               {entry.askId !== null ? (
