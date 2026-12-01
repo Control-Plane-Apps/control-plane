@@ -40,7 +40,7 @@ export function SidebarAssistantRow({
         )}
         onClick={() => void open()}
       >
-        <AssistantMark className="size-4 text-attention-foreground" />
+        <AssistantMark className="size-5" />
         <span className="min-w-0 flex-1 truncate font-medium">Assistant</span>
         {incomplete ? (
           <span

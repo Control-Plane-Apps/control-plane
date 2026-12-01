@@ -94,7 +94,7 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
   const setIcon = async (projectIcon: ProjectIconOverride | null) => {
     const result = await updateProject({
       environmentId: project.environmentId,
-      input: { projectId: project.id, faviconPath: null, projectIcon },
+      input: { projectId: project.id, mark: null, faviconPath: null, projectIcon },
     });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
@@ -308,6 +308,8 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
         <Suspense fallback={null}>
           <ProjectIconPickerDialog
             current={project.projectIcon ?? null}
+            projectId={project.id}
+            mark={project.mark}
             projectName={project.title}
             open
             onOpenChange={setIconPickerOpen}

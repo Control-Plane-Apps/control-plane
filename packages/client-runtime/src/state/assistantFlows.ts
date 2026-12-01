@@ -37,6 +37,7 @@ export interface NewProjectPlanInput {
   /** Absolute, `~` already expanded on the host. */
   readonly resolvedPath: string;
   readonly projectIcon: ProjectIconOverride | null;
+  readonly mark?: string | null | undefined;
   readonly modelSelection: ModelSelection;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
@@ -44,6 +45,7 @@ export interface NewProjectPlanInput {
   readonly existingWorkspace: {
     readonly id: ProjectId;
     readonly title: string;
+    readonly mark?: string | null | undefined;
     readonly projectIcon?: ProjectIconOverride | null | undefined;
   } | null;
   /** An existing Local thread of `existingWorkspace` to promote; null creates one. */
@@ -77,6 +79,7 @@ export function planNewProjectCommands(input: NewProjectPlanInput): NewProjectPl
         title: name,
         workspaceRoot: input.resolvedPath,
         createWorkspaceRootIfMissing: true,
+        ...(input.mark != null ? { mark: input.mark } : {}),
       },
     });
   }
@@ -102,6 +105,9 @@ export function planNewProjectCommands(input: NewProjectPlanInput): NewProjectPl
     input: {
       projectId,
       ...(workspace !== null && workspace.title !== name ? { title: name } : {}),
+      ...(workspace !== null && input.mark !== undefined && input.mark !== (workspace.mark ?? null)
+        ? { mark: input.mark }
+        : {}),
       ...(iconChanged ? { projectIcon: input.projectIcon } : {}),
       defaultModelSelection: input.modelSelection,
       assistant: { coordinatorThreadId },

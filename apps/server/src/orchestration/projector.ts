@@ -352,6 +352,7 @@ export function projectEvent(
             defaultThreadEnvMode: null,
             autoPull: false,
             faviconPath: payload.faviconPath ?? null,
+            mark: payload.mark ?? null,
             projectIcon: payload.projectIcon ?? null,
             orderKey: null,
             scripts: payload.scripts,
@@ -393,6 +394,7 @@ export function projectEvent(
                   ...(payload.faviconPath !== undefined
                     ? { faviconPath: payload.faviconPath }
                     : {}),
+                  ...(payload.mark !== undefined ? { mark: payload.mark } : {}),
                   ...(payload.projectIcon !== undefined
                     ? { projectIcon: payload.projectIcon }
                     : {}),

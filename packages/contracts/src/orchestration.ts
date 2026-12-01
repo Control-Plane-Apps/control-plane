@@ -587,6 +587,10 @@ export const ProjectOrderKey = TrimmedNonEmptyString.check(
 );
 export type ProjectOrderKey = typeof ProjectOrderKey.Type;
 
+// An open string lets older renderers retain a future glyph ID and show their
+// deterministic fallback. On updates, omission preserves it and null clears it.
+const OptionalProjectMark = Schema.optional(Schema.NullOr(Schema.String));
+
 export const OrchestrationProject = Schema.Struct({
   id: ProjectId,
   title: TrimmedNonEmptyString,
@@ -602,6 +606,7 @@ export const OrchestrationProject = Schema.Struct({
   // Optional on the wire so cached snapshots from older servers still decode.
   faviconPath: Schema.optional(Schema.NullOr(ProjectFaviconPath)),
   projectIcon: Schema.optional(Schema.NullOr(ProjectIconOverride)),
+  mark: OptionalProjectMark,
   // Optional on the wire so cached snapshots from older servers still decode. Null or absent
   // means "not arranged": clients place the project after arranged ones.
   orderKey: Schema.optional(Schema.NullOr(ProjectOrderKey)),
@@ -1014,6 +1019,7 @@ export const OrchestrationProjectShell = Schema.Struct({
   // Optional on the wire so cached snapshots from older servers still decode.
   faviconPath: Schema.optional(Schema.NullOr(ProjectFaviconPath)),
   projectIcon: Schema.optional(Schema.NullOr(ProjectIconOverride)),
+  mark: OptionalProjectMark,
   // Optional on the wire so cached snapshots from older servers still decode. Null or absent
   // means "not arranged": clients place the project after arranged ones.
   orderKey: Schema.optional(Schema.NullOr(ProjectOrderKey)),
@@ -1254,6 +1260,7 @@ export const ProjectCreateCommand = Schema.Struct({
   title: TrimmedNonEmptyString,
   workspaceRoot: TrimmedNonEmptyString,
   createWorkspaceRootIfMissing: Schema.optional(Schema.Boolean),
+  mark: OptionalProjectMark,
   // Retained for older clients that sent an automatic create-time seed. The
   // server ignores it; explicit project defaults use project.meta.update.
   defaultModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
@@ -1272,6 +1279,7 @@ const ProjectMetaUpdateCommand = Schema.Struct({
   autoPull: Schema.optional(Schema.Boolean),
   faviconPath: Schema.optional(Schema.NullOr(ProjectFaviconPath)),
   projectIcon: Schema.optional(Schema.NullOr(ProjectIconOverride)),
+  mark: OptionalProjectMark,
   scripts: Schema.optional(Schema.Array(ProjectScript)),
   // Absent = leave unchanged; null = clear the marker (back to a workspace).
   assistant: Schema.optional(Schema.NullOr(ProjectAssistantPatch)),
@@ -2315,6 +2323,7 @@ export const ProjectCreatedPayload = Schema.Struct({
   // Optional so persisted events from older servers still decode.
   faviconPath: Schema.optional(Schema.NullOr(ProjectFaviconPath)),
   projectIcon: Schema.optional(Schema.NullOr(ProjectIconOverride)),
+  mark: OptionalProjectMark,
   scripts: Schema.Array(ProjectScript),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -2330,6 +2339,7 @@ export const ProjectMetaUpdatedPayload = Schema.Struct({
   autoPull: Schema.optional(Schema.Boolean),
   faviconPath: Schema.optional(Schema.NullOr(ProjectFaviconPath)),
   projectIcon: Schema.optional(Schema.NullOr(ProjectIconOverride)),
+  mark: OptionalProjectMark,
   // Null clears the key (the project changed between Projects and workspaces).
   orderKey: Schema.optional(Schema.NullOr(ProjectOrderKey)),
   scripts: Schema.optional(Schema.Array(ProjectScript)),

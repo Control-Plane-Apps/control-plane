@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
+import { resolveProjectMark } from "./projectMark.ts";
 import { CommandId, ProjectId, ThreadId } from "./baseSchemas.ts";
 
 import {
@@ -1812,6 +1813,37 @@ it.effect("project.reorder accepts fractional order keys and rejects anything el
       orderKey: "m",
     });
     assert.strictEqual(dispatchable.type, "project.reorder");
+  }),
+);
+
+const { mark: _markSchema, ...preMarkProjectShellFields } = OrchestrationProjectShell.fields;
+const decodePreMarkProjectShell = Schema.decodeUnknownEffect(
+  Schema.Struct(preMarkProjectShellFields),
+);
+
+it.effect("preserves unfamiliar project marks on the wire and falls back when rendering", () =>
+  Effect.gen(function* () {
+    const project = {
+      id: "field-notes-1",
+      title: "Field Notes",
+      workspaceRoot: "/tmp/notes",
+      defaultModelSelection: null,
+      scripts: [],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const decode = Schema.decodeUnknownEffect(OrchestrationProjectShell);
+    const shell = yield* decode({ ...project, mark: "future-glyph" });
+    assert.strictEqual(shell.mark, "future-glyph");
+    assert.strictEqual((yield* decode(project)).mark, undefined);
+    const oldClient = yield* decodePreMarkProjectShell(shell);
+    assert.isFalse("mark" in oldClient);
+    assert.strictEqual(
+      resolveProjectMark(shell),
+      resolveProjectMark({ ...shell, title: "Renamed", mark: null }),
+    );
+    assert.strictEqual(resolveProjectMark({ ...shell, title: " Lucive " }), "leaf");
+    assert.strictEqual(resolveProjectMark({ ...shell, title: " Lucive ", mark: "ring" }), "ring");
   }),
 );
 

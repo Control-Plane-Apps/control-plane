@@ -32,6 +32,7 @@ export const ProjectionProject = Schema.Struct({
   autoPull: Schema.Boolean,
   faviconPath: Schema.optional(Schema.NullOr(Schema.String)),
   projectIcon: Schema.optional(Schema.NullOr(ProjectIconOverride)),
+  mark: Schema.optional(Schema.NullOr(Schema.String)),
   orderKey: Schema.optional(Schema.NullOr(ProjectOrderKey)),
   assistant: Schema.optional(Schema.NullOr(ProjectAssistant)),
   scripts: Schema.Array(ProjectScript),

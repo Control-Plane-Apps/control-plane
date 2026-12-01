@@ -21,6 +21,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import { createEmptyReadModel, projectEvent } from "../projector.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { makeSqlStatementCounter } from "../../../integration/SqlStatementCounter.integration.ts";
@@ -4518,6 +4520,65 @@ engineLayer("OrchestrationProjectionPipeline via engine dispatch", (it) => {
           projectIcon: '{"kind":"emoji","emoji":"🚀"}',
         },
       ]);
+    }),
+  );
+
+  it.effect("preserves project marks through updates, snapshots, shell sync and replay", () =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const query = yield* ProjectionSnapshotQuery;
+      const projectId = ProjectId.make("project-catalog-mark");
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const created = yield* engine.dispatch({
+        type: "project.create",
+        commandId: CommandId.make("cmd-catalog-mark-create"),
+        projectId,
+        title: "Marks",
+        workspaceRoot: "/tmp/project-catalog-mark",
+        defaultModelSelection: null,
+        mark: "arch",
+        createdAt,
+      });
+      const readMark = () =>
+        query.getProjectShellById(projectId).pipe(Effect.map((row) => Option.getOrThrow(row).mark));
+      assert.strictEqual(yield* readMark(), "arch");
+      yield* engine.dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make("cmd-catalog-mark-update"),
+        projectId,
+        mark: "future-catalog-value",
+      });
+      yield* engine.dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make("cmd-catalog-mark-rename"),
+        projectId,
+        title: "Renamed",
+      });
+      assert.strictEqual(yield* readMark(), "future-catalog-value");
+      const snapshot = yield* query.getSnapshot();
+      assert.strictEqual(
+        snapshot.projects.find((p) => p.id === projectId)?.mark,
+        "future-catalog-value",
+      );
+      const shell = yield* query.getShellSnapshot();
+      assert.strictEqual(
+        shell.projects.find((p) => p.id === projectId)?.mark,
+        "future-catalog-value",
+      );
+      const replayed = yield* engine
+        .readEvents(created.sequence - 1)
+        .pipe(Stream.runFoldEffect(() => createEmptyReadModel(createdAt), projectEvent));
+      assert.strictEqual(
+        replayed.projects.find((p) => p.id === projectId)?.mark,
+        "future-catalog-value",
+      );
+      yield* engine.dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make("cmd-catalog-mark-clear"),
+        projectId,
+        mark: null,
+      });
+      assert.strictEqual(yield* readMark(), null);
     }),
   );
 
