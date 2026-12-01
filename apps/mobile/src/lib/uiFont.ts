@@ -1,5 +1,13 @@
-export const UI_FONTS = ["system", "dm-sans"] as const;
+export const UI_FONTS = ["inter", "system", "dm-sans"] as const;
 export type UiFont = (typeof UI_FONTS)[number];
+
+export const INTER_FAMILIES = {
+  regular: "Inter-Regular",
+  medium: "Inter-Medium",
+  bold: "Inter-Bold",
+} as const;
+
+export const MONO_FONT_FAMILY = "GeistMono-Regular";
 
 const DM_SANS_FAMILIES = {
   regular: "DMSans-Regular",
@@ -8,7 +16,7 @@ const DM_SANS_FAMILIES = {
 } as const;
 
 export function normalizeUiFont(value: unknown): UiFont {
-  return value === "dm-sans" ? "dm-sans" : "system";
+  return value === "dm-sans" || value === "system" ? value : "inter";
 }
 
 export function resolveUiFontFamilies(
@@ -19,7 +27,8 @@ export function resolveUiFontFamilies(
   readonly medium: string;
   readonly bold: string;
 } {
-  if (uiFont !== "system") return DM_SANS_FAMILIES;
+  if (uiFont === "inter") return INTER_FAMILIES;
+  if (uiFont === "dm-sans") return DM_SANS_FAMILIES;
   if (os === "android") {
     return {
       regular: "sans-serif",

@@ -28,7 +28,7 @@ import { leadingEmoji, matchesProjectName, type ProjectMenuAction } from "./proj
 
 export type ProjectActionTarget = Pick<
   EnvironmentProject,
-  "environmentId" | "id" | "title" | "projectIcon" | "assistant"
+  "environmentId" | "id" | "title" | "projectIcon" | "mark" | "assistant"
 >;
 
 /** The Project files mobile opens in the file sheet. */
@@ -165,13 +165,21 @@ export function useProjectActions() {
       project: ProjectActionTarget,
       projectIcon: ProjectIconOverride | null,
     ): Promise<boolean> => {
-      if (JSON.stringify(projectIcon) === JSON.stringify(project.projectIcon ?? null)) {
+      if (
+        !project.mark &&
+        JSON.stringify(projectIcon) === JSON.stringify(project.projectIcon ?? null)
+      ) {
         return true;
       }
       return reportResult(
         await updateProject({
           environmentId: project.environmentId,
-          input: { projectId: project.id, faviconPath: null, projectIcon },
+          input: {
+            projectId: project.id,
+            faviconPath: null,
+            projectIcon,
+            ...(project.mark ? { mark: null } : {}),
+          },
         }),
         "Could not change the icon",
         "The Project icon could not be changed.",

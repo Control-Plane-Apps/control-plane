@@ -29,6 +29,8 @@ export function AssistantAttributionLabel(props: {
       <ProjectFavicon
         environmentId={project.environmentId}
         faviconPath={project.faviconPath}
+        projectId={project.id}
+        mark={project.mark}
         projectIcon={project.projectIcon}
         projectTitle={project.title}
         size={12}

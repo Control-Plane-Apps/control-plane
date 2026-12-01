@@ -162,7 +162,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     preferences.codeFontSize = parsed.codeFontSize;
   }
   if (typeof parsed.codeWordBreak === "boolean") preferences.codeWordBreak = parsed.codeWordBreak;
-  if (parsed.uiFont === "dm-sans" || parsed.uiFont === "system") {
+  if (parsed.uiFont === "inter" || parsed.uiFont === "dm-sans" || parsed.uiFont === "system") {
     preferences.uiFont = parsed.uiFont;
   }
   if (Array.isArray(parsed.connectOnboardingOptOutAccounts)) {

@@ -63,6 +63,8 @@ function NeedsYouRow(props: {
           environmentId={project.environmentId}
           faviconPath={project.faviconPath}
           fallback="letter"
+          projectId={project.id}
+          mark={project.mark}
           projectIcon={project.projectIcon}
           projectTitle={project.title}
           size={13}

@@ -99,6 +99,8 @@ function ProjectOverviewContent(props: {
           projectTitle={representative.title}
           workspaceRoot={representative.workspaceRoot}
           faviconPath={representative.faviconPath}
+          projectId={representative.id}
+          mark={representative.mark}
           projectIcon={representative.projectIcon}
           size={48}
         />

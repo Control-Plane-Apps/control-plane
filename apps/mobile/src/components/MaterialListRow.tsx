@@ -32,19 +32,21 @@ export function MaterialListRow({
       unstable_pressDelay={Platform.OS === "android" ? 50 : undefined}
       {...props}
       className={cn(
-        "flex-row items-center gap-4 overflow-hidden bg-card px-4 py-3",
-        subtitle ? "min-h-18" : "min-h-14",
+        "min-h-[52px] flex-row items-center gap-2.5 overflow-hidden rounded-[8px] bg-card px-3 py-1",
         props.disabled && "opacity-45",
         className,
       )}
     >
-      {leading ? <View className="size-6 items-center justify-center">{leading}</View> : null}
-      <View className="min-w-0 flex-1 gap-1">
-        <AppText className={cn("text-base text-foreground", titleClassName)} numberOfLines={2}>
+      {leading ? <View className="min-w-[30px] items-center justify-center">{leading}</View> : null}
+      <View className="min-w-0 flex-1">
+        <AppText
+          className={cn("text-base font-t3-medium text-foreground", titleClassName)}
+          numberOfLines={2}
+        >
           {title}
         </AppText>
         {subtitle ? (
-          <AppText className="text-sm text-foreground-muted" numberOfLines={2}>
+          <AppText className="text-[13px] text-foreground-muted" numberOfLines={2}>
             {subtitle}
           </AppText>
         ) : null}

@@ -132,6 +132,8 @@ function AskTargetIcon(props: {
       environmentId={props.environmentId}
       faviconPath={project?.faviconPath ?? null}
       fallback="letter"
+      projectId={props.target.projectId}
+      mark={project?.mark}
       projectIcon={project?.projectIcon ?? null}
       projectTitle={props.target.title}
       size={props.size}

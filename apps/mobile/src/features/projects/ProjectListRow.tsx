@@ -86,9 +86,11 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
                 environmentId={project.environmentId}
                 faviconPath={project.faviconPath}
                 fallback="letter"
+                projectId={project.id}
+                mark={project.mark}
                 projectIcon={project.projectIcon}
                 projectTitle={project.title}
-                size={20}
+                size={30}
                 workspaceRoot={project.workspaceRoot}
               />
               <Text className="flex-1 text-[17px] text-foreground" numberOfLines={1}>
@@ -165,9 +167,11 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
                     : "accent-user-bubble-foreground"
                   : "accent-foreground"
               }
+              projectId={project.id}
+              mark={project.mark}
               projectIcon={project.projectIcon}
               projectTitle={project.title}
-              size={sidebarPane ? 18 : 22}
+              size={sidebarPane ? 18 : 30}
               workspaceRoot={project.workspaceRoot}
             />
             <Text

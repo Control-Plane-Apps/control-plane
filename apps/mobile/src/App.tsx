@@ -1,3 +1,4 @@
+import { useFonts } from "expo-font";
 import * as Linking from "expo-linking";
 import * as SplashScreen from "expo-splash-screen";
 import { useEffect } from "react";
@@ -26,7 +27,16 @@ import { shouldHandleAppLink } from "./lib/appLinking";
 import { useMobileNavigationTheme } from "./lib/useMobileNavigationTheme";
 import { SubscriptionUsageCoordinator } from "./widgets/SubscriptionUsageCoordinator";
 
+import { INTER_FAMILIES, MONO_FONT_FAMILY } from "./lib/uiFont";
+
 import "../global.css";
+
+const fonts = {
+  [INTER_FAMILIES.regular]: require("../assets/fonts/Inter_400Regular.ttf"),
+  [INTER_FAMILIES.medium]: require("../assets/fonts/Inter_500Medium.ttf"),
+  [INTER_FAMILIES.bold]: require("../assets/fonts/Inter_700Bold.ttf"),
+  [MONO_FONT_FAMILY]: require("../assets/fonts/GeistMono_400Regular.ttf"),
+};
 
 if (process.env.EXPO_PUBLIC_SHOWCASE === "1") {
   prepareNativeShowcaseCapture();
@@ -59,6 +69,9 @@ function SplashScreenCoordinator() {
 }
 
 export default function App() {
+  const [fontsLoaded, fontError] = useFonts(fonts);
+  if (!fontsLoaded && !fontError) return null;
+
   return (
     <RegistryContext.Provider value={appAtomRegistry}>
       <CloudAuthProvider>

@@ -1,6 +1,7 @@
 import { Pressable, View } from "react-native";
 import type { ReactNode } from "react";
 
+import { FoundationCard } from "./FoundationSurfaces";
 import { AppText as Text } from "./AppText";
 
 export function EmptyState(props: {
@@ -37,7 +38,7 @@ export function EmptyState(props: {
   }
 
   return (
-    <View className="rounded-[22px] border border-border bg-card p-5">
+    <FoundationCard>
       <Text className="font-t3-bold text-lg text-foreground">{props.title}</Text>
       <Text className="mt-2 font-sans text-sm leading-relaxed text-foreground-muted">
         {props.detail}
@@ -52,6 +53,6 @@ export function EmptyState(props: {
           <Text className="text-sm font-t3-bold text-primary-foreground">{props.actionLabel}</Text>
         </Pressable>
       ) : null}
-    </View>
+    </FoundationCard>
   );
 }

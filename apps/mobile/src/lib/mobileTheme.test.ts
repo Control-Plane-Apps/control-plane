@@ -66,13 +66,13 @@ describe("mobile themes", () => {
     }
   });
 
-  it("uses the Paper and clay palette as the default", () => {
-    expect(readDefaultMobileThemeVariables("light")["--color-screen"]).toBe("#f3efe9");
-    expect(readDefaultMobileThemeVariables("dark")["--color-screen"]).toBe("#181512");
-    expect(readDefaultMobileThemeVariables("light")["--color-primary"]).toBe("#b04f26");
-    expect(readDefaultMobileThemeVariables("light")["--color-user-bubble"]).toBe("#2b231d");
+  it("uses the Workbench palette as the default", () => {
+    expect(readDefaultMobileThemeVariables("light")["--color-screen"]).toBe("#f2f2f0");
+    expect(readDefaultMobileThemeVariables("dark")["--color-screen"]).toBe("#0d0e0f");
+    expect(readDefaultMobileThemeVariables("light")["--color-primary"]).toBe("#1b1b19");
+    expect(readDefaultMobileThemeVariables("light")["--color-user-bubble"]).toBe("#efefec");
     expect(readDefaultMobileThemeVariables("light")["--color-user-bubble-foreground"]).toBe(
-      "#fffdfa",
+      "#1b1b19",
     );
   });
 
@@ -85,11 +85,11 @@ describe("mobile themes", () => {
     expect(variables["--color-screen"]).toMatch(/^#/);
   });
 
-  it("uses the same preview roles and standard artwork as desktop", () => {
+  it("derives preview colors from the selected palette", () => {
     expect(getMobileThemePreviewColors(DEFAULT_MOBILE_THEME_ID, "light")).toEqual({
-      canvas: "#faf8f5",
-      accent: "#efe9e0",
-      messageAction: "#b04f26",
+      canvas: "#f2f2f0",
+      accent: "#ecece9",
+      messageAction: "#1b1b19",
     });
     const desktopOcean = BUILT_IN_THEMES.find((theme) => theme.id === "ocean")!;
     expect(getMobileThemePreviewColors("ocean", "light")).toEqual({
@@ -100,7 +100,7 @@ describe("mobile themes", () => {
   });
 
   it("normalizes persisted theme preferences", () => {
-    // Paper and clay is the only palette: retired and unknown ids migrate to it.
+    // Workbench is the only palette: retired and unknown ids migrate to it.
     expect(normalizeMobileThemeId("ocean")).toBe(DEFAULT_MOBILE_THEME_ID);
     expect(normalizeMobileThemeId("material-you")).toBe(DEFAULT_MOBILE_THEME_ID);
     expect(normalizeMobileThemeId("missing-theme")).toBe(DEFAULT_MOBILE_THEME_ID);
@@ -108,14 +108,14 @@ describe("mobile themes", () => {
     expect(normalizeMobileThemeMode("sepia")).toBe("system");
   });
 
-  it("migrates every saved theme choice to Paper and clay", () => {
-    const paperAndClay = { light: DEFAULT_MOBILE_THEME_ID, dark: DEFAULT_MOBILE_THEME_ID };
-    expect(resolveMobileThemeIds({ themeId: "grove" })).toEqual(paperAndClay);
+  it("migrates every saved theme choice to Workbench", () => {
+    const defaultPair = { light: DEFAULT_MOBILE_THEME_ID, dark: DEFAULT_MOBILE_THEME_ID };
+    expect(resolveMobileThemeIds({ themeId: "grove" })).toEqual(defaultPair);
     expect(
       resolveMobileThemeIds({ themeId: "grove", lightThemeId: "iris", darkThemeId: "ocean" }),
-    ).toEqual(paperAndClay);
+    ).toEqual(defaultPair);
     expect(resolveMobileThemeIds({ themeId: "grove", lightThemeId: "missing" })).toEqual(
-      paperAndClay,
+      defaultPair,
     );
   });
 
@@ -154,7 +154,7 @@ describe("mobile themes", () => {
 
   it("maps semantic palette roles onto every mobile color variable", () => {
     const variables = createMobileThemeVariables(T3_CHAT_THEME.colors, "light");
-    expect(Object.keys(variables)).toHaveLength(78);
+    expect(Object.keys(variables)).toHaveLength(90);
     expect(variables["--color-sheet-solid"]).toBe(
       themeColorToNativeColor(T3_CHAT_THEME.colors.chrome),
     );

@@ -19,7 +19,7 @@ describe("appearancePreferences", () => {
       terminalFontSize: null,
       codeFontSize: null,
       codeWordBreak: false,
-      uiFont: "system",
+      uiFont: "inter",
     });
   });
 
@@ -66,8 +66,8 @@ describe("appearancePreferences", () => {
     expect(resolveAppearancePreferences({ codeFontSize: 30 }).codeFontSize).toBe(18);
   });
 
-  it("defaults to the system UI font and keeps an explicit DM Sans choice", () => {
-    expect(resolveAppearancePreferences({}).uiFont).toBe("system");
+  it("defaults to Inter and preserves explicitly selected fonts", () => {
+    expect(resolveAppearancePreferences({}).uiFont).toBe("inter");
     expect(resolveAppearancePreferences({ uiFont: "dm-sans" }).uiFont).toBe("dm-sans");
     expect(resolveAppearance(resolveAppearancePreferences({ uiFont: "system" })).uiFont).toBe(
       "system",
@@ -82,7 +82,7 @@ describe("appearancePreferences", () => {
     expect(resolveMarkdownFontSizes(15)).toMatchObject({
       m: 15,
       h1: 20,
-      bodyLineHeight: 22,
+      bodyLineHeight: 23,
       codeBlockFontSize: 12,
       codeBlockLineHeight: 18,
     });
@@ -111,7 +111,7 @@ describe("appearancePreferences", () => {
 
     const variables = resolveTextScaleVariables(DEFAULT_BASE_FONT_SIZE);
     expect(variables["--text-base"]).toBe(16);
-    expect(variables["--text-base--line-height"]).toBe(23);
+    expect(variables["--text-base--line-height"]).toBe(25);
     expect(variables["--text-sm"]).toBe(14);
     expect(variables["--text-sm--line-height"]).toBe(19);
     expect(variables["--text-lg"]).toBe(18);
@@ -125,7 +125,7 @@ describe("appearancePreferences", () => {
 
     const variables = resolveTextScaleVariables(20);
     expect(variables["--text-base"]).toBe(20);
-    expect(variables["--text-base--line-height"]).toBe(29);
+    expect(variables["--text-base--line-height"]).toBe(31);
     expect(variables["--text-sm"]).toBe(18);
     expect(variables["--text-xs"]).toBe(16);
     expect(variables["--text-lg"]).toBe(23);
@@ -139,7 +139,7 @@ describe("appearancePreferences", () => {
   it("derives native markdown typography from the base size", () => {
     expect(resolveNativeMarkdownTypography(22)).toEqual({
       fontSize: 22,
-      lineHeight: 32,
+      lineHeight: 34,
       headingFontSizes: [29, 26, 23, 21, 21, 21],
     });
   });

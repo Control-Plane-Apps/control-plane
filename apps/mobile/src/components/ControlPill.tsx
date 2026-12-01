@@ -102,19 +102,21 @@ export function ControlPill(props: {
     isCircle
       ? "h-11 w-11 items-center justify-center rounded-full"
       : variant === "primary"
-        ? "h-11 flex-row items-center justify-center gap-2 rounded-full px-5"
-        : "h-11 flex-row items-center justify-center gap-2 rounded-full px-3.5",
+        ? "min-h-[38px] flex-row items-center justify-center gap-2 rounded-full px-4"
+        : "min-h-[38px] flex-row items-center justify-center gap-2 rounded-full border border-input-border px-4",
     variant === "primary"
       ? props.disabled
         ? "bg-subtle-strong"
         : "bg-primary"
       : variant === "danger"
         ? "bg-danger"
-        : "bg-subtle",
+        : variant === "pill"
+          ? "bg-transparent"
+          : "bg-card",
     props.className,
   );
   const labelClassName = cn(
-    "text-center text-xs font-t3-bold",
+    "text-center text-[14.5px] font-t3-medium",
     variant === "primary"
       ? props.disabled
         ? "text-foreground-muted"
@@ -167,6 +169,7 @@ export function ControlPill(props: {
     <Pressable
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       accessibilityRole="button"
+      hitSlop={isCircle ? undefined : 3}
       onPress={props.activateOnPressIn ? handlePress : props.onPress}
       onPressIn={props.activateOnPressIn ? handlePressIn : undefined}
       onPressOut={props.activateOnPressIn ? handlePressOut : undefined}
