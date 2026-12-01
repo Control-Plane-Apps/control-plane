@@ -7,7 +7,7 @@ import {
   ShieldIcon,
   SparklesIcon,
 } from "lucide-react";
-import { type ReactNode } from "react";
+import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { type EnvMode, resolveEnvModeLabel } from "../BranchToolbar.logic";
 import { runtimeModeConfig, runtimeModeOptions } from "./runtimeModeConfig";
 
@@ -27,6 +27,12 @@ export interface ComposerCheckoutSettings {
   onOpenBranch: () => void;
 }
 
+const compactOptionLabels: Readonly<Record<string, string>> = {
+  medium: "Med",
+  "extra high": "XHigh",
+  ultrathink: "Ultra",
+};
+
 export function ComposerSettingSegments(props: {
   label: string;
   value: string;
@@ -35,27 +41,68 @@ export function ComposerSettingSegments(props: {
   disabledOptions?: readonly string[] | undefined;
   onChange: (value: string) => void;
 }) {
+  const trackRef = useRef<HTMLDivElement>(null);
+  const groupRef = useRef<HTMLDivElement>(null);
+  const [overflows, setOverflows] = useState(false);
+  const useSelect = props.options.length > 6 || overflows;
+
+  useLayoutEffect(() => {
+    const track = trackRef.current;
+    const group = groupRef.current;
+    if (!track || !group) return;
+    const measure = () => setOverflows(group.offsetWidth > track.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(track);
+    observer.observe(group);
+    return () => observer.disconnect();
+  }, []);
+
   return (
     <div className="px-2.5 pt-1.5 pb-2">
       <span className="mb-1.5 block text-xs font-medium text-(--text-3)">{props.label}</span>
-      <div
-        role="group"
-        aria-label={props.label}
-        className="flex min-w-0 gap-0.5 overflow-x-auto rounded-full bg-(--surface-3) p-0.5"
-      >
-        {props.options.map((option) => (
-          <button
-            key={option.id}
-            type="button"
-            aria-pressed={props.value === option.id}
-            className="h-6 min-w-fit flex-1 whitespace-nowrap rounded-full px-1 text-[12.5px] font-medium text-(--text-2) hover:bg-(--hover) aria-pressed:bg-(--surface) aria-pressed:text-(--text) aria-pressed:shadow-sm disabled:opacity-55"
-            disabled={props.disabled || props.disabledOptions?.includes(option.id)}
-            aria-description={option.description}
-            onClick={() => props.onChange(option.id)}
+      <div ref={trackRef} className="relative overflow-hidden">
+        {useSelect && (
+          <select
+            aria-label={props.label}
+            value={props.value}
+            disabled={props.disabled}
+            onChange={(event) => props.onChange(event.target.value)}
+            className="h-7 w-full rounded-lg bg-(--surface-3) px-2 text-[length:var(--fs-secondary)] text-(--text)"
           >
-            {option.label}
-          </button>
-        ))}
+            {props.options.map((option) => (
+              <option
+                key={option.id}
+                value={option.id}
+                disabled={props.disabledOptions?.includes(option.id)}
+                aria-description={option.description}
+              >
+                {option.label}
+              </option>
+            ))}
+          </select>
+        )}
+        <div
+          ref={groupRef}
+          role="group"
+          aria-label={props.label}
+          className={`flex w-max min-w-full gap-0.5 rounded-full bg-(--surface-3) p-0.5 ${useSelect ? "invisible absolute inset-y-0" : ""}`}
+        >
+          {props.options.map((option) => (
+            <button
+              key={option.id}
+              type="button"
+              aria-pressed={props.value === option.id}
+              className="h-6 flex-auto whitespace-nowrap rounded-full px-1 text-[length:var(--fs-secondary)] font-medium text-(--text-2) hover:bg-(--hover) aria-pressed:bg-(--surface) aria-pressed:text-(--text) aria-pressed:shadow-sm disabled:opacity-55"
+              disabled={props.disabled || props.disabledOptions?.includes(option.id)}
+              aria-label={option.label}
+              aria-description={option.description}
+              onClick={() => props.onChange(option.id)}
+            >
+              {compactOptionLabels[option.label.toLowerCase()] ?? option.label}
+            </button>
+          ))}
+        </div>
       </div>
     </div>
   );

@@ -98,6 +98,7 @@ function SidebarUtilityItem({
               aria-label={tooltip}
               isActive={isActive}
               onClick={onClick}
+              className="[&>svg]:text-(--text-3) hover:[&>svg]:text-(--text)"
               size="icon"
             >
               {icon}
@@ -179,7 +180,7 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
   }, [canGoBack, closeMobileSidebar, navigate]);
 
   return (
-    <SidebarMenu className="flex-row flex-wrap items-center">
+    <SidebarMenu className="flex-row flex-nowrap items-center [&>li]:flex [&>li]:items-center">
       {currentFooterPage ? (
         <SidebarMenuItem className="min-w-0 flex-1">
           <SidebarMenuButton onClick={handleBackClick}>
@@ -196,7 +197,15 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
       )}
       <SidebarMenuItem>
         <Menu>
-          <MenuTrigger render={<SidebarMenuButton size="icon" aria-label="More sidebar actions" />}>
+          <MenuTrigger
+            render={
+              <SidebarMenuButton
+                className="[&>svg]:text-(--text-3) hover:[&>svg]:text-(--text)"
+                size="icon"
+                aria-label="More sidebar actions"
+              />
+            }
+          >
             <EllipsisIcon />
           </MenuTrigger>
           <MenuPopup side="top" align="start">
@@ -232,7 +241,7 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
                 type="button"
                 aria-label="Open command palette"
                 onClick={() => openCommandPalette()}
-                className="inline-flex h-[26px] cursor-pointer items-center justify-center rounded-[7px] px-2 text-[var(--text-3)] outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex h-8 cursor-pointer items-center justify-center rounded-[7px] px-2 text-[var(--text-3)] outline-none hover:bg-sidebar-row-hover hover:text-(--text) focus-visible:ring-2 focus-visible:ring-ring"
               />
             }
           >

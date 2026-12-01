@@ -5064,8 +5064,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         size={composerControlsInStrip ? "xs" : "sm"}
         triggerClassName={
           composerControlsInStrip
-            ? "min-w-13 shrink text-xs! @max-[640px]/composer-surface:[&_[data-chat-provider-model-picker-label]]:w-0 @max-[640px]/composer-surface:[&_[data-chat-provider-model-picker-label]]:flex-none"
-            : "h-[30px] min-h-[30px] rounded-full px-2.5 text-[13px] font-medium data-popup-open:bg-(--selected)"
+            ? "min-w-13 shrink text-[length:var(--fs-chip)]! font-medium text-(--text-2) @max-[640px]/composer-surface:[&_[data-chat-provider-model-picker-label]]:w-0 @max-[640px]/composer-surface:[&_[data-chat-provider-model-picker-label]]:flex-none"
+            : "h-[30px] min-h-[30px] rounded-full px-2.5 text-[length:var(--fs-chip)]! font-medium text-(--text-2) data-popup-open:bg-(--selected)"
         }
         terminalOpen={terminalOpen}
         open={isComposerModelPickerOpen}

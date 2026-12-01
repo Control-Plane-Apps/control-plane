@@ -208,13 +208,16 @@ export function ThreadPullRequestBadgeControl({
       ? buttonVariants({ variant: "ghost", size: "xs" })
       : "inline-flex shrink-0 cursor-pointer items-center gap-0.5 whitespace-nowrap border-b border-transparent hover:border-current focus-visible:outline-2 focus-visible:outline-ring",
     "text-xs tabular-nums",
-    variant === "ghost" &&
-      "font-normal text-xs! active:scale-100 [--control-icon-color:currentColor]",
-    presentation.toneClassName,
+    variant === "ghost"
+      ? "font-normal text-[length:var(--fs-id)]! text-(--text-2) active:scale-100 [--control-icon-color:currentColor]"
+      : presentation.toneClassName,
   );
   const content = (
     <>
-      <presentation.Icon aria-hidden className="size-3 shrink-0" />
+      <presentation.Icon
+        aria-hidden
+        className={cn("size-3 shrink-0", presentation.toneClassName)}
+      />
       {presentation.text}
     </>
   );

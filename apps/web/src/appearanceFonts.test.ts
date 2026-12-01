@@ -109,6 +109,6 @@ describe("font size clamping", () => {
     expect(clampCodeFontSize(13.4)).toBe(13);
     expect(clampInterfaceFontSize(Number.NaN)).toBe(16);
     expect(clampSidebarFontSize(Number.NaN)).toBe(16);
-    expect(clampPromptFontSize(Number.POSITIVE_INFINITY)).toBe(14);
+    expect(clampPromptFontSize(Number.POSITIVE_INFINITY)).toBe(15);
   });
 });

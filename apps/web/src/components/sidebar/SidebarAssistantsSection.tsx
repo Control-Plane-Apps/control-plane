@@ -13,12 +13,7 @@ import {
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { hasScheduleAttention } from "@t3tools/client-runtime/state/schedules";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import {
-  countStatusesNeedingUser,
-  type EnvironmentId,
-  type ScopedProjectRef,
-  type ServerConfig,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ScopedProjectRef, ServerConfig } from "@t3tools/contracts";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { ChevronRightIcon } from "lucide-react";
@@ -41,7 +36,6 @@ import {
   useUiStateStore,
 } from "../../uiStateStore";
 import { AssistantStatusDot } from "../assistants/AssistantStatusDot";
-import { Badge } from "../ui/badge";
 import { useAssistantProjectMenu } from "../assistants/useAssistantActions";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { animateSidebarLayoutChanges, type SidebarSection } from "../Sidebar.logic";
@@ -98,8 +92,6 @@ export function useSidebarAssistants(input: {
   readonly entries: readonly AssistantEntry<EnvironmentProject, EnvironmentThreadShell>[];
   readonly serverConfigs: ReadonlyMap<EnvironmentId, ServerConfig>;
   readonly environments: readonly Pick<EnvironmentPresentation, "connection" | "serverConfig">[];
-  /** A Workspace filter shows one folder, so it hides the Projects section. */
-  readonly workspaceFilterActive: boolean;
   /** The sidebar's snooze clocks: sections are recomputed when either ticks. */
   readonly nowMinute: string;
   readonly snoozeWakeTick: number;
@@ -154,7 +146,7 @@ export function useSidebarAssistants(input: {
       environment.serverConfig?.environment.capabilities.assistants === true,
   );
   // Projects already in the shell stay listed while their environment reconnects.
-  const visible = !input.workspaceFilterActive && (canCreate || models.length > 0);
+  const visible = canCreate || models.length > 0;
   const sectionExpanded = useUiStateStore((state) =>
     resolveSectionExpanded(state.projectExpandedById, [SIDEBAR_ASSISTANTS_SECTION_KEY]),
   );
@@ -326,7 +318,6 @@ function SidebarAssistantRow(props: {
     rollupAssistantsStatus([model], state.threadLastVisitedAtById),
   );
   const running = useMemo(() => countRunningAgents(model.entry.agents), [model.entry.agents]);
-  const needsYou = countStatusesNeedingUser(project.assistant?.statuses);
   // Each Project's agents sort in their own context, so a drag never shifts
   // another Project's rows. The sidebar's collision detection keeps the drop
   // inside the dragged agent's block.
@@ -415,22 +406,12 @@ function SidebarAssistantRow(props: {
             {props.environmentLabel}
           </span>
         ) : null}
-        {running > 0 ? (
-          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-            {running} running
+        {running > 0 || (status && status !== "ready") ? (
+          <span className="inline-flex h-5 shrink-0 items-center gap-2 text-xs leading-none text-muted-foreground tabular-nums">
+            {running > 0 ? <span>{running} running</span> : null}
+            {status && status !== "ready" ? <AssistantStatusDot status={status} /> : null}
           </span>
         ) : null}
-        {needsYou > 0 ? (
-          <Badge
-            variant="warning"
-            size="sm"
-            className="tabular-nums"
-            aria-label={`${needsYou} ${needsYou === 1 ? "workstream needs" : "workstreams need"} you`}
-          >
-            {needsYou}
-          </Badge>
-        ) : null}
-        {status && status !== "ready" ? <AssistantStatusDot status={status} /> : null}
         <button
           type="button"
           data-testid="sidebar-assistant-toggle"

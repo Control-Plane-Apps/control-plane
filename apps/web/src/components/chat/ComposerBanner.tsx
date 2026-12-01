@@ -120,7 +120,8 @@ function Root({
   return (
     <Surface
       className={cn(
-        "min-w-0 px-3.5 py-(--composer-banner-padding-block) text-[13.5px]/5 [--composer-banner-icon-column:--spacing(7)] [--composer-banner-padding-block:--spacing(2)] sm:[--composer-banner-icon-column:--spacing(6)]",
+        "min-w-0 px-3.5 py-(--composer-banner-padding-block) text-[length:var(--fs-status)]/5 [--composer-banner-icon-column:--spacing(7)] [--composer-banner-padding-block:--spacing(2)] sm:[--composer-banner-icon-column:--spacing(6)]",
+        variant !== "error" && "text-(--text-2)",
         density === "comfortable" && "[--composer-banner-padding-block:--spacing(2)]",
         density === "spacious" && "px-3 [--composer-banner-padding-block:--spacing(3)]",
         width === "content" ? "w-fit max-w-full flex-none" : "@container",
@@ -214,7 +215,7 @@ function Actions({ className, ...props }: ComponentProps<"span">) {
     <span
       data-slot="composer-banner-actions"
       className={cn(
-        "col-start-3 row-start-1 flex flex-wrap items-center justify-end gap-1",
+        "col-start-3 row-start-1 flex flex-wrap items-center justify-end gap-1 [&_button]:[font-size:inherit]",
         "group-data-[composer-banner-layout=approval]/banner-row:self-center group-data-[composer-banner-layout=approval]/banner-row:gap-1.5 @max-[560px]:group-data-[composer-banner-layout=approval]/banner-row:col-start-2 @max-[560px]:group-data-[composer-banner-layout=approval]/banner-row:col-end-4 @max-[560px]:group-data-[composer-banner-layout=approval]/banner-row:row-start-2",
         "@max-[400px]:group-data-[composer-banner-layout=wrap-actions]/banner-row:has-[>:nth-child(2)]:col-start-2 @max-[400px]:group-data-[composer-banner-layout=wrap-actions]/banner-row:has-[>:nth-child(2)]:col-end-4 @max-[400px]:group-data-[composer-banner-layout=wrap-actions]/banner-row:has-[>:nth-child(2)]:row-start-2 @max-[400px]:group-data-[composer-banner-layout=wrap-actions]/banner-row:has-[>:nth-child(2)]:justify-end",
         "@max-[320px]:group-data-[composer-banner-layout=wrap-actions-narrow]/banner-row:has-[>:nth-child(2)]:col-start-2 @max-[320px]:group-data-[composer-banner-layout=wrap-actions-narrow]/banner-row:has-[>:nth-child(2)]:col-end-4 @max-[320px]:group-data-[composer-banner-layout=wrap-actions-narrow]/banner-row:has-[>:nth-child(2)]:row-start-2 @max-[320px]:group-data-[composer-banner-layout=wrap-actions-narrow]/banner-row:has-[>:nth-child(2)]:-ms-2 @max-[320px]:group-data-[composer-banner-layout=wrap-actions-narrow]/banner-row:has-[>:nth-child(2)]:justify-start",

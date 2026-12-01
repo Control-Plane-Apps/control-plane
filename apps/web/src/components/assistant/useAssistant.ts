@@ -19,7 +19,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useMemo, useState } from "react";
 
 import { newMessageId } from "~/lib/utils";
-import { useEnvironment, usePrimaryEnvironment } from "~/state/environments";
+import { useEnvironment, useEnvironments, usePrimaryEnvironment } from "~/state/environments";
 import { useProjects } from "~/state/entities";
 import { serverEnvironment } from "~/state/server";
 import { threadEnvironment } from "~/state/threads";
@@ -64,52 +64,64 @@ export function useProjectsWithoutAssistant(): EnvironmentProject[] {
 /** Opens the Assistant, creating it on first use. */
 export function useOpenAssistant() {
   const navigate = useNavigate();
-  const environment = usePrimaryEnvironment();
+  const primary = usePrimaryEnvironment();
+  const { environments } = useEnvironments();
+  const environment =
+    primary ?? environments.find((entry) => entry.connection.phase === "connected") ?? null;
   const existing = useGlobalAssistantProject();
   const ensure = useAtomCommand(serverEnvironment.assistantEnsure, { reportFailure: false });
   const [opening, setOpening] = useState(false);
 
-  const open = useCallback(async () => {
-    if (environment === null) return;
-    const environmentId = environment.environmentId;
-    const go = (threadId: ThreadId) =>
-      navigate({
-        to: "/$environmentId/$threadId",
-        params: buildThreadRouteParams(scopeThreadRef(environmentId, threadId)),
+  const open = useCallback(
+    async (options?: { replace?: boolean; shouldNavigate?: () => boolean }) => {
+      const go = (environmentId: EnvironmentId, threadId: ThreadId) =>
+        options?.shouldNavigate?.() === false
+          ? undefined
+          : navigate({
+              replace: options?.replace ?? false,
+              to: "/$environmentId/$threadId",
+              params: buildThreadRouteParams(scopeThreadRef(environmentId, threadId)),
+            });
+      if (existing?.assistant != null) {
+        await go(existing.environmentId, existing.assistant.coordinatorThreadId);
+        return true;
+      }
+      if (environment === null) return false;
+      const environmentId = environment.environmentId;
+      const settings = environment.serverConfig?.settings;
+      if (!settings) return false;
+      setOpening(true);
+      const result = await ensure({
+        environmentId,
+        input: {
+          modelSelection: settings.defaultModelSelection ?? settings.textGenerationModelSelection,
+          runtimeMode: settings.defaultRuntimeMode,
+        },
       });
-    if (existing?.assistant != null) {
-      await navigate({
-        to: "/$environmentId/$threadId",
-        params: buildThreadRouteParams(
-          scopeThreadRef(existing.environmentId, existing.assistant.coordinatorThreadId),
-        ),
-      });
-      return;
-    }
-    const settings = environment.serverConfig?.settings;
-    if (!settings) return;
-    setOpening(true);
-    const result = await ensure({
-      environmentId,
-      input: {
-        modelSelection: settings.defaultModelSelection ?? settings.textGenerationModelSelection,
-        runtimeMode: settings.defaultRuntimeMode,
-      },
-    });
-    setOpening(false);
-    if (result._tag === "Success") {
-      await go(result.value.threadId);
-    } else if (!isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      toastManager.add({
-        type: "error",
-        title: "Could not open the Assistant",
-        description: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }, [ensure, environment, existing, navigate]);
+      setOpening(false);
+      if (result._tag === "Success") {
+        await go(environmentId, result.value.threadId);
+        return true;
+      } else if (!isAtomCommandInterrupted(result)) {
+        const error = squashAtomCommandFailure(result);
+        toastManager.add({
+          type: "error",
+          title: "Could not open the Assistant",
+          description: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return false;
+    },
+    [ensure, environment, existing, navigate],
+  );
 
-  return { open, opening, environmentId: environment?.environmentId ?? null };
+  return {
+    open,
+    opening,
+    existingThread: existing?.assistant != null,
+    ready: existing?.assistant != null || environment?.serverConfig?.settings != null,
+    environmentId: environment?.environmentId ?? null,
+  };
 }
 
 /**

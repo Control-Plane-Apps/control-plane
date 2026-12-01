@@ -609,7 +609,7 @@ export const BranchToolbar = memo(function BranchToolbar({
       ref={setStripElement}
       data-compact={labelsOverflow ? "" : undefined}
       className={cn(
-        "gap-1 text-xs font-normal text-muted-foreground/70 group-has-data-[composer-settings-trigger]/composer-surface:pt-0",
+        "gap-1 text-[length:var(--fs-secondary)] font-normal text-(--text-2) group-has-data-[composer-settings-trigger]/composer-surface:pt-0",
         // A non-Git strip with no visible composer controls should occupy no
         // space, but its host must retain a prospective width so controls can
         // become visible again when the chat view grows.
@@ -682,7 +682,7 @@ export const BranchToolbar = memo(function BranchToolbar({
         <button
           type="button"
           onClick={onUsePreviousWorktree}
-          className="mt-1 hidden min-w-0 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-accent group-has-data-[composer-settings-trigger]/composer-surface:inline-flex"
+          className="mt-1 hidden min-w-0 items-center gap-1 rounded-md px-2 text-[length:var(--fs-secondary)] text-(--text-2) hover:bg-accent group-has-data-[composer-settings-trigger]/composer-surface:inline-flex"
         >
           <HistoryIcon aria-hidden className="size-3 shrink-0" />
           <span className="truncate">{previousWorktreeLabel}</span>
