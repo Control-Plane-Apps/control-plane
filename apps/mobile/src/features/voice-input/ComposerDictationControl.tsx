@@ -400,6 +400,7 @@ export function ComposerDictationPrimaryAction(props: {
   readonly state: VoiceInputState;
   readonly presentation: VoiceComposerPresentation;
   readonly isAvailable: boolean;
+  readonly showUnavailable?: boolean;
   readonly disabled?: boolean;
   readonly onStart: () => void;
   readonly onConfirm: () => void;
@@ -428,16 +429,23 @@ export function ComposerDictationPrimaryAction(props: {
 export function ComposerDictationStartAction(props: {
   readonly state: VoiceInputState;
   readonly isAvailable: boolean;
+  readonly showUnavailable?: boolean;
   readonly disabled?: boolean;
   readonly onStart: () => void;
   readonly onCancel: () => void;
 }) {
-  if (!props.isAvailable) return null;
+  if (!props.isAvailable && !props.showUnavailable) return null;
   const openSettings = props.state.phase === "error" && props.state.errorAction === "settings";
   return (
     <VoiceActionButton
-      accessibilityLabel={openSettings ? "Open microphone settings" : "Start dictation"}
-      disabled={props.disabled}
+      accessibilityLabel={
+        !props.isAvailable
+          ? "Dictation unavailable"
+          : openSettings
+            ? "Open microphone settings"
+            : "Start dictation"
+      }
+      disabled={!props.isAvailable || props.disabled}
       icon="mic"
       onPress={
         openSettings

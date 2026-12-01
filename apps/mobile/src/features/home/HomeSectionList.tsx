@@ -8,7 +8,7 @@ import {
   type EnvironmentThreadSearchMatch,
 } from "@t3tools/client-runtime/state/thread-search";
 import { LegendList, type LegendListProps } from "@legendapp/list/react-native";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactElement, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, View } from "react-native";
 import { GestureDetector, type NativeGesture } from "react-native-gesture-handler";
 import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
@@ -65,9 +65,8 @@ type HomeSectionListProps = Pick<
   | "contentContainerStyle"
   | "contentInsetAdjustmentBehavior"
   | "ListEmptyComponent"
-  | "ListHeaderComponent"
   | "style"
->;
+> & { readonly ListHeaderComponent?: ReactElement | null };
 
 // "Tasks" means personal tasks only; plain threads sit under Workspaces.
 const SECTION_LABELS = { projects: "Projects", tasks: "Workspaces" } as const;
@@ -78,41 +77,36 @@ const itemType = (item: HomeSectionItem) => item.type;
 const itemKey = (item: HomeSectionItem) => item.key;
 
 /** Screen-edge padding of the iPhone rows; titles start at GROUPED_CHILD_INSET. */
-const GROUPED_INSET = 20;
-const CHILD_INSET_STYLE = { paddingLeft: GROUPED_CHILD_INSET } as const;
-const SEPARATOR_STYLE = {
-  marginLeft: GROUPED_CHILD_INSET,
-  marginRight: GROUPED_INSET,
-} as const;
+const GROUPED_INSET = 14;
+const SEPARATOR_STYLE = { marginLeft: 56 } as const;
 
-/**
- * Section headers, shelf labels, and a section's closing action sit between rows;
- * every other row draws a hairline under it.
- */
-function drawsSeparator(item: HomeSectionItem) {
+function isCardRow(item: HomeSectionItem | undefined) {
   return (
+    item !== undefined &&
     item.type !== "section" &&
-    item.type !== "section-action" &&
     item.type !== "v2-snoozed-shelf" &&
-    item.type !== "v2-settled-shelf" &&
-    item.type !== "v2-show-more"
+    item.type !== "v2-settled-shelf"
   );
 }
 
 /** A section's closing action: an icon in the icon column and a muted label. */
 function SectionActionRow(props: {
   readonly icon: "plus" | "folder.badge.plus";
+  readonly child?: boolean;
   readonly label: string;
   readonly onPress: () => void;
 }) {
   return (
     <Pressable
       accessibilityRole="button"
-      className="min-h-[54px] flex-row items-center gap-3 py-2"
+      className={cn(
+        "flex-row items-center py-2",
+        props.child ? "min-h-11 gap-2" : "min-h-[52px] gap-3",
+      )}
       onPress={props.onPress}
       style={({ pressed }) => ({ opacity: pressed ? 0.5 : 1, paddingHorizontal: GROUPED_INSET })}
     >
-      <View className="size-5 items-center justify-center">
+      <View className={props.child ? "w-4 items-center" : "w-[30px] items-center"}>
         <SymbolView
           name={props.icon}
           size={props.icon === "plus" ? 18 : 20}
@@ -120,7 +114,10 @@ function SectionActionRow(props: {
           type="monochrome"
         />
       </View>
-      <Text className="flex-1 text-[17px] text-foreground-muted" numberOfLines={1}>
+      <Text
+        className={cn("flex-1 text-foreground-muted", props.child ? "text-[15px]" : "text-base")}
+        numberOfLines={1}
+      >
         {props.label}
       </Text>
     </Pressable>
@@ -242,7 +239,7 @@ function EmptySectionRow(props: {
         className="min-h-[54px] justify-center py-2"
         style={{ paddingLeft: GROUPED_CHILD_INSET, paddingRight: GROUPED_INSET }}
       >
-        <Text className="text-[17px] text-foreground-muted">{props.label}</Text>
+        <Text className="text-base text-foreground-muted">{props.label}</Text>
       </View>
     );
   }
@@ -623,6 +620,15 @@ export function HomeSectionList(
               onMenuAction={handleProjectMenuAction}
             />
           );
+        case "new-agent":
+          return (
+            <SectionActionRow
+              child
+              icon="plus"
+              label="New thread"
+              onPress={() => onNewAgent(item.project)}
+            />
+          );
         case "agent":
           return (
             <AgentIndent grouped={grouped}>
@@ -742,7 +748,7 @@ export function HomeSectionList(
           );
         case "section-action":
           return item.action === "new-project" ? (
-            <SectionActionRow icon="plus" label="New Project" onPress={openNewProjectHere} />
+            <SectionActionRow icon="plus" label="New project" onPress={openNewProjectHere} />
           ) : (
             <SectionActionRow icon="folder.badge.plus" label="Add Repo" onPress={onAddWorkspace} />
           );
@@ -759,6 +765,7 @@ export function HomeSectionList(
       handleOpenCoordinator,
       handleProjectMenuAction,
       onAddWorkspace,
+      onNewAgent,
       onNewThreadInProject,
       openConvertToProject,
       openNewProjectHere,
@@ -776,25 +783,28 @@ export function HomeSectionList(
       threadMovePlanners,
     ],
   );
-  // The row just above a section's closing action runs straight into it, with no hairline.
-  const rowsBeforeAction = useMemo(() => {
-    const keys = new Set<string>();
-    listItems.forEach((item, index) => {
-      if (item.type === "section-action" && index > 0) keys.add(listItems[index - 1]!.key);
-    });
-    return keys;
-  }, [listItems]);
   const renderItem = useCallback(
-    ({ item }: { readonly item: HomeSectionItem }) =>
-      grouped && drawsSeparator(item) && !rowsBeforeAction.has(item.key) ? (
-        <View>
+    ({ item, index }: { readonly item: HomeSectionItem; readonly index: number }) => {
+      if (!grouped || !isCardRow(item)) return renderRow(item);
+      const first = !isCardRow(listItems[index - 1]);
+      const next = listItems[index + 1];
+      const last = !isCardRow(next);
+      return (
+        <View
+          className={cn(
+            "mx-4 overflow-hidden border-x border-border bg-card",
+            first && "rounded-t-2xl border-t",
+            last && "rounded-b-2xl border-b",
+          )}
+        >
           {renderRow(item)}
-          <View className="h-px bg-border" style={SEPARATOR_STYLE} />
+          {(next?.type === "project" || next?.type === "folder") && (
+            <View className="h-px bg-border" style={SEPARATOR_STYLE} />
+          )}
         </View>
-      ) : (
-        renderRow(item)
-      ),
-    [grouped, renderRow, rowsBeforeAction],
+      );
+    },
+    [grouped, listItems, renderRow],
   );
 
   // Everything rows read besides their item. A changed identity re-renders
@@ -802,8 +812,8 @@ export function HomeSectionList(
   const extraData = useMemo(
     () => ({
       capabilities,
+      listItems,
       pendingOrder,
-      rowsBeforeAction,
       queuedThreadKeys,
       savedConnectionsById: props.savedConnectionsById,
       searchQuery,
@@ -818,7 +828,7 @@ export function HomeSectionList(
     }),
     [
       capabilities,
-      rowsBeforeAction,
+      listItems,
       nowMinute,
       pendingOrder,
       props.savedConnectionsById,
@@ -868,8 +878,22 @@ export function HomeSectionList(
       style={listRevealed ? props.style : [props.style, HIDDEN_UNTIL_LOADED]}
       ListHeaderComponent={
         <>
-          {props.ListHeaderComponent}
-          {searching ? null : <PlanTasksEntryRow pane={rowPane} />}
+          {grouped && !searching ? (
+            <>
+              <Text
+                accessibilityRole="header"
+                className="px-5 pt-1 pb-3 text-3xl font-semibold tracking-[-0.6px]"
+              >
+                Home
+              </Text>
+              <PlanTasksEntryRow pane={rowPane} leadingRow={props.ListHeaderComponent ?? null} />
+            </>
+          ) : (
+            <>
+              {props.ListHeaderComponent}
+              {searching ? null : <PlanTasksEntryRow pane={rowPane} />}
+            </>
+          )}
         </>
       }
       ListEmptyComponent={props.ListEmptyComponent}

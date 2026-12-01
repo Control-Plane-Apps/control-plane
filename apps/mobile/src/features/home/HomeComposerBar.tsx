@@ -5,6 +5,7 @@ import {
   Alert,
   Keyboard,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   TextInput,
@@ -217,6 +218,9 @@ function HomeComposerBarInner(props: { readonly lockedProject: EnvironmentProjec
   const restBottom = Math.max(insets.bottom, 10);
   const stickyStyle = useAnimatedStyle(() => {
     const openHeight = Math.max(0, -keyboardTranslate.value);
+    if (Platform.OS === "ios") {
+      return { marginBottom: Math.max(restBottom, openHeight) };
+    }
     const lift = Math.max(0, openHeight - restBottom);
     return { transform: [{ translateY: -lift }] };
   }, [restBottom]);
@@ -448,12 +452,9 @@ function HomeComposerBarInner(props: { readonly lockedProject: EnvironmentProjec
       <Animated.View
         pointerEvents="box-none"
         style={[
-          {
-            position: "absolute",
-            bottom: restBottom,
-            left: 0,
-            right: 0,
-          },
+          Platform.OS === "ios"
+            ? { flexShrink: 0 }
+            : { position: "absolute", bottom: restBottom, left: 0, right: 0 },
           stickyStyle,
         ]}
       >

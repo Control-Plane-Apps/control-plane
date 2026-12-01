@@ -62,10 +62,6 @@ interface HomeScreenProps {
   readonly onAddWorkspace: () => void;
 }
 
-/* ─── Layout constants ───────────────────────────────────────────────── */
-
-const PRE_LIQUID_GLASS_BOTTOM_TOOLBAR_HEIGHT = 44;
-
 /**
  * The full-page state shown until a shell snapshot arrives. Once one does,
  * the sections render, and an empty environment shows their in-list rows.
@@ -130,10 +126,6 @@ function HomeTopContentSpacer() {
 
 export function HomeScreen(props: HomeScreenProps) {
   const insets = useSafeAreaInsets();
-  const iosBottomToolbarClearance =
-    Platform.OS === "ios" && !NATIVE_LIQUID_GLASS_SUPPORTED
-      ? PRE_LIQUID_GLASS_BOTTOM_TOOLBAR_HEIGHT
-      : 0;
   const searchEnvironmentIds = useMemo(
     () =>
       props.selectedEnvironmentId === null
@@ -243,7 +235,10 @@ export function HomeScreen(props: HomeScreenProps) {
             Platform.OS === "android" && "overflow-hidden rounded-t-[28px]",
           )}
           style={{
-            paddingBottom: Math.max(insets.bottom, 24) + (showComposer ? 88 : 0),
+            paddingBottom:
+              Platform.OS === "ios" && showComposer
+                ? 12
+                : Math.max(insets.bottom, 24) + (showComposer ? 88 : 0),
             paddingTop: NATIVE_LIQUID_GLASS_SUPPORTED ? insets.top + 72 : 0,
           }}
         >
@@ -356,13 +351,16 @@ export function HomeScreen(props: HomeScreenProps) {
           contentContainerStyle={{
             flexGrow: items.length === 0 ? 1 : undefined,
             justifyContent: items.length === 0 ? "center" : undefined,
+            // The iPhone composer occupies its own layout space above the safe area.
             paddingBottom:
-              items.length === 0
+              Platform.OS === "ios"
                 ? showComposer
-                  ? 88
+                  ? 12
                   : Math.max(insets.bottom, 24)
-                : Platform.OS === "ios"
-                  ? Math.max(insets.bottom, 24) + 96 + iosBottomToolbarClearance
+                : items.length === 0
+                  ? showComposer
+                    ? 88
+                    : Math.max(insets.bottom, 24)
                   : Math.max(insets.bottom, 16) + (Platform.OS === "android" ? 148 : 88),
           }}
         />

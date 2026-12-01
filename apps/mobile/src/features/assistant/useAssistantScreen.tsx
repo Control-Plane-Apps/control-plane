@@ -14,14 +14,14 @@ import type { AndroidHeaderAction } from "../../components/AndroidScreenHeader";
 import { useEnvironmentServerConfig, useProjects } from "../../state/entities";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
-import { AssistantAskCards, AssistantOverview, NeedsYouPill } from "./AssistantScreenParts";
+import { AssistantAskCards, AssistantOverview } from "./AssistantScreenParts";
 import {
   anchorAskCards,
   withoutAskActivities,
   latestAssistantBrief,
   withoutAnsweredMessages,
 } from "./assistantScreen.logic";
-import { useNeedsYouActions, useSentNeedsYouKeys } from "./useNeedsYouActions";
+import { useNeedsYouActions } from "./useNeedsYouActions";
 
 // Fork-owned. Turns the thread screen into the iPhone Assistant when the open
 // thread is the cross-Project Assistant's coordinator: its compact header,
@@ -32,7 +32,6 @@ export interface AssistantScreen<E> {
   readonly feed: ReadonlyArray<E>;
   readonly listHeader: ReactNode;
   readonly renderEntryAccessory: (entry: { readonly id: string }) => ReactNode;
-  readonly composerAccessory: ReactNode;
   readonly composerPlaceholder: string;
   readonly iosRightItems: ReadonlyArray<NativeStackHeaderItem>;
   readonly androidActions: ReadonlyArray<AndroidHeaderAction>;
@@ -60,7 +59,6 @@ export function useAssistantScreen<
   const projects = useProjects();
   const serverConfig = useEnvironmentServerConfig(active ? project.environmentId : null);
   const actions = useNeedsYouActions();
-  const sentKeys = useSentNeedsYouKeys();
   const reach = serverConfig?.settings.assistant?.projects ?? null;
   const environmentId = project?.environmentId ?? null;
 
@@ -135,6 +133,18 @@ export function useAssistantScreen<
 
   const header = useMemo(() => {
     const iosRightItems: NativeStackHeaderItem[] = [
+      ...(needsYou.length > 0
+        ? [
+            withNativeGlassHeaderItem({
+              type: "button",
+              label: "",
+              accessibilityLabel: `Needs you, ${needsYou.length} questions`,
+              icon: { type: "sfSymbol" as const, name: "tray" as const },
+              identifier: "assistant-needs-you",
+              onPress: seeAllNeedsYou,
+            }),
+          ]
+        : []),
       ...(canSchedule
         ? [
             withNativeGlassHeaderItem({
@@ -157,39 +167,45 @@ export function useAssistantScreen<
       }),
     ];
     const androidActions: AndroidHeaderAction[] = [
+      ...(needsYou.length > 0
+        ? [
+            {
+              accessibilityLabel: "Needs you",
+              icon: "bell.badge" as const,
+              onPress: seeAllNeedsYou,
+            },
+          ]
+        : []),
       ...(canSchedule
         ? [{ accessibilityLabel: "Schedules", icon: "clock" as const, onPress: openSchedules }]
         : []),
       { accessibilityLabel: "Assistant settings", icon: "gearshape", onPress: openSettings },
     ];
     return { iosRightItems, androidActions };
-  }, [canSchedule, openSchedules, openSettings]);
+  }, [canSchedule, needsYou.length, openSchedules, openSettings, seeAllNeedsYou]);
 
+  const hasConversation = feed.some(
+    (entry) => entry.type === "message" && entry.message?.role === "assistant",
+  );
   const listHeader = useMemo(
-    () => (
-      <AssistantOverview
-        brief={brief}
-        needsYou={needsYou}
-        sentKeys={sentKeys}
-        workingOn={workingOn}
-        actions={actions}
-        onSeeAllNeedsYou={seeAllNeedsYou}
-      />
-    ),
-    [actions, brief, needsYou, seeAllNeedsYou, sentKeys, workingOn],
+    () =>
+      hasConversation && workingOn.length === 0 ? null : (
+        <AssistantOverview
+          brief={hasConversation ? null : brief}
+          needsYou={hasConversation ? [] : needsYou}
+          workingOn={workingOn}
+          actions={actions}
+          onSeeAllNeedsYou={seeAllNeedsYou}
+        />
+      ),
+    [actions, brief, hasConversation, needsYou, seeAllNeedsYou, workingOn],
   );
-  const composerAccessory = useMemo(
-    () => (needsYou.length > 0 ? <NeedsYouPill items={needsYou} onPress={seeAllNeedsYou} /> : null),
-    [needsYou, seeAllNeedsYou],
-  );
-
   if (!active) return null;
   return {
     feed,
     listHeader,
     renderEntryAccessory,
-    composerAccessory,
-    composerPlaceholder: "Ask your assistant",
+    composerPlaceholder: "Ask anything",
     iosRightItems: header.iosRightItems,
     androidActions: header.androidActions,
   };

@@ -29,6 +29,7 @@ export function ComposerInlineControl(props: {
   readonly accessibilityLabel?: string;
   readonly disabled?: boolean;
   readonly emphasized?: boolean;
+  readonly chip?: boolean;
   readonly icon?: ComponentProps<typeof SymbolView>["name"];
   readonly iconNode?: ReactNode;
   readonly label: string;
@@ -47,7 +48,11 @@ export function ComposerInlineControl(props: {
       accessibilityState={
         props.static ? undefined : { disabled: props.disabled, selected: props.selected }
       }
-      className="h-11 flex-row items-center gap-2 rounded-xl px-2 active:bg-subtle"
+      className={cn(
+        "flex-row items-center gap-2 rounded-xl px-2 active:bg-subtle",
+        props.chip ? "h-[30px] bg-subtle px-2.5" : "h-11",
+      )}
+      hitSlop={props.chip ? { top: 7, bottom: 7 } : undefined}
       disabled={props.disabled || props.static}
       onPress={props.onPress}
       style={{ maxWidth: props.maxWidth ?? 190, opacity: props.disabled ? 0.45 : 1 }}
