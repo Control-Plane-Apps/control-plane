@@ -9,6 +9,7 @@ import { taskCounts } from "@t3tools/client-runtime/state/projects";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   ASSISTANT_BRIEF_SCHEDULE_ID,
+  isStatusNeedingUser,
   type EnvironmentId,
   type OrchestrationMessage,
   type OrchestrationThreadActivity,
@@ -19,6 +20,8 @@ import { describeCadence } from "@t3tools/shared/schedules";
 import { useNavigate } from "@tanstack/react-router";
 import { type ReactNode, useCallback, useMemo } from "react";
 
+import { useRightPanelStore } from "~/rightPanelStore";
+import { useAssistantOverviewStore } from "./assistantOverviewStore";
 import { useProjects, useThreadShellsForProjectRefs } from "~/state/entities";
 import { useTaskToday, useTasks } from "~/state/tasks";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -120,7 +123,6 @@ export function useAssistantChatChrome(input: {
     () => projects.filter((candidate) => candidate.environmentId === environmentId),
     [environmentId, projects],
   );
-  const needsYouCount = needsYou.length;
 
   const goToThread = useCallback(
     (env: EnvironmentId, target: ThreadId) =>
@@ -180,6 +182,33 @@ export function useAssistantChatChrome(input: {
   const openTasks = () => void navigate({ to: "/tasks/$view", params: { view: "today" } });
   const openSettings = () => void navigate({ to: "/settings/assistant" });
 
+  const boardProjects = environmentProjects.filter(
+    (candidate) =>
+      candidate.assistant != null &&
+      candidate.assistant.archivedAt == null &&
+      !isGlobalAssistant(candidate) &&
+      (reach === null || reach.includes(candidate.id)),
+  );
+  const ref = scopeThreadRef(environmentId, threadId);
+  const homeItems = boardProjects.flatMap((candidate) =>
+    (candidate.assistant?.statuses ?? [])
+      .filter((status) => status.decision === undefined && isStatusNeedingUser(status))
+      .map((status) => ({
+        key: `${candidate.id}:${status.id}`,
+        projectTitle: candidate.title,
+        projectId: candidate.id,
+        mark: candidate.mark,
+        title: status.title,
+        summary: status.summary,
+        onOpen: () => {
+          useAssistantOverviewStore
+            .getState()
+            .setStatusProjectKey(`${environmentId}:${candidate.id}`);
+          useRightPanelStore.getState().open(ref, "status");
+        },
+      })),
+  );
+
   return {
     header: (
       <AssistantHeader
@@ -202,24 +231,25 @@ export function useAssistantChatChrome(input: {
         tasksToday={tasksReach === "off" ? null : { count: tasksTodayCount, onOpen: openTasks }}
       />
     ),
-    statusBoard: (
-      <AssistantStatusBoard
-        projects={environmentProjects.filter(
-          (candidate) =>
-            candidate.assistant != null &&
-            candidate.assistant.archivedAt == null &&
-            !isGlobalAssistant(candidate) &&
-            (reach === null || reach.includes(candidate.id)),
-        )}
-      />
-    ),
+    statusBoard: <AssistantStatusBoard projects={boardProjects} />,
     emptyTimeline: (
       <AssistantTodayEmpty
         kind={threadId === coordinatorId ? "today" : "channel"}
         channelLabel={channelLabelFor(channelThreads, threadId)}
         briefTime={briefSchedule ? (assistantSettings?.briefTime ?? "07:00") : null}
         briefDays={assistantSettings?.briefDays ?? "weekdays"}
-        needsYouCount={needsYouCount}
+        items={homeItems}
+        questions={needsYou.length}
+        loading={needsYouState.loading}
+        incomplete={
+          needsYouState.failed ||
+          needsYouState.machines.some(
+            (machine) =>
+              machine.state !== "online" &&
+              !needsYouState.liveEnvironmentIds.has(machine.environmentId),
+          )
+        }
+        onOpenQuestions={() => useRightPanelStore.getState().open(ref, "overview")}
         tasksTodayCount={tasksReach === "off" ? null : tasksTodayCount}
         now={new Date()}
         onOpenSettings={openSettings}

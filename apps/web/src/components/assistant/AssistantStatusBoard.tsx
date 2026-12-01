@@ -11,10 +11,12 @@ import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useMemo, useState } from "react";
 
 import { useServerConfigs, useThreadShell } from "~/state/entities";
+import { serverEnvironment } from "~/state/server";
+import { useAtomCommand } from "~/state/use-atom-command";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { ProjectStatusPanelContent } from "../status/ProjectStatusPanel";
-import { recommendationKey } from "../status/projectStatus.logic";
+import { DECLINE_RECOMMENDATION, recommendationKey } from "../status/projectStatus.logic";
 import { StatusRefreshButton } from "../status/StatusRefreshButton";
 import { useStatusRefresh } from "../status/useStatusRefresh";
 import { statusReplyTagFor, useStatusReplyStore } from "../status/statusReplyStore";
@@ -62,7 +64,10 @@ export function AssistantStatusBoard(props: {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col" data-testid="assistant-status-board">
+    <div
+      className="flex h-full min-h-0 flex-col bg-(--surface)"
+      data-testid="assistant-status-board"
+    >
       <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
         <Select
           value={projectKey(selected)}
@@ -83,9 +88,7 @@ export function AssistantStatusBoard(props: {
                   <ProjectFavicon project={option.project} className="size-3.5 shrink-0" />
                   {option.project.title}
                   {option.waiting > 0 ? (
-                    <span className="text-xs text-warning-foreground tabular-nums">
-                      {option.waiting}
-                    </span>
+                    <span className="text-xs text-(--you-text) tabular-nums">{option.waiting}</span>
                   ) : null}
                 </span>
               </SelectItem>
@@ -147,7 +150,8 @@ function CoordinatorBoard({ project }: { project: EnvironmentProject }) {
     [coordinatorId, project.environmentId],
   );
   const coordinator = useThreadShell(coordinatorRef);
-  // Recommendations sent from here this session; the row reads as pending
+  const replyToDecision = useAtomCommand(serverEnvironment.assistantNeedsYouReply);
+  // Answers sent from here this session; the row reads as pending
   // until the coordinator records the answer.
   const [sent, setSent] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -159,6 +163,32 @@ function CoordinatorBoard({ project }: { project: EnvironmentProject }) {
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(coordinatorRef),
     });
+  };
+
+  const decline = async (status: ProjectStatus) => {
+    const decision = status.decision;
+    if (!decision || decision.answeredAt !== undefined) return;
+    const key = recommendationKey(status, decision);
+    if (sent.has(key)) return;
+    setSent((current) => new Set(current).add(key));
+    const result = await replyToDecision({
+      environmentId: project.environmentId,
+      input: {
+        environmentId: project.environmentId,
+        projectId: project.id,
+        coordinatorThreadId: coordinatorId,
+        statusId: status.id,
+        openedAt: decision.openedAt,
+        text: DECLINE_RECOMMENDATION,
+      },
+    });
+    if (result._tag === "Failure") {
+      setSent((current) => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+    }
   };
 
   const goWithRecommendation = async (status: ProjectStatus) => {
@@ -204,6 +234,7 @@ function CoordinatorBoard({ project }: { project: EnvironmentProject }) {
       onReply={openCoordinator}
       onAskForUpdate={openCoordinator}
       onGoWithRecommendation={(status) => void goWithRecommendation(status)}
+      onDecline={(status) => void decline(status)}
       sentRecommendations={sent}
     />
   );

@@ -12,6 +12,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   canToggleAutoAccept,
   decisionKey,
+  declineReplyText,
   describeDecisionDeadline,
   describeLiveAgent,
   formatDeadlineShort,
@@ -285,6 +286,24 @@ describe("replies", () => {
       statusId: "payouts",
       revision,
     });
+  });
+
+  it("queues a decline as a versioned reply and disables both one-click answers", () => {
+    const prompt = declineReplyText(payouts, payouts.decision);
+    expect(parseStatusReply(prompt)).toEqual({
+      title: "Payouts",
+      statusId: "payouts",
+      revision: Date.parse(payouts.decision.openedAt),
+      body: "Decline this recommendation.",
+    });
+    expect(isRecommendationQueued([{ prompt }], payouts)).toBe(true);
+    expect(
+      isRecommendationPending({
+        status: payouts,
+        queue: [],
+        sentKeys: sentRecommendationKeys([{ role: "user", text: prompt }]),
+      }),
+    ).toBe(true);
   });
 
   it("reads Go with recommendation as pending while it is queued or sent but not yet answered", () => {

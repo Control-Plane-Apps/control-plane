@@ -31,6 +31,7 @@ import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { Button } from "../ui/button";
+import { statusTextClasses } from "../ui/status-pill";
 import { ScrollArea } from "../ui/scroll-area";
 import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
@@ -42,7 +43,6 @@ import {
   describeLiveAgent,
   formatDeadlineShort,
   formatStatusAge,
-  formatStatusAgeShort,
   isRecommendationPending,
   groupProjectStatuses,
   isStatusStale,
@@ -68,6 +68,7 @@ export interface ProjectStatusActions {
   readonly onAskForUpdate: (status: ProjectStatus) => void;
   /** Sends the recommendation through the composer's normal send path. */
   readonly onGoWithRecommendation: (status: ProjectStatus) => void;
+  readonly onDecline: (status: ProjectStatus) => void;
   /** "Go with recommendation" messages already in the thread, by question version. */
   readonly sentRecommendations: ReadonlySet<string>;
   /**
@@ -266,7 +267,7 @@ export function ProjectStatusPanelContent(
     });
 
   return (
-    <section aria-label="Status" className="flex h-full min-h-0 flex-col text-sm">
+    <section aria-label="Status" className="flex h-full min-h-0 flex-col bg-(--surface) text-sm">
       <ScrollArea className="min-h-0 flex-1">
         {groups.length === 0 ? (
           <div className="flex flex-col gap-1 px-3 py-4 text-muted-foreground">
@@ -286,24 +287,28 @@ export function ProjectStatusPanelContent(
             )}
           </div>
         ) : (
-          <div className="flex flex-col pb-3">
+          <div className="flex flex-col px-2 pb-3">
             {groups.map(({ group, statuses: members }, index) => (
               <section key={group} aria-labelledby={`${groupIdPrefix}-${group}`}>
                 {/* The refresh icon rides the first heading's line: no header row of its own. */}
-                <div className="flex items-end justify-between pe-1.5">
+                <div className="flex min-h-[46px] items-center justify-between gap-1.5 ps-2.5 pe-1 pt-4 pb-1.5">
                   <h3
                     id={`${groupIdPrefix}-${group}`}
-                    className={cn(
-                      "flex items-center gap-1.5 px-3 pt-3 pb-1.5 font-medium text-xs",
-                      group === "needs-you" ? "text-warning-foreground" : "text-muted-foreground",
-                    )}
+                    className="flex items-center gap-1.5 text-(length:--fs-secondary) font-semibold leading-(--lh-secondary) text-(--text)"
                   >
                     {STATUS_GROUP_LABEL[group]}
-                    <span className="font-normal tabular-nums opacity-80">{members.length}</span>
+                    <span
+                      className={cn(
+                        "font-medium tabular-nums",
+                        group === "needs-you" ? "text-(--you-text)" : "text-(--text-3)",
+                      )}
+                    >
+                      {members.length}
+                    </span>
                   </h3>
                   {index === 0 ? refreshButton : null}
                 </div>
-                <ul className="mx-3 flex flex-col overflow-hidden rounded-xl border border-border bg-card">
+                <ul className="flex flex-col gap-px">
                   {members.map((status) => (
                     <StatusRow
                       key={status.id}
@@ -345,13 +350,6 @@ export function ProjectStatusPanelContent(
   );
 }
 
-const GROUP_DOT: Record<StatusGroup, string> = {
-  "needs-you": "bg-warning",
-  "in-progress": "bg-info",
-  queued: "bg-muted-foreground/40",
-  done: "bg-success",
-};
-
 function StatusRow(props: {
   readonly status: ProjectStatus;
   readonly group: StatusGroup;
@@ -388,26 +386,34 @@ function StatusRow(props: {
   const answered = placement === "answered" ? decision : undefined;
   const headerReply = placement === "header";
   return (
-    <li className="border-border/60 border-t first:border-t-0">
+    <li
+      className={cn(
+        "group/row rounded-(--r-row)",
+        asking && "my-0.5 rounded-(--r-panel) border border-(--border) bg-(--surface-2) p-3",
+      )}
+    >
       <div className="flex min-w-0 items-start">
         <button
           type="button"
           aria-expanded={expanded}
           aria-controls={expanded ? detailsId : undefined}
-          className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 px-3 py-2.5 text-start hover:bg-accent/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+          className={cn(
+            "flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 rounded-(--r-row) text-start hover:bg-(--hover) focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+            asking ? "p-0" : group === "needs-you" ? "px-2.5 py-(--status-pad)" : "px-2.5 py-1.5",
+          )}
           onClick={props.onToggle}
         >
           <span className="flex w-full min-w-0 items-center gap-2">
             <span
-              aria-hidden
               className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                stall !== null ? "bg-destructive" : GROUP_DOT[group],
-              )}
-            />
-            <span
-              className={cn(
-                "min-w-0 flex-1 font-medium text-sm",
+                "min-w-0 flex-1 text-(length:--fs-status) leading-5",
+                asking
+                  ? "font-semibold"
+                  : group === "needs-you"
+                    ? "font-medium"
+                    : group === "in-progress"
+                      ? statusTextClasses.Working
+                      : statusTextClasses.Queued,
                 expanded ? "break-words" : "truncate",
               )}
             >
@@ -418,33 +424,25 @@ function StatusRow(props: {
                 Stalled
               </span>
             ) : null}
-            {/* Freshness, subtle; a row not touched for a day reads as stale. */}
-            <span
-              className={cn(
-                "shrink-0 text-xs tabular-nums",
-                stale ? "font-medium text-warning-foreground" : "text-muted-foreground/70",
-              )}
-            >
-              <span className="sr-only">{stale ? "Stale, updated " : "Updated "}</span>
-              {formatStatusAgeShort(status.updatedAt, now)}
-            </span>
+            {stale ? <span className="text-xs text-(--text-3)">Stale</span> : null}
             <ChevronRightIcon
               aria-hidden
               className={cn(
-                "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150",
-                expanded && "rotate-90",
+                "hidden size-3.5 shrink-0 text-(--text-3) transition-transform group-hover/row:block group-focus-within/row:block [@media(hover:none)]:block",
+                expanded && "block rotate-90",
               )}
             />
           </span>
-          <span
-            className={cn(
-              "block w-full ps-3.5 pe-5.5 text-[13px] text-muted-foreground",
-              // Collapsed rows truncate visually; the full line shows once expanded.
-              expanded ? "break-words" : "truncate",
-            )}
-          >
-            {status.summary}
-          </span>
+          {expanded || (!asking && group === "needs-you") ? (
+            <span
+              className={cn(
+                "block w-full text-(length:--fs-secondary) leading-(--lh-secondary) text-(--text-3)",
+                expanded ? "break-words" : "truncate",
+              )}
+            >
+              {status.summary}
+            </span>
+          ) : null}
           {stall !== null ? (
             <span className="block w-full truncate ps-3.5 pe-5.5 text-destructive-foreground text-xs">
               {stall.reason}. The coordinator was asked to update it.
@@ -452,7 +450,7 @@ function StatusRow(props: {
           ) : null}
         </button>
         {headerReply || group === "done" ? (
-          <div className="me-1.5 mt-1.5 flex shrink-0 items-center gap-0.5">
+          <div className="mt-1 flex w-0 shrink-0 items-center gap-0.5 overflow-hidden group-hover/row:me-1 group-hover/row:w-auto group-focus-within/row:me-1 group-focus-within/row:w-auto [@media(hover:none)]:me-1 [@media(hover:none)]:w-auto">
             {headerReply ? (
               <Button
                 type="button"
@@ -487,7 +485,7 @@ function StatusRow(props: {
       {props.linkedTasks.length > 0 ? (
         <ul
           aria-label={`Tasks linked to ${status.title}`}
-          className="flex flex-col gap-0.5 ps-6.5 pe-3 pb-2 -mt-1"
+          className="flex flex-col gap-0.5 px-2.5 pb-2"
         >
           {props.linkedTasks.map((task) => (
             <li
@@ -515,7 +513,10 @@ function StatusRow(props: {
       {expanded ? (
         <div
           id={detailsId}
-          className="flex flex-col gap-1.5 ps-6.5 pe-3 pb-3 text-[13px] text-muted-foreground"
+          className={cn(
+            "flex flex-col gap-1.5 text-(length:--fs-secondary) leading-(--lh-secondary) text-(--text-2)",
+            asking ? "pt-2" : "px-2.5 pb-3",
+          )}
         >
           {status.detail !== undefined ? <p>{status.detail}</p> : null}
           {decision?.why !== undefined ? <p>Why: {decision.why}</p> : null}
@@ -600,10 +601,10 @@ function StatusRow(props: {
         </div>
       ) : null}
       {asking ? (
-        <div className="flex flex-col gap-2 ps-6.5 pe-3 pb-3">
+        <div className="flex flex-col gap-2.5 pt-2.5">
           <p
             className={cn(
-              "text-foreground text-sm",
+              "text-(length:--fs-status) leading-5 text-(--text-2)",
               // Older, longer questions clamp until the row is expanded.
               !expanded && decision.question.length > PROJECT_STATUS_QUESTION_MAX && "line-clamp-2",
             )}
@@ -615,25 +616,38 @@ function StatusRow(props: {
             <Button
               type="button"
               size="xs"
-              className="max-w-full"
+              className="h-7 max-w-full px-3 text-(length:--fs-secondary)"
               disabled={props.sending}
               aria-label={`${recommendationButtonLabel(decision)}, the recommended answer to ${status.title}`}
               onClick={() => actions.onGoWithRecommendation(status)}
             >
               <span className="truncate">
-                {props.sending ? "Sending..." : recommendationButtonLabel(decision)}
+                {props.sending
+                  ? "Sending..."
+                  : (decision.answer ?? recommendationButtonLabel(decision))}
               </span>
             </Button>
             <Button
               type="button"
               size="xs"
               variant="outline"
+              className="h-7 px-3 text-(length:--fs-secondary)"
+              disabled={props.sending}
+              aria-label={`Decline the recommended answer to ${status.title}`}
+              onClick={() => actions.onDecline(status)}
+            >
+              Decline
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              className="h-7 px-3 text-(length:--fs-secondary) text-(--text-2)"
               aria-label={`Reply to ${status.title}`}
               onClick={() => actions.onReply(status)}
             >
               Reply
             </Button>
-            <span className="text-muted-foreground text-xs">Recommended · not answered yet</span>
           </div>
         </div>
       ) : answered !== undefined ? (
@@ -647,7 +661,8 @@ function StatusRow(props: {
             <Button
               type="button"
               size="xs"
-              variant="outline"
+              variant="ghost"
+              className="h-7 px-3 text-(length:--fs-secondary) text-(--text-2)"
               aria-label={`Reply to ${status.title}`}
               onClick={() => actions.onReply(status)}
             >

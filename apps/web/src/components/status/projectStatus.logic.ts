@@ -6,6 +6,7 @@ import {
   parseStatusReply,
   recommendedAnswerLabel,
   sortProjectStatuses,
+  statusReplyText,
   statusStallOf,
   visibleProjectStatuses,
   type StatusAgentShell,
@@ -293,6 +294,18 @@ export function describeLiveAgent(
 
 export const ASK_FOR_UPDATE_PROMPT = "Any update?";
 
+export const DECLINE_RECOMMENDATION = "Decline this recommendation.";
+
+export function declineReplyText(
+  status: Pick<ProjectStatus, "id" | "title">,
+  decision: Pick<ProjectStatusDecision, "openedAt">,
+): string {
+  return statusReplyText(status.title, DECLINE_RECOMMENDATION, {
+    statusId: status.id,
+    openedAt: decision.openedAt,
+  });
+}
+
 // Shared with the server, which sends the same answer from an iPhone notification.
 export { recommendationReplyText } from "@t3tools/contracts";
 
@@ -304,21 +317,22 @@ export function recommendationKey(
   return `${status.id}@${Date.parse(decision.openedAt)}`;
 }
 
-/** The key of a "Go with recommendation" message, or null for any other text. */
+/** The key of a one-click decision answer, or null for any other text. */
 export function recommendationKeyOfText(text: string): string | null {
   const reply = parseStatusReply(text);
   if (
     reply === null ||
     reply.statusId === undefined ||
     reply.revision === undefined ||
-    !reply.body.startsWith(STATUS_RECOMMENDATION_BODY_PREFIX)
+    (!reply.body.startsWith(STATUS_RECOMMENDATION_BODY_PREFIX) &&
+      reply.body !== DECLINE_RECOMMENDATION)
   ) {
     return null;
   }
   return `${reply.statusId}@${reply.revision}`;
 }
 
-/** Keys of the "Go with recommendation" messages among a thread's user messages. */
+/** Keys of the one-click decision answers among a thread's user messages. */
 export function sentRecommendationKeys(
   messages: ReadonlyArray<{ readonly role: string; readonly text: string }>,
 ): ReadonlySet<string> {
