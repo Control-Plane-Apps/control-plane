@@ -52,6 +52,7 @@ import {
 import {
   resolveWorkEntryToolPresentation,
   type ToolGroupSummaryKind,
+  toolGroupAction,
   workEntryViewedImagePath,
 } from "@t3tools/client-runtime/work-log/presentation";
 import { resolveWorkGroupScrollAnchor } from "@t3tools/client-runtime/work-log/scroll-anchor";
@@ -782,8 +783,28 @@ const ThreadWorkLogRow = memo(function ThreadWorkLogRow(
   const answerPreview = row.workEntry.questionAnswer
     ? getQuestionAnswerPreview(row.workEntry.questionAnswer)
     : null;
-  const accessiblePreview = [previewText, answerPreview].filter(Boolean).join(": ");
-  const displayText = workEntryRowLabel(row.workEntry, expanded);
+  const action = toolGroupAction(row.workEntry);
+  const workLabel = toolPresentation
+    ? null
+    : action === "command" && row.workEntry.command
+      ? row.live
+        ? "Running"
+        : "Ran"
+      : action === "edit"
+        ? row.live
+          ? "Editing"
+          : "Edited"
+        : action === "read"
+          ? row.live
+            ? "Reading"
+            : "Read"
+          : null;
+  const files = row.workEntry.changedFiles;
+  const displayText =
+    action === "edit" && files?.length
+      ? files.join(", ")
+      : workEntryRowLabel(row.workEntry, expanded);
+  const accessiblePreview = [workLabel, previewText, answerPreview].filter(Boolean).join(": ");
   const iconIsDestructive = row.icon === "alert" || row.icon === "warning";
   const failed = row.status === "failure";
   const toolIcon = row.workEntry.toolIcon ?? row.workEntry.toolSource?.icon;
@@ -820,45 +841,54 @@ const ThreadWorkLogRow = memo(function ThreadWorkLogRow(
         onLongPress={() => props.onCopyRow(row.id, row.getCopyText())}
         className="rounded-md px-0.5 py-0 active:bg-subtle"
       >
-        <View className="min-h-8 flex-row items-center gap-1.5">
+        <View className="min-h-8 flex-row items-center gap-2.5">
+          {workLabel ? (
+            <Text className="w-[58px] shrink-0 text-[13.5px] leading-[21px] text-foreground-muted">
+              {workLabel}
+            </Text>
+          ) : null}
           {row.live && !expanded ? (
             <ShimmeringWorkContent
               environmentId={props.environmentId}
               icon={icon}
               iconSubtleColor={props.iconSubtleColor}
               label={displayText}
-              showIcon
+              showIcon={workLabel === null}
+              {...(workLabel ? { textClassName: "font-mono text-[12.5px]" } : {})}
               themeAppearance={props.themeAppearance}
               toolIcon={toolIcon}
             />
           ) : (
             <>
-              <View className="h-6 w-6 shrink-0 items-center justify-center">
-                {toolIcon ? (
-                  <ToolActivityIconView
-                    environmentId={props.environmentId}
-                    icon={toolIcon}
-                    fallback={icon}
-                    fallbackColor={props.iconSubtleColor}
-                    themeAppearance={props.themeAppearance}
-                  />
-                ) : (
-                  <WorkLogIcon
-                    icon={icon}
-                    color={props.iconSubtleColor}
-                    colorClassName={
-                      iconIsDestructive
-                        ? "accent-adaptive-rose-600-400"
-                        : failed
-                          ? "accent-danger-foreground/40"
-                          : undefined
-                    }
-                  />
-                )}
-              </View>
+              {workLabel === null ? (
+                <View className="h-6 w-6 shrink-0 items-center justify-center">
+                  {toolIcon ? (
+                    <ToolActivityIconView
+                      environmentId={props.environmentId}
+                      icon={toolIcon}
+                      fallback={icon}
+                      fallbackColor={props.iconSubtleColor}
+                      themeAppearance={props.themeAppearance}
+                    />
+                  ) : (
+                    <WorkLogIcon
+                      icon={icon}
+                      color={props.iconSubtleColor}
+                      colorClassName={
+                        iconIsDestructive
+                          ? "accent-adaptive-rose-600-400"
+                          : failed
+                            ? "accent-danger-foreground/40"
+                            : undefined
+                      }
+                    />
+                  )}
+                </View>
+              ) : null}
               <Text
                 className={cn(
-                  "min-w-0 flex-1 text-sm text-foreground-muted",
+                  "min-w-0 flex-1 text-sm text-foreground-secondary",
+                  workLabel && "font-mono text-[12.5px] leading-[21px]",
                   iconIsDestructive && "font-t3-medium text-adaptive-rose-600-400",
                 )}
                 numberOfLines={expanded ? undefined : 1}

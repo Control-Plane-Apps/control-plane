@@ -91,12 +91,12 @@ const LEGACY_MENU_ACTIONS: MenuAction[] = [
 /** Rounded-row radius shared with the v1 sidebar rows. */
 const SIDEBAR_V2_ROW_RADIUS = 12;
 
-/** Child rows of the iPhone Home start under their parent row's title: 20pt edge, 20pt icon, 12pt gap. */
-export const GROUPED_CHILD_INSET = 52;
+/** Inside an iPhone Home card, child titles align with the Project mark. */
+export const GROUPED_CHILD_INSET = 14;
 /** A grouped row swipes inside its inset, so the title column stays put. */
 const GROUPED_SWIPE_CONTAINER_STYLE = { marginLeft: GROUPED_CHILD_INSET } as const;
-/** Screen width outside a grouped row's swipe area: the inset. */
-const GROUPED_SWIPE_OUTSET = GROUPED_CHILD_INSET;
+/** Two 16pt card margins and the row inset. */
+const GROUPED_SWIPE_OUTSET = 32 + GROUPED_CHILD_INSET;
 
 function ThreadListV2Section(props: {
   readonly label: string;
@@ -316,7 +316,7 @@ export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props
           accessibilityLabel={pendingTask.title}
           accessibilityRole="button"
           key={pendingTask.key}
-          className={sidebarPane ? "bg-drawer" : "bg-screen"}
+          className={sidebarPane ? "bg-drawer" : props.grouped ? "bg-card" : "bg-screen"}
           onPress={() => onSelectPendingTask(pendingTask)}
           style={
             sidebarPane
@@ -908,7 +908,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const groupedRow = (close: () => void) => (
     <RowPressable
       key={`${thread.environmentId}:${thread.id}`}
-      className="bg-screen"
+      className="bg-card"
       accessibilityHint={swipeAccessibilityHint}
       accessibilityLabel={accessibilityLabel}
       accessibilityRole="button"
@@ -917,19 +917,14 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         onSelectThread(thread);
       }}
     >
-      {/* The swipeable carries the 48pt inset, so the row slides inside it. */}
+      {/* The swipeable carries the card inset. */}
       <View className="min-h-[44px] flex-row items-center gap-2.5 py-2 pr-5">
-        <ThreadStatusDot color={statusDot.color} grouped />
         <View className="min-w-0 flex-1">
           <View className="flex-row items-center gap-1.5">
             <Text
               className={cn(
-                "flex-shrink text-base",
-                agent === undefined
-                  ? "text-foreground-muted"
-                  : standing
-                    ? "font-t3-medium text-foreground"
-                    : "text-foreground",
+                "flex-shrink text-[15px]",
+                statusDot.unread ? "font-t3-semibold text-foreground" : "text-foreground-secondary",
               )}
               numberOfLines={1}
             >
@@ -957,15 +952,13 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             </Text>
           ) : null}
         </View>
+        {status === "working" ? (
+          <View accessible={false} className="size-1.5 rounded-full bg-agent/65" />
+        ) : null}
         {props.hasQueuedMessages ? <QueuedMessageIcon selected={false} /> : null}
-        <Text
-          className={cn(
-            "text-xs tabular-nums",
-            snoozedRow ? "text-foreground-secondary" : "text-foreground-muted",
-          )}
-        >
-          {timeText}
-        </Text>
+        {snoozedRow ? (
+          <Text className="text-xs tabular-nums text-foreground-secondary">{timeText}</Text>
+        ) : null}
       </View>
     </RowPressable>
   );
@@ -1125,7 +1118,13 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       )}
       <ThreadSwipeable
         threadKey={`${thread.environmentId}:${thread.id}`}
-        backgroundColor={sidebarPane && Platform.OS !== "android" ? drawerColor : screenColor}
+        backgroundColor={
+          grouped
+            ? theme["--color-card"]
+            : sidebarPane && Platform.OS !== "android"
+              ? drawerColor
+              : screenColor
+        }
         compactActions={variant === "slim"}
         actionCells={grouped}
         containerStyle={

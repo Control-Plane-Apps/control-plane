@@ -7,7 +7,6 @@ import {
   latestAssistantBrief,
   needsYouAnswerLabel,
   needsYouKey,
-  needsYouPillText,
   isAssistantPending,
   pickAssistantEnvironment,
   recommendationReplyText,
@@ -24,7 +23,7 @@ const decision = {
 
 describe("needsYouAnswerLabel", () => {
   it("labels the short answer as an action, else the generic label", () => {
-    expect(needsYouAnswerLabel({ answer: "Retry 3 times" })).toBe("Answer: Retry 3 times");
+    expect(needsYouAnswerLabel({ answer: "Retry 3 times" })).toBe("Retry 3 times");
     expect(needsYouAnswerLabel({})).toBe("Go with recommendation");
   });
 });
@@ -49,21 +48,6 @@ describe("recommendationReplyText", () => {
 
   it("keys one version of one question", () => {
     expect(needsYouKey(status, decision)).toBe(`payments-retry@${Date.parse(decision.openedAt)}`);
-  });
-});
-
-describe("needsYouPillText", () => {
-  const item = (title: string) =>
-    ({ project: {}, status: { title } }) as unknown as Parameters<
-      typeof needsYouPillText
-    >[0][number];
-
-  it("counts and lists the titles", () => {
-    expect(needsYouPillText([item("Payments retry"), item("PDF export")])).toEqual({
-      count: "2 need you",
-      titles: "Payments retry, PDF export",
-    });
-    expect(needsYouPillText([item("Flaky tests")]).count).toBe("1 needs you");
   });
 });
 

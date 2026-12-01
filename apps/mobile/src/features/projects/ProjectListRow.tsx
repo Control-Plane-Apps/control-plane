@@ -10,6 +10,7 @@ import { ControlPillMenu } from "../../components/ControlPill";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { RowPressable } from "../../components/RowPressable";
 import { cn } from "../../lib/cn";
+import { HomeCountBadge } from "../home/HomeCountBadge";
 import { NeedsYouPill } from "../tasks/taskUi";
 import { rollupDotColor, rollupDotLabel, ThreadStatusDot } from "../threads/thread-status-dot";
 import {
@@ -81,7 +82,7 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
             accessibilityRole="button"
             onPress={() => props.onOpen(project)}
           >
-            <View className="min-h-[54px] flex-row items-center gap-3 py-2 pl-5">
+            <View className="min-h-[52px] flex-row items-center gap-3 py-2 pl-3.5">
               <ProjectFavicon
                 environmentId={project.environmentId}
                 faviconPath={project.faviconPath}
@@ -93,14 +94,10 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
                 size={30}
                 workspaceRoot={project.workspaceRoot}
               />
-              <Text className="flex-1 text-[17px] text-foreground" numberOfLines={1}>
+              <Text className="flex-1 text-base font-t3-medium text-foreground" numberOfLines={1}>
                 {project.title}
               </Text>
-              {needsYou > 0 ? <NeedsYouPill count={needsYou} compact /> : null}
-              {dotColor !== null ? <ThreadStatusDot color={dotColor} grouped /> : null}
-              {running > 0 ? (
-                <Text className="text-[17px] tabular-nums text-foreground-muted">{running}</Text>
-              ) : null}
+              <HomeCountBadge count={needsYou} />
             </View>
           </RowPressable>
         </ControlPillMenu>
@@ -108,7 +105,7 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
           accessibilityLabel={`${expanded ? "Hide" : "Show"} agents in ${project.title}`}
           accessibilityRole="button"
           accessibilityState={{ expanded, disabled: forcedOpen }}
-          className="min-h-[54px] items-center justify-center pr-5 pl-3"
+          className="min-h-[52px] items-center justify-center pr-3.5 pl-3"
           disabled={forcedOpen}
           hitSlop={{ left: 8 }}
           onPress={() => props.onToggleExpanded(props.expansionKey)}
@@ -116,7 +113,7 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
         >
           <SymbolView
             name="chevron.right"
-            size={14}
+            size={16}
             style={expanded ? CHEVRON_OPEN_STYLE : undefined}
             tintColorClassName="accent-icon-subtle"
             type="monochrome"

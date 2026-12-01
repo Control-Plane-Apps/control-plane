@@ -1,7 +1,4 @@
-import type {
-  AssistantAskCard,
-  AssistantNeedsYouItem,
-} from "@t3tools/client-runtime/state/assistant-home";
+import type { AssistantAskCard } from "@t3tools/client-runtime/state/assistant-home";
 import {
   ASSISTANT_BRIEF_SCHEDULE_ID,
   SCHEDULE_MESSAGE_PREFIX,
@@ -19,9 +16,9 @@ import {
 // feed, and the text a one-tap answer sends.
 
 /** The button label of a Status question: its short answer, or the generic one. */
-/** An action for an open question ("Answer: Retry 3 times"), never a done state. */
+/** An action for an open question ("Retry 3 times"), never a done state. */
 export function needsYouAnswerLabel(decision: Pick<ProjectStatusDecision, "answer">): string {
-  return recommendedAnswerLabel(decision);
+  return decision.answer ?? recommendedAnswerLabel(decision);
 }
 
 const RECOMMENDATION_BODY_PREFIX = "Go with your recommendation:";
@@ -55,19 +52,6 @@ export function needsYouKey(
   decision: Pick<ProjectStatusDecision, "openedAt">,
 ): string {
   return `${status.id}@${Date.parse(decision.openedAt)}`;
-}
-
-/** "3 need you" and the titles beside it, for the pill above the composer. */
-export function needsYouPillText<P extends OrchestrationProjectShell>(
-  items: ReadonlyArray<AssistantNeedsYouItem<P>>,
-): {
-  readonly count: string;
-  readonly titles: string;
-} {
-  return {
-    count: `${items.length} need${items.length === 1 ? "s" : ""} you`,
-    titles: items.map((item) => item.status.title).join(", "),
-  };
 }
 
 interface BriefMessage {

@@ -7,16 +7,19 @@ import {
   EnvironmentId,
   isArchivedAssistant,
   ProjectId,
+  PROJECT_MARK_IDS,
+  type ProjectMarkId,
   type ServerConfig,
 } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { useCallback, useEffect, useMemo, useRef } from "react";
-import { Platform, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { EmptyState } from "../../components/EmptyState";
+import { ProjectMark } from "../../components/ProjectMark";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollView";
 import { buildModelOptions, groupByProvider, type ModelOption } from "../../lib/modelOptions";
@@ -87,6 +90,9 @@ export function ProjectSettingsRouteScreen({
   const project = useProject(scopeProjectRef(environmentId, projectId));
   const config = useEnvironmentServerConfig(environmentId);
   const actions = useProjectActions();
+  const [choosingMark, setChoosingMark] = useState(false);
+  const [savingMark, setSavingMark] = useState(false);
+  const markSaveInFlight = useRef(false);
   const isProject = project?.assistant != null;
 
   // Leave once, whether the Project was deleted here or elsewhere, or moved
@@ -124,13 +130,29 @@ export function ProjectSettingsRouteScreen({
   }
 
   const archived = isArchivedAssistant(project);
+  const saveMark = async (mark: ProjectMarkId) => {
+    if (markSaveInFlight.current) return;
+    markSaveInFlight.current = true;
+    setSavingMark(true);
+    try {
+      if (await actions.setMark(project, mark)) setChoosingMark(false);
+    } finally {
+      markSaveInFlight.current = false;
+      setSavingMark(false);
+    }
+  };
   const iconActions: MenuAction[] = [
+    ...(Platform.OS === "ios"
+      ? [{ id: "marks", title: "Choose mark…", image: "square.grid.2x2" }]
+      : []),
     { id: "choose", title: "Choose emoji…", image: "face.smiling" },
     {
       id: "automatic",
       title: "Use automatic icon",
       image: "arrow.uturn.backward",
-      ...(project.projectIcon == null ? { attributes: { disabled: true } } : {}),
+      ...(project.projectIcon == null && project.mark == null
+        ? { attributes: { disabled: true } }
+        : {}),
     },
   ];
   const openSharedInstructions = () =>
@@ -192,8 +214,10 @@ export function ProjectSettingsRouteScreen({
             label="Icon"
             accessibilityLabel="Change the Project icon"
             title="Project icon"
+            disabled={savingMark}
             actions={iconActions}
             onPressAction={(id) => {
+              setChoosingMark(id === "marks");
               if (id === "choose") void actions.setIcon(project);
               if (id === "automatic") void actions.resetIcon(project);
             }}
@@ -210,6 +234,42 @@ export function ProjectSettingsRouteScreen({
               />
             }
           />
+          {choosingMark ? (
+            <View className="gap-2 px-4 pb-3">
+              <Text
+                accessibilityRole="header"
+                className="text-sm font-t3-medium text-foreground-muted"
+              >
+                Project mark
+              </Text>
+              <View accessibilityRole="radiogroup" className="flex-row flex-wrap">
+                {PROJECT_MARK_IDS.map((mark) => {
+                  const selected = mark === project.mark;
+                  return (
+                    <Pressable
+                      key={mark}
+                      accessibilityRole="radio"
+                      accessibilityLabel={mark.charAt(0).toUpperCase() + mark.slice(1)}
+                      accessibilityState={{ checked: selected, disabled: savingMark }}
+                      disabled={savingMark}
+                      className="min-h-12 w-1/5 items-center justify-center active:opacity-60"
+                      onPress={() => void saveMark(mark)}
+                    >
+                      <View
+                        className={`size-11 items-center justify-center rounded-xl ${selected ? "border-2 border-primary bg-subtle" : ""}`}
+                      >
+                        <ProjectMark
+                          projectTitle={project.title}
+                          projectId={project.id}
+                          mark={mark}
+                        />
+                      </View>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          ) : null}
           <View className="gap-1 p-4">
             <View className="flex-row items-center gap-4">
               <SymbolView

@@ -3,9 +3,12 @@ import {
   type SelectableMarkdownTextProps,
 } from "@t3tools/mobile-markdown-text/renderer";
 
+import { ThreadPullRequestMarkdown } from "./ThreadPullRequestMarkdown.ios";
 import { highlightCodeSnippet } from "../features/review/shikiReviewHighlighter";
 
-type MobileSelectableMarkdownTextProps = Omit<SelectableMarkdownTextProps, "highlightCode">;
+type MobileSelectableMarkdownTextProps = Omit<SelectableMarkdownTextProps, "highlightCode"> & {
+  readonly pullRequestUrl?: string | null;
+};
 
 export type {
   MarkdownFileContextMenu,
@@ -21,5 +24,19 @@ export function hasNativeSelectableMarkdownText(): boolean {
 }
 
 export function SelectableMarkdownText(props: MobileSelectableMarkdownTextProps) {
-  return <T3SelectableMarkdownText {...props} highlightCode={highlightCodeSnippet} />;
+  const renderMarkdown = (markdown: string) => (
+    <T3SelectableMarkdownText {...props} markdown={markdown} highlightCode={highlightCodeSnippet} />
+  );
+  return props.pullRequestUrl !== undefined && props.onLinkPress ? (
+    <ThreadPullRequestMarkdown
+      markdown={props.markdown}
+      repositoryUrl={props.pullRequestUrl}
+      textStyle={props.textStyle}
+      skills={props.skills}
+      onLinkPress={props.onLinkPress}
+      renderMarkdown={renderMarkdown}
+    />
+  ) : (
+    renderMarkdown(props.markdown)
+  );
 }

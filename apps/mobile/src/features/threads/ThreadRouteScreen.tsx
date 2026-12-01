@@ -42,6 +42,8 @@ import { recoverFailedThreadDraft } from "../../state/recover-failed-thread-draf
 import { useEnvironmentQuery } from "../../state/query";
 import { dismissGitActionResult, useGitActionProgress } from "../../state/use-vcs-action-state";
 import { vcsEnvironment } from "../../state/vcs";
+import { AppText } from "../../components/AppText";
+import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { EmptyState } from "../../components/EmptyState";
 import {
   AndroidHeaderIconButton,
@@ -350,6 +352,36 @@ function ThreadRouteContent(
     feed: composer.selectedThreadFeed,
   });
   // A chat's task proposals draw inline, under the reply of the turn that made them.
+  const phoneProject =
+    Platform.OS === "ios" && !layout.usesSplitView ? selectedThreadProject : null;
+  const projectHeader = useCallback(
+    () =>
+      phoneProject && (
+        <View
+          accessible
+          accessibilityLabel={phoneProject.title}
+          className="flex-row items-center gap-2"
+        >
+          <ProjectFavicon
+            environmentId={phoneProject.environmentId}
+            projectTitle={phoneProject.title}
+            projectId={phoneProject.id}
+            mark={phoneProject.mark}
+            projectIcon={phoneProject.projectIcon}
+            workspaceRoot={phoneProject.workspaceRoot}
+            faviconPath={phoneProject.faviconPath}
+            size={24}
+          />
+          <AppText
+            numberOfLines={1}
+            className="shrink font-t3-semibold text-[17px] text-foreground"
+          >
+            {phoneProject.title}
+          </AppText>
+        </View>
+      ),
+    [phoneProject],
+  );
   const shownFeed = assistantScreen?.feed ?? composer.selectedThreadFeed;
   const proposalAccessory = useThreadTaskProposalAccessory({
     threadId: selectedThread?.id ?? null,
@@ -1097,7 +1129,7 @@ function ThreadRouteContent(
       <GitActionProgressOverlay progress={gitActionProgress} onDismiss={dismissGitActionResult} />
 
       <View
-        className={Platform.OS === "android" ? "flex-1 bg-thread-canvas" : "flex-1 bg-screen"}
+        className="flex-1 bg-thread-canvas"
         style={
           Platform.OS === "android"
             ? {
@@ -1110,6 +1142,7 @@ function ThreadRouteContent(
       >
         <ThreadDetailScreen
           selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
+          repository={selectedThreadProject?.repositoryIdentity ?? null}
           contentPresentation={contentPresentation}
           screenTone={connectionTone(routeConnectionState)}
           connectionError={routeConnectionError}
@@ -1117,6 +1150,8 @@ function ThreadRouteContent(
           feedbackSubmissions={composer.feedbackSubmissions}
           onDismissFeedback={composer.dismissFeedback}
           selectedThreadFeed={shownFeed}
+          checkpoints={selectedThreadDetail?.checkpoints ?? []}
+          proposedPlans={selectedThreadDetail?.proposedPlans ?? []}
           activeWorkStartedAt={composer.activeWorkStartedAt}
           isCompacting={composer.isCompacting}
           creationState={creationState}
@@ -1164,7 +1199,6 @@ function ThreadRouteContent(
           feedFooter={<ThreadTasksFooter threadId={selectedThread.id} />}
           composerAccessory={
             <>
-              {assistantScreen?.composerAccessory ?? null}
               <StatusReplyChip
                 environmentId={selectedThread.environmentId}
                 threadId={selectedThread.id}
@@ -1213,6 +1247,10 @@ function ThreadRouteContent(
       <NativeStackScreenOptions
         optionsVersion={[
           compactRightHeaderItems,
+          phoneProject?.title,
+          phoneProject?.mark,
+          phoneProject?.projectIcon,
+          phoneProject?.faviconPath,
           threadGitControlProps.projectScripts,
           showGitControls,
           assistantHeader.iosItems,
@@ -1222,7 +1260,12 @@ function ThreadRouteContent(
           // Android draws its own in-flow header (AndroidScreenHeader below);
           // the native stack header stays iOS-only.
           headerShown: Platform.OS !== "android",
-          headerTitle: assistantScreen !== null ? AssistantHeaderTitle : selectedThread.title,
+          headerTitle:
+            assistantScreen !== null
+              ? AssistantHeaderTitle
+              : phoneProject
+                ? projectHeader
+                : selectedThread.title,
           headerTitleStyle: usesNativeHeaderGlass
             ? {
                 fontSize: 17,
@@ -1255,7 +1298,9 @@ function ThreadRouteContent(
                   ]
                 : undefined,
           unstable_headerSubtitle:
-            assistantScreen !== null ? undefined : (assistantHeader.subtitle ?? undefined),
+            assistantScreen !== null || phoneProject
+              ? undefined
+              : (assistantHeader.subtitle ?? undefined),
           contentStyle:
             Platform.OS === "android" && true ? { backgroundColor: headerColor } : undefined,
         }}

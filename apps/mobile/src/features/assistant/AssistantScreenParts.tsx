@@ -10,10 +10,8 @@ import { Pressable, View } from "react-native";
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
-import { ThreadStatusDot } from "../threads/thread-status-dot";
-import { NEEDS_YOU_DOT_COLOR, WORKING_DOT_COLOR } from "./AssistantHomeRow";
-import { briefTimeLabel, needsYouPillText, type AssistantBrief } from "./assistantScreen.logic";
-import { AssistantSectionHeader, NeedsYouList } from "./NeedsYouList";
+import { briefTimeLabel, type AssistantBrief } from "./assistantScreen.logic";
+import { AssistantSectionHeader } from "./NeedsYouList";
 import type { NeedsYouActions, NeedsYouItem } from "./useNeedsYouActions";
 
 // Fork-owned. The pieces of the iPhone Assistant screen around its
@@ -21,24 +19,26 @@ import type { NeedsYouActions, NeedsYouItem } from "./useNeedsYouActions";
 // inside it, and the Needs-you pill above the composer.
 
 /** Needs you shows this many cards before "See all". */
-const NEEDS_YOU_PREVIEW_COUNT = 2;
+const NEEDS_YOU_PREVIEW_COUNT = 5;
 
 function BriefCard(props: { readonly brief: AssistantBrief }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(true);
   const time = briefTimeLabel(props.brief.createdAt);
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityState={{ expanded }}
-      className="mt-1 mb-3.5 min-h-[52px] flex-row items-center gap-2.5 rounded-xl bg-card py-2 pr-2.5 pl-3.5"
+      className="min-h-11 flex-row items-start gap-2 py-1"
       onPress={() => setExpanded((value) => !value)}
       style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
     >
       <View className="min-w-0 flex-1">
-        <Text className="text-[13px] text-foreground-muted">
-          {time.length > 0 ? `Brief · ${time}` : "Brief"}
-        </Text>
-        <Text className="text-[15px] text-foreground" numberOfLines={expanded ? undefined : 1}>
+        {expanded ? null : (
+          <Text className="text-xs text-foreground-muted">
+            {time.length > 0 ? `Brief · ${time}` : "Brief"}
+          </Text>
+        )}
+        <Text className="text-base" numberOfLines={expanded ? undefined : 1}>
           {expanded ? props.brief.text : props.brief.firstLine}
         </Text>
       </View>
@@ -55,23 +55,13 @@ function BriefCard(props: { readonly brief: AssistantBrief }) {
 
 function WorkingOnList(props: { readonly statuses: ReadonlyArray<ProjectStatus> }) {
   return (
-    <View className="overflow-hidden rounded-xl bg-card">
-      {props.statuses.map((status, index) => (
-        <View key={status.id} className="min-h-[52px] flex-row items-center gap-3 px-4 py-1.5">
-          {index === 0 ? null : (
-            <View className="absolute top-0 right-0 left-9 h-px bg-border" pointerEvents="none" />
-          )}
-          <View
-            className="rounded-full"
-            style={{ width: 8, height: 8, backgroundColor: WORKING_DOT_COLOR ?? undefined }}
-          />
+    <View className="gap-3">
+      {props.statuses.map((status) => (
+        <View key={status.id} className="flex-row items-start gap-2.5">
+          <View className="mt-2 size-2 rounded-full bg-info-accent" />
           <View className="min-w-0 flex-1">
-            <Text className="text-[15px] font-t3-semibold text-foreground" numberOfLines={1}>
-              {status.title}
-            </Text>
-            <Text className="text-[13px] text-foreground-muted" numberOfLines={1}>
-              {status.summary}
-            </Text>
+            <Text className="text-base font-semibold">{status.title}</Text>
+            <Text className="text-base text-foreground-secondary">{status.summary}</Text>
           </View>
         </View>
       ))}
@@ -87,7 +77,6 @@ function WorkingOnList(props: { readonly statuses: ReadonlyArray<ProjectStatus> 
 export function AssistantOverview(props: {
   readonly brief: AssistantBrief | null;
   readonly needsYou: ReadonlyArray<NeedsYouItem>;
-  readonly sentKeys: ReadonlySet<string>;
   readonly workingOn: ReadonlyArray<ProjectStatus>;
   readonly actions: NeedsYouActions;
   readonly onSeeAllNeedsYou: () => void;
@@ -97,22 +86,48 @@ export function AssistantOverview(props: {
   }
   const preview = props.needsYou.slice(0, NEEDS_YOU_PREVIEW_COUNT);
   return (
-    <View className="pb-4">
+    <View className="gap-3 pb-4">
       {props.brief !== null ? <BriefCard brief={props.brief} /> : null}
       {props.needsYou.length > 0 ? (
         <View>
           <AssistantSectionHeader
             label="Needs you"
             count={props.needsYou.length}
-            tone="warning"
             action={{ label: "See all", onPress: props.onSeeAllNeedsYou }}
           />
-          <NeedsYouList items={preview} sentKeys={props.sentKeys} actions={props.actions} />
+          <View className="gap-3">
+            {preview.map((item) => (
+              <Pressable
+                key={`${item.project.id}:${item.status.id}`}
+                accessibilityRole="button"
+                accessibilityLabel={`${item.status.title}, ${item.project.title}`}
+                accessibilityHint="Opens the Project coordinator"
+                onPress={() => props.actions.open(item)}
+                className="flex-row items-start gap-2.5"
+                style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
+              >
+                <ProjectFavicon
+                  environmentId={item.project.environmentId}
+                  projectId={item.project.id}
+                  projectIcon={item.project.projectIcon}
+                  faviconPath={item.project.faviconPath}
+                  workspaceRoot={item.project.workspaceRoot}
+                  projectTitle={item.project.title}
+                  mark={item.project.mark}
+                  size={22}
+                />
+                <Text className="flex-1 text-base">
+                  <Text className="font-semibold">{item.status.title}: </Text>
+                  {item.status.summary}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
         </View>
       ) : null}
       {props.workingOn.length > 0 ? (
         <View className={props.needsYou.length > 0 ? "mt-[18px]" : undefined}>
-          <AssistantSectionHeader label="Working on" count={props.workingOn.length} tone="muted" />
+          <AssistantSectionHeader label="Working on" count={props.workingOn.length} />
           <WorkingOnList statuses={props.workingOn} />
         </View>
       ) : null}
@@ -202,51 +217,16 @@ export function AssistantAskCards(props: {
                     projectsById={props.projectsById}
                     size={13}
                   />
-                  <Text className="text-[13px] text-foreground-muted" numberOfLines={1}>
+                  <Text className="text-base text-foreground-secondary">
                     {`${target.title} coordinator`}
                   </Text>
                 </View>
-                <Text className="mt-1 text-[15px] leading-[21px] text-foreground">
-                  {target.answer.text}
-                </Text>
+                <Text className="mt-1 text-base text-foreground">{target.answer.text}</Text>
               </View>
             ),
           )}
         </View>
       ))}
-    </View>
-  );
-}
-
-/** "3 need you  Payments retry, PDF export" above the composer. */
-export function NeedsYouPill(props: {
-  readonly items: ReadonlyArray<NeedsYouItem>;
-  readonly onPress: () => void;
-}) {
-  const text = needsYouPillText(props.items);
-  return (
-    <View className="px-3 pb-2">
-      <Pressable
-        accessibilityHint="Shows what needs you"
-        accessibilityLabel={`${text.count}: ${text.titles}`}
-        accessibilityRole="button"
-        className="min-h-11 flex-row items-center gap-2 rounded-[14px] border border-warning-border bg-warning pr-3 pl-3.5"
-        onPress={props.onPress}
-        style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
-      >
-        <ThreadStatusDot color={NEEDS_YOU_DOT_COLOR} grouped />
-        <Text className="text-[14px] font-t3-semibold text-warning-foreground">{text.count}</Text>
-        <Text className="flex-1 text-[14px] text-foreground-muted" numberOfLines={1}>
-          {text.titles}
-        </Text>
-        <SymbolView
-          name="chevron.right"
-          size={13}
-          tintColorClassName="accent-icon-subtle"
-          type="monochrome"
-          weight="semibold"
-        />
-      </Pressable>
     </View>
   );
 }
