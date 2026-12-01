@@ -12,7 +12,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { BrainIcon, ChevronDownIcon, ClockIcon, ListChecksIcon } from "lucide-react";
+import { ChevronDownIcon, ListChecksIcon } from "lucide-react";
 import {
   memo,
   useCallback,
@@ -464,44 +464,12 @@ export const ChatHeader = memo(function ChatHeader({
             </TooltipPopup>
           </Tooltip>
         ) : null}
-        {onOpenMemory ? (
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  type="button"
-                  aria-label="Memory"
-                  onClick={onOpenMemory}
-                />
-              }
-            >
-              <BrainIcon />
-            </TooltipTrigger>
-            <TooltipPopup>Memory</TooltipPopup>
-          </Tooltip>
-        ) : null}
-        {onOpenSchedules ? (
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  type="button"
-                  aria-label="Schedules"
-                  onClick={onOpenSchedules}
-                />
-              }
-            >
-              <ClockIcon />
-            </TooltipTrigger>
-            <TooltipPopup>Open schedules</TooltipPopup>
-          </Tooltip>
-        ) : null}
-        {activeProjectScripts || showOpenInPicker || activeProjectName ? (
-          <ChatHeaderOverflowMenu>
+        {onOpenMemory ||
+        onOpenSchedules ||
+        activeProjectScripts ||
+        showOpenInPicker ||
+        activeProjectName ? (
+          <ChatHeaderOverflowMenu onOpenMemory={onOpenMemory} onOpenSchedules={onOpenSchedules}>
             {activeProjectScripts && (
               <ProjectScriptsControl
                 variant="menu"

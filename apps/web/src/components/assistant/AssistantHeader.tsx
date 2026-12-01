@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
-import { BellIcon, BrainIcon, ClockIcon } from "lucide-react";
+import { BellIcon } from "lucide-react";
 
 import { cn } from "~/lib/utils";
+import { ChatHeaderOverflowMenu } from "../chat/ChatHeaderOverflowMenu";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -84,26 +85,10 @@ export function AssistantHeader(props: AssistantHeaderProps) {
             {props.inbox}
           </PopoverPopup>
         </Popover>
-        <Button
-          size="icon-sm"
-          variant="ghost-muted"
-          aria-label="Memory"
-          title="Memory"
-          onClick={props.onOpenMemory}
-        >
-          <BrainIcon aria-hidden />
-        </Button>
-        {props.onOpenSchedules ? (
-          <Button
-            size="icon-sm"
-            variant="ghost-muted"
-            aria-label="Schedules"
-            title="Schedules"
-            onClick={props.onOpenSchedules}
-          >
-            <ClockIcon aria-hidden />
-          </Button>
-        ) : null}
+        <ChatHeaderOverflowMenu
+          onOpenMemory={props.onOpenMemory}
+          onOpenSchedules={props.onOpenSchedules}
+        />
       </div>
     </div>
   );
