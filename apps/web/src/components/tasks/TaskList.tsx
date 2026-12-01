@@ -8,10 +8,11 @@ import {
   type TaskLifecycleThread,
 } from "@t3tools/client-runtime/state/projects";
 import type { Task } from "@t3tools/contracts";
-import { ListTodoIcon, PlusIcon, XIcon } from "lucide-react";
+import { PlusIcon } from "lucide-react";
 import { useId, useMemo, useState, type ReactNode, type MouseEvent } from "react";
 
-import { cn } from "../../lib/utils";
+import { ProjectFavicon } from "../ProjectFavicon";
+import { Button } from "../ui/button";
 import {
   applyTaskOrder,
   overrideAfterWrites,
@@ -93,7 +94,7 @@ export function TaskList(props: {
       items={ids}
       strategy={reorderable ? verticalListSortingStrategy : noShuffle}
     >
-      <ul aria-label={props.label} className="flex flex-col">
+      <ul aria-label={props.label} className="-ms-2.5 flex flex-col gap-0.5">
         {tasks.map((task) => (
           <TaskRow
             key={task.id}
@@ -119,11 +120,9 @@ export function TaskList(props: {
 /** What travels under the pointer while a row drags (TaskDragProvider's overlay). */
 export function TaskDragPreview(props: { readonly task: Task }) {
   return (
-    <div className="flex min-w-0 cursor-grabbing items-center gap-2.5 rounded-lg border border-border bg-card px-3 py-1.5 shadow-md">
+    <div className="flex min-w-0 cursor-grabbing items-center gap-3 rounded-[10px] bg-(--surface-2) px-2.5 py-[9px] shadow-(--shadow-pop)">
       <TaskCheckbox checked={false} label={props.task.title} onToggle={() => {}} disabled />
-      <span className="min-w-0 truncate font-semibold text-[15px] leading-snug">
-        {props.task.title}
-      </span>
+      <span className="min-w-0 truncate text-[15px] leading-[22px]">{props.task.title}</span>
     </div>
   );
 }
@@ -136,7 +135,7 @@ export function AddTaskRow(props: {
   const [busy, setBusy] = useState(false);
   return (
     <form
-      className="flex items-center gap-2.5 py-1.5"
+      className="-ms-2.5 mt-0.5 flex items-center gap-3 rounded-[10px] px-2.5 py-[9px] text-(--text-3) focus-within:bg-(--hover)"
       onSubmit={async (event) => {
         event.preventDefault();
         const title = value.trim();
@@ -147,14 +146,13 @@ export function AddTaskRow(props: {
         setValue("");
       }}
     >
-      <span
-        aria-hidden
-        className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-[5px] border-[1.5px] border-dashed border-muted-foreground/45"
-      />
+      <span aria-hidden className="inline-flex w-[17px] shrink-0 justify-center">
+        <PlusIcon className="size-[15px]" />
+      </span>
       <input
         aria-label={props.label ?? "Add a task"}
         placeholder={props.label ?? "Add a task"}
-        className="min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:text-muted-foreground"
+        className="min-w-0 flex-1 bg-transparent text-[15px] leading-[22px] text-foreground outline-none placeholder:text-(--text-3)"
         value={value}
         maxLength={120}
         disabled={busy}
@@ -164,10 +162,7 @@ export function AddTaskRow(props: {
   );
 }
 
-/**
- * Coordinator proposals, set apart from the user's own tasks: dashed boxes,
- * a quiet group label naming who proposed them, Add and dismiss per row.
- */
+/** Each coordinator proposal retains its source, even when projects share a list. */
 export function ProposedTasks(props: {
   readonly tasks: ReadonlyArray<Task>;
   readonly context: TaskRowContext;
@@ -176,47 +171,35 @@ export function ProposedTasks(props: {
 }) {
   const { tasks, context } = props;
   if (tasks.length === 0) return null;
-  const sources = new Set(tasks.map((task) => task.proposal?.projectId));
-  const sourceProject =
-    sources.size === 1
-      ? context.projects.find((p) => p.id === tasks[0]!.proposal?.projectId)
-      : null;
-  const label =
-    props.variant === "card"
-      ? "Proposed tasks"
-      : sourceProject != null
-        ? `Proposed by ${sourceProject.title} coordinator`
-        : "Proposed by coordinators";
   const addAll = () => {
     for (const task of tasks) void context.actions.respond(task, true);
   };
   return (
-    <section
-      aria-label={label}
-      className={cn(
-        props.variant === "card" && "rounded-xl border border-border bg-card px-4 py-2.5 shadow-xs",
-      )}
-    >
-      <div className="flex items-center gap-1.5 pb-1 text-muted-foreground text-xs">
-        {props.variant === "card" ? <ListTodoIcon aria-hidden className="size-3.5" /> : null}
-        <span>{label}</span>
-        <span className="tabular-nums">{tasks.length}</span>
+    <section aria-label="Proposed" className="flex flex-col gap-2.5">
+      <div className="flex items-center justify-between gap-2 text-[12.5px] font-medium text-(--text-3)">
+        <h3>Proposed</h3>
         {tasks.length > 1 ? (
           <button
             type="button"
-            className="ms-auto cursor-pointer font-medium text-foreground hover:underline"
+            className="cursor-pointer text-(--text-2) hover:underline"
             onClick={addAll}
           >
             {addAllProposalsLabel(tasks.length)}
           </button>
         ) : null}
       </div>
-      <ul className="flex flex-col">
+      <ul className="flex flex-col gap-2.5">
         {tasks.map((task) => (
           <ProposedTaskRow
             key={task.id}
             task={task}
             context={context}
+            showHome={
+              props.variant !== "card" ||
+              task.home.kind !== "date" ||
+              task.home.date !== context.today ||
+              task.home.reminderTime !== undefined
+            }
             showWorkstream={props.showWorkstream === true}
           />
         ))}
@@ -228,10 +211,12 @@ export function ProposedTasks(props: {
 function ProposedTaskRow(props: {
   readonly task: Task;
   readonly context: TaskRowContext;
+  readonly showHome: boolean;
   readonly showWorkstream: boolean;
 }) {
   const { task, context } = props;
   const project = context.projects.find((p) => p.id === task.links?.projectId);
+  const source = context.projects.find((candidate) => candidate.id === task.proposal?.projectId);
   const status =
     task.links?.statusId === undefined
       ? undefined
@@ -239,54 +224,43 @@ function ProposedTaskRow(props: {
   return (
     <li
       data-task-id={task.id}
-      className="flex min-w-0 items-center gap-2.5 rounded-lg py-1.5 transition-colors duration-700 data-[highlighted=true]:bg-primary/10"
+      className="flex min-w-0 flex-col gap-2.5 rounded-(--r-panel) p-3 ring-1 ring-border ring-inset transition-colors duration-700 data-[highlighted=true]:bg-(--selected)"
     >
-      <TaskCheckbox
-        checked={false}
-        proposed
-        label={`Proposed: ${task.title}`}
-        onToggle={() => void context.actions.respond(task, true)}
-      />
-      <span className="flex min-w-0 flex-1 flex-col">
-        <span className="truncate font-semibold text-[15px] text-foreground/85">{task.title}</span>
-        {props.showWorkstream ? (
-          <span className="flex items-center gap-1.5 text-muted-foreground text-xs">
-            <span>{formatTaskHome(task.home, context.today)}</span>
-            {status !== undefined ? (
-              <span className="inline-flex items-center gap-1">
-                <span aria-hidden className="size-1.5 rounded-full bg-success" />
-                {status.title}
-              </span>
-            ) : null}
+      <span className="break-words text-sm leading-5">{task.title}</span>
+      <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[12.5px] leading-[17px] text-(--text-3)">
+        {source ? <ProjectFavicon project={source} className="size-4" /> : null}
+        <span>{source ? `${source.title} coordinator` : "Coordinator"}</span>
+        {props.showHome ? <span>· {formatTaskHome(task.home, context.today)}</span> : null}
+        {props.showWorkstream && status ? (
+          <span className="inline-flex items-center gap-1">
+            <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-success" />
+            {status.title}
           </span>
         ) : null}
-      </span>
-      {!props.showWorkstream ? (
-        <span className="shrink-0 text-muted-foreground text-xs">
-          {formatTaskHome(task.home, context.today)}
-        </span>
-      ) : null}
-      <button
-        type="button"
-        aria-label={`Add ${task.title}`}
-        className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 font-medium text-xs hover:bg-accent"
-        onClick={() => void context.actions.respond(task, true)}
-      >
-        {props.showWorkstream ? <PlusIcon aria-hidden className="size-3" /> : null}
-        Add
-      </button>
-      <button
-        type="button"
-        aria-label={`Dismiss ${task.title}`}
-        className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-        onClick={() => void context.actions.respond(task, false)}
-      >
-        <XIcon aria-hidden className="size-3.5" />
-      </button>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button
+          size="compact"
+          className="px-3 text-[12.5px] sm:text-[12.5px]"
+          aria-label={`Add ${task.title}`}
+          onClick={() => void context.actions.respond(task, true)}
+        >
+          Add
+        </Button>
+        <Button
+          size="compact"
+          variant="ghost"
+          className="px-3 text-[12.5px] text-(--text-2) sm:text-[12.5px]"
+          aria-label={`Dismiss ${task.title}`}
+          onClick={() => void context.actions.respond(task, false)}
+        >
+          Dismiss
+        </Button>
+      </div>
     </li>
   );
 }
 
 export function TasksSectionLabel(props: { readonly children: ReactNode }) {
-  return <h2 className="pt-5 pb-1 text-muted-foreground text-xs">{props.children}</h2>;
+  return <h2 className="pt-5 pb-1 text-[12.5px] font-medium text-(--text-3)">{props.children}</h2>;
 }
