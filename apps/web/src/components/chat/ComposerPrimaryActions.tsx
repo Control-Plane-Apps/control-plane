@@ -86,7 +86,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     <button
       type="button"
       className={cn(
-        "flex cursor-pointer items-center justify-center rounded-full bg-(--primary) text-(--on-primary) transition-opacity hover:opacity-85",
+        "flex cursor-pointer items-center justify-center rounded-full bg-(--surface-3) text-(--text-2) transition-colors hover:bg-(--border-strong) hover:text-(--text)",
         insidePendingAction
           ? "size-8 sm:size-7"
           : hasSendableContent

@@ -1,7 +1,7 @@
 "use client";
 
 import { BrainIcon, ClockIcon, EllipsisIcon } from "lucide-react";
-import { createContext, useState, type ReactNode } from "react";
+import { createContext, useState, type ReactNode, type Ref } from "react";
 
 import { Button } from "~/components/ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "~/components/ui/menu";
@@ -18,10 +18,12 @@ export function HeaderOverflowMenuItems({ children }: { children: ReactNode }) {
 
 export function ChatHeaderOverflowMenu({
   children,
+  triggerRef,
   onOpenMemory,
   onOpenSchedules,
 }: {
   children?: ReactNode;
+  triggerRef?: Ref<HTMLButtonElement>;
   onOpenMemory?: (() => void) | undefined;
   onOpenSchedules?: (() => void) | undefined;
 }) {
@@ -36,6 +38,7 @@ export function ChatHeaderOverflowMenu({
               <MenuTrigger
                 render={
                   <Button
+                    ref={triggerRef}
                     className="workbench-header-icon"
                     variant="ghost"
                     size="icon-sm"

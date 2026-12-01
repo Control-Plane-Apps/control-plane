@@ -23,6 +23,12 @@ vi.mock("../ui/menu", () => ({
     </div>
   ),
 }));
+vi.mock("../ui/popover", () => ({
+  Popover: (props: { children: React.ReactNode; open: boolean }) =>
+    props.open ? <>{props.children}</> : null,
+  PopoverPopup: (props: { children: React.ReactNode }) => <div role="dialog">{props.children}</div>,
+  PopoverTitle: (props: { children: React.ReactNode }) => <h2>{props.children}</h2>,
+}));
 const { AssistantHeader } = await import("./AssistantHeader");
 
 const noop = () => undefined;
@@ -51,15 +57,22 @@ describe("AssistantHeader", () => {
     });
     const root = renderer.root;
     const buttons = root.findAllByType("button");
-    expect(buttons.map((button) => button.props["aria-label"])).toEqual(["Inbox", "More actions"]);
+    expect(buttons.map((button) => button.props["aria-label"])).toEqual(["More actions"]);
     expect(root.findAllByProps({ role: "group" })).toHaveLength(0);
     expect(root.findAllByType("input")).toHaveLength(0);
-    const badges = root.findAllByProps({ "data-testid": "assistant-inbox-badge" });
+    const pings = root
+      .findAllByProps({ role: "menuitem" })
+      .find((item) =>
+        item.children.some((child) => typeof child === "string" && child.trim() === "Pings"),
+      );
+    expect(pings).toBeDefined();
+    const badges = pings!.findAllByProps({ "data-testid": "assistant-inbox-badge" });
     expect(badges.map((badge) => badge.children.join(""))).toEqual(label === null ? [] : [label]);
     await act(async () => renderer.unmount());
   });
 
-  it("opens Memory and Schedules through the overflow menu", async () => {
+  it("opens Memory, Schedules and Pings through the overflow menu", async () => {
+    const onInboxOpenChange = vi.fn();
     const onOpenMemory = vi.fn();
     const onOpenSchedules = vi.fn();
     let renderer!: ReactTestRenderer;
@@ -68,8 +81,8 @@ describe("AssistantHeader", () => {
         <AssistantHeader
           description=""
           inboxCount={0}
-          inbox={null}
-          onInboxOpenChange={noop}
+          inbox={<div>Example ping</div>}
+          onInboxOpenChange={onInboxOpenChange}
           onOpenMemory={onOpenMemory}
           onOpenSchedules={onOpenSchedules}
           rightPanelOpen
@@ -84,9 +97,16 @@ describe("AssistantHeader", () => {
           .join("")
           .trim(),
       ),
-    ).toEqual(["Memory", "Schedules"]);
+    ).toEqual(["Memory", "Schedules", "Pings"]);
     items[0]!.props.onClick();
     items[1]!.props.onClick();
+    expect(onInboxOpenChange).not.toHaveBeenCalled();
+    await act(async () => items[2]!.props.onClick());
+    expect(onInboxOpenChange).toHaveBeenCalledWith(true);
+    expect(renderer.root.findByProps({ role: "dialog" }).findByType("h2").children).toEqual([
+      "Pings",
+    ]);
+    expect(JSON.stringify(renderer.toJSON())).toContain("Example ping");
     expect(onOpenMemory).toHaveBeenCalledOnce();
     expect(onOpenSchedules).toHaveBeenCalledOnce();
     await act(async () => renderer.unmount());
@@ -108,8 +128,8 @@ describe("AssistantHeader", () => {
     });
     expect(
       renderer.root.findAllByType("button").map((button) => button.props["aria-label"]),
-    ).toEqual(["Inbox", "More actions"]);
-    expect(renderer.root.findAllByProps({ role: "menuitem" })).toHaveLength(1);
+    ).toEqual(["More actions"]);
+    expect(renderer.root.findAllByProps({ role: "menuitem" })).toHaveLength(2);
     expect(JSON.stringify(renderer.toJSON())).not.toContain("Schedules");
     await act(async () => renderer.unmount());
   });

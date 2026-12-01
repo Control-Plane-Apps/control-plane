@@ -1,14 +1,14 @@
-import type { ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { BellIcon } from "lucide-react";
 
 import { cn } from "~/lib/utils";
 import { ChatHeaderOverflowMenu } from "../chat/ChatHeaderOverflowMenu";
-import { Button } from "../ui/button";
-import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
+import { MenuItem } from "../ui/menu";
+import { Popover, PopoverPopup, PopoverTitle } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { AssistantMark } from "./AssistantMark";
 
-// Fork-owned. Assistant identity and Inbox, Memory and Schedules actions.
+// Fork-owned. Assistant identity and Pings, Memory and Schedules actions.
 
 export interface AssistantHeaderProps {
   /** What this thread is. Shown as a tooltip on the title, not as a second line. */
@@ -27,6 +27,13 @@ export interface AssistantHeaderProps {
 }
 
 export function AssistantHeader(props: AssistantHeaderProps) {
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const [inboxOpen, setInboxOpen] = useState(false);
+  function changeInboxOpen(open: boolean) {
+    setInboxOpen(open);
+    props.onInboxOpenChange(open);
+  }
+
   return (
     <div
       className={cn(
@@ -58,43 +65,37 @@ export function AssistantHeader(props: AssistantHeaderProps) {
         </Tooltip>
       </div>
       <div className="flex shrink-0 items-center gap-2">
-        <Popover onOpenChange={props.onInboxOpenChange}>
-          <PopoverTrigger
-            render={
-              <Button
-                className="workbench-header-icon"
-                size="icon-sm"
-                variant="ghost"
-                aria-label="Inbox"
-                title="Inbox"
-              />
-            }
-          >
-            <BellIcon aria-hidden />
+        <ChatHeaderOverflowMenu
+          triggerRef={triggerRef}
+          onOpenMemory={props.onOpenMemory}
+          onOpenSchedules={props.onOpenSchedules}
+        >
+          <MenuItem onClick={() => changeInboxOpen(true)}>
+            <BellIcon aria-hidden /> Pings
             {props.inboxCount > 0 ? (
               <span
                 data-testid="assistant-inbox-badge"
-                aria-label={`${props.inboxCount} unread pings`}
-                className="absolute -top-1 -right-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-(--you-surface) px-1 text-[10px] font-semibold text-(--you-text) tabular-nums"
+                aria-label={`${props.inboxCount} unread ${props.inboxCount === 1 ? "ping" : "pings"}`}
+                className="ml-auto inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-(--you-surface) px-1 text-[10px] font-semibold text-(--you-text) tabular-nums"
               >
                 {props.inboxCount > 9 ? "9+" : props.inboxCount}
               </span>
             ) : null}
-          </PopoverTrigger>
+          </MenuItem>
+        </ChatHeaderOverflowMenu>
+        <Popover open={inboxOpen} onOpenChange={changeInboxOpen}>
           <PopoverPopup
+            anchor={triggerRef}
+            finalFocus={triggerRef}
             side="bottom"
             align="end"
             className="w-[min(420px,calc(100vw-24px))]"
             viewportClassName="p-0"
           >
-            <PopoverTitle className="px-4 pt-4 text-sm font-semibold">Inbox</PopoverTitle>
+            <PopoverTitle className="px-4 pt-4 text-sm font-semibold">Pings</PopoverTitle>
             {props.inbox}
           </PopoverPopup>
         </Popover>
-        <ChatHeaderOverflowMenu
-          onOpenMemory={props.onOpenMemory}
-          onOpenSchedules={props.onOpenSchedules}
-        />
       </div>
     </div>
   );
