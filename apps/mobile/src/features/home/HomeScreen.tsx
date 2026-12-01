@@ -212,10 +212,14 @@ export function HomeScreen(props: HomeScreenProps) {
   const shellListReady = useShellListReady(props.catalogState);
   const settlingCachedShells = props.catalogState.hasLoadedShellSnapshot && !shellListReady;
 
-  const hasSavedEnvironment =
-    props.catalogState.hasConnections || Object.keys(props.savedConnectionsById).length > 0;
-  const showComposer = hasSavedEnvironment || props.catalogState.hasReadyEnvironment;
-  const lockedProject = workspaceScope?.representative ?? null;
+  const showComposer =
+    Platform.OS !== "ios" &&
+    (props.catalogState.hasReadyEnvironment ||
+      props.catalogState.hasConnections ||
+      Object.keys(props.savedConnectionsById).length > 0);
+  const composer = showComposer ? (
+    <HomeComposerBar lockedProject={workspaceScope?.representative ?? null} />
+  ) : null;
 
   // Connection state surfaces in the header title slot
   // (WorkspaceConnectionTitle), so reconnects never shift the rows.
@@ -236,10 +240,7 @@ export function HomeScreen(props: HomeScreenProps) {
             Platform.OS === "android" && "overflow-hidden rounded-t-[28px]",
           )}
           style={{
-            paddingBottom:
-              Platform.OS === "ios" && showComposer
-                ? 12
-                : Math.max(insets.bottom, 24) + (showComposer ? 88 : 0),
+            paddingBottom: Math.max(insets.bottom, 24) + (showComposer ? 88 : 0),
             paddingTop: NATIVE_LIQUID_GLASS_SUPPORTED ? insets.top + 72 : 0,
           }}
         >
@@ -278,7 +279,7 @@ export function HomeScreen(props: HomeScreenProps) {
             </View>
           )}
         </View>
-        {showComposer ? <HomeComposerBar lockedProject={lockedProject} /> : null}
+        {composer}
       </View>
     );
   }
@@ -352,12 +353,9 @@ export function HomeScreen(props: HomeScreenProps) {
           contentContainerStyle={{
             flexGrow: items.length === 0 ? 1 : undefined,
             justifyContent: items.length === 0 ? "center" : undefined,
-            // The iPhone composer occupies its own layout space above the safe area.
             paddingBottom:
               Platform.OS === "ios"
-                ? showComposer
-                  ? 12
-                  : Math.max(insets.bottom, 24)
+                ? undefined
                 : items.length === 0
                   ? showComposer
                     ? 88
@@ -366,7 +364,7 @@ export function HomeScreen(props: HomeScreenProps) {
           }}
         />
       </View>
-      {showComposer ? <HomeComposerBar lockedProject={lockedProject} /> : null}
+      {composer}
     </View>
   );
 }
