@@ -1,12 +1,12 @@
 import { View } from "react-native";
 
-import { AppText as Text } from "../../../../components/AppText";
 import { SegmentedControl } from "../../../../components/SegmentedControl";
 import type { UiFont } from "../../../../lib/uiFont";
 import { SettingsSection } from "../../components/SettingsSection";
 import { useAppearancePreferences } from "../AppearancePreferencesProvider";
 
 const FONT_OPTIONS: ReadonlyArray<{ readonly value: UiFont; readonly label: string }> = [
+  { value: "inter", label: "Inter" },
   { value: "system", label: "System" },
   { value: "dm-sans", label: "DM Sans" },
 ];
@@ -24,9 +24,6 @@ export function FontAppearanceSection() {
             if (isReady) setUiFont(value);
           }}
         />
-        <Text className="text-sm text-foreground-muted">
-          {appearance.uiFont === "system" ? "Uses the system font." : "Uses DM Sans."}
-        </Text>
       </View>
     </SettingsSection>
   );

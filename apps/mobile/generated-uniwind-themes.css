@@ -132,6 +132,18 @@
     }
 
     @variant t3-chat-light {
+      --color-you: #501854;
+      --color-you-text: #501854;
+      --color-you-surface: #f1c4e6;
+      --color-agent: #db2777;
+      --color-agent-text: #454554;
+      --color-agent-surface: #f3e6f5;
+      --color-ok: #2e9a57;
+      --color-ok-text: #1d7841;
+      --color-ok-surface: #e7f5ec;
+      --color-bad: #f7086c;
+      --color-bad-text: #9d174d;
+      --color-bad-surface: #fde4f1;
       --color-screen: #fdf7fd;
       --color-sheet: rgba(253, 247, 253, 0.98);
       --color-sheet-solid: #fdf7fd;
@@ -275,6 +287,18 @@
     }
 
     @variant t3-chat-dark {
+      --color-you: #f9f8fb;
+      --color-you-text: #f9f8fb;
+      --color-you-surface: #362d3d;
+      --color-agent: #a3004c;
+      --color-agent-text: #f8f1f5;
+      --color-agent-surface: #463753;
+      --color-ok: #4cc27a;
+      --color-ok-text: #62d18e;
+      --color-ok-surface: #172b20;
+      --color-bad: #9d174d;
+      --color-bad-text: #fbd0e8;
+      --color-bad-surface: #331a2b;
       --color-screen: #1f1a24;
       --color-sheet: rgba(31, 26, 36, 0.98);
       --color-sheet-solid: #1f1a24;
@@ -418,6 +442,18 @@
     }
 
     @variant grove-light {
+      --color-you: #241523;
+      --color-you-text: #241523;
+      --color-you-surface: #e2ede7;
+      --color-agent: #1b7d50;
+      --color-agent-text: #241523;
+      --color-agent-surface: #d5e6dd;
+      --color-ok: #2e9a57;
+      --color-ok-text: #1d7841;
+      --color-ok-surface: #e7f5ec;
+      --color-bad: #fb2c36;
+      --color-bad-text: #c10007;
+      --color-bad-surface: #f4e7e5;
       --color-screen: #f3f7f4;
       --color-sheet: rgba(243, 247, 244, 0.98);
       --color-sheet-solid: #f3f7f4;
@@ -561,6 +597,18 @@
     }
 
     @variant grove-dark {
+      --color-you: #fffaff;
+      --color-you-text: #fffaff;
+      --color-you-surface: #2a4b39;
+      --color-agent: #69d69a;
+      --color-agent-text: #fffaff;
+      --color-agent-surface: #325c46;
+      --color-ok: #4cc27a;
+      --color-ok-text: #62d18e;
+      --color-ok-surface: #172b20;
+      --color-bad: #fb414a;
+      --color-bad-text: #ff6668;
+      --color-bad-surface: #3f2c28;
       --color-screen: #1b2821;
       --color-sheet: rgba(27, 40, 33, 0.98);
       --color-sheet-solid: #1b2821;
@@ -704,6 +752,18 @@
     }
 
     @variant ocean-light {
+      --color-you: #241523;
+      --color-you-text: #241523;
+      --color-you-surface: #e4ecf2;
+      --color-agent: #2672af;
+      --color-agent-text: #241523;
+      --color-agent-surface: #d8e4ee;
+      --color-ok: #2e9a57;
+      --color-ok-text: #1d7841;
+      --color-ok-surface: #e7f5ec;
+      --color-bad: #fb2c36;
+      --color-bad-text: #c10007;
+      --color-bad-surface: #f5e6e9;
       --color-screen: #f5f7f8;
       --color-sheet: rgba(245, 247, 248, 0.98);
       --color-sheet-solid: #f5f7f8;
@@ -847,6 +907,18 @@
     }
 
     @variant ocean-dark {
+      --color-you: #fffaff;
+      --color-you-text: #fffaff;
+      --color-you-surface: #293f52;
+      --color-agent: #70b9ee;
+      --color-agent-text: #fffaff;
+      --color-agent-surface: #324e66;
+      --color-ok: #4cc27a;
+      --color-ok-text: #62d18e;
+      --color-ok-surface: #172b20;
+      --color-bad: #fb414a;
+      --color-bad-text: #ff6467;
+      --color-bad-surface: #3c2630;
       --color-screen: #17212b;
       --color-sheet: rgba(23, 33, 43, 0.98);
       --color-sheet-solid: #17212b;
@@ -990,6 +1062,18 @@
     }
 
     @variant ember-light {
+      --color-you: #241523;
+      --color-you-text: #241523;
+      --color-you-surface: #f3eae5;
+      --color-agent: #ae552a;
+      --color-agent-text: #241523;
+      --color-agent-surface: #eee0d9;
+      --color-ok: #2e9a57;
+      --color-ok-text: #1d7841;
+      --color-ok-surface: #e7f5ec;
+      --color-bad: #fb2c36;
+      --color-bad-text: #c10007;
+      --color-bad-surface: #f9e7e6;
       --color-screen: #f9f7f5;
       --color-sheet: rgba(249, 247, 245, 0.98);
       --color-sheet-solid: #f9f7f5;
@@ -1133,6 +1217,18 @@
     }
 
     @variant ember-dark {
+      --color-you: #fffaff;
+      --color-you-text: #fffaff;
+      --color-you-surface: #513728;
+      --color-agent: #f09a64;
+      --color-agent-text: #fffaff;
+      --color-agent-surface: #644330;
+      --color-ok: #4cc27a;
+      --color-ok-text: #62d18e;
+      --color-ok-surface: #172b20;
+      --color-bad: #fb414a;
+      --color-bad-text: #ff6467;
+      --color-bad-surface: #4a2321;
       --color-screen: #291e1a;
       --color-sheet: rgba(41, 30, 26, 0.98);
       --color-sheet-solid: #291e1a;
@@ -1276,6 +1372,18 @@
     }
 
     @variant iris-light {
+      --color-you: #241523;
+      --color-you-text: #241523;
+      --color-you-surface: #edeaf4;
+      --color-agent: #7253b9;
+      --color-agent-text: #241523;
+      --color-agent-surface: #e5e0f0;
+      --color-ok: #2e9a57;
+      --color-ok-text: #1d7841;
+      --color-ok-surface: #e7f5ec;
+      --color-bad: #fb2c36;
+      --color-bad-text: #c10007;
+      --color-bad-surface: #f8e6ea;
       --color-screen: #f8f7f9;
       --color-sheet: rgba(248, 247, 249, 0.98);
       --color-sheet-solid: #f8f7f9;
@@ -1419,6 +1527,18 @@
     }
 
     @variant iris-dark {
+      --color-you: #fffaff;
+      --color-you-text: #fffaff;
+      --color-you-surface: #362d51;
+      --color-agent: #9d7df2;
+      --color-agent-text: #fffaff;
+      --color-agent-surface: #433765;
+      --color-ok: #4cc27a;
+      --color-ok-text: #62d18e;
+      --color-ok-surface: #172b20;
+      --color-bad: #fb414a;
+      --color-bad-text: #ff6467;
+      --color-bad-surface: #40202e;
       --color-screen: #1d1929;
       --color-sheet: rgba(29, 25, 41, 0.98);
       --color-sheet-solid: #1d1929;

@@ -165,6 +165,8 @@ export function ProjectSettingsRouteScreen({
             projectTitle={project.title}
             workspaceRoot={project.workspaceRoot}
             faviconPath={project.faviconPath}
+            projectId={project.id}
+            mark={project.mark}
             projectIcon={project.projectIcon}
             size={48}
           />
@@ -201,6 +203,8 @@ export function ProjectSettingsRouteScreen({
                 projectTitle={project.title}
                 workspaceRoot={project.workspaceRoot}
                 faviconPath={project.faviconPath}
+                projectId={project.id}
+                mark={project.mark}
                 projectIcon={project.projectIcon}
                 size={22}
               />

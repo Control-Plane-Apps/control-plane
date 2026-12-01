@@ -352,7 +352,3 @@ export function useAppearancePreferences(): AppearancePreferencesContextValue {
   }
   return context;
 }
-
-export function useUiFont(): UiFont {
-  return use(AppearancePreferencesContext)?.appearance.uiFont ?? "system";
-}

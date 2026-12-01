@@ -155,6 +155,8 @@ export function SettledThreadsRouteScreen() {
                 <ProjectFavicon
                   environmentId={item.project.environmentId}
                   faviconPath={item.project.faviconPath}
+                  projectId={item.project.id}
+                  mark={item.project.mark}
                   projectIcon={item.project.projectIcon}
                   projectTitle={item.project.title}
                   size={20}

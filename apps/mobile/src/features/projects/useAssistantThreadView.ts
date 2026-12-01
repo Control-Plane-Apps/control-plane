@@ -273,7 +273,7 @@ export function useAssistantThreadHeader(input: {
 export interface AssistantFeedTimeline extends AgentMessageTimeline {
   readonly project: Pick<
     EnvironmentProject,
-    "environmentId" | "title" | "faviconPath" | "projectIcon" | "workspaceRoot"
+    "id" | "environmentId" | "title" | "faviconPath" | "projectIcon" | "mark" | "workspaceRoot"
   >;
   readonly onOpenThread: (threadId: ThreadId) => void;
 }

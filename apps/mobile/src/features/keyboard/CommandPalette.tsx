@@ -114,6 +114,8 @@ function PaletteRow(props: {
           <ProjectFavicon
             environmentId={assistant.project.environmentId}
             faviconPath={assistant.project.faviconPath}
+            projectId={assistant.project.id}
+            mark={assistant.project.mark}
             projectIcon={assistant.project.projectIcon}
             projectTitle={assistant.project.title}
             size={20}

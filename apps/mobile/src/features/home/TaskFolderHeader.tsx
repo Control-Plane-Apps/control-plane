@@ -109,9 +109,11 @@ export const TaskFolderHeader = memo(function TaskFolderHeader(props: {
     >
       {/* An assigned icon shows here; otherwise every workspace shows the same
           outline folder, never its favicon. */}
-      {props.project.projectIcon != null ? (
+      {props.project.projectIcon != null || props.project.mark != null ? (
         <ProjectFavicon
           environmentId={props.project.environmentId}
+          projectId={props.project.id}
+          mark={props.project.mark}
           projectIcon={props.project.projectIcon}
           projectTitle={props.project.title}
           size={20}
@@ -176,6 +178,8 @@ export const TaskFolderHeader = memo(function TaskFolderHeader(props: {
         faviconPath={props.project.faviconPath}
         folderTintClassName="accent-foreground-muted"
         open={!props.collapsed}
+        projectId={props.project.id}
+        mark={props.project.mark}
         projectIcon={props.project.projectIcon}
         projectTitle={props.project.title}
         size={compact ? 22 : 18}
