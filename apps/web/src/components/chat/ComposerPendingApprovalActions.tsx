@@ -33,9 +33,10 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
   options = DEFAULT_APPROVAL_OPTIONS,
   onRespondToApproval,
 }: ComposerPendingApprovalActionsProps) {
-  const primaryOptions = options.filter(
-    (option) => option.decision === "decline" || option.decision === "accept",
-  );
+  const primaryOptions = [
+    ...options.filter((option) => option.decision === "accept"),
+    ...options.filter((option) => option.decision === "decline"),
+  ];
   const moreOptions = options.filter(
     (option) => option.decision !== "decline" && option.decision !== "accept",
   );
@@ -46,8 +47,13 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
         const button = (
           <Button
             key={option.decision}
-            size="xs"
-            variant={option.decision === "accept" ? "default" : "outline"}
+            size="sm"
+            className={
+              option.decision === "accept"
+                ? "h-8 rounded-full bg-(--text) px-3.5 text-[13px] text-(--on-primary) hover:bg-(--text)"
+                : "h-8 rounded-full px-3.5 text-[13px] text-(--text-2)"
+            }
+            variant={option.decision === "accept" ? "default" : "ghost"}
             disabled={isResponding}
             aria-description={option.warning}
             onClick={() => void onRespondToApproval(requestId, option.decision)}
@@ -71,7 +77,7 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
         <Menu>
           <MenuTrigger
             disabled={isResponding}
-            render={<Button size="icon-xs" variant="outline" aria-label="More approval options" />}
+            render={<Button size="icon-xs" variant="ghost" aria-label="More approval options" />}
           >
             <EllipsisIcon />
           </MenuTrigger>

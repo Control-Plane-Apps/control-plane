@@ -1,0 +1,192 @@
+import type { EnvironmentId, ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
+import {
+  ChevronRightIcon,
+  FolderIcon,
+  MonitorIcon,
+  GitBranchIcon,
+  ShieldIcon,
+  SparklesIcon,
+} from "lucide-react";
+import { type ReactNode } from "react";
+import { type EnvMode, resolveEnvModeLabel } from "../BranchToolbar.logic";
+import { runtimeModeConfig, runtimeModeOptions } from "./runtimeModeConfig";
+
+export interface ComposerMachineSettings {
+  label: string;
+  options: ReadonlyArray<{ environmentId: EnvironmentId; label: string }>;
+  selected: EnvironmentId | "auto";
+  onSelect?: ((environment: EnvironmentId) => void) | undefined;
+  onAuto?: (() => void) | undefined;
+}
+
+export interface ComposerCheckoutSettings {
+  branch: string | null;
+  mode: EnvMode;
+  locked: boolean;
+  onModeChange: (mode: EnvMode) => void;
+  onOpenBranch: () => void;
+}
+
+export function ComposerSettingSegments(props: {
+  label: string;
+  value: string;
+  options: ReadonlyArray<{ id: string; label: string; description?: string | undefined }>;
+  disabled?: boolean;
+  disabledOptions?: readonly string[] | undefined;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <div className="px-2.5 pt-1.5 pb-2">
+      <span className="mb-1.5 block text-xs font-medium text-(--text-3)">{props.label}</span>
+      <div
+        role="group"
+        aria-label={props.label}
+        className="flex min-w-0 gap-0.5 overflow-x-auto rounded-full bg-(--surface-3) p-0.5"
+      >
+        {props.options.map((option) => (
+          <button
+            key={option.id}
+            type="button"
+            aria-pressed={props.value === option.id}
+            className="h-6 min-w-fit flex-1 whitespace-nowrap rounded-full px-1 text-[12.5px] font-medium text-(--text-2) hover:bg-(--hover) aria-pressed:bg-(--surface) aria-pressed:text-(--text) aria-pressed:shadow-sm disabled:opacity-55"
+            disabled={props.disabled || props.disabledOptions?.includes(option.id)}
+            aria-description={option.description}
+            onClick={() => props.onChange(option.id)}
+          >
+            {option.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+const row =
+  "relative flex h-9 w-full min-w-0 items-center gap-2.5 rounded-lg px-2.5 text-left text-[13.5px] text-(--text-2) hover:bg-(--hover) focus-within:outline-2 focus-within:outline-ring";
+const valueClass = "ml-auto truncate font-medium text-(--text)";
+const selectClass =
+  "absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default";
+
+export function ComposerSettings(props: {
+  modelLabel: string;
+  modelDisabled?: boolean | undefined;
+  onOpenModel: () => void;
+  traits: ReactNode;
+  interactionMode: ProviderInteractionMode;
+  supportsPlan: boolean;
+  onModeChange: (mode: ProviderInteractionMode) => void;
+  runtimeMode: RuntimeMode;
+  onRuntimeModeChange: (mode: RuntimeMode) => void;
+  checkout?: ComposerCheckoutSettings | undefined;
+  machine?: ComposerMachineSettings | undefined;
+  onClose: () => void;
+}) {
+  const { checkout, machine } = props;
+  return (
+    <div aria-label="Composer settings" className="w-[330px] max-w-full p-1.5">
+      <button
+        type="button"
+        className={row}
+        disabled={props.modelDisabled}
+        onClick={props.onOpenModel}
+      >
+        <SparklesIcon size={16} /> Model <span className={valueClass}>{props.modelLabel}</span>
+        <ChevronRightIcon size={13} />
+      </button>
+      {props.traits}
+      <ComposerSettingSegments
+        label="Mode"
+        value={props.interactionMode}
+        options={[
+          { id: "default", label: "Chat" },
+          {
+            id: "plan",
+            label: "Plan",
+            description: props.supportsPlan
+              ? undefined
+              : "This provider does not support Plan mode.",
+          },
+        ]}
+        disabledOptions={props.supportsPlan ? undefined : ["plan"]}
+        onChange={(value) => props.onModeChange(value === "plan" ? "plan" : "default")}
+      />
+      <label className={row}>
+        <ShieldIcon size={16} />
+        Access<span className={valueClass}>{runtimeModeConfig[props.runtimeMode].label}</span>
+        <ChevronRightIcon size={13} />
+        <select
+          className={selectClass}
+          aria-label="Access"
+          value={props.runtimeMode}
+          onChange={(event) => props.onRuntimeModeChange(event.target.value as RuntimeMode)}
+        >
+          {runtimeModeOptions.map((mode) => (
+            <option key={mode} value={mode}>
+              {runtimeModeConfig[mode].label}
+            </option>
+          ))}
+        </select>
+      </label>
+      {(checkout || machine) && <div className="mx-2.5 my-1 border-t" />}
+      {machine && (
+        <label className={row}>
+          <MonitorIcon size={16} /> Machine <span className={valueClass}>{machine.label}</span>
+          {machine.onSelect && <ChevronRightIcon size={13} />}
+          <select
+            className={selectClass}
+            aria-label="Machine"
+            value={machine.selected}
+            disabled={!machine.onSelect}
+            onChange={(event) => {
+              if (event.target.value === "auto") machine.onAuto?.();
+              else machine.onSelect?.(event.target.value as EnvironmentId);
+            }}
+          >
+            {(machine.onAuto || machine.selected === "auto") && (
+              <option value="auto">Auto balance</option>
+            )}
+            {machine.options.map((option) => (
+              <option key={option.environmentId} value={option.environmentId}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {checkout && (
+        <>
+          <label className={row}>
+            <FolderIcon size={16} />
+            Checkout<span className={valueClass}>{resolveEnvModeLabel(checkout.mode)}</span>
+            {!checkout.locked && <ChevronRightIcon size={13} />}
+            <select
+              className={selectClass}
+              aria-label="Checkout"
+              disabled={checkout.locked}
+              value={checkout.mode}
+              onChange={(event) => checkout.onModeChange(event.target.value as EnvMode)}
+            >
+              <option value="local">{resolveEnvModeLabel("local")}</option>
+              <option value="worktree">{resolveEnvModeLabel("worktree")}</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            className={row}
+            onClick={() => {
+              props.onClose();
+              requestAnimationFrame(checkout.onOpenBranch);
+            }}
+          >
+            <GitBranchIcon size={16} />
+            Branch
+            <span className={valueClass + " font-mono text-[12.5px]"}>
+              {checkout.branch ?? "Choose branch"}
+            </span>
+            <ChevronRightIcon size={13} />
+          </button>
+        </>
+      )}
+    </div>
+  );
+}

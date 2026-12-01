@@ -538,6 +538,12 @@ export function BranchToolbarBranchSelector({
   // ---------------------------------------------------------------------------
   // Combobox / list plumbing
   // ---------------------------------------------------------------------------
+  const controlsRef = useRef<HTMLDivElement>(null);
+  const branchTriggerRef = useRef<HTMLButtonElement>(null);
+  const getSettingsTrigger = () =>
+    controlsRef.current
+      ?.closest('[data-slot="composer-shell"]')
+      ?.querySelector<HTMLButtonElement>("[data-composer-settings-trigger]");
   const branchListScrollElementRef = useRef<HTMLElement | null>(null);
   const previousBranchListScrollTopRef = useRef<number | null>(null);
   const handleOpenChange = useCallback((open: boolean) => {
@@ -774,6 +780,7 @@ export function BranchToolbarBranchSelector({
       value={resolvedActiveBranch}
     >
       <div
+        ref={controlsRef}
         className={cn("flex min-w-0 items-center gap-1", className)}
         data-composer-context-control
       >
@@ -792,10 +799,11 @@ export function BranchToolbarBranchSelector({
             pointer-events-none, so the trigger itself never sees right-clicks
             while refs are loading or a branch action is pending. */}
         <span
-          className="flex min-w-0"
+          className="flex min-w-0 group-has-data-[composer-settings-trigger]/composer-surface:hidden"
           onContextMenu={(event) => handleBranchContextMenu(event, resolvedActiveBranch)}
         >
           <ComboboxTrigger
+            ref={branchTriggerRef}
             render={<Button variant="ghost" size="xs" />}
             // No press-scale: the popup aligns live to this trigger, so a
             // momentary 0.97 shrink would drag the open popup ~3px sideways.
@@ -819,6 +827,7 @@ export function BranchToolbarBranchSelector({
         </span>
       </div>
       <ComboboxPopup
+        anchor={() => getSettingsTrigger() ?? branchTriggerRef.current!}
         align="end"
         side="top"
         className="flex w-80 flex-col"

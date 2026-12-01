@@ -138,7 +138,7 @@ function SetupHeaderRow({
       ? "text-warning-foreground"
       : "text-muted-foreground";
   return (
-    <div className="border-b border-border/60 pb-2 pt-1">
+    <div className="pb-1 pt-1">
       <div
         className={cn(
           "flex h-6 min-w-0 items-baseline gap-2 px-1 text-sm leading-relaxed tabular-nums",
@@ -152,6 +152,11 @@ function SetupHeaderRow({
           <span className="block truncate">{text}</span>
           {running ? <ShimmerOverlay>{text}</ShimmerOverlay> : null}
         </span>
+        {snapshot.branch ? (
+          <span className="truncate font-mono text-[0.78125rem] text-muted-foreground">
+            {snapshot.branch}
+          </span>
+        ) : null}
         {totalElapsed !== null ? (
           <span className="ml-auto shrink-0 text-xs text-muted-foreground">
             {formatDuration(totalElapsed)}

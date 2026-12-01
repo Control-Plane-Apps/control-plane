@@ -116,6 +116,8 @@ export function AssistantCitationChip({
       className={cn(
         composer ? COMPOSER_INLINE_CHIP_CLASS_NAME : CHAT_INLINE_CHIP_CLASS_NAME,
         CONTEXT_INLINE_CHIP_TONE_CLASS_NAMES.citation,
+        composer &&
+          "h-auto min-h-7 max-w-full rounded-[10px] border-0 border-s-2 border-solid border-(--border-strong) bg-(--surface-2) px-2.5 py-1.5 text-(--text-2)",
       )}
       contentEditable={false}
       data-assistant-citation-chip="true"

@@ -305,6 +305,7 @@ import {
 import {
   useClientSettings,
   useClientSettingsHydrated,
+  useUpdateClientSettings,
   useEnvironmentSettings,
 } from "../hooks/useSettings";
 import { useNowMinute } from "../hooks/useNowMinute";
@@ -1643,6 +1644,7 @@ export default function ChatView(props: ChatViewProps) {
   }, [routeKind, routeThreadRef, routeThreadState]);
   const markThreadVisited = useUiStateStore((store) => store.markThreadVisited);
   const settings = useEnvironmentSettings(environmentId);
+  const updateClientSettings = useUpdateClientSettings();
   const setStickyComposerModelSelection = useComposerDraftStore(
     (store) => store.setStickyModelSelection,
   );
@@ -4611,7 +4613,11 @@ export default function ChatView(props: ChatViewProps) {
 
   const handleInteractionModeChange = useCallback(
     (mode: ProviderInteractionMode) => {
-      if (mode === "plan" && !interactionModeEnabled) return;
+      if (mode === "plan" && !interactionModeEnabled) {
+        if (!activeProviderStatus || activeProviderStatus.showInteractionModeToggle === false)
+          return;
+        void updateClientSettings({ planModeEnabled: true });
+      }
       if (mode === interactionMode) return;
       setComposerDraftInteractionMode(composerDraftTarget, mode);
       if (isLocalDraftThread) {
@@ -4622,6 +4628,8 @@ export default function ChatView(props: ChatViewProps) {
     [
       interactionMode,
       interactionModeEnabled,
+      activeProviderStatus,
+      updateClientSettings,
       isLocalDraftThread,
       scheduleComposerFocus,
       composerDraftTarget,
@@ -10249,6 +10257,40 @@ export default function ChatView(props: ChatViewProps) {
     ) : null
   ) : null;
 
+  const planActions =
+    activeProposedPlan &&
+    hasActionableProposedPlan(activeProposedPlan) &&
+    (showPlanFollowUpPrompt ||
+      (activeLatestTurn && activeProposedPlan.turnId === activeLatestTurn.turnId)) &&
+    !composerHasAttachments &&
+    pendingUserInputs.length === 0 &&
+    !activePendingApproval
+      ? {
+          planId: activeProposedPlan.id,
+          disabled:
+            !interactionModeEnabled ||
+            isConnecting ||
+            isSendBusy ||
+            isRevertingCheckpoint ||
+            activeEnvironmentUnavailable ||
+            feedbackUploading ||
+            threadDetailLoading ||
+            worktreeSetupBlocksSend ||
+            projectCloneSendBlockReason !== null ||
+            activeProviderStatus === null,
+          onBuild: () => {
+            void onSubmitPlanFollowUp({
+              text: buildPlanImplementationPrompt(activeProposedPlan.planMarkdown),
+              interactionMode: "default",
+            });
+          },
+          onRevise: () => {
+            handleInteractionModeChange("plan");
+            focusComposer();
+          },
+        }
+      : null;
+
   const workspaceFileDropHandlers = makeWorkspaceFileDropHandlers({
     setDragActive: setIsWorkspaceFileDragActive,
     addFiles: (files) => composerRef.current?.addDroppedFiles(files),
@@ -10405,7 +10447,7 @@ export default function ChatView(props: ChatViewProps) {
             {/* Messages Wrapper */}
             <div
               className={cn(
-                "relative flex min-h-0 flex-1 flex-col bg-background",
+                "relative flex min-h-0 flex-1 flex-col bg-(--surface)",
                 globalAssistantChrome?.inbox ? "hidden" : null,
               )}
             >
@@ -10489,6 +10531,7 @@ export default function ChatView(props: ChatViewProps) {
                   hideEmptyPlaceholder={isDraftHeroState || threadDetailLoading}
                   topFadeEnabled={!hasTimelineTopBanner}
                   showTurnMinimap={showsTurnMinimap(timelineAssistantRole)}
+                  planActions={paintOnlyDisplayedTimeline ? null : planActions}
                   assistantTimeline={assistantTimeline}
                   loadEarlier={paintOnlyDisplayedTimeline ? null : loadEarlierTurns}
                   queuedMessages={
@@ -10551,7 +10594,7 @@ export default function ChatView(props: ChatViewProps) {
               >
                 <div
                   data-chat-composer-stack="true"
-                  className="group/composer-stack pointer-events-auto relative z-10 mx-auto w-full max-w-3xl"
+                  className="group/composer-stack pointer-events-auto relative z-10 mx-auto w-full max-w-(--msg-width)"
                 >
                   {isDraftHeroState ? (
                     <div className="absolute inset-x-0 bottom-full z-0">
@@ -10585,6 +10628,49 @@ export default function ChatView(props: ChatViewProps) {
                       <ComposerSurface.Host>
                         <div ref={attachDraftHeroComposerAnchorRef} className="relative z-10">
                           <ChatComposer
+                            activeWorkStartedAt={activeWorkStartedAt}
+                            nextQueuedMessage={nextQueuedMessage}
+                            queuedSendDisabled={
+                              isSendBusy || queueBlockedByPendingRequest || queueSendGate
+                            }
+                            onSendQueuedMessage={onSteerQueuedMessage}
+                            {...(assistantChrome.showGitControls && mountComposerContextStrip
+                              ? {
+                                  checkoutSettings: {
+                                    branch: activeThreadBranch,
+                                    mode: multipleModelSelections !== null ? "worktree" : envMode,
+                                    locked:
+                                      envLocked ||
+                                      multipleModelSelections !== null ||
+                                      (isServerThread && activeWorktreePath !== null),
+                                    onModeChange: onEnvModeChange,
+                                    onOpenBranch: () =>
+                                      branchToolbarRef.current?.openBranchPicker(),
+                                  },
+                                }
+                              : {})}
+                            machineSettings={
+                              activeEnvironmentOption
+                                ? {
+                                    label: autoEnvironmentLabel ?? activeEnvironmentOption.label,
+                                    options: logicalProjectEnvironments,
+                                    selected: autoEnvironmentLabel
+                                      ? "auto"
+                                      : activeThread.environmentId,
+                                    onSelect:
+                                      !envLocked && draftId && hasMultipleEnvironments
+                                        ? onEnvironmentChange
+                                        : undefined,
+                                    onAuto:
+                                      !envLocked &&
+                                      draftId &&
+                                      hasMultipleEnvironments &&
+                                      loadBalancingSettings.loadBalancingEnabled
+                                        ? onAutoEnvironment
+                                        : undefined,
+                                  }
+                                : undefined
+                            }
                             multipleModelSelections={
                               assistantChrome.supportsMultipleModels
                                 ? multipleModelSelections
@@ -10651,6 +10737,7 @@ export default function ChatView(props: ChatViewProps) {
                             activePendingDraftAnswers={activePendingDraftAnswers}
                             activePendingQuestionIndex={activePendingQuestionIndex}
                             respondingRequestIds={respondingRequestIds}
+                            planActions={planActions}
                             showPlanFollowUpPrompt={showPlanFollowUpPrompt}
                             activeProposedPlan={activeProposedPlan}
                             activeTasksProgress={activeComposerTasksProgress}

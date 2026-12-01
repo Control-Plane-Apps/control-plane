@@ -13,12 +13,19 @@ describe("resolveThreadSyncPhase", () => {
     ).toBe("loading");
   });
 
-  it("syncs when cached detail is already visible", () => {
+  it("shows syncing only while the subscription is catching up", () => {
     expect(
       resolveThreadSyncPhase({
         detailExists: true,
         shellExists: true,
         status: "cached",
+      }),
+    ).toBeNull();
+    expect(
+      resolveThreadSyncPhase({
+        detailExists: true,
+        shellExists: true,
+        status: "synchronizing",
       }),
     ).toBe("syncing");
   });
