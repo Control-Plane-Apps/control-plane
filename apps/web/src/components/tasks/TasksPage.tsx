@@ -1,3 +1,4 @@
+import { useCompletedTaskVisibility } from "./useCompletedTaskVisibility";
 import { useTasksKeyboard } from "./useTasksKeyboard";
 import {
   allTasks,
@@ -277,7 +278,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const quickAddShortcut = shortcutLabelForCommand(keybindings, "tasks.quickAdd");
   const { expandedId, toggle, open: openTask } = useExpandedTask();
-  const [showCompleted, setShowCompleted] = useState(true);
+  const [showCompleted, setShowCompleted] = useCompletedTaskVisibility(view);
   // A link that names an excluded Project (the Assistant, an archived Project)
   // falls back to All projects, in the filter and in the URL.
   const projectFilterExcluded =

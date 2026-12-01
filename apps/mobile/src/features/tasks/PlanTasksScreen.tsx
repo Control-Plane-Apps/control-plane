@@ -1,3 +1,5 @@
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { AsyncResult } from "effect/unstable/reactivity";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { selectTaskProjectOptions } from "@t3tools/client-runtime/state/assistants";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -44,6 +46,8 @@ import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
 import { ControlPillMenu } from "../../components/ControlPill";
 import { cn } from "../../lib/cn";
+import type { Preferences } from "../../persistence/mobile-preferences";
+import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
 import { useThreadShells } from "../../state/entities";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { statusReplyTagFor } from "../status/projectStatus.logic";
@@ -173,7 +177,21 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [selecting, setSelecting] = useState(false);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [showCompleted, setShowCompleted] = useState(false);
+  const preferences = useAtomValue(mobilePreferencesAtom);
+  const savePreferences = useAtomSet(updateMobilePreferencesAtom);
+  const showCompleted =
+    AsyncResult.isSuccess(preferences) &&
+    preferences.value.expandedCompletedTaskViews?.includes(view) === true;
+  const toggleCompleted = () => {
+    savePreferences(() => (current: Preferences) => {
+      const expanded = current.expandedCompletedTaskViews ?? [];
+      return {
+        expandedCompletedTaskViews: expanded.includes(view)
+          ? expanded.filter((key) => key !== view)
+          : [...expanded, view],
+      };
+    });
+  };
   const setView = useCallback((next: PlanTasksView) => {
     setViewState(next);
     setExpandedId(null);
@@ -456,7 +474,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       <>
         <TextLink
           label={showCompleted ? "Hide completed" : `Show completed · ${done.length}`}
-          onPress={() => setShowCompleted((value) => !value)}
+          onPress={toggleCompleted}
           align="left"
         />
         {showCompleted ? <TaskCard>{renderList(done)}</TaskCard> : null}

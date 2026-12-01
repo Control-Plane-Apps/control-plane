@@ -31,6 +31,8 @@ export interface Preferences {
   readonly connectOnboardingOptOutAccounts?: ReadonlyArray<string>;
   /** Collapsed Home sections ("home-section:projects", "home-section:tasks") and Tasks folders. */
   readonly collapsedProjectGroups?: readonly string[];
+  /** Tasks views whose Completed section is open. */
+  readonly expandedCompletedTaskViews?: readonly string[];
   /** Expanded Project rows, by `assistantExpansionKey`. Project rows start collapsed. */
   readonly expandedAssistantKeys?: readonly string[];
   /** What the Return key does in the composer on a hardware keyboard. iOS only. */
@@ -100,6 +102,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     uiFont?: UiFont;
     connectOnboardingOptOutAccounts?: ReadonlyArray<string>;
     collapsedProjectGroups?: readonly string[];
+    expandedCompletedTaskViews?: readonly string[];
     expandedAssistantKeys?: readonly string[];
     composerEnterBehavior?: ComposerEnterBehavior;
     projectGroupingEnabled?: boolean;
@@ -148,6 +151,11 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (Array.isArray(parsed.collapsedProjectGroups)) {
     preferences.collapsedProjectGroups = parsed.collapsedProjectGroups.filter(
+      (key): key is string => typeof key === "string",
+    );
+  }
+  if (Array.isArray(parsed.expandedCompletedTaskViews)) {
+    preferences.expandedCompletedTaskViews = parsed.expandedCompletedTaskViews.filter(
       (key): key is string => typeof key === "string",
     );
   }

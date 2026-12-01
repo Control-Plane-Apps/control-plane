@@ -219,6 +219,18 @@ describe("mobile connection storage", () => {
     expect(fallback.updatedAt).toEqual(expect.any(Number));
   });
 
+  it("restores the expanded Completed views separately and ignores invalid entries", async () => {
+    mocks.setPreferencesJson(
+      JSON.stringify({ expandedCompletedTaskViews: ["today", 2, "week"] }),
+      10,
+    );
+    await expect(loadPreferences()).resolves.toEqual({
+      expandedCompletedTaskViews: ["today", "week"],
+    });
+    await savePreferencesPatch({ expandedCompletedTaskViews: ["week"] });
+    await expect(loadPreferences()).resolves.toEqual({ expandedCompletedTaskViews: ["week"] });
+  });
+
   it("persists thread list shelf expansion preferences", async () => {
     await expect(
       savePreferencesPatch({
