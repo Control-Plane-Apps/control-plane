@@ -79,6 +79,7 @@ export function AssistantOverview(props: AssistantOverviewProps) {
       detail: status.summary,
       tone: status.state === "queued" ? ("idle" as const) : ("working" as const),
       askId: null,
+      threadRef: null,
     }));
     const waiting = pendingAskCards(props.asks, new Set(dismissedAskIds))
       .toReversed()
@@ -97,6 +98,7 @@ export function AssistantOverview(props: AssistantOverviewProps) {
           detail: `Asked ${who} · ${formatStatusAge(ask.createdAt, now)}`,
           tone: "working" as const,
           askId: ask.askId,
+          threadRef: null,
         };
       });
     return [...waiting, ...handoffs, ...own];
@@ -191,7 +193,7 @@ export function AssistantOverview(props: AssistantOverviewProps) {
                 )}
               />
               <div className="min-w-0 flex-1">
-                {"threadRef" in entry ? (
+                {entry.threadRef !== null ? (
                   <Link
                     to="/$environmentId/$threadId"
                     params={buildThreadRouteParams(entry.threadRef)}
