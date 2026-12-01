@@ -751,7 +751,8 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
               <div
                 ref={mainRef}
                 className={cn(
-                  "mx-auto w-full max-w-[980px] px-5 pt-8 sm:px-10 sm:pt-10",
+                  "mx-auto w-full px-5 pt-8 sm:px-10 sm:pt-10",
+                  view === "today" ? "@container/today max-w-[1360px]" : "max-w-[980px]",
                   selectedTasks.length > 0 ? "pb-28" : "pb-16",
                 )}
               >
@@ -793,8 +794,15 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
                     goTo(next, projectFilter === null ? {} : { project: projectFilter })
                   }
                 />
-                <div className="flex flex-col gap-9 lg:flex-row lg:gap-12">
-                  <div className="min-w-0 flex-1">
+                <div
+                  className={cn(
+                    "flex flex-col gap-9",
+                    view === "today"
+                      ? "@min-[54rem]/today:flex-row @min-[54rem]/today:justify-between"
+                      : "lg:flex-row lg:gap-12",
+                  )}
+                >
+                  <div className={cn("min-w-0 flex-1", view === "today" && "max-w-[760px]")}>
                     {environmentId !== null &&
                     !taskEnvironmentStatus.connected &&
                     taskEnvironmentStatus.phase !== null ? (
@@ -810,7 +818,14 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
                     {body}
                   </div>
                   {aside !== null ? (
-                    <aside className="flex shrink-0 flex-col gap-9 pt-1.5 lg:w-[260px]">
+                    <aside
+                      className={cn(
+                        "flex min-w-0 shrink-0 flex-col gap-9 pt-1.5",
+                        view === "today"
+                          ? "max-w-[760px] @min-[54rem]/today:w-[clamp(380px,36cqw,420px)]"
+                          : "lg:w-[260px]",
+                      )}
+                    >
                       {aside}
                     </aside>
                   ) : null}

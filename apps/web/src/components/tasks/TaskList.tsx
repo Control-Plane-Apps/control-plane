@@ -11,6 +11,7 @@ import type { Task } from "@t3tools/contracts";
 import { PlusIcon } from "lucide-react";
 import { useId, useMemo, useState, type ReactNode, type MouseEvent } from "react";
 
+import { cn } from "../../lib/utils";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Button } from "../ui/button";
 import {
@@ -194,6 +195,7 @@ export function ProposedTasks(props: {
             key={task.id}
             task={task}
             context={context}
+            compact={props.variant === "card"}
             showHome={
               props.variant !== "card" ||
               task.home.kind !== "date" ||
@@ -211,6 +213,7 @@ export function ProposedTasks(props: {
 function ProposedTaskRow(props: {
   readonly task: Task;
   readonly context: TaskRowContext;
+  readonly compact: boolean;
   readonly showHome: boolean;
   readonly showWorkstream: boolean;
 }) {
@@ -221,16 +224,39 @@ function ProposedTaskRow(props: {
     task.links?.statusId === undefined
       ? undefined
       : project?.assistant?.statuses?.find((s) => s.id === task.links!.statusId);
+  const sourceLabel = source ? `${source.title} coordinator` : "Coordinator";
+  const homeLabel = props.showHome ? formatTaskHome(task.home, context.today) : null;
   return (
     <li
       data-task-id={task.id}
-      className="flex min-w-0 flex-col gap-2.5 rounded-(--r-panel) p-3 ring-1 ring-border ring-inset transition-colors duration-700 data-[highlighted=true]:bg-(--selected)"
+      className={cn(
+        "min-w-0 rounded-(--r-panel) ring-1 ring-border ring-inset transition-colors duration-700 data-[highlighted=true]:bg-(--selected)",
+        props.compact
+          ? "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1.5 px-3 py-2.5"
+          : "flex flex-col gap-2.5 p-3",
+      )}
     >
-      <span className="break-words text-sm leading-5">{task.title}</span>
-      <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[12.5px] leading-[17px] text-(--text-3)">
-        {source ? <ProjectFavicon project={source} className="size-4" /> : null}
-        <span>{source ? `${source.title} coordinator` : "Coordinator"}</span>
-        {props.showHome ? <span>· {formatTaskHome(task.home, context.today)}</span> : null}
+      <span
+        className={cn("break-words text-sm leading-5", props.compact && "col-span-2 line-clamp-2")}
+        title={props.compact ? task.title : undefined}
+      >
+        {task.title}
+      </span>
+      <div
+        className={cn(
+          "flex min-w-0 items-center gap-x-1.5 gap-y-1 text-[12.5px] leading-[17px] text-(--text-3)",
+          props.compact ? "overflow-hidden whitespace-nowrap" : "flex-wrap",
+        )}
+      >
+        {source ? <ProjectFavicon project={source} className="size-4 shrink-0" /> : null}
+        <span className={props.compact ? "truncate" : undefined} title={sourceLabel}>
+          {sourceLabel}
+        </span>
+        {homeLabel !== null ? (
+          <span className={props.compact ? "truncate" : undefined} title={homeLabel}>
+            · {homeLabel}
+          </span>
+        ) : null}
         {props.showWorkstream && status ? (
           <span className="inline-flex items-center gap-1">
             <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-success" />
@@ -238,7 +264,7 @@ function ProposedTaskRow(props: {
           </span>
         ) : null}
       </div>
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className={cn("flex items-center gap-1.5", !props.compact && "flex-wrap")}>
         <Button
           size="compact"
           className="px-3 text-[12.5px] sm:text-[12.5px]"
