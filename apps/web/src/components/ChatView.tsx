@@ -437,8 +437,7 @@ import {
   type EnvironmentOption,
   resolveEffectiveEnvMode,
   resolveLocalCheckoutBranchMismatch,
-  shouldShowComposerContextStrip,
-  shouldShowEnvironmentIndicator,
+  resolveBranchToolbarValue,
 } from "./BranchToolbar.logic";
 import {
   getProviderStatusBannerKey,
@@ -1719,9 +1718,6 @@ export default function ChatView(props: ChatViewProps) {
   const composerRef = useComposerHandleContext() ?? localComposerRef;
   const branchToolbarRef = useRef<BranchToolbarHandle>(null);
   const pasteAsTextShortcutUntilRef = useRef(0);
-  const [restingComposerControlsHost, setRestingComposerControlsHost] =
-    useState<HTMLDivElement | null>(null);
-  const [restingComposerControlsVisible, setRestingComposerControlsVisible] = useState(false);
   const citeAssistantText = useCallback(
     (citation: AssistantCitation, sourceAnchor: AssistantCitationSourceAnchor) => {
       const inserted = composerRef.current?.citeAssistantText(citation, sourceAnchor) ?? false;
@@ -2543,12 +2539,6 @@ export default function ChatView(props: ChatViewProps) {
     logicalProjectEnvironments.find(
       (environment) => environment.environmentId === activeThread?.environmentId,
     ) ?? null;
-  const showComposerEnvironmentIndicator = shouldShowEnvironmentIndicator({
-    activeEnvironment: activeEnvironmentOption,
-    canPickEnvironment: hasMultipleEnvironments,
-    alwaysShow: assistantRole !== null,
-  });
-
   const openPullRequestDialog = useCallback(
     (reference?: string) => {
       if (!canCheckoutPullRequestIntoThread) {
@@ -3859,21 +3849,6 @@ export default function ChatView(props: ChatViewProps) {
     // Only a server thread can already work in a worktree; a Project draft
     // starts Local even if it carries one from before a Convert.
     worktreePath: isServerThread ? (activeThread?.worktreePath ?? null) : null,
-  });
-  // Keep a hidden, off-flow strip mounted for existing threads so the composer
-  // can measure whether its relocated controls fit. The visible chrome remains
-  // content-driven: Git/environment context or controls that actually fit.
-  const mountComposerContextStrip = shouldShowComposerContextStrip({
-    hasActiveProject: activeProject !== null,
-    isGitRepo: assistantChrome.showGitControls,
-    showEnvironmentIndicator: showComposerEnvironmentIndicator,
-    hostsRestingComposerControls: routeKind === "server",
-  });
-  const showComposerContextStrip = shouldShowComposerContextStrip({
-    hasActiveProject: activeProject !== null,
-    isGitRepo: assistantChrome.showGitControls,
-    showEnvironmentIndicator: showComposerEnvironmentIndicator,
-    hostsRestingComposerControls: routeKind === "server" && restingComposerControlsVisible,
   });
   const terminalShortcutLabelOptions = useMemo(
     () => ({
@@ -10743,25 +10718,36 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
-                    <ComposerSurface.Shell contextStrip={showComposerContextStrip}>
+                    <ComposerSurface.Shell>
                       <ComposerSurface.Host>
                         <div ref={attachDraftHeroComposerAnchorRef} className="relative z-10">
                           <ChatComposer
-                            {...(assistantChrome.showGitControls && mountComposerContextStrip
-                              ? {
-                                  checkoutSettings: {
-                                    branch: activeThreadBranch,
-                                    mode: multipleModelSelections !== null ? "worktree" : envMode,
+                            checkoutSettings={
+                              activeProject
+                                ? {
+                                    currentWorktree:
+                                      activeWorktreePath !== null &&
+                                      multipleModelSelections === null,
+                                    branch: resolveBranchToolbarValue({
+                                      envMode: sendEnvMode,
+                                      activeWorktreePath,
+                                      activeThreadBranch,
+                                      currentGitBranch: gitStatusQuery.data?.refName ?? null,
+                                    }),
+                                    mode:
+                                      multipleModelSelections !== null ? "worktree" : sendEnvMode,
                                     locked:
+                                      !assistantChrome.showGitControls ||
                                       envLocked ||
                                       multipleModelSelections !== null ||
                                       (isServerThread && activeWorktreePath !== null),
                                     onModeChange: onEnvModeChange,
-                                    onOpenBranch: () =>
-                                      branchToolbarRef.current?.openBranchPicker(),
-                                  },
-                                }
-                              : {})}
+                                    onOpenBranch: assistantChrome.showGitControls
+                                      ? () => branchToolbarRef.current?.openBranchPicker()
+                                      : undefined,
+                                  }
+                                : undefined
+                            }
                             machineSettings={
                               activeEnvironmentOption
                                 ? {
@@ -10878,11 +10864,6 @@ export default function ChatView(props: ChatViewProps) {
                             pullRequestRepository={
                               supportsPullRequests ? activeProjectRepository : null
                             }
-                            restingControlsHost={restingComposerControlsHost}
-                            restingControlsHaveLeadingContext={
-                              assistantChrome.showGitControls || showComposerEnvironmentIndicator
-                            }
-                            onRestingControlsVisibilityChange={setRestingComposerControlsVisible}
                             getTimelineScrollableNode={getTimelineScrollableNode}
                             isTimelineAtLogicalEnd={isTimelineAtLogicalEnd}
                             timelineOverflows={timelineOverflows}
@@ -10930,7 +10911,7 @@ export default function ChatView(props: ChatViewProps) {
                           data-terminal-open={terminalUiState.terminalOpen ? "true" : undefined}
                           className="relative z-0"
                         >
-                          {mountComposerContextStrip && (
+                          {activeProject && assistantChrome.showGitControls && (
                             <div className="pointer-events-auto">
                               <BranchToolbar
                                 forceNewWorktree={
@@ -10940,9 +10921,7 @@ export default function ChatView(props: ChatViewProps) {
                                 ref={branchToolbarRef}
                                 environmentId={activeThread.environmentId}
                                 threadId={activeThread.id}
-                                showGitControls={assistantChrome.showGitControls}
                                 {...(routeKind === "draft" && draftId ? { draftId } : {})}
-                                onEnvModeChange={onEnvModeChange}
                                 startFromOrigin={startFromOrigin}
                                 onStartFromOriginChange={onStartFromOriginChange}
                                 {...(canOverrideServerThreadEnvMode
@@ -10960,20 +10939,6 @@ export default function ChatView(props: ChatViewProps) {
                                 {...(canCheckoutPullRequestIntoThread
                                   ? { onCheckoutPullRequestRequest: openPullRequestDialog }
                                   : {})}
-                                {...(hasMultipleEnvironments ? { onEnvironmentChange } : {})}
-                                autoEnvironmentLabel={autoEnvironmentLabel}
-                                alwaysShowEnvironmentIndicator={assistantRole !== null}
-                                onAutoEnvironment={
-                                  draftId &&
-                                  !envLocked &&
-                                  hasMultipleEnvironments &&
-                                  loadBalancingSettings.loadBalancingEnabled
-                                    ? onAutoEnvironment
-                                    : undefined
-                                }
-                                availableEnvironments={logicalProjectEnvironments}
-                                composerControlsHostRef={setRestingComposerControlsHost}
-                                contextStripVisible={showComposerContextStrip}
                               />
                             </div>
                           )}

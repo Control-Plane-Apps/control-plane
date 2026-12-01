@@ -22,9 +22,10 @@ export interface ComposerMachineSettings {
 export interface ComposerCheckoutSettings {
   branch: string | null;
   mode: EnvMode;
+  currentWorktree?: boolean;
   locked: boolean;
   onModeChange: (mode: EnvMode) => void;
-  onOpenBranch: () => void;
+  onOpenBranch?: (() => void) | undefined;
 }
 
 const compactOptionLabels: Readonly<Record<string, string>> = {
@@ -118,6 +119,7 @@ export function ComposerSettings(props: {
   modelLabel: string;
   modelDisabled?: boolean | undefined;
   onOpenModel: () => void;
+  onSetupProvider?: () => void;
   traits: ReactNode;
   interactionMode: ProviderInteractionMode;
   supportsPlan: boolean;
@@ -129,16 +131,28 @@ export function ComposerSettings(props: {
   onClose: () => void;
 }) {
   const { checkout, machine } = props;
+  const currentCheckoutLabel = checkout?.currentWorktree
+    ? "Current worktree"
+    : resolveEnvModeLabel("local");
   return (
     <div aria-label="Composer settings" className="w-[20.625rem] max-w-full p-1.5">
       <button
         type="button"
         className={row}
-        disabled={props.modelDisabled}
-        onClick={props.onOpenModel}
+        disabled={props.modelDisabled && !props.onSetupProvider}
+        onClick={
+          props.onSetupProvider
+            ? () => {
+                props.onClose();
+                props.onSetupProvider?.();
+              }
+            : props.onOpenModel
+        }
       >
         <SparklesIcon className="size-4 shrink-0" /> Model{" "}
-        <span className={valueClass}>{props.modelLabel}</span>
+        <span className={valueClass}>
+          {props.onSetupProvider ? "Open provider settings" : props.modelLabel}
+        </span>
         <ChevronRightIcon className="size-[0.8125rem] shrink-0" />
       </button>
       {props.traits}
@@ -206,7 +220,12 @@ export function ComposerSettings(props: {
         <>
           <label className={row}>
             <FolderIcon className="size-4 shrink-0" />
-            Checkout<span className={valueClass}>{resolveEnvModeLabel(checkout.mode)}</span>
+            Checkout
+            <span className={valueClass}>
+              {checkout.currentWorktree || checkout.mode === "local"
+                ? currentCheckoutLabel
+                : resolveEnvModeLabel("worktree")}
+            </span>
             {!checkout.locked && <ChevronRightIcon className="size-[0.8125rem] shrink-0" />}
             <select
               className={selectClass}
@@ -215,14 +234,16 @@ export function ComposerSettings(props: {
               value={checkout.mode}
               onChange={(event) => checkout.onModeChange(event.target.value as EnvMode)}
             >
-              <option value="local">{resolveEnvModeLabel("local")}</option>
+              <option value="local">{currentCheckoutLabel}</option>
               <option value="worktree">{resolveEnvModeLabel("worktree")}</option>
             </select>
           </label>
           <button
             type="button"
             className={row}
+            disabled={!checkout.onOpenBranch}
             onClick={() => {
+              if (!checkout.onOpenBranch) return;
               props.onClose();
               requestAnimationFrame(checkout.onOpenBranch);
             }}
@@ -230,9 +251,9 @@ export function ComposerSettings(props: {
             <GitBranchIcon className="size-4 shrink-0" />
             Branch
             <span className={valueClass + " font-mono text-[length:var(--fs-secondary)]"}>
-              {checkout.branch ?? "Choose branch"}
+              {checkout.branch ?? (checkout.onOpenBranch ? "Choose branch" : "Unavailable")}
             </span>
-            <ChevronRightIcon className="size-[0.8125rem] shrink-0" />
+            {checkout.onOpenBranch && <ChevronRightIcon className="size-[0.8125rem] shrink-0" />}
           </button>
         </>
       )}

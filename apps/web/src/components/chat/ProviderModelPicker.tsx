@@ -46,7 +46,6 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   activeProviderIconClassName?: string;
   instanceIndicatorBackground?: string;
   size?: ComposerControlSize;
-  isComposerOwned?: boolean;
   disabled?: boolean;
   terminalOpen?: boolean;
   settingsMenu?: Omit<
@@ -223,7 +222,9 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           <ComposerControl
             data-composer-settings-trigger={props.settingsMenu ? "" : undefined}
             data-composer-shortcut={
-              props.settingsMenu ? "composer.mode composer.effort" : undefined
+              props.settingsMenu
+                ? "composer.host composer.effort composer.mode composer.workspace"
+                : undefined
             }
             aria-label={
               props.settingsMenu ? "Composer settings" : (props.triggerAriaLabel ?? allModelNames)
@@ -233,7 +234,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             data-chat-provider-model-picker="true"
             className={cn(
               "min-w-0 shrink justify-between whitespace-nowrap",
-              !props.isComposerOwned && "max-w-48 sm:max-w-56",
+              !props.settingsMenu && "max-w-48 sm:max-w-56",
               props.triggerClassName,
             )}
             disabled={props.disabled && !props.settingsMenu}
@@ -309,7 +310,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         </span>
       </PopoverTrigger>
       <PopoverPopup
-        {...(props.isComposerOwned ? composerFloatingLayerProps : {})}
+        {...(props.settingsMenu ? composerFloatingLayerProps : {})}
         align="start"
         {...(showSettings
           ? {
@@ -348,7 +349,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         {showSettings && props.settingsMenu ? (
           <ComposerSettings
             {...props.settingsMenu}
-            modelLabel={multipleLabel ?? triggerTitle}
+            modelLabel={props.triggerLabel ?? multipleLabel ?? triggerTitle}
             modelDisabled={props.disabled}
             onOpenModel={() => setSettingsVisible(false)}
             onClose={() => setIsMenuOpen(false)}

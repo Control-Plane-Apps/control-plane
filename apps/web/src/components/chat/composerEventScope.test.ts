@@ -62,10 +62,10 @@ describe("composer menu focus", () => {
 });
 
 describe("composer event scopes", () => {
-  it("recognizes events from the portaled resting controls", () => {
+  it("recognizes the in-card settings chip without expanding the compact prompt", () => {
     vi.stubGlobal("Element", FakeElement);
 
-    const target = new FakeElement('[data-chat-composer-resting-controls="true"]');
+    const target = new FakeElement("[data-composer-settings-trigger]");
     expect(isInsideRestingComposerControlScope(target as unknown as EventTarget)).toBe(true);
   });
 

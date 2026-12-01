@@ -1399,10 +1399,6 @@ html [data-user-message-body] .chat-markdown :not(pre) > code {
   position: relative;
 }
 
-.ultrathink-chroma {
-  filter: saturate(1.2);
-}
-
 @keyframes preview-loading-progress {
   from {
     transform: scaleX(0.04);
