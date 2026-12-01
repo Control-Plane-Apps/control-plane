@@ -1513,6 +1513,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                 ? "text-foreground"
                 : "text-[var(--text-2)]",
             ),
+        (status === "input" || status === "approval") && "font-semibold text-(--text)",
+        status === "failed" && "font-medium text-(--bad-text)",
         variant === "slim" && status === "working" && "workbench-sidebar-working",
         isRegeneratingTitle && "opacity-[0.55]",
       )}
