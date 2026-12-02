@@ -338,7 +338,7 @@ export function TaskRow(props: {
     >
       <div
         className={cn(
-          "relative flex flex-col rounded-[10px] px-2.5 transition-colors duration-150",
+          "relative flex flex-col rounded-[10px] ps-(--task-content-start) pe-2.5 transition-colors duration-150",
           expanded
             ? "bg-(--surface-2) py-3 ring-1 ring-border ring-inset"
             : "py-[9px] hover:bg-(--hover) group-data-[selected=true]/task:bg-(--selected) group-data-[highlighted=true]/task:bg-(--selected)",
@@ -354,7 +354,7 @@ export function TaskRow(props: {
                 {...listeners}
                 aria-label={`Reorder ${task.title}`}
                 className={cn(
-                  "inline-flex size-4.5 shrink-0 cursor-grab items-center justify-center rounded text-(--text-3) hover:text-(--text) active:cursor-grabbing opacity-0 outline-none",
+                  "absolute start-2.5 inline-flex size-4.5 shrink-0 cursor-grab items-center justify-center rounded text-(--text-3) hover:text-(--text) active:cursor-grabbing opacity-0 outline-none",
                   "group-hover/task:opacity-100 group-focus-within/task:opacity-100 focus-visible:ring-2 focus-visible:ring-ring",
                   isDragging && "cursor-grabbing opacity-100",
                 )}

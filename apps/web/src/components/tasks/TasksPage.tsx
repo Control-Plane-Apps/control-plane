@@ -64,6 +64,7 @@ import {
   AddTaskRow,
   ProposedTasks,
   TaskDragPreview,
+  TaskGroupCard,
   TaskList,
   TasksSectionLabel,
   useExpandedTask,
@@ -493,7 +494,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
         >
           {showCompleted ? "Completed" : "Show completed"} · {done.length}
         </button>
-        {showCompleted ? list(done, label, false) : null}
+        {showCompleted ? <TaskGroupCard>{list(done, label, false)}</TaskGroupCard> : null}
       </>
     ) : null;
   let aside: ReactNode = null;
@@ -514,7 +515,9 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
       body = (
         <div>
           <div className="pt-4">
-            <AddTaskRow onAdd={add({ kind: "date", date: today })} />
+            <TaskGroupCard>
+              <AddTaskRow onAdd={add({ kind: "date", date: today })} />
+            </TaskGroupCard>
           </div>
           {quickAddShortcut ? (
             <p className="flex items-center gap-2 pt-3 text-muted-foreground text-sm">
@@ -529,8 +532,10 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
           {open.length === 0 && proposals.length === 0 ? (
             <p className="py-6 text-muted-foreground text-sm">Nothing on today's plate.</p>
           ) : null}
-          {list(open, "Today")}
-          <AddTaskRow onAdd={add({ kind: "date", date: today })} />
+          <TaskGroupCard>
+            {list(open, "Today")}
+            <AddTaskRow onAdd={add({ kind: "date", date: today })} />
+          </TaskGroupCard>
           {completedSection(done, "Completed today")}
         </div>
       );
@@ -572,8 +577,10 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
           onSave={saveIntent(horizon)}
         />
         <TasksSectionLabel>Committed</TasksSectionLabel>
-        {list(committed, "Committed", true, true)}
-        <AddTaskRow onAdd={add({ kind: "period", horizon, ...period })} />
+        <TaskGroupCard>
+          {list(committed, "Committed", true, true)}
+          <AddTaskRow onAdd={add({ kind: "period", horizon, ...period })} />
+        </TaskGroupCard>
         {completedSection(committedTasks(tasks, horizon, today, "completed"))}
       </>
     );
@@ -617,19 +624,47 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
               label={formatTaskDayTitle(group.date)}
               className="rounded-xl transition-colors data-[day-drop-over=true]:outline-dashed data-[day-drop-over=true]:outline-primary data-[day-drop-over=true]:bg-primary/5"
             >
-              <div className="flex items-baseline gap-2">
-                <TasksSectionLabel>{formatTaskDayTitle(group.date)}</TasksSectionLabel>
-                <span className="text-muted-foreground text-xs">
-                  {formatUpcomingOffset(group.date, today)}
-                </span>
-                <span className="ms-auto text-muted-foreground text-xs">
-                  {group.tasks.length === 0
-                    ? ""
-                    : `${group.tasks.length} ${group.tasks.length === 1 ? "task" : "tasks"}`}
-                </span>
-              </div>
-              {list(group.tasks, formatTaskDayTitle(group.date), true, true)}
-              <AddTaskRow onAdd={add({ kind: "date", date: group.date })} />
+              {group.tasks.length === 0 ? (
+                <details
+                  onToggle={(event) => {
+                    if (event.currentTarget.open)
+                      event.currentTarget.querySelector("input")?.focus();
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Escape" || !event.currentTarget.open) return;
+                    event.stopPropagation();
+                    event.currentTarget.open = false;
+                    event.currentTarget.querySelector("summary")?.focus();
+                  }}
+                >
+                  <summary className="flex cursor-pointer list-none flex-wrap items-baseline gap-x-2 rounded-md py-1.5 text-[length:var(--fs-secondary)] text-(--text-3) hover:bg-(--hover) focus-visible:outline-2 focus-visible:outline-ring">
+                    <span className="font-medium">{formatTaskDayTitle(group.date)}</span>
+                    <span className="text-xs">{formatUpcomingOffset(group.date, today)}</span>
+                    <span className="ms-auto">
+                      Nothing planned · <span className="text-(--text-2)">+ Add</span>
+                    </span>
+                  </summary>
+                  <TaskGroupCard>
+                    <AddTaskRow onAdd={add({ kind: "date", date: group.date })} />
+                  </TaskGroupCard>
+                </details>
+              ) : (
+                <>
+                  <div className="flex items-baseline gap-2">
+                    <TasksSectionLabel>{formatTaskDayTitle(group.date)}</TasksSectionLabel>
+                    <span className="text-muted-foreground text-xs">
+                      {formatUpcomingOffset(group.date, today)}
+                    </span>
+                    <span className="ms-auto text-muted-foreground text-xs">
+                      {group.tasks.length} {group.tasks.length === 1 ? "task" : "tasks"}
+                    </span>
+                  </div>
+                  <TaskGroupCard>
+                    {list(group.tasks, formatTaskDayTitle(group.date), true, true)}
+                    <AddTaskRow onAdd={add({ kind: "date", date: group.date })} />
+                  </TaskGroupCard>
+                </>
+              )}
               {completedSection(
                 completedGroups.find((entry) => entry.date === group.date)?.tasks ?? [],
               )}
@@ -710,16 +745,20 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
             done.length === 0 ? (
               <p className="py-6 text-muted-foreground text-sm">Nothing completed yet.</p>
             ) : (
-              list(done, "Completed", false)
+              <TaskGroupCard>{list(done, "Completed", false)}</TaskGroupCard>
             )
           ) : (
             <>
-              {list(open, "Tasks", filter !== "all")}
-              {filter !== "recurring" ? <AddTaskRow onAdd={add(addHome)} /> : null}
+              {filter !== "recurring" ? (
+                <TaskGroupCard>
+                  {list(open, "Tasks", filter !== "all")}
+                  <AddTaskRow onAdd={add(addHome)} />
+                </TaskGroupCard>
+              ) : null}
               {recurring.length > 0 ? (
                 <>
                   {filter === "all" ? <TasksSectionLabel>Recurring</TasksSectionLabel> : null}
-                  {list(recurring, "Recurring")}
+                  <TaskGroupCard>{list(recurring, "Recurring")}</TaskGroupCard>
                 </>
               ) : null}
               {completedSection(done)}
