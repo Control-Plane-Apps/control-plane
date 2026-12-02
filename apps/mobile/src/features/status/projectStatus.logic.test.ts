@@ -11,6 +11,7 @@ import {
   applyStatusReplyTag,
   describeDecisionDeadline,
   describeRemoteAgent,
+  describeLiveAgent,
   formatStatusAge,
   groupProjectStatuses,
   HOLD_BUTTON_LABEL,
@@ -238,6 +239,32 @@ describe("stalled rows", () => {
   });
 });
 
+it("shows local attention states and keeps ordinary labels compact", () => {
+  type Shell = NonNullable<Parameters<typeof describeLiveAgent>[0]>;
+  const shell: Shell = {
+    title: "Field report",
+    archivedAt: null,
+    settledAt: null,
+    latestTurn: null,
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    session: null,
+    backgroundLiveness: null,
+  };
+  expect(describeLiveAgent({ ...shell, hasPendingApprovals: true })?.label).toBe(
+    "Field report · needs approval",
+  );
+  expect(describeLiveAgent({ ...shell, hasPendingUserInput: true })?.label).toBe(
+    "Field report · needs input",
+  );
+  expect(
+    describeLiveAgent({ ...shell, session: { status: "error" } as Shell["session"] })?.label,
+  ).toBe("Field report · failed");
+  expect(describeLiveAgent({ ...shell, backgroundLiveness: "monitoring" })?.label).toBe(
+    "Field report",
+  );
+});
+
 describe("remote linked agent labels", () => {
   const agent: StatusRemoteAgent = {
     title: "Field report",
@@ -274,10 +301,14 @@ describe("remote linked agent labels", () => {
     expect(describeRemoteAgent(agent, "connected", false, now).canOpen).toBe(false);
   });
 
-  it("leaves attention state in the dot and accessible description", () => {
-    for (const phase of ["waiting_for_approval", "waiting_for_input", "failed"] as const) {
+  it("names attention states beside the title", () => {
+    for (const [phase, state] of [
+      ["waiting_for_approval", "needs approval"],
+      ["waiting_for_input", "needs input"],
+      ["failed", "failed"],
+    ] as const) {
       expect(describeRemoteAgent({ ...agent, phase }, "connected", true, now)).toMatchObject({
-        label: agent.title,
+        label: `${agent.title} · ${state}`,
         tone: "attention",
         description: `Field report · ${phase.replaceAll("_", " ")} · NickPC`,
       });

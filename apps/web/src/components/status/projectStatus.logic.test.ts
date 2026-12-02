@@ -262,10 +262,19 @@ describe("describeLiveAgent", () => {
       ),
     ).toEqual({ label: "PDF agent", description: "PDF agent · working 14m", tone: "working" });
     expect(describeLiveAgent(shell({ hasPendingApprovals: true }), NOW)).toEqual({
-      label: "PDF agent",
+      label: "PDF agent · needs approval",
       description: "PDF agent · needs approval",
       tone: "attention",
     });
+    expect(describeLiveAgent(shell({ hasPendingUserInput: true }), NOW)?.label).toBe(
+      "PDF agent · needs input",
+    );
+    expect(
+      describeLiveAgent(
+        shell({ session: { status: "error" } as NonNullable<Shell>["session"] }),
+        NOW,
+      )?.label,
+    ).toBe("PDF agent · failed");
     expect(describeLiveAgent(shell(), NOW)).toEqual({
       label: "PDF agent",
       description: "PDF agent · idle",
@@ -497,10 +506,14 @@ describe("remote linked agent labels", () => {
     expect(describeRemoteAgent(agent, "connected", false, now).canOpen).toBe(false);
   });
 
-  it("leaves attention state in the dot and accessible description", () => {
-    for (const phase of ["waiting_for_approval", "waiting_for_input", "failed"] as const) {
+  it("names attention states beside the title", () => {
+    for (const [phase, state] of [
+      ["waiting_for_approval", "needs approval"],
+      ["waiting_for_input", "needs input"],
+      ["failed", "failed"],
+    ] as const) {
       expect(describeRemoteAgent({ ...agent, phase }, "connected", true, now)).toMatchObject({
-        label: agent.title,
+        label: `${agent.title} · ${state}`,
         tone: "attention",
         description: `Field report · ${phase.replaceAll("_", " ")} · NickPC`,
       });

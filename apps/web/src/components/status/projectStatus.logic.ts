@@ -228,17 +228,26 @@ export function describeRemoteAgent(
   const active = agent.state === "open" || agent.state === "pending";
   const offlineAt = statusRemoteAgentOfflineAt(agent);
   const offline = offlineAt !== null && nowMs >= offlineAt;
-  const needsAttention =
-    offline ||
-    agent.state === "lost" ||
-    (agent.state === "open" &&
-      (agent.phase === "failed" ||
-        agent.phase === "waiting_for_input" ||
-        agent.phase === "waiting_for_approval"));
+  let attentionState: string | undefined;
+  if (offline) attentionState = "Offline";
+  else if (agent.state === "lost") attentionState = "failed";
+  else if (agent.state === "open") {
+    switch (agent.phase) {
+      case "waiting_for_input":
+        attentionState = "needs input";
+        break;
+      case "waiting_for_approval":
+        attentionState = "needs approval";
+        break;
+      case "failed":
+        attentionState = "failed";
+        break;
+    }
+  }
   const working =
     agent.state === "pending" ||
     (active && (agent.phase === "starting" || agent.phase === "running"));
-  const tone: LiveAgentTone = needsAttention ? "attention" : working ? "working" : "idle";
+  const tone: LiveAgentTone = attentionState ? "attention" : working ? "working" : "idle";
   const disabledReason =
     connectionPhase === undefined
       ? `Add ${agent.machineLabel} under Settings, Connections to open this thread`
@@ -248,7 +257,7 @@ export function describeRemoteAgent(
           ? `Thread unavailable on ${agent.machineLabel}`
           : null;
   return {
-    label: offline ? `${agent.title} · Offline` : agent.title,
+    label: attentionState ? `${agent.title} · ${attentionState}` : agent.title,
     tone,
     canOpen: disabledReason === null,
     description: disabledReason ? `${fullLabel}. ${disabledReason}` : fullLabel,
@@ -278,7 +287,7 @@ export function describeLiveAgent(shell: LiveAgentShell | null, nowMs: number) {
   if (!title || title === shell.id) return null;
   const status = resolveSidebarThreadStatus(shell);
   const present = (tone: LiveAgentTone, state: string) => ({
-    label: shell.title,
+    label: tone === "attention" ? `${shell.title} · ${state}` : shell.title,
     tone,
     description: `${shell.title} · ${state}`,
   });
