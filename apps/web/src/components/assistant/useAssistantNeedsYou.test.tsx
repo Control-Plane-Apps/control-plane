@@ -1,4 +1,5 @@
 import { EnvironmentId, type AssistantNeedsYouResult } from "@t3tools/contracts";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { act } from "react";
 import * as Cause from "effect/Cause";
@@ -174,7 +175,13 @@ it("shares the list and count across servers using the Assistant home's reach", 
         project,
         projectKey: project.id,
         coordinator: null,
-        agents: [],
+        agents: [
+          {
+            id: "working-agent",
+            environmentId: project.environmentId,
+            session: { status: "running" },
+          } as unknown as EnvironmentThreadShell,
+        ],
       })),
       environments: [],
       serverConfigs: new Map(),
@@ -248,6 +255,7 @@ it("shares the list and count across servers using the Assistant home's reach", 
   expect(projectRow.findAllByProps({ "aria-label": "New thread in control-plane" })).toHaveLength(
     1,
   );
+  expect(projectRow.findAllByProps({ role: "img", "aria-label": "Working" })).toHaveLength(1);
   assertConsumersAgree(2);
   expect(renderedText(renderer.toJSON())).toContain("control-plane");
   expect(renderedText(renderer.toJSON())).not.toContain("other");

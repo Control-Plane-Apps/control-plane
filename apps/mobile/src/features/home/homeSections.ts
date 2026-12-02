@@ -89,6 +89,7 @@ export interface HomeTasksEmptyItem {
 export interface HomeProjectItem {
   readonly type: "project";
   readonly key: string;
+  readonly showWorkingDot: boolean;
   readonly titleState: SidebarTitleState;
   readonly expansionKey: string;
   readonly project: EnvironmentProject;
@@ -496,16 +497,28 @@ export function buildHomeSections(input: HomeSectionsInput): HomeSections {
       if (searching && !projectMatches && !hasHits) continue;
 
       const expanded = searching || input.expandedAssistantKeys.has(expansionKey);
+      const hiddenStates = expanded
+        ? []
+        : [
+            ...(entry.coordinator ? [titleStateOf(entry.coordinator, project)] : []),
+            ...sections.standing.map((t) => titleStateOf(t, project)),
+            ...sections.active.map((t) => titleStateOf(t, project)),
+          ];
+      const isWorking = (thread: EnvironmentThreadShell) =>
+        titleStateOf(thread, project) === "working";
       projectItems.push({
         type: "project",
+        showWorkingDot:
+          !expanded &&
+          (hiddenStates.includes("working") ||
+            sections.snoozed.some(isWorking) ||
+            sections.settled.some(isWorking)),
         key: `project:${expansionKey}`,
         titleState: expanded
           ? "idle"
           : rollupSidebarTitleState([
               ...(projectNeedsYouCount(project) > 0 ? ["needs-you" as const] : []),
-              ...(entry.coordinator ? [titleStateOf(entry.coordinator, project)] : []),
-              ...sections.standing.map((t) => titleStateOf(t, project)),
-              ...sections.active.map((t) => titleStateOf(t, project)),
+              ...hiddenStates,
             ]),
         expansionKey,
         project,
