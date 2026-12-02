@@ -278,6 +278,36 @@ describe("planAssistantAgentReorder", () => {
     expect(resorted.active.map(keyOf)).toEqual([fresh, b, a, c].map(keyOf));
   });
 
+  it("keeps remote agents out of local writes and the open settled row exception", () => {
+    const worker = thread("worker", {
+      remoteAgent: {
+        threadId: ThreadId.make("worker"),
+        machineId: env,
+        machineLabel: "PC",
+        title: "worker",
+        phase: "idle",
+        state: "open",
+        createdAt: "2026-09-01T00:00:00.000Z",
+        lastActivityAt: null,
+        endedAt: null,
+      },
+    });
+    const a = thread("a");
+    const b = thread("b");
+    const value = sections({ active: [a, worker, b] });
+    const plan = reorder(value, a, { direction: 1 });
+    expect(plan?.order).toEqual([b, a].map(keyOf));
+    expect(plan?.assignments.map((assignment) => assignment.id)).not.toContain(keyOf(worker));
+    expect(reorder(value, worker, { direction: 1 })).toBeNull();
+    expect(reorder(value, a, { overKey: keyOf(worker) })).toBeNull();
+    expect(
+      visibleAssistantAgentRows(sections({ settled: [worker] }), {
+        routeThreadKey: keyOf(worker),
+        settledCount: 0,
+      }),
+    ).toEqual({ rows: [], hiddenSettledCount: 1 });
+  });
+
   it("refuses moves across blocks, past either end, or onto another Project's agent", () => {
     const standing = pinned("s", "g");
     const a = thread("a");

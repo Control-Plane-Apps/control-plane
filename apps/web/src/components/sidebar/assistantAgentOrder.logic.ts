@@ -40,6 +40,7 @@ export function indexAgentOrderSlots(
   const slots = new Map<string, AgentOrderSlot>();
   for (const model of models) {
     for (const thread of model.sections.standing) {
+      if (thread.remoteAgent) continue;
       slots.set(keyOf(thread), {
         modelKey: model.key,
         section: "pinned",
@@ -47,6 +48,7 @@ export function indexAgentOrderSlots(
       });
     }
     for (const thread of model.sections.active) {
+      if (thread.remoteAgent) continue;
       slots.set(keyOf(thread), {
         modelKey: model.key,
         section: "active",

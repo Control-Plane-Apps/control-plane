@@ -16,28 +16,27 @@ export const makeStatusPlacements = Effect.gen(function* () {
   return store?.listForStatus ?? Effect.succeed([] as readonly RemoteAgentRecord[]);
 });
 
+/** Only these placement fields are public in Project and Status shells. */
+export function projectRemoteAgent(record: RemoteAgentRecord): StatusRemoteAgent {
+  return {
+    threadId: ThreadId.make(record.threadId),
+    machineId: EnvironmentId.make(record.machineId),
+    machineLabel: record.machineLabel,
+    title: record.title,
+    phase: record.lastPhase,
+    state: record.state,
+    createdAt: record.createdAt,
+    lastActivityAt: record.lastActivityAt,
+    endedAt: record.endedAt,
+    ...(record.unreachableSince ? { unreachableSince: record.unreachableSince } : {}),
+  };
+}
+
 export function withStatusPlacements(
   status: ProjectStatus,
-  projectId: string,
-  placements: readonly RemoteAgentRecord[],
+  remoteAgents: readonly StatusRemoteAgent[],
 ): ProjectStatus {
-  const agents: StatusRemoteAgent[] = [];
-  for (const record of placements) {
-    if (record.homeProjectId !== projectId || !status.agents?.some((id) => id === record.threadId))
-      continue;
-    agents.push({
-      threadId: ThreadId.make(record.threadId),
-      machineId: EnvironmentId.make(record.machineId),
-      machineLabel: record.machineLabel,
-      title: record.title,
-      phase: record.lastPhase,
-      state: record.state,
-      createdAt: record.createdAt,
-      lastActivityAt: record.lastActivityAt,
-      endedAt: record.endedAt,
-      ...(record.unreachableSince ? { unreachableSince: record.unreachableSince } : {}),
-    });
-  }
+  const agents = remoteAgents.filter((agent) => status.agents?.includes(agent.threadId));
   if (agents.length) return { ...status, remoteAgents: agents };
   if (!status.remoteAgents) return status;
   const { remoteAgents: _, ...row } = status;

@@ -59,7 +59,11 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
-import { makeStatusPlacements, withStatusPlacements } from "../agentMachines/statusPlacements.ts";
+import {
+  makeStatusPlacements,
+  projectRemoteAgent,
+  withStatusPlacements,
+} from "../agentMachines/statusPlacements.ts";
 import { statusDecisionNudgeAt } from "./statusFreshness.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -483,20 +487,21 @@ export const make = Effect.gen(function* () {
     const records = stallCandidates(rows).some((entry) => entry.status.agents?.length)
       ? yield* placements
       : [];
+    const recordsByProject = Map.groupBy(records, (record) => record.homeProjectId);
     const stallRows = records.length
-      ? rows.map((row) =>
-          row.assistant?.statuses
-            ? {
-                ...row,
-                assistant: {
-                  ...row.assistant,
-                  statuses: row.assistant.statuses.map((status) =>
-                    withStatusPlacements(status, row.projectId, records),
-                  ),
-                },
-              }
-            : row,
-        )
+      ? rows.map((row) => {
+          if (!row.assistant?.statuses) return row;
+          const agents = recordsByProject.get(row.projectId)?.map(projectRemoteAgent) ?? [];
+          return {
+            ...row,
+            assistant: {
+              ...row.assistant,
+              statuses: row.assistant.statuses.map((status) =>
+                withStatusPlacements(status, agents),
+              ),
+            },
+          };
+        })
       : rows;
     const stalls = stalledStatuses(stallRows, yield* agentShells(stallRows), nowMs, stallMinutes);
     const createdAt = DateTime.formatIso(yield* DateTime.now);

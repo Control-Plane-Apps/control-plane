@@ -6,7 +6,9 @@ import { resolveAssistantThreadChrome } from "@t3tools/client-runtime/state/assi
 import {
   countRunningAgents,
   sectionAssistantAgents,
+  searchableAssistantAgents,
   type AssistantEntry,
+  type AssistantPartition,
 } from "@t3tools/client-runtime/state/assistants";
 import { hasScheduleAttention } from "@t3tools/client-runtime/state/schedules";
 import type {
@@ -79,6 +81,31 @@ export function buildCommandPaletteAssistantRows(input: {
       },
     ];
   });
+}
+
+/** One searchable thread per worker key, labeled with its owning Project. */
+export function commandPaletteThreadRows(
+  partition: AssistantPartition<EnvironmentProject, EnvironmentThreadShell>,
+  projects: ReadonlyMap<string, EnvironmentProject>,
+) {
+  const entries = partition.globalAssistant
+    ? [...partition.assistants, partition.globalAssistant]
+    : partition.assistants;
+  const rows = entries.flatMap((entry) =>
+    [...(entry.coordinator ? [entry.coordinator] : []), ...searchableAssistantAgents(entry)]
+      .filter((thread) => thread.archivedAt === null)
+      .map((thread) => ({ thread, projectLabel: projectSourceLabel(entry.project) })),
+  );
+  for (const thread of partition.workspaceThreads) {
+    if (thread.archivedAt !== null) continue;
+    const project = projects.get(scopedProjectKey(thread.environmentId, thread.projectId));
+    rows.push({ thread, projectLabel: project ? projectSourceLabel(project) : "" });
+  }
+  return rows.sort((left, right) =>
+    (right.thread.latestUserMessageAt ?? right.thread.updatedAt).localeCompare(
+      left.thread.latestUserMessageAt ?? left.thread.updatedAt,
+    ),
+  );
 }
 
 /**

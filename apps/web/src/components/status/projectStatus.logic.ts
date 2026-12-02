@@ -9,9 +9,6 @@ import {
   type ProjectStatusKind,
   statusStallOf,
   remoteStatusAgentShell,
-  statusRemoteAgentLabel,
-  statusRemoteAgentOfflineAt,
-  type StatusRemoteAgent,
   visibleProjectStatuses,
   type StatusAgentShell,
   type StatusStall,
@@ -218,51 +215,7 @@ export function canToggleAutoAccept(
 
 export type LiveAgentTone = "working" | "attention" | "idle";
 
-export function describeRemoteAgent(
-  agent: StatusRemoteAgent,
-  connectionPhase: string | undefined,
-  hasShell: boolean,
-  nowMs: number,
-) {
-  const fullLabel = statusRemoteAgentLabel(agent, nowMs);
-  const active = agent.state === "open" || agent.state === "pending";
-  const offlineAt = statusRemoteAgentOfflineAt(agent);
-  const offline = offlineAt !== null && nowMs >= offlineAt;
-  let attentionState: string | undefined;
-  if (offline) attentionState = "Offline";
-  else if (agent.state === "lost") attentionState = "failed";
-  else if (agent.state === "open") {
-    switch (agent.phase) {
-      case "waiting_for_input":
-        attentionState = "needs input";
-        break;
-      case "waiting_for_approval":
-        attentionState = "needs approval";
-        break;
-      case "failed":
-        attentionState = "failed";
-        break;
-    }
-  }
-  const working =
-    agent.state === "pending" ||
-    (active && (agent.phase === "starting" || agent.phase === "running"));
-  const tone: LiveAgentTone = attentionState ? "attention" : working ? "working" : "idle";
-  const disabledReason =
-    connectionPhase === undefined
-      ? `Add ${agent.machineLabel} under Settings, Connections to open this thread`
-      : connectionPhase !== "connected"
-        ? `Reconnect to ${agent.machineLabel} to open this thread`
-        : !hasShell
-          ? `Thread unavailable on ${agent.machineLabel}`
-          : null;
-  return {
-    label: attentionState ? `${agent.title} · ${attentionState}` : agent.title,
-    tone,
-    canOpen: disabledReason === null,
-    description: disabledReason ? `${fullLabel}. ${disabledReason}` : fullLabel,
-  };
-}
+export { describeRemoteAgent } from "@t3tools/client-runtime/state/assistants";
 
 type LiveAgentShell = Pick<
   OrchestrationThreadShell,

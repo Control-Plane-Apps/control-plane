@@ -16,6 +16,7 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
+import { commandPaletteThreadRows } from "../keyboard/commandPaletteItems";
 import type { PendingQueuedTask } from "../../state/use-pending-new-tasks";
 import {
   assistantEnvironmentIds,
@@ -215,6 +216,150 @@ function trace(items: readonly HomeSectionItem[]): string[] {
 }
 
 describe("buildHomeSections partition", () => {
+  it("lists a placed worker once across Home, search and the palette, with settled workers in Settled", () => {
+    const worker = thread("check", "peer-repo", { environmentId: otherEnv });
+    const placement = {
+      threadId: worker.id,
+      machineId: otherEnv,
+      machineLabel: "Fixture PC",
+      title: "check",
+      state: "open" as const,
+      phase: "running" as const,
+      createdAt: NOW,
+      endedAt: null,
+      lastActivityAt: NOW,
+    };
+    const finished = {
+      ...placement,
+      threadId: ThreadId.make("finished"),
+      title: "finished",
+      state: "settled" as const,
+      phase: "completed" as const,
+      endedAt: NOW,
+    };
+    const home = { ...personal, remoteAgents: [placement, finished] };
+    const peer = project("peer-repo", { environmentId: otherEnv });
+    for (const directShells of [[], [worker]]) {
+      const fixture = input({
+        projects: [home, peer],
+        threads: [...directShells, thread("check", "personal")],
+        expandedAssistantKeys: new Set([personalKey]),
+      });
+      const homeRows = buildHomeSections(fixture).items;
+      const remote = homeRows.filter(
+        (item) => item.type === "agent" && item.item.thread.environmentId === otherEnv,
+      );
+      expect(remote).toHaveLength(1);
+      expect(remote[0]).toMatchObject({ titleState: "working", move: null });
+      expect(homeRows.find((item) => item.type === "project")).toMatchObject({ running: 1 });
+      const matched = buildHomeSections({ ...fixture, searchQuery: "check" }).items;
+      expect(matched.filter((item) => item.type === "agent")).toHaveLength(2);
+      expect(matched.some((item) => item.type === "v2-thread")).toBe(false);
+      const hits = commandPaletteThreadRows(fixture.partition, new Map());
+      expect(hits.map(({ thread }) => thread.id).sort()).toEqual([
+        worker.id,
+        worker.id,
+        finished.threadId,
+      ]);
+      expect(hits.every(({ projectLabel }) => projectLabel === home.title)).toBe(true);
+      const settled = buildSettledProjectGroups({
+        assistants: fixture.partition.assistants,
+        now: NOW,
+      });
+      expect(settled[0]?.threads.map((t) => t.id)).toEqual([finished.threadId]);
+    }
+  });
+
+  it("finds settled local and placed agents in search and Settled while keeping them off the default list", () => {
+    const local = thread("review local", personal.id, settled);
+    const remote = thread("review remote", "peer-repo", { environmentId: otherEnv });
+    const home = {
+      ...personal,
+      remoteAgents: [
+        {
+          machineId: otherEnv,
+          machineLabel: "Fixture PC",
+          threadId: remote.id,
+          title: remote.title,
+          state: "settled" as const,
+          phase: "completed" as const,
+          createdAt: NOW,
+          lastActivityAt: NOW,
+          endedAt: NOW,
+        },
+      ],
+    };
+    for (const threads of [[local], [local, remote]]) {
+      const fixture = input({
+        projects: [home],
+        threads,
+        expandedAssistantKeys: new Set([personalKey]),
+      });
+      expect(trace(buildHomeSections(fixture).items)).not.toContain("agent:review local");
+      expect(trace(buildHomeSections(fixture).items)).not.toContain("agent:review remote");
+      const search = buildHomeSections({
+        ...fixture,
+        searchQuery: "review",
+        workspaceListMode: "search-threads",
+      });
+      expect(trace(search.items).filter((row) => /^(agent|project|task):/.test(row))).toEqual([
+        "project:personal (open)",
+        "agent:review local",
+        "agent:review remote",
+      ]);
+      const expected = [local.id, remote.id];
+      const palette = commandPaletteThreadRows(fixture.partition, new Map());
+      expect(palette.map((row) => row.thread.id).sort()).toEqual(expected);
+      expect(palette.every((row) => row.projectLabel === home.title)).toBe(true);
+      const groups = buildSettledProjectGroups({
+        assistants: fixture.partition.assistants,
+        now: NOW,
+      });
+      expect(groups).toHaveLength(1);
+      expect(groups[0]?.threads.map((thread) => thread.id).sort()).toEqual(expected);
+    }
+  });
+
+  it("keeps a lost placement searchable only with its actual worker shell", () => {
+    const worker = thread("lost worker", "peer-repo", { environmentId: otherEnv });
+    const home = {
+      ...personal,
+      remoteAgents: [
+        {
+          machineId: otherEnv,
+          machineLabel: "Fixture PC",
+          threadId: worker.id,
+          title: "Old title",
+          state: "lost" as const,
+          phase: "stale" as const,
+          createdAt: NOW,
+          lastActivityAt: NOW,
+          endedAt: NOW,
+        },
+      ],
+    };
+    for (const threads of [[], [worker]]) {
+      const fixture = input({
+        projects: [home],
+        threads,
+        expandedAssistantKeys: new Set([personalKey]),
+      });
+      expect(trace(buildHomeSections(fixture).items)).not.toContain("agent:lost worker");
+      const search = buildHomeSections({
+        ...fixture,
+        searchQuery: "lost worker",
+        workspaceListMode: "search-threads",
+      });
+      const expected = threads.map((thread) => [thread.environmentId, thread.id]);
+      expect(search.jumpThreads.map((thread) => [thread.environmentId, thread.id])).toEqual(
+        expected,
+      );
+      const palette = commandPaletteThreadRows(fixture.partition, new Map());
+      expect(palette.map(({ thread }) => [thread.environmentId, thread.id])).toEqual(expected);
+      expect(palette.every((row) => row.projectLabel === home.title)).toBe(true);
+    }
+  });
+
   it("renders the coordinator only as its Project row and agents only under it", () => {
     const { items } = buildHomeSections(input({ expandedAssistantKeys: new Set([personalKey]) }));
     expect(trace(items)).toEqual([
@@ -768,10 +913,9 @@ describe("buildHomeSections search", () => {
     ).toBe(true);
   });
 
-  it("never shows a matching settled agent under its Project", () => {
+  it("shows a matching settled agent under its Project during search", () => {
     const { items } = buildHomeSections(input({ searchQuery: "done" }));
-    expect(trace(items)).not.toContain("agent:done");
-    expect(trace(items)).not.toContain("project:personal (open)");
+    expect(trace(items)).toEqual(["section:projects", "project:personal (open)", "agent:done"]);
   });
 
   it("matches a Project by its name or its coordinator, never as a thread row", () => {

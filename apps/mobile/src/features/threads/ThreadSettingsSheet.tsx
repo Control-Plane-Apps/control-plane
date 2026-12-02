@@ -364,6 +364,7 @@ type ThreadSettingsSubmenuPage =
   | { readonly kind: "runtime" };
 
 type ThreadSettingsSessionProps = {
+  readonly machineLabel?: string | null;
   readonly environmentId: EnvironmentId | null;
   readonly providerInstanceId?: ProviderInstanceId;
   readonly providerGroups: ReadonlyArray<ProviderGroup>;
@@ -417,6 +418,7 @@ export function useExistingThreadSettingsRoutePresentation() {
 }
 
 type ThreadSettingsSessionValue = {
+  readonly machineLabel: string | null;
   readonly environmentId: EnvironmentId | null;
   readonly providerInstanceId?: ProviderInstanceId;
   readonly providerGroups: ReadonlyArray<ProviderGroup>;
@@ -574,6 +576,7 @@ function ThreadSettingsSessionProvider(
 
   const value = useMemo<ThreadSettingsSessionValue>(
     () => ({
+      machineLabel: props.machineLabel ?? null,
       environmentId: props.environmentId,
       providerInstanceId: props.providerInstanceId,
       providerGroups: props.providerGroups,
@@ -610,6 +613,7 @@ function ThreadSettingsSessionProvider(
       isApplied,
       isDisplayed,
       props.environmentId,
+      props.machineLabel,
       props.providerInstanceId,
       pendingModel,
       pressModel,
@@ -1031,6 +1035,14 @@ function ThreadSettingsMainContent(props: {
       ListHeaderComponent={
         <>
           {usesTransparentNativeHeader ? <View style={{ height: nativeHeaderHeight }} /> : null}
+          {session.machineLabel ? (
+            <View className="flex-row items-center justify-between gap-3 px-5 py-3">
+              <Text className="text-sm text-foreground-muted">Machine</Text>
+              <Text className="shrink text-sm text-foreground" numberOfLines={1}>
+                {session.machineLabel}
+              </Text>
+            </View>
+          ) : null}
           {Platform.OS === "android" ? (
             <View className="px-4 pb-2 pt-3">
               <View

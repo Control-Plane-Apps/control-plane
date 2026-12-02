@@ -3,6 +3,7 @@ import {
   SIDEBAR_TITLE_LABEL,
   resolveSidebarTitleState,
 } from "@t3tools/client-runtime/state/thread-status";
+import { isRemoteAgentOffline } from "@t3tools/client-runtime/state/assistants";
 import { HomeStateTitle, HomeWorkingDot } from "../home/HomeStateTitle";
 import { ThreadStatusDot, useThreadStatusDot } from "./thread-status-dot";
 import { RowPressable } from "../../components/RowPressable";
@@ -901,24 +902,26 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
 
   const titleState =
     props.titleState ?? resolveSidebarTitleState(thread, statusDot.lastVisitedAt, selected);
+  const offline = thread.remoteAgent && isRemoteAgentOffline(thread.remoteAgent, Date.now());
   const accessibilityLabel = [
     thread.title,
+    offline ? "Offline" : null,
     grouped ? SIDEBAR_TITLE_LABEL[titleState] : statusDot.label,
     props.hasQueuedMessages ? "messages queued to send" : null,
   ]
     .filter(Boolean)
     .join(", ");
 
-  const groupedRow = (close: () => void) => (
+  const groupedRow = (close?: () => void) => (
     <RowPressable
       key={`${thread.environmentId}:${thread.id}`}
       className="bg-card"
       touchFeedback
-      accessibilityHint={swipeAccessibilityHint}
+      accessibilityHint={thread.remoteAgent ? undefined : swipeAccessibilityHint}
       accessibilityLabel={accessibilityLabel}
       accessibilityRole="button"
       onPress={() => {
-        close();
+        close?.();
         onSelectThread(thread);
       }}
     >
@@ -929,7 +932,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
               <HomeWorkingDot />
             </View>
           )}
-          <HomeStateTitle title={thread.title} state={titleState} />
+          <HomeStateTitle title={thread.title} state={offline ? "idle" : titleState} />
+          {offline ? <Text className="text-xs text-foreground-muted">Offline</Text> : null}
         </View>
         {props.searchMatch ? (
           <ThreadSearchMatchExcerpt
@@ -1089,6 +1093,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         </View>
       </RowPressable>
     );
+
+  // Placement summaries support navigation. Commands require the actual worker thread.
+  if (thread.remoteAgent) return groupedRow();
 
   return (
     <View collapsable={false}>

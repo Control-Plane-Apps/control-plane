@@ -495,7 +495,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   // a new Project sequence when a linked agent changes, including stop/settle calls
   // made outside this bridge. Do not rewrite the row or reset its stall clock.
   const published = new Map<string, Map<string, string>>();
-  const refreshStatusPanels = Effect.fn("RemoteAgentBridge.refreshStatusPanels")(function* (
+  const refreshProjectShells = Effect.fn("RemoteAgentBridge.refreshProjectShells")(function* (
     records: readonly RemoteAgentRecord[],
   ) {
     const groups = Map.groupBy(records, (record) => record.homeProjectId);
@@ -524,7 +524,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       const projectId = ProjectId.make(id);
       const refreshed = yield* Effect.gen(function* () {
         const project = Option.getOrUndefined(yield* snapshots.getProjectShellById(projectId));
-        if (project?.assistant?.statuses?.some((row) => row.agents?.some(changed))) {
+        if (project?.assistant) {
           yield* engine.dispatch({
             type: "project.meta.update",
             projectId,
@@ -536,7 +536,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       }).pipe(
         Effect.as(true),
         Effect.tapError((error) =>
-          Effect.logWarning("Could not refresh linked Status panels", error),
+          Effect.logWarning("Could not refresh linked Project agents", error),
         ),
         Effect.orElseSucceed(() => false),
       );
@@ -549,7 +549,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
 
   const pollOnce = Effect.gen(function* () {
     const records = yield* store.list;
-    yield* refreshStatusPanels(records);
+    yield* refreshProjectShells(records);
     const open = records.filter(isBusyRecord);
     const byMachine = Map.groupBy(open, (record) => record.machineId);
     yield* Effect.forEach(

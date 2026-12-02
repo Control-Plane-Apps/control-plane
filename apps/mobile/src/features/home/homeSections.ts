@@ -54,7 +54,7 @@ export const HOME_TASKS_SECTION_KEY = "home-section:tasks";
 
 export type HomeSectionKind = "projects" | "tasks";
 
-type AgentSectionRow = "pinned" | "active" | "snoozed";
+type AgentSectionRow = "pinned" | "active" | "snoozed" | "search";
 
 /** Where Move up/down puts a Tasks row: next to its folder neighbor in the same block. */
 export interface FolderMoveDestination {
@@ -488,6 +488,11 @@ export function buildHomeSections(input: HomeSectionsInput): HomeSections {
 
       const pending = (pendingByAssistantKey.get(projectKey) ?? []).filter(matchesPending);
       const shownSections = searching ? filterSections(sections, matches) : sections;
+      const searchOnlyRows = searching
+        ? [...shownSections.settled, ...(entry.searchOnlyAgents ?? []).filter(matches)].map(
+            (thread) => ({ thread, section: "search" as const }),
+          )
+        : [];
       const projectMatches =
         project.title.toLocaleLowerCase().includes(query) ||
         (entry.coordinator !== null && matches(entry.coordinator));
@@ -495,6 +500,7 @@ export function buildHomeSections(input: HomeSectionsInput): HomeSections {
         shownSections.standing.length +
           shownSections.active.length +
           shownSections.snoozed.length +
+          searchOnlyRows.length +
           pending.length >
         0;
       if (searching && !projectMatches && !hasHits) continue;
@@ -535,8 +541,7 @@ export function buildHomeSections(input: HomeSectionsInput): HomeSections {
       if (entry.coordinator !== null) projectJumpThreads.push(entry.coordinator);
       if (!expanded) continue;
 
-      // Settled Project agents live on the Settled screen, never under their Project.
-      const rows = agentRows(shownSections);
+      const rows = [...agentRows(shownSections), ...searchOnlyRows];
       let pendingPlaced = false;
       const placePending = () => {
         if (pendingPlaced) return;
@@ -554,7 +559,9 @@ export function buildHomeSections(input: HomeSectionsInput): HomeSections {
         if (row.section === "snoozed") placePending();
         const threadKey = threadKeyOf(row.thread);
         const move =
-          searching || (row.section !== "pinned" && row.section !== "active")
+          searching ||
+          row.thread.remoteAgent ||
+          (row.section !== "pinned" && row.section !== "active")
             ? null
             : {
                 canMoveUp:
@@ -984,6 +991,7 @@ export function homeSectionItemsAreEqual(
         item.type === "project" &&
         previous.project === item.project &&
         previous.coordinator === item.coordinator &&
+        previous.showWorkingDot === item.showWorkingDot &&
         previous.expanded === item.expanded &&
         previous.forcedOpen === item.forcedOpen &&
         previous.running === item.running &&

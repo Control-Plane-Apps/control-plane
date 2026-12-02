@@ -1,6 +1,7 @@
 import {
   isStatusNeedingUser,
   type ProjectAssistant,
+  type StatusRemoteAgent,
   type ThreadId,
   type OrchestrationLatestTurn,
   type OrchestrationSession,
@@ -136,6 +137,7 @@ type SidebarTitleThread = Pick<
   "hasPendingApprovals" | "hasPendingUserInput" | "backgroundLiveness"
 > & {
   readonly id?: ThreadId;
+  readonly remoteAgent?: StatusRemoteAgent;
   readonly hasActionableProposedPlan?: boolean;
   readonly session: Pick<OrchestrationSession, "status" | "lastError" | "updatedAt"> | null;
   readonly latestTurn: Pick<OrchestrationLatestTurn, "state" | "completedAt"> | null;
@@ -179,12 +181,17 @@ export function resolveSidebarTitleState(
   const assistant = project?.assistant;
   const linkedQuestion =
     thread.id !== undefined &&
-    assistant?.statuses?.some(
-      (status) =>
-        isStatusNeedingUser(status) &&
-        (thread.id === assistant.coordinatorThreadId ||
-          status.agents?.some((id) => id === thread.id)),
-    );
+    assistant?.statuses?.some((status) => {
+      if (!isStatusNeedingUser(status)) return false;
+      const matchesWorker = status.remoteAgents?.filter((agent) => agent.threadId === thread.id);
+      if (thread.remoteAgent) {
+        return matchesWorker?.some((agent) => agent.machineId === thread.remoteAgent?.machineId);
+      }
+      return (
+        thread.id === assistant.coordinatorThreadId ||
+        (!matchesWorker?.length && status.agents?.some((id) => id === thread.id))
+      );
+    });
   if (
     thread.hasPendingApprovals ||
     thread.hasPendingUserInput ||

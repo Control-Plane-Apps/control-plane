@@ -1,4 +1,10 @@
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  TurnId,
+  type StatusRemoteAgent,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -9,13 +15,14 @@ import {
   partitionAssistants,
   planAssistantScaffold,
   rollupAssistantStatus,
+  searchableAssistantAgents,
   sectionAssistantAgents,
   selectTaskProjectOptions,
   selectWorkspaceProjects,
 } from "./assistants.ts";
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
 import { derivePhysicalProjectKey } from "./projectGrouping.ts";
-import type { SidebarThreadStatus } from "./threadStatus.ts";
+import { resolveSidebarTitleState, type SidebarThreadStatus } from "./threadStatus.ts";
 
 const primary = EnvironmentId.make("primary");
 const remote = EnvironmentId.make("remote");
@@ -175,6 +182,135 @@ describe("partitionAssistants", () => {
     const partition = partitionAssistants([personal], [remoteThread], primary);
     expect(partition.workspaceThreads).toEqual([remoteThread]);
     expect(partition.assistants[0]?.coordinator).toBeNull();
+  });
+});
+
+describe("remote Project membership", () => {
+  const placement: StatusRemoteAgent = {
+    threadId: ThreadId.make("agent"),
+    machineId: remote,
+    machineLabel: "NickPC",
+    title: "Verify reports",
+    createdAt: NOW,
+    lastActivityAt: null,
+    endedAt: null,
+    phase: "running",
+    state: "open",
+  };
+  const home = (...remoteAgents: StatusRemoteAgent[]) =>
+    project("home", { coordinator: "coord", remoteAgents });
+
+  it("combines the worker's actual shell with its placement and leaves colliding IDs alone", () => {
+    const worker = thread("agent", "worker-project", { environmentId: remote, pinnedAt: NOW });
+    const unrelated = thread("agent", "different-workspace");
+    const value = partitionAssistants([home(placement)], [worker, unrelated], primary);
+    expect(value.workspaceThreads).toEqual([unrelated]);
+    const agents = value.assistants[0]!.agents;
+    expect(agents).toHaveLength(1);
+    expect(agents[0]).toMatchObject({
+      environmentId: remote,
+      pinnedAt: NOW,
+      remoteAgent: placement,
+    });
+    expect(countRunningAgents(agents)).toBe(1);
+  });
+
+  it("preserves known snooze and unread data without carrying a stale completion into a new run", () => {
+    const when = "2026-09-29T12:00:00.000Z";
+    const worker = thread("agent", "worker-project", {
+      environmentId: remote,
+      snoozedUntil: when,
+      snoozedAt: NOW,
+      latestTurn: {
+        turnId: TurnId.make("last"),
+        state: "completed",
+        requestedAt: NOW,
+        startedAt: NOW,
+        completedAt: NOW,
+        assistantMessageId: null,
+      },
+    });
+    const projected = (agent: StatusRemoteAgent) =>
+      partitionAssistants([home(agent)], [worker], primary).assistants[0]!.agents[0]!;
+    const sectionsFor = (agent: StatusRemoteAgent) =>
+      sectionAssistantAgents([projected(agent)], {
+        now: NOW,
+        supportsSettlement: true,
+        supportsSnooze: true,
+      });
+    expect(sectionsFor(placement).snoozed).toHaveLength(1);
+    expect(resolveSidebarTitleState(projected(placement))).toBe("working");
+    expect(resolveSidebarTitleState(projected({ ...placement, phase: "completed" }))).toBe(
+      "finished",
+    );
+    expect(sectionsFor({ ...placement, phase: "waiting_for_input" }).active).toHaveLength(1);
+    expect(sectionsFor({ ...placement, state: "settled" }).settled).toHaveLength(1);
+  });
+
+  it("keeps a lost worker searchable only when its own unarchived shell still exists", () => {
+    const worker = thread("agent", "peer", { environmentId: remote });
+    const lost = { ...placement, state: "lost" } as const;
+    const remoteSettled = {
+      ...placement,
+      threadId: ThreadId.make("settled"),
+      state: "settled",
+    } as const;
+    const localSettled = thread("local", "home", { settledOverride: "settled" });
+    const project = home(lost, remoteSettled);
+    const value = partitionAssistants([project], [worker, localSettled], primary);
+    const entry = value.assistants[0]!;
+    expect(value.workspaceThreads).toEqual([]);
+    expect(entry.agents.map((agent) => agent.id)).toEqual([
+      localSettled.id,
+      remoteSettled.threadId,
+    ]);
+    expect(entry.searchOnlyAgents).toEqual([{ ...worker, remoteAgent: lost }]);
+    expect(searchableAssistantAgents(entry).map((agent) => agent.id)).toEqual([
+      localSettled.id,
+      remoteSettled.threadId,
+      worker.id,
+    ]);
+    const settledWorker = { ...worker, settledOverride: "settled" as const, settledAt: NOW };
+    const settledEntry = partitionAssistants([home(lost)], [settledWorker], primary).assistants[0]!;
+    expect(settledEntry.searchOnlyAgents).toBeUndefined();
+    expect(searchableAssistantAgents(settledEntry)).toHaveLength(1);
+    expect(
+      sectionAssistantAgents(settledEntry.agents, {
+        now: NOW,
+        supportsSettlement: true,
+        supportsSnooze: true,
+      }).settled.map((agent) => agent.id),
+    ).toEqual([worker.id]);
+    for (const shells of [[], [{ ...worker, archivedAt: NOW }]]) {
+      const partition = partitionAssistants([home(lost)], shells, primary);
+      expect(searchableAssistantAgents(partition.assistants[0]!)).toEqual([]);
+      expect(partition.workspaceThreads).toEqual([]);
+    }
+  });
+
+  it("projects retained rows without a worker shell and stops counting after the outage grace", () => {
+    const start = Date.parse(NOW);
+    const takingInput = {
+      ...placement,
+      phase: "waiting_for_input",
+      unreachableSince: NOW,
+    } as const;
+    const settled = { ...placement, threadId: ThreadId.make("done"), state: "settled" } as const;
+    const lost = { ...placement, threadId: ThreadId.make("lost"), state: "lost" } as const;
+    const projects = [home(takingInput, settled, lost)];
+    const before = partitionAssistants(projects, [], primary, start + 59_999).assistants[0]!.agents;
+    const after = partitionAssistants(projects, [], primary, start + 60_000).assistants[0]!.agents;
+    expect(before).toHaveLength(2);
+    expect(before[0]).toMatchObject({ title: placement.title, hasPendingUserInput: true });
+    expect(countRunningAgents(before)).toBe(1);
+    expect(countRunningAgents(after)).toBe(0);
+    const sections = sectionAssistantAgents(after, {
+      now: NOW,
+      supportsSettlement: false,
+      supportsSnooze: false,
+    });
+    expect(sections.settled.map((agent) => agent.id)).toEqual([settled.threadId]);
+    expect(sections.active.map((agent) => agent.id)).toEqual([placement.threadId]);
   });
 });
 

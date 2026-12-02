@@ -135,6 +135,27 @@ const finishedMessages = [
 ];
 
 describe("RemoteAgentBridge delivery", () => {
+  it.effect("refreshes a Project with no Status rows when its placements change or disappear", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const bridge = yield* RemoteAgentBridge;
+          const settled = makeRecord({ state: "settled", endedAt: TEST_NOW });
+          yield* store.put(settled);
+          yield* bridge.pollOnce;
+          yield* bridge.pollOnce;
+          yield* store.remove(settled.threadId);
+          yield* bridge.pollOnce;
+          expect(
+            h.appended.filter((command) => command.type === "project.meta.update"),
+          ).toHaveLength(2);
+        }),
+      );
+    }),
+  );
+
   it.effect(
     "pushes a finished request into the coordinator, wakes the reactor, and leaves the agent open for follow-ups",
     () =>

@@ -322,9 +322,9 @@ function SidebarAssistantRow(props: {
   // inside the dragged agent's block.
   const agentSortableIds = useMemo(
     () =>
-      [...model.sections.standing, ...model.sections.active].map((agent) =>
-        scopedThreadKey(scopeThreadRef(agent.environmentId, agent.id)),
-      ),
+      [...model.sections.standing, ...model.sections.active]
+        .filter((agent) => !agent.remoteAgent)
+        .map((agent) => scopedThreadKey(scopeThreadRef(agent.environmentId, agent.id))),
     [model.sections.active, model.sections.standing],
   );
 

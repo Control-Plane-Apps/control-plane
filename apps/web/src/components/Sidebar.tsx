@@ -32,7 +32,8 @@ import {
   effectiveSnoozed,
   threadWokeAt,
 } from "@t3tools/client-runtime/state/thread-settled";
-import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
+import { isRemoteAgentOffline } from "@t3tools/client-runtime/state/assistants";
+import { useProjectAgentLists } from "../hooks/useProjectAgentLists";
 import { orderProjectsByKey } from "@t3tools/client-runtime/state/project-order";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
@@ -933,6 +934,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   variantAction: "settle" | "unsettle" | "unsnooze";
   // False on environments whose server predates thread.settle/unsettle:
   // the lifecycle affordances hide entirely rather than fail on click.
+  viewOnly?: boolean;
   settlementSupported: boolean;
   // Same contract for thread.snooze/unsnooze.
   snoozeSupported: boolean;
@@ -1197,9 +1199,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   const handleContextMenu = useCallback(
     (event: ReactMouseEvent) => {
       event.preventDefault();
+      if (props.viewOnly) return;
       onContextMenu(threadRef, { x: event.clientX, y: event.clientY });
     },
-    [onContextMenu, threadRef],
+    [onContextMenu, props.viewOnly, threadRef],
   );
   const { onMove } = props;
   const handleKeyDown = useCallback(
@@ -1223,14 +1226,21 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   );
   const handleDoubleClick = useCallback(
     (event: ReactMouseEvent) => {
-      if (isRenaming || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      if (
+        props.viewOnly ||
+        isRenaming ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      ) {
         return;
       }
       if ((event.target as HTMLElement).closest("button, a, input")) return;
       event.preventDefault();
       onStartRename(threadRef, thread.title);
     },
-    [isRenaming, onStartRename, thread.title, threadRef],
+    [isRenaming, onStartRename, props.viewOnly, thread.title, threadRef],
   );
   const [isFileDragOver, setIsFileDragOver] = useState(false);
   const fileDropHandlers = useMemo(
@@ -1391,6 +1401,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       </span>
     ) : null;
 
+  const offline = thread.remoteAgent && isRemoteAgentOffline(thread.remoteAgent, Date.now());
   const title = isRenaming ? (
     <input
       autoFocus
@@ -1407,7 +1418,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   ) : (
     <span
       data-state={titleState}
-      className="workbench-sidebar-title min-w-0 flex-1 truncate leading-tight"
+      className={cn(
+        "workbench-sidebar-title min-w-0 flex-1 truncate leading-tight",
+        offline && "opacity-60",
+      )}
     >
       {thread.title}
     </span>
@@ -1501,6 +1515,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         >
           {titleState === "working" && <SidebarWorkingDot className="absolute left-5" />}
           {title}
+          {offline && <span className="text-xs text-muted-foreground">Offline</span>}
           {isRegeneratingTitle ? (
             <span role="status" className="sr-only">
               Regenerating title
@@ -1938,6 +1953,9 @@ const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
           <span className="workbench-sidebar-title min-w-0 flex-1 truncate" data-state={titleState}>
             {thread.title}
           </span>
+          {thread.remoteAgent && isRemoteAgentOffline(thread.remoteAgent, Date.now()) && (
+            <span className="text-xs text-muted-foreground">Offline</span>
+          )}
         </TooltipTrigger>
         <SidebarThreadTooltip
           thread={thread}
@@ -2387,10 +2405,11 @@ export default function Sidebar() {
   );
   // Projects render in their own section; Tasks sees plain workspaces and
   // their threads only, so no Project thread can land in a folder or "Other".
-  const assistantPartition = useMemo(
-    () => partitionAssistants(projects, threads, primaryEnvironmentId),
-    [primaryEnvironmentId, projects, threads],
-  );
+  const {
+    partition: assistantPartition,
+    remoteByKey,
+    canOpenThread,
+  } = useProjectAgentLists(projects, threads, primaryEnvironmentId, environments);
   const { workspaceProjects, workspaceThreads } = assistantPartition;
   // Folders arranged on any client (synced `orderKey`) lead; the rest keep this client's
   // saved order, which is also what seeds the synced order the first time.
@@ -2642,8 +2661,24 @@ export default function Sidebar() {
     nowMinute,
     snoozeWakeTick,
   });
-  const coordinatorKeysRef = useRef(coordinatorKeys);
-  coordinatorKeysRef.current = coordinatorKeys;
+  const viewOnlyKeys = useMemo(() => {
+    const connected = new Set(
+      environments
+        .filter((env) => env.connection.phase === "connected")
+        .map((env) => env.environmentId),
+    );
+    const keys = new Set<string>();
+    for (const [key, { thread }] of remoteByKey) {
+      if (
+        !connected.has(thread.environmentId) ||
+        !readThreadShell(scopeThreadRef(thread.environmentId, thread.id))
+      )
+        keys.add(key);
+    }
+    return keys;
+  }, [environments, remoteByKey]);
+  const excludedSelectionKeys = useRef<ReadonlySet<string>>(coordinatorKeys);
+  excludedSelectionKeys.current = new Set([...coordinatorKeys, ...viewOnlyKeys]);
   const threadSearchInputRef = useRef<HTMLInputElement>(null);
   const [threadSearchQuery, setThreadSearchQuery] = useState("");
   const [threadSearchOpen, setThreadSearchOpen] = useState(false);
@@ -2661,12 +2696,13 @@ export default function Sidebar() {
     // Projects come first, as in the list. Search rows are click-only, so a
     // coordinator hit only navigates.
     return [
-      ...assistantModels.flatMap(({ coordinator, sections }) => [
+      ...assistantModels.flatMap(({ coordinator, sections, entry }) => [
         ...(coordinator === null ? [] : [coordinator]),
         ...sections.standing,
         ...sections.active,
         ...sections.snoozed,
         ...sections.settled,
+        ...(entry.searchOnlyAgents ?? []),
       ]),
       ...workspaceSearchThreads,
     ];
@@ -2897,7 +2933,8 @@ export default function Sidebar() {
   // history stays readable without un-settling, and sending a message or
   // starting a session un-settles server-side.
   const navigateToThread = useCallback(
-    (threadRef: ScopedThreadRef) => {
+    async (threadRef: ScopedThreadRef) => {
+      if (!canOpenThread(threadRef)) return;
       if (useThreadSelectionStore.getState().selectedThreadKeys.size > 0) {
         clearSelection();
       }
@@ -2910,7 +2947,7 @@ export default function Sidebar() {
         params: buildThreadRouteParams(threadRef),
       });
     },
-    [clearSelection, isMobile, router, setOpenMobile, setSelectionAnchor],
+    [canOpenThread, clearSelection, isMobile, router, setOpenMobile, setSelectionAnchor],
   );
   useCreatorMicroSlots(assistantThreads, navigateToThread);
 
@@ -3085,6 +3122,7 @@ export default function Sidebar() {
       const isMac = isMacPlatform(navigator.platform);
       const isModClick = isMac ? event.metaKey : event.ctrlKey;
       const threadKey = scopedThreadKey(threadRef);
+      if ((isModClick || event.shiftKey) && excludedSelectionKeys.current.has(threadKey)) return;
       if (isModClick) {
         event.preventDefault();
         toggleThreadSelection(threadKey);
@@ -3094,7 +3132,7 @@ export default function Sidebar() {
         event.preventDefault();
         rangeSelectTo(
           threadKey,
-          selectableThreadKeys(orderedThreadKeysRef.current, coordinatorKeysRef.current),
+          selectableThreadKeys(orderedThreadKeysRef.current, excludedSelectionKeys.current),
         );
         return;
       }
@@ -3396,7 +3434,7 @@ export default function Sidebar() {
       // Coordinators are in the rendered order for jumps, never in bulk actions.
       const threadKeys = selectedThreadKeys.filter(
         (threadKey) =>
-          threadByKeyRef.current.has(threadKey) && !coordinatorKeysRef.current.has(threadKey),
+          threadByKeyRef.current.has(threadKey) && !excludedSelectionKeys.current.has(threadKey),
       );
       if (threadKeys.length === 0) return;
       const count = threadKeys.length;
@@ -4289,14 +4327,22 @@ export default function Sidebar() {
                         key={threadKey}
                         thread={thread}
                         project={
-                          projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null
+                          remoteByKey.get(threadKey)?.project ??
+                          projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ??
+                          null
                         }
                         projectDisplayName={
+                          remoteByKey.get(threadKey)?.project.title ??
                           projectDisplayNameByKey.get(
                             `${thread.environmentId}:${thread.projectId}`,
-                          ) ?? null
+                          ) ??
+                          null
                         }
-                        environmentLabel={environmentLabelById.get(thread.environmentId) ?? null}
+                        environmentLabel={
+                          thread.remoteAgent
+                            ? null
+                            : (environmentLabelById.get(thread.environmentId) ?? null)
+                        }
                         environmentMachine={
                           environmentMachineById.get(thread.environmentId) ?? "server"
                         }
@@ -4371,6 +4417,7 @@ export default function Sidebar() {
                       const threadKey = scopedThreadKey(
                         scopeThreadRef(thread.environmentId, thread.id),
                       );
+                      const viewOnly = viewOnlyKeys.has(threadKey);
                       const rowVariant = "slim" as const;
                       return (
                         <SidebarThreadRow
@@ -4379,6 +4426,7 @@ export default function Sidebar() {
                           key={`${threadKey}:${rowVariant}`}
                           thread={thread}
                           variant={rowVariant}
+                          viewOnly={viewOnly}
                           // Snoozed rows wake, settled rows un-settle, and cards settle.
                           variantAction={
                             section === "snoozed"
@@ -4389,6 +4437,7 @@ export default function Sidebar() {
                           }
                           // Coordinators and standing agents never settle.
                           settlementSupported={
+                            !viewOnly &&
                             serverConfigs.get(thread.environmentId)?.environment.capabilities
                               .threadSettlement === true &&
                             !isAssistantSettlementExempt(
@@ -4397,10 +4446,12 @@ export default function Sidebar() {
                             )
                           }
                           snoozeSupported={
+                            !viewOnly &&
                             serverConfigs.get(thread.environmentId)?.environment.capabilities
                               .threadSnooze === true
                           }
                           pinningSupported={
+                            !viewOnly &&
                             serverConfigs.get(thread.environmentId)?.environment.capabilities
                               .threadPinning === true
                           }
@@ -4425,17 +4476,25 @@ export default function Sidebar() {
                             showThreadJumpHints ? (jumpLabelByKey.get(threadKey) ?? null) : null
                           }
                           currentEnvironmentId={primaryEnvironmentId}
-                          environmentLabel={environmentLabelById.get(thread.environmentId) ?? null}
+                          environmentLabel={
+                            thread.remoteAgent
+                              ? null
+                              : (environmentLabelById.get(thread.environmentId) ?? null)
+                          }
                           environmentMachine={
                             environmentMachineById.get(thread.environmentId) ?? "server"
                           }
                           project={
-                            projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null
+                            remoteByKey.get(threadKey)?.project ??
+                            projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ??
+                            null
                           }
                           projectDisplayName={
+                            remoteByKey.get(threadKey)?.project.title ??
                             projectDisplayNameByKey.get(
                               `${thread.environmentId}:${thread.projectId}`,
-                            ) ?? null
+                            ) ??
+                            null
                           }
                           providerEntryByInstanceId={
                             providerEntriesByEnvironment.get(thread.environmentId) ??
