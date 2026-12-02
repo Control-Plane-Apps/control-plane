@@ -44,6 +44,12 @@ export function placementScore(load: number, weight: number): number {
   return (load + 1) / weight;
 }
 
+export const normalizeMachineLabel = (label: string): string =>
+  label
+    .trim()
+    .toLowerCase()
+    .replace(/[‘’]/g, "'");
+
 function findRequested(
   requested: string,
   candidates: ReadonlyArray<PlacementCandidate>,
@@ -51,7 +57,9 @@ function findRequested(
   const wanted = requested.trim().toLowerCase();
   return (
     candidates.find((candidate) => candidate.id.toLowerCase() === wanted) ??
-    candidates.find((candidate) => candidate.label.toLowerCase() === wanted) ??
+    candidates.find(
+      (candidate) => normalizeMachineLabel(candidate.label) === normalizeMachineLabel(wanted),
+    ) ??
     null
   );
 }

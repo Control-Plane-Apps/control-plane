@@ -290,12 +290,12 @@ const BaseReactorLayerLive = Layer.empty.pipe(
       Layer.provideMerge(AgentMachinesLive.pipe(Layer.provide(ServerSecretStore.layer))),
     ),
   ),
-  Layer.provideMerge(RemoteAgentStoreLive),
   Layer.provideMerge(AgentCompletionReactor.layer),
   Layer.provideMerge(ScheduleService.layer),
   Layer.provideMerge(ScheduleHost.layer),
   Layer.provideMerge(ScheduleRunner.layer),
   Layer.provideMerge(StatusDeadlineReactor.layer),
+  Layer.provideMerge(RemoteAgentStoreLive),
   Layer.provideMerge(PullRequestSyncReactor.layer),
   Layer.provideMerge(ThreadPullRequestReactor.layer),
   Layer.provideMerge(
@@ -515,7 +515,7 @@ const ProviderRuntimeLayerLive = ProviderSessionReaperLive.pipe(
   // telemetry instead of waiting for the next status probe.
   Layer.provideMerge(ProviderUsageLimitsIngestionLive),
   Layer.provideMerge(ProviderLayerLive),
-  Layer.provideMerge(OrchestrationLayerLive),
+  Layer.provideMerge(OrchestrationLayerLive.pipe(Layer.provide(RemoteAgentStoreLive))),
 );
 
 const AntigravityInstallationRefreshLive = Layer.effectDiscard(

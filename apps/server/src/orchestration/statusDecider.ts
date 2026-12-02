@@ -163,22 +163,27 @@ function nextStatusVersion(prior: string | undefined, now: string): string {
 }
 
 /** The record one upsert produces, or why it is refused. */
+export type StatusPlacement = {
+  readonly threadId: string;
+  readonly homeProjectId: string;
+  readonly creatorThreadId: string;
+};
 export function applyStatusUpsert(input: {
   readonly readModel: OrchestrationReadModel;
   readonly projectId: string;
   readonly statuses: ReadonlyArray<ProjectStatus>;
+  readonly placements?: readonly StatusPlacement[];
   readonly change: UpsertChange;
   readonly now: string;
 }): ProjectStatus | string {
   const { change, statuses, now } = input;
+  const project = input.readModel.projects.find((entry) => entry.id === input.projectId);
   const stored = statuses.find((status) => status.id === change.id);
   const scheduleId =
     change.scheduleId === null ? undefined : (change.scheduleId ?? stored?.scheduleId);
   if (
     change.scheduleId &&
-    !input.readModel.projects
-      .find((project) => project.id === input.projectId)
-      ?.assistant?.schedules?.some((schedule) => schedule.id === change.scheduleId)
+    !project?.assistant?.schedules?.some((schedule) => schedule.id === change.scheduleId)
   ) {
     return "scheduleId must name an existing schedule in this Project.";
   }
@@ -213,9 +218,14 @@ export function applyStatusUpsert(input: {
     for (const threadId of unique) {
       const thread = input.readModel.threads.find((entry) => entry.id === threadId);
       if (
-        thread === undefined ||
-        thread.projectId !== input.projectId ||
-        thread.deletedAt !== null
+        thread === undefined
+          ? !input.placements?.some(
+              (record) =>
+                record.threadId === threadId &&
+                record.homeProjectId === input.projectId &&
+                record.creatorThreadId === project?.assistant?.coordinatorThreadId,
+            )
+          : thread.projectId !== input.projectId || thread.deletedAt !== null
       ) {
         return `'${threadId}' is not a thread in this Project.`;
       }
@@ -379,6 +389,7 @@ function decisionAt(
 export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
   readModel: OrchestrationReadModel,
   command: StatusSetCommand,
+  placements: readonly StatusPlacement[] = [],
 ): Effect.fn.Return<
   PlannedOrchestrationEvent | ReadonlyArray<PlannedOrchestrationEvent>,
   OrchestrationCommandInvariantError | PlatformError.PlatformError,
@@ -433,6 +444,7 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
   const next = applyStatusUpsert({
     readModel,
     projectId: command.projectId,
+    placements,
     statuses,
     change,
     now: command.createdAt,

@@ -170,6 +170,15 @@ describe("remotePhase", () => {
     );
   });
 
+  it("keeps detached work live and gives session failures precedence", () => {
+    for (const backgroundLiveness of ["working", "monitoring"] as const) {
+      expect(phase(view({ backgroundLiveness, latestTurn: turn("t", "completed") }))).toBe(
+        "running",
+      );
+      expect(phase(view({ backgroundLiveness, session: session("error") }))).toBe("failed");
+    }
+  });
+
   it("reads a request the peer has not started as starting", () => {
     expect(phase(view({ latestTurn: turn("t", "completed") }), true, true)).toBe("starting");
   });

@@ -1062,14 +1062,22 @@ describe("AgentMachines.placementInputs", () => {
   it.effect("an explicit machine probes just that machine, by label", () => {
     const h = harness({
       placement: {
-        agentPlacement: { mode: "balanced", machines: linkedMini.agentPlacement.machines },
+        agentPlacement: {
+          mode: "local",
+          machines: {
+            "env-mini": {
+              ...linkedMini.agentPlacement.machines["env-mini"],
+              label: "Nick’s Mac Mini",
+            },
+          },
+        },
       },
     });
     return h.run(
       Effect.gen(function* () {
         const machines = yield* AgentMachines;
         yield* storeToken();
-        const inputs = yield* machines.placementInputs(project, { requested: "mac mini" });
+        const inputs = yield* machines.placementInputs(project, { requested: "nick's mac mini" });
         expect(inputs.candidates.map((candidate) => candidate.id)).toEqual(["local", "env-mini"]);
       }),
     );

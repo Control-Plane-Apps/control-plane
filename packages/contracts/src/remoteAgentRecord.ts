@@ -2,17 +2,8 @@ import * as Schema from "effect/Schema";
 import { AgentHandoffPhase, AgentWorkspaceCheckpoint } from "./agentPlacement.ts";
 import { RuntimeMode } from "./orchestration.ts";
 
-export const AgentPhase = Schema.Literals([
-  "idle",
-  "starting",
-  "running",
-  "waiting_for_approval",
-  "waiting_for_input",
-  "completed",
-  "failed",
-  "stale",
-]);
-export type AgentPhase = typeof AgentPhase.Type;
+import { AgentPhase } from "./agentPhase.ts";
+export { AgentPhase, REMOTE_AGENT_OUTAGE_GRACE_MS } from "./agentPhase.ts";
 
 export const RemoteAgentRequest = Schema.Struct({
   /** `cp-remote:*`, the message id the peer stores. */
@@ -21,6 +12,8 @@ export const RemoteAgentRequest = Schema.Struct({
   replyTo: Schema.String,
   noResult: Schema.optionalKey(Schema.Literal(true)),
   sentAt: Schema.String,
+  /** Latest message from this worker that its manager answered during this request. */
+  answeredPeerMessageId: Schema.optionalKey(Schema.String),
   /** The peer thread's latest turn before the send, so its own turn can be told apart. */
   baselineTurnId: Schema.NullOr(Schema.String),
   /** A stop cut the request off: its result is not pushed. */
@@ -62,7 +55,10 @@ export const RemoteAgentRecord = Schema.Struct({
   inFlight: Schema.NullOr(RemoteAgentRequest),
   queuedSends: Schema.Array(RemoteAgentQueuedSend),
   lastPhase: AgentPhase,
+  unreachableSince: Schema.optionalKey(Schema.String),
   lastActivityAt: Schema.NullOr(Schema.String),
+  /** Last observed physical workspace root, including non-Git directories. */
+  workspaceRoot: Schema.optionalKey(Schema.NullOr(Schema.String)),
   workspacePosition: Schema.optionalKey(Schema.NullOr(AgentWorkspaceCheckpoint)),
   workspaceCheckpoint: Schema.optionalKey(Schema.NullOr(AgentWorkspaceCheckpoint)),
   createAttempted: Schema.optionalKey(Schema.Boolean),

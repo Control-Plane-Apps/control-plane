@@ -48,6 +48,7 @@ import {
   type OrchestrationDispatchError,
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
+import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
@@ -126,6 +127,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const eventStore = yield* OrchestrationEventStore;
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
   const projectionPipeline = yield* OrchestrationProjectionPipeline;
+  const statusPlacements = yield* makeStatusPlacements;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const threadBackgroundLiveness = yield* ThreadBackgroundLivenessService;
   const crypto = yield* Crypto.Crypto;
@@ -316,6 +318,24 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         const eventBase = yield* decideOrchestrationCommand({
           command: envelope.command,
           readModel: commandReadModel,
+          ...(envelope.command.type === "project.status.set" &&
+          envelope.command.change.kind === "upsert" &&
+          envelope.command.change.agents?.some(
+            (id) => !commandReadModel.threads.some((thread) => thread.id === id),
+          )
+            ? {
+                placements: yield* statusPlacements.pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new OrchestrationCommandInvariantError({
+                        commandType: "project.status.set",
+                        detail: "Could not verify the linked agent placement.",
+                        cause,
+                      }),
+                  ),
+                ),
+              }
+            : {}),
           ...(handoffActivities ? { handoffActivities } : {}),
           ...(Option.isSome(userInputActivity)
             ? { userInputActivity: userInputActivity.value }

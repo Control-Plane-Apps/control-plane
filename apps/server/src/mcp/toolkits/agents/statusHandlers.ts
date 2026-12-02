@@ -19,6 +19,7 @@ import {
   MessageId,
   countStatusesNeedingUser,
   isStatusAgentLive,
+  remoteStatusAgentShell,
   isStatusBoardVisible,
   withStatusKind,
   statusStateForKind,
@@ -49,7 +50,6 @@ import { agentSendId } from "../../../orchestration/agentProtocol.ts";
 import { OrchestrationCommandInvariantError } from "../../../orchestration/Errors.ts";
 import * as OrchestrationEngine from "../../../orchestration/Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
-import { ProjectionProjectRepository } from "../../../persistence/Services/ProjectionProjects.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import {
@@ -123,6 +123,8 @@ export function statusWriteWarning(
   const linked = (status.agents?.length ?? 0) > 0;
   if (linked && (status.state === "working" || status.state === "queued")) {
     if (agents.some(isStatusAgentLive)) return undefined;
+    if (agents.some((agent) => agent?.unreachable))
+      return "A linked machine is unreachable. Check its connection or update this workstream if work has moved.";
     return `This row says ${status.state}, but none of its agents is running. If nobody is on it now, set kind to queued, done or waiting (with waitingOn), or link the agent that is. Left as is, the user sees it as Stalled after ${stallMinutes} minutes.`;
   }
   if (!linked && status.state === "working") {
@@ -193,7 +195,6 @@ export interface StatusWriter {
 export const makeStatusCore = Effect.gen(function* () {
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
-  const projects = yield* ProjectionProjectRepository;
   const crypto = yield* Crypto.Crypto;
   const settings = yield* ServerSettings.ServerSettingsService;
 
@@ -203,13 +204,15 @@ export const makeStatusCore = Effect.gen(function* () {
   );
 
   /** Linked agents' shells; an unreadable one counts as gone. */
-  const agentShells = (status: ProjectStatus) =>
-    Effect.forEach(status.agents ?? [], (threadId) =>
-      snapshots.getThreadShellById(threadId).pipe(
+  const agentShells = (status: ProjectStatus, nowMs: number) =>
+    Effect.forEach(status.agents ?? [], (threadId) => {
+      const remote = status.remoteAgents?.find((agent) => agent.threadId === threadId);
+      if (remote) return Effect.succeed(remoteStatusAgentShell(remote, nowMs));
+      return snapshots.getThreadShellById(threadId).pipe(
         Effect.map(Option.getOrNull),
         Effect.orElseSucceed(() => null),
-      ),
-    );
+      );
+    });
 
   /** Tells the owning coordinator once per window; best effort, never fails the edit. */
   const noteCoordinator = (
@@ -245,7 +248,7 @@ export const makeStatusCore = Effect.gen(function* () {
   };
 
   const readStatuses = (projectId: ProjectId) =>
-    projects.getById({ projectId }).pipe(
+    snapshots.getProjectShellById(projectId).pipe(
       Effect.mapError(readFailed),
       Effect.map((row) => Option.getOrUndefined(row)?.assistant?.statuses ?? []),
     );
@@ -264,7 +267,7 @@ export const makeStatusCore = Effect.gen(function* () {
           const status = withStatusKind(raw);
           const hidden = !isStatusBoardVisible(status);
           if (!hidden) visibleCount++;
-          const agents = hidden ? [] : yield* agentShells(status);
+          const agents = hidden ? [] : yield* agentShells(status, nowMs);
           const stale = statusStaleReason(
             status,
             agents,

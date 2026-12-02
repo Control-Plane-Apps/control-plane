@@ -6,16 +6,20 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   isAutoAcceptArmed,
+  type StatusRemoteAgent,
+  statusRemoteAgentOfflineAt,
   statusKindOf,
   type EnvironmentId,
   type ProjectId,
   type ProjectStatus,
   type ThreadId,
 } from "@t3tools/contracts";
-import { useRef, useState } from "react";
+import { useRef, useState, useEffect } from "react";
 import { Alert, Linking, Pressable, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";
 import { ThemedSwitch } from "../../components/ThemedSwitch";
+import { useOpenThread } from "../assistant/useNeedsYouActions";
+import { useEnvironmentPresentation } from "../../state/presentation";
 import { useThreadShell } from "../../state/entities";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -25,6 +29,8 @@ import {
   canToggleAutoAccept,
   describeDecisionDeadline,
   describeLiveAgent,
+  describeRemoteAgent,
+  type LiveAgentTone,
   formatDeadlineShort,
   formatStatusAge,
   isStatusStale,
@@ -36,6 +42,70 @@ interface DetailSource {
   readonly projectId: ProjectId;
   readonly direct: boolean;
   readonly agentTitles?: Readonly<Record<string, string>> | undefined;
+}
+
+function AgentLabel({
+  label,
+  tone,
+  description,
+  onOpen,
+}: {
+  label: string;
+  tone: LiveAgentTone;
+  description: string;
+  onOpen?: (() => void) | undefined;
+}) {
+  const palette = useTaskPalette();
+  const color =
+    tone === "working" ? palette.working : tone === "attention" ? palette.needsYou : palette.queued;
+  const content = (
+    <>
+      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: color }} />
+      <Text className="shrink text-[14px]" style={{ color }} numberOfLines={1}>
+        {label}
+      </Text>
+    </>
+  );
+  const classes = "min-h-8 flex-row items-center gap-1.5";
+  return onOpen ? (
+    <Pressable
+      accessibilityRole="link"
+      accessibilityLabel={`Open ${description}`}
+      className={classes}
+      onPress={onOpen}
+    >
+      {content}
+    </Pressable>
+  ) : (
+    <View accessible accessibilityRole="text" accessibilityLabel={description} className={classes}>
+      {content}
+    </View>
+  );
+}
+
+function RemoteAgentLink({ agent, now }: { agent: StatusRemoteAgent; now: number }) {
+  const shell = useThreadShell(scopeThreadRef(agent.machineId, agent.threadId));
+  const { presentation } = useEnvironmentPresentation(agent.machineId);
+  const openThread = useOpenThread();
+  const offlineAt = statusRemoteAgentOfflineAt(agent);
+  const [transitionAt, setTransitionAt] = useState(0);
+  useEffect(() => {
+    if (offlineAt === null || now >= offlineAt) return;
+    const timer = setTimeout(() => setTransitionAt(offlineAt), Math.max(0, offlineAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [offlineAt, now]);
+  const { canOpen, ...label } = describeRemoteAgent(
+    agent,
+    presentation?.connection.phase,
+    !!shell,
+    Math.max(now, transitionAt),
+  );
+  return (
+    <AgentLabel
+      {...label}
+      onOpen={canOpen ? () => openThread(agent.machineId, agent.threadId) : undefined}
+    />
+  );
 }
 
 function LinkedAgent({
@@ -50,27 +120,8 @@ function LinkedAgent({
   const thread = useThreadShell(scopeThreadRef(environmentId, threadId));
   const title = thread?.title.trim();
   const agent = title && title !== threadId ? describeLiveAgent(thread) : null;
-  const palette = useTaskPalette();
   if (agent === null) return null;
-  const color =
-    agent.tone === "working"
-      ? palette.working
-      : agent.tone === "attention"
-        ? palette.needsYou
-        : palette.queued;
-  return (
-    <Pressable
-      accessibilityRole="link"
-      accessibilityLabel={`Open ${agent.label}`}
-      onPress={() => onOpenThread(threadId)}
-      className="min-h-8 flex-row items-center gap-1.5"
-    >
-      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: color }} />
-      <Text className="text-[14px]" style={{ color }} numberOfLines={1}>
-        {agent.label}
-      </Text>
-    </Pressable>
-  );
+  return <AgentLabel {...agent} onOpen={() => onOpenThread(threadId)} />;
 }
 
 export function StatusRowDetails({
@@ -146,24 +197,27 @@ export function StatusRowDetails({
       {decision?.why ? (
         <Text className="text-[15px] text-foreground-muted">Why: {decision.why}</Text>
       ) : null}
-      {source.direct
-        ? status.agents?.map((id) => (
+      {status.agents?.map((id) => {
+        const remote = status.remoteAgents?.find((agent) => agent.threadId === id);
+        if (remote) return <RemoteAgentLink key={id} agent={remote} now={now} />;
+        if (source.direct) {
+          return (
             <LinkedAgent
               key={id}
               threadId={id}
               environmentId={source.environmentId}
               onOpenThread={onOpenThread}
             />
-          ))
-        : status.agents?.map((id) => {
-            const candidate = source.agentTitles?.[id];
-            const title = typeof candidate === "string" ? candidate.trim() : "";
-            return title && title !== id ? (
-              <Text key={id} className="text-[14px] text-foreground-muted">
-                {title}
-              </Text>
-            ) : null;
-          })}
+          );
+        }
+        const candidate = source.agentTitles?.[id];
+        const title = typeof candidate === "string" ? candidate.trim() : "";
+        return title && title !== id ? (
+          <Text key={id} className="text-[14px] text-foreground-muted">
+            {title}
+          </Text>
+        ) : null;
+      })}
       <Text
         className={
           stale ? "text-[14px] text-warning-foreground" : "text-[14px] text-foreground-muted"

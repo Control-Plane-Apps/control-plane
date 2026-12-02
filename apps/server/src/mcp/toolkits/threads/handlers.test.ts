@@ -19,7 +19,11 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
-import { RemoteAgents, type RemoteAgentsShape } from "../../../agentMachines/RemoteAgents.ts";
+import {
+  RemoteAgentError,
+  RemoteAgents,
+  type RemoteAgentsShape,
+} from "../../../agentMachines/RemoteAgents.ts";
 import { localOnlyRemoteAgents, makeRecord } from "../../../agentMachines/testFixtures.ts";
 import { makeScriptedReach } from "../../../reach/testReach.ts";
 import { AgentReadResult } from "../agents/tools.ts";
@@ -600,21 +604,24 @@ describe("cp_thread_send to an agent on a linked machine", () => {
     }),
   );
 
-  it.effect("turns a peer failure into a send failure", () =>
-    Effect.gen(function* () {
-      const harness = yield* projectHarness({
-        remote: {
-          ...found(),
-          send: () =>
-            Effect.fail({ _tag: "RemoteAgentError", detail: "Could not reach Mac Mini" } as never),
-        },
-      });
-      const error = yield* harness
-        .send({ message: "Hi", threadId: "remote-agent-1" }, COORDINATOR)
-        .pipe(Effect.flip);
-      expect(error._tag).toBe("ThreadSendFailedError");
-    }),
-  );
+  for (const tool of ["cp_thread_send", "cp_agent_message"] as const) {
+    it.effect(`${tool} reports the remote agent's hold reason`, () =>
+      Effect.gen(function* () {
+        const detail = "Waiting for manual resume on Mac Mini.";
+        const harness = yield* projectHarness({
+          remote: { ...found(), send: () => Effect.fail(new RemoteAgentError({ detail })) },
+        });
+        const input = { message: "Use the original checkout", threadId: remoteRecord.threadId };
+        const error = yield* (
+          tool === "cp_thread_send"
+            ? harness.send(input, COORDINATOR)
+            : harness.message(input, COORDINATOR)
+        ).pipe(Effect.flip);
+        expect(error._tag).toBe("ThreadSendFailedError");
+        expect(error.message).toBe(detail);
+      }),
+    );
+  }
 });
 
 describe("cp_agent_message and cp_agent_peers", () => {

@@ -3,8 +3,9 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
-import { agentCreateIds } from "../orchestration/agentProtocol.ts";
+import { agentCreateIds, agentPeerMessageId } from "../orchestration/agentProtocol.ts";
 import { RemoteAgents, RemoteAgentsLive, type CreateRemoteInput } from "./RemoteAgents.ts";
 import { RemoteAgentStore } from "./RemoteAgentStore.ts";
 import {
@@ -41,12 +42,13 @@ const createInput = (overrides: Partial<CreateRemoteInput> = {}): CreateRemoteIn
 const harness = (options?: FakePeerOptions) => {
   const peer = makeFakePeer(options);
   const layer = RemoteAgentsLive.pipe(
-    Layer.provide(SqlitePersistenceMemory),
+    Layer.provideMerge(SqlitePersistenceMemory),
     Layer.provideMerge(peer.layer),
     Layer.provideMerge(MemoryRemoteAgentStore),
   );
-  const run = <A, E>(effect: Effect.Effect<A, E, RemoteAgents | RemoteAgentStore>) =>
-    effect.pipe(Effect.provide(layer));
+  const run = <A, E>(
+    effect: Effect.Effect<A, E, RemoteAgents | RemoteAgentStore | SqlClient.SqlClient>,
+  ) => effect.pipe(Effect.provide(layer));
   return { peer, run };
 };
 
@@ -696,6 +698,127 @@ describe("RemoteAgents.send and startQueued", () => {
       );
     }),
   );
+
+  const runningRequest = makeRecord({
+    inFlight: {
+      messageId: "original-request",
+      replyTo: "coordinator",
+      sentAt: TEST_NOW,
+      baselineTurnId: null,
+      suppressed: false,
+    },
+  });
+
+  for (const peerMessage of [false, true]) {
+    it.effect(`delivers the manager's reply to a live request (peer message: ${peerMessage})`, () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness();
+        peer.threads.set(
+          "remote-1",
+          makePeerThread("remote-1", {
+            latestTurn: {
+              turnId: "current" as never,
+              state: "running",
+              requestedAt: TEST_NOW,
+              startedAt: TEST_NOW,
+              completedAt: null,
+              assistantMessageId: null,
+            },
+          }),
+        );
+        yield* run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            const legacyHold = {
+              ...runningRequest,
+              waitId: "remote-1:1234",
+              workspaceCheckpoint: { root: "/work/acme", branch: "main", commit: "a".repeat(40) },
+            };
+            yield* store.put(legacyHold);
+            const questionId = agentPeerMessageId(sender.id, runningRequest.threadId, "question");
+            yield* sql`INSERT INTO projection_thread_messages
+            (message_id, thread_id, role, text, is_streaming, created_at, updated_at, source_json)
+            VALUES (${questionId}, ${sender.id}, 'user', 'Which plan?', 0, ${TEST_NOW}, ${TEST_NOW},
+              ${JSON.stringify({ kind: "agent", threadId: runningRequest.threadId, threadTitle: "Pricing" })})`;
+            const send = (text: string) =>
+              remote.send(runningRequest, {
+                text,
+                sender,
+                peer: peerMessage,
+                replyTo: sender.id,
+                runtimeMode: "approval-required",
+              });
+            expect((yield* send("Compare annual.")).queued).toBe(false);
+            expect(peer.commands).toMatchObject([
+              {
+                type: "thread.turn.start",
+                threadId: "remote-1",
+                runtimeMode: "approval-required",
+                message: { text: "Compare annual." },
+              },
+            ]);
+            const saved = Option.getOrThrow(yield* store.get(runningRequest.threadId));
+            expect(saved.waitId).toBeNull();
+            expect(saved.inFlight).toEqual({
+              ...runningRequest.inFlight,
+              answeredPeerMessageId: questionId,
+            });
+            expect(saved.queuedSends).toHaveLength(0);
+            if (peerMessage) {
+              expect(yield* send("Compare annual.")).toMatchObject({
+                queued: false,
+                duplicate: true,
+              });
+            }
+            expect((yield* send("Later, follow up.")).queued).toBe(true);
+            expect(peer.commands).toHaveLength(1);
+            // A lost acknowledgment leaves the pre-dispatch record on disk.
+            yield* store.put(legacyHold);
+            expect((yield* send("Compare annual.")).queued).toBe(false);
+            expect(peer.commands[1]?.commandId).toBe(peer.commands[0]?.commandId);
+          }),
+        );
+      }),
+    );
+  }
+
+  for (const flag of ["hasPendingApprovals", "hasPendingUserInput"] as const) {
+    it.effect(`points the manager to the peer thread for a pending decision (${flag})`, () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness();
+        peer.threads.set("remote-1", makePeerThread("remote-1", { [flag]: true }));
+        yield* run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            const legacyHold = {
+              ...runningRequest,
+              waitId: "remote-1:1234",
+              workspaceCheckpoint: { root: "/work/acme", branch: "main", commit: "a".repeat(40) },
+            };
+            yield* store.put(legacyHold);
+            const failure = yield* Effect.flip(
+              remote.send(runningRequest, {
+                text: "Yes",
+                sender,
+                replyTo: sender.id,
+                runtimeMode: "approval-required",
+              }),
+            );
+            expect(failure.detail).toContain("Mac Mini");
+            expect(failure.detail).toMatch(/approval|input/);
+            expect(peer.commands).toHaveLength(0);
+            const saved = Option.getOrThrow(yield* store.get(runningRequest.threadId));
+            expect(saved.waitId).toBeNull();
+            expect(saved.inFlight).toEqual(runningRequest.inFlight);
+            expect(saved.queuedSends).toHaveLength(0);
+          }),
+        );
+      }),
+    );
+  }
 
   it.effect("queues a send while a request is in flight, and sends nothing", () =>
     Effect.gen(function* () {

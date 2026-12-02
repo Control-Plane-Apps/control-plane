@@ -4,6 +4,8 @@ import {
   parseStatusReply,
   sortProjectStatuses,
   ThreadId,
+  EnvironmentId,
+  type StatusRemoteAgent,
   type OrchestrationThreadShell,
   type ProjectStatusDecision,
 } from "@t3tools/contracts";
@@ -13,6 +15,7 @@ import {
   canToggleAutoAccept,
   decisionKey,
   describeDecisionDeadline,
+  describeRemoteAgent,
   describeLiveAgent,
   formatDeadlineShort,
   isRecommendationPending,
@@ -257,14 +260,29 @@ describe("describeLiveAgent", () => {
         shell({ session: runningSession, latestTurn: runningTurn(at(-14 * 60_000)) }),
         NOW,
       ),
-    ).toEqual({ label: "PDF agent · working 14m", tone: "working" });
+    ).toEqual({ label: "PDF agent", description: "PDF agent · working 14m", tone: "working" });
     expect(describeLiveAgent(shell({ hasPendingApprovals: true }), NOW)).toEqual({
       label: "PDF agent · needs approval",
+      description: "PDF agent · needs approval",
       tone: "attention",
     });
-    expect(describeLiveAgent(shell(), NOW)).toEqual({ label: "PDF agent · idle", tone: "idle" });
+    expect(describeLiveAgent(shell({ hasPendingUserInput: true }), NOW)?.label).toBe(
+      "PDF agent · needs input",
+    );
+    expect(
+      describeLiveAgent(
+        shell({ session: { status: "error" } as NonNullable<Shell>["session"] }),
+        NOW,
+      )?.label,
+    ).toBe("PDF agent · failed");
+    expect(describeLiveAgent(shell(), NOW)).toEqual({
+      label: "PDF agent",
+      description: "PDF agent · idle",
+      tone: "idle",
+    });
     expect(describeLiveAgent(shell({ settledAt: at(-HOUR) }), NOW)).toEqual({
-      label: "PDF agent · settled",
+      label: "PDF agent",
+      description: "PDF agent · settled",
       tone: "idle",
     });
   });
@@ -449,5 +467,76 @@ describe("stalled rows and freshness", () => {
     expect(formatStatusAgeShort(ago(12), NOW_MS)).toBe("12m");
     expect(formatStatusAgeShort(ago(180), NOW_MS)).toBe("3h");
     expect(formatStatusAgeShort(ago(60 * 50), NOW_MS)).toBe("2d");
+  });
+});
+
+describe("remote linked agent labels", () => {
+  const agent: StatusRemoteAgent = {
+    title: "Field report",
+    threadId: ThreadId.make("worker"),
+    machineId: EnvironmentId.make("pc"),
+    machineLabel: "NickPC",
+    state: "open",
+    phase: "running",
+    createdAt: "2026-12-02T12:00:00.000Z",
+    lastActivityAt: null,
+    endedAt: null,
+  };
+
+  const now = Date.parse(agent.createdAt);
+
+  it("shows the same compact working label with and without a route", () => {
+    const open = describeRemoteAgent(agent, "connected", true, now);
+    expect(open).toEqual({
+      label: "Field report",
+      tone: "working",
+      description: "Field report · running · NickPC",
+      canOpen: true,
+    });
+    const unpaired = describeRemoteAgent(agent, undefined, false, now);
+    expect(unpaired).toEqual({
+      ...open,
+      canOpen: false,
+      description:
+        "Field report · running · NickPC. Add NickPC under Settings, Connections to open this thread",
+    });
+    expect(describeRemoteAgent(agent, "disconnected", true, now).description).toContain(
+      "Reconnect to NickPC",
+    );
+    expect(describeRemoteAgent(agent, "connected", false, now).canOpen).toBe(false);
+  });
+
+  it("names attention states beside the title", () => {
+    for (const [phase, state] of [
+      ["waiting_for_approval", "needs approval"],
+      ["waiting_for_input", "needs input"],
+      ["failed", "failed"],
+    ] as const) {
+      expect(describeRemoteAgent({ ...agent, phase }, "connected", true, now)).toMatchObject({
+        label: `${agent.title} · ${state}`,
+        tone: "attention",
+        description: `Field report · ${phase.replaceAll("_", " ")} · NickPC`,
+      });
+    }
+  });
+
+  it("preserves the last observed presentation through the grace period and shows Offline at expiry", () => {
+    const outage = { ...agent, unreachableSince: agent.createdAt };
+    expect(describeRemoteAgent(outage, undefined, false, now + 59_999)).toEqual(
+      describeRemoteAgent(agent, undefined, false, now),
+    );
+    expect(describeRemoteAgent(outage, undefined, false, now + 60_000)).toMatchObject({
+      label: "Field report · Offline",
+      tone: "attention",
+    });
+    expect(
+      describeRemoteAgent({ ...outage, phase: "stale" }, undefined, false, now + 59_999).label,
+    ).toBe(agent.title);
+    expect(
+      describeRemoteAgent({ ...outage, state: "settled" }, undefined, false, now + 60_000),
+    ).toMatchObject({
+      label: agent.title,
+      tone: "idle",
+    });
   });
 });

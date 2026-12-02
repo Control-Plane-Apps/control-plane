@@ -71,6 +71,7 @@ import {
   decideStatusAction,
   decideStatusDeadline,
   decideStatusSet,
+  type StatusPlacement,
   statusReplyEvents,
   requireOpenStatusQuestion,
 } from "./statusDecider.ts";
@@ -302,9 +303,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   readModel,
   userInputActivity,
   handoffActivities,
+  placements,
 }: {
   readonly command: OrchestrationCommand;
   readonly readModel: OrchestrationReadModel;
+  readonly placements?: readonly StatusPlacement[];
   readonly handoffActivities?: ReadonlyArray<OrchestrationThreadActivity>;
   readonly userInputActivity?: OrchestrationThreadActivity;
 }): Effect.fn.Return<
@@ -677,7 +680,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       return yield* decideAgentScheduleChange(readModel, command);
 
     case "project.status.set":
-      return yield* decideStatusSet(readModel, command);
+      return yield* decideStatusSet(readModel, command, placements);
 
     case "project.status.deadline":
       return yield* decideStatusDeadline(readModel, command);

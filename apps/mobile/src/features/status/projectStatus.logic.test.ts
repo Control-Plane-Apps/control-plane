@@ -1,9 +1,17 @@
-import { parseStatusReply, type ProjectStatus } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ThreadId,
+  type StatusRemoteAgent,
+  parseStatusReply,
+  type ProjectStatus,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   applyStatusReplyTag,
   describeDecisionDeadline,
+  describeRemoteAgent,
+  describeLiveAgent,
   formatStatusAge,
   groupProjectStatuses,
   HOLD_BUTTON_LABEL,
@@ -228,5 +236,102 @@ describe("stalled rows", () => {
     };
     expect(statusStallFor(stale, new Map(), NOW, 15)?.reason).toBe("No update for 45m");
     expect(statusStallFor(stale, new Map(), NOW, 0)).toBeNull();
+  });
+});
+
+it("shows local attention states and keeps ordinary labels compact", () => {
+  type Shell = NonNullable<Parameters<typeof describeLiveAgent>[0]>;
+  const shell: Shell = {
+    title: "Field report",
+    archivedAt: null,
+    settledAt: null,
+    latestTurn: null,
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    session: null,
+    backgroundLiveness: null,
+  };
+  expect(describeLiveAgent({ ...shell, hasPendingApprovals: true })?.label).toBe(
+    "Field report · needs approval",
+  );
+  expect(describeLiveAgent({ ...shell, hasPendingUserInput: true })?.label).toBe(
+    "Field report · needs input",
+  );
+  expect(
+    describeLiveAgent({ ...shell, session: { status: "error" } as Shell["session"] })?.label,
+  ).toBe("Field report · failed");
+  expect(describeLiveAgent({ ...shell, backgroundLiveness: "monitoring" })?.label).toBe(
+    "Field report",
+  );
+});
+
+describe("remote linked agent labels", () => {
+  const agent: StatusRemoteAgent = {
+    title: "Field report",
+    threadId: ThreadId.make("worker"),
+    machineId: EnvironmentId.make("pc"),
+    machineLabel: "NickPC",
+    state: "open",
+    phase: "running",
+    createdAt: "2026-12-02T12:00:00.000Z",
+    lastActivityAt: null,
+    endedAt: null,
+  };
+
+  const now = Date.parse(agent.createdAt);
+
+  it("shows the same compact working label with and without a route", () => {
+    const open = describeRemoteAgent(agent, "connected", true, now);
+    expect(open).toEqual({
+      label: "Field report",
+      tone: "working",
+      description: "Field report · running · NickPC",
+      canOpen: true,
+    });
+    const unpaired = describeRemoteAgent(agent, undefined, false, now);
+    expect(unpaired).toEqual({
+      ...open,
+      canOpen: false,
+      description:
+        "Field report · running · NickPC. Add NickPC under Settings, Connections to open this thread",
+    });
+    expect(describeRemoteAgent(agent, "disconnected", true, now).description).toContain(
+      "Reconnect to NickPC",
+    );
+    expect(describeRemoteAgent(agent, "connected", false, now).canOpen).toBe(false);
+  });
+
+  it("names attention states beside the title", () => {
+    for (const [phase, state] of [
+      ["waiting_for_approval", "needs approval"],
+      ["waiting_for_input", "needs input"],
+      ["failed", "failed"],
+    ] as const) {
+      expect(describeRemoteAgent({ ...agent, phase }, "connected", true, now)).toMatchObject({
+        label: `${agent.title} · ${state}`,
+        tone: "attention",
+        description: `Field report · ${phase.replaceAll("_", " ")} · NickPC`,
+      });
+    }
+  });
+
+  it("preserves the last observed presentation through the grace period and shows Offline at expiry", () => {
+    const outage = { ...agent, unreachableSince: agent.createdAt };
+    expect(describeRemoteAgent(outage, undefined, false, now + 59_999)).toEqual(
+      describeRemoteAgent(agent, undefined, false, now),
+    );
+    expect(describeRemoteAgent(outage, undefined, false, now + 60_000)).toMatchObject({
+      label: "Field report · Offline",
+      tone: "attention",
+    });
+    expect(
+      describeRemoteAgent({ ...outage, phase: "stale" }, undefined, false, now + 59_999).label,
+    ).toBe(agent.title);
+    expect(
+      describeRemoteAgent({ ...outage, state: "settled" }, undefined, false, now + 60_000),
+    ).toMatchObject({
+      label: agent.title,
+      tone: "idle",
+    });
   });
 });

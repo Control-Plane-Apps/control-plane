@@ -52,6 +52,7 @@ export const makeMemoryRemoteAgentStore = Effect.sync(() => {
   const list = Effect.sync(() => [...records.values()]);
   return {
     list,
+    listForStatus: list,
     listForMove: list,
     replaceForMove: (id, _move, next, verifyOnly) =>
       Effect.sync(() => {

@@ -18,6 +18,7 @@ import { YourMoveActions } from "../status/YourMoveActions";
 import { StatusRowReply } from "../status/StatusRowReply";
 import { AssistantRemoteNeedsYouRow } from "./AssistantRemoteNeedsYouRow";
 import type { AssistantNeedsYouState } from "./useAssistantNeedsYou";
+import { RemoteAgentLink } from "../status/StatusRowDetails";
 import { ProjectStatusPanelContent, useMinuteNow } from "../status/ProjectStatusPanel";
 import {
   groupProjectStatuses,
@@ -228,10 +229,15 @@ function RemoteBoard({
                       onChanged={refresh}
                     />
                   ) : null}
-                  {status.detail ? (
+                  {status.detail || status.remoteAgents?.length ? (
                     <details className="text-xs text-muted-foreground">
                       <summary>Details</summary>
                       {status.detail}
+                      {status.remoteAgents?.map((agent) => (
+                        <div key={agent.threadId}>
+                          <RemoteAgentLink agent={agent} now={now} />
+                        </div>
+                      ))}
                     </details>
                   ) : null}
                 </li>

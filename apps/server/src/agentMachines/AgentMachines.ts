@@ -73,7 +73,7 @@ import {
   retryDelayMs,
   tokenLifetimeMs,
 } from "./linkToken.ts";
-import { type PlacementCandidate } from "./placement.ts";
+import { normalizeMachineLabel, type PlacementCandidate } from "./placement.ts";
 import { matchPeerProject, type ProjectMatch } from "./projectMatch.ts";
 import { PLACEMENT_GRACE_MS, machineLoad, isThreadBusy } from "./remoteAgentState.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
@@ -478,7 +478,8 @@ const make = Effect.gen(function* () {
         return (
           settings.mode === "balanced" ||
           (wanted !== undefined
-            ? id.toLowerCase() === wanted || config.label.toLowerCase() === wanted
+            ? id.toLowerCase() === wanted ||
+              normalizeMachineLabel(config.label) === normalizeMachineLabel(wanted)
             : id === settings.singleMachineId)
         );
       });
@@ -1600,6 +1601,7 @@ const make = Effect.gen(function* () {
                     handoffHomeMachine: homeMachine,
                     handoffContext: null,
                     waitId,
+                    workspaceRoot: target.root,
                     workspacePosition: target,
                     workspaceCheckpoint: target,
                     resumeCheckpoint: target,

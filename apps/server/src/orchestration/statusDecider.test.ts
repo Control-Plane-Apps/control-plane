@@ -141,3 +141,28 @@ describe("compact row limits", () => {
     expect((upsert({ why: "" }, [withWhy]) as ProjectStatus).decision?.why).toBeUndefined();
   });
 });
+
+describe("linked-machine Status agents", () => {
+  it("accepts only placement records owned by this Project", () => {
+    const write = (agent: string) =>
+      applyStatusUpsert({
+        readModel: {
+          ...readModel,
+          projects: [{ id: "p", assistant: { coordinatorThreadId: "owner" } }],
+        } as unknown as OrchestrationReadModel,
+        projectId: "p",
+        placements: [
+          { homeProjectId: "p", threadId: "remote", creatorThreadId: "owner" },
+          { homeProjectId: "p", threadId: "never-placed", creatorThreadId: "other" },
+          { homeProjectId: "other", threadId: "foreign", creatorThreadId: "owner" },
+        ],
+        statuses: [LEGACY],
+        change: { kind: "upsert", id: "release", agents: [agent] } as never,
+        now: LATER,
+      });
+    expect(write("remote")).toMatchObject({ agents: ["remote"] });
+    expect(write("never-placed")).toContain("is not a thread in this Project");
+    expect(write("foreign")).toContain("is not a thread in this Project");
+    expect(write("invented")).toContain("is not a thread in this Project");
+  });
+});

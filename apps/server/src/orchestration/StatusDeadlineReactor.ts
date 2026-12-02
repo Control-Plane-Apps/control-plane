@@ -33,6 +33,7 @@ import {
   type ProjectStatus,
   type ProjectStatusDeadlineOutcome,
   type StatusAgentShell,
+  remoteStatusAgentShell,
   type StatusStall,
   statusReminderMessageId,
   statusKindSince,
@@ -58,6 +59,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
+import { makeStatusPlacements, withStatusPlacements } from "../agentMachines/statusPlacements.ts";
 import { statusDecisionNudgeAt } from "./statusFreshness.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -231,7 +233,12 @@ export function stalledStatuses(
     if (nextAtMs === null || at < nextAtMs) nextAtMs = at;
   };
   for (const entry of stallCandidates(rows)) {
-    const agents = (entry.status.agents ?? []).map((id) => shells.get(id) ?? null);
+    const agents = (entry.status.agents ?? []).map((id) => {
+      const remote = entry.status.remoteAgents?.find((agent) => agent.threadId === id);
+      return remote ? remoteStatusAgentShell(remote, nowMs) : (shells.get(id) ?? null);
+    });
+    // Bridge observations have no local thread event. Recheck even an already nudged stall.
+    if (entry.status.remoteAgents?.length) later(nowMs + 60_000);
     const stall = statusStallOf(entry.status, agents, nowMs, stallMinutes);
     if (stall !== null) {
       stalled.push({ ...entry, stall });
@@ -247,8 +254,11 @@ export function stalledStatuses(
 /** The one nudge a stalled row's coordinator receives. */
 export function statusStallText(status: ProjectStatus, stall: StatusStall): string {
   const ref = `"${status.title}" [status:${status.id}]`;
-  const what =
-    stall.kind === "agents-stopped"
+  const what = status.remoteAgents?.some(
+    (agent) => agent.state === "open" && (agent.unreachableSince || agent.phase === "stale"),
+  )
+    ? `still says ${status.state}. ${stall.reason}. A linked machine is unreachable.`
+    : stall.kind === "agents-stopped"
       ? `still says ${status.state}, but none of its agents is running. ${stall.reason}.`
       : `still says ${status.state}, but no agent is linked to it. ${stall.reason}.`;
   return [
@@ -261,6 +271,7 @@ export function statusStallText(status: ProjectStatus, stall: StatusStall): stri
 }
 
 export const make = Effect.gen(function* () {
+  const placements = yield* makeStatusPlacements;
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const sql = yield* SqlClient.SqlClient;
   const projects = yield* ProjectionProjectRepository;
@@ -422,7 +433,9 @@ export const make = Effect.gen(function* () {
   ) {
     const ids = new Set<ThreadId>();
     for (const entry of stallCandidates(rows)) {
-      for (const id of entry.status.agents ?? []) ids.add(id);
+      for (const id of entry.status.agents ?? []) {
+        if (!entry.status.remoteAgents?.some((agent) => agent.threadId === id)) ids.add(id);
+      }
     }
     const shells = new Map<string, StatusAgentShell | null>();
     yield* Effect.forEach(
@@ -467,7 +480,25 @@ export const make = Effect.gen(function* () {
       },
     );
     const stallMinutes = statusStallMinutesOf((yield* settings.getSettings).statusStallMinutes);
-    const stalls = stalledStatuses(rows, yield* agentShells(rows), nowMs, stallMinutes);
+    const records = stallCandidates(rows).some((entry) => entry.status.agents?.length)
+      ? yield* placements
+      : [];
+    const stallRows = records.length
+      ? rows.map((row) =>
+          row.assistant?.statuses
+            ? {
+                ...row,
+                assistant: {
+                  ...row.assistant,
+                  statuses: row.assistant.statuses.map((status) =>
+                    withStatusPlacements(status, row.projectId, records),
+                  ),
+                },
+              }
+            : row,
+        )
+      : rows;
+    const stalls = stalledStatuses(stallRows, yield* agentShells(stallRows), nowMs, stallMinutes);
     const createdAt = DateTime.formatIso(yield* DateTime.now);
     yield* Effect.forEach(
       stalls.stalled,

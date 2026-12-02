@@ -19,7 +19,12 @@ import type { AgentPhase } from "./agentPhase.ts";
 /** The slice of a peer thread's shell the bridge reads. */
 export type PeerThreadView = Pick<
   OrchestrationThreadShell,
-  "latestTurn" | "session" | "hasPendingApprovals" | "hasPendingUserInput" | "latestUserMessageAt"
+  | "latestTurn"
+  | "session"
+  | "hasPendingApprovals"
+  | "hasPendingUserInput"
+  | "latestUserMessageAt"
+  | "backgroundLiveness"
 >;
 
 export type RequestVerdict =
@@ -105,6 +110,9 @@ export function remotePhase(input: {
   const status = thread.session?.status;
   if (status === "starting") return "starting";
   if (status === "running") return "running";
+  if (status === "error") return "failed";
+  if (thread.backgroundLiveness === "working" || thread.backgroundLiveness === "monitoring")
+    return "running";
   if (input.requestPending) return "starting";
   if (thread.latestTurn?.state === "error") return "failed";
   if (thread.latestTurn?.state === "completed") return "completed";

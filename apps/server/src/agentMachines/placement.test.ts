@@ -223,6 +223,14 @@ describe("placeAgent tie-breaks", () => {
 });
 
 describe("placeAgent with an explicit machine", () => {
+  it("matches straight and curly apostrophes in machine labels", () => {
+    const peer = remote("mini", "Nick’s MacBook Pro");
+    expect(place({}, [local(), peer], "Nick's MacBook Pro")).toMatchObject({
+      kind: "placed",
+      machineId: "mini",
+    });
+  });
+
   it("names a machine by id or by label, ignoring case and spaces around it", () => {
     for (const requested of ["mini", "MINI", "Mac Mini", "  mac mini "]) {
       expect(place({}, [local(0), mini(9)], requested)).toEqual({
