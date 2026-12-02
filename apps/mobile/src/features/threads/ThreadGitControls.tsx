@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import {
   EnvironmentId,
   type GitRunStackedActionResult,
@@ -133,7 +134,9 @@ function useThreadGitControlModel(props: ThreadGitMenuProps) {
             label: "Git unavailable",
             disabled: true,
             kind: "show_hint" as const,
-            hint: "This workspace is not a git repository.",
+            hint: isIPhone
+              ? "This folder is not a Git repository."
+              : "This workspace is not a git repository.",
           },
     [busy, gitStatus, hasPrimaryRemote, isDefaultRef, isRepo],
   );
@@ -277,10 +280,12 @@ function useThreadGitHeaderActionItems(props: ThreadGitControlsProps): ThreadGit
             ...(props.projectScripts.length === 0
               ? [
                   {
-                    description: "This workspace has no saved scripts yet",
+                    description: isIPhone
+                      ? "This repository has no saved scripts yet"
+                      : "This workspace has no saved scripts yet",
                     disabled: true,
                     icon: { name: "play", type: "sfSymbol" as const },
-                    label: "No workspace scripts",
+                    label: isIPhone ? "No repository scripts" : "No workspace scripts",
                     onPress: () => {},
                     type: "action" as const,
                   },
@@ -546,9 +551,15 @@ export function ThreadGitControls(props: ThreadGitControlsProps) {
               icon="play"
               disabled
               onPress={() => {}}
-              subtitle="This workspace has no saved scripts yet"
+              subtitle={
+                isIPhone
+                  ? "This repository has no saved scripts yet"
+                  : "This workspace has no saved scripts yet"
+              }
             >
-              <NativeHeaderToolbar.Label>No workspace scripts</NativeHeaderToolbar.Label>
+              <NativeHeaderToolbar.Label>
+                {isIPhone ? "No repository scripts" : "No workspace scripts"}
+              </NativeHeaderToolbar.Label>
             </NativeHeaderToolbar.MenuAction>
           )}
           {props.terminalSessions.map((session) => (

@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import { selectWorkspaceProjects } from "@t3tools/client-runtime/state/assistants";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import * as Arr from "effect/Array";
@@ -81,7 +82,10 @@ export function HomeRouteScreen() {
     setSelectedProjectKey(null);
   }, [setSelectedEnvironmentId]);
   // The Workspace filter lists Tasks folders only; Project folders are not workspaces.
-  const workspaceProjects = useMemo(() => selectWorkspaceProjects(projects), [projects]);
+  const workspaceProjects = useMemo(
+    () => (isIPhone ? [] : selectWorkspaceProjects(projects)),
+    [projects],
+  );
   const projectFilterOptions = useMemo(
     () =>
       buildHomeProjectScopes({

@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import { RequestActionButton } from "./RequestActionButton";
 import { View } from "react-native";
 
@@ -21,7 +22,9 @@ export function ThreadCreationFailedCard(props: {
         {props.reason}
       </Text>
       <Text className="font-sans text-xs leading-normal text-adaptive-neutral-600-400">
-        Your prompt was kept in the workspace draft.
+        {isIPhone
+          ? "Your prompt is still in the draft."
+          : "Your prompt was kept in the workspace draft."}
       </Text>
       <View className="flex-row">
         <RequestActionButton label="Edit task" onPress={props.onEditTask} />

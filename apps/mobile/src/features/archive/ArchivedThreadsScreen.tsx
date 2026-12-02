@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
@@ -548,20 +549,23 @@ export function ArchivedThreadsScreen(props: {
   const serverConfigs = useServerConfigs();
   const listItems = useMemo<ReadonlyArray<ArchivedThreadListItem>>(() => {
     const items: ArchivedThreadListItem[] = [];
+    const legacyRows: Extract<ArchivedThreadListItem, { kind: "thread" }>[] = [];
     for (const group of props.groups) {
       const environmentLabel = environmentLabelsById.get(group.project.environmentId) ?? null;
-      items.push({
-        kind: "project",
-        key: `${group.key}:project`,
-        environmentLabel,
-        environmentMachine: resolveEnvironmentMachineKind(
-          serverConfigs.get(group.project.environmentId) ?? null,
-        ),
-        project: group.project,
-      });
+      if (!isIPhone || group.project.assistant)
+        items.push({
+          kind: "project",
+          key: `${group.key}:project`,
+          environmentLabel,
+          environmentMachine: resolveEnvironmentMachineKind(
+            serverConfigs.get(group.project.environmentId) ?? null,
+          ),
+          project: group.project,
+        });
 
       group.threads.forEach((thread, index) => {
-        items.push({
+        const rows = isIPhone && !group.project.assistant ? legacyRows : items;
+        rows.push({
           kind: "thread",
           key: `${thread.environmentId}:${thread.id}`,
           environmentLabel,
@@ -571,8 +575,22 @@ export function ArchivedThreadsScreen(props: {
         });
       });
     }
-    return items;
-  }, [environmentLabelsById, props.groups, serverConfigs]);
+    // Place individual legacy hits before Project headings and honor the archive
+    // sort across their original folders.
+    legacyRows.sort((left, right) => {
+      const a = Date.parse(left.thread.archivedAt ?? left.thread.updatedAt);
+      const b = Date.parse(right.thread.archivedAt ?? right.thread.updatedAt);
+      return props.sortOrder === "newest" ? b - a : a - b;
+    });
+    return [
+      ...legacyRows.map((item, index) => ({
+        ...item,
+        isFirst: index === 0,
+        isLast: index === legacyRows.length - 1,
+      })),
+      ...items,
+    ];
+  }, [environmentLabelsById, props.groups, props.sortOrder, serverConfigs]);
   const handleSwipeableWillOpen = useCallback((methods: SwipeableMethods) => {
     if (openSwipeableRef.current && openSwipeableRef.current !== methods) {
       openSwipeableRef.current.close();

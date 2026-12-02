@@ -1,3 +1,7 @@
+import { isPhoneTaskDestination } from "../../lib/phoneTaskDestination";
+import { useOpenAssistant } from "../assistant/useAssistantEntry";
+import { isIPhone } from "../../lib/isIPhone";
+import { projectSourceLabel, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/unstable/reactivity";
@@ -161,6 +165,45 @@ function NewTaskWorkspaceIcon(props: {
           type="monochrome"
         />
       </View>
+    </View>
+  );
+}
+
+function PhoneTaskDestinationEmptyState({
+  onChoose,
+  allowOpenAssistant,
+}: {
+  readonly onChoose: () => void;
+  readonly allowOpenAssistant: boolean;
+}) {
+  const navigation = useNavigation();
+  const openThread = useCallback(
+    (thread: { environmentId: EnvironmentId; id: ThreadId }) => {
+      navigation.getParent()?.dispatch(
+        StackActions.replace("Thread", {
+          environmentId: thread.environmentId,
+          threadId: thread.id,
+        }),
+      );
+    },
+    [navigation],
+  );
+  const assistant = useOpenAssistant({ onOpenThread: openThread });
+  return (
+    <View className="items-center gap-2 py-4">
+      {allowOpenAssistant && assistant?.environmentId && (
+        <Pressable
+          accessibilityRole="button"
+          disabled={assistant.opening || assistant.pending}
+          onPress={assistant.open}
+          className="p-3"
+        >
+          <Text className="text-primary">Open Assistant</Text>
+        </Pressable>
+      )}
+      <Pressable accessibilityRole="button" className="p-3" onPress={onChoose}>
+        <Text className="text-primary">Choose a Project</Text>
+      </Pressable>
     </View>
   );
 }
@@ -507,6 +550,8 @@ export function NewTaskDraftScreen(props: {
     !props.incomingShareId ||
     (hasImportedIncomingShare && !incomingShare) ||
     isIncomingShareUnavailable;
+  const [appliedProjectRequest, setAppliedProjectRequest] =
+    useState<typeof props.initialProjectRef>();
   const appliedInitialProjectKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (cancelledIncomingShareId === props.incomingShareId) {
@@ -669,6 +714,7 @@ export function NewTaskDraftScreen(props: {
           });
         }
         appliedInitialProjectKeyRef.current = directProjectKey;
+        if (isIPhone) setAppliedProjectRequest(props.initialProjectRef);
         if (
           selectedProject?.environmentId === directProject.environmentId &&
           selectedProject.id === directProject.id
@@ -688,6 +734,7 @@ export function NewTaskDraftScreen(props: {
       return;
     }
 
+    if (isIPhone) return;
     const selection = resolveDraftProjectSelection(selectedProjectKey, projects, projectScopes);
     if (selection.kind === "preserve") {
       return;
@@ -715,7 +762,7 @@ export function NewTaskDraftScreen(props: {
   ]);
 
   useEffect(() => {
-    if (!selectedProject) {
+    if (!selectedProject || isIPhone) {
       loadedBranchesProjectKeyRef.current = null;
       return;
     }
@@ -1200,7 +1247,7 @@ export function NewTaskDraftScreen(props: {
     if (
       attachmentBlockReason !== null ||
       !modelSelection ||
-      initialMessageText.length === 0 ||
+      (initialMessageText.length === 0 && (!isIPhone || !draft.attachments.length)) ||
       flow.submitting ||
       (workspaceMode === "worktree" && !selectedBranchName)
     ) {
@@ -1248,6 +1295,7 @@ export function NewTaskDraftScreen(props: {
     }
 
     const editingPendingTask = flow.editingPendingTask;
+    if (isIPhone && !editingPendingTask && !isPhoneTaskDestination(selectedProject)) return;
 
     // Every submission goes through the outbox: the drain uploads the
     // attachments and delivers the creation, retrying across reconnects.
@@ -1272,7 +1320,7 @@ export function NewTaskDraftScreen(props: {
     if (!message) {
       return;
     }
-    if (!queuesInsteadOfStarting) {
+    if (!queuesInsteadOfStarting && message.creation) {
       // Arm the lock-screen card before the async thread creation: backgrounding
       // the app right after tapping submit would otherwise reject the foreground
       // -only Activity start. If creation fails, the token registration's replay
@@ -1312,7 +1360,7 @@ export function NewTaskDraftScreen(props: {
       });
     }
     setSubmitNavigationAction(
-      queuesInsteadOfStarting
+      queuesInsteadOfStarting && message.creation
         ? CommonActions.goBack()
         : StackActions.replace("Thread", {
             environmentId: String(message.environmentId),
@@ -1322,7 +1370,17 @@ export function NewTaskDraftScreen(props: {
     scheduleUnusedComposerAttachmentCleanup(draftSnapshot.attachments);
   }
 
-  if (!selectedProject) {
+  const waitingForExplicitDestination =
+    isIPhone &&
+    ((props.pendingTaskId && flow.editingPendingTask?.messageId !== props.pendingTaskId) ||
+      (props.draftId && flow.draftKey !== props.draftId) ||
+      (!props.pendingTaskId &&
+        !props.draftId &&
+        props.initialProjectRef?.projectId &&
+        appliedProjectRequest !== props.initialProjectRef &&
+        (selectedProject?.id !== props.initialProjectRef.projectId ||
+          selectedProject.environmentId !== props.initialProjectRef.environmentId)));
+  if (!selectedProject || waitingForExplicitDestination) {
     return (
       <View className="flex-1 bg-sheet" collapsable={false}>
         {Platform.OS === "android" ? (
@@ -1335,21 +1393,36 @@ export function NewTaskDraftScreen(props: {
             />
           </>
         ) : (
-          <NativeStackScreenOptions options={{ title: "Loading task" }} />
+          <>
+            <NativeStackScreenOptions options={{ title: isIPhone ? "New task" : "Loading task" }} />
+            {isIPhone && !waitingForExplicitDestination && !props.pendingTaskId && (
+              <PhoneTaskDestinationEmptyState
+                allowOpenAssistant={!flow.draftKey}
+                onChoose={() =>
+                  navigation.dispatch(
+                    StackActions.push("NewTask", { chooseDestination: true, returnToDraft: true }),
+                  )
+                }
+              />
+            )}
+          </>
         )}
       </View>
     );
   }
 
   const isAndroid = Platform.OS === "android";
+  const requiresDestination =
+    isIPhone && !flow.editingPendingTask && !isPhoneTaskDestination(selectedProject);
   const canStart =
+    !requiresDestination &&
     !isImportingContext &&
     !cloneBlocksStart &&
     attachmentBlockReason === null &&
     !modelUnavailable &&
     Boolean(flow.selectedProject) &&
     Boolean(flow.selectedModel) &&
-    flow.prompt.trim().length > 0 &&
+    (flow.prompt.trim().length > 0 || (isIPhone && flow.attachments.length > 0)) &&
     isIncomingShareReady &&
     !isImportingShare &&
     !flow.submitting &&
@@ -1442,7 +1515,14 @@ export function NewTaskDraftScreen(props: {
     }
     promptInputRef.current?.blur();
     void KeyboardController.dismiss({ animated: true });
-    navigation.dispatch(StackActions.push("NewTask", { incomingShareId: props.incomingShareId }));
+    navigation.dispatch(
+      StackActions.push(
+        "NewTask",
+        isIPhone
+          ? { chooseDestination: true, returnToDraft: true }
+          : { incomingShareId: props.incomingShareId },
+      ),
+    );
   };
   const openContextPicker = (routeName: "NewTaskBranch" | "NewTaskEnvironment") => {
     if (isComposerInteractionLocked) {
@@ -1453,20 +1533,30 @@ export function NewTaskDraftScreen(props: {
     navigation.dispatch(StackActions.push(routeName));
   };
 
+  const destinationLabel =
+    isIPhone && !isPhoneTaskDestination(selectedProject)
+      ? flow.editingPendingTask
+        ? "Original destination"
+        : "Choose a Project"
+      : isIPhone
+        ? projectSourceLabel(selectedProject)
+        : selectedProject.title;
   const workspaceControls = (
     <View className="flex-row items-center gap-1 px-2">
       <ComposerInlineControl
-        accessibilityHint="Opens the workspace picker"
-        accessibilityLabel={`Workspace: ${selectedProject.title}`}
+        accessibilityHint={
+          isIPhone ? "Choose the Assistant or a Project" : "Opens the workspace picker"
+        }
+        accessibilityLabel={isIPhone ? destinationLabel : `Workspace: ${selectedProject.title}`}
         chevronDirection="down"
-        disabled={isComposerInteractionLocked}
-        label={selectedProject.title}
+        disabled={isComposerInteractionLocked || (isIPhone && !!flow.editingPendingTask)}
+        label={destinationLabel}
         maxWidth={190}
         onPress={chooseProject}
       />
       {/* An agent is Local in its Project folder, on the Project's
           environment: no environment, checkout or branch choice. */}
-      {flow.environments.length > 1 && !isProjectDraft ? (
+      {!isIPhone && flow.environments.length > 1 && !isProjectDraft ? (
         <ComposerInlineControl
           accessibilityLabel={`Environment: ${selectedEnvironmentLabel}`}
           chevronDirection="down"
@@ -1483,7 +1573,7 @@ export function NewTaskDraftScreen(props: {
           onPress={() => openContextPicker("NewTaskEnvironment")}
         />
       ) : null}
-      {isProjectDraft ? null : (
+      {isIPhone || isProjectDraft ? null : (
         <>
           <ComposerInlineControl
             accessibilityHint={`Switches to ${flow.workspaceMode === "local" ? "a new worktree" : "the current checkout"}`}
@@ -1559,7 +1649,7 @@ export function NewTaskDraftScreen(props: {
                 }),
               )
             }
-            onRemove={() => void removeClonedProject()}
+            {...(!isIPhone ? { onRemove: () => void removeClonedProject() } : {})}
           />
         </View>
       ) : null}

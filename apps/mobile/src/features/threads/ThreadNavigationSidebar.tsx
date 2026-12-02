@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { selectWorkspaceProjects } from "@t3tools/client-runtime/state/assistants";
 import type {
@@ -158,7 +159,10 @@ function ThreadNavigationSidebarPane(
   );
   const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null);
   // The Workspace filter lists Tasks folders only; Project folders are not workspaces.
-  const workspaceProjects = useMemo(() => selectWorkspaceProjects(projects), [projects]);
+  const workspaceProjects = useMemo(
+    () => (isIPhone ? [] : selectWorkspaceProjects(projects)),
+    [projects],
+  );
   const projectScopes = useMemo(
     () =>
       buildHomeProjectScopes({
@@ -195,6 +199,7 @@ function ThreadNavigationSidebarPane(
   }, []);
   // Same builder as the phone Home list, with the open thread selected.
   const model = useHomeSections({
+    workspaceListMode: isIPhone ? "search-threads" : "folders",
     projects,
     threads,
     pendingTasks,

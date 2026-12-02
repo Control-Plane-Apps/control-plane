@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import type { ProjectEntry } from "@t3tools/contracts";
 import { SymbolView } from "../../components/AppSymbol";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -292,7 +293,9 @@ export function FileTreeBrowser(props: {
               <Text className="mt-1 text-xs leading-normal text-foreground-muted">
                 {props.searchQuery.trim().length > 0
                   ? "Try a different search."
-                  : "The workspace is empty."}
+                  : isIPhone
+                    ? "This folder is empty."
+                    : "The workspace is empty."}
               </Text>
             </>
           )}

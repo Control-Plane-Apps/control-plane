@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollView";
 import { useAuth, useUser } from "@clerk/expo";
 import { useNavigation } from "@react-navigation/native";
@@ -140,7 +141,7 @@ function SettingsIndexSections() {
           representative: scopedProjectMembers[0]!,
           members: scopedProjectMembers,
         })
-      : (selectedProject?.label ?? "Unavailable workspace");
+      : (selectedProject?.label ?? (isIPhone ? "Unavailable Project" : "Unavailable workspace"));
   return (
     <>
       <SettingsSection title="Interface">
@@ -150,7 +151,7 @@ function SettingsIndexSections() {
         ) : null}
       </SettingsSection>
 
-      <SettingsSection title="Workspaces & threads">
+      <SettingsSection title={isIPhone ? "Projects & threads" : "Workspaces & threads"}>
         {selectedProjectKey !== null ? (
           <SettingsRow
             icon="folder"
@@ -159,7 +160,9 @@ function SettingsIndexSections() {
             target="SettingsProjectOverview"
           />
         ) : null}
-        <SettingsRow icon="folder" label="Organization" target="SettingsOrganization" />
+        {!isIPhone && (
+          <SettingsRow icon="folder" label="Organization" target="SettingsOrganization" />
+        )}
         <SettingsRow icon="text.bubble" label="Thread behavior" target="SettingsThreads" />
         <SettingsRow icon="archivebox" label="Archived" target="SettingsArchive" />
       </SettingsSection>

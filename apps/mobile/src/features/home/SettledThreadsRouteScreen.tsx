@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
 import type {
   EnvironmentProject,
@@ -84,6 +85,7 @@ export function SettledThreadsRouteScreen() {
       projects: partition.workspaceProjects,
       threads: partition.workspaceThreads,
       projectGroupingMode,
+      groupByFolder: !isIPhone,
       settlementEnvironmentIds: capabilities.settlement,
       now: `${nowMinute}:00.000Z`,
     });
@@ -253,7 +255,11 @@ export function SettledThreadsRouteScreen() {
         ListEmptyComponent={
           <EmptyState
             title="Nothing settled yet"
-            detail="Settled Project agents and workspace threads show up here."
+            detail={
+              isIPhone
+                ? "Settled agents and threads show up here."
+                : "Settled Project agents and workspace threads show up here."
+            }
             variant="plain"
           />
         }

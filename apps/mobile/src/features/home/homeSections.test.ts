@@ -339,14 +339,53 @@ describe("buildHomeSections Projects section", () => {
 });
 
 describe("buildHomeSections Project rows", () => {
-  it("keeps Workspaces searchable while omitting them from iPhone Home and its keyboard jump order", () => {
-    const home = buildHomeSections(input({ hideWorkspaceSection: true }));
+  it("keeps folders searchable while omitting them from compact iPad Home and its keyboard jump order", () => {
+    const home = buildHomeSections(input({ workspaceListMode: "filtered-folders" }));
     expect(home.items.some((item) => item.type === "section" && item.section === "tasks")).toBe(
       false,
     );
     expect(home.jumpThreads.some((thread) => thread.projectId === website.id)).toBe(false);
-    const results = buildHomeSections(input({ hideWorkspaceSection: true, searchQuery: "site-a" }));
+    const results = buildHomeSections(
+      input({ workspaceListMode: "filtered-folders", searchQuery: "site-a" }),
+    );
     expect(trace(results.items)).toContain("task:site-a");
+  });
+
+  it("finds legacy threads by message content without exposing a folder or a destination", () => {
+    const matches = fixtureThreads.filter((thread) => thread.projectId === website.id);
+    const results = buildHomeSections(
+      input({
+        workspaceListMode: "search-threads",
+        searchQuery: "contents only",
+        matchedThreadKeys: new Set(
+          matches.map((thread) =>
+            threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
+          ),
+        ),
+        settledShelf: false,
+        settledLimit: 0,
+        snoozedShelfExpanded: false,
+        settledShelfExpanded: false,
+      }),
+    );
+    expect(results.items.every((item) => item.type === "v2-thread")).toBe(true);
+    expect(results.jumpThreads.map((thread) => thread.id).sort()).toEqual(
+      matches.map((thread) => thread.id).sort(),
+    );
+    expect(results.workspaceScope).toBeNull();
+  });
+
+  it("retains pending legacy threads in search and omits archived legacy threads", () => {
+    const results = buildHomeSections(
+      input({
+        workspaceListMode: "search-threads",
+        searchQuery: "legacy",
+        threads: [thread("legacy-gone", "website", { archivedAt: NOW })],
+        pendingTasks: [pendingTask("legacy-queued", "website")],
+      }),
+    );
+    expect(results.items.map((item) => item.type)).toEqual(["v2-pending"]);
+    expect(results.jumpThreads).toEqual([]);
   });
 
   it("shows a hidden agent’s state on the closed project and keeps the open project plain", () => {
@@ -1019,6 +1058,23 @@ describe("Settled off Home", () => {
       ["api", ["api-new"]],
       ["website", ["site-new", "site-old"]],
     ]);
+  });
+
+  it("lists settled legacy threads across folders under Threads on iPhone", () => {
+    const groups = buildSettledWorkspaceGroups({
+      projects: [website, api],
+      threads: [
+        thread("older", "website", settled),
+        thread("newer", "api", { settledOverride: "settled", settledAt: LATER }),
+        thread("archived", "website", { ...settled, archivedAt: NOW }),
+      ],
+      projectGroupingMode: "separate",
+      groupByFolder: false,
+      now: LATER,
+    });
+    expect(
+      groups.map((group) => [group.title, group.threads.map((item) => String(item.id))]),
+    ).toEqual([["Threads", ["newer", "older"]]]);
   });
 
   it("groups settled Project agents by Project, newest first, skipping Projects with none", () => {

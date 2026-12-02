@@ -32,6 +32,7 @@ import {
   assistantEnvironmentIds,
   buildHomeSections,
   type HomeSelectionReveal,
+  type WorkspaceListMode,
 } from "./homeSections";
 import type { HomeProjectSortOrder } from "./homeThreadList";
 
@@ -198,7 +199,7 @@ export function useHomeSections(input: {
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly environmentId: EnvironmentId | null;
   readonly workspaceKey: string | null;
-  readonly hideWorkspaceSection?: boolean;
+  readonly workspaceListMode?: WorkspaceListMode;
   readonly searchQuery: string;
   readonly matchedThreadKeys: ReadonlySet<string>;
   readonly selectedThreadKey: string | null;
@@ -251,7 +252,7 @@ export function useHomeSections(input: {
       pendingTasks: input.pendingTasks,
       environmentId: input.environmentId,
       workspaceKey: input.workspaceKey,
-      hideWorkspaceSection: input.hideWorkspaceSection === true,
+      workspaceListMode: input.workspaceListMode ?? "folders",
       searchQuery: input.searchQuery,
       matchedThreadKeys: input.matchedThreadKeys,
       projectGroupingMode: input.projectGroupingMode,
@@ -289,7 +290,7 @@ export function useHomeSections(input: {
     input.settledShelf,
     input.threads,
     input.workspaceKey,
-    input.hideWorkspaceSection,
+    input.workspaceListMode,
     lastVisitedAtById,
     partition,
     pendingOrder,

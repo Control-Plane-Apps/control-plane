@@ -1,3 +1,4 @@
+import { isIPhone } from "./lib/isIPhone";
 import {
   createPathConfigForStaticNavigation,
   getPathFromState,
@@ -49,7 +50,10 @@ import { HomeRouteScreen } from "./features/home/HomeRouteScreen";
 import { AddProjectDestinationRoute } from "./features/projects/AddProjectDestinationRoute";
 import { AddProjectLocalRoute } from "./features/projects/AddProjectLocalRoute";
 import { AddProjectRepositoryRoute } from "./features/projects/AddProjectRepositoryRoute";
-import { AddProjectSourceRoute } from "./features/projects/AddProjectSourceRoute";
+import {
+  AddProjectSourceRoute,
+  PhoneAddProjectRedirect,
+} from "./features/projects/AddProjectSourceRoute";
 import { ProjectFileScreen } from "./features/projects/ProjectFileScreen";
 import { AllSchedulesScreen } from "./features/projects/AllSchedulesScreen";
 import { ProjectScheduleEditorScreen } from "./features/projects/ProjectScheduleEditorScreen";
@@ -252,23 +256,23 @@ const SettingsContentStack = createNativeStackNavigator({
       },
     }),
     SettingsProjectGrouping: createNativeStackScreen({
-      screen: SettingsProjectGroupingRouteScreen,
+      screen: isIPhone ? SettingsRouteScreen : SettingsProjectGroupingRouteScreen,
       linking: "project-grouping",
       options: {
-        title: "Organization",
+        title: isIPhone ? "Settings" : "Organization",
       },
     }),
     SettingsOrganization: createNativeStackScreen({
-      screen: SettingsProjectGroupingRouteScreen,
+      screen: isIPhone ? SettingsRouteScreen : SettingsProjectGroupingRouteScreen,
       linking: "organization",
       options: {
-        title: "Organization",
+        title: isIPhone ? "Settings" : "Organization",
       },
     }),
     SettingsProjectOverview: createNativeStackScreen({
       screen: SettingsProjectOverviewRouteScreen,
       linking: "project",
-      options: { title: "Workspace overview" },
+      options: { title: isIPhone ? "Project overview" : "Workspace overview" },
     }),
     SettingsProject: createNativeStackScreen({
       screen: ProjectSettingsRouteScreen,
@@ -387,7 +391,7 @@ const THREAD_LINKING_PREFIX = "threads/:environmentId/:threadId";
 // pattern — a plain formSheet screen cannot render a stack header; the header and
 // in-sheet pushes come from this nested stack).
 const NewTaskSheetStack = createNativeStackNavigator({
-  initialRouteName: "NewTask",
+  initialRouteName: isIPhone ? "NewTaskDraft" : "NewTask",
   screenOptions: {
     ...SHEET_GLASS_HEADER_OPTIONS,
     // The form-sheet host owns the one opaque adaptive surface. Child screens
@@ -405,7 +409,7 @@ const NewTaskSheetStack = createNativeStackNavigator({
       screen: NewTaskRouteScreen,
       linking: "",
       options: {
-        title: "Choose workspace",
+        title: isIPhone ? "New task" : "Choose workspace",
       },
     }),
     NewTaskDraft: createNativeStackScreen({
@@ -417,14 +421,14 @@ const NewTaskSheetStack = createNativeStackNavigator({
       },
     }),
     NewTaskEnvironment: createNativeStackScreen({
-      screen: NewTaskEnvironmentPickerRouteScreen,
+      screen: isIPhone ? NewTaskRouteScreen : NewTaskEnvironmentPickerRouteScreen,
       linking: "draft/environment",
       options: {
         title: "Environment",
       },
     }),
     NewTaskBranch: createNativeStackScreen({
-      screen: NewTaskBranchPickerRouteScreen,
+      screen: isIPhone ? NewTaskRouteScreen : NewTaskBranchPickerRouteScreen,
       linking: "draft/branch",
       options: {
         title: "Branch",
@@ -458,22 +462,22 @@ const NewTaskSheetStack = createNativeStackNavigator({
       },
     }),
     AddProject: createNativeStackScreen({
-      screen: AddProjectSourceRoute,
+      screen: isIPhone ? PhoneAddProjectRedirect : AddProjectSourceRoute,
       linking: "add-project",
       options: {
-        title: "Add Workspace",
+        title: isIPhone ? "New Project" : "Add Workspace",
       },
     }),
     AddProjectRepository: createNativeStackScreen({
-      screen: AddProjectRepositoryRoute,
+      screen: isIPhone ? PhoneAddProjectRedirect : AddProjectRepositoryRoute,
       linking: "add-project/repository",
     }),
     AddProjectDestination: createNativeStackScreen({
-      screen: AddProjectDestinationRoute,
+      screen: isIPhone ? PhoneAddProjectRedirect : AddProjectDestinationRoute,
       linking: "add-project/destination",
     }),
     AddProjectLocal: createNativeStackScreen({
-      screen: AddProjectLocalRoute,
+      screen: isIPhone ? PhoneAddProjectRedirect : AddProjectLocalRoute,
       linking: "add-project/local",
     }),
   },

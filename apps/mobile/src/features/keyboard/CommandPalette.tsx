@@ -1,7 +1,12 @@
+import { isIPhone } from "../../lib/isIPhone";
 import { useNavigation } from "@react-navigation/native";
 import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
 import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
-import { projectSourceLabel, THREAD_JUMP_KEYBINDING_COMMANDS } from "@t3tools/contracts";
+import {
+  isGlobalAssistant,
+  projectSourceLabel,
+  THREAD_JUMP_KEYBINDING_COMMANDS,
+} from "@t3tools/contracts";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -172,7 +177,7 @@ export function CommandPalette(props: {
   const projectScopes = useMemo(
     () =>
       buildHomeProjectScopes({
-        projects: partition.workspaceProjects,
+        projects: isIPhone ? [] : partition.workspaceProjects,
         environmentId: null,
         projectGroupingMode: groupingSettings.sidebarProjectGroupingMode,
       }),
@@ -217,17 +222,21 @@ export function CommandPalette(props: {
       {
         key: "newTask",
         kind: "action",
-        title: "New thread in…",
+        title: isIPhone ? "New task" : "New thread in…",
         searchTerms: ["new task", "chat", "create", "workspace", "project"],
         run: () => navigation.navigate("NewTaskSheet", { screen: "NewTaskDraft" }),
       },
-      {
-        key: "addProject",
-        kind: "action",
-        title: "Add workspace",
-        searchTerms: ["folder", "clone", "repository", "git", "project"],
-        run: () => navigation.navigate("NewTaskSheet", { screen: "AddProject" }),
-      },
+      ...(!isIPhone
+        ? [
+            {
+              key: "addProject",
+              kind: "action" as const,
+              title: "Add workspace",
+              searchTerms: ["folder", "clone", "repository", "git", "project"],
+              run: () => navigation.navigate("NewTaskSheet", { screen: "AddProject" }),
+            },
+          ]
+        : []),
       {
         key: "settings",
         kind: "action",
@@ -292,7 +301,7 @@ export function CommandPalette(props: {
         ? projectByKey.get(scopedProjectKey(activeThread.environmentId, activeThread.projectId))
         : null) ?? null;
     const contextual = resolveContextualPaletteActions({
-      activeProject,
+      activeProject: isIPhone && !activeProject?.assistant ? null : activeProject,
       hasActiveThread: activeThreadRef !== null,
       chrome: resolvePaletteThreadChrome({
         project: activeProject,
@@ -354,7 +363,11 @@ export function CommandPalette(props: {
       searchTerms: action.searchTerms,
       run: () => runContextual(action.key),
     });
-    actions.unshift(...contextual.leading.map(toItem));
+    const leading =
+      isIPhone && isGlobalAssistant(activeProject)
+        ? contextual.leading.filter((action) => action.key !== "newThread")
+        : contextual.leading;
+    actions.unshift(...leading.map(toItem));
     actions.push(...contextual.thread.map(toItem));
     const assistantItems: CommandPaletteItem[] = buildCommandPaletteAssistantRows({
       assistants: partition.assistants,
@@ -443,7 +456,10 @@ export function CommandPalette(props: {
           key: scopedThreadKey(thread.environmentId, thread.id),
           kind: "thread",
           title: thread.title || "Untitled thread",
-          detail: [projectLabel, environment].filter(Boolean).join(" · "),
+          detail:
+            isIPhone && !project?.assistant
+              ? environment
+              : [projectLabel, environment].filter(Boolean).join(" · "),
           searchTerms: [
             projectLabel,
             environment,
@@ -568,8 +584,16 @@ export function CommandPalette(props: {
                   />
                   <TextInput
                     ref={inputRef}
-                    accessibilityLabel="Search commands, workspaces, and threads"
-                    placeholder="Search commands, workspaces, and threads…"
+                    accessibilityLabel={
+                      isIPhone
+                        ? "Search commands, Projects, and threads"
+                        : "Search commands, workspaces, and threads"
+                    }
+                    placeholder={
+                      isIPhone
+                        ? "Search commands, Projects, and threads…"
+                        : "Search commands, workspaces, and threads…"
+                    }
                     placeholderTextColorClassName="accent-placeholder"
                     autoCorrect={false}
                     autoCapitalize="none"

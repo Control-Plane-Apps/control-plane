@@ -17,7 +17,7 @@ export function ProjectCloneBanner(props: {
   readonly clone: ProjectCloneSnapshot;
   readonly onCancel: () => void;
   readonly onRetry: () => void;
-  readonly onRemove: () => void;
+  readonly onRemove?: () => void;
 }) {
   const { clone } = props;
   const name = projectCloneDisplayName(clone);
@@ -60,7 +60,7 @@ export function ProjectCloneBanner(props: {
         </Text>
       ) : null}
       <View className="mt-2 flex-row justify-end gap-2">
-        <BannerAction label="Remove workspace" onPress={props.onRemove} />
+        {props.onRemove && <BannerAction label="Remove workspace" onPress={props.onRemove} />}
         <BannerAction label="Retry" onPress={props.onRetry} />
       </View>
     </View>

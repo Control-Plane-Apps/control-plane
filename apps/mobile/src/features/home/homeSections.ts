@@ -190,6 +190,8 @@ export type HomeSectionItem =
   | HomeSectionActionItem
   | { readonly type: "new-agent"; readonly key: string; readonly project: EnvironmentProject };
 
+export type WorkspaceListMode = "folders" | "filtered-folders" | "search-threads";
+
 export interface HomeSectionsInput {
   readonly partition: AssistantPartition<EnvironmentProject, EnvironmentThreadShell>;
   /** Every shell the partition came from. Pending moves are planned against the full section. */
@@ -199,7 +201,8 @@ export interface HomeSectionsInput {
   readonly environmentId: EnvironmentId | null;
   /** Workspace filter (a scope key): shows one folder, forced open, and hides Projects. */
   readonly workspaceKey: string | null;
-  readonly hideWorkspaceSection?: boolean;
+  /** On iPhone legacy threads appear as individual search hits, never folder destinations. */
+  readonly workspaceListMode?: WorkspaceListMode;
   readonly searchQuery: string;
   readonly matchedThreadKeys?: ReadonlySet<string>;
   readonly projectGroupingMode: SidebarProjectGroupingMode;
@@ -601,7 +604,12 @@ export function buildHomeSections(input: HomeSectionsInput): HomeSections {
     }
   }
 
-  if (input.hideWorkspaceSection && !searching && input.workspaceKey === null) {
+  if (
+    input.workspaceListMode &&
+    input.workspaceListMode !== "folders" &&
+    !searching &&
+    input.workspaceKey === null
+  ) {
     return {
       items,
       jumpThreads,
@@ -637,6 +645,7 @@ export function buildHomeSections(input: HomeSectionsInput): HomeSections {
         ) ?? null);
   const visibleScopes =
     input.workspaceKey === null ? scopes : workspaceScope === null ? [] : [workspaceScope];
+  const flatSearch = input.workspaceListMode === "search-threads" && searching;
   const layout = buildThreadListV2Items({
     pendingOrder: input.pendingOrder ?? null,
     threads: workspaceThreads.filter((thread) => thread.archivedAt === null),
@@ -655,13 +664,42 @@ export function buildHomeSections(input: HomeSectionsInput): HomeSections {
       : {}),
     ...(input.snoozeEnvironmentIds ? { snoozeEnvironmentIds: input.snoozeEnvironmentIds } : {}),
     ...(input.queuedThreadKeys ? { queuedThreadKeys: input.queuedThreadKeys } : {}),
-    ...(input.settledLimit !== undefined ? { settledLimit: input.settledLimit } : {}),
+    ...(!flatSearch && input.settledLimit !== undefined
+      ? { settledLimit: input.settledLimit }
+      : {}),
     now: input.now,
-    snoozedShelfExpanded: input.snoozedShelfExpanded,
-    settledShelfExpanded: input.settledShelfExpanded,
+    snoozedShelfExpanded: flatSearch || input.snoozedShelfExpanded,
+    settledShelfExpanded: flatSearch || input.settledShelfExpanded,
     selectedThreadKey: selectedKey,
   });
   nextSnoozeWakeAt = earlier(nextSnoozeWakeAt, layout.nextSnoozeWakeAt);
+
+  if (flatSearch) {
+    const hits: HomeSectionItem[] = layout.items.map((row) => ({
+      type: "v2-thread",
+      key: `v2-thread:${threadKeyOf(row.thread)}`,
+      item: row,
+      snoozeWakeLabelText: undefined,
+      moveUp: null,
+      moveDown: null,
+    }));
+    for (const task of taskPending.filter(matchesPending)) {
+      hits.push({
+        type: "v2-pending",
+        key: `v2-${task.key}`,
+        pendingTask: task,
+        showPendingDivider: false,
+      });
+    }
+    return {
+      items: [...hits, ...items],
+      jumpThreads: [...layout.items.map((row) => row.thread), ...jumpThreads],
+      hiddenSettledCount: 0,
+      nextSnoozeWakeAt,
+      workspaceScope: null,
+      selectionReveal,
+    };
+  }
 
   const folders = new Map<string, TaskFolder>();
   const folderKeyByProjectKey = new Map<string, string>();

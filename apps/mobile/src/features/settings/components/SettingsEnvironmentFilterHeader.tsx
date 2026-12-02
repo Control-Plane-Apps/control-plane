@@ -1,3 +1,4 @@
+import { isIPhone } from "../../../lib/isIPhone";
 import { useNavigation } from "@react-navigation/native";
 import { Platform, Pressable } from "react-native";
 
@@ -38,7 +39,9 @@ export function SettingsEnvironmentFilterHeader(props: { readonly closeSettings?
       options={{
         unstable_headerRightItems: () => [
           withNativeGlassHeaderItem({
-            accessibilityLabel: "Filter settings environments and workspaces",
+            accessibilityLabel: isIPhone
+              ? "Filter settings environments and Projects"
+              : "Filter settings environments and workspaces",
             icon: { name: filterIcon, type: "sfSymbol" },
             label: "",
             type: "menu",
@@ -75,11 +78,17 @@ export function SettingsEnvironmentFilterHeader(props: { readonly closeSettings?
                   label:
                     selectableProjectGroups.find((group) => group.key === selectedProjectKey)
                       ?.label ??
-                    (selectedProjectKey === null ? "All workspaces" : "Unavailable workspace"),
+                    (selectedProjectKey === null
+                      ? isIPhone
+                        ? "Environment defaults"
+                        : "All workspaces"
+                      : isIPhone
+                        ? "Unavailable Project"
+                        : "Unavailable workspace"),
                   items: [
                     {
                       type: "action",
-                      label: "All workspaces",
+                      label: isIPhone ? "Environment defaults" : "All workspaces",
                       state: selectedProjectKey === null ? "on" : undefined,
                       onPress: () => selectProject(null),
                     },

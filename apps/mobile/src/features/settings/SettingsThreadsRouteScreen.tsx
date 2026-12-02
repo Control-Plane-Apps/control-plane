@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import { AutoSettleDaysField } from "./components/AutoSettleDaysField";
 import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollView";
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
@@ -156,7 +157,9 @@ function AutoSettleSettingsRows() {
     <View className="gap-6">
       {projectSelected ? (
         <SettingsProjectOverridesSection
-          projectLabel={selectedProject?.label ?? "Unavailable workspace"}
+          projectLabel={
+            selectedProject?.label ?? (isIPhone ? "Unavailable Project" : "Unavailable workspace")
+          }
           hasOverrides={hasProjectOverrides}
           supportsOverrides={supportsProjectOverrides}
           pending={pendingWrites > 0}

@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollView";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
@@ -30,7 +31,10 @@ export function SettingsProjectOverviewRouteScreen() {
   return (
     <>
       <SettingsEnvironmentFilterHeader />
-      <SettingsScreen title="Workspace overview" trailing={<AndroidSettingsEnvironmentFilter />}>
+      <SettingsScreen
+        title={isIPhone ? "Project overview" : "Workspace overview"}
+        trailing={<AndroidSettingsEnvironmentFilter />}
+      >
         <ScrollView
           contentInsetAdjustmentBehavior="automatic"
           showsVerticalScrollIndicator={false}
@@ -40,8 +44,9 @@ export function SettingsProjectOverviewRouteScreen() {
         >
           {members.length === 0 ? (
             <Text className="px-2 text-base text-foreground-muted">
-              This workspace has no checkout on the selected connected environments. Change the
-              filter above.
+              {isIPhone
+                ? "Select a Project with a checkout on one of the connected environments."
+                : "This workspace has no checkout on the selected connected environments. Change the filter above."}
             </Text>
           ) : (
             <ProjectOverviewContent
@@ -115,12 +120,12 @@ function ProjectOverviewContent(props: {
         </View>
       </View>
 
-      <SettingsSection title="Workspace">
+      <SettingsSection title={isIPhone ? "Project" : "Workspace"}>
         <View className="gap-3 p-4">
           <Text className="text-sm font-t3-medium text-foreground-muted">Name</Text>
           <View className="flex-row items-center gap-3">
             <AppTextInput
-              accessibilityLabel="Workspace name"
+              accessibilityLabel={isIPhone ? "Project name" : "Workspace name"}
               className="min-h-11 min-w-0 flex-1 rounded-xl border-continuous bg-card px-3 text-base text-foreground"
               value={draftName ?? displayName}
               onChangeText={setDraftName}
@@ -131,7 +136,7 @@ function ProjectOverviewContent(props: {
             {canSave ? (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Save workspace name"
+                accessibilityLabel={isIPhone ? "Save Project name" : "Save workspace name"}
                 onPress={saveName}
                 className="rounded-full bg-subtle-strong px-4 py-2 active:opacity-70"
               >

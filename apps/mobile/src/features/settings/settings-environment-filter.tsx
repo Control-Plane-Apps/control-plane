@@ -1,3 +1,6 @@
+import { isGlobalAssistant } from "@t3tools/contracts";
+import { isPhoneTaskDestination } from "../../lib/phoneTaskDestination";
+import { isIPhone } from "../../lib/isIPhone";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { buildProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
@@ -40,7 +43,11 @@ export function SettingsEnvironmentFilterProvider(props: { readonly children: Re
   const projectGroups = useMemo(
     () =>
       buildProjectGroups({
-        projects,
+        projects: isIPhone
+          ? projects.filter(
+              (project) => isPhoneTaskDestination(project) && !isGlobalAssistant(project),
+            )
+          : projects,
         settings: { sidebarProjectGroupingMode: groupingMode, sidebarProjectGroupingOverrides: {} },
       }),
     [projects, groupingMode],
