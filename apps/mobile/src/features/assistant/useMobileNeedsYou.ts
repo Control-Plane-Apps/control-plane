@@ -1,4 +1,7 @@
-import { mergeAssistantStatusBoards } from "@t3tools/client-runtime/state/assistant-home";
+import {
+  compareAssistantDecisions,
+  mergeAssistantStatusBoards,
+} from "@t3tools/client-runtime/state/assistant-home";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   visibleProjectStatuses,
@@ -118,7 +121,7 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
     }
     return {
       boards,
-      decisions,
+      decisions: decisions.sort(compareAssistantDecisions),
       directIds: liveEnvironmentIds,
       moves: moves.map((move) => ({
         ...move,

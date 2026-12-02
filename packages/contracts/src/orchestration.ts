@@ -2069,7 +2069,7 @@ const ProjectStatusSetCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
-/** Records how a decision's passed deadline was handled. Server only. */
+/** A version-checked user action on a Status row. Server only. */
 const ProjectStatusActionCommand = Schema.Struct({
   type: Schema.Literal("project.status.action"),
   projectId: ProjectId,
@@ -2081,6 +2081,8 @@ const ProjectStatusActionCommand = Schema.Struct({
   taskId: TaskId,
   createdAt: IsoDateTime,
 });
+
+/** Records how a decision's passed deadline was handled. Server only. */
 const ProjectStatusDeadlineCommand = Schema.Struct({
   type: Schema.Literal("project.status.deadline"),
   commandId: CommandId,

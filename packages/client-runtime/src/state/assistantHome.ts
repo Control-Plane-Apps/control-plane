@@ -150,7 +150,6 @@ export function mergeAssistantStatusBoards(
       (input.aggregateBoards != null || input.aggregateItems !== null)
     )
       continue;
-    if (!preferred.has(project.environmentId) && boards.has(id)) continue;
     boards.set(id, {
       environmentId: project.environmentId,
       machineLabel: input.machineLabels?.get(project.environmentId) ?? project.environmentId,
@@ -209,20 +208,26 @@ export function mergeAssistantNeedsYou(input: {
     items.set(assistantNeedsYouKey(item), item);
   }
 
-  return [...items.values()].sort((a, b) => {
-    const aDeadline = a.status.decision.deadline;
-    const bDeadline = b.status.decision.deadline;
-    if (aDeadline !== undefined && bDeadline === undefined) return -1;
-    if (aDeadline === undefined && bDeadline !== undefined) return 1;
-    if (aDeadline !== undefined && bDeadline !== undefined) {
-      const deadlineOrder = aDeadline.localeCompare(bDeadline);
-      if (deadlineOrder !== 0) return deadlineOrder;
-    }
-    return (
-      b.status.decision.openedAt.localeCompare(a.status.decision.openedAt) ||
-      assistantNeedsYouKey(a).localeCompare(assistantNeedsYouKey(b))
-    );
-  });
+  return [...items.values()].sort(compareAssistantDecisions);
+}
+
+/** Keep the earliest deadlines first, then the most recently opened decisions. */
+export function compareAssistantDecisions(
+  a: AssistantNeedsYouEntry,
+  b: AssistantNeedsYouEntry,
+): number {
+  const aDeadline = a.status.decision.deadline;
+  const bDeadline = b.status.decision.deadline;
+  if (aDeadline !== undefined && bDeadline === undefined) return -1;
+  if (aDeadline === undefined && bDeadline !== undefined) return 1;
+  if (aDeadline !== undefined && bDeadline !== undefined) {
+    const deadlineOrder = aDeadline.localeCompare(bDeadline);
+    if (deadlineOrder !== 0) return deadlineOrder;
+  }
+  return (
+    b.status.decision.openedAt.localeCompare(a.status.decision.openedAt) ||
+    assistantNeedsYouKey(a).localeCompare(assistantNeedsYouKey(b))
+  );
 }
 
 /** Working workstreams across every live Project, newest first. */

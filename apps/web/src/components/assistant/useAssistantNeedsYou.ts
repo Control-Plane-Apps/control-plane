@@ -1,5 +1,8 @@
 import { useAtomValue, RegistryContext } from "@effect/atom-react";
-import { mergeAssistantStatusBoards } from "@t3tools/client-runtime/state/assistant-home";
+import {
+  compareAssistantDecisions,
+  mergeAssistantStatusBoards,
+} from "@t3tools/client-runtime/state/assistant-home";
 import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
 import type {
   AssistantNeedsYouEntry,
@@ -174,7 +177,7 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
         if (kind === "your-move") moves.push({ board, status });
       }
     }
-    return { items, moves };
+    return { items: items.sort(compareAssistantDecisions), moves };
   }, [boards]);
   const refresh = useCallback(() => {
     if (homeId !== null)
