@@ -1,4 +1,10 @@
-import { ThreadId, ProjectStatusId, type ProjectStatus } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ThreadId,
+  ProjectStatusId,
+  type ProjectStatus,
+  type StatusRemoteAgent,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   resolveSidebarTitleState,
@@ -78,6 +84,37 @@ describe("sidebar title states", () => {
     expect(
       resolveSidebarTitleState({ ...base, id: ThreadId.make("other") }, null, false, project),
     ).toBe("idle");
+    const remoteAgent: StatusRemoteAgent = {
+      threadId: agent,
+      machineId: EnvironmentId.make("worker"),
+      machineLabel: "Worker",
+      title: "Agent",
+      state: "open",
+      phase: "idle",
+      createdAt: earlier,
+      endedAt: null,
+      lastActivityAt: earlier,
+    };
+    const placed = {
+      assistant: { ...project.assistant, statuses: [{ ...status, remoteAgents: [remoteAgent] }] },
+    };
+    const remoteRow = { ...base, id: agent, remoteAgent };
+    expect(resolveSidebarTitleState(remoteRow, null, false, placed)).toBe("needs-you");
+    expect(resolveSidebarTitleState({ ...base, id: agent }, null, false, placed)).toBe("idle");
+    expect(
+      resolveSidebarTitleState(
+        {
+          ...remoteRow,
+          remoteAgent: { ...remoteAgent, machineId: EnvironmentId.make("other-worker") },
+        },
+        null,
+        false,
+        placed,
+      ),
+    ).toBe("idle");
+    expect(resolveSidebarTitleState({ ...remoteRow, id: coordinator }, null, false, project)).toBe(
+      "idle",
+    );
     const answered = { ...status, decision: { ...status.decision!, answeredAt: later } };
     expect(
       resolveSidebarTitleState({ ...base, id: agent }, null, false, {
