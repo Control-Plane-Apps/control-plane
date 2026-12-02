@@ -13,6 +13,14 @@ describe("buildRuntimeInstructions", () => {
     expect(instructions).toContain("call list_thread_pull_requests and link any PR");
   });
 
+  it("provides artifact guidance only to Claude", () => {
+    const guidance = "Read claude.ai artifact links directly";
+    expect(buildRuntimeInstructions({ harness: "Claude Code" })).toContain(guidance);
+    for (const harness of ["Codex", "Grok", "Muse", "OpenCode"]) {
+      expect(buildRuntimeInstructions({ harness })).not.toContain(guidance);
+    }
+  });
+
   it("keeps known model and effort metadata on one line", () => {
     expect(
       buildRuntimeInstructions({

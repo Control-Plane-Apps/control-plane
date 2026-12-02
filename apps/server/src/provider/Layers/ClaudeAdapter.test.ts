@@ -1738,7 +1738,7 @@ describe("ClaudeAdapterLive", () => {
         {
           type: "content_block_delta",
           index: 0,
-          delta: { type: "input_json_delta", partial_json: JSON.stringify(input) },
+          delta: { type: "input_json_delta", partial_json: encodeUnknownJsonString(input) },
         },
       ]) {
         harness.query.emit({ ...common, type: "stream_event", event } as unknown as SDKMessage);
@@ -1757,7 +1757,9 @@ describe("ClaudeAdapterLive", () => {
       assert(completed?.type === "item.completed");
       assert.equal(completed.payload.title, `Read artifact ${input.url}`);
       assert.deepEqual(completed.payload.data, { toolName: "Artifact" });
-      assert(!JSON.stringify(events.map((event) => event.payload)).includes("fixture-body"));
+      assert(
+        !encodeUnknownJsonString(events.map((event) => event.payload)).includes("fixture-body"),
+      );
     }).pipe(Effect.provide(harness.layer));
   });
 
@@ -6181,7 +6183,7 @@ describe("ClaudeAdapterLive", () => {
               : ["Artifact", "ArtifactComments", "ArtifactData"],
           );
           const base = {
-            signal: new AbortController().signal,
+            signal: yield* Effect.abortSignal,
             requestId: "artifact-request",
             toolUseID: "artifact-call",
           };
@@ -6191,7 +6193,7 @@ describe("ClaudeAdapterLive", () => {
             const read = yield* Effect.promise(() =>
               callback("Artifact", { action: "read", url }, { ...base, ...agent }),
             );
-            assert.equal(read.behavior, "allow");
+            assert.equal(read?.behavior, "allow");
             const decision = callback(
               "Artifact",
               { url, file_path: "design.html" },
@@ -6220,6 +6222,7 @@ describe("ClaudeAdapterLive", () => {
               yield* Stream.take(adapter.streamEvents, 1).pipe(Stream.runDrain);
             }
             const result = yield* Effect.promise(() => decision);
+            assert(result);
             if (result.behavior === "allow") sent++;
           }
           assert.equal(sent, runtimeMode === "full-access" ? 2 : 0);

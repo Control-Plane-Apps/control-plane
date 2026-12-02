@@ -100,7 +100,7 @@ export function createArtifactScratchpadReads() {
 function labelPart(value: unknown): string {
   return typeof value === "string"
     ? value
-        .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, " ")
+        .replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, " ")
         .trim()
         .slice(0, 220)
     : "";
