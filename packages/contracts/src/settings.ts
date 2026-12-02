@@ -1,3 +1,4 @@
+import { ClaudeAccountConfig } from "./claudePlans.ts";
 import { AgentPlacementSettings, AgentPlacementSettingsPatch } from "./agentPlacement.ts";
 import { GlobalInstructionsScopes, GlobalInstructionsScopesPatch } from "./globalInstructions.ts";
 import { AssistantSettings, AssistantSettingsPatch } from "./assistantSettings.ts";
@@ -586,6 +587,9 @@ const CLAUDE_AUTO_COMPACT_WINDOW_PATTERN = /^(?:|[1-9]\d{5}|1000000)$/;
 
 export const ClaudeSettings = makeProviderSettingsSchema(
   {
+    accounts: Schema.optionalKey(Schema.Array(ClaudeAccountConfig)).pipe(
+      Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
+    ),
     enabled: Schema.Boolean.pipe(
       Schema.withDecodingDefault(Effect.succeed(true)),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
@@ -1357,6 +1361,7 @@ const CodexSettingsPatch = Schema.Struct({
 });
 
 const ClaudeSettingsPatch = Schema.Struct({
+  accounts: Schema.optionalKey(Schema.Array(ClaudeAccountConfig)),
   enabled: Schema.optionalKey(Schema.Boolean),
   binaryPath: Schema.optionalKey(TrimmedString),
   homePath: Schema.optionalKey(TrimmedString),
