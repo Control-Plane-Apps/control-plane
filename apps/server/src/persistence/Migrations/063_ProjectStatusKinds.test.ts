@@ -6,8 +6,9 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { runMigrations } from "../Migrations.ts";
 import migrate from "./063_ProjectStatusKinds.ts";
 
-const encode = Schema.encodeSync(Schema.UnknownFromJsonString);
-const decode = Schema.decodeUnknownSync(Schema.UnknownFromJsonString);
+const json = Schema.fromJsonString(Schema.Unknown);
+const encode = Schema.encodeSync(json);
+const decode = Schema.decodeUnknownSync(json);
 
 it.layer(NodeSqliteClient.layerMemory())("063_ProjectStatusKinds", (it) => {
   it.effect(
