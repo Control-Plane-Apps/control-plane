@@ -359,12 +359,13 @@ export function statusReplyText(title: string, body: string, ref?: StatusReplyRe
   return `Re: ${title.replace(/[\r\n]+/g, " ")}${tag}\n\n${body}`;
 }
 
-/** When a workstream identifies a single conversation, show its thread title. */
+/** Action cards name the item being discussed. Other workstreams can name a linked conversation. */
 export function statusReplyDisplayTitle(
   statusTitle: string,
-  status: Pick<ProjectStatus, "agents"> | undefined,
+  status: Pick<ProjectStatus, "agents" | "state" | "kind" | "decision"> | undefined,
   threadTitle: (id: ThreadId) => string | null,
 ): string {
+  if (status && statusKindOf(status) === "your-move") return statusTitle;
   const agents = status?.agents;
   const only = agents?.length === 1 ? agents[0] : undefined;
   return (only && threadTitle(only)) || statusTitle;
