@@ -23,6 +23,7 @@ const state = vi.hoisted(() => ({
     (_toast: { title: string; description: string; actionProps: { onClick: () => void } }) =>
       "toast-1",
   ),
+  notice: vi.fn((_notice: { onOpen: () => void }) => undefined),
   close: vi.fn(),
   navigate: vi.fn(),
   sound: vi.fn(),
@@ -35,9 +36,11 @@ vi.mock("@effect/atom-react", () => ({
   useAtomValue: () => ({
     status: state.live ? "live" : "disconnected",
     snapshot: Option.some({
+      projects: [{ id: "project-1", title: "Personal", schedules: [] }],
       threads: [
         {
           id: "thread-1",
+          projectId: "project-1",
           title: "Fix the login form",
           archivedAt: state.archivedAt,
           hasPendingUserInput: state.input,
@@ -56,6 +59,7 @@ vi.mock("@effect/atom-react", () => ({
           : [
               {
                 id: "thread-coordinator",
+                projectId: "project-1",
                 title: "Personal",
                 archivedAt: null,
                 hasPendingUserInput: false,
@@ -95,6 +99,7 @@ vi.mock("../threadNotifications", async (importOriginal) => ({
   playNotificationSound: state.sound,
   setNotificationBadge: vi.fn(),
 }));
+vi.mock("../sidebarNotices", () => ({ addSidebarNotice: state.notice }));
 vi.mock("./ui/toast", () => ({
   toastManager: { add: state.add, close: state.close },
 }));
@@ -157,12 +162,15 @@ describe("thread notifications", () => {
     await render();
     await complete();
     await render();
-    expect(state.add).toHaveBeenCalledTimes(1);
-    const toast = state.add.mock.calls[0]?.[0];
-    expect(toast?.title).toBe("Thread completed");
-    expect(toast?.description).toBe("Fix the login form");
-    toast?.actionProps.onClick();
-    expect(state.close).toHaveBeenCalledWith("toast-1");
+    expect(state.notice).toHaveBeenCalledTimes(1);
+    expect(state.notice).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Fix the login form",
+        projectName: "Personal",
+        kind: "success",
+      }),
+    );
+    state.notice.mock.calls[0]?.[0].onOpen();
     expect(state.navigate).toHaveBeenCalledWith({
       to: "/$environmentId/$threadId",
       params: { environmentId: "env-1", threadId: "thread-1" },
@@ -171,7 +179,7 @@ describe("thread notifications", () => {
   });
 
   it.each(["active", "blurred", "hidden", "archived", "disabled"])(
-    "does not show a completion toast for %s threads",
+    "does not show a completion notice for %s threads",
     async (condition) => {
       await render();
       if (condition === "active") state.active.threadId = "thread-1";
@@ -180,7 +188,7 @@ describe("thread notifications", () => {
       if (condition === "archived") state.archivedAt = "2026-09-13T09:00:00.000Z";
       if (condition === "disabled") state.inApp = false;
       await complete();
-      expect(state.add).not.toHaveBeenCalled();
+      expect(state.notice).not.toHaveBeenCalled();
     },
   );
 
@@ -195,9 +203,16 @@ describe("thread notifications", () => {
     state[event] = true;
     await render();
     await render();
-    expect(state.add).toHaveBeenCalledTimes(1);
-    expect(state.add).toHaveBeenLastCalledWith(expect.objectContaining({ title }));
-    expect(state.sound).toHaveBeenCalledWith("input", expect.any(Function));
+    const failed = event === "sessionError" || event === "turnError";
+    const alert = failed ? state.add : state.notice;
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(alert).toHaveBeenLastCalledWith(
+      expect.objectContaining(
+        failed ? { title } : { title: "Fix the login form", kind: "needs-you" },
+      ),
+    );
+    expect(failed ? state.notice : state.add).not.toHaveBeenCalled();
+    expect(state.sound).toHaveBeenCalledTimes(failed ? 1 : 0);
     expect(state.notification).not.toHaveBeenCalled();
 
     state[event] = false;
@@ -206,7 +221,7 @@ describe("thread notifications", () => {
     state[event] = true;
     await render();
     await render();
-    expect(state.add).toHaveBeenCalledTimes(1);
+    expect(alert).toHaveBeenCalledTimes(1);
     expect(state.notification).toHaveBeenCalledTimes(1);
     expect(state.notification).toHaveBeenCalledWith(title, {
       body: "Fix the login form",
@@ -221,11 +236,11 @@ describe("thread notifications", () => {
     state.mode = "notifications";
     await render();
     await complete();
-    expect(state.add).not.toHaveBeenCalled();
+    expect(state.notice).not.toHaveBeenCalled();
     expect(state.notification).toHaveBeenCalledTimes(1);
     state.inApp = true;
     await render();
-    expect(state.add).not.toHaveBeenCalled();
+    expect(state.notice).not.toHaveBeenCalled();
   });
 
   it("does not replay a completion when opting in from all alerts off", async () => {
@@ -234,14 +249,14 @@ describe("thread notifications", () => {
     await complete();
     state.inApp = true;
     await render();
-    expect(state.add).not.toHaveBeenCalled();
+    expect(state.notice).not.toHaveBeenCalled();
   });
 
   it("compares the environment as well as the thread", async () => {
     state.active = { environmentId: "env-2", threadId: "thread-1" };
     await render();
     await complete();
-    expect(state.add).toHaveBeenCalledTimes(1);
+    expect(state.notice).toHaveBeenCalledTimes(1);
   });
 
   it("does not replay completed threads on first load or reconnect", async () => {
@@ -250,15 +265,15 @@ describe("thread notifications", () => {
     await render();
     state.live = true;
     await render();
-    expect(state.add).not.toHaveBeenCalled();
+    expect(state.notice).not.toHaveBeenCalled();
   });
 
-  it("keeps sound but replaces the system popup when showing a toast", async () => {
+  it("keeps foreground sidebar notices silent", async () => {
     state.mode = "notifications-and-sound";
     await render();
     await complete();
-    expect(state.sound).toHaveBeenCalledWith("completion", expect.any(Function));
-    expect(state.add).toHaveBeenCalledTimes(1);
+    expect(state.sound).not.toHaveBeenCalled();
+    expect(state.notice).toHaveBeenCalledTimes(1);
     expect(state.notification).not.toHaveBeenCalled();
   });
 
@@ -271,7 +286,7 @@ describe("thread notifications", () => {
     it("does not alert for the requested completion, but does for a later one", async () => {
       await render();
       await complete();
-      expect(state.add).not.toHaveBeenCalled();
+      expect(state.notice).not.toHaveBeenCalled();
       expect(state.sound).not.toHaveBeenCalled();
 
       state.replyTo = null;
@@ -279,9 +294,9 @@ describe("thread notifications", () => {
       await render();
       state.completedAt = "2026-09-13T10:05:00.000Z";
       await render();
-      expect(state.add).toHaveBeenCalledTimes(1);
-      expect(state.add).toHaveBeenLastCalledWith(
-        expect.objectContaining({ title: "Thread completed", description: "Fix the login form" }),
+      expect(state.notice).toHaveBeenCalledTimes(1);
+      expect(state.notice).toHaveBeenLastCalledWith(
+        expect.objectContaining({ title: "Fix the login form", kind: "success" }),
       );
     });
 
@@ -289,9 +304,9 @@ describe("thread notifications", () => {
       await render();
       state.approval = true;
       await render();
-      expect(state.add).toHaveBeenCalledTimes(1);
-      expect(state.add).toHaveBeenLastCalledWith(
-        expect.objectContaining({ title: "Approval needed" }),
+      expect(state.notice).toHaveBeenCalledTimes(1);
+      expect(state.notice).toHaveBeenLastCalledWith(
+        expect.objectContaining({ title: "Fix the login form", kind: "needs-you" }),
       );
     });
 
@@ -301,9 +316,9 @@ describe("thread notifications", () => {
       state.completedAt = "2026-09-13T10:00:00.000Z";
       state.coordinatorCompletedAt = "2026-09-13T10:01:00.000Z";
       await render();
-      expect(state.add).toHaveBeenCalledTimes(1);
-      expect(state.add).toHaveBeenLastCalledWith(
-        expect.objectContaining({ title: "Thread completed", description: "Personal" }),
+      expect(state.notice).toHaveBeenCalledTimes(1);
+      expect(state.notice).toHaveBeenLastCalledWith(
+        expect.objectContaining({ title: "Personal", kind: "success" }),
       );
     });
   });
@@ -313,7 +328,7 @@ describe("thread notifications", () => {
     state.focused = false;
     await render();
     await complete();
-    expect(state.add).not.toHaveBeenCalled();
+    expect(state.notice).not.toHaveBeenCalled();
     expect(state.notification).toHaveBeenCalledWith("Thread completed", {
       body: "Fix the login form",
       tag: "env-1:thread-1",

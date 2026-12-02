@@ -2208,7 +2208,7 @@ export function GeneralSettingsPanel() {
         <SettingsSection id="behavior" title="Behavior">
           <SettingsRow
             {...searchableSetting("in-app-notifications")}
-            description="Show a toast when another thread finishes, fails, or needs input or approval while this app has focus."
+            description="Notify you when another thread finishes, fails, or needs input or approval while this app has focus."
             control={
               <Switch
                 checked={settings.inAppNotificationsEnabled}

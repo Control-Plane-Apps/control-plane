@@ -1,5 +1,4 @@
 import { useNavigate } from "@tanstack/react-router";
-import { DownloadIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useEnvironments } from "~/state/environments";
@@ -14,7 +13,10 @@ import {
   localEnvironmentUpdateNotificationKey,
 } from "./ProviderUpdateLaunchNotification.logic";
 import { ProviderUpdatePrimaryNotification } from "./ProviderUpdatePrimaryNotification";
-import { stackedThreadToast, toastManager } from "./ui/toast";
+import {
+  showProviderUpdatePrompt,
+  closeProviderUpdatePrompt,
+} from "./sidebar/SidebarProviderUpdatePrompt";
 
 /**
  * True when a desktop-local secondary backend (the parallel WSL backend) is
@@ -48,7 +50,6 @@ export function ProviderUpdateLaunchNotification() {
 }
 
 const seenProviderUpdateNotificationKeys = new Set<string>();
-type ProviderUpdateToastId = ReturnType<typeof toastManager.add>;
 
 // While a local backend (e.g. WSL) is still connecting, defer the popover so it
 // reflects every environment. Cap the wait so a stuck or failed backend can't
@@ -62,7 +63,6 @@ function ProviderUpdateEnvironmentsNotification() {
     useDismissedProviderUpdateNotificationKeys();
 
   const activeToastRef = useRef<{
-    readonly toastId: ProviderUpdateToastId;
     readonly key: string;
   } | null>(null);
   const notificationKeyRef = useRef<string | null>(null);
@@ -76,7 +76,8 @@ function ProviderUpdateEnvironmentsNotification() {
   useEffect(() => {
     return () => {
       if (activeToastRef.current !== null) {
-        toastManager.close(activeToastRef.current.toastId);
+        seenProviderUpdateNotificationKeys.delete(activeToastRef.current.key);
+        closeProviderUpdatePrompt(activeToastRef.current.key);
         activeToastRef.current = null;
       }
     };
@@ -110,7 +111,7 @@ function ProviderUpdateEnvironmentsNotification() {
   const openProviderSettings = useCallback(() => {
     const active = activeToastRef.current;
     if (active !== null) {
-      toastManager.close(active.toastId);
+      closeProviderUpdatePrompt(active.key);
       activeToastRef.current = null;
     }
     void navigate({ to: "/settings/providers" });
@@ -136,7 +137,7 @@ function ProviderUpdateEnvironmentsNotification() {
       !hasInteractedRef.current &&
       (notificationKey === null || !isGated)
     ) {
-      toastManager.close(active.toastId);
+      closeProviderUpdatePrompt(active.key);
       activeToastRef.current = null;
     }
 
@@ -157,34 +158,23 @@ function ProviderUpdateEnvironmentsNotification() {
       activeToastRef.current = null;
     };
 
-    const toastId = toastManager.add(
-      stackedThreadToast({
-        type: "warning",
-        title: getProviderUpdateInitialToastView({
-          updateProviders: candidateUnion,
-          oneClickProviders: candidateUnion,
-        }).title,
-        description: (
-          <ProviderUpdateEnvironmentRows
-            onInteract={() => {
-              hasInteractedRef.current = true;
-            }}
-          />
-        ),
-        timeout: 0,
-        actionProps: {
-          children: "Settings",
-          onClick: openProviderSettings,
-        },
-        actionVariant: "outline",
-        data: {
-          hideCopyButton: true,
-          leadingIcon: <DownloadIcon aria-hidden="true" className="size-4 text-success" />,
-          onClose: dismissPrompt,
-        },
-      }),
-    );
-    activeToastRef.current = { toastId, key: notificationKey };
+    showProviderUpdatePrompt({
+      key: notificationKey,
+      title: getProviderUpdateInitialToastView({
+        updateProviders: candidateUnion,
+        oneClickProviders: candidateUnion,
+      }).title,
+      description: (
+        <ProviderUpdateEnvironmentRows
+          onInteract={() => {
+            hasInteractedRef.current = true;
+          }}
+        />
+      ),
+      onSettings: openProviderSettings,
+      onDismiss: dismissPrompt,
+    });
+    activeToastRef.current = { key: notificationKey };
   }, [
     notificationKey,
     isGated,

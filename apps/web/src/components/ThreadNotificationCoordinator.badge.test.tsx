@@ -8,6 +8,7 @@ const state = vi.hoisted(() => ({
   mode: "notifications",
   inApp: false,
   toast: vi.fn(),
+  notice: vi.fn(),
   shells: new Map(),
   navigate: vi.fn(),
   sound: vi.fn(),
@@ -19,6 +20,7 @@ vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => state.navigate,
   useParams: () => ({}),
 }));
+vi.mock("../sidebarNotices", () => ({ addSidebarNotice: state.notice }));
 vi.mock("./ui/toast", () => ({ toastManager: { add: state.toast } }));
 vi.mock("../state/shell", () => ({ environmentShell: { stateValueAtom: (id: string) => id } }));
 vi.mock("../state/environments", () => ({
@@ -71,7 +73,10 @@ let focused = false;
 let visibility = "visible";
 
 function shell(overrides: Partial<typeof thread> = {}) {
-  return { status: "live", snapshot: Option.some({ threads: [{ ...thread, ...overrides }] }) };
+  return {
+    status: "live",
+    snapshot: Option.some({ projects: [], threads: [{ ...thread, ...overrides }] }),
+  };
 }
 function complete(environment = "one", completedAt = "2026-09-13T08:00:00Z") {
   state.shells.set(
@@ -243,7 +248,8 @@ it("shows in-app alerts without adding a badge while focused", async () => {
   await render();
   complete();
   await render();
-  expect(state.toast).toHaveBeenCalledOnce();
+  expect(state.notice).toHaveBeenCalledOnce();
+  expect(state.toast).not.toHaveBeenCalled();
   expect(TestNotification.sent).toHaveLength(0);
   expect(state.badge.mock.calls.every(([count]) => count === 0)).toBe(true);
 });
