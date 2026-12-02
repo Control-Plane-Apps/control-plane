@@ -10,7 +10,7 @@ import {
 import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
 import { useFocusEffect } from "@react-navigation/native";
 import { useCallback, useMemo, useState } from "react";
-import { ActivityIndicator, Platform, Pressable, View } from "react-native";
+import { ActivityIndicator, Platform, Pressable, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { cn } from "../../lib/cn";
@@ -19,6 +19,7 @@ import { AppTextInput } from "../../components/AppText";
 import { EmptyState } from "../../components/EmptyState";
 import { AssistantHomeRow } from "../assistant/AssistantHomeRow";
 import { useAssistantEntry } from "../assistant/useAssistantEntry";
+import { useScaledTextRole } from "../settings/appearance/useScaledTextRole";
 import { TryDemoButton } from "../demo/TryDemoButton";
 import { HomeComposerBar } from "./HomeComposerBar";
 import { MaterialFloatingActionButton } from "../../components/MaterialFloatingActionButton";
@@ -392,11 +393,24 @@ function HomeSearchField(props: {
   readonly onClose: () => void;
 }) {
   const insets = useSafeAreaInsets();
+  const { fontSize } = useScaledTextRole("body");
+  // UITextField centers a single line using its font metrics. The shared input's
+  // paragraph line height and vertical padding cut into that line's drawing rect.
+  const Input = isIPhone ? TextInput : AppTextInput;
   return (
     <View className="flex-row items-center gap-3 px-4 pb-2" style={{ paddingTop: insets.top + 8 }}>
-      <AppTextInput
+      <Input
         autoFocus
-        className="min-h-11 flex-1 rounded-full bg-card px-4 py-2"
+        className={
+          isIPhone
+            ? "flex-1 rounded-full border border-input-border bg-card px-4 py-0 font-sans text-foreground"
+            : "min-h-11 flex-1 rounded-full bg-card px-4 py-2"
+        }
+        {...(isIPhone && {
+          style: { fontSize, minHeight: 44 },
+          placeholderTextColorClassName: "accent-placeholder",
+          selectionColorClassName: "accent-foreground-secondary",
+        })}
         onChangeText={props.onChange}
         placeholder="Search"
         returnKeyType="search"
