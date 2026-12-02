@@ -1,6 +1,6 @@
 # Desktop task tabs
 
-Each pair shows the same synthetic tasks on desktop 0.0.104 (5eeaea928f) and the Workbench update (ba33c8d603). The default interface size is 16px. Week also includes the 20px preference. Viewport sizes are CSS pixels. The built-in preview saves PNGs at a maximum width of 1280 pixels.
+Each pair shows the same synthetic tasks on desktop 0.0.104 (5eeaea928f) and the Workbench update (dc9f757594). The default interface size is 16px. Week also includes the 20px preference. Viewport sizes are CSS pixels. The built-in preview saves PNGs at a maximum width of 1280 pixels.
 
 [Workbench design in light mode](design/light.png) · [Workbench design in dark mode](design/dark.png)
 
