@@ -6,6 +6,7 @@ import { resolveAssistantThreadChrome } from "@t3tools/client-runtime/state/assi
 import {
   countRunningAgents,
   sectionAssistantAgents,
+  searchableAssistantAgents,
   type AssistantEntry,
   type AssistantPartition,
 } from "@t3tools/client-runtime/state/assistants";
@@ -90,10 +91,10 @@ export function commandPaletteThreadRows(
   const entries = partition.globalAssistant
     ? [...partition.assistants, partition.globalAssistant]
     : partition.assistants;
-  const rows = entries.flatMap(({ project, coordinator, agents }) =>
-    [...(coordinator ? [coordinator] : []), ...agents]
-      .filter((thread) => thread.archivedAt === null && thread.settledOverride !== "settled")
-      .map((thread) => ({ thread, projectLabel: projectSourceLabel(project) })),
+  const rows = entries.flatMap((entry) =>
+    [...(entry.coordinator ? [entry.coordinator] : []), ...searchableAssistantAgents(entry)]
+      .filter((thread) => thread.archivedAt === null)
+      .map((thread) => ({ thread, projectLabel: projectSourceLabel(entry.project) })),
   );
   for (const thread of partition.workspaceThreads) {
     if (thread.archivedAt !== null) continue;

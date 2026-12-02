@@ -255,13 +255,107 @@ describe("buildHomeSections partition", () => {
       expect(matched.filter((item) => item.type === "agent")).toHaveLength(2);
       expect(matched.some((item) => item.type === "v2-thread")).toBe(false);
       const hits = commandPaletteThreadRows(fixture.partition, new Map());
-      expect(hits.map(({ thread }) => thread.id)).toEqual([worker.id, worker.id]);
+      expect(hits.map(({ thread }) => thread.id).sort()).toEqual([
+        worker.id,
+        worker.id,
+        finished.threadId,
+      ]);
       expect(hits.every(({ projectLabel }) => projectLabel === home.title)).toBe(true);
       const settled = buildSettledProjectGroups({
         assistants: fixture.partition.assistants,
         now: NOW,
       });
       expect(settled[0]?.threads.map((t) => t.id)).toEqual([finished.threadId]);
+    }
+  });
+
+  it("finds settled local and placed agents in search and Settled while keeping them off the default list", () => {
+    const local = thread("review local", personal.id, settled);
+    const remote = thread("review remote", "peer-repo", { environmentId: otherEnv });
+    const home = {
+      ...personal,
+      remoteAgents: [
+        {
+          machineId: otherEnv,
+          machineLabel: "Fixture PC",
+          threadId: remote.id,
+          title: remote.title,
+          state: "settled" as const,
+          phase: "completed" as const,
+          createdAt: NOW,
+          lastActivityAt: NOW,
+          endedAt: NOW,
+        },
+      ],
+    };
+    for (const threads of [[local], [local, remote]]) {
+      const fixture = input({
+        projects: [home],
+        threads,
+        expandedAssistantKeys: new Set([personalKey]),
+      });
+      expect(trace(buildHomeSections(fixture).items)).not.toContain("agent:review local");
+      expect(trace(buildHomeSections(fixture).items)).not.toContain("agent:review remote");
+      const search = buildHomeSections({
+        ...fixture,
+        searchQuery: "review",
+        workspaceListMode: "search-threads",
+      });
+      expect(trace(search.items).filter((row) => /^(agent|project|task):/.test(row))).toEqual([
+        "project:personal (open)",
+        "agent:review local",
+        "agent:review remote",
+      ]);
+      const expected = [local.id, remote.id];
+      const palette = commandPaletteThreadRows(fixture.partition, new Map());
+      expect(palette.map((row) => row.thread.id).sort()).toEqual(expected);
+      expect(palette.every((row) => row.projectLabel === home.title)).toBe(true);
+      const groups = buildSettledProjectGroups({
+        assistants: fixture.partition.assistants,
+        now: NOW,
+      });
+      expect(groups).toHaveLength(1);
+      expect(groups[0]?.threads.map((thread) => thread.id).sort()).toEqual(expected);
+    }
+  });
+
+  it("keeps a lost placement searchable only with its actual worker shell", () => {
+    const worker = thread("lost worker", "peer-repo", { environmentId: otherEnv });
+    const home = {
+      ...personal,
+      remoteAgents: [
+        {
+          machineId: otherEnv,
+          machineLabel: "Fixture PC",
+          threadId: worker.id,
+          title: "Old title",
+          state: "lost" as const,
+          phase: "stale" as const,
+          createdAt: NOW,
+          lastActivityAt: NOW,
+          endedAt: NOW,
+        },
+      ],
+    };
+    for (const threads of [[], [worker]]) {
+      const fixture = input({
+        projects: [home],
+        threads,
+        expandedAssistantKeys: new Set([personalKey]),
+      });
+      expect(trace(buildHomeSections(fixture).items)).not.toContain("agent:lost worker");
+      const search = buildHomeSections({
+        ...fixture,
+        searchQuery: "lost worker",
+        workspaceListMode: "search-threads",
+      });
+      const expected = threads.map((thread) => [thread.environmentId, thread.id]);
+      expect(search.jumpThreads.map((thread) => [thread.environmentId, thread.id])).toEqual(
+        expected,
+      );
+      const palette = commandPaletteThreadRows(fixture.partition, new Map());
+      expect(palette.map(({ thread }) => [thread.environmentId, thread.id])).toEqual(expected);
+      expect(palette.every((row) => row.projectLabel === home.title)).toBe(true);
     }
   });
 
