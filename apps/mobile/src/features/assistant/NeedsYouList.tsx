@@ -123,7 +123,7 @@ function NeedsYouCard(props: {
           </Text>
         </Pressable>
         <Pressable
-          accessibilityLabel={`Reply to ${status.title}`}
+          accessibilityLabel={`Other, reply to ${status.title}`}
           accessibilityRole="button"
           className="min-h-[38px] justify-center px-4"
           hitSlop={{ top: 3, bottom: 3 }}
@@ -131,7 +131,7 @@ function NeedsYouCard(props: {
           onPress={() => (item.direct ? actions.reply(item) : setComposing(true))}
           style={pressedOpacity}
         >
-          <Text className="text-[14.5px] font-t3-medium text-foreground-secondary">Reply</Text>
+          <Text className="text-[14.5px] font-t3-medium text-foreground-secondary">Other</Text>
         </Pressable>
       </View>
       {composing && !item.stale ? (

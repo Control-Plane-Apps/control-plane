@@ -1,18 +1,21 @@
 import { useAtomValue, RegistryContext } from "@effect/atom-react";
-import { mergeAssistantNeedsYou } from "@t3tools/client-runtime/state/assistant-home";
+import { mergeAssistantStatusBoards } from "@t3tools/client-runtime/state/assistant-home";
 import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
 import type {
   AssistantNeedsYouEntry,
+  AssistantStatusBoard,
   AssistantNeedsYouResult,
   EnvironmentId,
 } from "@t3tools/contracts";
-import { WS_METHODS } from "@t3tools/contracts";
+import { statusKindOf, visibleProjectStatuses, WS_METHODS } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/unstable/reactivity";
 import { useCallback, useContext, useMemo } from "react";
 
 import { environmentCatalog } from "~/connection/catalog";
+import { statusesOutsideTasks } from "../status/projectStatus.logic";
+import { useTasks } from "~/state/tasks";
 import { useProjects } from "~/state/entities";
 import { environmentPresentations } from "~/state/presentation";
 import { serverEnvironment } from "~/state/server";
@@ -55,6 +58,11 @@ const sourcesAtom = Atom.make((get) => {
 });
 
 export interface AssistantNeedsYouState {
+  readonly boards: ReadonlyArray<AssistantStatusBoard>;
+  readonly moves: ReadonlyArray<{
+    board: AssistantStatusBoard;
+    status: AssistantStatusBoard["statuses"][number];
+  }>;
   readonly items: ReadonlyArray<AssistantNeedsYouEntry>;
   readonly loading: boolean;
   readonly failed: boolean;
@@ -109,9 +117,14 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
           : aggregate.machines,
     [aggregate, failed, homeUnavailable],
   );
-  const items = useMemo(
+  const { tasks } = useTasks();
+  const merged = useMemo(
     () =>
-      mergeAssistantNeedsYou({
+      mergeAssistantStatusBoards({
+        aggregateBoards:
+          aggregate?.boards?.map((board) =>
+            failed || homeUnavailable ? { ...board, stale: true } : board,
+          ) ?? null,
         projects,
         reach,
         aggregateItems,
@@ -121,6 +134,9 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
         machineLabels,
       }),
     [
+      aggregate,
+      failed,
+      homeUnavailable,
       projects,
       reach,
       aggregateItems,
@@ -130,11 +146,43 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
       machineLabels,
     ],
   );
+  const boards = useMemo(
+    () =>
+      merged.map((board) => ({ ...board, statuses: statusesOutsideTasks(board.statuses, tasks) })),
+    [merged, tasks],
+  );
+  const { items, moves } = useMemo(() => {
+    const items: AssistantNeedsYouEntry[] = [];
+    const moves: Array<{
+      board: AssistantStatusBoard;
+      status: AssistantStatusBoard["statuses"][number];
+    }> = [];
+    for (const board of boards) {
+      for (const status of visibleProjectStatuses(board.statuses)) {
+        const kind = statusKindOf(status);
+        if (kind === "decide" && status.decision && status.decision.answeredAt === undefined) {
+          items.push({
+            environmentId: board.environmentId,
+            projectId: board.projectId,
+            projectTitle: board.projectTitle,
+            machineLabel: board.machineLabel,
+            coordinatorThreadId: board.coordinatorThreadId,
+            stale: board.stale,
+            status: { ...status, decision: status.decision },
+          });
+        }
+        if (kind === "your-move") moves.push({ board, status });
+      }
+    }
+    return { items, moves };
+  }, [boards]);
   const refresh = useCallback(() => {
     if (homeId !== null)
       registry.refresh(serverEnvironment.assistantNeedsYou({ environmentId: homeId, input: {} }));
   }, [homeId, registry]);
   return {
+    boards,
+    moves,
     items,
     loading: result?._tag === "Initial",
     failed,

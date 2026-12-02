@@ -10,6 +10,7 @@
  * @module ReachHost
  */
 import {
+  AssistantStatusActionInput,
   assistantAskMessageText,
   assistantAskSendSlot,
   CommandId,
@@ -65,6 +66,7 @@ import { assistantNoteText, remoteSenderTitle } from "./reachText.ts";
 import { ProjectMoveStep } from "./projectMoveProtocol.ts";
 import { ProjectCoordinatorMove } from "./ProjectCoordinatorMove.ts";
 import { AssistantHome } from "./AssistantHome.ts";
+import { makeStatusUserAction } from "./statusUserAction.ts";
 import { makeStatusQuestionReply } from "./statusQuestionReply.ts";
 import {
   AttachmentChunkInput,
@@ -118,6 +120,7 @@ export const make = Effect.gen(function* () {
   const engine = yield* OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery;
   const turns = yield* ProjectionTurnRepository;
+  const statusAction = yield* makeStatusUserAction;
   const statusQuestionReply = yield* makeStatusQuestionReply;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const sql = yield* SqlClient.SqlClient;
@@ -468,9 +471,9 @@ export const make = Effect.gen(function* () {
         return statusSet(request);
       case "thread.find":
         return threadFind(request);
+      case "status.action":
       case "status.reply":
         return Effect.gen(function* () {
-          const input = yield* decode(StatusReplyInput)(request.input);
           const assistant = yield* reach.findAssistant;
           if (
             findGlobalAssistantProject((yield* shell).projects) !== undefined ||
@@ -481,6 +484,9 @@ export const make = Effect.gen(function* () {
               "Only the machine running the Assistant may send a user answer.",
             );
           }
+          if (request.op === "status.action")
+            return yield* statusAction(yield* decode(AssistantStatusActionInput)(request.input));
+          const input = yield* decode(StatusReplyInput)(request.input);
           return yield* statusQuestionReply(input, {
             kind: "remote-user",
             environmentId: assistant.value.machineId,

@@ -8,6 +8,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { TaskId } from "./taskId.ts";
 import { ProjectStatus, ProjectStatusDecision, ProjectStatusId } from "./projectStatus.ts";
 
 /** An open question together with its server-owned routing identity. */
@@ -32,7 +33,31 @@ export const AssistantNeedsYouMachine = Schema.Struct({
 });
 export type AssistantNeedsYouMachine = typeof AssistantNeedsYouMachine.Type;
 
+export const AssistantStatusBoard = Schema.Struct({
+  environmentId: EnvironmentId,
+  machineLabel: Schema.String,
+  projectId: ProjectId,
+  projectTitle: Schema.String,
+  coordinatorThreadId: ThreadId,
+  stale: Schema.Boolean,
+  statuses: Schema.Array(ProjectStatus),
+});
+export type AssistantStatusBoard = typeof AssistantStatusBoard.Type;
+
+export const AssistantStatusActionInput = Schema.Struct({
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+  coordinatorThreadId: ThreadId,
+  statusId: ProjectStatusId,
+  version: IsoDateTime,
+  action: Schema.Literals(["prepare-task", "task-added", "done", "undo-done"]),
+});
+export type AssistantStatusActionInput = typeof AssistantStatusActionInput.Type;
+export const AssistantStatusActionResult = Schema.Struct({ taskId: Schema.optional(TaskId) });
+export type AssistantStatusActionResult = typeof AssistantStatusActionResult.Type;
+
 export const AssistantNeedsYouResult = Schema.Struct({
+  boards: Schema.optional(Schema.Array(AssistantStatusBoard)),
   items: Schema.Array(AssistantNeedsYouEntry),
   machines: Schema.Array(AssistantNeedsYouMachine),
 });

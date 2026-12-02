@@ -25,6 +25,8 @@ import {
   EventId,
   isProjectInAssistantReach,
   isStatusNeedingUser,
+  isStatusBoardVisible,
+  statusKindOf,
   MessageId,
   type OrchestrationProjectShell,
   type OrchestrationShellSnapshot,
@@ -89,14 +91,13 @@ export function overviewProjectsOf(snapshot: OrchestrationShellSnapshot) {
   const threadsById = new Map(snapshot.threads.map((thread) => [thread.id, thread] as const));
   return snapshot.projects.filter(isReachableProject).map((project) => {
     const marker = project.assistant!;
-    const statuses = sortProjectStatuses(marker.statuses ?? []).filter(
-      (status) => status.dismissedAt === undefined,
-    );
+    const statuses = sortProjectStatuses(marker.statuses ?? []).filter(isStatusBoardVisible);
     return {
       projectId: project.id as string,
       title: project.title,
       coordinatorThreadId: marker.coordinatorThreadId,
       coordinatorPhase: threadPhase(threadsById.get(marker.coordinatorThreadId)),
+      statuses,
       needsYou: statuses.flatMap((status) =>
         status.decision !== undefined && isStatusNeedingUser(status)
           ? [
@@ -115,7 +116,9 @@ export function overviewProjectsOf(snapshot: OrchestrationShellSnapshot) {
           : [],
       ),
       moving: statuses
-        .filter((status) => status.state === "working" || status.state === "queued")
+        .filter(
+          (status) => statusKindOf(status) === "in-progress" || statusKindOf(status) === "queued",
+        )
         .map((status) => ({
           statusId: status.id,
           title: status.title,

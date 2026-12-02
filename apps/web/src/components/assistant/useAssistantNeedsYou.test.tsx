@@ -81,6 +81,9 @@ vi.mock("~/state/entities", () => ({
   useThreadShell: () => null,
   useThreadShells: () => [],
 }));
+vi.mock("../tasks/useTaskActions", () => ({
+  useTaskActions: () => ({ available: false, create: vi.fn() }),
+}));
 vi.mock("~/state/tasks", () => ({ useTasks: () => ({ environmentId: null, tasks: [] }) }));
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
 vi.mock("../assistants/useAssistantActions", () => ({ useAssistantProjectMenu: () => vi.fn() }));
@@ -540,4 +543,62 @@ it("falls back to connected Projects without an outage warning only when the agg
   await act(async () => renderer.unmount());
   registry.dispose();
   source.failure = null;
+});
+
+it("collects all three actionable rows from a Project board, including legacy actions without decisions", async () => {
+  source.homePhase = "connected";
+  source.peerPhase = "connected";
+  source.reach = null;
+  source.failure = null;
+  source.aggregate = { items: [], machines: [], boards: [] };
+  const base = {
+    title: "Follow up",
+    summary: "Call the reviewer",
+    updatedAt: "2026-12-01T12:00:00.000Z",
+    state: "needs-you",
+  };
+  source.projects = [
+    {
+      id: "demo",
+      title: "Demo",
+      environmentId: "macbook",
+      assistant: {
+        coordinatorThreadId: "coord",
+        statuses: [
+          { ...base, id: "first" },
+          { ...base, id: "second", kind: "your-move", action: "Review the photos" },
+          {
+            ...base,
+            id: "third",
+            decision: { openedAt: base.updatedAt, question: "Ship?", recommendation: "Ship" },
+          },
+          { ...base, id: "waiting", state: "queued", kind: "waiting", waitingOn: "Inspector" },
+        ],
+      },
+    },
+  ] as unknown as EnvironmentProject[];
+  function Harness() {
+    const state = useAssistantNeedsYouState();
+    return (
+      <>
+        <SidebarAssistantRow isActive />
+        <output>
+          {state.items.length} decide · {state.moves.length} actions
+        </output>
+      </>
+    );
+  }
+  const registry = AtomRegistry.make();
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(
+      <RegistryContext.Provider value={registry}>
+        <Harness />
+      </RegistryContext.Provider>,
+    );
+  });
+  expect(renderedText(renderer.toJSON())).toContain("1 decide · 2 actions");
+  expect(renderer.root.findByProps({ "aria-label": "3 items need you" }).children).toEqual(["3"]);
+  await act(async () => renderer.unmount());
+  registry.dispose();
 });

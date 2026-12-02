@@ -110,20 +110,18 @@ in the coordinator's header, the Project's menu, **Project settings** or the com
 
 ## Status
 
-The coordinator keeps a Status board: one row per workstream, grouped under **Needs you**, **In
-progress**, **Queued** and **Done**. Each row shows the workstream and one line on where it stands.
-Click a row for the detail, why the coordinator recommends what it does, the agents on it, when it
-was last updated and what happens at its deadline. Choose **Status** in the coordinator's header,
-the Project's menu or the command palette. A count on the button and on the Project in the sidebar
-shows how many workstreams need you, and the same rows appear above the coordinator's composer.
+Open **Status** from the coordinator’s header, the Project menu or the command palette. The board
+has one row per workstream. Expand a row to see its details and linked agents.
 
-- When only you can decide something, the row asks the question and offers the recommended
-  answer as a button, such as **Answer: Pilot with 5**, marked "Recommended · not answered yet".
-  It sends the coordinator's full recommendation as your answer. Once you answer, the row says
-  "You answered: Pilot with 5" (or "You replied") until the coordinator acts on it. **Reply** adds
-  a "Re:" tag to the composer so you can answer in your own words; your draft stays.
-- An open question shows its age in Status and in the Assistant’s Needs you list. After three days,
-  the coordinator gets one reminder to review that version of the question.
+- **Decide** asks a question only you can answer. Choose the recommended answer or use **Reply**
+  to answer in your own words. The coordinator receives your answer with the workstream reference.
+- **Your move** names the action you need to take. Open its link if one is provided. Choose
+  **Done** when you finish, or **Add to Tasks** to track the action in your task list.
+- **In progress** shows work underway. **Waiting** identifies the person or dependency holding
+  it up and how long it has been waiting. **Queued** holds work that has yet to start.
+- Decide and Your move show the age of the current question or
+  action. After three days, the owning coordinator receives one reminder for that version.
+  Updating the summary keeps its original age.
 - A question can have a deadline. When it passes, the coordinator is reminded and keeps waiting:
   no reply never counts as yes. To let it go ahead anyway, expand the row and turn on **Go with
   the recommendation if I don't reply** for that question. Any change to the question,
@@ -138,11 +136,11 @@ shows how many workstreams need you, and the same rows appear above the coordina
   fails, or is stopped or settled.
 - On a stale or stalled row, expand it and choose **Ask for update** to start a reply asking for
   one.
-- Finished rows leave the visible board after 24 hours unless the coordinator pins them. The
-  coordinator can retrieve hidden rows with `cp_status_list` and `includeHidden: true`.
-- Check off a **Done** row with the check button beside it to hide it. **Undo** in the
-  confirmation brings it back. The thread and its history stay as they are, and the row shows
-  again if the coordinator moves that workstream back into progress.
+- Marking a workstream done removes it from the board immediately. Rows explicitly linked to a
+  Project schedule also leave the board and its counts. The coordinator can retrieve both with
+  `cp_status_list` and `includeHidden: true`.
+- Every `cp_status_set` write requires a kind and returns up to eight stale rows to review.
+  The coordinator can use `cp_status_list` with `stale: true` to see all flagged rows.
 
 Status also shows on phone and iPad, from the coordinator thread.
 

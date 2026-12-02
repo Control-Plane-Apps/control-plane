@@ -1,6 +1,11 @@
-import { mergeAssistantNeedsYou } from "@t3tools/client-runtime/state/assistant-home";
+import { mergeAssistantStatusBoards } from "@t3tools/client-runtime/state/assistant-home";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { AssistantNeedsYouEntry, EnvironmentId } from "@t3tools/contracts";
+import {
+  visibleProjectStatuses,
+  statusKindOf,
+  type AssistantNeedsYouEntry,
+  type EnvironmentId,
+} from "@t3tools/contracts";
 import { useMemo } from "react";
 import { useEnvironmentServerConfig, useProjects } from "../../state/entities";
 import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
@@ -12,6 +17,7 @@ import { environmentPresentations } from "../../state/presentation";
 import { environmentShell } from "../../state/shell";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { useMobileTasks } from "../tasks/useMobileTasks";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 
 export type NeedsYouItem = AssistantNeedsYouEntry & {
@@ -45,7 +51,8 @@ const sourcesAtom = Atom.make((get) => {
   return { liveEnvironmentIds, machineLabels, clientSnapshotSequences };
 });
 
-export function useMobileNeedsYou(homeId: EnvironmentId | null): readonly NeedsYouItem[] {
+export function useMobileStatusOverview(homeId: EnvironmentId | null) {
+  const { tasks } = useMobileTasks();
   const projects = useProjects();
   const { liveEnvironmentIds, clientSnapshotSequences, machineLabels } = useAtomValue(sourcesAtom);
   const reach = useEnvironmentServerConfig(homeId)?.settings.assistant?.projects ?? null;
@@ -55,10 +62,14 @@ export function useMobileNeedsYou(homeId: EnvironmentId | null): readonly NeedsY
       : serverEnvironment.assistantNeedsYou({ environmentId: homeId, input: {} }),
   );
   return useMemo(() => {
-    if (homeId === null) return [];
+    if (homeId === null)
+      return { decisions: [], moves: [], boards: [], directIds: liveEnvironmentIds };
     const projectByKey = new Map(projects.map((p) => [scopedProjectKey(p.environmentId, p.id), p]));
     const homeUnavailable = !liveEnvironmentIds.has(homeId) || query.error !== null;
-    return mergeAssistantNeedsYou({
+    const boards = mergeAssistantStatusBoards({
+      aggregateBoards:
+        query.data?.boards?.map((board) => (homeUnavailable ? { ...board, stale: true } : board)) ??
+        null,
       projects,
       reach,
       liveEnvironmentIds,
@@ -73,20 +84,49 @@ export function useMobileNeedsYou(homeId: EnvironmentId | null): readonly NeedsY
         ) ?? [],
       clientSnapshotSequences,
       machineLabels,
-    }).map((entry) => ({
-      ...entry,
-      homeId,
-      direct: liveEnvironmentIds.has(entry.environmentId),
-      project: projectByKey.get(scopedProjectKey(entry.environmentId, entry.projectId)) ?? {
-        id: entry.projectId,
-        environmentId: entry.environmentId,
-        title: entry.projectTitle,
-        projectIcon: null,
-        faviconPath: null,
-        workspaceRoot: null,
-      },
-    }));
+    }).map((board) => ({ ...board, statuses: visibleProjectStatuses(board.statuses) }));
+    const decisions: NeedsYouItem[] = [];
+    const savedTasks = new Set(tasks.map((task) => task.id));
+    const moves = boards.flatMap((board) =>
+      board.statuses
+        .filter(
+          (status) =>
+            statusKindOf(status) === "your-move" &&
+            !(status.taskId && savedTasks.has(status.taskId)),
+        )
+        .map((status) => ({ board, status })),
+    );
+    for (const board of boards) {
+      for (const status of board.statuses) {
+        if (statusKindOf(status) !== "decide" || !status.decision || status.decision.answeredAt)
+          continue;
+        decisions.push({
+          ...board,
+          status: { ...status, decision: status.decision },
+          homeId,
+          direct: liveEnvironmentIds.has(board.environmentId),
+          project: projectByKey.get(scopedProjectKey(board.environmentId, board.projectId)) ?? {
+            id: board.projectId,
+            environmentId: board.environmentId,
+            title: board.projectTitle,
+            projectIcon: null,
+            faviconPath: null,
+            workspaceRoot: null,
+          },
+        });
+      }
+    }
+    return {
+      boards,
+      decisions,
+      directIds: liveEnvironmentIds,
+      moves: moves.map((move) => ({
+        ...move,
+        via: liveEnvironmentIds.has(move.board.environmentId) ? move.board.environmentId : homeId,
+      })),
+    };
   }, [
+    tasks,
     liveEnvironmentIds,
     clientSnapshotSequences,
     machineLabels,

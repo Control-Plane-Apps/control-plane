@@ -1,4 +1,4 @@
-import { useMobileNeedsYou } from "./useMobileNeedsYou";
+import { useMobileStatusOverview } from "./useMobileNeedsYou";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   isAtomCommandInterrupted,
@@ -31,6 +31,7 @@ export interface AssistantEntry {
   readonly pending: boolean;
   readonly project: EnvironmentProject | null;
   readonly needsYouCount: number;
+  readonly hasDecisions: boolean;
   readonly opening: boolean;
   readonly open: () => void;
 }
@@ -64,7 +65,8 @@ export function useAssistantEntry(input: {
       ? null
       : (environments.find((entry) => entry.environmentId === picked.environmentId) ?? null);
   const serverConfig = environment?.serverConfig ?? null;
-  const needsYouCount = useMobileNeedsYou(picked?.environmentId ?? null).length;
+  const { decisions, moves } = useMobileStatusOverview(picked?.environmentId ?? null);
+  const needsYouCount = decisions.length + moves.length;
 
   const { onOpenThread } = input;
   const open = useCallback(() => {
@@ -128,6 +130,7 @@ export function useAssistantEntry(input: {
           pending: true,
           project: null,
           needsYouCount: 0,
+          hasDecisions: false,
           opening: false,
           open: noop,
         }
@@ -138,6 +141,7 @@ export function useAssistantEntry(input: {
     pending: false,
     project: picked.project,
     needsYouCount,
+    hasDecisions: decisions.length > 0,
     opening,
     open,
   };

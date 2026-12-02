@@ -2070,6 +2070,17 @@ const ProjectStatusSetCommand = Schema.Struct({
 });
 
 /** Records how a decision's passed deadline was handled. Server only. */
+const ProjectStatusActionCommand = Schema.Struct({
+  type: Schema.Literal("project.status.action"),
+  projectId: ProjectId,
+  commandId: CommandId,
+  coordinatorThreadId: ThreadId,
+  statusId: ProjectStatusId,
+  version: IsoDateTime,
+  action: Schema.Literals(["done", "prepare-task", "task-added", "undo-done"]),
+  taskId: TaskId,
+  createdAt: IsoDateTime,
+});
 const ProjectStatusDeadlineCommand = Schema.Struct({
   type: Schema.Literal("project.status.deadline"),
   commandId: CommandId,
@@ -2241,6 +2252,7 @@ const InternalOrchestrationCommand = Schema.Union([
   TaskSyncApplyCommand,
   ProjectStatusSetCommand,
   ProjectStatusDeadlineCommand,
+  ProjectStatusActionCommand,
   ProjectScheduleRecordCommand,
   ProjectScheduleAgentChangeCommand,
   ThreadAutoSettleCommand,

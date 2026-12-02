@@ -11,6 +11,7 @@ import {
   ProjectStatus,
   ProjectId,
   ProjectStatusId,
+  ProjectStatusKind,
   Task,
   TaskHorizon,
   TaskId,
@@ -513,9 +514,32 @@ export const StatusListInput = Schema.Struct({
 export type StatusListInput = typeof StatusListInput.Type;
 
 export const StatusSetInput = Schema.Struct({
+  kind: Schema.optional(
+    ProjectStatusKind.annotate({
+      description:
+        "Required for every write: decide, your-move, in-progress, waiting, queued or done.",
+    }),
+  ),
+  action: Schema.optional(
+    TrimmedNonEmptyString.annotate({ description: "Your move: what the user needs to do." }),
+  ),
+  url: Schema.optional(
+    Schema.String.annotate({
+      description: "Optional http(s) link for Your move. Empty removes it.",
+    }),
+  ),
+  waitingOn: Schema.optional(
+    TrimmedNonEmptyString.annotate({ description: "Waiting: who or what this is waiting on." }),
+  ),
+  scheduleId: Schema.optional(
+    Schema.NullOr(Schema.String).annotate({
+      description:
+        "Link this record to a schedule in this Project. Scheduled work is hidden from Status. Empty or null removes the link.",
+    }),
+  ),
   pinned: Schema.optional(
     Schema.Boolean.annotate({
-      description: "Keep the row visible after it has been done for 24 hours.",
+      description: "Legacy flag. Done and scheduled records stay retrievable with includeHidden.",
     }),
   ),
   projectId: StatusProjectId,
@@ -530,8 +554,7 @@ export const StatusSetInput = Schema.Struct({
   ),
   state: Schema.optional(
     ProjectStatusState.annotate({
-      description:
-        "working, done, queued, or needs-you. A question always makes it needs-you; clearing one returns it to working unless you pass a state.",
+      description: "Legacy client display state. Use kind for every write.",
     }),
   ),
   summary: Schema.optional(
@@ -1166,7 +1189,7 @@ const StatusListTool = Tool.make("cp_status_list", {
 
 const StatusSetTool = Tool.make("cp_status_set", {
   description:
-    "Create, update or remove one workstream on the Project's Status board, which the user reads to see where everything stands and what needs them. Omitted fields keep their value; every call marks the record fresh. Keep a row working only while an agent is on it (list it in agents); the result warns when none is running. Act on each stale entry returned after every write: update it, mark it done, or remove it. Put a decision only the user can make on the workstream it blocks, with your recommendation; clear it once they answer. Remove a workstream (remove: true) once it is done or no longer true, even while agents are still linked. The Assistant can pass projectId to edit any Project in its reach (change state, rewrite summary or detail, relink agents, clear a decision, remove a row); that Project's coordinator is told. It cannot check rows off or opt in to a recommendation for the user.",
+    "Create, update or remove one workstream on the Project's Status board, which the user reads to see where everything stands and what needs them. Always supply kind. Decide requires question, recommendation and answer; your-move requires action, waiting requires waitingOn. Omitted fields for the same kind keep their value. Updating a summary preserves the age of an open question or action. Use in-progress while work is underway and link the running agent. Act on each stale entry returned after every write: update it, mark it done, or remove it. Put a decision only the user can make on the workstream it blocks, with your recommendation; clear it once they answer. Remove a workstream (remove: true) once it is done or no longer true, even while agents are still linked. The Assistant can pass projectId to edit any Project in its reach (change kind, rewrite summary or detail, relink agents, clear a decision, remove a row); that Project's coordinator is told. It cannot check rows off or opt in to a recommendation for the user.",
   parameters: StatusSetInput,
   success: StatusSetResult,
   failure: StatusToolError,

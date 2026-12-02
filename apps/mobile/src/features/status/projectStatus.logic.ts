@@ -1,6 +1,6 @@
 import { resolveSidebarThreadStatus } from "@t3tools/client-runtime/state/thread-status";
 import {
-  PROJECT_STATUS_STALE_MS,
+  statusKindOf,
   isStatusDecisionButtonBody,
   isAutoAcceptArmed,
   parseStatusReply,
@@ -20,10 +20,12 @@ import {
 // Mirrors apps/web/src/components/status/projectStatus.logic.ts so both
 // clients group, label and reply the same way.
 
-export type StatusGroup = "needs-you" | "in-progress" | "queued" | "done";
+export type StatusGroup = "needs-you" | "your-move" | "in-progress" | "waiting" | "queued" | "done";
 
 export const STATUS_GROUP_LABEL: Record<StatusGroup, string> = {
-  "needs-you": "Needs you",
+  "needs-you": "Decide",
+  "your-move": "Your move",
+  waiting: "Waiting on others",
   "in-progress": "In progress",
   queued: "Queued",
   done: "Done",
@@ -31,38 +33,22 @@ export const STATUS_GROUP_LABEL: Record<StatusGroup, string> = {
 
 const STATUS_GROUP_ORDER: ReadonlyArray<StatusGroup> = [
   "needs-you",
+  "your-move",
   "in-progress",
+  "waiting",
   "queued",
-  "done",
 ];
-
-/** Each dismissal is version-checked separately. Only changed rows belong to Undo. */
-export async function applyStatusDismissals(
-  rows: readonly ProjectStatus[],
-  change: (row: ProjectStatus) => Promise<boolean>,
-): Promise<ProjectStatus[]> {
-  const changed: ProjectStatus[] = [];
-  for (const row of rows) {
-    if (await change(row)) changed.push(row);
-  }
-  return changed;
-}
 
 /**
  * A question the user already answered waits on the coordinator, so it sits
  * with the work in progress until it is cleared.
  */
-export function statusGroupOf(status: Pick<ProjectStatus, "state" | "decision">): StatusGroup {
-  switch (status.state) {
-    case "needs-you":
-      return status.decision?.answeredAt !== undefined ? "in-progress" : "needs-you";
-    case "working":
-      return "in-progress";
-    case "queued":
-      return "queued";
-    case "done":
-      return "done";
-  }
+export function statusGroupOf(
+  status: Pick<ProjectStatus, "state" | "decision" | "kind">,
+): StatusGroup {
+  const kind = statusKindOf(status);
+  if (kind === "decide") return status.decision?.answeredAt ? "in-progress" : "needs-you";
+  return kind;
 }
 
 /**
@@ -70,15 +56,16 @@ export function statusGroupOf(status: Pick<ProjectStatus, "state" | "decision">)
  * Stalled rows (by id) sit at the top of In progress, whatever they claim.
  */
 export function groupProjectStatuses<
-  T extends Pick<ProjectStatus, "id" | "state" | "decision" | "dismissedAt">,
+  T extends Pick<ProjectStatus, "id" | "state" | "kind" | "decision" | "dismissedAt">,
 >(
   statuses: ReadonlyArray<T>,
   stalledIds: ReadonlySet<string> = new Set(),
-  nowMs = Date.now(),
 ): ReadonlyArray<{ readonly group: StatusGroup; readonly statuses: ReadonlyArray<T> }> {
-  const sorted = sortProjectStatuses(visibleProjectStatuses(statuses, nowMs));
+  const sorted = sortProjectStatuses(visibleProjectStatuses(statuses));
   const groupOf = (status: T) =>
-    stalledIds.has(status.id) ? "in-progress" : statusGroupOf(status);
+    stalledIds.has(status.id) && status.kind === undefined && status.state === "queued"
+      ? "in-progress"
+      : statusGroupOf(status);
   return STATUS_GROUP_ORDER.flatMap((group) => {
     const members = sorted.filter((status) => groupOf(status) === group);
     const ordered =
@@ -134,10 +121,7 @@ export function formatStatusAge(updatedAt: string, nowMs: number): string {
   return label === "" || label === "just now" ? "just now" : `${label} ago`;
 }
 
-export function isStatusStale(updatedAt: string, nowMs: number): boolean {
-  const at = Date.parse(updatedAt);
-  return Number.isFinite(at) && nowMs - at >= PROJECT_STATUS_STALE_MS;
-}
+export { isStatusStale } from "@t3tools/contracts";
 
 function startOfDay(date: Date): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
@@ -298,7 +282,7 @@ export function isRecommendationPending(input: {
 export type StatusReplyPlacement = "question" | "answered" | "header";
 
 export function statusReplyPlacement(
-  status: Pick<ProjectStatus, "state" | "decision">,
+  status: Pick<ProjectStatus, "state" | "decision" | "kind">,
   group: StatusGroup = statusGroupOf(status),
 ): StatusReplyPlacement {
   const decision = status.decision;

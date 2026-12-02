@@ -1148,6 +1148,12 @@ export function createServerEnvironmentAtoms<R, E>(
     }),
     // Shared by every Needs you consumer, including the sidebar badge.
     assistantNeedsYou,
+    assistantStatusAction: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:assistant-status-action",
+      tag: WS_METHODS.serverAssistantStatusAction,
+      onSuccess: ({ environmentId }, registry) =>
+        Effect.sync(() => registry.refresh(assistantNeedsYou({ environmentId, input: {} }))),
+    }),
     assistantNeedsYouReply: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:assistant-needs-you-reply",
       tag: WS_METHODS.serverAssistantNeedsYouReply,

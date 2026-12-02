@@ -41,6 +41,7 @@ export const ReachOp = Schema.Literals([
   "results",
   "status.list",
   "status.reply",
+  "status.action",
   "status.set",
   "thread.find",
   "thread.send",
@@ -203,6 +204,7 @@ export const OverviewProject = Schema.Struct({
   title: Schema.String,
   coordinatorThreadId: Schema.String,
   coordinatorPhase: Schema.String,
+  statuses: Schema.optional(Schema.Array(ProjectStatus)),
   needsYou: Schema.Array(
     Schema.Struct({
       status: Schema.optional(ProjectStatus),
@@ -264,6 +266,7 @@ export const REACH_VERIFIED_OPS: ReadonlySet<string> = new Set([
   "ask",
   "status.set",
   "status.reply",
+  "status.action",
   "thread.send",
   "assistant.note",
   "task.deliver",

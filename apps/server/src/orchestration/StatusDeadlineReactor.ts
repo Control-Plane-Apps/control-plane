@@ -35,6 +35,9 @@ import {
   type StatusAgentShell,
   type StatusStall,
   statusReminderMessageId,
+  statusKindSince,
+  statusKindOf,
+  isStatusBoardVisible,
   statusReplyText,
   statusStallMessageId,
   statusStallMinutesOf,
@@ -109,6 +112,7 @@ export function dueDeadlines(
     // An archived Project waits; unarchiving it brings the reminder back.
     if (project.deletedAt !== null || assistant == null || assistant.archivedAt != null) continue;
     for (const status of assistant.statuses ?? []) {
+      if (!isStatusBoardVisible(status)) continue;
       const at = dueAt(status);
       if (at === null || !Number.isFinite(at)) continue;
       if (at <= nowMs) {
@@ -132,6 +136,7 @@ function handledDeadlines(rows: Parameters<typeof dueDeadlines>[0]) {
     const assistant = project.assistant;
     if (project.deletedAt !== null || assistant == null || assistant.archivedAt != null) return [];
     return (assistant.statuses ?? []).flatMap((status) => {
+      if (!isStatusBoardVisible(status)) return [];
       const handled = status.decision?.deadlineHandled;
       return handled === undefined
         ? []
@@ -162,7 +167,7 @@ export function statusDeadlineText(
       [
         `Go with your recommendation: ${decision.recommendation}`,
         "",
-        `(Sent at the deadline because the user opted in to this recommendation for "${decision.question}". It covers this recommendation only, within your normal permissions: anything that needs the user's approval still needs it. Act on it, then clear the question with cp_status_set.)`,
+        `(Sent at the deadline because the user opted in to this recommendation for "${decision.question}". It covers this recommendation only, within your normal permissions: anything that needs the user's approval still needs it. Act on it, then update the workstream with cp_status_set and its current kind.)`,
       ].join("\n"),
       { statusId: status.id, openedAt: decision.openedAt },
     );
@@ -193,7 +198,8 @@ function stallCandidates(rows: Parameters<typeof dueDeadlines>[0]) {
     return (assistant.statuses ?? [])
       .filter(
         (status) =>
-          status.dismissedAt === undefined &&
+          status.kind !== "waiting" &&
+          isStatusBoardVisible(status) &&
           (status.state === "working" ||
             (status.state === "queued" && (status.agents?.length ?? 0) > 0)),
       )
@@ -248,7 +254,7 @@ export function statusStallText(status: ProjectStatus, stall: StatusStall): stri
   return [
     `Status check: ${ref} ${what} The user sees it marked Stalled.`,
     "",
-    "Update the row with cp_status_set now: mark it done, queued or needs-you, link the agent that is on it, or start one. Keep a row working only while an agent is actually working on it.",
+    "Update the row with cp_status_set now: set kind to done, queued or waiting (with waitingOn), or link the agent that is on it. Keep a row working only while an agent is actually working on it.",
     "",
     "This is the only reminder for this stall. Any update to the row clears it.",
   ].join("\n");
@@ -479,11 +485,11 @@ export const make = Effect.gen(function* () {
     );
     const aged = dueDeadlines(rows, nowMs, statusDecisionNudgeAt);
     for (const entry of aged.due) {
-      const decision = entry.status.decision;
-      if (!decision) continue;
+      const version = statusKindSince(entry.status);
+      const kind = statusKindOf(entry.status);
       const id =
-        statusReminderMessageId(entry.receiptProjectId, entry.status.id, decision.openedAt) +
-        ":age";
+        statusReminderMessageId(entry.receiptProjectId, entry.status.id, version) +
+        (kind === "your-move" ? ":action:age" : ":age");
       if (nudged.has(id)) continue;
       const sendIfStillOpen = Effect.gen(function* () {
         const current = Option.getOrUndefined(
@@ -491,14 +497,17 @@ export const make = Effect.gen(function* () {
         )?.assistant?.statuses?.find((row) => row.id === entry.status.id);
         if (
           !current ||
-          current.decision?.openedAt !== decision.openedAt ||
+          statusKindOf(current) !== kind ||
+          statusKindSince(current) !== version ||
           statusDecisionNudgeAt(current) === null
         )
           return;
         yield* sendNudge(
           entry,
           id,
-          `Status check: "${current.title}" has been waiting for a decision for three days. Review the question and update or remove the row if the work is complete. If the decision is still open, keep waiting for the user's answer.`,
+          kind === "your-move"
+            ? `Status check: "${current.title}" has been waiting for the user to act for three days. Check whether the action is still needed and update the row.`
+            : `Status check: "${current.title}" has been waiting for a decision for three days. Review the question and update or remove the row if the work is complete. If the decision is still open, keep waiting for the user's answer.`,
           createdAt,
         );
       });

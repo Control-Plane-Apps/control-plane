@@ -9,8 +9,10 @@ import {
   isAgentPushMessageId,
   isGlobalAssistant,
   isStatusNeedingUser,
+  isStatusBoardVisible,
   type AssistantNeedsYouEntry,
   type AssistantNeedsYouMachine,
+  type AssistantStatusBoard,
   type EnvironmentId,
   type OrchestrationMessage,
   type OrchestrationProjectShell,
@@ -91,6 +93,77 @@ export function assistantNeedsYouKey(item: AssistantNeedsYouEntry): string {
   return JSON.stringify([item.environmentId, item.projectId, item.status.id]);
 }
 
+type ShellSources = {
+  readonly aggregateMachines?: ReadonlyArray<AssistantNeedsYouMachine>;
+  readonly clientSnapshotSequences?: ReadonlyMap<EnvironmentId, number>;
+  readonly liveEnvironmentIds: ReadonlySet<EnvironmentId>;
+};
+function preferredShells(input: ShellSources) {
+  const clientEnvironmentIds = new Set(input.liveEnvironmentIds);
+  for (const machine of input.aggregateMachines ?? []) {
+    const clientSequence = input.clientSnapshotSequences?.get(machine.environmentId);
+    // A newer cached snapshot carries removals too. Never infer freshness from the age of a surviving question.
+    if (
+      machine.state !== "online" &&
+      machine.snapshotSequence !== undefined &&
+      clientSequence !== undefined &&
+      clientSequence > machine.snapshotSequence
+    ) {
+      clientEnvironmentIds.add(machine.environmentId);
+    }
+  }
+  return clientEnvironmentIds;
+}
+
+export function mergeAssistantStatusBoards(
+  input: Parameters<typeof mergeAssistantNeedsYou>[0] & {
+    readonly aggregateBoards?: ReadonlyArray<AssistantStatusBoard> | null;
+  },
+): AssistantStatusBoard[] {
+  const key = (environmentId: string, projectId: string) =>
+    JSON.stringify([environmentId, projectId]);
+  const boards = new Map<string, AssistantStatusBoard>();
+  const inReach = (id: string) => input.reach === null || input.reach.includes(id);
+  const preferred = preferredShells(input);
+  for (const board of input.aggregateBoards ?? []) {
+    if (!preferred.has(board.environmentId) && inReach(board.projectId))
+      boards.set(key(board.environmentId, board.projectId), {
+        ...board,
+        statuses: board.statuses.filter(isStatusBoardVisible),
+      });
+  }
+  // Preserve questions from an older home server which only returns items.
+  if (!input.aggregateBoards) {
+    for (const item of input.aggregateItems ?? []) {
+      if (preferred.has(item.environmentId) || !inReach(item.projectId)) continue;
+      const id = key(item.environmentId, item.projectId);
+      const { status, ...source } = item;
+      const board = boards.get(id);
+      boards.set(id, { ...source, statuses: [...(board?.statuses ?? []), status] });
+    }
+  }
+  for (const project of input.projects) {
+    if (!isLiveProject(project) || !inReach(project.id)) continue;
+    const id = key(project.environmentId, project.id);
+    if (
+      !preferred.has(project.environmentId) &&
+      (input.aggregateBoards != null || input.aggregateItems !== null)
+    )
+      continue;
+    if (!preferred.has(project.environmentId) && boards.has(id)) continue;
+    boards.set(id, {
+      environmentId: project.environmentId,
+      machineLabel: input.machineLabels?.get(project.environmentId) ?? project.environmentId,
+      projectId: project.id,
+      projectTitle: project.title,
+      coordinatorThreadId: project.assistant!.coordinatorThreadId,
+      statuses: (project.assistant!.statuses ?? []).filter(isStatusBoardVisible),
+      stale: !input.liveEnvironmentIds.has(project.environmentId),
+    });
+  }
+  return [...boards.values()];
+}
+
 /**
  * Live client shells replace the aggregate for their entire environment, so
  * answered or removed questions disappear immediately. Other environments
@@ -109,19 +182,7 @@ export function mergeAssistantNeedsYou(input: {
   readonly machineLabels?: ReadonlyMap<EnvironmentId, string>;
 }): AssistantNeedsYouEntry[] {
   const items = new Map<string, AssistantNeedsYouEntry>();
-  const clientEnvironmentIds = new Set(input.liveEnvironmentIds);
-  for (const machine of input.aggregateMachines ?? []) {
-    const clientSequence = input.clientSnapshotSequences?.get(machine.environmentId);
-    // A newer cached snapshot carries removals too. Never infer freshness from the age of a surviving question.
-    if (
-      machine.state !== "online" &&
-      machine.snapshotSequence !== undefined &&
-      clientSequence !== undefined &&
-      clientSequence > machine.snapshotSequence
-    ) {
-      clientEnvironmentIds.add(machine.environmentId);
-    }
-  }
+  const clientEnvironmentIds = preferredShells(input);
   for (const item of input.aggregateItems ?? []) {
     if (clientEnvironmentIds.has(item.environmentId)) continue;
     if (input.reach !== null && !input.reach.includes(item.projectId)) continue;

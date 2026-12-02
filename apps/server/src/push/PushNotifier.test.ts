@@ -260,6 +260,9 @@ describe("what gets sent", () => {
     expect(questionToSend({ ...base, state: "needs-you", decision }, undefined)).toEqual(decision);
     expect(questionToSend({ ...base, state: "needs-you", decision }, NOW)).toBeNull();
     expect(
+      questionToSend({ ...base, state: "needs-you", decision, scheduleId: "daily" }, undefined),
+    ).toBeNull();
+    expect(
       questionToSend({ ...base, state: "needs-you", decision }, "2026-11-12T00:00:00.000Z"),
     ).toEqual(decision);
     expect(

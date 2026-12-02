@@ -2,6 +2,8 @@ import {
   AssistantNeedsYouError,
   AssistantNeedsYouResult,
   AssistantNeedsYouReplyInput,
+  AssistantStatusActionInput,
+  AssistantStatusActionResult,
   AssistantNeedsYouReplyResult,
 } from "./assistantNeedsYou.ts";
 import * as Schema from "effect/Schema";
@@ -433,6 +435,7 @@ export const WS_METHODS = {
   serverAssistantEnsure: "server.assistantEnsure",
   serverAssistantHome: "server.assistantHome",
   serverAssistantNeedsYou: "server.assistantNeedsYou",
+  serverAssistantStatusAction: "server.assistantStatusAction",
   serverAssistantNeedsYouReply: "server.assistantNeedsYouReply",
   serverReportClientActivity: "server.reportClientActivity",
   serverReportHostPowerState: "server.reportHostPowerState",
@@ -744,6 +747,11 @@ export type AssistantEnsureResult = typeof AssistantEnsureResult.Type;
 const WsServerAssistantNeedsYouRpc = Rpc.make(WS_METHODS.serverAssistantNeedsYou, {
   payload: Schema.Struct({}),
   success: AssistantNeedsYouResult,
+  error: Schema.Union([EnvironmentAuthorizationError, AssistantNeedsYouError]),
+});
+const WsServerAssistantStatusActionRpc = Rpc.make(WS_METHODS.serverAssistantStatusAction, {
+  payload: AssistantStatusActionInput,
+  success: AssistantStatusActionResult,
   error: Schema.Union([EnvironmentAuthorizationError, AssistantNeedsYouError]),
 });
 const WsServerAssistantNeedsYouReplyRpc = Rpc.make(WS_METHODS.serverAssistantNeedsYouReply, {
@@ -1571,6 +1579,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerAssistantHomeRpc,
   WsServerAssistantNeedsYouRpc,
   WsServerAssistantNeedsYouReplyRpc,
+  WsServerAssistantStatusActionRpc,
   WsServerReportClientActivityRpc,
   WsServerReportHostPowerStateRpc,
   WsServerGetBackgroundPolicyRpc,

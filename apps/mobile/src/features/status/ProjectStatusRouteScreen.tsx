@@ -1,3 +1,7 @@
+import { ScrollView } from "react-native";
+import { LinkedBoard } from "../assistant/AssistantBoardSections";
+import { useMobileStatusOverview } from "../assistant/useMobileNeedsYou";
+import { useNeedsYouActions } from "../assistant/useNeedsYouActions";
 import { projectSourceLabel } from "@t3tools/contracts";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
@@ -31,6 +35,7 @@ import { ProjectStatusRefreshButton } from "./StatusRefreshButton";
 type ProjectStatusRouteParams = {
   readonly environmentId: string;
   readonly projectId: string;
+  readonly homeId?: string;
 };
 
 /** Opens a Status reply in the coordinator composer, preserving existing draft text. */
@@ -59,6 +64,15 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
     ),
   );
 
+  const overview = useMobileStatusOverview(
+    route.params.homeId ? EnvironmentId.make(route.params.homeId) : null,
+  );
+  const linked = overview.boards.find(
+    (board) =>
+      board.environmentId === route.params.environmentId &&
+      board.projectId === route.params.projectId,
+  );
+  const actions = useNeedsYouActions();
   const returnToThread = useCallback(
     (threadId: ThreadId) => {
       if (project === null) return;
@@ -99,7 +113,18 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
 
   return (
     <Animated.View className="flex-1 bg-screen" style={[{ paddingTop: insets.top }, followFinger]}>
-      {project === null ? null : (
+      {linked && (project === null || !overview.directIds?.has(linked.environmentId)) ? (
+        <ScrollView>
+          <Pressable
+            accessibilityRole="button"
+            onPress={close}
+            className="min-h-11 justify-center px-4"
+          >
+            <Text>Close Status</Text>
+          </Pressable>
+          <LinkedBoard board={linked} actions={actions} overview={overview} />
+        </ScrollView>
+      ) : project === null ? null : (
         <>
           <GestureDetector gesture={swipeToClose}>
             <View className="h-[52px] flex-row items-center gap-2.5 px-3.5">

@@ -8,7 +8,9 @@ import { ProjectStatusUpdatedPayload } from "./orchestration.ts";
 import {
   answeredLabel,
   ProjectStatus,
-  isStatusAutoHidden,
+  ProjectStatusKind,
+  statusStateForKind,
+  isStatusBoardVisible,
   composerReplyLabel,
   statusReplyDisplayTitle,
   countStatusesNeedingUser,
@@ -301,7 +303,7 @@ describe("status refresh", () => {
   it("asks the coordinator to check its agents and prune finished rows", () => {
     expect(STATUS_REFRESH_PROMPT).toContain("cp_agent_list");
     expect(STATUS_REFRESH_PROMPT).toContain("cp_agent_read");
-    expect(STATUS_REFRESH_PROMPT).toContain("remove finished rows");
+    expect(STATUS_REFRESH_PROMPT).toContain("mark finished rows done");
     expect(STATUS_REFRESH_PROMPT).not.toContain("\u2014");
   });
 
@@ -392,17 +394,29 @@ describe("status wire compatibility", () => {
     expect(decodeUpdated(payload)).toEqual(payload);
     expect(decodeLegacy(payload)).toEqual({ ...payload, status: oldRow });
   });
-  it("ages legacy done rows from updatedAt; explicit completion survives later edits", () => {
+  it("decodes all six kinds through the frozen legacy row and event schemas", () => {
+    for (const kind of ProjectStatusKind.literals) {
+      const state = statusStateForKind(kind);
+      const decision = { question: "Ship?", recommendation: "Ship", openedAt: oldRow.updatedAt };
+      const previous = { ...oldRow, state, ...(kind === "decide" ? { decision } : {}) };
+      const status = {
+        ...previous,
+        kind,
+        kindSince: oldRow.updatedAt,
+        ...(kind === "your-move" ? { action: "Call Anna", url: "https://example.com" } : {}),
+        ...(kind === "waiting" ? { waitingOn: "Anna" } : {}),
+      };
+      const payload = { projectId: "p", statusId: "pdf", status };
+      expect(decodeUpdated(payload)).toEqual(payload);
+      expect(decodeLegacy(payload)).toEqual({ ...payload, status: previous });
+    }
+  });
+  it("hides finished work immediately, including pinned and legacy records", () => {
     const decoded = decodeStatus(oldRow);
-    const cutoff = Date.parse(decoded.updatedAt) + 86400000;
-    expect(isStatusAutoHidden(decoded, cutoff - 1)).toBe(false);
-    expect(isStatusAutoHidden(decoded, cutoff)).toBe(true);
-    expect(
-      isStatusAutoHidden(
-        { ...decoded, doneAt: decoded.updatedAt, updatedAt: "2026-11-17T12:00:00.000Z" },
-        cutoff,
-      ),
-    ).toBe(true);
-    expect(isStatusAutoHidden({ ...decoded, pinned: true }, cutoff)).toBe(false);
+    expect(isStatusBoardVisible(decoded)).toBe(false);
+    const pinned = { ...decoded, pinned: true };
+    expect(isStatusBoardVisible(pinned)).toBe(false);
+    expect(isStatusBoardVisible({ ...decoded, state: "working" })).toBe(true);
+    expect(isStatusBoardVisible({ ...decoded, state: "working", scheduleId: "daily" })).toBe(false);
   });
 });

@@ -13,6 +13,7 @@ import type { AndroidHeaderAction } from "../../components/AndroidScreenHeader";
 import { useEnvironmentServerConfig, useProjects } from "../../state/entities";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
+import { AssistantBoardSections } from "./AssistantBoardSections";
 import { AssistantAskCards, AssistantOverview } from "./AssistantScreenParts";
 import {
   anchorAskCards,
@@ -20,7 +21,7 @@ import {
   latestAssistantBrief,
   withoutAnsweredMessages,
 } from "./assistantScreen.logic";
-import { useMobileNeedsYou } from "./useMobileNeedsYou";
+import { useMobileStatusOverview } from "./useMobileNeedsYou";
 import { useNeedsYouActions } from "./useNeedsYouActions";
 
 // Fork-owned. Turns the thread screen into the iPhone Assistant when the open
@@ -72,7 +73,8 @@ export function useAssistantScreen<
     () => new Map(environmentProjects.map((candidate) => [candidate.id as string, candidate])),
     [environmentProjects],
   );
-  const needsYou = useMobileNeedsYou(active ? environmentId : null);
+  const overview = useMobileStatusOverview(active ? environmentId : null);
+  const inputCount = overview.decisions.length + overview.moves.length;
   const workingOn = useMemo(() => (active ? assistantWorkingOn(project) : []), [active, project]);
   const brief = useMemo(
     () => (active && detail !== null ? latestAssistantBrief(detail.messages, project.id) : null),
@@ -133,18 +135,16 @@ export function useAssistantScreen<
 
   const header = useMemo(() => {
     const iosRightItems: NativeStackHeaderItem[] = [
-      ...(needsYou.length > 0
-        ? [
-            withNativeGlassHeaderItem({
-              type: "button",
-              label: "",
-              accessibilityLabel: `Needs you, ${needsYou.length} questions`,
-              icon: { type: "sfSymbol" as const, name: "tray" as const },
-              identifier: "assistant-needs-you",
-              onPress: seeAllNeedsYou,
-            }),
-          ]
-        : []),
+      ...[
+        withNativeGlassHeaderItem({
+          type: "button",
+          label: "",
+          accessibilityLabel: `Overview, ${inputCount} need you`,
+          icon: { type: "sfSymbol" as const, name: "tray" as const },
+          identifier: "assistant-needs-you",
+          onPress: seeAllNeedsYou,
+        }),
+      ],
       ...(canSchedule
         ? [
             withNativeGlassHeaderItem({
@@ -167,38 +167,32 @@ export function useAssistantScreen<
       }),
     ];
     const androidActions: AndroidHeaderAction[] = [
-      ...(needsYou.length > 0
-        ? [
-            {
-              accessibilityLabel: "Needs you",
-              icon: "bell.badge" as const,
-              onPress: seeAllNeedsYou,
-            },
-          ]
-        : []),
+      ...[
+        {
+          accessibilityLabel: "Overview",
+          icon: "bell.badge" as const,
+          onPress: seeAllNeedsYou,
+        },
+      ],
       ...(canSchedule
         ? [{ accessibilityLabel: "Schedules", icon: "clock" as const, onPress: openSchedules }]
         : []),
       { accessibilityLabel: "Assistant settings", icon: "gearshape", onPress: openSettings },
     ];
     return { iosRightItems, androidActions };
-  }, [canSchedule, needsYou.length, openSchedules, openSettings, seeAllNeedsYou]);
+  }, [canSchedule, inputCount, openSchedules, openSettings, seeAllNeedsYou]);
 
   const hasConversation = feed.some(
     (entry) => entry.type === "message" && entry.message?.role === "assistant",
   );
   const listHeader = useMemo(
     () =>
-      hasConversation && workingOn.length === 0 ? null : (
-        <AssistantOverview
-          brief={hasConversation ? null : brief}
-          needsYou={hasConversation ? [] : needsYou}
-          workingOn={workingOn}
-          actions={actions}
-          onSeeAllNeedsYou={seeAllNeedsYou}
-        />
+      !active || environmentId === null ? null : (
+        <AssistantOverview brief={hasConversation ? null : brief} workingOn={workingOn}>
+          <AssistantBoardSections overview={overview} homeId={environmentId} actions={actions} />
+        </AssistantOverview>
       ),
-    [actions, brief, hasConversation, needsYou, seeAllNeedsYou, workingOn],
+    [actions, active, environmentId, brief, hasConversation, overview, workingOn],
   );
   if (!active) return null;
   return {

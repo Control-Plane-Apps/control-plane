@@ -1,7 +1,9 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
-  projectSourceLabel,
+  type AssistantStatusBoard as StatusBoard,
+  type AssistantNeedsYouEntry,
+  statusKindSince,
   countStatusesNeedingUser,
   type ProjectStatus,
   STATUS_REFRESH_PROMPT,
@@ -13,10 +15,14 @@ import { useCallback, useMemo, useState } from "react";
 
 import { useServerConfigs, useThreadShell } from "~/state/entities";
 import { buildThreadRouteParams } from "../../threadRoutes";
-import { ProjectFavicon } from "../ProjectFavicon";
-import { ProjectStatusPanelContent } from "../status/ProjectStatusPanel";
+import { YourMoveActions } from "../status/YourMoveActions";
+import { AssistantRemoteNeedsYouRow } from "./AssistantRemoteNeedsYouRow";
+import type { AssistantNeedsYouState } from "./useAssistantNeedsYou";
+import { ProjectStatusPanelContent, useMinuteNow } from "../status/ProjectStatusPanel";
 import {
-  DECLINE_RECOMMENDATION,
+  groupProjectStatuses,
+  STATUS_GROUP_LABEL,
+  formatStatusAgeShort,
   recommendationButtonLabel,
   recommendationKey,
 } from "../status/projectStatus.logic";
@@ -34,30 +40,38 @@ import { useSendStatusDecision, useSendToThread } from "./useAssistant";
 // the Project with the most waiting on the user. Every action goes to that
 // Project's coordinator, the same way Overview's Needs you rows do.
 
-const projectKey = (project: EnvironmentProject) => `${project.environmentId}:${project.id}`;
+const boardKey = (board: StatusBoard) => `${board.environmentId}:${board.projectId}`;
 
 export function AssistantStatusBoard(props: {
-  /** Projects in the Assistant's reach, excluding the Assistant itself. */
   readonly projects: ReadonlyArray<EnvironmentProject>;
+  readonly state: AssistantNeedsYouState;
+  readonly onRemoteReply: (entry: AssistantNeedsYouEntry) => void;
 }) {
   const storedKey = useAssistantOverviewStore((state) => state.statusProjectKey);
   const setStoredKey = useAssistantOverviewStore((state) => state.setStatusProjectKey);
   const options = useMemo(
     () =>
-      props.projects
-        .map((project) => ({
-          project,
-          waiting: countStatusesNeedingUser(project.assistant?.statuses),
+      props.state.boards
+        .map((board) => ({
+          board,
+          key: boardKey(board),
+          waiting: countStatusesNeedingUser(board.statuses),
         }))
         .toSorted(
-          (a, b) => b.waiting - a.waiting || a.project.title.localeCompare(b.project.title),
+          (a, b) =>
+            b.waiting - a.waiting || a.board.projectTitle.localeCompare(b.board.projectTitle),
         ),
-    [props.projects],
+    [props.state.boards],
   );
   const selected =
-    options.find((option) => projectKey(option.project) === storedKey)?.project ??
-    options[0]?.project ??
-    null;
+    options.find((option) => option.key === storedKey)?.board ?? options[0]?.board ?? null;
+  const local =
+    selected && props.state.liveEnvironmentIds.has(selected.environmentId)
+      ? props.projects.find(
+          (project) =>
+            project.id === selected.projectId && project.environmentId === selected.environmentId,
+        )
+      : undefined;
 
   if (selected === null) {
     return (
@@ -74,12 +88,9 @@ export function AssistantStatusBoard(props: {
     >
       <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
         <Select
-          value={projectKey(selected)}
+          value={boardKey(selected)}
           items={Object.fromEntries(
-            options.map((option) => [
-              projectKey(option.project),
-              projectSourceLabel(option.project),
-            ]),
+            options.map((option) => [option.key, option.board.projectTitle]),
           )}
           onValueChange={(value) => {
             if (value) setStoredKey(value);
@@ -90,10 +101,9 @@ export function AssistantStatusBoard(props: {
           </SelectTrigger>
           <SelectPopup>
             {options.map((option) => (
-              <SelectItem key={projectKey(option.project)} value={projectKey(option.project)}>
+              <SelectItem key={option.key} value={option.key}>
                 <span className="flex items-center gap-1.5">
-                  <ProjectFavicon project={option.project} className="size-3.5 shrink-0" />
-                  {projectSourceLabel(option.project)}
+                  {option.board.projectTitle}
                   {option.waiting > 0 ? (
                     <span className="text-xs text-(--you-text) tabular-nums">{option.waiting}</span>
                   ) : null}
@@ -103,12 +113,98 @@ export function AssistantStatusBoard(props: {
           </SelectPopup>
         </Select>
         <div className="ms-auto -me-1.5">
-          <CoordinatorRefresh key={projectKey(selected)} project={selected} />
+          {local ? <CoordinatorRefresh key={boardKey(selected)} project={local} /> : null}
         </div>
       </div>
       <div className="min-h-0 flex-1">
-        <CoordinatorBoard key={projectKey(selected)} project={selected} />
+        {local ? (
+          <CoordinatorBoard key={boardKey(selected)} project={local} />
+        ) : (
+          <RemoteBoard
+            board={selected}
+            onReply={props.onRemoteReply}
+            refresh={props.state.refresh}
+          />
+        )}
       </div>
+    </div>
+  );
+}
+
+function RemoteBoard({
+  board,
+  onReply,
+  refresh,
+}: {
+  board: StatusBoard;
+  onReply: (entry: AssistantNeedsYouEntry) => void;
+  refresh: () => void;
+}) {
+  const now = useMinuteNow();
+  const groups = groupProjectStatuses(board.statuses);
+  return (
+    <div className="h-full space-y-3 overflow-y-auto p-3">
+      <p className="text-xs text-muted-foreground">
+        {board.machineLabel}
+        {board.stale ? " · Last known board" : ""}
+      </p>
+      {groups.map(({ group, statuses }) => (
+        <section key={group}>
+          <h3 className="mb-1.5 text-xs font-semibold">
+            {STATUS_GROUP_LABEL[group]}{" "}
+            <span className="text-muted-foreground">{statuses.length}</span>
+          </h3>
+          <ul className="divide-y rounded-lg border border-border">
+            {statuses.map((status) => {
+              if (group === "decide" && status.decision) {
+                const entry = { ...board, status: { ...status, decision: status.decision } };
+                return (
+                  <AssistantRemoteNeedsYouRow
+                    key={status.id}
+                    item={entry}
+                    first
+                    now={now}
+                    onReply={() => onReply(entry)}
+                  />
+                );
+              }
+              return (
+                <li key={status.id} className="space-y-1.5 p-2.5">
+                  <p className="text-sm font-medium">{status.title}</p>
+                  <p
+                    className={
+                      group === "waiting"
+                        ? "text-xs text-warning-foreground"
+                        : "text-xs text-muted-foreground"
+                    }
+                  >
+                    {group === "waiting"
+                      ? `${status.waitingOn ?? status.summary} · ${formatStatusAgeShort(statusKindSince(status), now)}`
+                      : (status.action ?? status.summary)}
+                  </p>
+                  {group === "your-move" ? (
+                    <YourMoveActions
+                      environmentId={board.environmentId}
+                      projectId={board.projectId}
+                      coordinatorThreadId={board.coordinatorThreadId}
+                      status={status}
+                      stale={board.stale}
+                      onChanged={refresh}
+                    />
+                  ) : null}
+                  {status.detail ? (
+                    <details className="text-xs text-muted-foreground">
+                      <summary>Details</summary>
+                      {status.detail}
+                    </details>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ))}
+      {!groups.length ? <p className="text-sm text-muted-foreground">Nothing open.</p> : null}
     </div>
   );
 }
@@ -205,7 +301,6 @@ function CoordinatorBoard({ project }: { project: EnvironmentProject }) {
       onGoWithRecommendation={(status) => {
         if (status.decision) void answer(status, recommendationButtonLabel(status.decision));
       }}
-      onDecline={(status) => void answer(status, DECLINE_RECOMMENDATION)}
       sentRecommendations={sent}
     />
   );

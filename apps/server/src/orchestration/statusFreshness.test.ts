@@ -111,12 +111,13 @@ describe("statusStaleReason", () => {
     }
   });
 
-  it("flags only visible overdue done work and visible overflow", () => {
+  it("excludes every done and schedule-linked row and flags visible overflow", () => {
     const done = row({ state: "done", pinned: true });
     expect(statusStaleReason(done, [], start + day - 1, false)).toBeUndefined();
-    expect(statusStaleReason(done, [], start + day, false)).toBe(
-      "Done and still visible after 24h",
-    );
+    expect(statusStaleReason(done, [], start + day, true)).toBeUndefined();
+    expect(
+      statusStaleReason(row({ scheduleId: "daily" }), [], start + 5 * day, true),
+    ).toBeUndefined();
     expect(statusStaleReason({ ...done, pinned: false }, [], start + day, true)).toBeUndefined();
     expect(
       statusStaleReason({ ...done, dismissedAt: updatedAt }, [], start + day, true),

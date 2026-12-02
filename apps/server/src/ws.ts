@@ -2758,6 +2758,12 @@ const makeWsRpcLayer = (
           observeRpcEffect(WS_METHODS.serverAssistantNeedsYou, assistantNeedsYou.read, {
             "rpc.aggregate": "server",
           }),
+        [WS_METHODS.serverAssistantStatusAction]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverAssistantStatusAction,
+            assistantNeedsYou.action(input),
+            { "rpc.aggregate": "server" },
+          ),
         [WS_METHODS.serverAssistantNeedsYouReply]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverAssistantNeedsYouReply,

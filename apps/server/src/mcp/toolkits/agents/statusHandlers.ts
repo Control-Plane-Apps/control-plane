@@ -19,7 +19,9 @@ import {
   MessageId,
   countStatusesNeedingUser,
   isStatusAgentLive,
-  isStatusAutoHidden,
+  isStatusBoardVisible,
+  withStatusKind,
+  statusStateForKind,
   type OrchestrationAgentMessageSource,
   ProjectId,
   type ProjectStatus,
@@ -117,10 +119,11 @@ export function statusWriteWarning(
   stallMinutes: number,
 ): string | undefined {
   if (status === null || stallMinutes <= 0 || status.dismissedAt !== undefined) return undefined;
+  if (!isStatusBoardVisible(status) || status.kind === "waiting") return undefined;
   const linked = (status.agents?.length ?? 0) > 0;
   if (linked && (status.state === "working" || status.state === "queued")) {
     if (agents.some(isStatusAgentLive)) return undefined;
-    return `This row says ${status.state}, but none of its agents is running. If nobody is on it now, set it to queued, done or needs-you, or link the agent that is. Left as is, the user sees it as Stalled after ${stallMinutes} minutes.`;
+    return `This row says ${status.state}, but none of its agents is running. If nobody is on it now, set kind to queued, done or waiting (with waitingOn), or link the agent that is. Left as is, the user sees it as Stalled after ${stallMinutes} minutes.`;
   }
   if (!linked && status.state === "working") {
     return `This row says working with no agent linked. Link the agent doing it (agents), or the user sees it as Stalled once it goes ${stallMinutes} minutes without an update.`;
@@ -130,6 +133,8 @@ export function statusWriteWarning(
 
 /** Tool input to the command's change. Flat on the wire because OpenCode stringifies nested unions. */
 export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | string {
+  if (!input.kind)
+    return "A Status write requires kind: decide, your-move, in-progress, waiting, queued or done.";
   if (input.remove === true) return { kind: "remove", id: input.id };
   const deadline =
     input.deadline === undefined
@@ -144,7 +149,12 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
     kind: "upsert",
     id: input.id,
     ...(input.title !== undefined ? { title: input.title } : {}),
-    ...(input.state !== undefined ? { state: input.state } : {}),
+    statusKind: input.kind,
+    ...(input.scheduleId !== undefined ? { scheduleId: input.scheduleId?.trim() || null } : {}),
+    state: statusStateForKind(input.kind),
+    ...(input.action !== undefined ? { action: input.action } : {}),
+    ...(input.url !== undefined ? { url: input.url } : {}),
+    ...(input.waitingOn !== undefined ? { waitingOn: input.waitingOn } : {}),
     ...(input.summary !== undefined ? { summary: input.summary } : {}),
     ...(input.detail !== undefined ? { detail: input.detail } : {}),
     ...(input.agents !== undefined ? { agents: input.agents.map((id) => ThreadId.make(id)) } : {}),
@@ -240,13 +250,19 @@ export const makeStatusCore = Effect.gen(function* () {
       Effect.map((row) => Option.getOrUndefined(row)?.assistant?.statuses ?? []),
     );
 
-  const inspectBoard = (statuses: ReadonlyArray<ProjectStatus>, nowMs: number) =>
+  const inspectBoard = (
+    statuses: ReadonlyArray<ProjectStatus>,
+    nowMs: number,
+    includeHidden = false,
+  ) =>
     Effect.gen(function* () {
       const minutes = yield* stallMinutes;
       let visibleCount = 0;
-      return yield* Effect.forEach(sortProjectStatuses(statuses), (status) =>
+      const scope = includeHidden ? statuses : statuses.filter(isStatusBoardVisible);
+      return yield* Effect.forEach(sortProjectStatuses(scope), (raw) =>
         Effect.gen(function* () {
-          const hidden = status.dismissedAt !== undefined || isStatusAutoHidden(status, nowMs);
+          const status = withStatusKind(raw);
+          const hidden = !isStatusBoardVisible(status);
           if (!hidden) visibleCount++;
           const agents = hidden ? [] : yield* agentShells(status);
           const stale = statusStaleReason(
@@ -255,8 +271,8 @@ export const makeStatusCore = Effect.gen(function* () {
             nowMs,
             visibleCount > STATUS_BOARD_SOFT_CAP,
           );
-          const stall = statusStallOf(status, agents, nowMs, minutes);
-          return { status, hidden, stale, stall, agents };
+          const stall = hidden ? null : statusStallOf(status, agents, nowMs, minutes);
+          return { status, stale, stall, agents };
         }),
       );
     });
@@ -267,9 +283,11 @@ export const makeStatusCore = Effect.gen(function* () {
   ) =>
     Effect.gen(function* () {
       const nowMs = Date.parse(DateTime.formatIso(yield* DateTime.now));
-      const rows = (yield* inspectBoard(yield* readStatuses(projectId), nowMs)).filter(
-        (row) => (input.includeHidden || !row.hidden) && (!input.stale || row.stale !== undefined),
-      );
+      const rows = (yield* inspectBoard(
+        yield* readStatuses(projectId),
+        nowMs,
+        input.includeHidden,
+      )).filter((row) => !input.stale || row.stale !== undefined);
       const stalled = rows.flatMap(({ status, stall }) =>
         stall ? [{ id: status.id, reason: stall.reason }] : [],
       );
@@ -305,14 +323,15 @@ export const makeStatusCore = Effect.gen(function* () {
       const statuses = yield* readStatuses(projectId);
       const rows = yield* inspectBoard(statuses, Date.parse(createdAt));
       const saved = rows.find((row) => row.status.id === input.id);
-      const visibleCount = rows.filter((row) => !row.hidden).length;
+      const visibleCount = rows.length;
+      const rawSaved = saved?.status ?? statuses.find((row) => row.id === input.id);
       const warning = saved && statusWriteWarning(saved.status, saved.agents, yield* stallMinutes);
       const stale = rows.flatMap(({ status, stale: reason }) =>
         reason === undefined ? [] : [{ id: status.id, title: status.title, reason }],
       );
       return {
         id: input.id,
-        status: saved?.status ?? null,
+        status: rawSaved ? withStatusKind(rawSaved) : null,
         needsYou: countStatusesNeedingUser(statuses),
         stale: stale.slice(0, 8),
         ...(visibleCount > STATUS_BOARD_SOFT_CAP

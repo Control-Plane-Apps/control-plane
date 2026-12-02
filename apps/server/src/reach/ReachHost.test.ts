@@ -384,7 +384,7 @@ describe("ReachHost", () => {
           {
             projectId: ACME,
             note: true,
-            input: { id: "payouts", title: "Payouts", state: "working", summary: "Running" },
+            input: { id: "payouts", title: "Payouts", kind: "in-progress", summary: "Running" },
           },
           Schema.Unknown,
         );

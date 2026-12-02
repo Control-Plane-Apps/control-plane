@@ -67,9 +67,10 @@ export function AssistantRemoteNeedsYouRow({
       data-testid="assistant-needs-you-row"
     >
       <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-        <MonitorIcon aria-hidden className="size-3.5 shrink-0" />
-        <span className="shrink-0">{item.projectTitle}</span>
-        <span aria-hidden>·</span>
+        <span className="inline-flex max-w-32 shrink-0 items-center gap-1 rounded bg-muted px-1.5 py-0.5">
+          <MonitorIcon aria-hidden className="size-3 shrink-0" />
+          <span className="truncate">{item.projectTitle}</span>
+        </span>
         <span className="truncate font-medium text-foreground">{status.title}</span>
         <DecisionAge openedAt={status.decision.openedAt} now={now} />
       </div>
@@ -84,7 +85,7 @@ export function AssistantRemoteNeedsYouRow({
           {sending ? "Sending…" : sent ? (queued ? "Answer queued" : "You answered") : answerLabel}
         </Button>
         <Button size="sm" variant="outline" disabled={disabled} onClick={onReply}>
-          Reply
+          Other
         </Button>
       </div>
       {error ? (

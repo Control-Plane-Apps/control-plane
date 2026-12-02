@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import { IsoDateTime, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { TaskId } from "./taskId.ts";
 import { ProjectStatusId } from "./projectStatus.ts";
 import { ReachMachineRef } from "./reach.ts";
 
@@ -16,10 +17,7 @@ export const TASK_INTENT_MAX = 280;
 /** Proposed tasks one coordinator may have waiting at once. */
 export const TASK_PROPOSALS_PER_PROJECT_MAX = 10;
 
-export const TaskId = TrimmedNonEmptyString.check(Schema.isMaxLength(64)).pipe(
-  Schema.brand("TaskId"),
-);
-export type TaskId = typeof TaskId.Type;
+export { TaskId } from "./taskId.ts";
 
 /** A calendar day in the user's own time zone, `YYYY-MM-DD`. */
 export const TaskLocalDate = Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/));

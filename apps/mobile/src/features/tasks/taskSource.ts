@@ -155,6 +155,7 @@ export interface CloudTaskActionDeps {
 }
 
 export interface NewTaskInput {
+  readonly taskId?: TaskId;
   readonly title: string;
   readonly notes?: string;
   readonly home: LocalTaskInput["home"];
@@ -243,7 +244,8 @@ export function makeCloudTaskActions(deps: CloudTaskActionDeps) {
     /** Whether the Mac-only actions (hand-offs, proposals, links) can run now. */
     macReachable: mac.connected,
     create: async (input: NewTaskInput): Promise<TaskId | null> => {
-      const taskId = deps.newId();
+      const taskId = input.taskId ?? deps.newId();
+      if (input.taskId && cloud.has(taskId)) return taskId;
       const ok = await guarded("Could not add the task", () =>
         cloud.create({
           id: taskId,

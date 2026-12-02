@@ -249,6 +249,7 @@ const assistantTest = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   withSeededEngine(Effect.andThen(seedAssistant, effect));
 
 const PAYOUTS = {
+  kind: "decide",
   id: "payouts",
   title: "Payouts",
   summary: "Connect onboarding and the payout webhook pass in sandbox.",
@@ -275,7 +276,12 @@ describe("status tool access", () => {
       Effect.gen(function* () {
         const tools = yield* statusTools;
         const error = yield* tools
-          .set(SALES, { id: "pipeline", title: "Pipeline", summary: "Mine now." })
+          .set(SALES, {
+            kind: "in-progress",
+            id: "pipeline",
+            title: "Pipeline",
+            summary: "Mine now.",
+          })
           .pipe(Effect.flip);
         expect(error._tag).toBe("StatusCoordinatorOnlyError");
         expect((yield* readMarker(PROJECT_ID)).statuses).toBeUndefined();
@@ -287,11 +293,16 @@ describe("status tool access", () => {
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
-        yield* tools.set(OTHER_COORDINATOR, { id: "launch", title: "Launch", summary: "Soon." });
+        yield* tools.set(OTHER_COORDINATOR, {
+          kind: "in-progress",
+          id: "launch",
+          title: "Launch",
+          summary: "Soon.",
+        });
         expect((yield* tools.list(COORDINATOR)).statuses).toEqual([]);
         // An agent of another Project is not a thread this board can list.
         const error = yield* tools
-          .set(OTHER_COORDINATOR, { id: "launch", agents: [PDF] })
+          .set(OTHER_COORDINATOR, { kind: "in-progress", id: "launch", agents: [PDF] })
           .pipe(Effect.flip);
         expect(error.message).toContain("is not a thread in this Project");
       }),
@@ -305,6 +316,7 @@ describe("cp_status_set", () => {
       Effect.gen(function* () {
         const tools = yield* statusTools;
         yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
           id: "pdf",
           title: "Report PDF export",
           summary: "Photo grids still break across pages.",
@@ -344,6 +356,7 @@ describe("cp_status_set", () => {
         expect(same.status?.updatedAt).not.toBe(NOW);
 
         const tweaked = yield* tools.set(COORDINATOR, {
+          kind: "decide",
           id: "payouts",
           recommendation: "Pilot with 3 inspectors",
           answer: "Pilot with 3",
@@ -360,6 +373,7 @@ describe("cp_status_set", () => {
         const tools = yield* statusTools;
         yield* tools.set(COORDINATOR, PAYOUTS);
         const cleared = yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
           id: "payouts",
           clearDecision: true,
           summary: "Flag going on for three pilots.",
@@ -367,6 +381,8 @@ describe("cp_status_set", () => {
         });
         expect(cleared.needsYou).toBe(0);
         expect(cleared.status).toEqual({
+          kind: "in-progress",
+          kindSince: "2026-10-28T12:00:00.001Z",
           id: "payouts",
           title: "Payouts",
           state: "working",
@@ -384,14 +400,30 @@ describe("cp_status_set", () => {
         yield* tools.set(COORDINATOR, PAYOUTS);
         const refusals = yield* Effect.forEach(
           [
-            { id: "new-one", title: "No summary" },
-            { id: "payouts-2", title: "payouts", summary: "Same title, other case." },
-            { id: "payouts", deadline: "2026-10-01T00:00:00.000Z" },
-            { id: "payouts", deadline: "next thursday" },
-            { id: "payouts", clearDecision: true, question: "Both at once?" },
-            { id: "nav", title: "Nav", summary: "Copy.", question: "Rename it?" },
-            { id: "nav", title: "Nav", summary: "x".repeat(61) },
-            { id: "missing", remove: true },
+            { kind: "in-progress" as const, id: "new-one", title: "No summary" },
+            {
+              kind: "in-progress" as const,
+              id: "payouts-2",
+              title: "payouts",
+              summary: "Same title, other case.",
+            },
+            { kind: "decide" as const, id: "payouts", deadline: "2026-10-01T00:00:00.000Z" },
+            { kind: "decide" as const, id: "payouts", deadline: "next thursday" },
+            {
+              kind: "decide" as const,
+              id: "payouts",
+              clearDecision: true,
+              question: "Both at once?",
+            },
+            {
+              kind: "decide" as const,
+              id: "nav",
+              title: "Nav",
+              summary: "Copy.",
+              question: "Rename it?",
+            },
+            { kind: "decide" as const, id: "nav", title: "Nav", summary: "x".repeat(61) },
+            { kind: "done" as const, id: "missing", remove: true },
           ],
           (params) =>
             tools.set(COORDINATOR, params).pipe(
@@ -419,7 +451,11 @@ describe("cp_status_set", () => {
       Effect.gen(function* () {
         const tools = yield* statusTools;
         yield* tools.set(COORDINATOR, PAYOUTS);
-        const removed = yield* tools.set(COORDINATOR, { id: "payouts", remove: true });
+        const removed = yield* tools.set(COORDINATOR, {
+          kind: "decide",
+          id: "payouts",
+          remove: true,
+        });
         expect(removed).toEqual({ id: "payouts", status: null, needsYou: 0, stale: [] });
         expect((yield* readMarker(PROJECT_ID)).statuses).toBeUndefined();
       }),
@@ -457,6 +493,7 @@ describe("the Assistant's access to every Project's board", () => {
         expect(listed.statuses.map((status) => status.id)).toEqual(["payouts"]);
 
         const moved = yield* tools.set(ASSISTANT, {
+          kind: "queued",
           projectId: PROJECT_ID,
           id: "payouts",
           state: "queued",
@@ -479,6 +516,7 @@ describe("the Assistant's access to every Project's board", () => {
               ? { question: "Ship it?", recommendation: "Ship it.", answer: "Ship" }
               : {};
           const saved = yield* tools.set(ASSISTANT, {
+            kind: state === "working" ? "in-progress" : state === "needs-you" ? "decide" : state,
             projectId: PROJECT_ID,
             id: "payouts",
             state,
@@ -488,6 +526,7 @@ describe("the Assistant's access to every Project's board", () => {
         }
 
         const removed = yield* tools.set(ASSISTANT, {
+          kind: "decide",
           projectId: PROJECT_ID,
           id: "payouts",
           remove: true,
@@ -503,12 +542,18 @@ describe("the Assistant's access to every Project's board", () => {
       Effect.gen(function* () {
         const tools = yield* statusTools;
         yield* tools.set(OTHER_COORDINATOR, {
+          kind: "in-progress",
           id: "launch",
           title: "Launch",
           summary: "Shipping.",
           state: "working",
         });
-        yield* tools.set(ASSISTANT, { projectId: OTHER_PROJECT_ID, id: "launch", remove: true });
+        yield* tools.set(ASSISTANT, {
+          kind: "in-progress",
+          projectId: OTHER_PROJECT_ID,
+          id: "launch",
+          remove: true,
+        });
         expect((yield* tools.list(OTHER_COORDINATOR)).statuses).toEqual([]);
       }),
     ),
@@ -521,10 +566,12 @@ describe("the Assistant's access to every Project's board", () => {
         const refuse = (params: Parameters<typeof tools.set>[1]) =>
           tools.set(ASSISTANT, { projectId: PROJECT_ID, ...params }).pipe(Effect.flip);
         expect(
-          (yield* refuse({ id: "x", title: "X", summary: "s".repeat(200) })).message,
+          (yield* refuse({ kind: "in-progress", id: "x", title: "X", summary: "s".repeat(200) }))
+            .message,
         ).toContain("at most");
         expect(
           (yield* refuse({
+            kind: "decide",
             id: "x",
             title: "X",
             summary: "ok",
@@ -532,12 +579,16 @@ describe("the Assistant's access to every Project's board", () => {
             recommendation: "Do it.",
           })).message,
         ).toContain("button label");
-        expect((yield* refuse({ id: "ghost", remove: true })).message).toContain("no workstream");
         expect(
-          (yield* refuse({ id: "x", title: "X", summary: "ok", deadline: "nope" })).message,
+          (yield* refuse({ kind: "in-progress", id: "ghost", remove: true })).message,
+        ).toContain("no workstream");
+        expect(
+          (yield* refuse({ kind: "decide", id: "x", title: "X", summary: "ok", deadline: "nope" }))
+            .message,
         ).toContain("ISO");
         for (let index = 0; index < PROJECT_STATUS_LIMIT; index += 1) {
           yield* tools.set(ASSISTANT, {
+            kind: "in-progress",
             projectId: PROJECT_ID,
             id: `row-${index}`,
             title: `Row ${index}`,
@@ -545,7 +596,8 @@ describe("the Assistant's access to every Project's board", () => {
           });
         }
         expect(
-          (yield* refuse({ id: "one-more", title: "One more", summary: "s" })).message,
+          (yield* refuse({ kind: "in-progress", id: "one-more", title: "One more", summary: "s" }))
+            .message,
         ).toContain("at most");
       }),
     ),
@@ -557,6 +609,7 @@ describe("the Assistant's access to every Project's board", () => {
         const tools = yield* statusTools;
         yield* tools.set(COORDINATOR, { ...PAYOUTS });
         const saved = yield* tools.set(ASSISTANT, {
+          kind: "done",
           projectId: PROJECT_ID,
           id: "payouts",
           state: "done",
@@ -564,6 +617,7 @@ describe("the Assistant's access to every Project's board", () => {
         });
         expect(saved.status?.dismissedAt).toBeUndefined();
         const fresh = yield* tools.set(ASSISTANT, {
+          kind: "decide",
           projectId: PROJECT_ID,
           id: "payouts",
           state: "needs-you",
@@ -587,7 +641,13 @@ describe("the Assistant's access to every Project's board", () => {
         const tools = yield* statusTools;
         yield* setAssistantSettings({ projects: [OTHER_PROJECT_ID] });
         const denied = yield* tools
-          .set(ASSISTANT, { projectId: PROJECT_ID, id: "a", title: "A", summary: "s" })
+          .set(ASSISTANT, {
+            kind: "in-progress",
+            projectId: PROJECT_ID,
+            id: "a",
+            title: "A",
+            summary: "s",
+          })
           .pipe(Effect.flip);
         expect(denied.message).toContain("not a Project in your reach");
         expect((yield* readMarker(PROJECT_ID)).statuses).toBeUndefined();
@@ -596,6 +656,7 @@ describe("the Assistant's access to every Project's board", () => {
           .pipe(Effect.flip);
         expect(listDenied.message).toContain("not a Project in your reach");
         yield* tools.set(ASSISTANT, {
+          kind: "in-progress",
           projectId: OTHER_PROJECT_ID,
           id: "a",
           title: "A",
@@ -615,8 +676,14 @@ describe("the Assistant's access to every Project's board", () => {
       assistantTest(
         Effect.gen(function* () {
           const tools = yield* statusTools;
-          yield* tools.set(ASSISTANT, { id: "brief", title: "Brief", summary: "Mine." });
+          yield* tools.set(ASSISTANT, {
+            kind: "in-progress",
+            id: "brief",
+            title: "Brief",
+            summary: "Mine.",
+          });
           yield* tools.set(ASSISTANT_CHANNEL, {
+            kind: "in-progress",
             projectId: ASSISTANT_HOME,
             id: "chan",
             title: "Chan",
@@ -628,6 +695,7 @@ describe("the Assistant's access to every Project's board", () => {
           expect((yield* readMarker(PROJECT_ID)).statuses).toBeUndefined();
           // A pinned channel reaches other Projects like the coordinator does.
           yield* tools.set(ASSISTANT_CHANNEL, {
+            kind: "in-progress",
             projectId: PROJECT_ID,
             id: "x",
             title: "X",
@@ -645,23 +713,38 @@ describe("who else can touch a board", () => {
       Effect.gen(function* () {
         const tools = yield* statusTools;
         yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
           id: "payouts",
           title: "Payouts",
           summary: "Running.",
           state: "working",
           agents: [PDF],
         });
-        const done = yield* tools.set(COORDINATOR, { id: "payouts", state: "done" });
+        const done = yield* tools.set(COORDINATOR, { kind: "done", id: "payouts", state: "done" });
         expect(done.status?.state).toBe("done");
         // Removing a row whose agent is still linked (and running) is allowed.
-        yield* tools.set(COORDINATOR, { id: "payouts", state: "working" });
-        const removed = yield* tools.set(COORDINATOR, { id: "payouts", remove: true });
+        yield* tools.set(COORDINATOR, { kind: "in-progress", id: "payouts", state: "working" });
+        const removed = yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
+          id: "payouts",
+          remove: true,
+        });
         expect(removed.status).toBeNull();
         expect((yield* readMarker(PROJECT_ID)).statuses).toBeUndefined();
 
-        yield* tools.set(OTHER_COORDINATOR, { id: "launch", title: "Launch", summary: "s" });
+        yield* tools.set(OTHER_COORDINATOR, {
+          kind: "in-progress",
+          id: "launch",
+          title: "Launch",
+          summary: "s",
+        });
         const write = yield* tools
-          .set(COORDINATOR, { projectId: OTHER_PROJECT_ID, id: "launch", remove: true })
+          .set(COORDINATOR, {
+            kind: "in-progress",
+            projectId: OTHER_PROJECT_ID,
+            id: "launch",
+            remove: true,
+          })
           .pipe(Effect.flip);
         expect(write._tag).toBe("StatusOtherProjectError");
         const read = yield* tools
@@ -683,10 +766,15 @@ describe("who else can touch a board", () => {
       assistantTest(
         Effect.gen(function* () {
           const tools = yield* statusTools;
-          yield* tools.set(OTHER_COORDINATOR, { id: "launch", title: "Launch", summary: "s" });
+          yield* tools.set(OTHER_COORDINATOR, {
+            kind: "in-progress",
+            id: "launch",
+            title: "Launch",
+            summary: "s",
+          });
           for (const params of [{}, { projectId: OTHER_PROJECT_ID }]) {
             const set = yield* tools
-              .set(SALES, { ...params, id: "launch", remove: true })
+              .set(SALES, { kind: "in-progress", ...params, id: "launch", remove: true })
               .pipe(Effect.flip);
             expect(set._tag).toBe("StatusCoordinatorOnlyError");
             const list = yield* tools.list(SALES, ["agents"], params).pipe(Effect.flip);
@@ -728,10 +816,20 @@ describe("the coordinator note", () => {
     assistantTest(
       Effect.gen(function* () {
         const tools = yield* statusTools;
-        yield* tools.set(COORDINATOR, { id: "a", title: "A", summary: "s" });
-        yield* tools.set(COORDINATOR, { id: "b", title: "B", summary: "s" });
-        yield* tools.set(ASSISTANT, { projectId: PROJECT_ID, id: "a", remove: true });
-        yield* tools.set(ASSISTANT, { projectId: PROJECT_ID, id: "b", state: "done" });
+        yield* tools.set(COORDINATOR, { kind: "in-progress", id: "a", title: "A", summary: "s" });
+        yield* tools.set(COORDINATOR, { kind: "in-progress", id: "b", title: "B", summary: "s" });
+        yield* tools.set(ASSISTANT, {
+          kind: "in-progress",
+          projectId: PROJECT_ID,
+          id: "a",
+          remove: true,
+        });
+        yield* tools.set(ASSISTANT, {
+          kind: "done",
+          projectId: PROJECT_ID,
+          id: "b",
+          state: "done",
+        });
         const notes = yield* notesFor(COORDINATOR);
         expect(notes).toHaveLength(1);
         expect(notes[0]?.text).toContain("[status:a]");
@@ -748,12 +846,32 @@ describe("the coordinator note", () => {
     assistantTest(
       Effect.gen(function* () {
         const tools = yield* statusTools;
-        yield* tools.set(COORDINATOR, { id: "a", title: "A", summary: "s" });
-        yield* tools.set(OTHER_COORDINATOR, { id: "b", title: "B", summary: "s" });
-        yield* tools.set(ASSISTANT, { projectId: PROJECT_ID, id: "a", state: "done" });
-        yield* tools.set(ASSISTANT, { projectId: OTHER_PROJECT_ID, id: "b", state: "done" });
+        yield* tools.set(COORDINATOR, { kind: "in-progress", id: "a", title: "A", summary: "s" });
+        yield* tools.set(OTHER_COORDINATOR, {
+          kind: "in-progress",
+          id: "b",
+          title: "B",
+          summary: "s",
+        });
+        yield* tools.set(ASSISTANT, {
+          kind: "done",
+          projectId: PROJECT_ID,
+          id: "a",
+          state: "done",
+        });
+        yield* tools.set(ASSISTANT, {
+          kind: "done",
+          projectId: OTHER_PROJECT_ID,
+          id: "b",
+          state: "done",
+        });
         yield* TestClock.adjust(Duration.minutes(11));
-        yield* tools.set(ASSISTANT, { projectId: PROJECT_ID, id: "a", state: "queued" });
+        yield* tools.set(ASSISTANT, {
+          kind: "queued",
+          projectId: PROJECT_ID,
+          id: "a",
+          state: "queued",
+        });
         expect(yield* notesFor(COORDINATOR)).toHaveLength(2);
         expect(yield* notesFor(OTHER_COORDINATOR)).toHaveLength(1);
       }),
@@ -764,12 +882,18 @@ describe("the coordinator note", () => {
     assistantTest(
       Effect.gen(function* () {
         const tools = yield* statusTools;
-        yield* tools.set(ASSISTANT, { id: "mine", title: "Mine", summary: "s" });
+        yield* tools.set(ASSISTANT, {
+          kind: "in-progress",
+          id: "mine",
+          title: "Mine",
+          summary: "s",
+        });
         yield* tools
-          .set(ASSISTANT, { projectId: PROJECT_ID, id: "ghost", remove: true })
+          .set(ASSISTANT, { kind: "in-progress", projectId: PROJECT_ID, id: "ghost", remove: true })
           .pipe(Effect.flip);
         yield* setAssistantSettings({ messageCoordinators: false });
         yield* tools.set(ASSISTANT, {
+          kind: "in-progress",
           projectId: PROJECT_ID,
           id: "quiet",
           title: "Quiet",
@@ -778,7 +902,12 @@ describe("the coordinator note", () => {
         expect(yield* notesFor(COORDINATOR)).toHaveLength(0);
         expect(yield* notesFor(ASSISTANT)).toHaveLength(0);
         // A coordinator's own edits never note anyone.
-        yield* tools.set(COORDINATOR, { id: "own", title: "Own", summary: "s" });
+        yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
+          id: "own",
+          title: "Own",
+          summary: "s",
+        });
         expect(yield* notesFor(COORDINATOR)).toHaveLength(0);
       }),
     ),
@@ -803,7 +932,7 @@ describe("StatusDeadlineReactor", () => {
         expect(yield* reminders).toHaveLength(0);
         yield* TestClock.setTime(firstDue);
         yield* reactor.sweep;
-        yield* tools.set(COORDINATOR, { id: "payouts", summary: "Still waiting" });
+        yield* tools.set(COORDINATOR, { kind: "decide", id: "payouts", summary: "Still waiting" });
         yield* reactor.sweep;
         const restarted = yield* StatusDeadlineReactor.make.pipe(
           Effect.provide(ProjectionProjectRepositoryLive),
@@ -811,6 +940,7 @@ describe("StatusDeadlineReactor", () => {
         yield* restarted.sweep;
         expect(yield* reminders).toHaveLength(1);
         yield* tools.set(COORDINATOR, {
+          kind: "decide",
           id: "payouts",
           question: "Release to everyone?",
           answer: "Release",
@@ -874,7 +1004,11 @@ describe("StatusDeadlineReactor", () => {
         yield* reactor.sweep;
 
         const later = "2026-11-02T17:00:00.000Z";
-        const moved = yield* tools.set(COORDINATOR, { id: "payouts", deadline: later });
+        const moved = yield* tools.set(COORDINATOR, {
+          kind: "decide",
+          id: "payouts",
+          deadline: later,
+        });
         expect(moved.status?.decision?.deadlineHandled).toBeUndefined();
         yield* reactor.sweep;
         expect(yield* reminders).toHaveLength(1);
@@ -980,6 +1114,7 @@ describe("StatusDeadlineReactor", () => {
         yield* automate(true);
         yield* TestClock.adjust("1 hour");
         yield* tools.set(COORDINATOR, {
+          kind: "decide",
           id: "payouts",
           recommendation: "Release to everyone",
           answer: "Release",
@@ -1007,7 +1142,7 @@ describe("StatusDeadlineReactor", () => {
         const refused = yield* automate(true).pipe(Effect.flip);
         expect(refused.message).toContain("no deadline");
 
-        yield* tools.set(COORDINATOR, { id: "payouts", deadline: THURSDAY });
+        yield* tools.set(COORDINATOR, { kind: "decide", id: "payouts", deadline: THURSDAY });
         const openedAt = statusOf(yield* readMarker(PROJECT_ID), "payouts").decision!.openedAt;
         yield* automate(true, openedAt);
         yield* automate(false, openedAt);
@@ -1057,6 +1192,7 @@ describe("StatusDeadlineReactor", () => {
 
         // A tagged message from an agent never answers for the user.
         yield* tools.set(COORDINATOR, {
+          kind: "decide",
           id: "payouts",
           question: "Which three?",
           answer: "These three",
@@ -1078,6 +1214,7 @@ describe("StatusDeadlineReactor", () => {
 
         // A tagged user append replays idempotently.
         yield* tools.set(COORDINATOR, {
+          kind: "decide",
           id: "payouts",
           question: "Which four?",
           answer: "These four",
@@ -1110,10 +1247,11 @@ describe("StatusDeadlineReactor", () => {
           (marker) => statusOf(marker, "payouts").decision?.answeredAt,
         );
         // Renamed since the user started replying: the id still finds it.
-        yield* tools.set(COORDINATOR, { id: "payouts", title: "Payouts rollout" });
+        yield* tools.set(COORDINATOR, { kind: "decide", id: "payouts", title: "Payouts rollout" });
         // A reply to an older version of the question does not answer the new one.
         yield* TestClock.adjust("1 hour");
         yield* tools.set(COORDINATOR, {
+          kind: "decide",
           id: "payouts",
           recommendation: "Pilot with 3",
           answer: "Pilot with 3",
@@ -1136,9 +1274,21 @@ describe("StatusDeadlineReactor", () => {
       Effect.gen(function* () {
         const tools = yield* statusTools;
         const rows = [
-          { id: "pdf", title: "PDF export", summary: "Grids break.", state: "working" },
-          { id: "pricing", title: "Pricing page", summary: "After payouts.", state: "queued" },
-          { id: "isn", title: "ISN integration", summary: "Merged.", state: "done" },
+          {
+            kind: "in-progress",
+            id: "pdf",
+            title: "PDF export",
+            summary: "Grids break.",
+            state: "working",
+          },
+          {
+            kind: "queued",
+            id: "pricing",
+            title: "Pricing page",
+            summary: "After payouts.",
+            state: "queued",
+          },
+          { kind: "done", id: "isn", title: "ISN integration", summary: "Merged.", state: "done" },
         ] as const;
         for (const row of rows) yield* tools.set(COORDINATOR, row);
         const before = (yield* readMarker(PROJECT_ID)).statuses;
@@ -1192,8 +1342,14 @@ describe("StatusDeadlineReactor", () => {
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
-        yield* tools.set(COORDINATOR, { id: "pdf", title: "PDF export", summary: "Grids break." });
         yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
+          id: "pdf",
+          title: "PDF export",
+          summary: "Grids break.",
+        });
+        yield* tools.set(COORDINATOR, {
+          kind: "decide",
           id: "pdf",
           question: "Ship without grids?",
           answer: "Ship it",
@@ -1203,7 +1359,7 @@ describe("StatusDeadlineReactor", () => {
         yield* userMessage(statusReplyText("PDF export", "Any update?", { statusId: "pdf" }));
         expect(statusOf(yield* readMarker(PROJECT_ID), "pdf").decision?.answeredAt).toBeUndefined();
         const refused = yield* tools
-          .set(COORDINATOR, { id: "pdf", title: "PDF [status:x]" })
+          .set(COORDINATOR, { kind: "in-progress", id: "pdf", title: "PDF [status:x]" })
           .pipe(Effect.flip);
         expect(refused.message).toContain("cannot contain");
       }),
@@ -1258,6 +1414,7 @@ describe("StatusDeadlineReactor", () => {
         yield* TestClock.setTime(Date.parse(THURSDAY) + 1);
         yield* reactor.sweep;
         const asked = yield* tools.set(COORDINATOR, {
+          kind: "decide",
           id: "payouts",
           question: "Pilot with three?",
           answer: "Pilot with 3",
@@ -1296,6 +1453,7 @@ describe("StatusDeadlineReactor", () => {
 
 describe("checking off finished workstreams", () => {
   const DONE = {
+    kind: "done",
     id: "payouts",
     title: "Payouts",
     summary: "Shipped to every inspector.",
@@ -1364,7 +1522,11 @@ describe("checking off finished workstreams", () => {
         yield* tools.set(COORDINATOR, DONE);
         yield* dismiss(true, NOW);
         // Staying done keeps it hidden.
-        yield* tools.set(COORDINATOR, { id: "payouts", summary: "Shipped; 1099s filed." });
+        yield* tools.set(COORDINATOR, {
+          kind: "done",
+          id: "payouts",
+          summary: "Shipped; 1099s filed.",
+        });
         expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").dismissedAt).toBeDefined();
         // A new question on it is never hidden.
         yield* tools.set(COORDINATOR, { ...PAYOUTS, deadline: "" });
@@ -1388,7 +1550,11 @@ describe("checking off finished workstreams", () => {
         yield* tools.set(COORDINATOR, DONE);
         yield* dismiss(true, NOW);
         yield* TestClock.adjust("1 minute");
-        yield* tools.set(COORDINATOR, { id: "payouts", summary: "Shipped; 1099s filed." });
+        yield* tools.set(COORDINATOR, {
+          kind: "done",
+          id: "payouts",
+          summary: "Shipped; 1099s filed.",
+        });
         yield* dismiss(false, NOW);
         const shown = statusOf(yield* readMarker(PROJECT_ID), "payouts");
         expect(shown.summary).toBe("Shipped; 1099s filed.");
@@ -1398,30 +1564,31 @@ describe("checking off finished workstreams", () => {
     ),
   );
 
-  it.effect("makes room on a full board by dropping the oldest checked-off row", () =>
+  it.effect("keeps checked-off history without consuming visible board slots", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
         for (let index = 0; index < PROJECT_STATUS_LIMIT; index += 1) {
           yield* tools.set(COORDINATOR, {
+            kind: "done",
             id: `w${index}`,
             title: `Workstream ${index}`,
             summary: "Done.",
             state: "done",
           });
         }
-        const full = yield* tools
-          .set(COORDINATOR, { id: "next", title: "Next", summary: "Starting." })
-          .pipe(Effect.flip);
-        expect(String(full)).toContain(`at most ${PROJECT_STATUS_LIMIT} workstreams`);
-
         yield* dismiss(true, NOW, "w3");
         yield* TestClock.adjust("1 minute");
         yield* dismiss(true, NOW, "w1");
-        yield* tools.set(COORDINATOR, { id: "next", title: "Next", summary: "Starting." });
+        yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
+          id: "next",
+          title: "Next",
+          summary: "Starting.",
+        });
         const ids = ((yield* readMarker(PROJECT_ID)).statuses ?? []).map((status) => status.id);
-        expect(ids).toHaveLength(PROJECT_STATUS_LIMIT);
-        expect(ids).not.toContain("w3");
+        expect(ids).toHaveLength(PROJECT_STATUS_LIMIT + 1);
+        expect(ids).toContain("w3");
         expect(ids).toContain("w1");
         expect(ids).toContain("next");
       }),
@@ -1436,6 +1603,7 @@ describe("Stalled rows", () => {
     messages.filter((message) => message.messageId.includes(":stalled:")),
   );
   const PDF_ROW = {
+    kind: "in-progress",
     id: "pdf",
     title: "Report PDF export",
     summary: "Photo grids still break across pages.",
@@ -1487,7 +1655,11 @@ describe("Stalled rows", () => {
         expect(yield* nudges).toHaveLength(1);
 
         yield* at(30);
-        yield* tools.set(COORDINATOR, { id: "pdf", summary: "Waiting on a font fix upstream." });
+        yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
+          id: "pdf",
+          summary: "Waiting on a font fix upstream.",
+        });
         yield* at(44);
         yield* reactor.sweep;
         expect(yield* nudges).toHaveLength(1);
@@ -1496,7 +1668,12 @@ describe("Stalled rows", () => {
         expect(yield* nudges).toHaveLength(2);
 
         // Closing the row ends it: done rows never stall.
-        yield* tools.set(COORDINATOR, { id: "pdf", state: "done", summary: "Shipped." });
+        yield* tools.set(COORDINATOR, {
+          kind: "done",
+          id: "pdf",
+          state: "done",
+          summary: "Shipped.",
+        });
         yield* at(600);
         yield* reactor.sweep;
         expect(yield* nudges).toHaveLength(2);
@@ -1509,8 +1686,14 @@ describe("Stalled rows", () => {
       Effect.gen(function* () {
         const tools = yield* statusTools;
         const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
-        yield* tools.set(COORDINATOR, { id: "copy", title: "Copy", summary: "Drafting." });
         yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
+          id: "copy",
+          title: "Copy",
+          summary: "Drafting.",
+        });
+        yield* tools.set(COORDINATOR, {
+          kind: "queued",
           id: "later",
           title: "Later",
           summary: "After copy.",
@@ -1536,14 +1719,21 @@ describe("Stalled rows", () => {
         const linked = yield* tools.set(COORDINATOR, PDF_ROW);
         expect(linked.warning).toContain("none of its agents is running");
         const bare = yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
           id: "copy",
           title: "Copy",
           summary: "Drafting.",
         });
         expect(bare.warning).toContain("no agent linked");
-        const done = yield* tools.set(COORDINATOR, { id: "pdf", state: "done", summary: "Done." });
+        const done = yield* tools.set(COORDINATOR, {
+          kind: "done",
+          id: "pdf",
+          state: "done",
+          summary: "Done.",
+        });
         expect(done.warning).toBeUndefined();
         const queued = yield* tools.set(COORDINATOR, {
+          kind: "queued",
           id: "copy",
           state: "queued",
         });
@@ -1560,7 +1750,11 @@ describe("Stalled rows", () => {
         const settled = yield* tools.settle(COORDINATOR, { agent: PDF });
         expect(settled.statusReminder).toContain('"Report PDF export" [status:pdf] (working)');
         expect(settled.statusReminder).toContain("cp_status_set");
-        const saved = yield* tools.set(COORDINATOR, { id: "pdf", summary: "Awaiting review." });
+        const saved = yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
+          id: "pdf",
+          summary: "Awaiting review.",
+        });
         expect(saved.stale).toEqual([
           {
             id: "pdf",
@@ -1594,6 +1788,7 @@ describe("Stalled rows", () => {
         );
 
         const asked = yield* tools.set(COORDINATOR, {
+          kind: "decide",
           id: "payouts",
           question: "Which three?",
           answer: "These three",
@@ -1619,6 +1814,7 @@ describe("board hygiene on tool calls", () => {
         const tools = yield* statusTools;
         for (let index = 0; index < PROJECT_STATUS_LIMIT; index++) {
           yield* tools.set(COORDINATOR, {
+            kind: "done",
             id: `d${index}`,
             title: `Done ${index}`,
             summary: "Shipped",
@@ -1627,6 +1823,7 @@ describe("board hygiene on tool calls", () => {
         }
         yield* TestClock.adjust("24 hours");
         yield* tools.set(COORDINATOR, {
+          kind: "queued",
           id: "next",
           title: "Next",
           summary: "Starting",
@@ -1647,6 +1844,7 @@ describe("board hygiene on tool calls", () => {
         yield* tools.set(COORDINATOR, PAYOUTS);
         yield* TestClock.adjust("3 days");
         const saved = yield* tools.set(COORDINATOR, {
+          kind: "decide",
           id: "payouts",
           summary: "Waiting for the pilot decision.",
         });
@@ -1662,6 +1860,7 @@ describe("board hygiene on tool calls", () => {
         const tools = yield* statusTools;
         for (let index = 0; index < 16; index++) {
           const saved = yield* tools.set(COORDINATOR, {
+            kind: "queued",
             id: `q${index}`,
             title: `Queued ${index}`,
             summary: "Waiting",
@@ -1676,10 +1875,10 @@ describe("board hygiene on tool calls", () => {
           }
         }
         yield* TestClock.adjust("3 days");
-        const removed = yield* tools.set(COORDINATOR, { id: "q15", remove: true });
+        const removed = yield* tools.set(COORDINATOR, { kind: "queued", id: "q15", remove: true });
         expect(removed.stale).toHaveLength(8);
         expect(removed.staleRemaining).toBe(7);
-        yield* tools.set(COORDINATOR, { id: "q0", summary: "Next" });
+        yield* tools.set(COORDINATOR, { kind: "queued", id: "q0", summary: "Next" });
         const listed = yield* tools.list(COORDINATOR, ["agents"], { stale: true });
         expect(listed.statuses).toHaveLength(14);
         expect(listed.statuses.every((s) => s.stale === "No update for 3+ days")).toBe(true);
@@ -1694,28 +1893,34 @@ describe("board hygiene on tool calls", () => {
         Effect.gen(function* () {
           const tools = yield* statusTools;
           yield* tools.set(COORDINATOR, {
+            kind: "done",
             id: "pdf",
             title: "PDF",
             state: "done",
             summary: "Shipped",
           });
           yield* TestClock.adjust("23 hours");
-          const edited = yield* tools.set(COORDINATOR, { id: "pdf", summary: "Published" });
+          const edited = yield* tools.set(COORDINATOR, {
+            kind: "done",
+            id: "pdf",
+            summary: "Published",
+          });
           expect(edited.status?.doneAt).toBe(NOW);
-          expect((yield* tools.list(COORDINATOR)).statuses).toHaveLength(1);
+          expect((yield* tools.list(COORDINATOR)).statuses).toHaveLength(0);
           yield* TestClock.adjust("1 hour");
           expect((yield* tools.list(COORDINATOR)).statuses).toEqual([]);
           expect(
             (yield* tools.list(COORDINATOR, ["agents"], { includeHidden: true })).statuses[0]?.id,
           ).toBe("pdf");
-          const pinned = yield* tools.set(COORDINATOR, { id: "pdf", pinned: true });
-          expect(pinned.stale).toEqual([
-            { id: "pdf", title: "PDF", reason: "Done and still visible after 24h" },
-          ]);
-          expect((yield* tools.list(COORDINATOR)).statuses[0]?.stale).toBe(
-            "Done and still visible after 24h",
-          );
+          const pinned = yield* tools.set(COORDINATOR, { kind: "done", id: "pdf", pinned: true });
+          expect(pinned.stale).toEqual([]);
+          expect((yield* tools.list(COORDINATOR)).statuses).toEqual([]);
+          expect(
+            (yield* tools.list(COORDINATOR, ["agents"], { includeHidden: true })).statuses[0]
+              ?.pinned,
+          ).toBe(true);
           const reopened = yield* tools.set(COORDINATOR, {
+            kind: "in-progress",
             id: "pdf",
             state: "working",
             pinned: false,
@@ -1723,6 +1928,175 @@ describe("board hygiene on tool calls", () => {
           expect(reopened.status?.doneAt).toBeUndefined();
           expect(reopened.warning).toContain("no agent linked");
           expect(reopened.stale).toEqual([]);
+        }),
+      ),
+  );
+});
+
+describe("typed board rows", () => {
+  it.effect(
+    "validates schedule ownership and excludes linked rows from lists, counts and nudges",
+    () =>
+      withSeededEngine(
+        Effect.gen(function* () {
+          const tools = yield* statusTools;
+          const setSchedule = (projectId: ProjectId, id: string) =>
+            dispatch({
+              type: "project.meta.update",
+              commandId: nextCommandId(),
+              projectId,
+              assistant: {
+                schedules: [
+                  {
+                    id,
+                    name: "Review",
+                    cron: "0 9 * * *",
+                    target: "coordinator",
+                    enabled: false,
+                    prompt: "Review the queue",
+                  },
+                ],
+              },
+            });
+          yield* setSchedule(OTHER_PROJECT_ID, "other");
+          yield* setSchedule(PROJECT_ID, "review");
+          const base = {
+            id: "review",
+            title: "Review",
+            summary: "Call the team",
+            kind: "your-move",
+            action: "Call Anna",
+          } as const;
+          const unlinked = yield* tools.set(COORDINATOR, base);
+          expect(unlinked.needsYou).toBe(1); // Matching a schedule's name/id is insufficient.
+          const denied = yield* tools
+            .set(COORDINATOR, { ...base, scheduleId: "other" })
+            .pipe(Effect.flip);
+          expect(denied.message).toContain("in this Project");
+          const linked = yield* tools.set(COORDINATOR, { ...base, scheduleId: "review" });
+          expect(linked.status?.scheduleId).toBe("review");
+          expect(linked.needsYou).toBe(0);
+          expect((yield* tools.list(COORDINATOR)).statuses).toEqual([]);
+          expect(
+            (yield* tools.list(COORDINATOR, ["agents"], { includeHidden: true })).statuses.map(
+              (row) => row.id,
+            ),
+          ).toEqual(["review"]);
+          yield* TestClock.adjust("3 days");
+          yield* (yield* StatusDeadlineReactor.StatusDeadlineReactor).sweep;
+          expect(
+            (yield* messagesOf(COORDINATOR)).filter((m) => m.messageId.endsWith(":age")),
+          ).toEqual([]);
+          const shown = yield* tools.set(COORDINATOR, { ...base, scheduleId: null });
+          expect(shown.status?.scheduleId).toBeUndefined();
+          expect(shown.needsYou).toBe(1);
+        }),
+      ),
+  );
+
+  it.effect("requires a kind on every write and the values that make each kind actionable", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const base = { id: "call", title: "Pilot", summary: "Follow up" };
+        const refused = (input: StatusSetInput) =>
+          tools.set(COORDINATOR, input).pipe(
+            Effect.flip,
+            Effect.map((e) => e.message),
+          );
+        expect(yield* refused({ ...base, state: "needs-you" })).toContain("requires kind");
+        expect(yield* refused({ id: "call", remove: true })).toContain("requires kind");
+        expect(yield* refused({ ...base, kind: "decide" })).toContain("recommended answer");
+        expect(yield* refused({ ...base, kind: "your-move" })).toContain("needs an action");
+        expect(yield* refused({ ...base, kind: "waiting" })).toContain("needs waitingOn");
+        expect(
+          yield* refused({
+            ...base,
+            kind: "your-move",
+            action: "Call Anna",
+            url: "javascript:alert(1)",
+          }),
+        ).toContain("http or https");
+        const saved = yield* tools.set(COORDINATOR, {
+          ...base,
+          kind: "your-move",
+          action: "Call Anna",
+          url: "https://example.com/contact",
+        });
+        expect(saved.status).toMatchObject({
+          state: "needs-you",
+          kind: "your-move",
+          action: "Call Anna",
+          kindSince: NOW,
+        });
+        yield* TestClock.adjust("1 hour");
+        const waiting = yield* tools.set(COORDINATOR, {
+          id: "call",
+          kind: "waiting",
+          waitingOn: "Anna's reply",
+          agents: [PDF],
+        });
+        expect(waiting.status).toMatchObject({
+          state: "queued",
+          kind: "waiting",
+          waitingOn: "Anna's reply",
+        });
+        expect(waiting.status?.action).toBeUndefined();
+        expect(waiting.status?.url).toBeUndefined();
+        expect(waiting.warning).toBeUndefined();
+        yield* TestClock.adjust("1 hour");
+        const updated = yield* tools.set(COORDINATOR, {
+          id: "call",
+          kind: "waiting",
+          summary: "Still pending",
+        });
+        expect(updated.status?.kindSince).toBe(waiting.status?.kindSince);
+        expect((yield* tools.list(COORDINATOR)).stalled).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect(
+    "sends one nudge per user action version and none once it is waiting on someone else",
+    () =>
+      withSeededEngine(
+        Effect.gen(function* () {
+          const tools = yield* statusTools;
+          const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+          const messages = messagesOf(COORDINATOR).pipe(
+            Effect.map((rows) => rows.filter((m) => m.messageId.endsWith(":action:age"))),
+          );
+          const initial = yield* tools.set(COORDINATOR, {
+            id: "call",
+            title: "Pilot",
+            summary: "Check in",
+            kind: "your-move",
+            action: "Call Anna",
+          });
+          yield* TestClock.adjust("3 days");
+          const same = yield* tools.set(COORDINATOR, {
+            id: "call",
+            kind: "your-move",
+            summary: "Pending",
+          });
+          expect(same.status?.kindSince).toBe(initial.status?.kindSince);
+          expect(same.stale?.[0]?.reason).toBe("User action open for 3+ days");
+          yield* reactor.sweep;
+          yield* reactor.sweep;
+          expect(yield* messages).toHaveLength(1);
+          const changed = yield* tools.set(COORDINATOR, {
+            id: "call",
+            kind: "your-move",
+            action: "Email Anna",
+          });
+          expect(changed.status?.kindSince).not.toBe(initial.status?.kindSince);
+          yield* TestClock.adjust("3 days");
+          yield* reactor.sweep;
+          expect(yield* messages).toHaveLength(2);
+          yield* tools.set(COORDINATOR, { id: "call", kind: "waiting", waitingOn: "Pilot team" });
+          yield* TestClock.adjust("3 days");
+          yield* reactor.sweep;
+          expect(yield* messages).toHaveLength(2);
         }),
       ),
   );
