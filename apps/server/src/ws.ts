@@ -2437,40 +2437,46 @@ const makeWsRpcLayer = (
             "rpc.aggregate": "server",
           }),
         [WS_METHODS.serverGetClaudePlans]: (input) =>
-          Effect.gen(function* () {
-            const self = (yield* serverEnvironment.getDescriptor).environmentId;
-            return (yield* localClaudePlans(
-              config.stateDir,
-              self,
-              yield* serverSettings.getSettings,
-              input.instanceId,
-            )).state;
-          }).pipe(
-            Effect.provideService(
-              ProjectionSnapshotQuery.ProjectionSnapshotQuery,
-              projectionSnapshotQuery,
+          observeRpcEffect(
+            WS_METHODS.serverGetClaudePlans,
+            Effect.gen(function* () {
+              const self = (yield* serverEnvironment.getDescriptor).environmentId;
+              return (yield* localClaudePlans(
+                config.stateDir,
+                self,
+                yield* serverSettings.getSettings,
+                input.instanceId,
+              )).state;
+            }).pipe(
+              Effect.provideService(
+                ProjectionSnapshotQuery.ProjectionSnapshotQuery,
+                projectionSnapshotQuery,
+              ),
+              Effect.provideService(ProviderService.ProviderService, providerService),
             ),
-            Effect.provideService(ProviderService.ProviderService, providerService),
           ),
         [WS_METHODS.serverSetClaudePlan]: (input) =>
-          Effect.gen(function* () {
-            const self = (yield* serverEnvironment.getDescriptor).environmentId;
-            const result = yield* localClaudePlans(
-              config.stateDir,
-              self,
-              yield* serverSettings.getSettings,
-              input.instanceId,
-              input,
-            );
-            if (!result.undo)
-              return yield* Effect.die(new Error("Missing Claude plan change receipt"));
-            return { state: result.state, undo: result.undo };
-          }).pipe(
-            Effect.provideService(
-              ProjectionSnapshotQuery.ProjectionSnapshotQuery,
-              projectionSnapshotQuery,
+          observeRpcEffect(
+            WS_METHODS.serverSetClaudePlan,
+            Effect.gen(function* () {
+              const self = (yield* serverEnvironment.getDescriptor).environmentId;
+              const result = yield* localClaudePlans(
+                config.stateDir,
+                self,
+                yield* serverSettings.getSettings,
+                input.instanceId,
+                input,
+              );
+              if (!result.undo)
+                return yield* Effect.die(new Error("Missing Claude plan change receipt"));
+              return { state: result.state, undo: result.undo };
+            }).pipe(
+              Effect.provideService(
+                ProjectionSnapshotQuery.ProjectionSnapshotQuery,
+                projectionSnapshotQuery,
+              ),
+              Effect.provideService(ProviderService.ProviderService, providerService),
             ),
-            Effect.provideService(ProviderService.ProviderService, providerService),
           ),
         [WS_METHODS.serverGetConfig]: (_input) =>
           observeRpcEffect(

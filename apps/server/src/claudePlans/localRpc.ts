@@ -30,7 +30,7 @@ export const localClaudePlans = Effect.fn("localClaudePlans")(
       return yield* new ClaudePlanError({
         message: "Connect to the configured Claude plan owner to change or view choices.",
       });
-    const accounts = yield* probeClaudeAccounts(settings, instanceId);
+    const accounts = yield* probeClaudeAccounts(settings, instanceId, stateDir, Boolean(change));
     const result = yield* Effect.try(() => {
       const store = new ClaudePlanChoiceStore(join(stateDir, "claude-plan-choices.sqlite"));
       try {

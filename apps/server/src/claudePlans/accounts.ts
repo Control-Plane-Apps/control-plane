@@ -1,6 +1,12 @@
+import { ClaudeAccountProbeCache } from "./accountProbeCache.ts";
 import { createHash } from "node:crypto";
 
-import { ClaudeSettings, type ProviderInstanceId, type ServerSettings } from "@t3tools/contracts";
+import {
+  type ClaudeAccount,
+  ClaudeSettings,
+  type ProviderInstanceId,
+  type ServerSettings,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -19,28 +25,62 @@ export function claudeInstanceSettings(settings: ServerSettings, instanceId: Pro
     throw new Error("Select a configured Claude provider instance.");
   }
   return {
-    config: Schema.decodeUnknownSync(ClaudeSettings)(instance ? instance.config ?? {} : settings.providers.claudeAgent),
+    config: Schema.decodeUnknownSync(ClaudeSettings)(
+      instance ? (instance.config ?? {}) : settings.providers.claudeAgent,
+    ),
     environment: mergeProviderInstanceEnvironment(instance?.environment),
   };
 }
 
+const probeCache = new ClaudeAccountProbeCache<ClaudeAccount>();
+
 export const probeClaudeAccounts = Effect.fn("probeClaudeAccounts")(function* (
   settings: ServerSettings,
   instanceId: ProviderInstanceId,
+  stateDir: string,
+  fresh = false,
 ) {
   const { config, environment } = claudeInstanceSettings(settings, instanceId);
-  return yield* Effect.forEach(config.accounts ?? [], (account) => Effect.gen(function* () {
-    const capabilities = yield* probeClaudeCapabilities({ ...config, homePath: account.configDir }, environment);
-    const email = capabilities?.email?.trim();
-    const checkedAt = DateTime.formatIso(yield* DateTime.now);
-    return {
-      ...account,
-      signInState: email ? "signedIn" as const : capabilities ? "signedOut" as const : "unknown" as const,
-      ...(email ? { email } : {}),
-      ...(capabilities?.subscriptionType ? { plan: capabilities.subscriptionType } : {}),
-      ...(capabilities?.usage ? {
-        usageLimits: claudeUsageResponseToLimits({ response: capabilities.usage, checkedAt }).limits,
-      } : {}),
-    };
-  }));
+  return yield* Effect.forEach(config.accounts ?? [], (account) =>
+    Effect.gen(function* () {
+      const key = JSON.stringify([stateDir, instanceId, account.id]);
+      const fingerprint = createHash("sha256")
+        .update(
+          JSON.stringify([
+            config.binaryPath,
+            account,
+            settings.providerInstances[instanceId]?.environment,
+            environment.CLAUDE_CONFIG_DIR,
+          ]),
+        )
+        .digest("hex");
+      const now = (yield* DateTime.now).epochMilliseconds;
+      const cached = fresh ? undefined : probeCache.get(key, fingerprint, now);
+      if (cached) return cached;
+      const capabilities = yield* probeClaudeCapabilities(
+        { ...config, homePath: account.configDir },
+        environment,
+      );
+      const email = capabilities?.email?.trim();
+      const checkedAt = DateTime.formatIso(yield* DateTime.now);
+      const result: ClaudeAccount = {
+        ...account,
+        signInState: email
+          ? ("signedIn" as const)
+          : capabilities
+            ? ("signedOut" as const)
+            : ("unknown" as const),
+        ...(email ? { email } : {}),
+        ...(capabilities?.subscriptionType ? { plan: capabilities.subscriptionType } : {}),
+        ...(capabilities?.usage
+          ? {
+              usageLimits: claudeUsageResponseToLimits({ response: capabilities.usage, checkedAt })
+                .limits,
+            }
+          : {}),
+      };
+      probeCache.put(key, fingerprint, now, result);
+      return result;
+    }),
+  );
 });

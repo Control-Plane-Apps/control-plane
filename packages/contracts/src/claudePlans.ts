@@ -21,6 +21,8 @@ export const ClaudeAccount = Schema.Struct({
   plan: Schema.optionalKey(TrimmedNonEmptyString),
   usageLimits: Schema.optionalKey(ServerProviderUsageLimits),
 });
+export type ClaudeAccount = typeof ClaudeAccount.Type;
+
 export const ClaudePlanChoice = Schema.Struct({
   accountId: Schema.NullOr(TrimmedNonEmptyString),
   revision: NonNegativeInt,

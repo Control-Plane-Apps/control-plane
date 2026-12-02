@@ -126,11 +126,11 @@ const receivePlan = Effect.gen(function* () {
   );
   if (Option.isNone(body)) return HttpServerResponse.text("Bad Request", { status: 400 });
   const { instanceId, role, revision, identity } = body.value;
-  const accounts = yield* probeClaudeAccounts(settings, instanceId);
+  const stateDir = (yield* ServerConfig).stateDir;
+  const accounts = yield* probeClaudeAccounts(settings, instanceId, stateDir);
   const matches = accounts.filter(
     (entry) => entry.email && claudeAccountIdentity(entry.email) === identity,
   );
-  const stateDir = (yield* ServerConfig).stateDir;
   const result = yield* Effect.try(() => {
     const store = new ClaudePlanChoiceStore(join(stateDir, "claude-plan-choices.sqlite"));
     try {

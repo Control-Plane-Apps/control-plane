@@ -4138,7 +4138,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ? yield* Ref.get(options.scopedLimitNames)
         : { overageIncluded: undefined };
       const limits = claudeRateLimitEventToUpdate(rateLimitInfo, names);
-      if (limits) {
+      if (limits && !context.startInput.claudeAccountId) {
         yield* offerRuntimeEvent({
           ...base,
           type: "account.rate-limits.updated",
