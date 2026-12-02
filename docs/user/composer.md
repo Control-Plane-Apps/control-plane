@@ -147,8 +147,12 @@ minutes long. Canceling, leaving the screen, or an audio interruption discards t
 recording and preserves your existing draft. While recording, the screen stays
 awake; it can sleep normally once recording stops.
 
-Transcription runs on your device. T3 Code deletes the temporary audio after
-transcription or cancellation; only the message text is sent when you submit.
+Transcription runs on your device unless a connected machine has an OpenAI API key.
+Then that machine transcribes the recording with OpenAI's `gpt-transcribe` model,
+which is more accurate, and works on any iPhone. Set `OPENAI_API_KEY` for the server,
+or save the key as `openai-api-key.bin` in the server's `userdata/secrets` folder,
+then reconnect. T3 Code deletes the temporary audio after transcription or
+cancellation; only the message text is sent when you submit.
 
 ## Commands and skills
 
