@@ -55,6 +55,7 @@ import { LoadingScreen } from "../../components/LoadingScreen";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { sidebarThreadReadAt } from "@t3tools/client-runtime/state/thread-status";
 import { markThreadVisited } from "../../state/thread-visits";
+import { isIPhone } from "../../lib/isIPhone";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { connectionTone } from "../connection/connectionTone";
 import {
@@ -1259,6 +1260,13 @@ function ThreadRouteContent(
               : phoneProject
                 ? projectHeader
                 : selectedThread.title,
+          // UIKit's editor style pins custom titles beside Back. Navigator centers them.
+          unstable_navigationItemStyle:
+            isIPhone && (assistantScreen !== null || assistantTimeline?.role === "coordinator")
+              ? "navigator"
+              : usesNativeHeaderGlass
+                ? "editor"
+                : undefined,
           headerTitleStyle: usesNativeHeaderGlass
             ? {
                 fontSize: 17,
