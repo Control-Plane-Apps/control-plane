@@ -22,7 +22,12 @@ import {
   isUsageLimitsCommand,
 } from "@t3tools/shared/usageLimits";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
-import { StackActions, useFocusEffect, useNavigation } from "@react-navigation/native";
+import {
+  StackActions,
+  useFocusEffect,
+  useIsFocused,
+  useNavigation,
+} from "@react-navigation/native";
 import type { ReactNode } from "react";
 import {
   memo,
@@ -301,20 +306,19 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   const bodyText = useScaledTextRole("body");
   const fallbackInputRef = useRef<ComposerEditorHandle>(null);
   const inputRef = props.editorRef ?? fallbackInputRef;
-  useFocusEffect(
-    useCallback(() => {
-      if (!props.replyContext) return;
-      const focus = () => inputRef.current?.focus();
-      const frame = requestAnimationFrame(focus);
-      const unsubscribe = navigation.addListener("transitionEnd", ({ data }) => {
-        if (!data.closing) focus();
-      });
-      return () => {
-        cancelAnimationFrame(frame);
-        unsubscribe();
-      };
-    }, [inputRef, navigation, props.replyContext]),
-  );
+  const routeFocused = useIsFocused();
+  useEffect(() => {
+    if (!routeFocused || !props.replyContext) return;
+    const focus = () => inputRef.current?.focus();
+    const frame = requestAnimationFrame(focus);
+    const unsubscribe = navigation.addListener("transitionEnd", ({ data }) => {
+      if (!data.closing) focus();
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      unsubscribe();
+    };
+  }, [routeFocused, inputRef, navigation, props.replyContext]);
   const [isFocused, setIsFocused] = useState(false);
   const pendingPastedTextAttachmentCountRef = useRef(0);
   const [pendingPastedTextAttachmentCount, setPendingPastedTextAttachmentCount] = useState(0);
