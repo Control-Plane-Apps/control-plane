@@ -2,7 +2,7 @@ import { useNavigation } from "@react-navigation/native";
 import { isGlobalAssistant } from "@t3tools/contracts";
 import { useRef, useState } from "react";
 import { Alert, Modal, Pressable, ScrollView, View } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText } from "../../components/AppText";
 import { ProjectMark } from "../../components/ProjectMark";
 import type { DraftComposerAttachment } from "../../lib/composerImages";
@@ -19,6 +19,7 @@ export function ShareDestinationControl({
 }) {
   const projects = useProjects();
   const navigation = useNavigation();
+  const insets = useSafeAreaInsets();
   const [visible, setVisible] = useState(false);
   const moving = useRef(false);
   const destinations = projects.filter(
@@ -31,7 +32,7 @@ export function ShareDestinationControl({
         onPress={() => setVisible(true)}
         className="self-start px-4 py-2"
       >
-        <AppText className="text-xs text-primary">Choose another Project</AppText>
+        <AppText className="text-xs text-foreground">Choose another Project</AppText>
       </Pressable>
       <Modal
         visible={visible}
@@ -39,11 +40,11 @@ export function ShareDestinationControl({
         animationType="slide"
         onRequestClose={() => setVisible(false)}
       >
-        <SafeAreaView className="flex-1 bg-sheet-solid">
+        <View className="flex-1 bg-sheet-solid" style={{ paddingBottom: insets.bottom }}>
           <View className="flex-row items-center justify-between px-5 py-3">
-            <AppText className="text-lg font-t3-bold">Share to</AppText>
+            <AppText className="text-lg font-t3-bold text-foreground">Share to</AppText>
             <Pressable accessibilityRole="button" onPress={() => setVisible(false)} className="p-2">
-              <AppText className="text-primary">Done</AppText>
+              <AppText className="text-foreground">Done</AppText>
             </Pressable>
           </View>
           <ScrollView>
@@ -92,12 +93,14 @@ export function ShareDestinationControl({
                     mark={project.mark}
                     size={22}
                   />
-                  <AppText>{isGlobalAssistant(project) ? "Assistant" : project.title}</AppText>
+                  <AppText className="text-foreground">
+                    {isGlobalAssistant(project) ? "Assistant" : project.title}
+                  </AppText>
                 </Pressable>
               );
             })}
           </ScrollView>
-        </SafeAreaView>
+        </View>
       </Modal>
     </>
   );
