@@ -14,6 +14,7 @@ import { YourMoveActions } from "../status/YourMoveActions";
 import { UndoBanner, useUndoNotice } from "../tasks/taskUi";
 import { useMobileTaskStore, useTaskToday } from "../tasks/useMobileTasks";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
+import { StatusProjectTag } from "./StatusProjectTag";
 import { AssistantSectionHeader, NeedsYouList } from "./NeedsYouList";
 import { useSentNeedsYouKeys, type NeedsYouActions } from "./useNeedsYouActions";
 import { type useMobileStatusOverview } from "./useMobileNeedsYou";
@@ -46,10 +47,17 @@ export function AssistantInputs({
               key={JSON.stringify([board.environmentId, board.projectId, status.id])}
               className="gap-2"
             >
-              <Text className="text-xs text-foreground-muted">
-                {board.projectTitle} · {formatElapsed(statusKindSince(status), now)}
-              </Text>
-              <Text className="text-base font-t3-semibold">{status.title}</Text>
+              <StatusProjectTag
+                projectId={board.projectId}
+                title={board.projectTitle}
+                mark={board.mark}
+              />
+              <View className="flex-row items-center gap-2">
+                <Text className="flex-1 text-base font-t3-semibold">{status.title}</Text>
+                <Text className="text-xs tabular-nums text-foreground-muted">
+                  {formatElapsed(statusKindSince(status), now)}
+                </Text>
+              </View>
               {status.action !== status.title ? (
                 <Text className="text-[15px] text-foreground-secondary">
                   {status.action ?? status.summary}

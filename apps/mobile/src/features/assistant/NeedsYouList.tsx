@@ -10,7 +10,7 @@ import { AppText as Text, AppTextInput } from "../../components/AppText";
 import { ReplyBar } from "../threads/ComposerReplyBar";
 import { T3KeyboardCommands } from "../../native/T3KeyboardCommands";
 import { FoundationCard } from "../../components/FoundationSurfaces";
-import { ProjectFavicon } from "../../components/ProjectFavicon";
+import { StatusProjectTag } from "./StatusProjectTag";
 import { mobileRadii } from "../../lib/mobileFoundations";
 import { needsYouAnswerLabel } from "./assistantScreen.logic";
 import { type NeedsYouActions, type NeedsYouItem } from "./useNeedsYouActions";
@@ -59,33 +59,18 @@ function NeedsYouCard(props: {
   const label = needsYouAnswerLabel(status.decision);
   return (
     <FoundationCard className="gap-2.5" style={{ borderRadius: mobileRadii.bubble }}>
-      <Pressable
-        disabled={!item.direct}
-        accessibilityLabel={`Open ${status.title} in ${projectSourceLabel(project)}`}
-        accessibilityRole="button"
-        className="flex-row items-center gap-2 self-start"
-        hitSlop={6}
-        onPress={() => actions.open(item)}
-        style={pressedOpacity}
-      >
-        <ProjectFavicon
-          environmentId={project.environmentId}
-          faviconPath={project.faviconPath}
+      <View className="flex-row items-center gap-2">
+        <StatusProjectTag
+          title={projectSourceLabel(project)}
           projectId={project.id}
-          assistant={project.assistant}
-          mark={project.mark}
-          projectIcon={project.projectIcon}
-          projectTitle={project.title}
-          size={16}
-          workspaceRoot={project.workspaceRoot}
+          mark={project.mark ?? item.mark}
+          accessibilityLabel={`Open ${status.title} in ${projectSourceLabel(project)}`}
+          onPress={item.direct ? () => actions.open(item) : undefined}
         />
-        <Text className="shrink text-xs text-foreground-muted">{projectSourceLabel(project)}</Text>
-        {item.direct ? (
-          <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-subtle" />
-        ) : (
+        {item.direct ? null : (
           <Text className="text-xs text-foreground-muted">{item.machineLabel}</Text>
         )}
-      </Pressable>
+      </View>
       <View className="flex-row items-center gap-2">
         <Text className="flex-1 text-base leading-[22px] font-t3-semibold">{status.title}</Text>
         <Text className="text-xs tabular-nums text-foreground-muted">

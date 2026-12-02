@@ -112,6 +112,7 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
             id: board.projectId,
             environmentId: board.environmentId,
             title: board.projectTitle,
+            mark: board.mark,
             projectIcon: null,
             faviconPath: null,
             workspaceRoot: null,
