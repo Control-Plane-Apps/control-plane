@@ -1,3 +1,4 @@
+import { ClaudePlanState, SetClaudePlanInput, SetClaudePlanResult } from "./claudePlans.ts";
 import {
   AssistantNeedsYouError,
   AssistantNeedsYouResult,
@@ -411,6 +412,8 @@ export const WS_METHODS = {
 
   // Server meta
   serverProbe: "server.probe",
+  serverGetClaudePlans: "server.getClaudePlans",
+  serverSetClaudePlan: "server.setClaudePlan",
   serverGetConfig: "server.getConfig",
   serverRefreshProviders: "server.refreshProviders",
   serverUpdateProvider: "server.updateProvider",
@@ -517,6 +520,18 @@ const WsServerProbeRpc = Rpc.make(WS_METHODS.serverProbe, {
   payload: Schema.Struct({}),
   success: Schema.Struct({}),
   error: EnvironmentAuthorizationError,
+});
+
+const WsServerGetClaudePlansRpc = Rpc.make(WS_METHODS.serverGetClaudePlans, {
+  payload: Schema.Struct({ instanceId: ProviderInstanceId }),
+  success: ClaudePlanState,
+  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+});
+
+const WsServerSetClaudePlanRpc = Rpc.make(WS_METHODS.serverSetClaudePlan, {
+  payload: SetClaudePlanInput,
+  success: SetClaudePlanResult,
+  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
 });
 
 const WsServerGetConfigRpc = Rpc.make(WS_METHODS.serverGetConfig, {
@@ -1542,6 +1557,8 @@ const WsSubscribeResourceTelemetryRpc = Rpc.make(WS_METHODS.subscribeResourceTel
 
 export const WsRpcGroup = RpcGroup.make(
   WsServerProbeRpc,
+  WsServerGetClaudePlansRpc,
+  WsServerSetClaudePlanRpc,
   WsServerGetConfigRpc,
   WsServerRefreshProvidersRpc,
   WsServerUpdateProviderRpc,

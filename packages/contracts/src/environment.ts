@@ -213,6 +213,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       server.updateServer runs its check -> download -> relaunch. Absent on
       desktop servers whose app predates the remote trigger, where clients
       must keep telling the user to update the app on that machine. */
+  claudePlanSelection: Schema.optionalKey(Schema.Boolean),
   desktopAppUpdate: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
