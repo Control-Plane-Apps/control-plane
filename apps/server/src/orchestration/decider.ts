@@ -68,6 +68,7 @@ import { decideAgentScheduleChange, decideScheduleRecord } from "./scheduleDecid
 import {
   decideStatusAutomate,
   decideStatusDismiss,
+  decideStatusAction,
   decideStatusDeadline,
   decideStatusSet,
   statusReplyEvents,
@@ -683,6 +684,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     case "project.status.automate":
       return yield* decideStatusAutomate(readModel, command);
 
+    case "project.status.action":
+      return yield* decideStatusAction(readModel, command);
     case "project.status.dismiss":
       return yield* decideStatusDismiss(readModel, command);
 

@@ -19,10 +19,10 @@ export function SidebarAssistantRow({
 }) {
   const { open, opening } = useOpenAssistant();
   const state = useAssistantNeedsYouState();
-  const needsYou = state.items.length;
+  const needsYou = state.items.length + state.moves.length;
   const incomplete =
     state.failed ||
-    state.items.some((item) => item.stale) ||
+    state.boards.some((board) => board.stale) ||
     state.machines.some(
       (machine) =>
         machine.state !== "online" && !state.liveEnvironmentIds.has(machine.environmentId),
@@ -55,7 +55,11 @@ export function SidebarAssistantRow({
           <span
             data-testid={incomplete ? "assistant-needs-you-stale" : undefined}
             className="workbench-sidebar-row-count workbench-sidebar-assistant-count inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1"
-            aria-label={`${needsYou} ${needsYou === 1 ? "question needs" : "questions need"} you${incomplete ? ". Question list may be stale or incomplete" : ""}`}
+            style={{
+              backgroundColor: state.items.length ? "var(--assistant-cheek)" : "var(--surface-3)",
+              color: state.items.length ? "var(--assistant-feat)" : "var(--text-2)",
+            }}
+            aria-label={`${needsYou} ${state.moves.length ? (needsYou === 1 ? "item needs" : "items need") : needsYou === 1 ? "question needs" : "questions need"} you${incomplete ? ". Question list may be stale or incomplete" : ""}`}
           >
             {needsYou}
           </span>

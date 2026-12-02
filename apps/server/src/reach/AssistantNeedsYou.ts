@@ -5,9 +5,13 @@ import {
   findGlobalAssistantProject,
   isProjectInAssistantReach,
   isStatusNeedingUser,
+  isStatusBoardVisible,
   ProjectId,
   ProjectStatus,
   ThreadId,
+  type AssistantStatusActionInput,
+  AssistantStatusActionResult,
+  type AssistantStatusBoard,
   type AssistantNeedsYouEntry,
   type AssistantNeedsYouMachine,
   type AssistantNeedsYouReplyInput,
@@ -36,12 +40,16 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { StatusListResult } from "../mcp/toolkits/agents/tools.ts";
 import { Reach, type ReachMachine } from "./Reach.ts";
 import type { ReachCaller } from "./reachProtocol.ts";
+import { makeStatusUserAction } from "./statusUserAction.ts";
 import { makeStatusQuestionReply } from "./statusQuestionReply.ts";
 
 // Opaque tuple keys keep machine and Project boundaries unambiguous.
 const scopedKey = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 export interface AssistantNeedsYouShape {
+  readonly action: (
+    input: AssistantStatusActionInput,
+  ) => Effect.Effect<AssistantStatusActionResult, AssistantNeedsYouError>;
   readonly read: Effect.Effect<AssistantNeedsYouResult, AssistantNeedsYouError>;
   readonly reply: (
     input: AssistantNeedsYouReplyInput,
@@ -56,7 +64,11 @@ const unavailable = Effect.fail(
 export const AssistantNeedsYou = Context.Reference<AssistantNeedsYouShape>(
   "t3/reach/AssistantNeedsYou",
   {
-    defaultValue: () => ({ read: unavailable, reply: () => unavailable }),
+    defaultValue: () => ({
+      action: () => unavailable,
+      read: unavailable,
+      reply: () => unavailable,
+    }),
   },
 );
 
@@ -114,6 +126,7 @@ export const make = Effect.gen(function* () {
   const snapshots = yield* ProjectionSnapshotQuery;
   const settings = yield* ServerSettingsService;
   const environment = yield* ServerEnvironment.ServerEnvironment;
+  const actLocally = yield* makeStatusUserAction;
   const replyLocally = yield* makeStatusQuestionReply;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -204,11 +217,11 @@ export const make = Effect.gen(function* () {
       }
       for (const project of overview.result?.projects ?? []) {
         let projectStale = overview.stale;
-        let statuses: ReadonlyArray<ProjectStatus> = project.needsYou.flatMap((entry) =>
-          entry.status === undefined ? [] : [entry.status],
-        );
+        let statuses: ReadonlyArray<ProjectStatus> =
+          project.statuses ??
+          project.needsYou.flatMap((entry) => (entry.status === undefined ? [] : [entry.status]));
         // Older peers already expose full boards through status.list. Do not invent a question revision.
-        if (project.needsYou.some((entry) => entry.status === undefined)) {
+        if (project.statuses === undefined) {
           // A separately fetched legacy board may be newer than this overview's version.
           snapshotSequence = undefined;
           const board = {
@@ -265,6 +278,7 @@ export const make = Effect.gen(function* () {
             machineLabel: machine.label,
             projectId: ProjectId.make(project.projectId),
             projectTitle: project.title,
+            ...(project.mark ? { mark: project.mark } : {}),
             coordinatorThreadId: ThreadId.make(project.coordinatorThreadId),
             stale: projectStale,
           },
@@ -339,6 +353,7 @@ export const make = Effect.gen(function* () {
   const read = Effect.gen(function* () {
     const current = yield* context;
     const self = yield* environment.getDescriptor;
+    const boards: AssistantStatusBoard[] = [];
     const items: AssistantNeedsYouEntry[] = [];
     const machines: AssistantNeedsYouMachine[] = [
       {
@@ -353,6 +368,7 @@ export const make = Effect.gen(function* () {
       source: Omit<AssistantNeedsYouEntry, "status">,
       statuses: ReadonlyArray<ProjectStatus>,
     ) => {
+      boards.push({ ...source, statuses: statuses.filter(isStatusBoardVisible) });
       for (const status of statuses) {
         if (status.decision === undefined || !isStatusNeedingUser(status)) continue;
         const key = scopedKey([source.environmentId, source.projectId, status.id]);
@@ -370,6 +386,7 @@ export const make = Effect.gen(function* () {
           machineLabel: self.label,
           projectId: project.id,
           projectTitle: project.title,
+          ...(project.mark ? { mark: project.mark } : {}),
           coordinatorThreadId: project.assistant!.coordinatorThreadId,
           stale: false,
         },
@@ -405,7 +422,7 @@ export const make = Effect.gen(function* () {
           add(entry.source, entry.statuses);
       }
     }
-    return { items: sortNeedsYou(items), machines };
+    return { items: sortNeedsYou(items), machines, boards };
   });
   const reply: AssistantNeedsYouShape["reply"] = (input) =>
     Effect.gen(function* () {
@@ -444,7 +461,33 @@ export const make = Effect.gen(function* () {
           ),
         );
     });
-  return { read, reply } satisfies AssistantNeedsYouShape;
+  const action: AssistantNeedsYouShape["action"] = (input) =>
+    Effect.gen(function* () {
+      if (input.environmentId === (yield* environment.getEnvironmentId))
+        return yield* actLocally(input);
+      const current = yield* context;
+      if (!isProjectInAssistantReach(current.settings, input.projectId))
+        return yield* new AssistantNeedsYouError({
+          detail: "This Project is outside the Assistant's reach.",
+        });
+      const machine = (yield* reach.machines).find((m) => m.id === input.environmentId);
+      if (!machine)
+        return yield* new AssistantNeedsYouError({
+          detail: "This machine is no longer linked to the Assistant.",
+        });
+      const result = yield* reach
+        .call(machine, "status.action", input, current.caller, AssistantStatusActionResult, {
+          fresh: true,
+        })
+        .pipe(Effect.mapError((e) => new AssistantNeedsYouError({ detail: e.detail })));
+      const cache = peerReads.get(machine.id);
+      if (cache) {
+        cache.generation++;
+        delete cache.value;
+      }
+      return result;
+    });
+  return { read, reply, action } satisfies AssistantNeedsYouShape;
 });
 
 export const AssistantNeedsYouLive = Layer.effect(AssistantNeedsYou, make).pipe(

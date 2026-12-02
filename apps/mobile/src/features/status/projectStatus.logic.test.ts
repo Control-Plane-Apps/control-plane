@@ -2,7 +2,6 @@ import { parseStatusReply, type ProjectStatus } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  applyStatusDismissals,
   applyStatusReplyTag,
   describeDecisionDeadline,
   formatStatusAge,
@@ -35,38 +34,31 @@ const decision = {
   openedAt: OPENED,
 };
 
-it("checks off Done rows in order and undoes only successful changes", async () => {
-  const rows = ["first", "stale", "last"].map((id) => status({ id, state: "done" }));
-  const checked: string[] = [];
-  const changed = await applyStatusDismissals(rows, async (row) => {
-    await Promise.resolve();
-    checked.push(row.id);
-    return row.id !== "stale";
-  });
-  expect(checked).toEqual(["first", "stale", "last"]);
-  const restored: string[] = [];
-  await applyStatusDismissals(changed, async (row) => {
-    restored.push(row.id);
-    return true;
-  });
-  expect(restored).toEqual(["first", "last"]);
-});
-
 describe("groupProjectStatuses", () => {
   it("orders Needs you, In progress, Queued, Done and moves answered questions to In progress", () => {
-    const groups = groupProjectStatuses([
-      status({ id: "done", state: "done" }),
-      status({ id: "checked", state: "done", dismissedAt: OPENED }),
-      status({ id: "queued", state: "queued" }),
-      status({ id: "answered", state: "needs-you", decision: { ...decision, answeredAt: OPENED } }),
-      status({ id: "ask", state: "needs-you", decision }),
-      status({ id: "work", state: "working" }),
-    ]);
+    const groups = groupProjectStatuses(
+      [
+        status({ id: "done", state: "done" }),
+        status({ id: "checked", state: "done", dismissedAt: OPENED }),
+        status({ id: "queued", state: "queued" }),
+        status({
+          id: "answered",
+          state: "needs-you",
+          decision: { ...decision, answeredAt: OPENED },
+        }),
+        status({ id: "ask", state: "needs-you", decision }),
+        status({ id: "work", state: "working" }),
+        status({ id: "move", state: "needs-you" }),
+        status({ id: "wait", state: "queued", kind: "waiting", waitingOn: "Partner" }),
+      ],
+      new Set(),
+    );
     expect(groups.map((g) => [g.group, g.statuses.map((s) => s.id)])).toEqual([
       ["needs-you", ["ask"]],
+      ["your-move", ["move"]],
       ["in-progress", ["answered", "work"]],
+      ["waiting", ["wait"]],
       ["queued", ["queued"]],
-      ["done", ["done"]],
     ]);
   });
 });

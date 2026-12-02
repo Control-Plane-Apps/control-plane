@@ -12,7 +12,6 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   canToggleAutoAccept,
   decisionKey,
-  declineReplyText,
   describeDecisionDeadline,
   describeLiveAgent,
   formatDeadlineShort,
@@ -46,8 +45,8 @@ describe("status groups", () => {
   };
 
   it("files each row where it reads truthfully", () => {
-    expect(statusGroupOf({ state: "needs-you", decision: question })).toBe("needs-you");
-    expect(statusGroupOf({ state: "needs-you" })).toBe("needs-you");
+    expect(statusGroupOf({ state: "needs-you", decision: question })).toBe("decide");
+    expect(statusGroupOf({ state: "needs-you" })).toBe("your-move");
     // Answered: waiting on the coordinator, not on the user.
     expect(
       statusGroupOf({
@@ -71,11 +70,19 @@ describe("status groups", () => {
     expect(
       groups.map(({ group, statuses }) => [group, statuses.map((status) => status.id)]),
     ).toEqual([
-      ["needs-you", ["d"]],
+      ["decide", ["d"]],
       ["in-progress", ["c", "b"]],
-      ["done", ["a", "e"]],
     ]);
     expect(groupProjectStatuses([])).toEqual([]);
+  });
+
+  it("hides every finished and schedule-driven row on the first render", () => {
+    const rows = [
+      { id: "finished", state: "done", doneAt: at(0) },
+      { id: "pinned", state: "done", doneAt: at(0), pinned: true },
+      { id: "schedule", state: "queued", scheduleId: "daily-summary" },
+    ] as const;
+    expect(groupProjectStatuses(rows)).toEqual([]);
   });
 
   it("leaves out finished rows the user checked off, and the group when none remain", () => {
@@ -86,7 +93,6 @@ describe("status groups", () => {
     ]);
     expect(groups.map(({ group, statuses }) => [group, statuses.map((s) => s.id)])).toEqual([
       ["in-progress", ["c"]],
-      ["done", ["b"]],
     ]);
     expect(
       groupProjectStatuses([{ id: "a", state: "done", dismissedAt: "2026-11-10T12:00:00.000Z" }]),
@@ -131,7 +137,7 @@ describe("age and staleness", () => {
     expect(formatStatusAge(at(-50 * HOUR), NOW)).toBe("2d ago");
   });
 
-  it("marks a record stale once it is a day old", () => {
+  it("marks a record stale once it reaches the shared age threshold", () => {
     expect(isStatusStale(at(-PROJECT_STATUS_STALE_MS + 60_000), NOW)).toBe(false);
     expect(isStatusStale(at(-PROJECT_STATUS_STALE_MS), NOW)).toBe(true);
     expect(isStatusStale("not a date", NOW)).toBe(false);
@@ -285,8 +291,8 @@ describe("replies", () => {
     });
   });
 
-  it("queues a decline as a versioned reply and disables both one-click answers", () => {
-    const prompt = declineReplyText(payouts, payouts.decision);
+  it("recognizes a legacy versioned decline in the queue or conversation", () => {
+    const prompt = `Re: Payouts [status:payouts@${Date.parse(payouts.decision.openedAt)}]\n\nDecline`;
     expect(parseStatusReply(prompt)).toEqual({
       title: "Payouts",
       statusId: "payouts",
@@ -393,14 +399,14 @@ describe("stalled rows and freshness", () => {
     updatedAt: ago(5),
   });
 
-  it("puts stalled rows at the top of In progress, even a queued one", () => {
+  it("puts stalled work first without changing the queued rollup", () => {
     const groups = groupProjectStatuses(
       [row("a", "working"), row("b", "working"), row("q", "queued"), row("d", "done")],
       new Set(["b", "q"]),
     );
     expect(groups.map((group) => [group.group, group.statuses.map((s) => s.id)])).toEqual([
-      ["in-progress", ["b", "q", "a"]],
-      ["done", ["d"]],
+      ["in-progress", ["b", "a"]],
+      ["queued", ["q"]],
     ]);
   });
 

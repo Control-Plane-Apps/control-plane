@@ -23,6 +23,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { toastManager } from "../ui/toast";
 
 export interface NewTaskInput {
+  readonly taskId?: TaskId;
   readonly title: string;
   readonly notes?: string;
   readonly home: TaskHome;
@@ -79,7 +80,7 @@ export function useTaskActions(environmentId: EnvironmentId | null) {
     return {
       available: environmentId !== null,
       create: async (input: NewTaskInput): Promise<TaskId | null> => {
-        const taskId = newTaskId();
+        const taskId = input.taskId ?? newTaskId();
         const ok = await run("Could not add the task", (id) =>
           create({
             environmentId: id,

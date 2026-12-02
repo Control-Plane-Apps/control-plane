@@ -3,12 +3,14 @@ import { useState } from "react";
 import { sentNeedsYouKey } from "./useMobileNeedsYou";
 import { KeyboardAvoidingView, Modal, Platform, Pressable, View } from "react-native";
 
+import { useMinuteNow } from "../../lib/useMinuteNow";
+import { formatElapsed } from "../status/projectStatus.logic";
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
 import { ReplyBar } from "../threads/ComposerReplyBar";
 import { T3KeyboardCommands } from "../../native/T3KeyboardCommands";
 import { FoundationCard } from "../../components/FoundationSurfaces";
-import { ProjectFavicon } from "../../components/ProjectFavicon";
+import { StatusProjectTag } from "./StatusProjectTag";
 import { mobileRadii } from "../../lib/mobileFoundations";
 import { needsYouAnswerLabel } from "./assistantScreen.logic";
 import { type NeedsYouActions, type NeedsYouItem } from "./useNeedsYouActions";
@@ -46,6 +48,7 @@ export function AssistantSectionHeader(props: {
 function NeedsYouCard(props: {
   readonly item: NeedsYouItem;
   readonly sent: boolean;
+  readonly now: number;
   readonly actions: NeedsYouActions;
 }) {
   const { item, actions, sent } = props;
@@ -56,34 +59,24 @@ function NeedsYouCard(props: {
   const label = needsYouAnswerLabel(status.decision);
   return (
     <FoundationCard className="gap-2.5" style={{ borderRadius: mobileRadii.bubble }}>
-      <Pressable
-        disabled={!item.direct}
-        accessibilityLabel={`Open ${status.title} in ${projectSourceLabel(project)}`}
-        accessibilityRole="button"
-        className="flex-row items-center gap-2 self-start"
-        hitSlop={6}
-        onPress={() => actions.open(item)}
-        style={pressedOpacity}
-      >
-        <ProjectFavicon
-          environmentId={project.environmentId}
-          faviconPath={project.faviconPath}
+      <View className="flex-row items-center gap-2">
+        <StatusProjectTag
+          title={projectSourceLabel(project)}
           projectId={project.id}
-          assistant={project.assistant}
-          mark={project.mark}
-          projectIcon={project.projectIcon}
-          projectTitle={project.title}
-          size={16}
-          workspaceRoot={project.workspaceRoot}
+          mark={project.mark ?? item.mark}
+          accessibilityLabel={`Open ${status.title} in ${projectSourceLabel(project)}`}
+          onPress={item.direct ? () => actions.open(item) : undefined}
         />
-        <Text className="shrink text-xs text-foreground-muted">{projectSourceLabel(project)}</Text>
-        {item.direct ? (
-          <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-subtle" />
-        ) : (
+        {item.direct ? null : (
           <Text className="text-xs text-foreground-muted">{item.machineLabel}</Text>
         )}
-      </Pressable>
-      <Text className="text-base leading-[22px] font-t3-semibold">{status.title}</Text>
+      </View>
+      <View className="flex-row items-center gap-2">
+        <Text className="flex-1 text-base leading-[22px] font-t3-semibold">{status.title}</Text>
+        <Text className="text-xs tabular-nums text-foreground-muted">
+          {formatElapsed(status.decision.openedAt, props.now)}
+        </Text>
+      </View>
       <Text className="text-[15px] leading-[22px] text-foreground-secondary">
         {status.decision.question}
       </Text>
@@ -115,7 +108,7 @@ function NeedsYouCard(props: {
           </Text>
         </Pressable>
         <Pressable
-          accessibilityLabel={`Reply to ${status.title}`}
+          accessibilityLabel={`Other, reply to ${status.title}`}
           accessibilityRole="button"
           className="min-h-[38px] justify-center px-4"
           hitSlop={{ top: 3, bottom: 3 }}
@@ -123,7 +116,7 @@ function NeedsYouCard(props: {
           onPress={() => (item.direct ? actions.reply(item) : setComposing(true))}
           style={pressedOpacity}
         >
-          <Text className="text-[14.5px] font-t3-medium text-foreground-secondary">Reply</Text>
+          <Text className="text-[14.5px] font-t3-medium text-foreground-secondary">Other</Text>
         </Pressable>
       </View>
       {composing && !item.stale ? (
@@ -185,11 +178,13 @@ export function NeedsYouList(props: {
   readonly sentKeys: ReadonlySet<string>;
   readonly actions: NeedsYouActions;
 }) {
+  const now = useMinuteNow();
   return (
     <View className="gap-3">
       {props.items.map((item) => (
         <NeedsYouCard
           key={`${item.project.environmentId}:${item.project.id}:${item.status.id}:${item.status.decision.openedAt}`}
+          now={now}
           item={item}
           sent={props.sentKeys.has(sentNeedsYouKey(item))}
           actions={props.actions}

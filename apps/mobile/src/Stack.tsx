@@ -698,7 +698,7 @@ export const RootStack = createNativeStackNavigator({
     AssistantNeedsYou: createNativeStackScreen({
       screen: AssistantNeedsYouRouteScreen,
       linking: "assistant/needs-you/:environmentId",
-      options: { ...GLASS_HEADER_OPTIONS, title: "Needs you" },
+      options: { ...GLASS_HEADER_OPTIONS, title: "Overview" },
     }),
     ThreadTerminal: createNativeStackScreen({
       screen: ThreadTerminalRouteScreen,

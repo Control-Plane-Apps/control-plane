@@ -1,18 +1,19 @@
 import { resolveSidebarThreadStatus } from "@t3tools/client-runtime/state/thread-status";
 import {
-  PROJECT_STATUS_STALE_MS,
   isStatusDecisionButtonBody,
   isAutoAcceptArmed,
   parseStatusReply,
   recommendedAnswerLabel,
   sortProjectStatuses,
-  statusDecisionButtonReplyText,
+  statusKindOf,
+  type ProjectStatusKind,
   statusStallOf,
   visibleProjectStatuses,
   type StatusAgentShell,
   type StatusStall,
   type OrchestrationThreadShell,
   type ProjectStatus,
+  type Task,
   type ProjectStatusDecision,
 } from "@t3tools/contracts";
 
@@ -20,55 +21,57 @@ import { formatElapsedDurationLabel } from "../../timestampFormat";
 
 // Pure presentation for the coordinator's Status panel.
 
-export type StatusGroup = "needs-you" | "in-progress" | "queued" | "done";
+export type StatusGroup = ProjectStatusKind;
 
 export const STATUS_GROUP_LABEL: Record<StatusGroup, string> = {
-  "needs-you": "Needs you",
+  decide: "Decide",
+  "your-move": "Your move",
+  waiting: "Waiting on others",
   "in-progress": "In progress",
   queued: "Queued",
   done: "Done",
 };
 
 const STATUS_GROUP_ORDER: ReadonlyArray<StatusGroup> = [
-  "needs-you",
+  "decide",
+  "your-move",
   "in-progress",
+  "waiting",
   "queued",
-  "done",
 ];
 
 /**
  * Where a row reads truthfully: a question the user already answered waits on
  * the coordinator, so it sits with the work in progress until it is cleared.
  */
-export function statusGroupOf(status: Pick<ProjectStatus, "state" | "decision">): StatusGroup {
-  switch (status.state) {
-    case "needs-you":
-      return status.decision?.answeredAt !== undefined ? "in-progress" : "needs-you";
-    case "working":
-      return "in-progress";
-    case "queued":
-      return "queued";
-    case "done":
-      return "done";
-  }
+export function statusGroupOf(
+  status: Pick<ProjectStatus, "state" | "kind" | "decision">,
+): StatusGroup {
+  const kind = statusKindOf(status);
+  return kind === "decide" && status.decision?.answeredAt !== undefined ? "in-progress" : kind;
+}
+
+/** A successful Add to Tasks leaves only the task visible while its board confirmation travels. */
+export function statusesOutsideTasks(rows: readonly ProjectStatus[], tasks: readonly Task[]) {
+  const taskIds = new Set(tasks.map((task) => task.id));
+  return rows.filter(
+    (row) => !(statusKindOf(row) === "your-move" && row.taskId && taskIds.has(row.taskId)),
+  );
 }
 
 /**
  * Non-empty groups in panel order, each keeping the coordinator's order.
- * Finished rows the user checked off are left out. Stalled rows (by id) sit
- * at the top of In progress, whatever state they claim, so they are seen.
+ * Stalled rows lead their In progress group. Every surface groups by the same kind.
  */
 export function groupProjectStatuses<
-  T extends Pick<ProjectStatus, "id" | "state" | "decision" | "dismissedAt">,
+  T extends Pick<ProjectStatus, "id" | "state" | "kind" | "decision" | "dismissedAt">,
 >(
   statuses: ReadonlyArray<T>,
   stalledIds: ReadonlySet<string> = new Set(),
 ): ReadonlyArray<{ readonly group: StatusGroup; readonly statuses: ReadonlyArray<T> }> {
   const sorted = sortProjectStatuses(visibleProjectStatuses(statuses));
-  const groupOf = (status: T) =>
-    stalledIds.has(status.id) ? "in-progress" : statusGroupOf(status);
   return STATUS_GROUP_ORDER.flatMap((group) => {
-    const members = sorted.filter((status) => groupOf(status) === group);
+    const members = sorted.filter((status) => statusGroupOf(status) === group);
     const ordered =
       group === "in-progress"
         ? [
@@ -135,10 +138,7 @@ export function formatStatusAge(updatedAt: string, nowMs: number): string {
   return `${label} ago`;
 }
 
-export function isStatusStale(updatedAt: string, nowMs: number): boolean {
-  const at = Date.parse(updatedAt);
-  return Number.isFinite(at) && nowMs - at >= PROJECT_STATUS_STALE_MS;
-}
+export { isStatusStale } from "@t3tools/contracts";
 
 function startOfDay(date: Date): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
@@ -267,15 +267,6 @@ export function describeLiveAgent(
 
 export const ASK_FOR_UPDATE_PROMPT = "Any update?";
 
-export const DECLINE_RECOMMENDATION = "Decline";
-
-export function declineReplyText(
-  status: Pick<ProjectStatus, "id" | "title">,
-  decision: Pick<ProjectStatusDecision, "openedAt">,
-): string {
-  return statusDecisionButtonReplyText(status, decision, DECLINE_RECOMMENDATION);
-}
-
 // Shared with the server, which sends the same answer from an iPhone notification.
 export { recommendationReplyText } from "@t3tools/contracts";
 
@@ -366,12 +357,12 @@ export function isRecommendationPending(input: {
 export type StatusReplyPlacement = "question" | "answered" | "header";
 
 export function statusReplyPlacement(
-  status: Pick<ProjectStatus, "state" | "decision">,
+  status: Pick<ProjectStatus, "state" | "kind" | "decision">,
   group: StatusGroup = statusGroupOf(status),
 ): StatusReplyPlacement {
   const decision = status.decision;
   if (decision?.answeredAt !== undefined) return "answered";
-  if (decision !== undefined && group === "needs-you") return "question";
+  if (decision !== undefined && group === "decide") return "question";
   return "header";
 }
 

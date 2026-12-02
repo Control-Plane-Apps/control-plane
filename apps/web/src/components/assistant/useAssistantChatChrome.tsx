@@ -1,4 +1,4 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   askAnswerMessageIds,
   collectAskCards,
@@ -9,7 +9,8 @@ import { taskCounts } from "@t3tools/client-runtime/state/projects";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   ASSISTANT_BRIEF_SCHEDULE_ID,
-  isStatusNeedingUser,
+  type AssistantStatusBoard as StatusBoard,
+  type AssistantNeedsYouEntry,
   type EnvironmentId,
   type OrchestrationMessage,
   type OrchestrationThreadActivity,
@@ -20,6 +21,9 @@ import { describeCadence } from "@t3tools/shared/schedules";
 import { useNavigate } from "@tanstack/react-router";
 import { type ReactNode, useCallback, useMemo } from "react";
 
+import { useComposerHandleContext } from "~/composerHandleContext";
+import { setComposerReply } from "../chat/composerReplyContext";
+import { remoteStatusReplyTagFor } from "../status/statusReplyStore";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { useAssistantOverviewStore } from "./assistantOverviewStore";
 import { useProjects, useThreadShellsForProjectRefs } from "~/state/entities";
@@ -73,11 +77,11 @@ export function useAssistantChatChrome(input: {
   const { project, environmentId, threadId } = input;
   const enabled = project !== null && environmentId !== null && isGlobalAssistant(project);
   const navigate = useNavigate();
+  const composer = useComposerHandleContext();
   const projects = useProjects();
   const send = useSendToThread();
   const inboxKey = `${environmentId}:${threadId}`;
   const assistantSettings = useAssistantHomeEnvironment()?.serverConfig?.settings.assistant ?? null;
-  const reach = assistantSettings?.projects ?? null;
   const needsYouState = useAssistantNeedsYouState();
   const needsYou = needsYouState.items;
   const { tasks } = useTasks();
@@ -116,11 +120,6 @@ export function useAssistantChatChrome(input: {
           .filter((candidate) => candidate.environmentId === environmentId)
           .map((candidate) => [candidate.id as string, candidate] as const),
       ),
-    [environmentId, projects],
-  );
-
-  const environmentProjects = useMemo(
-    () => projects.filter((candidate) => candidate.environmentId === environmentId),
     [environmentId, projects],
   );
 
@@ -182,32 +181,28 @@ export function useAssistantChatChrome(input: {
   const openTasks = () => void navigate({ to: "/tasks/$view", params: { view: "today" } });
   const openSettings = () => void navigate({ to: "/settings/assistant" });
 
-  const boardProjects = environmentProjects.filter(
-    (candidate) =>
-      candidate.assistant != null &&
-      candidate.assistant.archivedAt == null &&
-      !isGlobalAssistant(candidate) &&
-      (reach === null || reach.includes(candidate.id)),
-  );
   const ref = scopeThreadRef(environmentId, threadId);
-  const homeItems = boardProjects.flatMap((candidate) =>
-    (candidate.assistant?.statuses ?? [])
-      .filter((status) => status.decision === undefined && isStatusNeedingUser(status))
-      .map((status) => ({
-        key: `${candidate.id}:${status.id}`,
-        projectTitle: candidate.title,
-        projectId: candidate.id,
-        mark: candidate.mark,
-        title: status.title,
-        summary: status.summary,
-        onOpen: () => {
-          useAssistantOverviewStore
-            .getState()
-            .setStatusProjectKey(`${environmentId}:${candidate.id}`);
-          useRightPanelStore.getState().open(ref, "status");
-        },
-      })),
-  );
+  const openBoard = (board: StatusBoard) => {
+    useAssistantOverviewStore
+      .getState()
+      .setStatusProjectKey(`${board.environmentId}:${board.projectId}`);
+    useRightPanelStore.getState().open(ref, "status");
+  };
+  const homeItems = needsYouState.moves.map(({ board, status }) => ({
+    key: JSON.stringify([board.environmentId, board.projectId, status.id]),
+    title: status.title,
+    summary: status.action ?? status.summary,
+    projectTitle: board.projectTitle,
+    projectId: board.projectId,
+    mark: projects.find(
+      (project) => project.id === board.projectId && project.environmentId === board.environmentId,
+    )?.mark,
+    onOpen: () => openBoard(board),
+  }));
+  const replyToRemote = (entry: AssistantNeedsYouEntry) => {
+    setComposerReply(scopedThreadKey(ref), { kind: "status", tag: remoteStatusReplyTagFor(entry) });
+    composer?.current?.focusAtEnd();
+  };
 
   return {
     header: (
@@ -228,11 +223,18 @@ export function useAssistantChatChrome(input: {
         composerThreadId={threadId}
         needsYou={needsYou}
         needsYouStatus={needsYouState}
+        onOpenBoard={openBoard}
         asks={asks}
         tasksToday={tasksReach === "off" ? null : { count: tasksTodayCount, onOpen: openTasks }}
       />
     ),
-    statusBoard: <AssistantStatusBoard projects={boardProjects} />,
+    statusBoard: (
+      <AssistantStatusBoard
+        projects={projects}
+        state={needsYouState}
+        onRemoteReply={replyToRemote}
+      />
+    ),
     emptyTimeline: (
       <AssistantTodayEmpty
         kind={threadId === coordinatorId ? "today" : "channel"}

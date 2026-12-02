@@ -369,7 +369,8 @@ export function useTaskActions(
       /** The Mac is the source here: everything goes through it. */
       macReachable: environmentId !== null,
       create: async (input: NewTaskInput): Promise<TaskId | null> => {
-        const taskId = uuidv4() as TaskId;
+        const taskId = input.taskId ?? (uuidv4() as TaskId);
+        if (input.taskId && macKnows(taskId)) return taskId;
         const ok = await run("Could not add the task", (id) =>
           create({
             environmentId: id,

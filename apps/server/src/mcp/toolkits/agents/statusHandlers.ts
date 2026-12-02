@@ -19,6 +19,9 @@ import {
   MessageId,
   countStatusesNeedingUser,
   isStatusAgentLive,
+  isStatusBoardVisible,
+  withStatusKind,
+  statusStateForKind,
   type OrchestrationAgentMessageSource,
   ProjectId,
   type ProjectStatus,
@@ -38,6 +41,10 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Toolkit from "effect/unstable/ai/Toolkit";
 
+import {
+  statusStaleReason,
+  STATUS_BOARD_SOFT_CAP,
+} from "../../../orchestration/statusFreshness.ts";
 import { agentSendId } from "../../../orchestration/agentProtocol.ts";
 import { OrchestrationCommandInvariantError } from "../../../orchestration/Errors.ts";
 import * as OrchestrationEngine from "../../../orchestration/Services/OrchestrationEngine.ts";
@@ -112,10 +119,11 @@ export function statusWriteWarning(
   stallMinutes: number,
 ): string | undefined {
   if (status === null || stallMinutes <= 0 || status.dismissedAt !== undefined) return undefined;
+  if (!isStatusBoardVisible(status) || status.kind === "waiting") return undefined;
   const linked = (status.agents?.length ?? 0) > 0;
   if (linked && (status.state === "working" || status.state === "queued")) {
     if (agents.some(isStatusAgentLive)) return undefined;
-    return `This row says ${status.state}, but none of its agents is running. If nobody is on it now, set it to queued, done or needs-you, or link the agent that is. Left as is, the user sees it as Stalled after ${stallMinutes} minutes.`;
+    return `This row says ${status.state}, but none of its agents is running. If nobody is on it now, set kind to queued, done or waiting (with waitingOn), or link the agent that is. Left as is, the user sees it as Stalled after ${stallMinutes} minutes.`;
   }
   if (!linked && status.state === "working") {
     return `This row says working with no agent linked. Link the agent doing it (agents), or the user sees it as Stalled once it goes ${stallMinutes} minutes without an update.`;
@@ -125,6 +133,8 @@ export function statusWriteWarning(
 
 /** Tool input to the command's change. Flat on the wire because OpenCode stringifies nested unions. */
 export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | string {
+  if (!input.kind)
+    return "A Status write requires kind: decide, your-move, in-progress, waiting, queued or done.";
   if (input.remove === true) return { kind: "remove", id: input.id };
   const deadline =
     input.deadline === undefined
@@ -139,7 +149,12 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
     kind: "upsert",
     id: input.id,
     ...(input.title !== undefined ? { title: input.title } : {}),
-    ...(input.state !== undefined ? { state: input.state } : {}),
+    statusKind: input.kind,
+    ...(input.scheduleId !== undefined ? { scheduleId: input.scheduleId?.trim() || null } : {}),
+    state: statusStateForKind(input.kind),
+    ...(input.action !== undefined ? { action: input.action } : {}),
+    ...(input.url !== undefined ? { url: input.url } : {}),
+    ...(input.waitingOn !== undefined ? { waitingOn: input.waitingOn } : {}),
     ...(input.summary !== undefined ? { summary: input.summary } : {}),
     ...(input.detail !== undefined ? { detail: input.detail } : {}),
     ...(input.agents !== undefined ? { agents: input.agents.map((id) => ThreadId.make(id)) } : {}),
@@ -155,6 +170,7 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
               : DateTime.formatIso(DateTime.makeUnsafe(Date.parse(deadline))),
         }
       : {}),
+    ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
     ...(input.clearDecision !== undefined ? { clearDecision: input.clearDecision } : {}),
   };
 }
@@ -234,20 +250,53 @@ export const makeStatusCore = Effect.gen(function* () {
       Effect.map((row) => Option.getOrUndefined(row)?.assistant?.statuses ?? []),
     );
 
-  const list = (projectId: ProjectId) =>
+  const inspectBoard = (
+    statuses: ReadonlyArray<ProjectStatus>,
+    nowMs: number,
+    includeHidden = false,
+  ) =>
     Effect.gen(function* () {
-      const statuses = sortProjectStatuses(yield* readStatuses(projectId));
       const minutes = yield* stallMinutes;
+      let visibleCount = 0;
+      const scope = includeHidden ? statuses : statuses.filter(isStatusBoardVisible);
+      return yield* Effect.forEach(sortProjectStatuses(scope), (raw) =>
+        Effect.gen(function* () {
+          const status = withStatusKind(raw);
+          const hidden = !isStatusBoardVisible(status);
+          if (!hidden) visibleCount++;
+          const agents = hidden ? [] : yield* agentShells(status);
+          const stale = statusStaleReason(
+            status,
+            agents,
+            nowMs,
+            visibleCount > STATUS_BOARD_SOFT_CAP,
+          );
+          const stall = hidden ? null : statusStallOf(status, agents, nowMs, minutes);
+          return { status, stale, stall, agents };
+        }),
+      );
+    });
+
+  const list = (
+    projectId: ProjectId,
+    input: Pick<StatusListInput, "stale" | "includeHidden"> = {},
+  ) =>
+    Effect.gen(function* () {
       const nowMs = Date.parse(DateTime.formatIso(yield* DateTime.now));
-      const stalled = yield* Effect.forEach(statuses, (status) =>
-        agentShells(status).pipe(
-          Effect.map((agents) => {
-            const stall = statusStallOf(status, agents, nowMs, minutes);
-            return stall === null ? [] : [{ id: status.id, reason: stall.reason }];
-          }),
+      const rows = (yield* inspectBoard(
+        yield* readStatuses(projectId),
+        nowMs,
+        input.includeHidden,
+      )).filter((row) => !input.stale || row.stale !== undefined);
+      const stalled = rows.flatMap(({ status, stall }) =>
+        stall ? [{ id: status.id, reason: stall.reason }] : [],
+      );
+      return {
+        statuses: rows.map(({ status, stale }) =>
+          stale === undefined ? status : { ...status, stale },
         ),
-      ).pipe(Effect.map((rows) => rows.flat()));
-      return { statuses, ...(stalled.length > 0 ? { stalled } : {}) } satisfies StatusListResult;
+        ...(stalled.length > 0 ? { stalled } : {}),
+      } satisfies StatusListResult;
     });
 
   const set = (writer: StatusWriter, input: StatusSetInput, commandKey?: string) =>
@@ -272,15 +321,25 @@ export const makeStatusCore = Effect.gen(function* () {
         yield* noteCoordinator(writer, writer.note, change, createdAt);
       }
       const statuses = yield* readStatuses(projectId);
-      const saved = statuses.find((status) => status.id === input.id) ?? null;
-      const warning =
-        saved === null
-          ? undefined
-          : statusWriteWarning(saved, yield* agentShells(saved), yield* stallMinutes);
+      const rows = yield* inspectBoard(statuses, Date.parse(createdAt));
+      const saved = rows.find((row) => row.status.id === input.id);
+      const visibleCount = rows.length;
+      const rawSaved = saved?.status ?? statuses.find((row) => row.id === input.id);
+      const warning = saved && statusWriteWarning(saved.status, saved.agents, yield* stallMinutes);
+      const stale = rows.flatMap(({ status, stale: reason }) =>
+        reason === undefined ? [] : [{ id: status.id, title: status.title, reason }],
+      );
       return {
         id: input.id,
-        status: saved,
+        status: rawSaved ? withStatusKind(rawSaved) : null,
         needsYou: countStatusesNeedingUser(statuses),
+        stale: stale.slice(0, 8),
+        ...(visibleCount > STATUS_BOARD_SOFT_CAP
+          ? {
+              boardWarning: `Board has ${visibleCount} visible rows (soft cap ${STATUS_BOARD_SOFT_CAP}).`,
+            }
+          : {}),
+        ...(stale.length > 8 ? { staleRemaining: stale.length - 8 } : {}),
         ...(warning !== undefined ? { warning } : {}),
       } satisfies StatusSetResult;
     });
@@ -364,16 +423,10 @@ export const makeStatusHandlers = Effect.gen(function* () {
         const board = yield* requireBoard(input.projectId);
         if (board.kind === "remote") {
           return yield* reach
-            .call(
-              board.machine,
-              "status.list",
-              { projectId: input.projectId },
-              board.callerRef,
-              StatusListResult,
-            )
+            .call(board.machine, "status.list", input, board.callerRef, StatusListResult)
             .pipe(Effect.mapError(reachFailed));
         }
-        return yield* core.list(board.writer.projectId);
+        return yield* core.list(board.writer.projectId, input);
       }),
 
     cp_status_set: (input) =>

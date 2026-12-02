@@ -30,7 +30,7 @@ export function AssistantHomeRow({ entry }: { readonly entry: AssistantEntry }) 
           Assistant
         </Text>
         {entry.opening ? <ActivityIndicator colorClassName="accent-icon-muted" /> : null}
-        <HomeCountBadge count={count} />
+        <HomeCountBadge count={count} tone={entry.hasDecisions ? "decide" : "neutral"} />
         <SymbolView
           name="chevron.right"
           size={16}

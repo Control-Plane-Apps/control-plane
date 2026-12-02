@@ -29,12 +29,18 @@ import {
   type ProjectStatusDecision,
   isAutoAcceptArmed,
   isStatusNeedingUser,
+  isStatusBoardVisible,
+  withStatusKind,
+  statusKindOf,
+  statusKindSince,
+  statusStateForKind,
   parseStatusReply,
   isStatusRecommendationBody,
   type ThreadId,
 } from "@t3tools/contracts";
 import type * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
 import type * as PlatformError from "effect/PlatformError";
 
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
@@ -43,6 +49,7 @@ import { withEventBase, type PlannedOrchestrationEvent } from "./eventBase.ts";
 type StatusSetCommand = Extract<OrchestrationCommand, { type: "project.status.set" }>;
 type StatusDeadlineCommand = Extract<OrchestrationCommand, { type: "project.status.deadline" }>;
 type StatusAutomateCommand = Extract<OrchestrationCommand, { type: "project.status.automate" }>;
+type StatusActionCommand = Extract<OrchestrationCommand, { type: "project.status.action" }>;
 type StatusDismissCommand = Extract<OrchestrationCommand, { type: "project.status.dismiss" }>;
 type UpsertChange = Extract<StatusSetCommand["change"], { kind: "upsert" }>;
 
@@ -139,9 +146,17 @@ function nextDecision(
       answer,
       ...(why !== undefined ? { why } : {}),
       ...(liveDeadline !== undefined ? { deadline: liveDeadline } : {}),
-      openedAt: now,
+      openedAt: nextStatusVersion(stored?.openedAt, now),
     },
   };
+}
+
+/** UI commands and nudges use this timestamp as a version. Two writes can
+ * legitimately share a clock tick, including edits queued while offline. */
+function nextStatusVersion(prior: string | undefined, now: string): string {
+  if (!prior) return now;
+  const previous = Date.parse(prior);
+  return Date.parse(now) > previous ? now : DateTime.formatIso(DateTime.makeUnsafe(previous + 1));
 }
 
 /** The record one upsert produces, or why it is refused. */
@@ -154,8 +169,15 @@ export function applyStatusUpsert(input: {
 }): ProjectStatus | string {
   const { change, statuses, now } = input;
   const stored = statuses.find((status) => status.id === change.id);
-  if (stored === undefined && statuses.length >= PROJECT_STATUS_LIMIT) {
-    return `A Project has at most ${PROJECT_STATUS_LIMIT} workstreams. Remove finished ones first.`;
+  const scheduleId =
+    change.scheduleId === null ? undefined : (change.scheduleId ?? stored?.scheduleId);
+  if (
+    change.scheduleId &&
+    !input.readModel.projects
+      .find((project) => project.id === input.projectId)
+      ?.assistant?.schedules?.some((schedule) => schedule.id === change.scheduleId)
+  ) {
+    return "scheduleId must name an existing schedule in this Project.";
   }
   const title = change.title ?? stored?.title;
   const summary = change.summary ?? stored?.summary;
@@ -198,22 +220,94 @@ export function applyStatusUpsert(input: {
     agents = unique.length > 0 ? (unique as ThreadId[]) : undefined;
   }
 
-  const decided = nextDecision(change, stored?.decision, now);
+  const explicit = change.statusKind;
+  const priorKind = stored && statusKindOf(stored);
+  if (
+    explicit &&
+    explicit !== "decide" &&
+    (change.question !== undefined ||
+      change.recommendation !== undefined ||
+      change.answer !== undefined ||
+      change.deadline !== undefined ||
+      change.why !== undefined)
+  ) {
+    return "Questions, recommendations and deadlines belong on a decide row.";
+  }
+  if (explicit !== "your-move" && (change.action !== undefined || change.url !== undefined))
+    return "action and url belong on a your-move row.";
+  if (explicit !== "waiting" && change.waitingOn !== undefined)
+    return "waitingOn belongs on a waiting row.";
+  const decided =
+    explicit && explicit !== "decide"
+      ? { decision: undefined }
+      : nextDecision(change, stored?.decision, now);
   if (typeof decided === "string") return decided;
   const { decision } = decided;
   const requested = change.state ?? stored?.state ?? "working";
   // A question always waits on the user; clearing one moves the row on unless told otherwise.
-  const state =
+  const legacyState =
     decision !== undefined
       ? "needs-you"
       : change.state === undefined && stored?.decision !== undefined && requested === "needs-you"
         ? "working"
         : requested;
+  const kind = explicit ?? statusKindOf({ state: legacyState, decision });
+  const state = statusStateForKind(kind);
+  if (kind === "decide" && !decision)
+    return "A decide row needs a question and a recommended answer.";
+  const action =
+    kind === "your-move"
+      ? (change.action ??
+        (priorKind === kind ? (stored?.action ?? stored?.summary) : undefined) ??
+        (explicit ? undefined : summary))
+      : undefined;
+  if (kind === "your-move" && !action) return "A your-move row needs an action for the user.";
+  const url =
+    kind === "your-move"
+      ? optionalText(change.url, priorKind === kind ? stored?.url : undefined)
+      : undefined;
+  if (url && (!URL.canParse(url) || !["https:", "http:"].includes(new URL(url).protocol)))
+    return "Your move links must use an absolute http or https URL.";
+  const waitingOn =
+    kind === "waiting"
+      ? (change.waitingOn ?? (priorKind === kind ? stored?.waitingOn : undefined))
+      : undefined;
+  if (kind === "waiting" && !waitingOn)
+    return "A waiting row needs waitingOn: who or what you are waiting for.";
+  const sameVersion =
+    stored &&
+    priorKind === kind &&
+    (kind !== "your-move" ||
+      (action === (stored.action ?? stored.summary) && url === stored.url)) &&
+    (kind !== "waiting" || waitingOn === stored.waitingOn);
+  const kindSince =
+    decision?.openedAt ??
+    (sameVersion
+      ? statusKindSince(stored)
+      : nextStatusVersion(stored && statusKindSince(stored), now));
   const detail = optionalText(change.detail, stored?.detail);
   // A checked-off row stays hidden while it stays done; any move back to
   // active work shows it again, so new work or a new question is never hidden.
   const dismissedAt = state === "done" ? stored?.dismissedAt : undefined;
-  return {
+  const doneAt =
+    state === "done"
+      ? stored?.state === "done"
+        ? (stored.doneAt ?? stored.updatedAt)
+        : now
+      : undefined;
+  const pinned = change.pinned ?? stored?.pinned;
+  const next: ProjectStatus = {
+    kind,
+    kindSince,
+    ...(scheduleId !== undefined ? { scheduleId } : {}),
+    ...(kind === "your-move" && sameVersion && stored.taskId !== undefined
+      ? { taskId: stored.taskId }
+      : {}),
+    ...(action !== undefined ? { action } : {}),
+    ...(url !== undefined ? { url } : {}),
+    ...(waitingOn !== undefined ? { waitingOn } : {}),
+    ...(doneAt !== undefined ? { doneAt } : {}),
+    ...(pinned !== undefined ? { pinned } : {}),
     id: change.id,
     title,
     state,
@@ -224,10 +318,23 @@ export function applyStatusUpsert(input: {
     updatedAt: now,
     ...(dismissedAt !== undefined ? { dismissedAt } : {}),
   };
+  if (
+    (!stored || !isStatusBoardVisible(stored)) &&
+    isStatusBoardVisible(next) &&
+    statuses.filter(isStatusBoardVisible).length >= PROJECT_STATUS_LIMIT
+  ) {
+    return `A Project has at most ${PROJECT_STATUS_LIMIT} workstreams on its visible board. Mark finished work done first.`;
+  }
+  return next;
 }
 
 function statusEvent(
-  command: StatusSetCommand | StatusDeadlineCommand | StatusAutomateCommand | StatusDismissCommand,
+  command:
+    | StatusSetCommand
+    | StatusDeadlineCommand
+    | StatusAutomateCommand
+    | StatusDismissCommand
+    | StatusActionCommand,
   statusId: string,
   status: ProjectStatus | null,
 ) {
@@ -257,7 +364,8 @@ function decisionAt(
       ? project.assistant?.statuses?.find((entry) => entry.id === command.statusId)
       : undefined;
   const decision = status?.decision;
-  if (status === undefined || decision === undefined) return "That decision is no longer open.";
+  if (status === undefined || decision === undefined || !isStatusBoardVisible(status))
+    return "That decision is no longer open.";
   if (decision.openedAt !== command.openedAt) {
     return "The coordinator changed this decision since it was read. Review it again.";
   }
@@ -319,36 +427,16 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
     }
     return yield* statusEvent(command, change.id, null);
   }
-  // A full board makes room by dropping the longest checked-off row: the user
-  // already hid it, and its history stays in the coordinator's thread.
-  const evicted =
-    statuses.length >= PROJECT_STATUS_LIMIT && !statuses.some((status) => status.id === change.id)
-      ? oldestDismissed(statuses)
-      : undefined;
   const next = applyStatusUpsert({
     readModel,
     projectId: command.projectId,
-    statuses:
-      evicted === undefined ? statuses : statuses.filter((status) => status.id !== evicted.id),
+    statuses,
     change,
     now: command.createdAt,
   });
   if (typeof next === "string") return yield* invariant(command.type, next);
-  const written = yield* statusEvent(command, change.id, next);
-  if (evicted === undefined) return written;
-  return [yield* statusEvent(command, evicted.id, null), written];
+  return yield* statusEvent(command, change.id, next);
 });
-
-function oldestDismissed(statuses: ReadonlyArray<ProjectStatus>): ProjectStatus | undefined {
-  let oldest: ProjectStatus | undefined;
-  for (const status of statuses) {
-    if (status.dismissedAt === undefined) continue;
-    if (oldest === undefined || Date.parse(status.dismissedAt) < Date.parse(oldest.dismissedAt!)) {
-      oldest = status;
-    }
-  }
-  return oldest;
-}
 
 /**
  * `project.status.dismiss`: the user checks a finished row off, or undoes it.
@@ -557,12 +645,71 @@ export function withStatus(
   status: ProjectStatus | null,
 ): ProjectAssistant {
   const stored = assistant.statuses ?? [];
+  const normalized = status && withStatusKind(status);
   const next =
-    status === null
+    normalized === null
       ? stored.filter((entry) => entry.id !== statusId)
       : stored.some((entry) => entry.id === statusId)
-        ? stored.map((entry) => (entry.id === statusId ? status : entry))
-        : [...stored, status];
+        ? stored.map((entry) => (entry.id === statusId ? normalized : entry))
+        : [...stored, normalized];
   const { statuses: _statuses, ...marker } = assistant;
   return next.length > 0 ? { ...marker, statuses: next } : marker;
 }
+
+/** Recheck the user's observed action version in the serialized command queue. */
+export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
+  model: OrchestrationReadModel,
+  command: StatusActionCommand,
+) {
+  const project = model.projects.find((p) => p.id === command.projectId && p.deletedAt === null);
+  const marker = project?.assistant;
+  const status = marker?.statuses?.find((s) => s.id === command.statusId);
+  if (
+    !marker ||
+    marker.archivedAt != null ||
+    marker.coordinatorThreadId !== command.coordinatorThreadId ||
+    !status ||
+    status.dismissedAt ||
+    status.scheduleId !== undefined
+  ) {
+    return yield* invariant(command.type, "This workstream is no longer available.");
+  }
+  if (command.action === "undo-done") {
+    if (statusKindOf(status) !== "done" || status.userDoneFrom !== command.version)
+      return yield* invariant(command.type, "This workstream changed after you marked it done.");
+    const { doneAt: _done, userDoneFrom: _from, taskId: _task, ...rest } = status;
+    return yield* statusEvent(command, status.id, {
+      ...rest,
+      state: "needs-you",
+      kind: "your-move",
+      kindSince: nextStatusVersion(command.version, command.createdAt),
+      updatedAt: command.createdAt,
+    });
+  }
+  if (statusKindOf(status) !== "your-move" || statusKindSince(status) !== command.version) {
+    return yield* invariant(
+      command.type,
+      "This action changed or no longer needs you. Refresh the board.",
+    );
+  }
+  if (command.action === "prepare-task") {
+    return yield* statusEvent(command, status.id, {
+      ...status,
+      kind: "your-move",
+      kindSince: command.version,
+      taskId: status.taskId ?? command.taskId,
+    });
+  }
+  if (command.action === "task-added" && !status.taskId) {
+    return yield* invariant(command.type, "Reserve the task before marking it added.");
+  }
+  return yield* statusEvent(command, status.id, {
+    ...status,
+    ...(command.action === "done" ? { userDoneFrom: command.version } : {}),
+    state: "done",
+    kind: "done",
+    doneAt: command.createdAt,
+    updatedAt: command.createdAt,
+    kindSince: command.createdAt,
+  });
+});

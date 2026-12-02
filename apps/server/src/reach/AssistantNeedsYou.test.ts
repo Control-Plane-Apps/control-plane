@@ -72,13 +72,16 @@ const peer = {
           title: "Remote Acme",
           coordinatorThreadId: "remote-coord",
           coordinatorPhase: "idle",
-          needsYou: returned.map((status) => ({
-            statusId: status.id,
-            title: status.title,
-            question: status.decision!.question,
-            recommendation: status.decision!.recommendation,
-            ...(!oldPeer ? { status } : {}),
-          })),
+          ...(!oldPeer ? { statuses: returned, mark: "trio" } : {}),
+          needsYou: returned
+            .filter((status) => status.decision)
+            .map((status) => ({
+              statusId: status.id,
+              title: status.title,
+              question: status.decision!.question,
+              recommendation: status.decision!.recommendation,
+              ...(!oldPeer ? { status } : {}),
+            })),
           moving: [],
         })),
         workspaces: [],
@@ -226,6 +229,136 @@ describe("AssistantNeedsYou", () => {
         const result = yield* service.read;
         expect(result.items.map((item) => item.environmentId)).toEqual([SELF, peer.id]);
         expect(result.items.map((item) => item.projectId)).toEqual([ACME, ACME]);
+        expect(result.items.find((item) => item.environmentId === peer.id)?.mark).toBe("trio");
+        expect(result.boards?.find((board) => board.environmentId === peer.id)?.mark).toBe("trio");
+      }),
+    ),
+  );
+  it.effect("rolls up three legacy action rows from a server-only board with zero questions", () =>
+    run(
+      Effect.gen(function* () {
+        oldPeer = true;
+        returned = ["install", "prompt", "verify"].map((id) => ({
+          id,
+          title: id,
+          state: "needs-you",
+          updatedAt: AT,
+          summary: "Complete " + id,
+        }));
+        const service = yield* make;
+        const result = yield* service.read;
+        expect(result.items).toEqual([]);
+        const board = result.boards?.find(
+          (b) => b.environmentId === peer.id && b.projectId === ACME,
+        );
+        expect(board?.statuses.map((s) => s.id)).toEqual(["install", "prompt", "verify"]);
+        expect(scripted.calls.filter((c) => c.op === "status.list")).toHaveLength(1);
+      }),
+    ),
+  );
+  it.effect("reserves one task per version and rejects a stale action before completing", () =>
+    run(
+      Effect.gen(function* () {
+        yield* dispatch({
+          type: "project.status.set",
+          commandId: cid(),
+          projectId: ACME,
+          actorThreadId: ACME_COORD,
+          createdAt: AT,
+          change: {
+            kind: "upsert",
+            statusKind: "your-move",
+            id: "install",
+            title: "Install build",
+            summary: "Install the build",
+            action: "Install the build",
+          },
+        });
+        const service = yield* make;
+        const input = {
+          environmentId: EnvironmentId.make(SELF),
+          projectId: ACME,
+          coordinatorThreadId: ACME_COORD,
+          statusId: "install",
+          version: AT,
+        } as const;
+        const first = yield* service.action({ ...input, action: "prepare-task" });
+        expect(first.taskId).toBeTruthy();
+        expect(yield* service.action({ ...input, action: "prepare-task" })).toEqual(first);
+        expect(
+          (yield* service
+            .action({ ...input, version: "2020-01-01T00:00:00.000Z", action: "done" })
+            .pipe(Effect.flip)).detail,
+        ).toContain("changed");
+        if (!first.taskId) throw new Error("Expected a reserved task");
+        yield* dispatch({
+          type: "task.create",
+          commandId: cid(),
+          taskId: first.taskId,
+          title: "Install the build",
+          home: { kind: "date", date: "2026-11-21" },
+          links: { projectId: ACME, threadId: ACME_COORD, statusId: "install" },
+          createdAt: AT,
+        });
+        yield* service.action({ ...input, action: "task-added" });
+        yield* service.action({ ...input, action: "task-added" });
+        const snapshot = yield* (yield* ProjectionSnapshotQuery).getSnapshot();
+        expect(snapshot.tasks).toMatchObject([
+          {
+            id: first.taskId,
+            title: "Install the build",
+            home: { kind: "date", date: "2026-11-21" },
+            links: { projectId: ACME, statusId: "install" },
+          },
+        ]);
+        expect(
+          (yield* service.read).boards?.find((b) => b.environmentId === SELF)?.statuses,
+        ).toHaveLength(0);
+        expect(
+          (yield* service.action({ ...input, action: "prepare-task" }).pipe(Effect.flip)).detail,
+        ).toContain("changed");
+      }),
+    ),
+  );
+  it.effect("supports undo of the specific user completion", () =>
+    run(
+      Effect.gen(function* () {
+        yield* dispatch({
+          type: "project.status.set",
+          commandId: cid(),
+          projectId: ACME,
+          actorThreadId: ACME_COORD,
+          createdAt: AT,
+          change: {
+            kind: "upsert",
+            statusKind: "your-move",
+            id: "install",
+            title: "Install",
+            summary: "Install build",
+            action: "Install build",
+            url: "https://example.com/build",
+          },
+        });
+        const service = yield* make;
+        const input = {
+          environmentId: EnvironmentId.make(SELF),
+          projectId: ACME,
+          coordinatorThreadId: ACME_COORD,
+          statusId: "install",
+          version: AT,
+        } as const;
+        yield* service.action({ ...input, action: "done" });
+        expect(
+          (yield* service.read).boards?.find((b) => b.environmentId === SELF)?.statuses,
+        ).toEqual([]);
+        yield* service.action({ ...input, action: "undo-done" });
+        expect(
+          (yield* service.read).boards?.find((b) => b.environmentId === SELF)?.statuses[0],
+        ).toMatchObject({
+          kind: "your-move",
+          action: "Install build",
+          url: "https://example.com/build",
+        });
       }),
     ),
   );

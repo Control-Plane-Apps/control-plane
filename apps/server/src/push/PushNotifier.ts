@@ -30,6 +30,7 @@ import {
   type ThreadId,
   recommendationReplyText,
   recommendedAnswerLabel,
+  isStatusNeedingUser,
   statusAnswerMessageId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -136,9 +137,8 @@ export function questionToSend(
 ): ProjectStatus["decision"] | null {
   const decision = status.decision;
   if (
-    status.state !== "needs-you" ||
+    !isStatusNeedingUser(status) ||
     decision === undefined ||
-    decision.answeredAt !== undefined ||
     decision.deadlineHandled?.outcome === "accepted" ||
     decision.openedAt === sentOpenedAt
   ) {
@@ -515,7 +515,7 @@ export const make = Effect.gen(function* () {
       if (decision === undefined || decision.openedAt !== claims.openedAt) {
         return { ok: false, status: 409, refusal: "outdated" } as const;
       }
-      if (decision.answeredAt !== undefined || status.state !== "needs-you") {
+      if (!isStatusNeedingUser(status)) {
         return { ok: false, status: 409, refusal: "answered" } as const;
       }
       const messageId = statusAnswerMessageId(project.id, status.id, decision.openedAt);

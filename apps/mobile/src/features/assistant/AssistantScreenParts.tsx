@@ -13,14 +13,10 @@ import { AppText as Text } from "../../components/AppText";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { briefTimeLabel, type AssistantBrief } from "./assistantScreen.logic";
 import { AssistantSectionHeader } from "./NeedsYouList";
-import type { NeedsYouActions, NeedsYouItem } from "./useNeedsYouActions";
 
 // Fork-owned. The pieces of the iPhone Assistant screen around its
 // conversation: the brief, Needs you and Working on above it, the ask cards
 // inside it, and the Needs-you pill above the composer.
-
-/** Needs you shows this many cards before "See all". */
-const NEEDS_YOU_PREVIEW_COUNT = 5;
 
 function BriefCard(props: { readonly brief: AssistantBrief }) {
   const [expanded, setExpanded] = useState(true);
@@ -77,60 +73,15 @@ function WorkingOnList(props: { readonly statuses: ReadonlyArray<ProjectStatus> 
  */
 export function AssistantOverview(props: {
   readonly brief: AssistantBrief | null;
-  readonly needsYou: ReadonlyArray<NeedsYouItem>;
+  readonly children: ReactNode;
   readonly workingOn: ReadonlyArray<ProjectStatus>;
-  readonly actions: NeedsYouActions;
-  readonly onSeeAllNeedsYou: () => void;
 }) {
-  if (props.brief === null && props.needsYou.length === 0 && props.workingOn.length === 0) {
-    return null;
-  }
-  const preview = props.needsYou.slice(0, NEEDS_YOU_PREVIEW_COUNT);
   return (
     <View className="gap-3 pb-4">
-      {props.brief !== null ? <BriefCard brief={props.brief} /> : null}
-      {props.needsYou.length > 0 ? (
+      {props.children}
+      {props.brief ? <BriefCard brief={props.brief} /> : null}
+      {props.workingOn.length ? (
         <View>
-          <AssistantSectionHeader
-            label="Needs you"
-            count={props.needsYou.length}
-            action={{ label: "See all", onPress: props.onSeeAllNeedsYou }}
-          />
-          <View className="gap-3">
-            {preview.map((item) => (
-              <Pressable
-                key={`${item.environmentId}:${item.projectId}:${item.status.id}`}
-                accessibilityRole="button"
-                accessibilityLabel={`${item.status.title}, ${projectSourceLabel(item.project)}`}
-                accessibilityHint={
-                  item.direct ? "Opens the Project coordinator" : "Opens Needs you"
-                }
-                onPress={() => (item.direct ? props.actions.open(item) : props.onSeeAllNeedsYou())}
-                className="flex-row items-start gap-2.5"
-                style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
-              >
-                <ProjectFavicon
-                  environmentId={item.project.environmentId}
-                  projectId={item.project.id}
-                  projectIcon={item.project.projectIcon}
-                  faviconPath={item.project.faviconPath}
-                  workspaceRoot={item.project.workspaceRoot}
-                  projectTitle={item.project.title}
-                  assistant={item.project.assistant}
-                  mark={item.project.mark}
-                  size={22}
-                />
-                <Text className="flex-1 text-base">
-                  <Text className="font-semibold">{item.status.title}: </Text>
-                  {item.status.summary}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        </View>
-      ) : null}
-      {props.workingOn.length > 0 ? (
-        <View className={props.needsYou.length > 0 ? "mt-[18px]" : undefined}>
           <AssistantSectionHeader label="Working on" count={props.workingOn.length} />
           <WorkingOnList statuses={props.workingOn} />
         </View>

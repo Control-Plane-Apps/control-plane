@@ -2,11 +2,15 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { ThreadId } from "./baseSchemas.ts";
+import { IsoDateTime, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProjectStatusUpdatedPayload } from "./orchestration.ts";
 
 import {
   answeredLabel,
+  ProjectStatus,
+  ProjectStatusKind,
+  statusStateForKind,
+  isStatusBoardVisible,
   composerReplyLabel,
   statusReplyDisplayTitle,
   countStatusesNeedingUser,
@@ -138,7 +142,7 @@ describe("older status events", () => {
         updatedAt: "2026-11-09T12:00:00.000Z",
       },
     };
-    const decoded = Schema.decodeUnknownSync(ProjectStatusUpdatedPayload)(payload);
+    const decoded = decodeUpdated(payload);
     expect(decoded.status?.summary).toHaveLength(200);
     expect(decoded.status?.decision?.answer).toBeUndefined();
   });
@@ -299,7 +303,7 @@ describe("status refresh", () => {
   it("asks the coordinator to check its agents and prune finished rows", () => {
     expect(STATUS_REFRESH_PROMPT).toContain("cp_agent_list");
     expect(STATUS_REFRESH_PROMPT).toContain("cp_agent_read");
-    expect(STATUS_REFRESH_PROMPT).toContain("remove finished rows");
+    expect(STATUS_REFRESH_PROMPT).toContain("mark finished rows done");
     expect(STATUS_REFRESH_PROMPT).not.toContain("\u2014");
   });
 
@@ -325,5 +329,94 @@ describe("status refresh", () => {
     expect(statusRefreshBlockReason("reconnecting")).toMatch(/Reconnecting/);
     expect(statusRefreshBlockReason("offline")).toMatch(/offline/);
     expect(statusRefreshBlockReason("error")).toMatch(/offline/);
+  });
+});
+
+const decodeStatus = Schema.decodeUnknownSync(ProjectStatus);
+const decodeUpdated = Schema.decodeUnknownSync(ProjectStatusUpdatedPayload);
+
+describe("status wire compatibility", () => {
+  // Field set from desktop 0.0.100, also used by the previous mobile bundle.
+  const statusId = Schema.String.check(Schema.isPattern(/^[a-z0-9-]{1,40}$/));
+  const legacy = Schema.Struct({
+    id: statusId,
+    title: TrimmedNonEmptyString,
+    state: Schema.Literals(["needs-you", "working", "done", "queued"]),
+    summary: TrimmedNonEmptyString,
+    detail: Schema.optional(TrimmedNonEmptyString),
+    agents: Schema.optional(Schema.Array(ThreadId)),
+    decision: Schema.optional(
+      Schema.Struct({
+        question: TrimmedNonEmptyString,
+        recommendation: TrimmedNonEmptyString,
+        answer: Schema.optional(TrimmedNonEmptyString),
+        why: Schema.optional(TrimmedNonEmptyString),
+        deadline: Schema.optional(IsoDateTime),
+        openedAt: IsoDateTime,
+        autoAccept: Schema.optional(
+          Schema.Struct({ openedAt: IsoDateTime, enabledAt: IsoDateTime }),
+        ),
+        answeredAt: Schema.optional(IsoDateTime),
+        answerSource: Schema.optional(
+          Schema.Struct({
+            kind: Schema.Literal("remote-user"),
+            environmentId: TrimmedNonEmptyString,
+            label: Schema.String,
+            threadId: ThreadId,
+          }),
+        ),
+        answeredWith: Schema.optional(Schema.Literals(["recommendation", "reply"])),
+        deadlineHandled: Schema.optional(
+          Schema.Struct({ at: IsoDateTime, outcome: Schema.Literals(["reminded", "accepted"]) }),
+        ),
+      }),
+    ),
+    updatedAt: IsoDateTime,
+    dismissedAt: Schema.optional(IsoDateTime),
+  });
+  const oldPayload = Schema.Struct({
+    projectId: ProjectId,
+    statusId,
+    status: Schema.NullOr(legacy),
+  });
+  const decodeLegacy = Schema.decodeUnknownSync(oldPayload);
+  const oldRow = {
+    id: "pdf",
+    title: "Export",
+    state: "done",
+    summary: "Shipped",
+    updatedAt: "2026-11-16T12:00:00.000Z",
+  };
+  it("accepts old records and lets the old decoder read new events", () => {
+    expect(decodeStatus(oldRow)).toEqual(oldRow);
+    const newRow = { ...oldRow, doneAt: oldRow.updatedAt, pinned: true };
+    const payload = { projectId: "p", statusId: "pdf", status: newRow };
+    expect(decodeUpdated(payload)).toEqual(payload);
+    expect(decodeLegacy(payload)).toEqual({ ...payload, status: oldRow });
+  });
+  it("decodes all six kinds through the frozen legacy row and event schemas", () => {
+    for (const kind of ProjectStatusKind.literals) {
+      const state = statusStateForKind(kind);
+      const decision = { question: "Ship?", recommendation: "Ship", openedAt: oldRow.updatedAt };
+      const previous = { ...oldRow, state, ...(kind === "decide" ? { decision } : {}) };
+      const status = {
+        ...previous,
+        kind,
+        kindSince: oldRow.updatedAt,
+        ...(kind === "your-move" ? { action: "Call Anna", url: "https://example.com" } : {}),
+        ...(kind === "waiting" ? { waitingOn: "Anna" } : {}),
+      };
+      const payload = { projectId: "p", statusId: "pdf", status };
+      expect(decodeUpdated(payload)).toEqual(payload);
+      expect(decodeLegacy(payload)).toEqual({ ...payload, status: previous });
+    }
+  });
+  it("hides finished work immediately, including pinned and legacy records", () => {
+    const decoded = decodeStatus(oldRow);
+    expect(isStatusBoardVisible(decoded)).toBe(false);
+    const pinned = { ...decoded, pinned: true };
+    expect(isStatusBoardVisible(pinned)).toBe(false);
+    expect(isStatusBoardVisible({ ...decoded, state: "working" })).toBe(true);
+    expect(isStatusBoardVisible({ ...decoded, state: "working", scheduleId: "daily" })).toBe(false);
   });
 });

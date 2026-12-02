@@ -236,7 +236,6 @@ import { ComposerReplyBar } from "./chat/ComposerReplyBar";
 import { setComposerReply, clearComposerReply } from "./chat/composerReplyContext";
 import {
   ASK_FOR_UPDATE_PROMPT,
-  declineReplyText,
   isRecommendationPending,
   recommendationKey,
   recommendationReplyText,
@@ -4854,7 +4853,7 @@ export default function ChatView(props: ChatViewProps) {
   // the same send path, now when the coordinator is idle or at its next
   // boundary when it is busy. The live draft and its Re: tag stay as they are.
   const sendStatusAnswer = useCallback(
-    (status: ProjectStatus, answer: "recommendation" | "decline" = "recommendation") => {
+    (status: ProjectStatus) => {
       const decision = status.decision;
       if (!activeThreadKey || decision === undefined || decision.answeredAt !== undefined) return;
       const queue = useQueuedMessageStore.getState().queuesByThreadKey[activeThreadKey] ?? [];
@@ -4865,10 +4864,7 @@ export default function ChatView(props: ChatViewProps) {
       if (recommendationsInFlightRef.current.has(key) && sendInFlightRef.current) return;
       recommendationsInFlightRef.current.add(key);
       useQueuedMessageStore.getState().enqueue(activeThreadKey, {
-        prompt:
-          answer === "decline"
-            ? declineReplyText(status, decision)
-            : recommendationReplyText(status, decision),
+        prompt: recommendationReplyText(status, decision),
         images: [],
         files: [],
         terminalContexts: [],
@@ -10269,7 +10265,6 @@ export default function ChatView(props: ChatViewProps) {
         onReply={startStatusReply}
         onAskForUpdate={askStatusUpdate}
         onGoWithRecommendation={sendStatusAnswer}
-        onDecline={(status) => sendStatusAnswer(status, "decline")}
         sentRecommendations={sentStatusRecommendations}
         onRequestRefresh={requestStatusRefresh}
       />

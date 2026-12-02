@@ -270,6 +270,7 @@ export function UndoBanner(props: {
   readonly notice: UndoNotice | null;
   readonly onDismiss: () => void;
   readonly bottomOffset?: number;
+  readonly inline?: boolean;
 }) {
   const palette = useTaskPalette();
   const insets = useSafeAreaInsets();
@@ -281,12 +282,16 @@ export function UndoBanner(props: {
       entering={FadeInDown.duration(180)}
       exiting={FadeOutDown.duration(140)}
       pointerEvents="box-none"
-      style={{
-        position: "absolute",
-        left: 16,
-        right: 16,
-        bottom: (props.bottomOffset ?? 0) + Math.max(insets.bottom, 12) + 8,
-      }}
+      style={
+        props.inline
+          ? undefined
+          : {
+              position: "absolute",
+              left: 16,
+              right: 16,
+              bottom: (props.bottomOffset ?? 0) + Math.max(insets.bottom, 12) + 8,
+            }
+      }
     >
       <View
         accessibilityLiveRegion="polite"

@@ -7,20 +7,22 @@ import {
 import {
   answeredLabel,
   isAutoAcceptArmed,
+  statusKindSince,
   type ProjectStatus,
   statusStallMinutesOf,
   type StatusStall,
   type ThreadId,
 } from "@t3tools/contracts";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Pressable, ScrollView, View, type ScrollViewProps } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { ControlPill } from "../../components/ControlPill";
 import { ThemedSwitch } from "../../components/ThemedSwitch";
+import { useMinuteNow } from "../../lib/useMinuteNow";
 import { cn } from "../../lib/cn";
-import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
+import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useServerConfigs, useThreadShells } from "../../state/entities";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -30,15 +32,14 @@ import { useMobileTasks } from "../tasks/useMobileTasks";
 import { RowSeparator, symbol, UndoBanner, useTaskPalette, useUndoNotice } from "../tasks/taskUi";
 import {
   ASK_FOR_UPDATE_PROMPT,
-  applyStatusDismissals,
   STATUS_GROUP_LABEL,
   canToggleAutoAccept,
   describeDecisionDeadline,
   describeLiveAgent,
   formatDeadlineShort,
+  formatElapsed,
   formatStatusAge,
   groupProjectStatuses,
-  HOLD_BUTTON_LABEL,
   isStatusStale,
   isRecommendationPending,
   recommendationButtonLabel,
@@ -51,21 +52,11 @@ import {
   type StatusGroup,
   type StatusReplyTag,
 } from "./projectStatus.logic";
+import { YourMoveActions } from "./YourMoveActions";
 import { sendThreadMessage } from "./statusReplyStore";
 
 // Fork-owned. The coordinator's Status board on phone (full screen) and iPad
 // (beside the thread): Needs you, In progress, Queued, Done, one tap to answer.
-
-const MINUTE_MS = 60_000;
-
-export function useMinuteNow(): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const interval = setInterval(() => setNow(Date.now()), MINUTE_MS);
-    return () => clearInterval(interval);
-  }, []);
-  return now;
-}
 
 export interface ProjectStatusPanelProps {
   readonly project: EnvironmentProject;
@@ -81,7 +72,6 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
   const { project } = props;
   const now = useMinuteNow();
   const statuses = project.assistant?.statuses ?? [];
-  const hiddenCount = statuses.filter((status) => status.dismissedAt !== undefined).length;
   const coordinatorThreadId = project.assistant?.coordinatorThreadId ?? null;
   const threads = useThreadShells();
   const threadsById = useMemo(() => new Map(threads.map((t) => [t.id, t])), [threads]);
@@ -97,11 +87,14 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
     }
     return byId;
   }, [now, stallMinutes, statuses, threadsById]);
-  const groups = useMemo(
-    () => groupProjectStatuses(statuses, new Set(stalls.keys())),
-    [stalls, statuses],
-  );
   const { tasks } = useMobileTasks();
+  const groups = useMemo(() => {
+    const savedIds = new Set(tasks.map((task) => task.id));
+    return groupProjectStatuses(
+      statuses.filter((status) => !(status.taskId && savedIds.has(status.taskId))),
+      new Set(stalls.keys()),
+    );
+  }, [stalls, statuses, tasks]);
   const outbox = useThreadOutboxMessages();
   const queuedTexts = useMemo(
     () =>
@@ -118,7 +111,6 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
   const undo = useUndoNotice();
   const automate = useAtomCommand(projectEnvironment.automateStatus, { reportFailure: false });
-  const dismiss = useAtomCommand(projectEnvironment.dismissStatus, { reportFailure: false });
 
   const mark = (key: string, on: boolean) =>
     setBusy((current) => {
@@ -181,61 +173,6 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
     }
   };
 
-  const dismissKey = `dismiss:${scopedProjectKey(project.environmentId, project.id)}`;
-  const clearingProjects = useRef(new Set<string>());
-  const setDismissed = async (rows: readonly ProjectStatus[], dismissed: boolean) => {
-    if (dismissed) {
-      if (clearingProjects.current.has(dismissKey)) return [];
-      clearingProjects.current.add(dismissKey);
-      mark(dismissKey, true);
-    }
-    try {
-      let firstFailure: Awaited<ReturnType<typeof dismiss>> | undefined;
-      const changed = await applyStatusDismissals(rows, async (status) => {
-        const result = await dismiss({
-          environmentId: project.environmentId,
-          input: {
-            projectId: project.id,
-            statusId: status.id,
-            updatedAt: status.updatedAt,
-            dismissed,
-          },
-        });
-        if (result._tag === "Success") return true;
-        if (!isAtomCommandInterrupted(result)) firstFailure ??= result;
-        return false;
-      });
-      if (firstFailure && (!dismissed || changed.length === 0)) {
-        const action = dismissed ? "check off" : "restore";
-        const target =
-          rows.length === 1 ? rows[0]!.title : `${rows.length - changed.length} done items`;
-        reportFailure(
-          `Could not ${action} ${target}`,
-          firstFailure,
-          "Review the workstreams and try again.",
-        );
-      }
-      return changed;
-    } finally {
-      if (dismissed) {
-        clearingProjects.current.delete(dismissKey);
-        mark(dismissKey, false);
-      }
-    }
-  };
-
-  const checkOff = async (rows: readonly ProjectStatus[]) => {
-    const changed = await setDismissed(rows, true);
-    if (changed.length === 0) return;
-    const label =
-      changed.length < rows.length
-        ? `${changed.length} of ${rows.length} done items`
-        : changed.length === 1
-          ? changed[0]!.title
-          : `${changed.length} done items`;
-    undo.show(`Checked off ${label}`, () => void setDismissed(changed, false));
-  };
-
   const toggle = (id: string) =>
     setExpanded((current) => {
       const next = new Set(current);
@@ -263,15 +200,9 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
               type="monochrome"
               weight="light"
             />
-            {hiddenCount > 0 ? (
-              <Text className="text-center text-[17px] text-foreground-muted">
-                Nothing open. You checked off every finished workstream.
-              </Text>
-            ) : (
-              <Text className="text-center text-[17px] text-foreground-muted">
-                No workstreams yet.
-              </Text>
-            )}
+            <Text className="text-center text-[17px] text-foreground-muted">
+              {statuses.length ? "No open workstreams." : "No workstreams yet."}
+            </Text>
           </View>
         ) : (
           groups.map(({ group, statuses: members }, groupIndex) => (
@@ -283,14 +214,6 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
                 <Text className="flex-1 text-[13px] font-t3-medium tabular-nums text-foreground-tertiary">
                   {members.length}
                 </Text>
-                {group === "done" ? (
-                  <IconButton
-                    label="Clear all done"
-                    icon="checkmark.circle"
-                    disabled={busy.has(dismissKey)}
-                    onPress={() => void checkOff(members)}
-                  />
-                ) : null}
                 {groupIndex === 0 ? props.sectionAction : null}
               </View>
               <View className="mx-4 overflow-hidden rounded-[18px] border border-border bg-card">
@@ -298,6 +221,7 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
                   <View key={status.id}>
                     {index > 0 ? <RowSeparator inset={0} /> : null}
                     <StatusRow
+                      project={project}
                       status={status}
                       group={group}
                       now={now}
@@ -307,7 +231,6 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
                       linkedTasks={tasksForStatus(tasks, project.id, status.id).map((t) => t.title)}
                       sending={isRecommendationPending({ status, queuedTexts, sentKeys })}
                       automating={busy.has(`automate:${status.id}`)}
-                      dismissing={busy.has(dismissKey)}
                       liveAgents={(status.agents ?? []).flatMap((threadId) => {
                         const live = describeLiveAgent(threadsById.get(threadId) ?? null);
                         return live === null ? [] : [{ threadId, ...live }];
@@ -320,7 +243,7 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
                         props.onReply(statusReplyTagFor(status, false), ASK_FOR_UPDATE_PROMPT)
                       }
                       onSetAutoAccept={(enabled) => void setAutoAccept(status, enabled)}
-                      onCheckOff={() => void checkOff([status])}
+                      onDone={undo.show}
                       onOpenThread={props.onOpenThread}
                     />
                   </View>
@@ -336,6 +259,7 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
 }
 
 function StatusRow(props: {
+  readonly project: EnvironmentProject;
   readonly status: ProjectStatus;
   readonly group: StatusGroup;
   readonly now: number;
@@ -345,7 +269,6 @@ function StatusRow(props: {
   readonly linkedTasks: ReadonlyArray<string>;
   readonly sending: boolean;
   readonly automating: boolean;
-  readonly dismissing: boolean;
   readonly liveAgents: ReadonlyArray<{
     readonly threadId: ThreadId;
     readonly label: string;
@@ -355,7 +278,7 @@ function StatusRow(props: {
   readonly onReply: (withQuestion: boolean) => void;
   readonly onAskForUpdate: () => void;
   readonly onSetAutoAccept: (enabled: boolean) => void;
-  readonly onCheckOff: () => void;
+  readonly onDone: (label: string, undo: () => void) => void;
   readonly onOpenThread: (threadId: ThreadId) => void;
 }) {
   const { status, group, now, stall, expanded } = props;
@@ -367,6 +290,10 @@ function StatusRow(props: {
   const placement = statusReplyPlacement(status, group);
   const answerLabel = decision === undefined ? "" : recommendationButtonLabel(decision);
   const asking = placement === "question" && decision !== undefined;
+  const questionAge =
+    group === "needs-you" || group === "your-move"
+      ? formatElapsed(statusKindSince(status), now)
+      : null;
   const answered = placement === "answered" ? decision : undefined;
   const headerReply = placement === "header";
   const deadline = decision === undefined ? null : describeDecisionDeadline(decision, now);
@@ -378,7 +305,7 @@ function StatusRow(props: {
       <View className="flex-row items-start">
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`${status.title}.${stall !== null ? ` Stalled: ${stall.reason}.` : ""} ${status.summary}. Updated ${formatStatusAge(status.updatedAt, now)}${stale ? ", stale" : ""}.`}
+          accessibilityLabel={`${status.title}.${questionAge ? ` Open for ${questionAge}.` : ""}${stall !== null ? ` Stalled: ${stall.reason}.` : ""} ${status.summary}. Updated ${formatStatusAge(status.updatedAt, now)}${stale ? ", stale" : ""}.`}
           accessibilityHint={expanded ? "Collapses the details" : "Shows the details"}
           accessibilityState={{ expanded }}
           onPress={props.onToggle}
@@ -411,12 +338,20 @@ function StatusRow(props: {
                 {status.title}
               </Text>
             )}
+            {questionAge ? (
+              <Text className="text-xs tabular-nums text-foreground-muted">{questionAge}</Text>
+            ) : null}
             {stall !== null ? (
               <View className="rounded-[5px] bg-danger px-1.5 py-px">
                 <Text className="text-[12px] font-t3-semibold text-danger-foreground">Stalled</Text>
               </View>
             ) : null}
           </View>
+          {group === "waiting" ? (
+            <Text className="pt-1 text-[13px] text-foreground-muted">
+              {status.waitingOn ?? status.summary} · {formatElapsed(statusKindSince(status), now)}
+            </Text>
+          ) : null}
           {expanded || (group === "needs-you" && !asking) || stall !== null ? (
             <Text className="pt-0.5 text-[14px] leading-[19px] text-foreground-tertiary">
               {status.summary}
@@ -445,23 +380,13 @@ function StatusRow(props: {
               </View>
             ))}
         </Pressable>
-        {expanded && (headerReply || group === "done") ? (
+        {expanded && headerReply ? (
           <View className="flex-row items-center pr-1 pt-0.5">
-            {headerReply ? (
-              <IconButton
-                label={`Reply to ${status.title}`}
-                icon="arrowshape.turn.up.left"
-                onPress={() => props.onReply(false)}
-              />
-            ) : null}
-            {group === "done" ? (
-              <IconButton
-                label={`Check off ${status.title}`}
-                icon="checkmark.circle"
-                disabled={props.dismissing}
-                onPress={props.onCheckOff}
-              />
-            ) : null}
+            <IconButton
+              label={`Reply to ${status.title}`}
+              icon="arrowshape.turn.up.left"
+              onPress={() => props.onReply(false)}
+            />
           </View>
         ) : null}
       </View>
@@ -544,6 +469,20 @@ function StatusRow(props: {
         </View>
       ) : null}
 
+      {group === "your-move" ? (
+        <View className="gap-2.5 px-4 pb-4">
+          <Text className="text-[15px] text-foreground-secondary">
+            {status.action ?? status.summary}
+          </Text>
+          <YourMoveActions
+            onDone={props.onDone}
+            coordinatorThreadId={props.project.assistant?.coordinatorThreadId}
+            environmentId={props.project.environmentId}
+            projectId={props.project.id}
+            status={status}
+          />
+        </View>
+      ) : null}
       {asking ? (
         <View className="gap-2.5 px-4 pb-4 pt-2.5">
           <Text className="text-[15px] leading-[22px] text-foreground-secondary">
@@ -559,17 +498,10 @@ function StatusRow(props: {
               onPress={() => props.onAnswer(answerLabel)}
             />
             <ControlPill
-              label={HOLD_BUTTON_LABEL}
-              variant="pill"
-              disabled={props.sending}
-              accessibilityLabel={`Hold the recommendation for ${status.title}`}
-              onPress={() => props.onAnswer(HOLD_BUTTON_LABEL)}
-            />
-            <ControlPill
-              label="Reply"
+              label="Other"
               variant="pill"
               className="border-0"
-              accessibilityLabel={`Reply to ${status.title}`}
+              accessibilityLabel={`Other, reply to ${status.title}`}
               onPress={() => props.onReply(true)}
             />
           </View>
@@ -583,7 +515,7 @@ function StatusRow(props: {
               {formatStatusAge(answered.answeredAt!, now)}. Waiting on the coordinator.
             </Text>
             <PillButton
-              label="Reply"
+              label="Other"
               tone="secondary"
               accessibilityLabel={`Reply to ${status.title}`}
               onPress={() => props.onReply(true)}

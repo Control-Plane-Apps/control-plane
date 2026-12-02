@@ -182,6 +182,18 @@ function fakes(options: { connected?: boolean; macKnows?: boolean; pending?: num
 }
 
 describe("cloud task actions", () => {
+  it("reuses a reserved Status task ID across retries without overwriting the task", async () => {
+    const { actions, cloud } = fakes();
+    const input: Parameters<typeof actions.create>[0] = {
+      taskId: "reserved" as TaskId,
+      title: "Review inspection",
+      home: { kind: "date", date: "2026-11-20" },
+    };
+    expect(await actions.create(input)).toBe(input.taskId);
+    expect(await actions.create(input)).toBe(input.taskId);
+    expect(cloud.calls).toEqual(["create:reserved"]);
+  });
+
   it("writes task fields to the phone's copy only, with the Mac connected or not", async () => {
     for (const connected of [true, false]) {
       const { actions, cloud, macCalls, alert } = fakes({ connected });

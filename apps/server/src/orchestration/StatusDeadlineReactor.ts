@@ -35,6 +35,9 @@ import {
   type StatusAgentShell,
   type StatusStall,
   statusReminderMessageId,
+  statusKindSince,
+  statusKindOf,
+  isStatusBoardVisible,
   statusReplyText,
   statusStallMessageId,
   statusStallMinutesOf,
@@ -55,6 +58,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
+import { statusDecisionNudgeAt } from "./statusFreshness.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionSnapshotQuery from "./Services/ProjectionSnapshotQuery.ts";
@@ -95,6 +99,11 @@ export function dueDeadlines(
     readonly deletedAt: string | null;
   }>,
   nowMs: number,
+  dueAt: (row: ProjectStatus) => number | null = (row) => {
+    const decision = row.decision;
+    if (!decision?.deadline || decision.deadlineHandled || decision.answeredAt) return null;
+    return Date.parse(decision.deadline);
+  },
 ): { readonly due: DueDeadline[]; readonly nextAtMs: number | null } {
   const due: DueDeadline[] = [];
   let nextAtMs: number | null = null;
@@ -103,16 +112,9 @@ export function dueDeadlines(
     // An archived Project waits; unarchiving it brings the reminder back.
     if (project.deletedAt !== null || assistant == null || assistant.archivedAt != null) continue;
     for (const status of assistant.statuses ?? []) {
-      const decision = status.decision;
-      if (
-        decision?.deadline === undefined ||
-        decision.deadlineHandled !== undefined ||
-        decision.answeredAt !== undefined
-      ) {
-        continue;
-      }
-      const at = Date.parse(decision.deadline);
-      if (Number.isNaN(at)) continue;
+      if (!isStatusBoardVisible(status)) continue;
+      const at = dueAt(status);
+      if (at === null || !Number.isFinite(at)) continue;
       if (at <= nowMs) {
         due.push({
           projectId: project.projectId,
@@ -134,6 +136,7 @@ function handledDeadlines(rows: Parameters<typeof dueDeadlines>[0]) {
     const assistant = project.assistant;
     if (project.deletedAt !== null || assistant == null || assistant.archivedAt != null) return [];
     return (assistant.statuses ?? []).flatMap((status) => {
+      if (!isStatusBoardVisible(status)) return [];
       const handled = status.decision?.deadlineHandled;
       return handled === undefined
         ? []
@@ -164,7 +167,7 @@ export function statusDeadlineText(
       [
         `Go with your recommendation: ${decision.recommendation}`,
         "",
-        `(Sent at the deadline because the user opted in to this recommendation for "${decision.question}". It covers this recommendation only, within your normal permissions: anything that needs the user's approval still needs it. Act on it, then clear the question with cp_status_set.)`,
+        `(Sent at the deadline because the user opted in to this recommendation for "${decision.question}". It covers this recommendation only, within your normal permissions: anything that needs the user's approval still needs it. Act on it, then update the workstream with cp_status_set and its current kind.)`,
       ].join("\n"),
       { statusId: status.id, openedAt: decision.openedAt },
     );
@@ -195,7 +198,8 @@ function stallCandidates(rows: Parameters<typeof dueDeadlines>[0]) {
     return (assistant.statuses ?? [])
       .filter(
         (status) =>
-          status.dismissedAt === undefined &&
+          status.kind !== "waiting" &&
+          isStatusBoardVisible(status) &&
           (status.state === "working" ||
             (status.state === "queued" && (status.agents?.length ?? 0) > 0)),
       )
@@ -250,7 +254,7 @@ export function statusStallText(status: ProjectStatus, stall: StatusStall): stri
   return [
     `Status check: ${ref} ${what} The user sees it marked Stalled.`,
     "",
-    "Update the row with cp_status_set now: mark it done, queued or needs-you, link the agent that is on it, or start one. Keep a row working only while an agent is actually working on it.",
+    "Update the row with cp_status_set now: set kind to done, queued or waiting (with waitingOn), or link the agent that is on it. Keep a row working only while an agent is actually working on it.",
     "",
     "This is the only reminder for this stall. Any update to the row clears it.",
   ].join("\n");
@@ -381,12 +385,7 @@ export const make = Effect.gen(function* () {
       }),
     );
 
-  const sendStallNudge = (entry: StalledStatus, createdAt: string) => {
-    const messageId = statusStallMessageId(
-      entry.receiptProjectId,
-      entry.status.id,
-      entry.stall.sinceMs,
-    );
+  const sendNudge = (entry: DueDeadline, messageId: string, text: string, createdAt: string) => {
     if (nudged.has(messageId)) return Effect.void;
     return engine
       .dispatch({
@@ -395,7 +394,7 @@ export const make = Effect.gen(function* () {
         threadId: entry.coordinatorThreadId,
         message: {
           messageId: MessageId.make(messageId),
-          text: statusStallText(entry.status, entry.stall),
+          text,
           attachments: [],
           source: { kind: "agent", threadTitle: "Status" },
         },
@@ -407,7 +406,7 @@ export const make = Effect.gen(function* () {
         Effect.catchIf(isOrchestrationCommandRejection, (error) =>
           Effect.sync(() => nudged.add(messageId)).pipe(
             Effect.andThen(
-              logRejected("stall nudge", {
+              logRejected("nudge", {
                 projectId: entry.projectId,
                 statusId: entry.status.id,
               })(error),
@@ -472,15 +471,50 @@ export const make = Effect.gen(function* () {
     const createdAt = DateTime.formatIso(yield* DateTime.now);
     yield* Effect.forEach(
       stalls.stalled,
-      (entry) => isolated(entry, sendStallNudge(entry, createdAt)),
+      (entry) =>
+        isolated(
+          entry,
+          sendNudge(
+            entry,
+            statusStallMessageId(entry.receiptProjectId, entry.status.id, entry.stall.sinceMs),
+            statusStallText(entry.status, entry.stall),
+            createdAt,
+          ),
+        ),
       { discard: true },
     );
-    nextAtMs =
-      result.nextAtMs === null
-        ? stalls.nextAtMs
-        : stalls.nextAtMs === null
-          ? result.nextAtMs
-          : Math.min(result.nextAtMs, stalls.nextAtMs);
+    const aged = dueDeadlines(rows, nowMs, statusDecisionNudgeAt);
+    for (const entry of aged.due) {
+      const version = statusKindSince(entry.status);
+      const kind = statusKindOf(entry.status);
+      const id =
+        statusReminderMessageId(entry.receiptProjectId, entry.status.id, version) +
+        (kind === "your-move" ? ":action:age" : ":age");
+      if (nudged.has(id)) continue;
+      const sendIfStillOpen = Effect.gen(function* () {
+        const current = Option.getOrUndefined(
+          yield* projects.getById({ projectId: entry.projectId }),
+        )?.assistant?.statuses?.find((row) => row.id === entry.status.id);
+        if (
+          !current ||
+          statusKindOf(current) !== kind ||
+          statusKindSince(current) !== version ||
+          statusDecisionNudgeAt(current) === null
+        )
+          return;
+        yield* sendNudge(
+          entry,
+          id,
+          kind === "your-move"
+            ? `Status check: "${current.title}" has been waiting for the user to act for three days. Check whether the action is still needed and update the row.`
+            : `Status check: "${current.title}" has been waiting for a decision for three days. Review the question and update or remove the row if the work is complete. If the decision is still open, keep waiting for the user's answer.`,
+          createdAt,
+        );
+      });
+      yield* isolated(entry, withProjectWriter(sql, entry.projectId, sendIfStillOpen, "status"));
+    }
+    const pending = [result.nextAtMs, stalls.nextAtMs, aged.nextAtMs].filter((at) => at !== null);
+    nextAtMs = pending.length ? Math.min(...pending) : null;
   });
 
   const runSweep = (force: boolean) =>

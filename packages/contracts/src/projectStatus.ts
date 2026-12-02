@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 
+import { TaskId } from "./taskId.ts";
 import { OrchestrationRemoteUserMessageSource } from "./remoteUserSource.ts";
 
 import { IsoDateTime, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
@@ -27,7 +28,15 @@ export const PROJECT_STATUS_DETAIL_MAX = 600;
 export const PROJECT_STATUS_WHY_MAX = 240;
 export const PROJECT_STATUS_AGENTS_MAX = 8;
 /** A record the coordinator has not touched for this long reads as stale. */
-export const PROJECT_STATUS_STALE_MS = 24 * 60 * 60 * 1000;
+export const PROJECT_STATUS_STALE_MS = 3 * 24 * 60 * 60 * 1000;
+
+export function statusStaleAt(since: string): number {
+  return Date.parse(since) + PROJECT_STATUS_STALE_MS;
+}
+
+export function isStatusStale(updatedAt: string, nowMs: number): boolean {
+  return nowMs >= statusStaleAt(updatedAt);
+}
 
 /**
  * Default minutes a working row may go without a running agent (or, with no
@@ -44,6 +53,23 @@ export type ProjectStatusId = typeof ProjectStatusId.Type;
 
 export const ProjectStatusState = Schema.Literals(["needs-you", "working", "done", "queued"]);
 export type ProjectStatusState = typeof ProjectStatusState.Type;
+
+export const ProjectStatusKind = Schema.Literals([
+  "decide",
+  "your-move",
+  "in-progress",
+  "waiting",
+  "queued",
+  "done",
+]);
+export type ProjectStatusKind = typeof ProjectStatusKind.Type;
+
+const kindFields = {
+  kind: Schema.optional(ProjectStatusKind),
+  action: Schema.optional(TrimmedNonEmptyString),
+  url: Schema.optional(TrimmedNonEmptyString),
+  waitingOn: Schema.optional(TrimmedNonEmptyString),
+};
 
 /**
  * How a passed deadline was handled. `reminded` (the default) tells the
@@ -98,6 +124,9 @@ export const ProjectStatusDecision = Schema.Struct({
 export type ProjectStatusDecision = typeof ProjectStatusDecision.Type;
 
 export const ProjectStatus = Schema.Struct({
+  ...kindFields,
+  scheduleId: Schema.optional(TrimmedNonEmptyString),
+  kindSince: Schema.optional(IsoDateTime),
   id: ProjectStatusId,
   title: TrimmedNonEmptyString,
   /** `needs-you` whenever `decision` is present. */
@@ -109,6 +138,10 @@ export const ProjectStatus = Schema.Struct({
   /** Agent threads on this workstream; the UI shows their live state. */
   agents: Schema.optional(Schema.Array(ThreadId)),
   decision: Schema.optional(ProjectStatusDecision),
+  taskId: Schema.optional(TaskId),
+  userDoneFrom: Schema.optional(IsoDateTime),
+  pinned: Schema.optional(Schema.Boolean),
+  doneAt: Schema.optional(IsoDateTime),
   updatedAt: IsoDateTime,
   /**
    * The user checked this finished workstream off; the panel hides it. Only
@@ -119,6 +152,39 @@ export const ProjectStatus = Schema.Struct({
 });
 export type ProjectStatus = typeof ProjectStatus.Type;
 
+type KindRow = Pick<ProjectStatus, "state" | "kind" | "decision">;
+export function statusKindOf(row: KindRow): ProjectStatusKind {
+  if (row.kind !== undefined) return row.kind;
+  if (row.state === "needs-you")
+    return row.decision?.question && row.decision.recommendation ? "decide" : "your-move";
+  return row.state === "working" ? "in-progress" : row.state;
+}
+
+export function statusStateForKind(kind: ProjectStatusKind): ProjectStatusState {
+  if (kind === "decide" || kind === "your-move") return "needs-you";
+  if (kind === "in-progress") return "working";
+  return kind === "waiting" ? "queued" : kind;
+}
+
+export function statusKindSince(row: ProjectStatus): string {
+  const kind = statusKindOf(row);
+  if (kind === "decide") return row.decision?.openedAt ?? row.kindSince ?? row.updatedAt;
+  if (kind === "done") return row.doneAt ?? row.kindSince ?? row.updatedAt;
+  return row.kindSince ?? row.updatedAt;
+}
+
+/** Read-time fallback also used by migration and event replay. Preserve every original field. */
+export function withStatusKind(row: ProjectStatus): ProjectStatus {
+  if (row.kind !== undefined && row.kindSince !== undefined) return row;
+  const kind = statusKindOf(row);
+  return {
+    ...row,
+    kind,
+    kindSince: statusKindSince(row),
+    ...(kind === "your-move" && row.action === undefined ? { action: row.summary } : {}),
+  };
+}
+
 /**
  * One coordinator write to one record. Omitted fields keep their stored
  * value; `clearDecision` drops the question once the user has answered.
@@ -126,6 +192,11 @@ export type ProjectStatus = typeof ProjectStatus.Type;
 export const ProjectStatusChange = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("upsert"),
+    statusKind: Schema.optional(ProjectStatusKind),
+    scheduleId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+    action: Schema.optional(TrimmedNonEmptyString),
+    url: Schema.optional(Schema.String),
+    waitingOn: Schema.optional(TrimmedNonEmptyString),
     id: ProjectStatusId,
     title: Schema.optional(TrimmedNonEmptyString),
     state: Schema.optional(ProjectStatusState),
@@ -139,6 +210,7 @@ export const ProjectStatusChange = Schema.Union([
     /** Empty string removes it. */
     why: Schema.optional(Schema.String),
     deadline: Schema.optional(Schema.NullOr(IsoDateTime)),
+    pinned: Schema.optional(Schema.Boolean),
     clearDecision: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({ kind: Schema.Literal("remove"), id: ProjectStatusId }),
@@ -179,11 +251,20 @@ export function sortProjectStatuses<T extends { readonly state: ProjectStatusSta
     .map(({ status }) => status);
 }
 
-/** Records the panel shows: everything except finished work the user checked off. */
-export function visibleProjectStatuses<T extends { readonly dismissedAt?: string | undefined }>(
+type StatusVisibility = Pick<ProjectStatus, "state" | "kind" | "dismissedAt" | "scheduleId">;
+export function isStatusBoardVisible(status: StatusVisibility): boolean {
+  return (
+    status.state !== "done" &&
+    status.kind !== "done" &&
+    status.dismissedAt === undefined &&
+    status.scheduleId === undefined
+  );
+}
+
+export function visibleProjectStatuses<T extends StatusVisibility>(
   statuses: ReadonlyArray<T>,
 ): T[] {
-  return statuses.filter((status) => status.dismissedAt === undefined);
+  return statuses.filter(isStatusBoardVisible);
 }
 
 /**
@@ -196,24 +277,19 @@ export function isStatusNeedingUser(status: {
   readonly state: ProjectStatusState;
   readonly decision?: { readonly answeredAt?: string | undefined } | undefined;
   readonly dismissedAt?: string | undefined;
+  readonly scheduleId?: string | undefined;
+  readonly kind?: ProjectStatusKind | undefined;
 }): boolean {
   return (
+    isStatusBoardVisible(status) &&
     status.state === "needs-you" &&
-    status.decision?.answeredAt === undefined &&
-    status.dismissedAt === undefined
+    status.decision?.answeredAt === undefined
   );
 }
 
 /** Workstreams waiting on the user. A question they already answered waits on the coordinator. */
 export function countStatusesNeedingUser(
-  statuses:
-    | ReadonlyArray<{
-        readonly state: ProjectStatusState;
-        readonly decision?: { readonly answeredAt?: string | undefined } | undefined;
-        readonly dismissedAt?: string | undefined;
-      }>
-    | null
-    | undefined,
+  statuses: ReadonlyArray<Parameters<typeof isStatusNeedingUser>[0]> | null | undefined,
 ): number {
   return (statuses ?? []).filter(isStatusNeedingUser).length;
 }
@@ -223,7 +299,7 @@ export function countStatusesNeedingUser(
  * not a `Re:` reply: it concerns the whole board, not one workstream.
  */
 export const STATUS_REFRESH_PROMPT =
-  "Refresh the Status board now. For each workstream, check its agents (cp_agent_list, cp_agent_read), update every row so it is true right now, and remove finished rows.";
+  "Refresh the Status board now. For each workstream, check its agents (cp_agent_list, cp_agent_read), update every row so it is true right now, and mark finished rows done with cp_status_set. Include the row kind on every write.";
 
 /** How long the refresh icon waits for the board to change before it gives up and re-enables. */
 export const STATUS_REFRESH_TIMEOUT_MS = 120_000;
@@ -405,6 +481,7 @@ export interface StatusAgentShell {
   readonly backgroundLiveness?: "working" | "monitoring" | null | undefined;
   readonly session: { readonly status: string; readonly updatedAt: string } | null;
   readonly latestTurn: {
+    readonly state?: string | undefined;
     readonly requestedAt: string;
     readonly startedAt: string | null;
     readonly completedAt: string | null;
@@ -486,6 +563,8 @@ export function statusStallMinutesOf(setting: number | null | undefined): number
 export function statusStallOf(
   status: {
     readonly state: ProjectStatusState;
+    readonly kind?: ProjectStatusKind | undefined;
+    readonly scheduleId?: string | undefined;
     readonly updatedAt: string;
     readonly agents?: ReadonlyArray<string> | undefined;
     readonly dismissedAt?: string | undefined;
@@ -494,7 +573,7 @@ export function statusStallOf(
   nowMs: number,
   stallMinutes: number,
 ): StatusStall | null {
-  if (stallMinutes <= 0 || status.dismissedAt !== undefined) return null;
+  if (stallMinutes <= 0 || !isStatusBoardVisible(status) || status.kind === "waiting") return null;
   const linked = (status.agents?.length ?? 0) > 0;
   if (status.state !== "working" && !(status.state === "queued" && linked)) return null;
   const updatedMs = Date.parse(status.updatedAt);
