@@ -7,9 +7,17 @@ import {
   type EnvironmentId,
   type ProjectAssistant,
   type ProjectId,
+  type StatusRemoteAgent,
   type ThreadId,
 } from "@t3tools/contracts";
 
+import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
+import { remoteProjectAgentRow } from "./remoteProjectAgent.ts";
+export {
+  describeRemoteAgent,
+  isRemoteAgentOffline,
+  remoteAgentConnectionHint,
+} from "./remoteProjectAgent.ts";
 import { derivePhysicalProjectKey } from "./projectGrouping.ts";
 import { compareProjectOrder } from "./projectOrder.ts";
 import { effectiveSnoozed, type ThreadSnoozeShell } from "./threadSettled.ts";
@@ -26,22 +34,6 @@ import { rollupSidebarThreadStatus, type SidebarThreadStatus } from "./threadSta
 
 // Fork-owned. Pure helpers behind the Projects UI (the `assistant` marker on a
 // workspace project). Hermes-safe: no toSorted/toSpliced, sort copies instead.
-
-export interface AssistantProjectInput {
-  readonly environmentId: EnvironmentId;
-  readonly id: ProjectId;
-  readonly title: string;
-  readonly workspaceRoot: string;
-  readonly assistant?: ProjectAssistant | null | undefined;
-  readonly orderKey?: string | null | undefined;
-}
-
-export interface AssistantThreadInput {
-  readonly environmentId: EnvironmentId;
-  readonly id: ThreadId;
-  readonly projectId: ProjectId;
-  readonly archivedAt: string | null;
-}
 
 export interface AssistantEntry<P, T> {
   readonly project: P;
@@ -107,14 +99,12 @@ export function selectTaskProjectOptions<
  * archived or not, never reach `workspaceThreads`, so they cannot land in a
  * Tasks folder or the global lists.
  */
-export function partitionAssistants<
-  P extends AssistantProjectInput,
-  T extends AssistantThreadInput,
->(
-  projects: readonly P[],
-  threads: readonly T[],
+export function partitionAssistants(
+  projects: readonly EnvironmentProject[],
+  threads: readonly EnvironmentThreadShell[],
   primaryEnvironmentId: EnvironmentId | null,
-): AssistantPartition<P, T> {
+  nowMs = Date.now(),
+): AssistantPartition<EnvironmentProject, EnvironmentThreadShell> {
   const workspaceProjects = selectWorkspaceProjects(projects);
   if (workspaceProjects === projects) {
     return {
@@ -127,10 +117,15 @@ export function partitionAssistants<
 
   const draftByProject = new Map<
     string,
-    { project: P; coordinatorThreadId: ThreadId; coordinator: T | null; agents: T[] }
+    {
+      project: EnvironmentProject;
+      coordinatorThreadId: ThreadId;
+      coordinator: EnvironmentThreadShell | null;
+      agents: EnvironmentThreadShell[];
+    }
   >();
   const globalKeys = new Set<string>();
-  let globalAssistant: AssistantEntry<P, T> | null = null;
+  let globalAssistant: AssistantEntry<EnvironmentProject, EnvironmentThreadShell> | null = null;
   for (const project of projects) {
     if (project.assistant == null) continue;
     if (isGlobalAssistant(project)) {
@@ -153,15 +148,30 @@ export function partitionAssistants<
     });
   }
 
-  const workspaceThreads: T[] = [];
+  // Membership comes from the coordinator's placements. A repo match is insufficient.
+  const claims = new Map<string, { agent: StatusRemoteAgent; project: EnvironmentProject }>();
+  for (const { project } of draftByProject.values()) {
+    if (isRetiredAssistant(project)) continue;
+    for (const agent of project.remoteAgents ?? []) {
+      const key = `${agent.machineId}:${agent.threadId}`;
+      if (!claims.has(key)) claims.set(key, { agent, project });
+    }
+  }
+  const workerShells = new Map<string, EnvironmentThreadShell>();
+  const workspaceThreads: EnvironmentThreadShell[] = [];
   for (const thread of threads) {
+    const workerKey = `${thread.environmentId}:${thread.id}`;
+    if (claims.has(workerKey)) {
+      workerShells.set(workerKey, thread);
+      continue;
+    }
     const key = `${thread.environmentId}:${thread.projectId}`;
     if (globalKeys.has(key)) {
       if (globalAssistant !== null && globalAssistant.project.id === thread.projectId) {
         if (thread.id === globalAssistant.project.assistant?.coordinatorThreadId) {
           globalAssistant = { ...globalAssistant, coordinator: thread };
         } else if (thread.archivedAt === null) {
-          (globalAssistant.agents as T[]).push(thread);
+          (globalAssistant.agents as EnvironmentThreadShell[]).push(thread);
         }
       }
       continue;
@@ -176,12 +186,20 @@ export function partitionAssistants<
     }
   }
 
-  const assistants: AssistantEntry<P, T>[] = [];
-  const archivedAssistants: AssistantEntry<P, T>[] = [];
+  for (const [key, { project, agent }] of claims) {
+    const worker = workerShells.get(key);
+    if (agent.state === "lost" || worker?.archivedAt != null) continue;
+    draftByProject
+      .get(`${project.environmentId}:${project.id}`)
+      ?.agents.push(remoteProjectAgentRow(project, agent, worker, nowMs));
+  }
+
+  const assistants: AssistantEntry<EnvironmentProject, EnvironmentThreadShell>[] = [];
+  const archivedAssistants: AssistantEntry<EnvironmentProject, EnvironmentThreadShell>[] = [];
   for (const draft of draftByProject.values()) {
     // A copy a move left on this machine is a hidden rollback snapshot: listed nowhere.
     if (isRetiredAssistant(draft.project)) continue;
-    const entry: AssistantEntry<P, T> = {
+    const entry: AssistantEntry<EnvironmentProject, EnvironmentThreadShell> = {
       project: draft.project,
       projectKey: derivePhysicalProjectKey(draft.project),
       coordinator: draft.coordinator,
@@ -189,7 +207,10 @@ export function partitionAssistants<
     };
     (isArchivedAssistant(draft.project) ? archivedAssistants : assistants).push(entry);
   }
-  const compare = (left: AssistantEntry<P, T>, right: AssistantEntry<P, T>) => {
+  const compare = (
+    left: AssistantEntry<EnvironmentProject, EnvironmentThreadShell>,
+    right: AssistantEntry<EnvironmentProject, EnvironmentThreadShell>,
+  ) => {
     // Arranged Projects (synced `orderKey`) lead; the rest keep the default order below.
     const arranged = compareProjectOrder(left.project, right.project);
     if (arranged !== 0) return arranged;
@@ -213,6 +234,7 @@ export type AssistantAgentSectionInput = ThreadSnoozeShell &
     readonly id: string;
     readonly environmentId?: string | undefined;
     readonly createdAt: string;
+    readonly remoteAgent?: StatusRemoteAgent;
     readonly settledOverride: "settled" | "active" | null;
     readonly pinnedAt?: string | null | undefined;
     readonly pinOrderKey?: string | null | undefined;
@@ -248,9 +270,15 @@ export function sectionAssistantAgents<T extends AssistantAgentSectionInput>(
   const snoozed: T[] = [];
   const settled: T[] = [];
   for (const agent of agents) {
-    if (options.supportsSnooze && effectiveSnoozed(agent, { now: options.now })) {
+    if (
+      (options.supportsSnooze || agent.remoteAgent) &&
+      effectiveSnoozed(agent, { now: options.now })
+    ) {
       snoozed.push(agent);
-    } else if (options.supportsSettlement && agent.settledOverride === "settled") {
+    } else if (
+      (options.supportsSettlement || agent.remoteAgent) &&
+      agent.settledOverride === "settled"
+    ) {
       settled.push(agent);
     } else if (agent.pinnedAt != null) {
       standing.push(agent);

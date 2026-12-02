@@ -1,4 +1,9 @@
-import type { EnvironmentId, OrchestrationThreadShell, ThreadId } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  OrchestrationThreadShell,
+  StatusRemoteAgent,
+  ThreadId,
+} from "@t3tools/contracts";
 
 import { scopedThreadKey, scopeThreadRef } from "../environment/scoped.ts";
 import { rollupAssistantStatus, type AssistantAgentSections } from "./assistants.ts";
@@ -19,6 +24,7 @@ export type SidebarRollupStatus = SidebarThreadStatus | "unread" | null;
 interface ScopedThreadLike {
   readonly environmentId: EnvironmentId;
   readonly id: ThreadId;
+  readonly remoteAgent?: StatusRemoteAgent;
 }
 
 export type RollupThread = ScopedThreadLike &
@@ -57,9 +63,10 @@ export function visibleAssistantAgentRows<T extends ScopedThreadLike>(
   sections: AssistantAgentSections<T>,
   options: { readonly settledCount: number; readonly routeThreadKey: string | null },
 ): { readonly rows: AssistantAgentRow<T>[]; readonly hiddenSettledCount: number } {
-  const settled = sections.settled.slice(0, Math.max(0, options.settledCount));
+  const localSettled = sections.settled.filter((thread) => !thread.remoteAgent);
+  const settled = localSettled.slice(0, Math.max(0, options.settledCount));
   if (options.routeThreadKey !== null) {
-    const routeThread = sections.settled
+    const routeThread = localSettled
       .slice(settled.length)
       .find((thread) => threadKeyOf(thread) === options.routeThreadKey);
     if (routeThread !== undefined) settled.push(routeThread);
@@ -153,15 +160,12 @@ export function planAssistantAgentReorder<T extends ReorderableAgent>(
   movedKey: string,
   target: { readonly overKey: string } | { readonly direction: -1 | 1 },
 ): AssistantAgentReorderPlan | null {
-  const standingKeys = sections.standing.map(threadKeyOf);
-  const section = standingKeys.includes(movedKey)
-    ? "pinned"
-    : sections.active.some((thread) => threadKeyOf(thread) === movedKey)
-      ? "active"
-      : null;
-  if (section === null) return null;
-  const order =
-    section === "pinned" ? [...standingKeys] : sections.active.map((agent) => threadKeyOf(agent));
+  const localKeys = (agents: readonly T[]) =>
+    agents.filter((agent) => !agent.remoteAgent).map(threadKeyOf);
+  const standingKeys = localKeys(sections.standing);
+  const section = standingKeys.includes(movedKey) ? "pinned" : "active";
+  const order = section === "pinned" ? standingKeys : localKeys(sections.active);
+  if (!order.includes(movedKey)) return null;
   const from = order.indexOf(movedKey);
   const to = "overKey" in target ? order.indexOf(target.overKey) : from + target.direction;
   if (to < 0 || to >= order.length || to === from) return null;
