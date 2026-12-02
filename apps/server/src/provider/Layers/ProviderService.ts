@@ -1,3 +1,4 @@
+import { claudeCursorAccount } from "../../claudePlans/cursor.ts";
 /**
  * ProviderServiceLive - Cross-provider orchestration layer.
  *
@@ -1300,6 +1301,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         );
       }
 
+      const accountId = claudeCursorAccount(input.binding.resumeCursor);
       const persistedCwd = readPersistedCwd(input.binding.runtimePayload);
       const persistedModelSelection = readPersistedModelSelection(input.binding.runtimePayload);
 
@@ -1309,6 +1311,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           threadId: input.binding.threadId,
           provider: input.binding.provider,
           providerInstanceId: bindingInstanceId,
+          ...(accountId ? { claudeAccountId: accountId } : {}),
           ...(persistedCwd ? { cwd: persistedCwd } : {}),
           ...(persistedModelSelection ? { modelSelection: persistedModelSelection } : {}),
           ...(hasResumeCursor ? { resumeCursor: input.binding.resumeCursor } : {}),

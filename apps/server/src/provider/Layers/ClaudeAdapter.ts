@@ -418,6 +418,8 @@ function rememberPendingTaskModel(
 }
 
 interface ClaudeSessionContext {
+  readonly accountSettings: ClaudeSettings;
+  readonly accountEnvironment: NodeJS.ProcessEnv;
   session: ProviderSession;
   startInput: Parameters<ClaudeAdapterShape["startSession"]>[0];
   readonly turnStartMessageIds: Array<string | null>;
@@ -2224,6 +2226,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
     const resumeCursor = {
       threadId,
+      ...(context.startInput.claudeAccountId ? { claudeAccountId: context.startInput.claudeAccountId } : {}),
       ...(context.resumeSessionId ? { resume: context.resumeSessionId } : {}),
       ...(context.lastAssistantUuid ? { resumeSessionAt: context.lastAssistantUuid } : {}),
       turnCount: context.turnStartMessageIds.length,
@@ -3492,7 +3495,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       // generic API error, so retain that evidence for the result fallback.
       if (message.error === "authentication_failed") {
         context.turnState.authenticationFailureMessage = claudeSignedOutMessage({
-          configDir: claudeEnvironment.CLAUDE_CONFIG_DIR,
+          configDir: context.accountEnvironment.CLAUDE_CONFIG_DIR,
           cwd: path.resolve(context.session.cwd ?? "."),
         });
       }
@@ -4449,6 +4452,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
       }
 
+      const account = claudeSettings.accounts?.find((entry) => entry.id === input.claudeAccountId);
+      if (input.claudeAccountId && !account) {
+        return yield* new ProviderAdapterValidationError({
+          provider: PROVIDER, operation: "startSession", issue: "Selected Claude account is no longer configured.",
+        });
+      }
+      const accountSettings = account ? { ...claudeSettings, homePath: account.configDir } : claudeSettings;
+      const accountEnvironment = account
+        ? yield* makeClaudeEnvironment(accountSettings, options?.environment).pipe(Effect.provideService(Path.Path, path))
+        : claudeEnvironment;
+
       const existingContext = sessions.get(input.threadId);
       if (existingContext) {
         yield* Effect.logWarning("claude.session.replacing", {
@@ -4978,10 +4992,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(input.cwd ? [input.cwd] : []),
         serverConfig.attachmentsDir,
       ];
-      const artifactLaunchValue = claudeEnvironment.CLAUDE_CODE_ARTIFACT ?? "1";
+      const artifactLaunchValue = accountEnvironment.CLAUDE_CODE_ARTIFACT ?? "1";
       const configDir = yield* resolveClaudeConfigDirPath(
-        claudeSettings,
-        claudeEnvironment,
+        accountSettings,
+        accountEnvironment,
         input.cwd,
       ).pipe(Effect.provideService(Path.Path, path));
       const artifactFlag = yield* fileSystem
@@ -5036,7 +5050,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // Claude Code applies settings.json env after receiving this launch environment.
         env: McpProviderSession.withAgentDeviceEnvironment(
           {
-            ...claudeEnvironment,
+            ...accountEnvironment,
             CLAUDE_CODE_ARTIFACT: artifactLaunchValue,
           },
           mcpSession,
@@ -5108,6 +5122,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(modelSelection?.model ? { model: modelSelection.model } : {}),
         ...(threadId ? { threadId } : {}),
         resumeCursor: {
+          ...(account ? { claudeAccountId: account.id } : {}),
           ...(threadId ? { threadId } : {}),
           ...(sessionId ? { resume: sessionId } : {}),
           ...(resumeState?.resumeSessionAt ? { resumeSessionAt: resumeState.resumeSessionAt } : {}),
@@ -5123,6 +5138,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const context: ClaudeSessionContext = {
         session,
         startInput: input,
+        accountSettings,
+        accountEnvironment,
         turnStartMessageIds: resumeState?.turnStartMessageIds
           ? [...resumeState.turnStartMessageIds]
           : Array.from({ length: resumeState?.turnCount ?? 0 }, () => null),
@@ -5341,9 +5358,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // is left as prose: the CLI would answer `/name` with a notice instead of
     // running it.
     const skills = yield* discoverClaudeSkills(
-      claudeSettings,
+      context.accountSettings,
       context.session.cwd,
-      claudeEnvironment,
+      context.accountEnvironment,
     ).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
@@ -5456,7 +5473,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ChildProcess.make(
               process.execPath,
               [...historyWorkerArguments, method, historySessionId, encodeHistoryArgs(args)],
-              { env: { ...claudeEnvironment, ELECTRON_RUN_AS_NODE: "1" } },
+              { env: { ...context.accountEnvironment, ELECTRON_RUN_AS_NODE: "1" } },
             ),
           ).pipe(
             Effect.timeout("30 seconds"),
@@ -5475,7 +5492,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             };
             if (options?.getSessionMessages)
               return options.getSessionMessages(historySessionId, readOptions);
-            if (claudeEnvironment.CLAUDE_CONFIG_DIR === process.env.CLAUDE_CONFIG_DIR) {
+            if (context.accountEnvironment.CLAUDE_CONFIG_DIR === process.env.CLAUDE_CONFIG_DIR) {
               return getSessionMessages(historySessionId, readOptions);
             }
             return decodeSessionMessages(
@@ -5534,7 +5551,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 upToMessageId: rollbackAt,
               };
               if (options?.forkSession) return options.forkSession(sessionId, forkOptions);
-              if (claudeEnvironment.CLAUDE_CONFIG_DIR === process.env.CLAUDE_CONFIG_DIR) {
+              if (context.accountEnvironment.CLAUDE_CONFIG_DIR === process.env.CLAUDE_CONFIG_DIR) {
                 return forkSession(sessionId, forkOptions);
               }
               return decodeHistoryFork(await runScopedHistoryCommand("forkSession", forkOptions));
@@ -5622,7 +5639,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   );
 
   const listSessions: ClaudeAdapterShape["listSessions"] = () =>
-    Effect.sync(() => Array.from(sessions.values(), ({ session }) => ({ ...session })));
+    Effect.sync(() => Array.from(sessions.values(), ({ session, liveTaskIds }) => ({ ...session, ...(liveTaskIds.size ? { claudeHasBackgroundWork: true } : {}) })));
 
   const hasSession: ClaudeAdapterShape["hasSession"] = (threadId) =>
     Effect.sync(() => {

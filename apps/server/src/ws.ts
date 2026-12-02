@@ -1,3 +1,6 @@
+import { claudeInstanceSettings } from "./claudePlans/accounts.ts";
+import { claudeCursorAccount } from "./claudePlans/cursor.ts";
+import { resolveClaudeHomePath } from "./provider/Drivers/ClaudeHome.ts";
 import { localClaudePlans } from "./claudePlans/localRpc.ts";
 import {
   sameUsageLimitCommandCoverage,
@@ -42,6 +45,7 @@ import {
   VcsRepositoryDetectionError,
   type GitManagerServiceError,
   OrchestrationDispatchCommandError,
+  OrchestrationGetWorkflowScriptError,
   type OrchestrationEvent,
   projectionEvent,
   type OrchestrationShellStreamEvent,
@@ -2005,7 +2009,21 @@ const makeWsRpcLayer = (
         [ORCHESTRATION_WS_METHODS.getWorkflowScript]: (input) =>
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.getWorkflowScript,
-            readWorkflowScript({ scriptPath: input.scriptPath }),
+            Effect.gen(function* () {
+              const binding = Option.getOrUndefined(yield* providerSessionDirectory.getBinding(input.threadId));
+              if (!binding?.providerInstanceId || binding.provider !== "claudeAgent") {
+                return yield* new OrchestrationGetWorkflowScriptError({ scriptPath: input.scriptPath, reason: "root-unavailable" });
+              }
+              const { config, environment } = claudeInstanceSettings(yield* serverSettings.getSettings, binding.providerInstanceId);
+              const accountId = claudeCursorAccount(binding.resumeCursor);
+              const account = config.accounts?.find((entry) => entry.id === accountId);
+              if (accountId && !account) return yield* new OrchestrationGetWorkflowScriptError({
+                scriptPath: input.scriptPath, reason: "root-unavailable",
+              });
+              const claudeHome = yield* resolveClaudeHomePath({ homePath: account?.configDir ?? config.homePath }, environment);
+              return yield* readWorkflowScript({ scriptPath: input.scriptPath, claudeHome });
+            }).pipe(Effect.mapError((cause) => cause instanceof OrchestrationGetWorkflowScriptError ? cause :
+              new OrchestrationGetWorkflowScriptError({ scriptPath: input.scriptPath, reason: "root-unavailable" }))),
             { "rpc.aggregate": "orchestration" },
           ),
         [ORCHESTRATION_WS_METHODS.getTurnDiff]: (input) =>
