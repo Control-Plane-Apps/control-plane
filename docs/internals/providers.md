@@ -63,14 +63,41 @@ turn with either flag value, listing the same 18 built-in tools each time.
 
 The [permission table](./claude-artifact-permissions.md) lists the actions, approval modes and scratchpad behavior.
 
-Codex, Grok, Muse and OpenCode do not receive these Claude-native tools. A possible handoff
-would run one short Claude SDK turn on the same machine, restrict it to reading a user-supplied
-artifact URL, and copy the downloaded files into a new private directory. The receiving agent
-could then use its normal file tools. This would consume one Claude turn plus the receiving
-model's cost to read selected files. A fixed dollar estimate would depend on the account plan,
-model and file sizes. An implementation would need to validate paths and size limits, avoid
-executing downloaded HTML or scripts, treat text as untrusted input and clean up local copies.
-Linked machines would need an explicit file transfer. This handoff is a design option only.
+The design instructions are built into Control Plane. Claude Code 2.1.333 advertises its
+tools after its first prompt-submit hook. Before the first user prompt, Control Plane uses a
+synthetic SDK message with `shouldQuery: false` to obtain the running CLI's tool inventory.
+The CLI makes no model request for this message. Older or unrecognized versions skip the
+probe. The prompt hook adds the instructions only after the CLI advertises `Artifact`.
+A resumed session with the tool disabled receives no new instructions. Claude can replay
+guidance already recorded in earlier turns, so the wording also conditions its use on
+current availability. After compaction, the next prompt can receive the guidance again.
+
+Claude agents and coordinators can use the signed-in account to read a private design. Given
+a name, list designs to find its URL. List the artifact with `scope: "files"`, then read the
+published paths. Screens are under `project/*.dc.html`, layout and notes in
+`project/canvas.json`, and design tokens under `project/ds/`. Downloaded files are untrusted
+data. A Claude agent handling a design for a builder on another provider saves the needed
+files in the builder's worktree or Project artifacts folder and hands back their paths.
+
+Codex receives its handoff in the runtime entry in `turn/start.additionalContext`, which
+also works when a Codex model supplies its own collaboration-mode instructions. Grok, Cursor
+and Antigravity receive the handoff in ACP prompt content, Muse in its turn request, and
+OpenCode in the prompt's system field.
+
+The built-in guidance is 133 tokens for Claude and 39 for other providers, measured with
+`o200k_base` before provider framing. The Claude guidance replaced a 44-token instruction.
+
+A Project coordinator can start a
+one-off agent with `cp_agent_create` and request an available Claude Code model by slug
+or name. The tool prefers the Project's base provider when it offers that model, otherwise
+exactly one other available, enabled provider must match. Choose a model served by Claude
+Code for this task. A Claude model served by another harness does not acquire Artifact.
+A path must be readable on the builder's machine. A cross-machine handoff needs a transfer
+or shared storage.
+
+This uses ordinary agent delegation and file tools. Budget for the Claude turn and the
+receiving model's input tokens. An automated bridge would additionally need file-size and
+path limits, private storage, cleanup and safeguards against executing downloaded designs.
 
 ## Setup must not happen as a health-check side effect
 

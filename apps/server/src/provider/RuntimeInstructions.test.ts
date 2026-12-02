@@ -2,7 +2,11 @@ import { ThreadId } from "@t3tools/contracts";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { clearAssistantRuntime, setAssistantRuntime } from "./assistantRuntime.ts";
-import { buildRuntimeInstructions } from "./RuntimeInstructions.ts";
+import {
+  buildRuntimeInstructions,
+  CLAUDE_DESIGN_INSTRUCTIONS,
+  NON_CLAUDE_DESIGN_INSTRUCTIONS,
+} from "./RuntimeInstructions.ts";
 
 describe("buildRuntimeInstructions", () => {
   it("requires explicit registration of every PR and stack layer", () => {
@@ -13,11 +17,14 @@ describe("buildRuntimeInstructions", () => {
     expect(instructions).toContain("call list_thread_pull_requests and link any PR");
   });
 
-  it("provides artifact guidance only to Claude", () => {
-    const guidance = "Read claude.ai artifact links directly";
-    expect(buildRuntimeInstructions({ harness: "Claude Code" })).toContain(guidance);
-    for (const harness of ["Codex", "Grok", "Muse", "OpenCode"]) {
-      expect(buildRuntimeInstructions({ harness })).not.toContain(guidance);
+  it("reserves direct design guidance for a Claude session with a confirmed Artifact tool", () => {
+    const claude = buildRuntimeInstructions({ harness: "Claude Code" });
+    expect(claude).not.toContain(CLAUDE_DESIGN_INSTRUCTIONS);
+    expect(claude).not.toContain(NON_CLAUDE_DESIGN_INSTRUCTIONS);
+    for (const harness of ["Codex", "Grok", "Muse", "OpenCode", "Cursor", "Antigravity"]) {
+      const instructions = buildRuntimeInstructions({ harness });
+      expect(instructions).toContain(NON_CLAUDE_DESIGN_INSTRUCTIONS);
+      expect(instructions).not.toContain(CLAUDE_DESIGN_INSTRUCTIONS);
     }
   });
 

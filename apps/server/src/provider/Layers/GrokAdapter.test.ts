@@ -27,6 +27,7 @@ import {
 import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
 
 import { ServerConfig } from "../../config.ts";
+import { assertDesignHandoff, useProjectRole } from "./designHandoff.testUtils.ts";
 import { execScriptSource, writeFakeCli } from "../../testUtils/fakeCli.ts";
 import {
   grokPromptSettlementBelongsToContext,
@@ -213,6 +214,31 @@ it("requires a settlement to match the live Grok turn", () => {
 });
 
 it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
+  it.effect.each(["coordinator", "agent"] as const)(
+    "delivers design handoff instructions to the %s",
+    (role) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make(`grok-design-${role}`);
+        const workspace = yield* Effect.promise(() =>
+          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "grok-design-")),
+        );
+        const log = NodePath.join(workspace, "requests.ndjson");
+        const wrapper = yield* Effect.promise(() =>
+          makeMockGrokWrapper({ T3_ACP_REQUEST_LOG_PATH: log }),
+        );
+        const adapter = yield* makeTestAdapter(wrapper);
+        yield* useProjectRole(threadId, role);
+        yield* adapter.startSession({ threadId, cwd: workspace, runtimeMode: "full-access" });
+        yield* adapter.sendTurn({ threadId, input: "Read the design" });
+        yield* adapter.stopSession(threadId);
+        const calls = yield* Effect.promise(() => readJsonLines(log));
+        const prompt = calls.find((request) => request.method === "session/prompt")?.params as {
+          prompt: Array<{ text: string }>;
+        };
+        assertDesignHandoff(prompt.prompt[1]?.text, role);
+      }),
+  );
+
   it.effect("rejects rollback without discarding the provider conversation", () =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("grok-unsupported-rollback");

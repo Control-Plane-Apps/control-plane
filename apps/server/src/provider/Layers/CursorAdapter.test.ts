@@ -26,6 +26,7 @@ import {
 } from "@t3tools/contracts";
 
 import { ServerConfig } from "../../config.ts";
+import { assertDesignHandoff, useProjectRole } from "./designHandoff.testUtils.ts";
 import { buildRuntimeInstructions } from "../RuntimeInstructions.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import type { CursorAdapterShape } from "../Services/CursorAdapter.ts";
@@ -162,6 +163,33 @@ const cursorAdapterTestLayer = it.layer(
 );
 
 cursorAdapterTestLayer("CursorAdapterLive", (it) => {
+  it.effect.each(["coordinator", "agent"] as const)(
+    "delivers design handoff instructions to the %s",
+    (role) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make(`cursor-design-${role}`);
+        const adapter = yield* CursorAdapter;
+        const settings = yield* ServerSettingsService;
+        const workspace = yield* Effect.promise(() =>
+          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cursor-design-")),
+        );
+        const log = NodePath.join(workspace, "requests.ndjson");
+        const wrapper = yield* Effect.promise(() =>
+          makeProbeWrapper(log, NodePath.join(workspace, "argv.txt")),
+        );
+        yield* settings.updateSettings({ providers: { cursor: { binaryPath: wrapper } } });
+        yield* useProjectRole(threadId, role);
+        yield* adapter.startSession({ threadId, cwd: workspace, runtimeMode: "full-access" });
+        yield* adapter.sendTurn({ threadId, input: "Read the design" });
+        yield* adapter.stopSession(threadId);
+        const calls = yield* Effect.promise(() => readJsonLines(log));
+        const prompt = calls.find((request) => request.method === "session/prompt")?.params as {
+          prompt: Array<{ text: string }>;
+        };
+        assertDesignHandoff(prompt.prompt[1]?.text, role);
+      }),
+  );
+
   it.effect("rejects rollback without discarding the provider conversation", () =>
     Effect.gen(function* () {
       const adapter = yield* CursorAdapter;

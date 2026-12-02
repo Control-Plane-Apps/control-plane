@@ -1,4 +1,5 @@
-import { buildRuntimeInstructions } from "../RuntimeInstructions.ts";
+import { setAssistantRuntime, clearAssistantRuntime } from "../assistantRuntime.ts";
+import { CLAUDE_DESIGN_INSTRUCTIONS, buildRuntimeInstructions } from "../RuntimeInstructions.ts";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -589,6 +590,86 @@ describe("ClaudeAdapterLive", () => {
       Effect.provide(harness.layer),
     );
   });
+
+  for (const role of ["agent", "coordinator"]) {
+    for (const enabled of [false, true]) {
+      it.effect(
+        `gates ${role} design instructions on the first Claude SDK tool inventory (${enabled})`,
+        () => {
+          const harness = makeHarness();
+          Object.assign(harness.query, {
+            initializationResult: async () => ({ claude_code_version: "2.1.333" }),
+          });
+          const threadId = ThreadId.make(`claude-design-${role}-${enabled}`);
+          const roleText = `<control_plane_project role="${role}">Test project</control_plane_project>`;
+          return Effect.gen(function* () {
+            setAssistantRuntime(threadId, { roleKey: role, inline: roleText, pointer: roleText });
+            const adapter = yield* ClaudeAdapter;
+            yield* adapter.startSession({
+              threadId,
+              runtimeMode: "full-access",
+              ...(role === "coordinator"
+                ? { resumeCursor: { resume: CLAUDE_ORIGINAL_SESSION_ID } }
+                : {}),
+            });
+            yield* adapter.sendTurn({ threadId, input: "Read my design", attachments: [] });
+            const query = harness.getLastCreateQueryInput()!;
+            const systemPrompt = query.options.systemPrompt;
+            assert(typeof systemPrompt === "object" && "append" in systemPrompt);
+            assert.include(systemPrompt.append!, roleText);
+            assert.notInclude(systemPrompt.append!, CLAUDE_DESIGN_INSTRUCTIONS);
+            const prompts = query.prompt[Symbol.asyncIterator]();
+            const probe = (yield* Effect.promise(() => prompts.next())).value as SDKUserMessage;
+            assert.strictEqual(probe.shouldQuery, false);
+            assert.strictEqual(probe.isSynthetic, true);
+            harness.query.emit({
+              type: "system",
+              subtype: "init",
+              tools: enabled ? ["Artifact"] : [],
+            } as unknown as SDKMessage);
+            harness.query.emit({
+              type: "result",
+              subtype: "success",
+              user_message_uuid: probe.uuid,
+              num_turns: 0,
+            } as unknown as SDKMessage);
+            const real = (yield* Effect.promise(() => prompts.next())).value as SDKUserMessage;
+            assert.isUndefined(real.shouldQuery);
+            const hook = query.options.hooks!.UserPromptSubmit![0]!.hooks[0]!;
+            const submit = () =>
+              hook(
+                {
+                  hook_event_name: "UserPromptSubmit",
+                  session_id: "s",
+                  transcript_path: "",
+                  cwd: "",
+                  prompt: "Read my design",
+                },
+                undefined,
+                { signal: new AbortController().signal },
+              );
+            assert.deepEqual(
+              yield* Effect.promise(submit),
+              enabled
+                ? {
+                    hookSpecificOutput: {
+                      hookEventName: "UserPromptSubmit",
+                      additionalContext: CLAUDE_DESIGN_INSTRUCTIONS,
+                    },
+                  }
+                : {},
+            );
+            assert.deepEqual(yield* Effect.promise(submit), {});
+            assert.equal((yield* adapter.listSessions())[0]?.status, "running");
+          }).pipe(
+            Effect.ensuring(Effect.sync(() => clearAssistantRuntime(threadId))),
+            Effect.provideService(Random.Random, makeDeterministicRandomService()),
+            Effect.provide(harness.layer),
+          );
+        },
+      );
+    }
+  }
 
   for (const flag of [undefined, "0", "1", ""]) {
     it.effect(`passes the artifact flag to query with launch value ${String(flag)}`, () => {

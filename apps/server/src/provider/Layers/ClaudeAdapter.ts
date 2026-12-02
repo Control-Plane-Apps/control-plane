@@ -8,6 +8,7 @@
  * @module ClaudeAdapterLive
  */
 
+import { randomUUID } from "node:crypto";
 import * as NodeUtil from "node:util";
 import {
   type CanUseTool,
@@ -34,6 +35,7 @@ import {
   isArtifactRead,
   isArtifactTool,
 } from "./claudeArtifactTools.ts";
+import { createClaudeArtifactInstructions } from "./claudeArtifactInstructions.ts";
 import { type ClaudeScopedLimitNames, claudeRateLimitEventToUpdate } from "./claudeUsageLimits.ts";
 import {
   ApprovalRequestId,
@@ -418,6 +420,7 @@ interface ClaudeSessionContext {
   startInput: Parameters<ClaudeAdapterShape["startSession"]>[0];
   readonly turnStartMessageIds: Array<string | null>;
   readonly promptQueue: Queue.Queue<PromptQueueItem>;
+  readonly designInstructions: ReturnType<typeof createClaudeArtifactInstructions>;
   readonly query: ClaudeQueryRuntime;
   streamFiber: Fiber.Fiber<void, Error> | undefined;
   readonly startedAt: string;
@@ -464,6 +467,7 @@ interface ClaudeSessionContext {
 }
 
 interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
+  readonly initializationResult?: () => Promise<unknown>;
   readonly setModel: (model?: string) => Promise<void>;
   readonly setPermissionMode: (mode: PermissionMode) => Promise<void>;
   readonly setMaxThinkingTokens: (maxThinkingTokens: number | null) => Promise<void>;
@@ -4189,6 +4193,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     context: ClaudeSessionContext,
     message: SDKMessage,
   ) {
+    if (context.designInstructions.consume(message)) return;
     yield* logNativeSdkMessage(context, message);
     yield* ensureThreadId(context, message);
 
@@ -4307,6 +4312,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     options?: { readonly emitExitEvent?: boolean },
   ) {
     if (context.stopped) return;
+    context.designInstructions.stop();
 
     // Schedule process termination before any cleanup that can wait on the
     // provider. The SDK closes stdin, then escalates from SIGTERM to SIGKILL.
@@ -4974,6 +4980,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(input.cwd ? [input.cwd] : []),
         serverConfig.attachmentsDir,
       ];
+      const designInstructions = createClaudeArtifactInstructions(randomUUID());
       const queryOptions: ClaudeQueryOptions = {
         ...(input.cwd ? { cwd: input.cwd } : {}),
         ...(apiModelId ? { model: apiModelId } : {}),
@@ -5009,7 +5016,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(newSessionId ? { sessionId: newSessionId } : {}),
         includePartialMessages: true,
         canUseTool,
-        ...(input.runtimeMode !== "full-access" ? { hooks: scratchpadReads.hooks } : {}),
+        hooks: {
+          ...(input.runtimeMode !== "full-access" ? scratchpadReads.hooks : {}),
+          UserPromptSubmit: [{ hooks: [designInstructions.onPrompt] }],
+        },
         onUserDialog,
         supportedDialogKinds: ["resume_return"],
         // Claude Code applies settings.json env after receiving this launch environment.
@@ -5062,10 +5072,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         "claude.query.path_to_executable": claudeBinaryPath,
       });
 
-      const queryRuntime = yield* Effect.try({
+      let queryRuntime: ClaudeQueryRuntime;
+      queryRuntime = yield* Effect.try({
         try: () =>
           createQuery({
-            prompt,
+            prompt: designInstructions.prepare(prompt, () => queryRuntime.initializationResult?.()),
             options: queryOptions,
           }),
         catch: (cause) =>
@@ -5106,6 +5117,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           ? [...resumeState.turnStartMessageIds]
           : Array.from({ length: resumeState?.turnCount ?? 0 }, () => null),
         promptQueue,
+        designInstructions,
         query: queryRuntime,
         streamFiber: undefined,
         startedAt,

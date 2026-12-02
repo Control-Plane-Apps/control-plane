@@ -27,6 +27,6 @@ A loopback model fixture verified native ask-rule routing in default, acceptEdit
 
 ## Full access
 
-Full access uses `bypassPermissions` and installs no artifact ask rules or hooks. In an isolated 2.1.333 experiment a native Read without an explicit rule ran without consulting `canUseTool`. Adding an exact Read ask rule caused the callback to run and its denial stopped the read. The SDK also emits a warning that bypass mode can shadow this callback and recommends a PreToolUse hook.
+Full access uses `bypassPermissions` without artifact ask rules or permission hooks. Its prompt hook only supplies design instructions. In an isolated 2.1.333 experiment a native Read without an explicit rule ran without consulting `canUseTool`. Adding an exact Read ask rule caused the callback to run and its denial stopped the read. The SDK also emits a warning that bypass mode can shadow this callback and recommends a PreToolUse hook.
 
 A future selective approval feature could register a PreToolUse hook matching only the artifact tools in full access. It would open a Control Plane approval for writes, return a deny on rejection and preserve Claude’s own checks on acceptance. Before enabling it, verify that denied, cancelled and timed-out approvals prevent execution on every supported CLI version, including subagents. Other tools would keep the existing full-access behavior.
