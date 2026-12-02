@@ -255,7 +255,7 @@ engineLayer("ProjectionSnapshotQuery agent requests", (it) => {
 
       let sequence = 0;
       const activity = (kind: string, payload: object, requestTurn: TurnId | null) => {
-        const time = new Date(Date.parse(createdAt) + ++sequence * 1000).toISOString();
+        const time = `2026-01-01T00:00:${String(++sequence).padStart(2, "0")}.000Z`;
         return engine.dispatch({
           type: "thread.activity.append",
           commandId: nextCommandId(kind),

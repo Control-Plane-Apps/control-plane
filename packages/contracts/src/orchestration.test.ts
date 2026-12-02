@@ -63,6 +63,7 @@ const decodeOrchestrationLatestTurn = Schema.decodeUnknownEffect(OrchestrationLa
 const decodeOrchestrationProposedPlan = Schema.decodeUnknownEffect(OrchestrationProposedPlan);
 const decodeOrchestrationSession = Schema.decodeUnknownEffect(OrchestrationSession);
 const decodeOrchestrationThread = Schema.decodeUnknownEffect(OrchestrationThread);
+const decodeNoticePreview = Schema.decodeUnknownSync(OrchestrationThreadShell.fields.noticePreview);
 const decodeOrchestrationThreadShell = Schema.decodeUnknownEffect(OrchestrationThreadShell);
 const encodeThreadCreatedPayload = Schema.encodeEffect(ThreadCreatedPayload);
 
@@ -1914,8 +1915,7 @@ it.effect("keeps remote user provenance server-only while decoding persisted mes
 );
 
 it("bounds coordinator notice previews on the shell wire", () => {
-  const decode = Schema.decodeUnknownSync(OrchestrationThreadShell.fields.noticePreview);
   const preview = { turnId: "turn", kind: "completion", text: "a".repeat(300) };
-  assert.deepStrictEqual(decode(preview), preview);
-  assert.throws(() => decode({ ...preview, text: "a".repeat(301) }));
+  assert.deepStrictEqual(decodeNoticePreview(preview), preview);
+  assert.throws(() => decodeNoticePreview({ ...preview, text: "a".repeat(301) }));
 });

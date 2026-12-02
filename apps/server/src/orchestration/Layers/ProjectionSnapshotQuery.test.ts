@@ -33,6 +33,7 @@ import { projectThreadDetailSnapshot } from "../ActivityPayloadProjection.ts";
 import { readSweepSnapshot } from "../ThreadPullRequestReactor.ts";
 import { makeSqlStatementCounter } from "../../../integration/SqlStatementCounter.integration.ts";
 
+const encodeJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asTurnId = (value: string): TurnId => TurnId.make(value);
 const asMessageId = (value: string): MessageId => MessageId.make(value);
@@ -139,11 +140,11 @@ it.effect("bounds coordinator notice payloads across 50 Projects without N+1 she
     assert.strictEqual(populated.threads.length, 100);
     assert.strictEqual(previews.length, 50);
     assert.isTrue(previews.every((p) => p.text.length <= 300 && p.text.endsWith("…")));
-    const original = JSON.stringify({
+    const original = encodeJson({
       ...populated,
       threads: populated.threads.map(({ noticePreview: _notice, ...thread }) => thread),
     });
-    const serialized = JSON.stringify(populated);
+    const serialized = encodeJson(populated);
     assert.isBelow(Buffer.byteLength(serialized) - Buffer.byteLength(original), 20_000);
   }).pipe(Effect.provide(layer));
 });
@@ -3311,7 +3312,6 @@ projectionSnapshotLayer("ProjectionSnapshotQuery windowed thread detail", (it) =
 });
 
 projectionSnapshotLayer("ProjectionSnapshotQuery imported sources", (it) => {
-  const encodeJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
   const source: AgentSessionImportSource = {
     provider: "codex",
     providerInstanceId: ProviderInstanceId.make("codex-home"),
