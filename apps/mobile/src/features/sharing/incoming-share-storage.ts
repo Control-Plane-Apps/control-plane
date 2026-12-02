@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 
+import { writeFileAtomically } from "../../lib/atomic-file";
 import { decodeIncomingShareDraft, type IncomingShareDraft } from "./incoming-share-model";
 
 const INCOMING_SHARE_DIRECTORY = "incoming-shares";
@@ -65,10 +66,7 @@ export async function loadIncomingShareDrafts(options?: {
 export async function writeIncomingShareDraft(draft: IncomingShareDraft): Promise<void> {
   try {
     const file = await getFile(draft.id);
-    if (!file.exists) {
-      file.create({ intermediates: true, overwrite: true });
-    }
-    file.write(JSON.stringify(draft));
+    await writeFileAtomically(file, JSON.stringify(draft));
   } catch (cause) {
     throw new IncomingShareStorageError({ operation: "write", shareId: draft.id, cause });
   }

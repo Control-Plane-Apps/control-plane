@@ -174,6 +174,7 @@ import {
   flushComposerDrafts,
   getComposerDraftSnapshot,
   mergeComposerDraftContentState,
+  moveSharedImages,
   migrateLegacyNewTaskDraft,
   releaseUnusedComposerAttachmentFiles,
   removeComposerDraftsForEnvironment,
@@ -2256,6 +2257,33 @@ describe("mobile composer drafts", () => {
       [draftKey]: { ...merged[draftKey]!, text: "User edited the imported context" },
     };
     expect(mergeComposerDraftContentState(edited, draftKey, content)).toBe(edited);
+  });
+
+  it("moves only shared images into an existing destination draft and persists both edits", async () => {
+    const image = {
+      id: "share-1:image:0",
+      type: "image" as const,
+      name: "test.png",
+      mimeType: "image/png",
+      sizeBytes: 3,
+      dataUrl: "data:image/png;base64,YWJj",
+      previewUri: "data:image/png;base64,YWJj",
+    };
+    const original = { ...image, id: "local" };
+    const source = "env:assistant";
+    const target = "env:project";
+    await waitForComposerDraftsLoaded();
+    appAtomRegistry.set(composerDraftsAtom, {
+      [source]: { text: "Assistant note", attachments: [original, image] },
+      [target]: { text: "Project note", attachments: [] },
+    });
+    await moveSharedImages(source, target, new Set([image.id]));
+    const expected = {
+      [source]: { text: "Assistant note", attachments: [original] },
+      [target]: { text: "Project note", attachments: [image] },
+    };
+    expect(appAtomRegistry.get(composerDraftsAtom)).toMatchObject(expected);
+    expect(JSON.parse(composerDraftFileMocks.getDocument()).drafts).toMatchObject(expected);
   });
 
   it("preserves existing images when shared content exceeds the draft attachment limit", () => {

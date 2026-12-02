@@ -27,6 +27,7 @@ import {
 } from "./incoming-share-storage";
 
 type IncomingShareContextValue = {
+  readonly initialShareIds: readonly string[];
   readonly pendingShare: IncomingShareDraft | null;
   readonly isLoading: boolean;
   readonly error: Error | null;
@@ -149,7 +150,7 @@ const incomingShareInbox = new IncomingShareInbox({
   loadDrafts: loadIncomingShareDrafts,
   writeDraft: writeIncomingShareDraft,
   removeDraft: removeIncomingShareDraft,
-  getPayloads: getIncomingSharePayloads,
+  getPayloads: () => (receiveSharingEnabled() ? getIncomingSharePayloads() : []),
   clearPayloads: clearSharedPayloads,
   buildDraft: async ({ payloads, id, createdAt }) => {
     const cleanupUris = new Set<string>();
@@ -195,6 +196,7 @@ const incomingShareInbox = new IncomingShareInbox({
   },
   cleanupReplayedPayloads: removeReplayedPayloadFiles,
   idForPayloads: incomingShareIdForPayloads,
+  deliveryIdForPayload: (payloadId) => payloadId + "-delivery-" + Crypto.randomUUID(),
   now: () => new Date().toISOString(),
   onClearError: (error) => {
     console.warn("[incoming-share] could not acknowledge native payload", error);
@@ -211,6 +213,7 @@ export function IncomingShareProvider(props: React.PropsWithChildren) {
   const [error, setError] = useState<Error | null>(null);
   const refreshPromiseRef = useRef<Promise<void> | null>(null);
   const mountedRef = useRef(false);
+  const [initialShareIds, setInitialShareIds] = useState<readonly string[] | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -228,6 +231,7 @@ export function IncomingShareProvider(props: React.PropsWithChildren) {
       try {
         const snapshot = await incomingShareInbox.refresh({ ingestNative: enabled });
         if (mountedRef.current) {
+          setInitialShareIds((previous) => previous ?? snapshot.map((share) => share.id));
           setDrafts(snapshot);
           setError(null);
         }
@@ -237,6 +241,7 @@ export function IncomingShareProvider(props: React.PropsWithChildren) {
           .catch(() => null);
         if (mountedRef.current) {
           if (persisted) {
+            setInitialShareIds((previous) => previous ?? persisted.map((share) => share.id));
             setDrafts(persisted);
           }
           setError(cause instanceof Error ? cause : new Error("Could not import shared content."));
@@ -321,6 +326,7 @@ export function IncomingShareProvider(props: React.PropsWithChildren) {
 
   const value = useMemo<IncomingShareContextValue>(
     () => ({
+      initialShareIds: initialShareIds ?? [],
       pendingShare: drafts[0] ?? null,
       isLoading,
       error,
@@ -336,6 +342,7 @@ export function IncomingShareProvider(props: React.PropsWithChildren) {
       error,
       getShare,
       isLoading,
+      initialShareIds,
       refresh,
       releaseShareReservation,
       reserveShare,

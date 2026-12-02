@@ -1,8 +1,9 @@
 import { useFonts } from "expo-font";
 import * as Linking from "expo-linking";
+import * as Notifications from "expo-notifications";
 import * as SplashScreen from "expo-splash-screen";
-import { useEffect } from "react";
-import { StatusBar, View } from "react-native";
+import { useEffect, useMemo, useState } from "react";
+import { Platform, StatusBar, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -23,6 +24,13 @@ import {
 import { RootStack } from "./Stack";
 import { appAtomRegistry } from "./state/atom-registry";
 import { OverlayPortalHost } from "./components/OverlayPortal";
+import { useAssistantDestination } from "./features/assistant/useAssistantEntry";
+import { useWorkspaceState } from "./state/workspace";
+import {
+  InitialLaunchIntent,
+  resolveInitialLaunch,
+  type InitialLaunch,
+} from "./lib/initialLaunchIntent";
 import { shouldHandleAppLink } from "./lib/appLinking";
 import { useMobileNavigationTheme } from "./lib/useMobileNavigationTheme";
 import { SubscriptionUsageCoordinator } from "./widgets/SubscriptionUsageCoordinator";
@@ -56,6 +64,35 @@ const appLinking = {
   filter: shouldHandleAppLink,
 };
 
+const isIPhone = Platform.OS === "ios" && !Platform.isPad;
+
+function ResolveIPhoneLaunch({ onReady }: { readonly onReady: (launch: InitialLaunch) => void }) {
+  const url = Linking.useLinkingURL();
+  const response = Notifications.useLastNotificationResponse();
+  const { state } = useWorkspaceState();
+  const { picked } = useAssistantDestination();
+  useEffect(() => {
+    if (response === undefined) return;
+    const threadId = picked?.project?.assistant?.coordinatorThreadId;
+    // Read the native URL again to catch one delivered as the cached shell hydrated.
+    const launch = resolveInitialLaunch(
+      Linking.getLinkingURL() ?? url,
+      response,
+      picked && threadId ? { environmentId: picked.environmentId, threadId } : null,
+    );
+    // Keep the launch screen while local storage resolves. Never wait on a server
+    // handshake. A cached coordinator is the initial Thread, with Home beneath it.
+    if (
+      launch.intent === "default" &&
+      !launch.url &&
+      (state.isLoadingConnections || state.hasPendingCachedShell)
+    )
+      return;
+    onReady(launch);
+  }, [onReady, picked, response, state.hasPendingCachedShell, state.isLoadingConnections, url]);
+  return null;
+}
+
 const Navigation = createStaticNavigation(RootStack);
 
 function SplashScreenCoordinator() {
@@ -83,9 +120,48 @@ export default function App() {
   );
 }
 
+function AppNavigation({
+  launch,
+  onReady,
+}: {
+  readonly launch: InitialLaunch | null;
+  readonly onReady: () => void;
+}) {
+  // DemoModeFrame remounts navigation when switching data sets. A launch link
+  // (including a cached real Assistant) belongs only to the first navigator.
+  const [firstLaunch] = useState(launch);
+  const [ready, setReady] = useState(false);
+  const navigationTheme = useMobileNavigationTheme();
+  const linking = useMemo(
+    () =>
+      isIPhone
+        ? {
+            ...appLinking,
+            getInitialURL: () => firstLaunch?.url ?? null,
+          }
+        : appLinking,
+    [firstLaunch],
+  );
+  return (
+    <InitialLaunchIntent.Provider value={ready ? (firstLaunch?.intent ?? "none") : "pending"}>
+      <Navigation
+        ref={appNavigationRef}
+        linking={linking}
+        theme={navigationTheme}
+        onReady={() => {
+          setReady(true);
+          onReady();
+        }}
+      />
+    </InitialLaunchIntent.Provider>
+  );
+}
+
 function AppContent() {
   const { themeAppearance } = useAppearancePreferences();
-  const navigationTheme = useMobileNavigationTheme();
+  const [didStart, setDidStart] = useState(false);
+  const [launch, setLaunch] = useState<InitialLaunch | null>(null);
+  if (isIPhone && !launch) return <ResolveIPhoneLaunch onReady={setLaunch} />;
 
   return (
     <>
@@ -106,7 +182,10 @@ function AppContent() {
             <View style={{ flex: 1 }}>
               <DemoModeFrame>
                 <IncomingShareProvider>
-                  <Navigation ref={appNavigationRef} linking={appLinking} theme={navigationTheme} />
+                  <AppNavigation
+                    launch={didStart ? null : launch}
+                    onReady={() => setDidStart(true)}
+                  />
                 </IncomingShareProvider>
               </DemoModeFrame>
               <ConfirmDialogHost />

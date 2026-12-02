@@ -19,6 +19,7 @@ export interface IncomingShareDraft {
   readonly schemaVersion: 1;
   readonly id: string;
   readonly createdAt: string;
+  readonly nativeAcknowledged?: boolean;
   readonly destination?: IncomingShareDestination;
   readonly text: string;
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
@@ -39,6 +40,7 @@ export const IncomingShareDraftSchema = Schema.Struct({
   schemaVersion: Schema.Literal(1),
   id: Schema.String,
   createdAt: Schema.String,
+  nativeAcknowledged: Schema.optional(Schema.Boolean),
   destination: Schema.optional(IncomingShareDestinationSchema),
   text: Schema.String,
   attachments: Schema.Array(DraftComposerAttachmentSchema),

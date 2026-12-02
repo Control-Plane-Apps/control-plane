@@ -526,6 +526,12 @@ function normalizeDraft(draft: ComposerDraft | undefined): ComposerDraft {
   };
 }
 
+export function getComposerDraftImportKey(shareId: string): string | undefined {
+  return Object.entries(appAtomRegistry.get(composerDraftsAtom)).find(([, draft]) =>
+    draft.importedShareIds?.includes(shareId),
+  )?.[0];
+}
+
 export function getComposerDraftSnapshot(draftKey: string): ComposerDraft {
   return normalizeDraft(appAtomRegistry.get(composerDraftsAtom)[draftKey]);
 }
@@ -1640,6 +1646,56 @@ export async function mergeComposerDraftContent(
     writePersistedComposerState(next, appAtomRegistry.get(stickyComposerModelSelectionAtom)),
   );
   return { skippedAttachmentCount };
+}
+
+/** Move only the images selected in the destination picker. Both drafts persist together. */
+export async function moveSharedImages(
+  sourceKey: string,
+  targetKey: string,
+  attachmentIds: ReadonlySet<string>,
+): Promise<void> {
+  await waitForComposerDraftsLoaded();
+  let moved: ReadonlyArray<DraftComposerAttachment> = [];
+  const targetEnvironment = composerDraftEnvironmentId(targetKey, []);
+  updateComposerDrafts((current) => {
+    if (sourceKey === targetKey) return current;
+    const source = normalizeDraft(current[sourceKey]);
+    const images = source.attachments.filter((a) => a.type === "image" && attachmentIds.has(a.id));
+    if (!images.length) return current;
+    const target = normalizeDraft(current[targetKey]);
+    const existingIds = new Set(target.attachments.map((a) => a.id));
+    const additions = images.filter((a) => !existingIds.has(a.id));
+    if (target.attachments.length + additions.length > PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
+      throw new Error(
+        "That Project draft has too many attachments. Remove an attachment and try again.",
+      );
+    }
+    const attachments = additions.map((attachment) => {
+      if (!attachment.uploadedAttachmentId || attachment.uploadEnvironmentId === targetEnvironment)
+        return attachment;
+      const { uploadedAttachmentId: _id, uploadEnvironmentId: _env, ...localImage } = attachment;
+      return localImage;
+    });
+    const merged = mergeComposerDraftContentState(current, targetKey, { text: "", attachments });
+    const movedIds = new Set(images.map((image) => image.id));
+    const removedReferences = new Set(
+      source.context?.records
+        .filter((record) => "attachmentId" in record && movedIds.has(record.attachmentId))
+        .map((record) => record.contextId),
+    );
+    const text = replaceComposerContextReferences(source.text, (ref) =>
+      removedReferences.has(ref.contextId) ? "" : ref.source,
+    );
+    moved = images;
+    return withComposerDraft(merged, sourceKey, {
+      ...source,
+      text,
+      context: referencedComposerContext(text, source.context),
+      attachments: source.attachments.filter((a) => !movedIds.has(a.id)),
+    });
+  });
+  await flushComposerDrafts();
+  scheduleUnusedComposerAttachmentCleanup(moved);
 }
 
 /** Restores the exact content/settings captured before an interrupted import. */
