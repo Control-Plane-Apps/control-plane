@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
 import { OrchestrationRemoteUserMessageSource } from "./remoteUserSource.ts";
@@ -203,7 +204,7 @@ export function isStatusAutoHidden(status: StatusVisibility, nowMs: number): boo
 
 export function visibleProjectStatuses<T extends StatusVisibility>(
   statuses: ReadonlyArray<T>,
-  nowMs = Date.now(),
+  nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe()),
 ): T[] {
   return statuses.filter(
     (status) => status.dismissedAt === undefined && !isStatusAutoHidden(status, nowMs),

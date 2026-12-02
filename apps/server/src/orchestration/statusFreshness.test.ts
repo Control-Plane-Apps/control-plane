@@ -61,7 +61,7 @@ describe("statusStaleReason", () => {
     const waiting = row({
       state: "needs-you",
       decision,
-      updatedAt: new Date(start + day).toISOString(),
+      updatedAt: "2026-11-17T12:00:00.000Z",
     });
     expect(statusStaleReason(waiting, [], start + 3 * day - 1, false)).toBeUndefined();
     expect(statusStaleReason(waiting, [], start + 3 * day, false)).toBe(

@@ -140,7 +140,7 @@ describe("older status events", () => {
         updatedAt: "2026-11-09T12:00:00.000Z",
       },
     };
-    const decoded = Schema.decodeUnknownSync(ProjectStatusUpdatedPayload)(payload);
+    const decoded = decodeUpdated(payload);
     expect(decoded.status?.summary).toHaveLength(200);
     expect(decoded.status?.decision?.answer).toBeUndefined();
   });
@@ -330,6 +330,9 @@ describe("status refresh", () => {
   });
 });
 
+const decodeStatus = Schema.decodeUnknownSync(ProjectStatus);
+const decodeUpdated = Schema.decodeUnknownSync(ProjectStatusUpdatedPayload);
+
 describe("status wire compatibility", () => {
   // Field set from desktop 0.0.100, also used by the previous mobile bundle.
   const statusId = Schema.String.check(Schema.isPattern(/^[a-z0-9-]{1,40}$/));
@@ -369,6 +372,12 @@ describe("status wire compatibility", () => {
     updatedAt: IsoDateTime,
     dismissedAt: Schema.optional(IsoDateTime),
   });
+  const oldPayload = Schema.Struct({
+    projectId: ProjectId,
+    statusId,
+    status: Schema.NullOr(legacy),
+  });
+  const decodeLegacy = Schema.decodeUnknownSync(oldPayload);
   const oldRow = {
     id: "pdf",
     title: "Export",
@@ -377,25 +386,20 @@ describe("status wire compatibility", () => {
     updatedAt: "2026-11-16T12:00:00.000Z",
   };
   it("accepts old records and lets the old decoder read new events", () => {
-    expect(Schema.decodeUnknownSync(ProjectStatus)(oldRow)).toEqual(oldRow);
+    expect(decodeStatus(oldRow)).toEqual(oldRow);
     const newRow = { ...oldRow, doneAt: oldRow.updatedAt, pinned: true };
     const payload = { projectId: "p", statusId: "pdf", status: newRow };
-    expect(Schema.decodeUnknownSync(ProjectStatusUpdatedPayload)(payload)).toEqual(payload);
-    const oldPayload = Schema.Struct({
-      projectId: ProjectId,
-      statusId,
-      status: Schema.NullOr(legacy),
-    });
-    expect(Schema.decodeUnknownSync(oldPayload)(payload)).toEqual({ ...payload, status: oldRow });
+    expect(decodeUpdated(payload)).toEqual(payload);
+    expect(decodeLegacy(payload)).toEqual({ ...payload, status: oldRow });
   });
   it("ages legacy done rows from updatedAt; explicit completion survives later edits", () => {
-    const decoded = Schema.decodeUnknownSync(ProjectStatus)(oldRow);
+    const decoded = decodeStatus(oldRow);
     const cutoff = Date.parse(decoded.updatedAt) + 86400000;
     expect(isStatusAutoHidden(decoded, cutoff - 1)).toBe(false);
     expect(isStatusAutoHidden(decoded, cutoff)).toBe(true);
     expect(
       isStatusAutoHidden(
-        { ...decoded, doneAt: decoded.updatedAt, updatedAt: new Date(cutoff).toISOString() },
+        { ...decoded, doneAt: decoded.updatedAt, updatedAt: "2026-11-17T12:00:00.000Z" },
         cutoff,
       ),
     ).toBe(true);
