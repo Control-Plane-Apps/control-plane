@@ -1052,7 +1052,8 @@ function OpenCommandPaletteDialog(props: {
     [projects],
   );
 
-  const activeThreadId = activeThread?.id;
+  const activeThreadKey =
+    activeThread && scopedThreadKey(scopeThreadRef(activeThread.environmentId, activeThread.id));
   const currentProjectEnvironmentId =
     activeThread?.environmentId ?? activeDraftThread?.environmentId ?? null;
   const currentProjectId = activeThread?.projectId ?? activeDraftThread?.projectId ?? null;
@@ -1251,7 +1252,7 @@ function OpenCommandPaletteDialog(props: {
         getProjectTitle: (thread) =>
           remoteByKey.get(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)))?.project
             .title,
-        ...(activeThreadId ? { activeThreadId } : {}),
+        ...(activeThreadKey ? { activeThreadKey } : {}),
         projectTitleById,
         sortOrder: clientSettings.sidebarThreadSortOrder,
         icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
@@ -1281,7 +1282,9 @@ function OpenCommandPaletteDialog(props: {
 
               branch={thread.branch}
               worktreePath={thread.worktreePath}
-              isCurrent={thread.id === activeThreadId}
+              isCurrent={
+                scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) === activeThreadKey
+              }
               driverKind={providerEntry?.driverKind ?? null}
               providerDisplayName={
                 thread.session?.providerName ?? providerEntry?.displayName ?? modelInstanceId
@@ -1313,7 +1316,7 @@ function OpenCommandPaletteDialog(props: {
         },
       }),
     [
-      activeThreadId,
+      activeThreadKey,
       clientSettings.sidebarThreadSortOrder,
       navigate,
       projectByKey,

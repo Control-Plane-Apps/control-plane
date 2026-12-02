@@ -2661,8 +2661,24 @@ export default function Sidebar() {
     nowMinute,
     snoozeWakeTick,
   });
-  const coordinatorKeysRef = useRef(coordinatorKeys);
-  coordinatorKeysRef.current = coordinatorKeys;
+  const viewOnlyKeys = useMemo(() => {
+    const connected = new Set(
+      environments
+        .filter((env) => env.connection.phase === "connected")
+        .map((env) => env.environmentId),
+    );
+    const keys = new Set<string>();
+    for (const [key, { thread }] of remoteByKey) {
+      if (
+        !connected.has(thread.environmentId) ||
+        !readThreadShell(scopeThreadRef(thread.environmentId, thread.id))
+      )
+        keys.add(key);
+    }
+    return keys;
+  }, [environments, remoteByKey]);
+  const excludedSelectionKeys = useRef<ReadonlySet<string>>(coordinatorKeys);
+  excludedSelectionKeys.current = new Set([...coordinatorKeys, ...viewOnlyKeys]);
   const threadSearchInputRef = useRef<HTMLInputElement>(null);
   const [threadSearchQuery, setThreadSearchQuery] = useState("");
   const [threadSearchOpen, setThreadSearchOpen] = useState(false);
@@ -3105,6 +3121,7 @@ export default function Sidebar() {
       const isMac = isMacPlatform(navigator.platform);
       const isModClick = isMac ? event.metaKey : event.ctrlKey;
       const threadKey = scopedThreadKey(threadRef);
+      if ((isModClick || event.shiftKey) && excludedSelectionKeys.current.has(threadKey)) return;
       if (isModClick) {
         event.preventDefault();
         toggleThreadSelection(threadKey);
@@ -3114,7 +3131,7 @@ export default function Sidebar() {
         event.preventDefault();
         rangeSelectTo(
           threadKey,
-          selectableThreadKeys(orderedThreadKeysRef.current, coordinatorKeysRef.current),
+          selectableThreadKeys(orderedThreadKeysRef.current, excludedSelectionKeys.current),
         );
         return;
       }
@@ -3416,7 +3433,7 @@ export default function Sidebar() {
       // Coordinators are in the rendered order for jumps, never in bulk actions.
       const threadKeys = selectedThreadKeys.filter(
         (threadKey) =>
-          threadByKeyRef.current.has(threadKey) && !coordinatorKeysRef.current.has(threadKey),
+          threadByKeyRef.current.has(threadKey) && !excludedSelectionKeys.current.has(threadKey),
       );
       if (threadKeys.length === 0) return;
       const count = threadKeys.length;
@@ -4314,9 +4331,11 @@ export default function Sidebar() {
                           null
                         }
                         projectDisplayName={
+                          remoteByKey.get(threadKey)?.project.title ??
                           projectDisplayNameByKey.get(
                             `${thread.environmentId}:${thread.projectId}`,
-                          ) ?? null
+                          ) ??
+                          null
                         }
                         environmentLabel={
                           thread.remoteAgent
@@ -4397,12 +4416,7 @@ export default function Sidebar() {
                       const threadKey = scopedThreadKey(
                         scopeThreadRef(thread.environmentId, thread.id),
                       );
-                      const viewOnly =
-                        !!thread.remoteAgent &&
-                        (environments.find((env) => env.environmentId === thread.environmentId)
-                          ?.connection.phase !== "connected" ||
-                          readThreadShell(scopeThreadRef(thread.environmentId, thread.id)) ===
-                            null);
+                      const viewOnly = viewOnlyKeys.has(threadKey);
                       const rowVariant = "slim" as const;
                       return (
                         <SidebarThreadRow
@@ -4470,12 +4484,16 @@ export default function Sidebar() {
                             environmentMachineById.get(thread.environmentId) ?? "server"
                           }
                           project={
-                            projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null
+                            remoteByKey.get(threadKey)?.project ??
+                            projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ??
+                            null
                           }
                           projectDisplayName={
+                            remoteByKey.get(threadKey)?.project.title ??
                             projectDisplayNameByKey.get(
                               `${thread.environmentId}:${thread.projectId}`,
-                            ) ?? null
+                            ) ??
+                            null
                           }
                           providerEntryByInstanceId={
                             providerEntriesByEnvironment.get(thread.environmentId) ??
