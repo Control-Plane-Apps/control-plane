@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import * as NodeCrypto from "node:crypto";
 import {
   AssistantNeedsYouError,
   CommandId,
@@ -27,7 +27,7 @@ export const makeStatusUserAction = Effect.gen(function* () {
           detail: "This action belongs to another machine.",
         });
       }
-      const key = createHash("sha256")
+      const key = NodeCrypto.createHash("sha256")
         .update(
           encodeIdentity([
             input.environmentId,
@@ -38,9 +38,9 @@ export const makeStatusUserAction = Effect.gen(function* () {
           ]),
         )
         .digest("hex");
-      const taskId = TaskId.make(randomUUID());
+      const taskId = TaskId.make(NodeCrypto.randomUUID());
       // Every preparation validates the row again. A completed transfer can safely replay its receipt.
-      const receipt = input.action === "prepare-task" ? randomUUID() : key;
+      const receipt = input.action === "prepare-task" ? NodeCrypto.randomUUID() : key;
       yield* engine
         .dispatch({
           type: "project.status.action",
