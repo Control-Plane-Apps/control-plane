@@ -4,6 +4,7 @@ import {
   ORCHESTRATION_WS_METHODS,
   ProjectId,
   ThreadId,
+  TaskId,
   type ClientOrchestrationCommand,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
@@ -24,6 +25,7 @@ import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import {
   archiveThread,
   createProject,
+  createTask,
   revertThreadCheckpoint,
   reorderActiveThread,
   settleThread,
@@ -76,6 +78,27 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
 });
 
 describe("environment commands", () => {
+  it.effect("uses the same create receipt for a board reservation on either client", () =>
+    Effect.gen(function* () {
+      const dispatched: ClientOrchestrationCommand[] = [];
+      const taskId = TaskId.make("reserved");
+      for (let device = 0; device < 2; device++) {
+        const supervisor = yield* makeSupervisor(dispatched);
+        yield* createTask({
+          reserved: true,
+          taskId,
+          title: "Transfer",
+          home: { kind: "date", date: "2026-12-02" },
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+      }
+      expect(dispatched.map((c) => c.commandId)).toEqual([
+        "status-task:reserved",
+        "status-task:reserved",
+      ]);
+      expect(dispatched.every((c) => !("reserved" in c))).toBe(true);
+    }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
+  );
+
   it.effect("adds generated command metadata", () =>
     Effect.gen(function* () {
       const dispatched: ClientOrchestrationCommand[] = [];

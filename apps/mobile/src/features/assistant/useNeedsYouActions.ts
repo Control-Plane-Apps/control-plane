@@ -3,6 +3,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { statusActionFailureMessage } from "@t3tools/client-runtime/state/statusActionSupport";
 import { sentNeedsYouKey, type NeedsYouItem } from "./useMobileNeedsYou";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -120,7 +121,7 @@ export function useNeedsYouActions(): NeedsYouActions {
         );
         Alert.alert(
           "Could not send the answer",
-          error instanceof Error ? error.message : "An error occurred.",
+          statusActionFailureMessage(error, item.machineLabel),
         );
         return false;
       }

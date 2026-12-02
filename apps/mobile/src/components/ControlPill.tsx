@@ -87,11 +87,11 @@ export function ControlPill(props: {
     props.onPress?.();
   };
 
-  const iconTintClassName =
-    variant === "primary"
-      ? props.disabled
-        ? "accent-icon-subtle"
-        : "accent-primary-foreground"
+  const muted = props.disabled && (variant === "primary" || variant === "pill");
+  const iconTintClassName = muted
+    ? "accent-icon-subtle"
+    : variant === "primary"
+      ? "accent-primary-foreground"
       : variant === "danger"
         ? "accent-danger-foreground"
         : "accent-icon";
@@ -104,24 +104,21 @@ export function ControlPill(props: {
       : variant === "primary"
         ? "min-h-[38px] flex-row items-center justify-center gap-2 rounded-full px-4"
         : "min-h-[38px] flex-row items-center justify-center gap-2 rounded-full border border-input-border px-4",
-    variant === "primary"
-      ? props.disabled
-        ? "bg-subtle-strong"
-        : "bg-primary"
-      : variant === "danger"
-        ? "bg-danger"
-        : variant === "pill"
-          ? "bg-transparent"
-          : "bg-card",
+    muted
+      ? "bg-subtle-strong"
+      : variant === "primary"
+        ? "bg-primary"
+        : variant === "danger"
+          ? "bg-danger"
+          : variant === "pill"
+            ? "bg-transparent"
+            : "bg-card",
+    muted && variant === "pill" && "border-transparent",
     props.className,
   );
   const labelClassName = cn(
     "text-center text-[14.5px] font-t3-medium",
-    variant === "primary"
-      ? props.disabled
-        ? "text-foreground-muted"
-        : "text-primary-foreground"
-      : "",
+    muted ? "text-foreground-muted" : variant === "primary" && "text-primary-foreground",
   );
 
   if (
@@ -169,6 +166,7 @@ export function ControlPill(props: {
     <Pressable
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       accessibilityRole="button"
+      accessibilityState={{ disabled: Boolean(props.disabled) }}
       hitSlop={isCircle ? undefined : 3}
       onPress={props.activateOnPressIn ? handlePress : props.onPress}
       onPressIn={props.activateOnPressIn ? handlePressIn : undefined}

@@ -76,7 +76,8 @@ export function AssistantStatusBoard(props: {
   if (selected === null) {
     return (
       <p className="px-3 py-4 text-sm text-muted-foreground">
-        No Projects with a coordinator yet. Create one and its Status board shows here.
+        {props.state.remoteBoardsNotice ??
+          "No Projects with a coordinator yet. Create one and its Status board shows here."}
       </p>
     );
   }
@@ -116,12 +117,21 @@ export function AssistantStatusBoard(props: {
           {local ? <CoordinatorRefresh key={boardKey(selected)} project={local} /> : null}
         </div>
       </div>
+      {props.state.remoteBoardsNotice ? (
+        <p role="status" className="px-3 py-2 text-xs text-muted-foreground">
+          {props.state.remoteBoardsNotice}
+        </p>
+      ) : null}
       <div className="min-h-0 flex-1">
         {local ? (
           <CoordinatorBoard key={boardKey(selected)} project={local} />
         ) : (
           <RemoteBoard
             board={selected}
+            peerSupportsActions={
+              props.state.machines.find((m) => m.environmentId === selected.environmentId)
+                ?.statusActions
+            }
             onReply={props.onRemoteReply}
             refresh={props.state.refresh}
           />
@@ -133,10 +143,12 @@ export function AssistantStatusBoard(props: {
 
 function RemoteBoard({
   board,
+  peerSupportsActions,
   onReply,
   refresh,
 }: {
   board: StatusBoard;
+  peerSupportsActions: boolean | undefined;
   onReply: (entry: AssistantNeedsYouEntry) => void;
   refresh: () => void;
 }) {
@@ -188,6 +200,8 @@ function RemoteBoard({
                       projectId={board.projectId}
                       coordinatorThreadId={board.coordinatorThreadId}
                       status={status}
+                      machineLabel={board.machineLabel}
+                      peerSupportsActions={peerSupportsActions}
                       stale={board.stale}
                       onChanged={refresh}
                     />

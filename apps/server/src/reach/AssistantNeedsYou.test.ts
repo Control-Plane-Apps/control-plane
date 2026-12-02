@@ -5,6 +5,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  TaskId,
   type ExecutionEnvironmentDescriptor,
   type OrchestrationCommand,
   type ProjectStatus,
@@ -256,6 +257,80 @@ describe("AssistantNeedsYou", () => {
       }),
     ),
   );
+  it.effect("reads the peer's full board to confirm a saved write after a timeout", () =>
+    run(
+      Effect.gen(function* () {
+        const taskId = TaskId.make("task-install");
+        const input = {
+          environmentId: EnvironmentId.make(peer.id),
+          coordinatorThreadId: ThreadId.make("remote-coord"),
+          projectId: ACME,
+          statusId: "install",
+          version: AT,
+          taskId,
+        };
+        const row: ProjectStatus = {
+          id: "install",
+          title: "Install",
+          summary: "Install",
+          state: "needs-you",
+          updatedAt: AT,
+        };
+        let saved = row;
+        const slow = makeScriptedReach([
+          {
+            ...peer,
+            answer: (op) => {
+              if (op === "status.action") throw new Error("timeout: reply delayed");
+              if (op === "status.list") return { statuses: [saved] };
+              throw new Error("Unexpected call " + op);
+            },
+          },
+        ]);
+        const service = yield* make.pipe(Effect.provideService(Reach, slow.service));
+        saved = { ...row, taskId };
+        expect(yield* service.action({ ...input, action: "prepare-task" })).toEqual({ taskId });
+        saved = { ...row, state: "done", taskId };
+        expect(yield* service.action({ ...input, action: "task-added" })).toEqual({});
+        expect(
+          (yield* service.action({ ...input, action: "done" }).pipe(Effect.flip)).detail,
+        ).toContain("delayed");
+        saved = { ...row, state: "done", userDoneFrom: AT };
+        expect(yield* service.action({ ...input, action: "done" })).toEqual({});
+        saved = { ...row, userUndoFrom: AT };
+        expect(yield* service.action({ ...input, action: "undo-done" })).toEqual({});
+        expect(slow.calls.filter((call) => call.op === "status.list")).toHaveLength(5);
+      }),
+    ),
+  );
+
+  it.effect("reports the linked machine's verified status action capability before writing", () =>
+    run(
+      Effect.gen(function* () {
+        const service = yield* make.pipe(
+          Effect.provideService(Reach, {
+            ...scripted.service,
+            statusActionsFor: () => false,
+          }),
+        );
+        expect(
+          (yield* service.read).machines.find((m) => m.environmentId === peer.id)?.statusActions,
+        ).toBe(false);
+        const failed = yield* service
+          .action({
+            environmentId: EnvironmentId.make(peer.id),
+            coordinatorThreadId: ThreadId.make("remote-coord"),
+            projectId: ACME,
+            statusId: "install",
+            version: AT,
+            action: "done",
+          })
+          .pipe(Effect.flip);
+        expect(failed.detail).toBe("Update Control Plane on Mac mini to use this.");
+        expect(scripted.calls.some((c) => c.op === "status.action")).toBe(false);
+      }),
+    ),
+  );
   it.effect("reserves one task per version and rejects a stale action before completing", () =>
     run(
       Effect.gen(function* () {
@@ -314,8 +389,14 @@ describe("AssistantNeedsYou", () => {
         expect(
           (yield* service.read).boards?.find((b) => b.environmentId === SELF)?.statuses,
         ).toHaveLength(0);
+        expect(yield* service.action({ ...input, action: "prepare-task" })).toEqual({
+          taskId: first.taskId,
+          alreadyAdded: true,
+        });
         expect(
-          (yield* service.action({ ...input, action: "prepare-task" }).pipe(Effect.flip)).detail,
+          (yield* service
+            .action({ ...input, version: "2020-01-01T00:00:00.000Z", action: "prepare-task" })
+            .pipe(Effect.flip)).detail,
         ).toContain("changed");
       }),
     ),
@@ -357,6 +438,7 @@ describe("AssistantNeedsYou", () => {
         ).toMatchObject({
           kind: "your-move",
           action: "Install build",
+          userUndoFrom: AT,
           url: "https://example.com/build",
         });
       }),

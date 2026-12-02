@@ -139,6 +139,8 @@ export const ProjectStatus = Schema.Struct({
   agents: Schema.optional(Schema.Array(ThreadId)),
   decision: Schema.optional(ProjectStatusDecision),
   taskId: Schema.optional(TaskId),
+  taskAddedFrom: Schema.optional(IsoDateTime),
+  userUndoFrom: Schema.optional(IsoDateTime),
   userDoneFrom: Schema.optional(IsoDateTime),
   pinned: Schema.optional(Schema.Boolean),
   doneAt: Schema.optional(IsoDateTime),

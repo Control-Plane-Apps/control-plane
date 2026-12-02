@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 // vi.resetModules(), which stands in for the app being killed and relaunched.
 const device = vi.hoisted(() => ({
   files: new Map<string, string>(),
+  failRename: null as string | null,
   token: null as string | null,
 }));
 
@@ -48,6 +49,14 @@ vi.mock("expo-file-system", () => {
     }
     textSync() {
       return device.files.get(this.name) ?? "";
+    }
+    create() {
+      device.files.set(this.name, "");
+    }
+    moveSync(to: File) {
+      if (device.failRename === to.name) throw new Error("Disk full");
+      device.files.set(to.name, this.textSync());
+      device.files.delete(this.name);
     }
     write(text: string) {
       device.files.set(this.name, text);
@@ -152,6 +161,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "clearTimeout", "clearInterval"] });
   calls.length = 0;
   device.files.clear();
+  device.failRename = null;
   device.token = null;
   cloud.online = true;
   cloud.available = true;
@@ -233,6 +243,59 @@ describe("offline queue", () => {
 });
 
 describe("restart persistence", () => {
+  it("keeps simultaneous reserved creates durable across an interrupted first merge", async () => {
+    signedInDevice();
+    cloud.online = false;
+    const state = JSON.parse(device.files.get("state.json")!);
+    state.initialMergeDone = false;
+    device.files.set("state.json", JSON.stringify(state));
+    const store = await launch();
+    const first = {
+      id: "reserved-one" as never,
+      title: "First",
+      home: { kind: "date" as const, date: "2026-12-02" },
+    };
+    const second = { ...first, id: "reserved-two" as never, title: "Second" };
+    await Promise.all([store.create(first), store.create(second), store.create(first)]);
+    const ids = () =>
+      JSON.parse(device.files.get("tasks.json")!)
+        .tasks.map((task: { id: string }) => task.id)
+        .sort();
+    expect(ids()).toEqual(["reserved-one", "reserved-two"]);
+    device.failRename = "tasks.json";
+    await expect(store.create({ ...first, id: "unsaved" as never })).rejects.toThrow("Disk full");
+    expect(ids()).toEqual(["reserved-one", "reserved-two"]);
+    device.failRename = null;
+    const restarted = await launch();
+    expect(
+      restarted
+        .getSnapshot()
+        .tasks.map((t) => t.id)
+        .sort(),
+    ).toEqual(ids());
+  });
+
+  it("only exposes a reserved task once the phone has a durable copy", async () => {
+    signedInDevice();
+    cloud.online = false;
+    const store = await launch();
+    const task = {
+      id: "reserved" as never,
+      title: "Reserved",
+      home: { kind: "date" as const, date: "2026-12-02" },
+    };
+    device.failRename = "state.json";
+    await expect(store.create(task)).rejects.toThrow("Disk full");
+    expect(store.has(task.id)).toBe(false);
+    expect(savedOutbox().tasks).toEqual({});
+    device.failRename = "tasks.json";
+    await store.create(task);
+    expect(store.has(task.id)).toBe(true);
+    expect(Object.keys(savedOutbox().tasks)).toEqual(["reserved"]);
+    const restarted = await launch();
+    expect(restarted.getSnapshot().tasks.map((t) => t.id)).toEqual(["reserved"]);
+  });
+
   it("keeps an offline edit across an app kill, then syncs it once with the same id", async () => {
     signedInDevice();
     cloud.online = false;

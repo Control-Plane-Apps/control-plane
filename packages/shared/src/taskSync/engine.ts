@@ -669,22 +669,23 @@ export class TaskSyncEngine {
     return state.account !== undefined && state.initialMergeDone === true;
   }
 
-  /** A local edit to one task (null: deleted). Queues it for the cloud. */
-  async onLocalTask(taskId: string, task: Task | null): Promise<void> {
-    if (!(await this.queuing())) return;
+  /** A local edit to one task (null: deleted). Returns whether its mirror and outbox were saved. */
+  async onLocalTask(taskId: string, task: Task | null): Promise<boolean> {
+    if (!(await this.queuing())) return false;
     const state = await this.load();
     if (task === null) {
       const stored = state.mirror.tasks[taskId];
-      if (stored === undefined) return;
+      if (stored === undefined) return false;
       const at = this.now().toISOString();
       this.queueTask({ ...stored, deletedAt: at, updatedAt: at });
       this.retireCommitments(taskId, at, null);
       await this.save();
-      return;
+      return true;
     }
-    if (isProposedTask(task)) return;
+    if (isProposedTask(task)) return false;
     const local = await this.deps.readLocal();
     await this.recordLocalTask(task, local.tasks, true);
+    return true;
   }
 
   async onLocalIntent(horizon: TaskHorizon, startsOn: string, text: string | null): Promise<void> {
@@ -759,7 +760,7 @@ export class TaskSyncEngine {
   /** A sort order between the task's neighbors in Control Plane's order. */
   private sortOrderFor(task: Task, all: ReadonlyArray<Task>): number {
     const state = this.state!;
-    const ordered = [...all]
+    const ordered = (all.some((t) => t.id === task.id) ? [...all] : [...all, task])
       .filter((t) => t.status === "todo" || t.id === task.id)
       .sort(compareTaskOrder);
     const index = ordered.findIndex((t) => t.id === task.id);

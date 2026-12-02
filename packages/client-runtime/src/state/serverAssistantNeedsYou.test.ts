@@ -1,4 +1,5 @@
 import {
+  AssistantNeedsYouError,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
@@ -42,9 +43,11 @@ const CONFIG = { settings: DEFAULT_SERVER_SETTINGS } as ServerConfig;
 
 const makeHarness = Effect.fn("ServerAssistantNeedsYouTest.makeHarness")(function* (
   beforeRead: (request: number) => Effect.Effect<void> = () => Effect.void,
+  actionClient = {},
 ) {
   let reads = 0;
   const client = {
+    ...actionClient,
     [WS_METHODS.subscribeServerConfig]: () => Stream.never,
     [WS_METHODS.serverAssistantNeedsYou]: () =>
       Effect.gen(function* () {
@@ -213,6 +216,53 @@ it.live("lets an aggregate read finish when it takes longer than the polling int
           refreshed.value.machines[0]?.label,
       ).toBe("2");
       unmount();
+    }),
+  ),
+);
+
+it.effect("confirms a timed-out local completion from the matching saved board version", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const version = "2026-12-02T12:00:00.000Z";
+      const projectId = ProjectId.make("project");
+      const coordinatorThreadId = ThreadId.make("coordinator");
+      const statusId = ProjectStatusId.make("row");
+      const write = vi.fn(() =>
+        Effect.fail(new AssistantNeedsYouError({ detail: "Reply timed out." })),
+      );
+      const harness = yield* makeHarness(undefined, {
+        [WS_METHODS.serverAssistantStatusAction]: write,
+        "orchestration.subscribeShell": () =>
+          Stream.make({
+            kind: "snapshot",
+            snapshot: {
+              projects: [
+                {
+                  id: projectId,
+                  assistant: {
+                    coordinatorThreadId,
+                    statuses: [{ id: statusId, kind: "done", userDoneFrom: version }],
+                  },
+                },
+              ],
+            },
+          }),
+      });
+      const result = yield* Effect.promise(() =>
+        harness.atoms.assistantStatusAction.run(harness.registry, {
+          environmentId: HOME,
+          input: {
+            environmentId: HOME,
+            projectId,
+            coordinatorThreadId,
+            statusId,
+            version,
+            action: "done",
+          },
+        }),
+      );
+      expect(AsyncResult.isSuccess(result)).toBe(true);
+      expect(write).toHaveBeenCalledTimes(1);
     }),
   ),
 );

@@ -62,6 +62,7 @@ export interface RemoteAssistant {
 export interface ReachShape {
   /** Every linked machine. */
   readonly machines: Effect.Effect<ReadonlyArray<ReachMachine>>;
+  readonly statusActionsFor?: (id: string) => boolean | undefined;
   readonly healthOf: (machineId: string) => Effect.Effect<MachineHealth>;
   /** This server, as a caller: its environment id and label. */
   readonly self: Effect.Effect<{ readonly environmentId: string; readonly label: string }>;
@@ -363,6 +364,7 @@ export const make = Effect.gen(function* () {
     locateProject,
     locateThread,
     machines: agentMachines.linked,
+    statusActionsFor: (id) => agentMachines.statusActionsFor?.(id),
     healthOf: agentMachines.healthOf,
     self,
     call,

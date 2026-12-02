@@ -3,6 +3,7 @@ import {
   compareAssistantDecisions,
   mergeAssistantStatusBoards,
 } from "@t3tools/client-runtime/state/assistant-home";
+import { peerSupportsStatusActions } from "@t3tools/client-runtime/state/statusActionSupport";
 import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
 import type {
   AssistantNeedsYouEntry,
@@ -17,8 +18,6 @@ import { AsyncResult, Atom } from "effect/unstable/reactivity";
 import { useCallback, useContext, useMemo } from "react";
 
 import { environmentCatalog } from "~/connection/catalog";
-import { statusesOutsideTasks } from "../status/projectStatus.logic";
-import { useTasks } from "~/state/tasks";
 import { useProjects } from "~/state/entities";
 import { environmentPresentations } from "~/state/presentation";
 import { serverEnvironment } from "~/state/server";
@@ -69,6 +68,7 @@ export interface AssistantNeedsYouState {
   readonly items: ReadonlyArray<AssistantNeedsYouEntry>;
   readonly loading: boolean;
   readonly failed: boolean;
+  readonly remoteBoardsNotice?: string;
   readonly machines: AssistantNeedsYouResult["machines"];
   readonly refresh: () => void;
   readonly liveEnvironmentIds: ReadonlySet<EnvironmentId>;
@@ -120,8 +120,15 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
           : aggregate.machines,
     [aggregate, failed, homeUnavailable],
   );
-  const { tasks } = useTasks();
-  const merged = useMemo(
+  // 0.0.104 can forward decision answers, but only returns remote decision rows.
+  const remoteBoardsNotice =
+    aggregate &&
+    aggregate.boards === undefined &&
+    aggregate.machines.some((machine) => !liveEnvironmentIds.has(machine.environmentId)) &&
+    home
+      ? `Update Control Plane on ${home.serverConfig?.environment?.label ?? home.label} to see full boards from other machines.`
+      : undefined;
+  const boards = useMemo(
     () =>
       mergeAssistantStatusBoards({
         aggregateBoards:
@@ -148,11 +155,6 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
       liveEnvironmentIds,
       machineLabels,
     ],
-  );
-  const boards = useMemo(
-    () =>
-      merged.map((board) => ({ ...board, statuses: statusesOutsideTasks(board.statuses, tasks) })),
-    [merged, tasks],
   );
   const { items, moves } = useMemo(() => {
     const items: AssistantNeedsYouEntry[] = [];
@@ -190,7 +192,12 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
     items,
     loading: result?._tag === "Initial",
     failed,
-    machines: aggregate?.machines ?? [],
+    machines:
+      aggregate?.machines.map((machine) => {
+        const supported = peerSupportsStatusActions(machine, home?.serverConfig?.environment);
+        return supported === undefined ? machine : { ...machine, statusActions: supported };
+      }) ?? [],
+    ...(remoteBoardsNotice ? { remoteBoardsNotice } : {}),
     refresh,
     liveEnvironmentIds,
   };

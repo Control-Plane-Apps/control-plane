@@ -175,11 +175,15 @@ type TaskRef = Pick<Task, "id" | "title">;
 export function makeCloudTaskActions(deps: CloudTaskActionDeps) {
   const { cloud, mac, alert } = deps;
 
-  const guarded = async (title: string, run: () => Promise<unknown>): Promise<boolean> => {
+  const guarded = async (
+    title: string,
+    run: () => Promise<unknown>,
+    quiet = false,
+  ): Promise<boolean> => {
     try {
       return (await run()) !== false;
     } catch {
-      alert(title, "Try again in a moment.");
+      if (!quiet) alert(title, "Try again in a moment.");
       return false;
     }
   };
@@ -246,14 +250,17 @@ export function makeCloudTaskActions(deps: CloudTaskActionDeps) {
     create: async (input: NewTaskInput): Promise<TaskId | null> => {
       const taskId = input.taskId ?? deps.newId();
       if (input.taskId && cloud.has(taskId)) return taskId;
-      const ok = await guarded("Could not add the task", () =>
-        cloud.create({
-          id: taskId,
-          title: input.title,
-          home: input.home,
-          ...(input.notes !== undefined ? { notes: input.notes } : {}),
-          ...(input.recurrence !== undefined ? { recurrence: input.recurrence } : {}),
-        }),
+      const ok = await guarded(
+        "Could not add the task",
+        () =>
+          cloud.create({
+            id: taskId,
+            title: input.title,
+            home: input.home,
+            ...(input.notes !== undefined ? { notes: input.notes } : {}),
+            ...(input.recurrence !== undefined ? { recurrence: input.recurrence } : {}),
+          }),
+        input.taskId !== undefined,
       );
       if (!ok) return null;
       if (input.links !== undefined) {

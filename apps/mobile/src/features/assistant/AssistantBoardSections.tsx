@@ -42,7 +42,7 @@ export function AssistantInputs({
       {overview.moves.length ? (
         <View className="gap-1">
           <AssistantSectionHeader label="Your move" count={overview.moves.length} />
-          {overview.moves.map(({ board, status, via }) => (
+          {overview.moves.map(({ board, status, via, statusActions }) => (
             <FoundationCard
               key={JSON.stringify([board.environmentId, board.projectId, status.id])}
               className="gap-2"
@@ -63,7 +63,13 @@ export function AssistantInputs({
                   {status.action ?? status.summary}
                 </Text>
               ) : null}
-              <YourMoveActions onDone={undo.show} {...board} via={via} status={status} />
+              <YourMoveActions
+                onDone={undo.show}
+                {...board}
+                via={via}
+                statusActions={statusActions}
+                status={status}
+              />
             </FoundationCard>
           ))}
         </View>
@@ -111,6 +117,9 @@ export function AssistantBoardSections({
           </Pressable>
         ))}
       </View>
+      {overview.remoteBoardsNotice ? (
+        <Text className="text-sm text-foreground-muted">{overview.remoteBoardsNotice}</Text>
+      ) : null}
       <AssistantInputs overview={overview} actions={actions} />
       {overview.boards.map((board) => (
         <ProjectSummary

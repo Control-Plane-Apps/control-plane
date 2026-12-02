@@ -88,13 +88,10 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
     return byId;
   }, [now, stallMinutes, statuses, threadsById]);
   const { tasks } = useMobileTasks();
-  const groups = useMemo(() => {
-    const savedIds = new Set(tasks.map((task) => task.id));
-    return groupProjectStatuses(
-      statuses.filter((status) => !(status.taskId && savedIds.has(status.taskId))),
-      new Set(stalls.keys()),
-    );
-  }, [stalls, statuses, tasks]);
+  const groups = useMemo(
+    () => groupProjectStatuses(statuses, new Set(stalls.keys())),
+    [stalls, statuses],
+  );
   const outbox = useThreadOutboxMessages();
   const queuedTexts = useMemo(
     () =>

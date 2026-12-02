@@ -1,4 +1,5 @@
 import {
+  reconciledStatusAction,
   AssistantNeedsYouError,
   AssistantNeedsYouReplyResult,
   EnvironmentId,
@@ -286,11 +287,13 @@ export const make = Effect.gen(function* () {
         });
       }
       if (boardsChanged) yield* saveBoards;
+      const statusActions = reach.statusActionsFor?.(machine.id);
       return {
         entries,
         machine: {
           environmentId: EnvironmentId.make(machine.id),
           label: machine.label,
+          ...(statusActions === undefined ? {} : { statusActions }),
           ...(snapshotSequence === undefined ? {} : { snapshotSequence }),
           state: overview.stale
             ? ("offline" as const)
@@ -359,6 +362,7 @@ export const make = Effect.gen(function* () {
       {
         environmentId: self.environmentId,
         label: self.label,
+        statusActions: true,
         snapshotSequence: current.snapshot.snapshotSequence,
         state: "online",
       },
@@ -475,17 +479,62 @@ export const make = Effect.gen(function* () {
         return yield* new AssistantNeedsYouError({
           detail: "This machine is no longer linked to the Assistant.",
         });
-      const result = yield* reach
-        .call(machine, "status.action", input, current.caller, AssistantStatusActionResult, {
+      const updateRequired = new AssistantNeedsYouError({
+        detail: `Update Control Plane on ${machine.label} to use this.`,
+      });
+      if (reach.statusActionsFor?.(machine.id) === false) return yield* updateRequired;
+      const write = reach.call(
+        machine,
+        "status.action",
+        input,
+        current.caller,
+        AssistantStatusActionResult,
+        {
           fresh: true,
-        })
-        .pipe(Effect.mapError((e) => new AssistantNeedsYouError({ detail: e.detail })));
-      const cache = peerReads.get(machine.id);
-      if (cache) {
-        cache.generation++;
-        delete cache.value;
-      }
-      return result;
+        },
+      );
+      return yield* write.pipe(
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            if (error.kind === "offline")
+              return yield* new AssistantNeedsYouError({
+                detail: `${machine.label} isn't reachable.`,
+              });
+            if (reach.statusActionsFor?.(machine.id) === false) return yield* updateRequired;
+            const failure = new AssistantNeedsYouError({ detail: error.detail });
+            if (error.kind !== "timeout") return yield* failure;
+            const board = yield* reach
+              .call(
+                machine,
+                "status.list",
+                {
+                  projectId: input.projectId,
+                  includeHidden: true,
+                },
+                current.caller,
+                StatusListResult,
+                { fresh: true },
+              )
+              .pipe(Effect.mapError(() => failure));
+            const row = board.statuses.find((entry) => entry.id === input.statusId);
+            const saved = reconciledStatusAction(input, row);
+            if (saved !== undefined) return saved;
+            // A legacy peer cannot identify a restored row. Replay its durable receipt.
+            if (input.action === "undo-done" && row && row.userUndoFrom === undefined)
+              return yield* write.pipe(Effect.mapError(() => failure));
+            return yield* failure;
+          }),
+        ),
+        Effect.ensuring(
+          Effect.sync(() => {
+            const cache = peerReads.get(machine.id);
+            if (cache) {
+              cache.generation++;
+              delete cache.value;
+            }
+          }),
+        ),
+      );
     });
   return { read, reply, action } satisfies AssistantNeedsYouShape;
 });

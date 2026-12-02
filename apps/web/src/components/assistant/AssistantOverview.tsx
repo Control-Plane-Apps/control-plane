@@ -53,7 +53,14 @@ export interface AssistantOverviewProps {
   readonly needsYou: ReadonlyArray<AssistantNeedsYouEntry>;
   readonly needsYouStatus?: Pick<
     AssistantNeedsYouState,
-    "boards" | "moves" | "loading" | "failed" | "machines" | "refresh" | "liveEnvironmentIds"
+    | "remoteBoardsNotice"
+    | "boards"
+    | "moves"
+    | "loading"
+    | "failed"
+    | "machines"
+    | "refresh"
+    | "liveEnvironmentIds"
   >;
   readonly onOpenBoard?: (board: AssistantStatusBoard) => void;
   readonly asks: ReadonlyArray<AssistantAskCard>;
@@ -176,6 +183,11 @@ export function AssistantOverview(props: AssistantOverviewProps) {
           {props.needsYouStatus?.moves.length ?? 0}
         </span>
       </h3>
+      {props.needsYouStatus?.remoteBoardsNotice ? (
+        <p role="status" className="text-xs text-muted-foreground">
+          {props.needsYouStatus.remoteBoardsNotice}
+        </p>
+      ) : null}
       {props.needsYouStatus?.moves.length ? (
         <ul className="divide-y overflow-hidden rounded-xl border border-border bg-card">
           {props.needsYouStatus.moves.map(({ board, status }) => (
@@ -196,6 +208,12 @@ export function AssistantOverview(props: AssistantOverviewProps) {
                 projectId={board.projectId}
                 coordinatorThreadId={board.coordinatorThreadId}
                 status={status}
+                machineLabel={board.machineLabel}
+                peerSupportsActions={
+                  props.needsYouStatus?.machines.find(
+                    (m) => m.environmentId === board.environmentId,
+                  )?.statusActions
+                }
                 stale={board.stale}
                 onChanged={props.needsYouStatus!.refresh}
               />
@@ -203,7 +221,11 @@ export function AssistantOverview(props: AssistantOverviewProps) {
           ))}
         </ul>
       ) : (
-        <p className="text-xs text-muted-foreground">No actions waiting.</p>
+        <p className="text-xs text-muted-foreground">
+          {props.needsYouStatus?.remoteBoardsNotice
+            ? "No actions on the available boards."
+            : "No actions waiting."}
+        </p>
       )}
       {props.needsYouStatus?.boards.length ? (
         <section className="mt-2" aria-label="Projects">

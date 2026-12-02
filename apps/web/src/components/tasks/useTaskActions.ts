@@ -59,10 +59,12 @@ export function useTaskActions(environmentId: EnvironmentId | null) {
     const run = async (
       title: string,
       execute: (environmentId: EnvironmentId) => Promise<{ readonly _tag: string }>,
+      quiet = false,
     ): Promise<boolean> => {
       if (environmentId === null) return false;
       const result = await execute(environmentId);
       if (result._tag === "Success") return true;
+      if (quiet) return false;
       if (isAtomCommandInterrupted(result as never)) return false;
       toastManager.add({
         type: "error",
@@ -81,19 +83,23 @@ export function useTaskActions(environmentId: EnvironmentId | null) {
       available: environmentId !== null,
       create: async (input: NewTaskInput): Promise<TaskId | null> => {
         const taskId = input.taskId ?? newTaskId();
-        const ok = await run("Could not add the task", (id) =>
-          create({
-            environmentId: id,
-            input: {
-              taskId,
-              title: input.title,
-              home: input.home,
-              ...(input.notes !== undefined ? { notes: input.notes } : {}),
-              ...(input.recurrence !== undefined ? { recurrence: input.recurrence } : {}),
-              ...(input.links !== undefined ? { links: input.links } : {}),
-              ...(input.orderKey !== undefined ? { orderKey: input.orderKey as never } : {}),
-            },
-          }),
+        const ok = await run(
+          "Could not add the task",
+          (id) =>
+            create({
+              environmentId: id,
+              input: {
+                taskId,
+                ...(input.taskId ? { reserved: true } : {}),
+                title: input.title,
+                home: input.home,
+                ...(input.notes !== undefined ? { notes: input.notes } : {}),
+                ...(input.recurrence !== undefined ? { recurrence: input.recurrence } : {}),
+                ...(input.links !== undefined ? { links: input.links } : {}),
+                ...(input.orderKey !== undefined ? { orderKey: input.orderKey as never } : {}),
+              },
+            }),
+          input.taskId !== undefined,
         );
         return ok ? taskId : null;
       },
