@@ -16,6 +16,7 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
+import { commandPaletteThreadRows } from "../keyboard/commandPaletteItems";
 import type { PendingQueuedTask } from "../../state/use-pending-new-tasks";
 import {
   assistantEnvironmentIds,
@@ -215,6 +216,55 @@ function trace(items: readonly HomeSectionItem[]): string[] {
 }
 
 describe("buildHomeSections partition", () => {
+  it("lists a placed worker once across Home, search and the palette, with settled workers in Settled", () => {
+    const worker = thread("check", "peer-repo", { environmentId: otherEnv });
+    const placement = {
+      threadId: worker.id,
+      machineId: otherEnv,
+      machineLabel: "Fixture PC",
+      title: "check",
+      state: "open" as const,
+      phase: "running" as const,
+      createdAt: NOW,
+      endedAt: null,
+      lastActivityAt: NOW,
+    };
+    const finished = {
+      ...placement,
+      threadId: ThreadId.make("finished"),
+      state: "settled" as const,
+      phase: "completed" as const,
+      endedAt: NOW,
+    };
+    const home = { ...personal, remoteAgents: [placement, finished] };
+    const peer = project("peer-repo", { environmentId: otherEnv });
+    for (const directShells of [[], [worker]]) {
+      const fixture = input({
+        projects: [home, peer],
+        threads: [...directShells, thread("check", "personal")],
+        expandedAssistantKeys: new Set([personalKey]),
+      });
+      const homeRows = buildHomeSections(fixture).items;
+      const remote = homeRows.filter(
+        (item) => item.type === "agent" && item.item.thread.environmentId === otherEnv,
+      );
+      expect(remote).toHaveLength(1);
+      expect(remote[0]).toMatchObject({ titleState: "working", move: null });
+      expect(homeRows.find((item) => item.type === "project")).toMatchObject({ running: 1 });
+      const matched = buildHomeSections({ ...fixture, searchQuery: "check" }).items;
+      expect(matched.filter((item) => item.type === "agent")).toHaveLength(2);
+      expect(matched.some((item) => item.type === "v2-thread")).toBe(false);
+      const hits = commandPaletteThreadRows(fixture.partition, new Map());
+      expect(hits.map(({ thread }) => thread.id)).toEqual([worker.id, worker.id]);
+      expect(hits.every(({ projectLabel }) => projectLabel === home.title)).toBe(true);
+      const settled = buildSettledProjectGroups({
+        assistants: fixture.partition.assistants,
+        now: NOW,
+      });
+      expect(settled[0]?.threads.map((t) => t.id)).toEqual([finished.threadId]);
+    }
+  });
+
   it("renders the coordinator only as its Project row and agents only under it", () => {
     const { items } = buildHomeSections(input({ expandedAssistantKeys: new Set([personalKey]) }));
     expect(trace(items)).toEqual([

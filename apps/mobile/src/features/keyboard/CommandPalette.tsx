@@ -1,12 +1,9 @@
 import { isIPhone } from "../../lib/isIPhone";
 import { useNavigation } from "@react-navigation/native";
-import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
+import { isRemoteAgentOffline } from "@t3tools/client-runtime/state/assistants";
+import { useProjectThreadPartition } from "../home/useProjectThreadPartition";
 import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
-import {
-  isGlobalAssistant,
-  projectSourceLabel,
-  THREAD_JUMP_KEYBINDING_COMMANDS,
-} from "@t3tools/contracts";
+import { isGlobalAssistant, THREAD_JUMP_KEYBINDING_COMMANDS } from "@t3tools/contracts";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -48,6 +45,7 @@ import { ThreadSearchMatchExcerpt } from "../threads/thread-search-match";
 import {
   buildCommandPaletteAssistantRows,
   buildCommandPaletteProjectRows,
+  commandPaletteThreadRows,
   filterCommandPaletteItems,
   nextPaletteIndex,
   resolveContextualPaletteActions,
@@ -169,10 +167,7 @@ export function CommandPalette(props: {
   const lastVisitedAtById = useThreadVisitMap();
   // Projects get their own rows; workspace rows and "New thread in…" see
   // plain workspaces only.
-  const partition = useMemo(
-    () => partitionAssistants(projects, threads, null),
-    [projects, threads],
-  );
+  const partition = useProjectThreadPartition(projects, threads);
   const groupingSettings = useMobileProjectGroupingSettings();
   const projectScopes = useMemo(
     () =>
@@ -430,36 +425,16 @@ export function CommandPalette(props: {
           },
         }),
     }));
-    // Threads of archived Projects stay hidden until Unarchive.
-    const archivedProjectKeys = new Set(
-      partition.archivedAssistants.map(({ project }) =>
-        scopedProjectKey(project.environmentId, project.id),
-      ),
-    );
-    const threadItems: CommandPaletteItem[] = threads
-      .filter(
-        (thread) =>
-          thread.archivedAt === null &&
-          !archivedProjectKeys.has(scopedProjectKey(thread.environmentId, thread.projectId)),
-      )
-      .sort((left, right) =>
-        (right.latestUserMessageAt ?? right.updatedAt).localeCompare(
-          left.latestUserMessageAt ?? left.updatedAt,
-        ),
-      )
-      .map((thread) => {
-        const project = projectByKey.get(scopedProjectKey(thread.environmentId, thread.projectId));
-        const projectLabel = project ? projectSourceLabel(project) : "";
+    const threadItems: CommandPaletteItem[] = commandPaletteThreadRows(partition, projectByKey).map(
+      ({ thread, projectLabel }) => {
         const environment =
           savedConnectionsById[thread.environmentId]?.environmentLabel ?? thread.environmentId;
+        const offline = thread.remoteAgent && isRemoteAgentOffline(thread.remoteAgent, Date.now());
         return {
           key: scopedThreadKey(thread.environmentId, thread.id),
           kind: "thread",
           title: thread.title || "Untitled thread",
-          detail:
-            isIPhone && !project?.assistant
-              ? environment
-              : [projectLabel, environment].filter(Boolean).join(" · "),
+          detail: offline ? [projectLabel, "Offline"].filter(Boolean).join(" · ") : projectLabel,
           searchTerms: [
             projectLabel,
             environment,
@@ -468,7 +443,8 @@ export function CommandPalette(props: {
           ],
           run: () => selectThread(thread),
         };
-      });
+      },
+    );
     return [...assistantItems, ...actions, ...projectItems, ...threadItems];
   }, [
     activeThread,
@@ -485,7 +461,6 @@ export function CommandPalette(props: {
     savedConnectionsById,
     selectThread,
     serverConfigs,
-    threads,
   ]);
   const results = useMemo(
     () => filterCommandPaletteItems(items, query, matchedThreadKeys),

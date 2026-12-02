@@ -35,6 +35,8 @@ import {
 import { Alert, Platform, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useWorkspaceState } from "../../state/workspace";
+import { remoteAgentConnectionHint } from "@t3tools/client-runtime/state/assistants";
+import { useProjects } from "../../state/entities";
 import { useEnvironmentShellState } from "../../state/shell";
 import { restoredNewTaskDraftKey } from "../../state/new-task-draft-key";
 import { clearPendingThreadCreationOutcome } from "../../state/pending-thread-creation";
@@ -152,6 +154,7 @@ interface ThreadRouteScreenProps extends ThreadRouteScreenRouteProps {
 
 /** Shows recovery only after the target route has reached a terminal unavailable state. */
 function ThreadUnavailableScreen(props: {
+  readonly detail?: string;
   readonly actionLabel: string;
   readonly onAction: () => void;
 }) {
@@ -168,7 +171,7 @@ function ThreadUnavailableScreen(props: {
     >
       <EmptyState
         title="Thread unavailable"
-        detail="This thread is not available in the current mobile snapshot."
+        detail={props.detail ?? "This thread is not available in the current mobile snapshot."}
         actionLabel={props.actionLabel}
         onAction={props.onAction}
       />
@@ -186,6 +189,7 @@ export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
   const environmentId = environmentIdRaw ? EnvironmentId.make(environmentIdRaw) : null;
   const routeEnvironmentRuntime = useRemoteEnvironmentRuntime(environmentId);
   const routeEnvironmentShellState = useEnvironmentShellState(environmentId);
+  const projects = useProjects();
   const { onReconnectEnvironment } = useRemoteConnections();
   const navigation = useNavigation();
   const routeConnectionState =
@@ -202,6 +206,31 @@ export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
 
   if (environmentId === null || threadIdRaw === null) {
     return <OpeningThreadLoadingScreen />;
+  }
+
+  if (routeConnectionState !== "connected" && !workspaceState.isLoadingConnections) {
+    for (const project of projects) {
+      const agent = project.remoteAgents?.find(
+        (placement) => placement.machineId === environmentId && placement.threadId === threadIdRaw,
+      );
+      if (agent) {
+        return (
+          <ThreadUnavailableScreen
+            detail={
+              remoteAgentConnectionHint(agent, routeEnvironmentRuntime?.connectionState, false) +
+              "."
+            }
+            actionLabel="Open Connections"
+            onAction={() =>
+              navigation.navigate("SettingsSheet", {
+                screen: "SettingsContent",
+                params: { screen: "SettingsEnvironments" },
+              })
+            }
+          />
+        );
+      }
+    }
   }
 
   // Render the full thread chrome (header, feed, composer) as soon as the

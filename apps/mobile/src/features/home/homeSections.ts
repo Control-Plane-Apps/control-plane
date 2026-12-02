@@ -554,7 +554,9 @@ export function buildHomeSections(input: HomeSectionsInput): HomeSections {
         if (row.section === "snoozed") placePending();
         const threadKey = threadKeyOf(row.thread);
         const move =
-          searching || (row.section !== "pinned" && row.section !== "active")
+          searching ||
+          row.thread.remoteAgent ||
+          (row.section !== "pinned" && row.section !== "active")
             ? null
             : {
                 canMoveUp:
@@ -984,6 +986,7 @@ export function homeSectionItemsAreEqual(
         item.type === "project" &&
         previous.project === item.project &&
         previous.coordinator === item.coordinator &&
+        previous.showWorkingDot === item.showWorkingDot &&
         previous.expanded === item.expanded &&
         previous.forcedOpen === item.forcedOpen &&
         previous.running === item.running &&

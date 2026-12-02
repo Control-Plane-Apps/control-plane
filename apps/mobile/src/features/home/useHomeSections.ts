@@ -1,5 +1,5 @@
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
-import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
+import { useProjectThreadPartition } from "./useProjectThreadPartition";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
@@ -238,10 +238,7 @@ export function useHomeSections(input: {
       })),
     [],
   );
-  const partition = useMemo(
-    () => partitionAssistants(input.projects, input.threads, null),
-    [input.projects, input.threads],
-  );
+  const partition = useProjectThreadPartition(input.projects, input.threads);
   const sections = useMemo(() => {
     // The clocks re-run the build: snoozeWakeTick exactly at a wake boundary.
     void input.nowMinute;
