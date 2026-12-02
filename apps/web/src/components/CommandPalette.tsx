@@ -4,7 +4,11 @@ import { orderProjectsByKey } from "@t3tools/client-runtime/state/project-order"
 import { threadPullRequestLinkMode } from "@t3tools/client-runtime/thread-pull-request-compatibility";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
 import {
   canCreateProjectInEnvironment,
   getCloneDestinationBrowsePath,
@@ -15,7 +19,8 @@ import {
 } from "@t3tools/client-runtime/operations/projects";
 import { connectionStatusText } from "@t3tools/client-runtime/connection";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
-import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
+import { isRemoteAgentOffline } from "@t3tools/client-runtime/state/assistants";
+import { useProjectAgentLists } from "../hooks/useProjectAgentLists";
 import { resolveThreadReferenceCopyTarget } from "@t3tools/shared/threadReference";
 import {
   canPreloadBrowsePath,
@@ -727,23 +732,25 @@ function OpenCommandPaletteDialog(props: {
   const serverConfigs = useServerConfigs();
   // Projects get their own group; workspace listings ("New thread in...",
   // workspace search, Workspace settings) see plain workspaces only.
-  const assistantPartition = useMemo(
-    () => partitionAssistants(projects, threads, primaryEnvironmentId),
-    [primaryEnvironmentId, projects, threads],
-  );
+  const {
+    partition: assistantPartition,
+    remoteByKey,
+    canOpenThread,
+  } = useProjectAgentLists(projects, threads, primaryEnvironmentId, environments);
   const workspaceProjects = assistantPartition.workspaceProjects;
   // Threads of archived Projects stay hidden until Unarchive.
   const paletteThreads = useMemo(() => {
-    if (assistantPartition.archivedAssistants.length === 0) return threads;
-    const archivedProjectKeys = new Set(
-      assistantPartition.archivedAssistants.map(
-        ({ project }) => `${project.environmentId}:${project.id}`,
-      ),
-    );
-    return threads.filter(
-      (thread) => !archivedProjectKeys.has(`${thread.environmentId}:${thread.projectId}`),
-    );
-  }, [assistantPartition.archivedAssistants, threads]);
+    const entries = assistantPartition.globalAssistant
+      ? [...assistantPartition.assistants, assistantPartition.globalAssistant]
+      : assistantPartition.assistants;
+    return [
+      ...assistantPartition.workspaceThreads,
+      ...entries.flatMap(({ coordinator, agents }) => [
+        ...(coordinator ? [coordinator] : []),
+        ...agents.filter((thread) => !thread.remoteAgent || !thread.settledAt),
+      ]),
+    ];
+  }, [assistantPartition]);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const { appearanceMode, setAppearanceMode } = useTheme();
   const providers = useAtomValue(primaryServerProvidersAtom);
@@ -1241,12 +1248,20 @@ function OpenCommandPaletteDialog(props: {
     () =>
       buildThreadActionItems({
         threads: paletteThreads,
+        getProjectTitle: (thread) =>
+          remoteByKey.get(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)))?.project
+            .title,
         ...(activeThreadId ? { activeThreadId } : {}),
         projectTitleById,
         sortOrder: clientSettings.sidebarThreadSortOrder,
         icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
         renderLeadingContent: (thread) => <ThreadRowLeadingStatus thread={thread} />,
-        renderTrailingContent: (thread) => <ThreadRowTrailingStatus thread={thread} />,
+        renderTrailingContent: (thread) =>
+          thread.remoteAgent && isRemoteAgentOffline(thread.remoteAgent, Date.now()) ? (
+            <span className="text-xs text-muted-foreground">Offline</span>
+          ) : (
+            <ThreadRowTrailingStatus thread={thread} />
+          ),
         renderDescription: (thread, { projectTitle }) => {
           const modelInstanceId =
             thread.session?.providerInstanceId ?? thread.modelSelection.instanceId;
@@ -1254,13 +1269,16 @@ function OpenCommandPaletteDialog(props: {
             providerEntryByEnvironmentAndInstanceId.get(
               `${thread.environmentId}:${modelInstanceId}`,
             ) ?? null;
+          const owner = remoteByKey.get(
+            scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+          )?.project;
           return (
             <ThreadCommandSubtitle
-              project={projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null}
-              projectTitle={projectTitle ?? null}
-              environmentLabel={
-                projectEnvironmentLocationById.get(thread.environmentId)?.label ?? "Remote"
+              project={
+                owner ?? projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null
               }
+              projectTitle={owner?.title ?? projectTitle ?? null}
+
               branch={thread.branch}
               worktreePath={thread.worktreePath}
               isCurrent={thread.id === activeThreadId}
@@ -1287,6 +1305,7 @@ function OpenCommandPaletteDialog(props: {
             : undefined;
         },
         runThread: async (thread) => {
+          if (!canOpenThread(scopeThreadRef(thread.environmentId, thread.id))) return;
           await navigate({
             to: "/$environmentId/$threadId",
             params: buildThreadRouteParams(scopeThreadRef(thread.environmentId, thread.id)),
@@ -1298,10 +1317,11 @@ function OpenCommandPaletteDialog(props: {
       clientSettings.sidebarThreadSortOrder,
       navigate,
       projectByKey,
-      projectEnvironmentLocationById,
       projectTitleById,
       providerEntryByEnvironmentAndInstanceId,
       paletteThreads,
+      canOpenThread,
+      remoteByKey,
       threadContentMatchByKey,
       threadSearchQuery,
     ],
