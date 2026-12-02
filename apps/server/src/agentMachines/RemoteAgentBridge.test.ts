@@ -16,6 +16,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { AgentCompletionReactor } from "../orchestration/AgentCompletionReactor.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { recoverOutageHold } from "./recoverOutageHold.ts";
 import { RemoteAgentBridge, makeRemoteAgentBridge } from "./RemoteAgentBridge.ts";
 import { RemoteAgentsLive } from "./RemoteAgents.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts";
@@ -519,11 +520,149 @@ describe("RemoteAgentBridge machine health", () => {
       expect(results.up.unreachableSince).toBeUndefined();
       expect(results.down.lastPhase).toBe("stale");
       expect(results.down.inFlight).not.toBeNull();
-      expect(results.down.waitId).toBeTruthy();
+      expect(results.down.waitId).toBeFalsy();
       expect(results.up.waitId).toBe(results.down.waitId);
       expect(h.pushes()).toHaveLength(1);
       expect(results.up.state).toBe("open");
       expect(results.up.inFlight).toBeNull();
+    }),
+  );
+
+  it.effect(
+    "holds after a minute of failed polls and releases a waiting turn in its original root",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const store = yield* RemoteAgentStore;
+            const record = store.get("remote-1").pipe(Effect.map(Option.getOrThrow));
+            yield* seed(h, {}, { hasPendingUserInput: true });
+            yield* bridge.pollOnce;
+            h.peer.state.reachable = false;
+            yield* bridge.pollOnce;
+            yield* TestClock.adjust(Duration.seconds(54));
+            yield* bridge.pollOnce;
+            expect((yield* record).waitId).toBeFalsy();
+            expect(h.appended.filter((c) => c.type === "thread.activity.append")).toHaveLength(0);
+            yield* TestClock.adjust(Duration.seconds(12));
+            yield* bridge.pollOnce;
+            const held = yield* record;
+            expect(held.waitId).toBeTruthy();
+            h.peer.state.reachable = true;
+            yield* TestClock.adjust(Duration.minutes(2));
+            yield* bridge.pollOnce;
+            const resumed = yield* record;
+            expect(resumed.waitId).toBeNull();
+            expect(resumed.inFlight).toEqual(held.inFlight);
+            expect(resumed.lastPhase).toBe("waiting_for_input");
+          }),
+        );
+      }),
+  );
+
+  it.effect("recovers a legacy numeric outage hold while approval is pending", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          yield* seed(
+            h,
+            {
+              waitId: "remote-1:1796240311000",
+              workspacePosition: { root: "/work/acme", branch: "main", commit: "a".repeat(40) },
+            },
+            { hasPendingApprovals: true },
+          );
+          yield* bridge.pollOnce;
+          const agent = Option.getOrThrow(yield* store.get("remote-1"));
+          expect(agent.waitId).toBeNull();
+          expect(agent.lastPhase).toBe("waiting_for_approval");
+          expect(agent.inFlight).not.toBeNull();
+        }),
+      );
+    }),
+  );
+
+  it.effect("keeps manual holds and holds without proof of the same active workspace", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          const cases: ReadonlyArray<{
+            record?: Partial<RemoteAgentRecord>;
+            thread?: Partial<OrchestrationThreadShell>;
+          }> = [
+            { record: { workspaceRoot: "/moved" } },
+            { record: { workspaceRoot: null } },
+            { record: { waitId: "remote-1:2026-12-02T19:38:31Z" } },
+            { record: { waitId: "01234567-89ab-cdef-0123-456789abcdef" } },
+            { record: { stoppingAt: TEST_NOW } },
+            {
+              record: {
+                handoff: {
+                  waitId: "remote-1:1796240311000",
+                  phase: "fenced",
+                  destinationId: "other-machine",
+                  projectId: "other-project",
+                  sourceRoot: "/work/acme",
+                  targetRoot: "/dest/acme",
+                  branch: "main",
+                  commit: "a".repeat(40),
+                  digest: "digest",
+                  createdAt: TEST_NOW,
+                },
+              },
+            },
+            { thread: { projectId: ProjectId.make("other-project") } },
+            { thread: { settledAt: TEST_NOW } },
+            { thread: { archivedAt: TEST_NOW } },
+          ];
+          for (const testCase of cases) {
+            const waitId = testCase.record?.waitId ?? "remote-1:1796240311000";
+            yield* seed(
+              h,
+              { workspaceRoot: "/work/acme", waitId, ...testCase.record },
+              testCase.thread,
+            );
+            yield* bridge.pollOnce;
+            expect(Option.getOrThrow(yield* store.get("remote-1")).waitId).toBe(waitId);
+          }
+        }),
+      );
+    }),
+  );
+
+  it.effect("keeps an outage hold if a stop begins during workspace verification", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const held = makeRecord({
+            waitId: "remote-1:1796240311000",
+            workspaceRoot: "/work/acme",
+          });
+          yield* store.put(held);
+          const machines = {
+            ...h.peer.service,
+            workspace: () =>
+              store
+                .update(held.threadId, (current) => ({ ...current, stoppingAt: TEST_NOW }))
+                .pipe(
+                  Effect.orDie,
+                  Effect.as({ root: "/work/acme", workspace: null, idle: false }),
+                ),
+          };
+          const result = yield* recoverOutageHold(machines, store, held);
+          expect(result).toMatchObject({ waitId: held.waitId, stoppingAt: TEST_NOW });
+        }),
+      );
     }),
   );
 
@@ -604,6 +743,8 @@ describe("RemoteAgentBridge machine health", () => {
             const store = yield* RemoteAgentStore;
             yield* seed(h, { creatorThreadId: STANDING });
             h.peer.state.reachable = false;
+            yield* bridge.pollOnce;
+            yield* TestClock.adjust(Duration.minutes(2));
             yield* bridge.pollOnce;
             const { notifiedWaitId, ...beforeAck } = Option.getOrThrow(
               yield* store.get("remote-1"),

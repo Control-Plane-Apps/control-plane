@@ -249,8 +249,11 @@ the shell snapshot, which carries each thread's `latestTurn`, `session`, pending
   Older turns have no state over HTTP, so their state is approximated as `completed`.
 - **Stop.** Dispatches interrupt, session stop and optionally archive on the peer and marks the
   request suppressed so its result is not pushed.
-- **Send.** An idle remote agent gets `thread.turn.start`; a busy one queues in the registry and
-  the bridge starts it when the peer goes idle (`queued: true`, same meaning as today).
+- **Send.** An idle remote agent gets `thread.turn.start`. If a running worker messages its
+  request's recipient, that thread can answer the worker's latest message in the running turn.
+  The outstanding request keeps its original result destination. Other follow-ups queue until
+  the peer goes idle. For a provider approval or structured input request, the send tool names
+  the peer thread where the operator can respond.
 - **Registry** `remote-agents.json` in the state dir, atomic writes: machine id, peer thread and
   Project ids, creator, title, state (`pending`, `open`, `settled`, `lost`), request in flight,
   queued sends, last phase. Create order: look up the registry by the derived thread id first
@@ -264,7 +267,7 @@ the shell snapshot, which carries each thread's `latestTurn`, `session`, pending
 | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | Peer offline at create                                         | Ineligible; fall back or fail per setting. No record left.                                                                    |
 | Peer offline mid-run                                           | Agent keeps running there; phase `stale`; polling backs off; results arrive on return.                                        |
-| Peer gone 24 hours                                             | Keep the original request and queued sends. Settings > Connections > Agent machines shows the waiting agent and its machine.  |
+| Peer unreachable for at least one minute                       | Keep the original request and queued sends. Settings > Connections > Agent machines shows the waiting agent and its machine.  |
 | Home restarts                                                  | Registry and push receipts recompute what is owed.                                                                            |
 | 401 or 403 (revoked, unlinked there, or expired while offline) | Machine marked needs relink and ineligible; the bridge holds and pushes nothing; resumes after relink. Settings shows Relink. |
 | Create partly applied                                          | Retry with the same `clientRequestId` finishes it via the registry.                                                           |
@@ -275,13 +278,20 @@ the shell snapshot, which carries each thread's `latestTurn`, `session`, pending
 
 ### Resume a waiting agent
 
-Open **Settings > Connections > Agent machines** on the coordinator's machine. **Waiting agents**
-shows the original machine, known branch and commit, and the current eligibility reason. After
+A missed poll marks the machine unreachable. Polling backs off, and a continuous outage
+of at least one minute puts its open agents on hold. On reconnect, the home server can clear
+an outage hold after verifying the original machine, Project, thread and workspace root. This
+also works for an outstanding turn and for outage holds written by 0.0.107. The original
+request keeps its result recipient. A changed or unverified workspace, a pending stop or a
+handoff still needs attention.
+
+For a hold that persists, open **Settings > Connections > Agent machines** on the coordinator's
+machine. **Waiting agents** shows the original machine, known branch and commit, and the current eligibility reason. After
 waking or reconnecting the machine, select **Refresh**. **Resume** becomes available when the
 server verifies the original checkout and thread are ready to continue. Resuming releases held
 work on that machine. If the queue is empty, the agent waits for its next request.
 
-The home Project coordinator receives a waiting notice when the bridge loses contact with an agent. For
+The home Project coordinator receives a waiting notice when a sustained outage puts an agent on hold. For
 an alternate machine, prepare a separate destination Project checkout with the same repository, branch,
 commit, staged changes, working tree changes and non-ignored untracked files. Ignored local
 configuration stays on each machine. Select the destination in **Waiting agents** and choose

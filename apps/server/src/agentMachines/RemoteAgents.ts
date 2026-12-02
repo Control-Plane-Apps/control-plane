@@ -28,6 +28,7 @@ import * as Schema from "effect/Schema";
 import { AgentMachines, type HomeProject } from "./AgentMachines.ts";
 import { PeerError, type PeerCommand } from "./AgentMachineClient.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
+import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
 import { placeAgent, type PlacementDecision } from "./placement.ts";
 import {
@@ -43,7 +44,7 @@ import {
   type RemoteAgentRequest,
 } from "./RemoteAgentStore.ts";
 import type { AgentPhase } from "./agentPhase.ts";
-import type { agentCreateIds } from "../orchestration/agentProtocol.ts";
+import { agentPeerMessageId, type agentCreateIds } from "../orchestration/agentProtocol.ts";
 
 export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("RemoteAgentError", {
   detail: Schema.String,
@@ -224,6 +225,7 @@ const make = Effect.gen(function* () {
     record: RemoteAgentRecord,
     input: {
       readonly origin: "create" | "follow-up" | "peer" | "queue";
+      readonly answering?: string;
       readonly messageId: string;
       readonly text: string;
       readonly replyTo: string;
@@ -251,6 +253,13 @@ const make = Effect.gen(function* () {
         (current.state === "settled" && input.origin !== "follow-up")
       )
         return yield* new RemoteAgentError({ detail: "This agent is no longer open." });
+      if (
+        input.answering &&
+        (!current.inFlight ||
+          current.inFlight.suppressed ||
+          current.inFlight.messageId !== record.inFlight?.messageId)
+      )
+        return yield* new RemoteAgentError({ detail: "The original request is no longer active." });
       if (current.stoppingAt)
         return yield* new RemoteAgentError({ detail: "Stop is pending on this machine." });
       if (current.waitId) return yield* onHold(current);
@@ -349,6 +358,35 @@ const make = Effect.gen(function* () {
             .pipe(Effect.mapError(storeFailed));
         }),
       );
+      if (input.answering !== undefined) {
+        const answeredPeerMessageId = input.answering;
+        yield* store
+          .update(record.threadId, (latest) => {
+            if (!latest.inFlight || latest.inFlight.messageId !== current.inFlight?.messageId)
+              return latest;
+            const receipts = latest.peerReceipts ?? [];
+            return {
+              ...latest,
+              inFlight: { ...latest.inFlight, answeredPeerMessageId },
+              ...(input.origin === "peer" &&
+              !receipts.some((item) => item.messageId === input.messageId)
+                ? {
+                    peerReceipts: [
+                      ...receipts,
+                      {
+                        messageId: input.messageId,
+                        senderThreadId: input.sender.id,
+                        text: input.text,
+                      },
+                    ],
+                  }
+                : {}),
+              queuedSends: latest.queuedSends.filter((item) => item.messageId !== input.messageId),
+            };
+          })
+          .pipe(Effect.mapError(storeFailed));
+        return;
+      }
       const request: RemoteAgentRequest = {
         messageId: input.messageId,
         replyTo: input.replyTo,
@@ -508,6 +546,7 @@ const make = Effect.gen(function* () {
             ? current
             : {
                 ...current,
+                workspaceRoot: observedWorkspaceRoot(checkpoint),
                 workspacePosition: checkpoint?.position ?? checkpoint?.workspace ?? null,
                 workspaceCheckpoint: checkpoint?.workspace ?? null,
               },
@@ -689,10 +728,14 @@ const make = Effect.gen(function* () {
 
   const sendMessage: RemoteAgentsShape["send"] = (record, input) =>
     Effect.gen(function* () {
-      const latest = Option.getOrNull(
+      const stored = Option.getOrNull(
         yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
       );
-      const messageId = `${REMOTE_SEND_PREFIX}${record.threadId}:${input.peer === true ? REMOTE_PEER_SEGMENT : ""}${input.receiptId ?? NodeCrypto.randomUUID()}`;
+      const latest =
+        stored?.waitId && stored.machineId === record.machineId
+          ? yield* recoverOutageHold(machines, store, stored).pipe(Effect.mapError(storeFailed))
+          : stored;
+      let messageId = `${REMOTE_SEND_PREFIX}${record.threadId}:${input.peer === true ? REMOTE_PEER_SEGMENT : ""}${input.receiptId ?? NodeCrypto.randomUUID()}`;
       if (input.peer && latest?.machineId === record.machineId) {
         const refused = latest.peerReceipts?.find(
           (item) =>
@@ -714,12 +757,66 @@ const make = Effect.gen(function* () {
         return yield* new RemoteAgentError({ detail: "This agent cannot receive messages." });
       if (latest.waitId) return yield* onHold(latest);
       const createdAt = yield* nowIso;
-      const detail = yield* readView(record, 1);
-      if (Option.isNone(detail)) return yield* lostError(record);
-      const view = viewOf(detail.value.thread);
-      const busy = latest.inFlight !== null || isThreadBusy(view);
+      const shell = yield* machines.shell(latest.machineId, { fresh: true }).pipe(
+        Effect.tapError((error) =>
+          error.kind === "unauthorized" ? machines.markNeedsRelink(latest.machineId) : Effect.void,
+        ),
+        Effect.mapError((error) => unavailable(latest.machineLabel, error)),
+      );
+      const view = shell.threads.find(
+        (thread) => thread.id === latest.threadId && thread.projectId === latest.peerProjectId,
+      );
+      if (!view || view.archivedAt !== null) return yield* lostError(latest);
+      const request = latest.inFlight;
+      const busy = request !== null || isThreadBusy(view);
+      // Only the recipient of an outstanding worker message can answer it mid-turn.
+      // This also finds messages that 0.0.107 delivered before the home updated.
+      let answering: string | undefined;
+      if (
+        request &&
+        !request.suppressed &&
+        !request.noResult &&
+        request.replyTo === input.sender.id &&
+        input.replyTo === input.sender.id &&
+        latest.state === "open"
+      ) {
+        if (view.hasPendingApprovals || view.hasPendingUserInput) {
+          const action = view.hasPendingApprovals
+            ? "respond to the approval request"
+            : "answer the pending input request";
+          return yield* new RemoteAgentError({
+            detail: `Open "${latest.title}" on ${latest.machineLabel} to ${action}.`,
+          });
+        }
+        if (
+          view.settledAt === null &&
+          view.latestTurn?.state === "running" &&
+          view.latestTurn.turnId !== request.baselineTurnId
+        ) {
+          const prefix = agentPeerMessageId(input.sender.id, latest.threadId, "");
+          const [message] = yield* sql<{ message_id: string }>`
+            SELECT message_id FROM projection_thread_messages
+            WHERE thread_id = ${input.sender.id} AND role = 'user' AND created_at >= ${request.sentAt}
+              AND instr(message_id, ${prefix}) = 1 AND json_extract(source_json, '$.kind') = 'agent'
+              AND json_extract(source_json, '$.threadId') = ${latest.threadId}
+            ORDER BY created_at DESC, rowid DESC LIMIT 1
+          `.pipe(
+            Effect.mapError(
+              () => new RemoteAgentError({ detail: "Could not read the worker's message." }),
+            ),
+          );
+          if (message && message.message_id !== request.answeredPeerMessageId) {
+            answering = message.message_id;
+            // Retry the same command if the peer accepted the reply but the acknowledgment was lost.
+            const digest = NodeCrypto.createHash("sha256")
+              .update(JSON.stringify([answering, input.text]))
+              .digest("hex");
+            messageId = `${REMOTE_SEND_PREFIX}${latest.threadId}:${input.peer ? REMOTE_PEER_SEGMENT : ""}reply:${digest}`;
+          }
+        }
+      }
       if (input.peer) {
-        if (detail.value.thread.settledAt != null || detail.value.thread.archivedAt != null)
+        if (view.settledAt != null)
           return yield* new RemoteAgentError({ detail: "The peer is no longer active." });
         const receipt = { messageId, senderThreadId: input.sender.id, text: input.text };
         let decision: PeerBudgetDecision | undefined;
@@ -734,7 +831,7 @@ const make = Effect.gen(function* () {
               senderThreadId: receipt.senderThreadId,
               text: receipt.text,
             });
-            if (decision.kind !== "send") return current;
+            if (decision.kind !== "send" || answering !== undefined) return current;
             return {
               ...current,
               peerReceipts: [...previous, receipt],
@@ -756,22 +853,22 @@ const make = Effect.gen(function* () {
           return yield* new RemoteAgentError({ detail: "The peer cannot receive messages." });
         if (decision.kind === "duplicate") {
           const duplicateId = decision.messageId;
-          return {
-            queued: saved.value.queuedSends.some((entry) => entry.messageId === duplicateId),
-            duplicate: true,
-            messageId: duplicateId,
-          };
-        }
-        if (decision.kind !== "send")
+          const queued = saved.value.queuedSends.some((entry) => entry.messageId === duplicateId);
+          if (!answering || !queued) return { queued, duplicate: true, messageId: duplicateId };
+          // This matching reply was queued before the worker messaged its manager.
+          messageId = duplicateId;
+        } else if (decision.kind !== "send")
           return yield* new RemoteAgentError({
             detail: "Peer message budget exhausted. Ask the coordinator.",
           });
-        if (busy || saved.value.queuedSends[0]?.messageId !== messageId)
-          return { queued: true, messageId };
-        yield* startQueued(saved.value, view);
-        return { queued: false, messageId };
+        if (!answering) {
+          if (busy || saved.value.queuedSends[0]?.messageId !== messageId)
+            return { queued: true, messageId };
+          yield* startQueued(saved.value, view);
+          return { queued: false, messageId };
+        }
       }
-      if (busy) {
+      if (busy && !answering) {
         yield* store
           .update(record.threadId, (current) => ({
             ...current,
@@ -790,8 +887,9 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError(storeFailed));
         return { queued: true };
       }
-      yield* startRequest(record, {
+      yield* startRequest(latest, {
         origin: input.peer ? "peer" : "follow-up",
+        ...(answering ? { answering } : {}),
         messageId,
         text: input.text,
         replyTo: input.replyTo ?? input.sender.id,
@@ -800,7 +898,7 @@ const make = Effect.gen(function* () {
         baselineTurnId: view.latestTurn?.turnId ?? null,
         createdAt,
       });
-      return { queued: false };
+      return input.peer ? { queued: false, messageId } : { queued: false };
     });
 
   const startQueued: RemoteAgentsShape["startQueued"] = (record, view) =>

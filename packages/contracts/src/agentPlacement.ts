@@ -246,6 +246,7 @@ export const HandoffFingerprint = Schema.Struct({
 export type HandoffFingerprint = typeof HandoffFingerprint.Type;
 
 export const AgentWorkspaceProbe = Schema.Struct({
+  root: Schema.optionalKey(TrimmedNonEmptyString),
   position: Schema.optionalKey(Schema.NullOr(AgentWorkspaceCheckpoint)),
   workspace: Schema.NullOr(AgentWorkspaceCheckpoint),
   idle: Schema.Boolean,

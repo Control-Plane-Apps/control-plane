@@ -229,7 +229,7 @@ const make = Effect.gen(function* () {
         replyTo: sender.id,
         runtimeMode: record.runtimeMode,
       })
-      .pipe(Effect.mapError((cause) => new ThreadSendFailedError({ cause })));
+      .pipe(Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })));
     return { threadId: ThreadId.make(record.threadId), threadTitle: record.title, queued };
   });
 
@@ -498,7 +498,9 @@ const make = Effect.gen(function* () {
           peer: true,
           receiptId,
         })
-        .pipe(Effect.mapError((cause) => new ThreadSendFailedError({ cause })));
+        .pipe(
+          Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
+        );
       const coordinatorNotified =
         shouldNotify && !duplicate
           ? yield* notifyCoordinator(

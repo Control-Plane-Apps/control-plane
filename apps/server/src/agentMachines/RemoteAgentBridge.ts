@@ -12,6 +12,7 @@ import {
   CommandId,
   EventId,
   MessageId,
+  REMOTE_AGENT_OUTAGE_GRACE_MS,
   ProjectId,
   ThreadId,
   canManageAgent,
@@ -37,6 +38,7 @@ import { agentStatusReminder } from "../orchestration/statusFreshness.ts";
 import { forkParked } from "../serverActivation.ts";
 import { AgentMachines } from "./AgentMachines.ts";
 import { PeerError } from "./AgentMachineClient.ts";
+import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { isRemotePeerRequestId, RemoteAgents } from "./RemoteAgents.ts";
 import {
@@ -167,7 +169,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         summary: `${record.title} is waiting for ${record.machineLabel}`,
         payload: {
           detail:
-            "Wake or reconnect the machine. Open Settings > Connections > Agent machines > Waiting agents to review its workspace and resume.",
+            "Wake or reconnect the machine. An outage hold clears when the original thread and workspace are verified. Otherwise open Settings > Connections > Agent machines > Waiting agents to inspect its workspace.",
           agentThreadId: record.threadId,
         },
         turnId: null,
@@ -319,49 +321,87 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     if (snapshot._tag === "Failure") {
       const error: PeerError = snapshot.failure;
       const unreachableSince = yield* nowIso;
-      for (const record of records) {
-        if (!record.unreachableSince) {
-          yield* update(record, (current) => ({
-            ...current,
-            unreachableSince: current.unreachableSince ?? unreachableSince,
-          }));
-        }
-      }
-      if (error.kind === "unauthorized") {
-        // Hold: a machine that needs a fresh link does not fail healthy agents.
-        nextPollAt.set(machineId, now + BACKOFF_MAX_MS);
-        return;
-      }
-      const wait = Math.min((backoffMs.get(machineId) ?? 3_000) * 2, BACKOFF_MAX_MS);
+      const unauthorized = error.kind === "unauthorized";
+      const wait = unauthorized
+        ? BACKOFF_MAX_MS
+        : Math.min((backoffMs.get(machineId) ?? 3_000) * 2, BACKOFF_MAX_MS);
       backoffMs.set(machineId, wait);
       nextPollAt.set(machineId, now + wait);
       for (const record of records) {
-        const waitId = record.waitId ?? `${record.threadId}:${now}`;
-        if (record.state === "open" && !record.waitId) {
-          yield* update(record, (current) =>
-            current.state === "open" && !current.waitId
-              ? { ...current, lastPhase: "stale", waitId }
-              : current,
-          );
-        } else {
-          yield* setPhase(record, "stale", null);
+        if (record.handoff || record.stoppingAt) continue;
+        const holdDue = (current: RemoteAgentRecord) =>
+          !unauthorized &&
+          current.state === "open" &&
+          !current.waitId &&
+          current.unreachableSince != null &&
+          now - toMs(current.unreachableSince) >= REMOTE_AGENT_OUTAGE_GRACE_MS;
+        let held = record;
+        if (
+          !record.unreachableSince ||
+          (!unauthorized && record.lastPhase !== "stale") ||
+          holdDue(record)
+        ) {
+          const saved = yield* store.update(record.threadId, (current) => {
+            if (
+              current.machineId !== machineId ||
+              current.peerProjectId !== record.peerProjectId ||
+              current.handoff ||
+              current.stoppingAt ||
+              !isBusyRecord(current)
+            )
+              return current;
+            return {
+              ...current,
+              unreachableSince: current.unreachableSince ?? unreachableSince,
+              ...(!unauthorized ? { lastPhase: "stale" as const } : {}),
+              ...(holdDue(current) ? { waitId: `${current.threadId}:${now}` } : {}),
+            };
+          });
+          if (Option.isNone(saved)) continue;
+          held = saved.value;
         }
-        if (record.state === "open") yield* notifyWait(record, waitId);
+        if (
+          !unauthorized &&
+          held.machineId === machineId &&
+          held.state === "open" &&
+          !held.handoff &&
+          !held.stoppingAt &&
+          held.waitId
+        )
+          yield* notifyWait(held, held.waitId);
       }
       return;
     }
     backoffMs.delete(machineId);
     nextPollAt.delete(machineId);
 
-    for (const record of records) {
+    for (const observed of records) {
+      let record = observed;
       if (record.unreachableSince) {
         yield* update(record, ({ unreachableSince: _, ...current }) => current);
       }
       const thread: OrchestrationThreadShell | undefined = snapshot.success.threads.find(
         (candidate) => candidate.id === record.threadId && candidate.archivedAt === null,
       );
-      if (record.waitId) yield* notifyWait(record, record.waitId);
       if (record.stoppingAt || record.handoff) continue;
+      if (thread && thread.projectId !== record.peerProjectId) continue;
+      if (record.waitId && thread && thread.settledAt === null) {
+        const recovered = yield* withRemoteAgentLock(
+          record.threadId,
+          recoverOutageHold(machines, store, record),
+        );
+        if (
+          !recovered ||
+          recovered.handoff ||
+          recovered.stoppingAt ||
+          recovered.machineId !== machineId ||
+          recovered.peerProjectId !== record.peerProjectId ||
+          recovered.state !== "open"
+        )
+          continue;
+        record = recovered;
+        if (record.waitId) yield* notifyWait(record, record.waitId);
+      }
       if (record.createAttempted !== false && record.state === "pending") continue;
       const age = now - toMs(record.createdAt);
       if (thread === undefined) {
@@ -382,16 +422,27 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         const checkpoint = yield* machines
           .workspace(record.machineId, record.peerProjectId, record.threadId)
           .pipe(Effect.orElseSucceed(() => null));
-        yield* update(record, (current) =>
-          current.waitId
-            ? current
-            : {
-                ...current,
-                workspacePosition: checkpoint?.position ?? checkpoint?.workspace ?? null,
-                workspaceCheckpoint: checkpoint?.workspace ?? null,
-                workspaceObservedFor: thread.updatedAt,
-              },
-        );
+        if (checkpoint) {
+          yield* update(record, (current) =>
+            current.waitId ||
+            current.stoppingAt ||
+            current.state !== "open" ||
+            current.peerProjectId !== record.peerProjectId
+              ? current
+              : {
+                  ...current,
+                  workspaceRoot:
+                    observedWorkspaceRoot(checkpoint) ??
+                    current.workspaceRoot ??
+                    current.workspacePosition?.root ??
+                    current.workspaceCheckpoint?.root ??
+                    null,
+                  workspacePosition: checkpoint.position ?? checkpoint.workspace,
+                  workspaceCheckpoint: checkpoint.workspace,
+                  workspaceObservedFor: thread.updatedAt,
+                },
+          );
+        }
       }
       const request = record.inFlight;
       const verdict =

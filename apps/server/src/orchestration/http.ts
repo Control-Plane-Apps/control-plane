@@ -173,8 +173,11 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             thread.backgroundLiveness == null &&
             thread.latestTurn?.state !== "running" &&
             !threadHasQueuedTurnStart(thread, now);
+          const root = yield* fs
+            .realPath(thread.worktreePath ?? project.workspaceRoot)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (!root) return { workspace: null, position: null, idle };
           const workspace = yield* Effect.gen(function* () {
-            const root = yield* fs.realPath(thread.worktreePath ?? project.workspaceRoot);
             const result = yield* git.execute({
               operation: "agent.workspace",
               cwd: root,
@@ -197,7 +200,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
               position,
             };
           }).pipe(Effect.orElseSucceed(() => ({ workspace: null, position: null })));
-          return { ...workspace, idle };
+          return { ...workspace, root, idle };
         }),
       )
       .handle(

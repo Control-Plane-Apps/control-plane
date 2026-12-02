@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-import { AgentPhase } from "./agentPhase.ts";
+import { AgentPhase, REMOTE_AGENT_OUTAGE_GRACE_MS } from "./agentPhase.ts";
 import { TaskId } from "./taskId.ts";
 import { OrchestrationRemoteUserMessageSource } from "./remoteUserSource.ts";
 
@@ -558,7 +558,7 @@ export function remoteStatusAgentShell(agent: StatusRemoteAgent, nowMs: number):
   const open = agent.state === "open" || agent.state === "pending";
   const unreachable = open && (agent.unreachableSince != null || agent.phase === "stale");
   const at = agent.endedAt ?? agent.unreachableSince ?? agent.lastActivityAt ?? agent.createdAt;
-  const inGrace = unreachable && nowMs - Date.parse(at) < 60_000;
+  const inGrace = unreachable && nowMs - Date.parse(at) < REMOTE_AGENT_OUTAGE_GRACE_MS;
   const live =
     open && (unreachable ? inGrace : agent.phase === "running" || agent.phase === "starting");
   return {

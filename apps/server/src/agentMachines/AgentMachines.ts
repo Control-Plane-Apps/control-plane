@@ -1601,6 +1601,7 @@ const make = Effect.gen(function* () {
                     handoffHomeMachine: homeMachine,
                     handoffContext: null,
                     waitId,
+                    workspaceRoot: target.root,
                     workspacePosition: target,
                     workspaceCheckpoint: target,
                     resumeCheckpoint: target,
