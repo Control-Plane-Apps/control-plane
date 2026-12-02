@@ -1,0 +1,60 @@
+import { DatabaseSync } from "node:sqlite";
+
+import type { ClaudePlanRole } from "@t3tools/contracts";
+
+interface StoredChoice {
+  readonly revision: number;
+  readonly identity: string | null;
+  readonly accountId: string | null;
+}
+
+const initialChoice: StoredChoice = { revision: 0, identity: null, accountId: null };
+
+/** Kept outside settings.json so older servers can still save provider settings. */
+export class ClaudePlanChoiceStore {
+  private readonly db: DatabaseSync;
+
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS claude_plan_choices (
+      owner TEXT NOT NULL, instance TEXT NOT NULL, role TEXT NOT NULL,
+      revision INTEGER NOT NULL, identity TEXT, accountId TEXT,
+      PRIMARY KEY (owner, instance, role)
+    ) STRICT`);
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  get(owner: string, instance: string, role: ClaudePlanRole): StoredChoice {
+    const row = this.db.prepare(
+      "SELECT revision, identity, accountId FROM claude_plan_choices WHERE owner=? AND instance=? AND role=?",
+    ).get(owner, instance, role);
+    return row ? {
+      revision: Number(row.revision),
+      identity: row.identity === null ? null : String(row.identity),
+      accountId: row.accountId === null ? null : String(row.accountId),
+    } : initialChoice;
+  }
+
+  /** The owner compares and increments in the same write transaction. */
+  set(owner: string, instance: string, role: ClaudePlanRole, expectedRevision: number, accountId: string | null, identity: string | null) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const previous = this.get(owner, instance, role);
+      if (previous.revision !== expectedRevision) throw new Error("The choice changed. Refresh and try again.");
+      const revision = expectedRevision + 1;
+      this.db.prepare(`INSERT INTO claude_plan_choices (owner, instance, role, revision, identity, accountId)
+        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(owner, instance, role) DO UPDATE SET
+        revision=excluded.revision, identity=excluded.identity, accountId=excluded.accountId`).run(
+        owner, instance, role, revision, identity, accountId,
+      );
+      this.db.exec("COMMIT");
+      return { previous, revision };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+}

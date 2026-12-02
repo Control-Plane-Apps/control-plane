@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./claude-plans": {
+      "types": "./src/claudePlans.ts",
+      "default": "./src/claudePlans.ts"
+    },
     "./worktree-setup": {
       "types": "./src/worktreeSetup.ts",
       "default": "./src/worktreeSetup.ts"
