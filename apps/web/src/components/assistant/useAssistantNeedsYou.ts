@@ -168,6 +168,7 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
             environmentId: board.environmentId,
             projectId: board.projectId,
             projectTitle: board.projectTitle,
+            ...(board.mark == null ? {} : { mark: board.mark }),
             machineLabel: board.machineLabel,
             coordinatorThreadId: board.coordinatorThreadId,
             stale: board.stale,

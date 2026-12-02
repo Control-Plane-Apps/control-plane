@@ -3,7 +3,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { CheckIcon, MonitorIcon } from "lucide-react";
+import { CheckIcon } from "lucide-react";
 import { useState } from "react";
 
 import { cn } from "~/lib/utils";
@@ -12,6 +12,7 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { DecisionAge } from "../status/DecisionAge";
 import { recommendationButtonLabel } from "../status/projectStatus.logic";
 import { Button } from "../ui/button";
+import { AssistantProjectTag } from "./AssistantProjectTag";
 import { useAssistantHomeEnvironment } from "./useAssistant";
 
 /** Replies stay on the Assistant connection; the browser need not know the other machine. */
@@ -67,10 +68,9 @@ export function AssistantRemoteNeedsYouRow({
       data-testid="assistant-needs-you-row"
     >
       <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-        <span className="inline-flex max-w-32 shrink-0 items-center gap-1 rounded bg-muted px-1.5 py-0.5">
-          <MonitorIcon aria-hidden className="size-3 shrink-0" />
-          <span className="truncate">{item.projectTitle}</span>
-        </span>
+        <AssistantProjectTag
+          project={{ id: item.projectId, title: item.projectTitle, mark: item.mark }}
+        />
         <span className="truncate font-medium text-foreground">{status.title}</span>
         <DecisionAge openedAt={status.decision.openedAt} now={now} />
       </div>

@@ -23,7 +23,7 @@ import { useProjects, useThreadShells } from "~/state/entities";
 import { useTasks } from "~/state/tasks";
 import { useEnvironment } from "~/state/environments";
 import { buildThreadRouteParams } from "../../threadRoutes";
-import { ProjectFavicon } from "../ProjectFavicon";
+import { AssistantProjectTag } from "./AssistantProjectTag";
 import {
   formatStatusAge,
   groupProjectStatuses,
@@ -184,9 +184,9 @@ export function AssistantOverview(props: AssistantOverviewProps) {
               className="space-y-2 px-3.5 py-3"
             >
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <span className="max-w-32 shrink-0 truncate rounded bg-muted px-1.5 py-0.5">
-                  {board.projectTitle}
-                </span>
+                <AssistantProjectTag
+                  project={{ id: board.projectId, title: board.projectTitle, mark: board.mark }}
+                />
                 <span className="truncate font-medium text-foreground">{status.title}</span>
                 <DecisionAge openedAt={statusKindSince(status)} now={now} />
               </div>
@@ -359,10 +359,7 @@ function ConnectedNeedsYouRow({
       data-testid="assistant-needs-you-row"
     >
       <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-        <span className="inline-flex max-w-32 shrink-0 items-center gap-1 rounded bg-muted px-1.5 py-0.5">
-          <ProjectFavicon project={project} className="size-3 shrink-0" />
-          <span className="truncate">{projectSourceLabel(project)}</span>
-        </span>
+        <AssistantProjectTag project={project} />
         <span className="truncate font-medium text-foreground">{status.title}</span>
         <DecisionAge openedAt={status.decision.openedAt} now={now} />
       </div>
