@@ -1,3 +1,4 @@
+import { ShareDestinationControl } from "../sharing/ShareDestinationControl";
 import { useConnectionStatusVisible } from "../connection/useConnectionStatusVisible";
 import type { WorktreeSetupCardProps } from "./worktree-setup-card";
 import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
@@ -1080,6 +1081,16 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                     : undefined
                 }
               >
+                {props.draftAttachments.some(
+                  (a) => a.type === "image" && a.id.startsWith("share-"),
+                ) &&
+                Platform.OS === "ios" &&
+                !Platform.isPad ? (
+                  <ShareDestinationControl
+                    draftKey={selectedThreadKey}
+                    attachments={props.draftAttachments}
+                  />
+                ) : null}
                 <ThreadComposer
                   replyBar={
                     reply ? (

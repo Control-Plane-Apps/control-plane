@@ -24,6 +24,7 @@ export interface IncomingShareInboxDependencies {
   }>;
   readonly cleanupReplayedPayloads?: (payloads: ReadonlyArray<SharePayload>) => Promise<void>;
   readonly idForPayloads: (payloads: ReadonlyArray<SharePayload>) => Promise<string>;
+  readonly deliveryIdForPayload?: (payloadId: string) => string;
   readonly now: () => string;
   readonly onClearError?: (error: unknown) => void;
   readonly onCleanupError?: (error: unknown) => void;
@@ -44,12 +45,17 @@ export function sortAndDedupeIncomingShares(
     });
 }
 
+function matchesNativePayload(draftId: string, payloadId: string): boolean {
+  return draftId === payloadId || draftId.startsWith(payloadId + "-delivery-");
+}
+
 /**
  * Serializes every durable inbox mutation. This prevents a stale storage load
  * or a foreground refresh from restoring an item after it has been consumed.
  */
 export class IncomingShareInbox {
   private readonly operations = new SerializedAsyncQueue();
+  private unacknowledgedDraftId: string | null = null;
 
   constructor(private readonly dependencies: IncomingShareInboxDependencies) {}
 
@@ -57,12 +63,24 @@ export class IncomingShareInbox {
     return this.operations.run(operation);
   }
 
-  private clearNativePayloads(): void {
+  private clearNativePayloads(draftId: string | null): void {
     try {
       this.dependencies.clearPayloads();
+      this.unacknowledgedDraftId = null;
     } catch (error) {
+      this.unacknowledgedDraftId = draftId;
       this.dependencies.onClearError?.(error);
     }
+  }
+
+  private async acknowledgeDraft(draft: IncomingShareDraft): Promise<IncomingShareDraft> {
+    this.clearNativePayloads(draft.id);
+    if (this.unacknowledgedDraftId || !this.dependencies.deliveryIdForPayload) return draft;
+    // A later native handoff with identical contents is a new delivery even
+    // while this draft is waiting for an Assistant connection.
+    const acknowledged = { ...draft, nativeAcknowledged: true };
+    await this.dependencies.writeDraft(acknowledged);
+    return acknowledged;
   }
 
   private async cleanup(operation: () => Promise<void>): Promise<void> {
@@ -90,17 +108,20 @@ export class IncomingShareInbox {
       // acknowledges it. Use a content-derived id so a crash after the durable
       // write but before acknowledgement reuses the same inbox item.
       const shareId = await this.dependencies.idForPayloads(payloads);
-      if (loaded.some((draft) => draft.id === shareId)) {
+      const replay = loaded.find(
+        (draft) => !draft.nativeAcknowledged && matchesNativePayload(draft.id, shareId),
+      );
+      if (replay) {
         if (this.dependencies.cleanupReplayedPayloads) {
           await this.cleanup(() => this.dependencies.cleanupReplayedPayloads!(payloads));
         }
-        this.clearNativePayloads();
-        return persisted;
+        const acknowledged = await this.acknowledgeDraft(replay);
+        return persisted.map((draft) => (draft.id === replay.id ? acknowledged : draft));
       }
 
       const built = await this.dependencies.buildDraft({
         payloads,
-        id: shareId,
+        id: this.dependencies.deliveryIdForPayload?.(shareId) ?? shareId,
         createdAt: this.dependencies.now(),
       });
       const { draft } = built;
@@ -108,7 +129,7 @@ export class IncomingShareInbox {
         // Unsupported native payloads cannot become actionable on retry and
         // would otherwise reopen the project picker on every foreground.
         await this.cleanup(built.cleanup);
-        this.clearNativePayloads();
+        this.clearNativePayloads(null);
         throw new Error(
           draft.warnings[0] ?? "The shared content is not supported by the composer.",
         );
@@ -126,8 +147,8 @@ export class IncomingShareInbox {
         throw error;
       }
       await this.cleanup(built.cleanup);
-      this.clearNativePayloads();
-      return sortAndDedupeIncomingShares([draft, ...persisted]);
+      const acknowledged = await this.acknowledgeDraft(draft);
+      return sortAndDedupeIncomingShares([acknowledged, ...persisted]);
     });
   }
 
@@ -136,6 +157,18 @@ export class IncomingShareInbox {
       // The stable payload-derived id already coalesces retries of the same
       // native handoff. Payload equality cannot identify duplicate handoffs:
       // users may intentionally share identical content more than once.
+      // If native acknowledgement previously failed, keep the durable receipt
+      // until the corresponding native handoff is gone as well.
+      if (this.unacknowledgedDraftId === shareId) {
+        const payloads = this.dependencies.getPayloads();
+        if (
+          payloads.length &&
+          matchesNativePayload(shareId, await this.dependencies.idForPayloads(payloads))
+        ) {
+          this.dependencies.clearPayloads();
+        }
+        this.unacknowledgedDraftId = null;
+      }
       await this.dependencies.removeDraft(shareId);
       return sortAndDedupeIncomingShares(await this.dependencies.loadDrafts());
     });

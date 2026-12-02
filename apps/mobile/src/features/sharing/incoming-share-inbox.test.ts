@@ -89,6 +89,29 @@ describe("IncomingShareInbox", () => {
     expect(buildDraft).toHaveBeenCalledTimes(1);
   });
 
+  it("gives deliberate repeat deliveries distinct draft receipts while coalescing native retries", async () => {
+    let index = 0;
+    let clearFails = true;
+    let payloads: ReadonlyArray<SharePayload> = [PAYLOAD];
+    const { inbox } = createHarness({
+      getPayloads: () => payloads,
+      clearPayloads: () => {
+        if (clearFails) throw new Error("handoff busy");
+        payloads = [];
+      },
+      deliveryIdForPayload: (id) => id + "-delivery-" + ++index,
+    });
+    const [first] = await inbox.refresh({ ingestNative: true });
+    clearFails = false;
+    expect(await inbox.refresh({ ingestNative: true })).toEqual([
+      { ...first, nativeAcknowledged: true },
+    ]);
+    payloads = [PAYLOAD];
+    await inbox.refresh({ ingestNative: true });
+    const [second] = await inbox.consume(first!.id);
+    expect(second?.id).toBe("share-stable-delivery-2");
+  });
+
   it("orders consumption after an in-flight refresh without restoring stale state", async () => {
     const building = deferred();
     const { inbox, persisted } = createHarness({

@@ -18,6 +18,7 @@ import { MaterialButton } from "../../components/MaterialButton";
 import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollView";
 import { AppText as Text } from "../../components/AppText";
 import { TryDemoButton } from "../demo/TryDemoButton";
+import { ProjectMark } from "../../components/ProjectMark";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { useProjects } from "../../state/entities";
 import type { WorkspaceState } from "../../state/workspaceModel";
@@ -362,16 +363,12 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                       className="flex-row items-center gap-3 bg-card px-4 py-3.5"
                     >
                       <View className="h-7 w-7 items-center justify-center">
-                        <ProjectFavicon
-                          environmentId={scope.representative.environmentId}
-                          faviconPath={scope.representative.faviconPath}
-                          projectId={scope.representative.id}
-                          assistant={scope.representative.assistant}
-                          mark={scope.representative.mark}
-                          projectIcon={scope.representative.projectIcon}
+                        <ProjectMark
+                          projectId={selectionTarget.id}
+                          assistant={selectionTarget.assistant}
+                          mark={selectionTarget.mark}
                           size={20}
-                          projectTitle={scope.representative.title}
-                          workspaceRoot={scope.representative.workspaceRoot}
+                          projectTitle={selectionTarget.title}
                         />
                       </View>
                       <View className="min-w-0 flex-1">

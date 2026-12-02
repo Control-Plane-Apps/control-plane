@@ -36,15 +36,9 @@ export interface AssistantEntry {
   readonly open: () => void;
 }
 
-export function useAssistantEntry(input: {
-  readonly onOpenThread: (thread: { environmentId: EnvironmentId; id: ThreadId }) => void;
-}): AssistantEntry | null {
+export function useAssistantDestination() {
   const { environments } = useEnvironments();
   const projects = useProjects();
-  const ensure = useAtomCommand(serverEnvironment.assistantEnsure, { reportFailure: false });
-  const [opening, setOpening] = useState(false);
-  const openingRef = useRef(false);
-
   const candidates = useMemo(
     () =>
       environments.map((environment) => ({
@@ -65,10 +59,28 @@ export function useAssistantEntry(input: {
       ? null
       : (environments.find((entry) => entry.environmentId === picked.environmentId) ?? null);
   const serverConfig = environment?.serverConfig ?? null;
-  const { decisions, moves } = useMobileStatusOverview(picked?.environmentId ?? null);
-  const needsYouCount = decisions.length + moves.length;
 
-  const { onOpenThread } = input;
+  return { picked, pending, serverConfig };
+}
+
+export function useOpenAssistant(input: {
+  readonly quiet?: boolean;
+  readonly onUnavailable?: (message: string) => void;
+  readonly onOpenThread: (thread: { environmentId: EnvironmentId; id: ThreadId }) => void;
+}): Omit<AssistantEntry, "needsYouCount" | "hasDecisions"> | null {
+  const { picked, pending, serverConfig } = useAssistantDestination();
+  const ensure = useAtomCommand(serverEnvironment.assistantEnsure, { reportFailure: false });
+  const [opening, setOpening] = useState(false);
+  const openingRef = useRef(false);
+
+  const { onOpenThread, onUnavailable, quiet } = input;
+  const reportUnavailable = useCallback(
+    (message: string) => {
+      if (onUnavailable) onUnavailable(message);
+      else if (!quiet) Alert.alert("Could not open the Assistant", message);
+    },
+    [onUnavailable, quiet],
+  );
   const open = useCallback(() => {
     if (picked === null || openingRef.current) return;
     const coordinatorThreadId = picked.project?.assistant?.coordinatorThreadId;
@@ -93,10 +105,7 @@ export function useAssistantEntry(input: {
       modelOptions: buildModelOptions(serverConfig, projectDefault),
     });
     if (modelSelection === null) {
-      Alert.alert(
-        "Could not open the Assistant",
-        "Turn on a model provider on this environment first.",
-      );
+      reportUnavailable("Turn on a model provider on this environment first.");
       return;
     }
     openingRef.current = true;
@@ -113,15 +122,14 @@ export function useAssistantEntry(input: {
       }
       if (AsyncResult.isFailure(result) && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
-        Alert.alert(
-          "Could not open the Assistant",
+        reportUnavailable(
           error instanceof Error && error.message.trim().length > 0
             ? error.message
             : "An error occurred.",
         );
       }
     });
-  }, [ensure, onOpenThread, picked, serverConfig]);
+  }, [ensure, onOpenThread, picked, reportUnavailable, serverConfig]);
 
   if (picked === null) {
     return pending
@@ -129,8 +137,6 @@ export function useAssistantEntry(input: {
           environmentId: null,
           pending: true,
           project: null,
-          needsYouCount: 0,
-          hasDecisions: false,
           opening: false,
           open: noop,
         }
@@ -140,11 +146,23 @@ export function useAssistantEntry(input: {
     environmentId: picked.environmentId,
     pending: false,
     project: picked.project,
-    needsYouCount,
-    hasDecisions: decisions.length > 0,
     opening,
     open,
   };
+}
+
+export function useAssistantEntry(
+  input: Parameters<typeof useOpenAssistant>[0],
+): AssistantEntry | null {
+  const assistant = useOpenAssistant(input);
+  const { decisions, moves } = useMobileStatusOverview(assistant?.environmentId ?? null);
+  return assistant === null
+    ? null
+    : {
+        ...assistant,
+        needsYouCount: decisions.length + moves.length,
+        hasDecisions: decisions.length > 0,
+      };
 }
 
 function noop() {}
