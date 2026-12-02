@@ -115,6 +115,8 @@ export function artifactToolLabel(name: string, input: Record<string, unknown>):
     labelPart(input.type_url) ||
     labelPart(input.title) ||
     labelPart(input.file_path);
+  const title = action === "publish" ? labelPart(input.title) : "";
+  const displayTarget = title && target !== title ? `${title} (${target})` : target;
   const noun =
     name === "ArtifactComments"
       ? "artifact comments"
@@ -122,7 +124,7 @@ export function artifactToolLabel(name: string, input: Record<string, unknown>):
         ? "artifact data"
         : "artifact";
   const verb = action.replaceAll("_", " ");
-  const summary = [verb.charAt(0).toUpperCase() + verb.slice(1), noun, target]
+  const summary = [verb.charAt(0).toUpperCase() + verb.slice(1), noun, displayTarget]
     .filter(Boolean)
     .join(" ");
   const path = [
