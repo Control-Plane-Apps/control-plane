@@ -552,11 +552,12 @@ export const sendClaudePlanAssignment = (
       const receipt = Schema.decodeUnknownOption(
         Schema.Struct({
           status: Schema.Literals(["switched", "needsSignIn"]),
+          running: Schema.NullOr(Schema.Int),
           revision: Schema.Int,
         }),
       )(body);
       return Option.isSome(receipt) && receipt.value.revision === assignment.revision
-        ? Effect.succeed(receipt.value.status)
+        ? Effect.succeed(receipt.value)
         : Effect.fail(new PeerError({ kind: "rejected", detail: "Invalid Claude plan receipt." }));
     }),
   );

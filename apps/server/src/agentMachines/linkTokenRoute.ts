@@ -1,3 +1,4 @@
+import { runningOnPreviousAccount } from "../claudePlans/running.ts";
 import { join } from "node:path";
 import { ClaudePlanAssignment, CLAUDE_PLAN_PEER_PATH } from "../claudePlans/peer.ts";
 import { claudeAccountIdentity, probeClaudeAccounts } from "../claudePlans/accounts.ts";
@@ -147,7 +148,14 @@ const receivePlan = Effect.gen(function* () {
   }).pipe(Effect.option);
   return Option.isNone(result)
     ? HttpServerResponse.text("Conflicting revision", { status: 409 })
-    : HttpServerResponse.jsonUnsafe({ status: result.value, revision });
+    : HttpServerResponse.jsonUnsafe({
+        status: result.value,
+        revision,
+        running:
+          result.value === "switched"
+            ? yield* runningOnPreviousAccount(instanceId, role, matches[0]?.id ?? null)
+            : null,
+      });
 }).pipe(
   Effect.catchCause(() =>
     Effect.succeed(HttpServerResponse.text("Plan update failed", { status: 503 })),

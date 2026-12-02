@@ -1681,14 +1681,19 @@ const make = Effect.gen(function* () {
         for (const peer of peers) {
           if (
             db.receipt(owner, peer, assignment.instanceId, assignment.role, assignment.revision) ===
-            "switched"
+              "switched" &&
+            db.running(owner, peer, assignment.instanceId, assignment.role, assignment.revision) ===
+              0
           )
             continue;
-          const status = yield* withPeer(peer, ({ baseUrl, token }) =>
+          const receipt = yield* withPeer(peer, ({ baseUrl, token }) =>
             sendClaudePlanAssignment(baseUrl, token, assignment),
           ).pipe(
             Effect.catch((error) =>
-              Effect.succeed(error.kind === "incompatible" ? "updateRequired" : "waiting"),
+              Effect.succeed({
+                status: error.kind === "incompatible" ? "updateRequired" : "waiting",
+                running: null,
+              }),
             ),
           );
           db.acknowledge(
@@ -1697,7 +1702,8 @@ const make = Effect.gen(function* () {
             assignment.instanceId,
             assignment.role,
             assignment.revision,
-            status,
+            receipt.status,
+            receipt.running,
           );
         }
       }

@@ -2010,20 +2010,41 @@ const makeWsRpcLayer = (
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.getWorkflowScript,
             Effect.gen(function* () {
-              const binding = Option.getOrUndefined(yield* providerSessionDirectory.getBinding(input.threadId));
+              const binding = Option.getOrUndefined(
+                yield* providerSessionDirectory.getBinding(input.threadId),
+              );
               if (!binding?.providerInstanceId || binding.provider !== "claudeAgent") {
-                return yield* new OrchestrationGetWorkflowScriptError({ scriptPath: input.scriptPath, reason: "root-unavailable" });
+                return yield* new OrchestrationGetWorkflowScriptError({
+                  scriptPath: input.scriptPath,
+                  reason: "root-unavailable",
+                });
               }
-              const { config, environment } = claudeInstanceSettings(yield* serverSettings.getSettings, binding.providerInstanceId);
+              const { config, environment } = claudeInstanceSettings(
+                yield* serverSettings.getSettings,
+                binding.providerInstanceId,
+              );
               const accountId = claudeCursorAccount(binding.resumeCursor);
               const account = config.accounts?.find((entry) => entry.id === accountId);
-              if (accountId && !account) return yield* new OrchestrationGetWorkflowScriptError({
-                scriptPath: input.scriptPath, reason: "root-unavailable",
-              });
-              const claudeHome = yield* resolveClaudeHomePath({ homePath: account?.configDir ?? config.homePath }, environment);
+              if (accountId && !account)
+                return yield* new OrchestrationGetWorkflowScriptError({
+                  scriptPath: input.scriptPath,
+                  reason: "root-unavailable",
+                });
+              const claudeHome = yield* resolveClaudeHomePath(
+                { homePath: account?.configDir ?? config.homePath },
+                environment,
+              );
               return yield* readWorkflowScript({ scriptPath: input.scriptPath, claudeHome });
-            }).pipe(Effect.mapError((cause) => cause instanceof OrchestrationGetWorkflowScriptError ? cause :
-              new OrchestrationGetWorkflowScriptError({ scriptPath: input.scriptPath, reason: "root-unavailable" }))),
+            }).pipe(
+              Effect.mapError((cause) =>
+                cause instanceof OrchestrationGetWorkflowScriptError
+                  ? cause
+                  : new OrchestrationGetWorkflowScriptError({
+                      scriptPath: input.scriptPath,
+                      reason: "root-unavailable",
+                    }),
+              ),
+            ),
             { "rpc.aggregate": "orchestration" },
           ),
         [ORCHESTRATION_WS_METHODS.getTurnDiff]: (input) =>
@@ -2418,15 +2439,39 @@ const makeWsRpcLayer = (
         [WS_METHODS.serverGetClaudePlans]: (input) =>
           Effect.gen(function* () {
             const self = (yield* serverEnvironment.getDescriptor).environmentId;
-            return (yield* localClaudePlans(config.stateDir, self, yield* serverSettings.getSettings, input.instanceId)).state;
-          }),
+            return (yield* localClaudePlans(
+              config.stateDir,
+              self,
+              yield* serverSettings.getSettings,
+              input.instanceId,
+            )).state;
+          }).pipe(
+            Effect.provideService(
+              ProjectionSnapshotQuery.ProjectionSnapshotQuery,
+              projectionSnapshotQuery,
+            ),
+            Effect.provideService(ProviderService.ProviderService, providerService),
+          ),
         [WS_METHODS.serverSetClaudePlan]: (input) =>
           Effect.gen(function* () {
             const self = (yield* serverEnvironment.getDescriptor).environmentId;
-            const result = yield* localClaudePlans(config.stateDir, self, yield* serverSettings.getSettings, input.instanceId, input);
-            if (!result.undo) return yield* Effect.die(new Error("Missing Claude plan change receipt"));
+            const result = yield* localClaudePlans(
+              config.stateDir,
+              self,
+              yield* serverSettings.getSettings,
+              input.instanceId,
+              input,
+            );
+            if (!result.undo)
+              return yield* Effect.die(new Error("Missing Claude plan change receipt"));
             return { state: result.state, undo: result.undo };
-          }),
+          }).pipe(
+            Effect.provideService(
+              ProjectionSnapshotQuery.ProjectionSnapshotQuery,
+              projectionSnapshotQuery,
+            ),
+            Effect.provideService(ProviderService.ProviderService, providerService),
+          ),
         [WS_METHODS.serverGetConfig]: (_input) =>
           observeRpcEffect(
             WS_METHODS.serverGetConfig,

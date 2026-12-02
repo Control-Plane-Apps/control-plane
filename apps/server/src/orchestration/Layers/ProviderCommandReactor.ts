@@ -1,3 +1,4 @@
+import { claudePlanThreadRole } from "../../claudePlans/threadRole.ts";
 import { claudeCursorAccount } from "../../claudePlans/cursor.ts";
 import { EnvironmentId, isAssistantChannel } from "@t3tools/contracts";
 import { ServerConfig } from "../../config.ts";
@@ -741,47 +742,83 @@ const make = Effect.gen(function* () {
     if (preferredProvider === "claudeAgent") {
       const settings = yield* serverSettingsService.getSettings;
       const instance = settings.providerInstances[desiredInstanceId];
-      const raw = instance ? instance.config : desiredInstanceId === "claudeAgent" ? settings.providers.claudeAgent : undefined;
-      if (raw && typeof raw === "object" && "accounts" in raw && Array.isArray(raw.accounts) && raw.accounts.length) {
+      const raw = instance
+        ? instance.config
+        : desiredInstanceId === "claudeAgent"
+          ? settings.providers.claudeAgent
+          : undefined;
+      if (
+        raw &&
+        typeof raw === "object" &&
+        "accounts" in raw &&
+        Array.isArray(raw.accounts) &&
+        raw.accounts.length
+      ) {
         const { config, environment } = claudeInstanceSettings(settings, desiredInstanceId);
-        if (!project) return yield* new ProviderAdapterRequestError({
-          provider: preferredProvider, method: "thread.turn.start", detail: "Could not resolve the thread's Project to select a Claude account.",
-        });
+        if (!project)
+          return yield* new ProviderAdapterRequestError({
+            provider: preferredProvider,
+            method: "thread.turn.start",
+            detail: "Could not resolve the thread's Project to select a Claude account.",
+          });
         const server = yield* ServerConfig;
-        const self = EnvironmentId.make((yield* fileSystem.readFileString(server.environmentIdPath)).trim());
-        const owner = configuredClaudePlanOwner(self, Object.keys(settings.agentPlacement.machines).length);
+        const self = EnvironmentId.make(
+          (yield* fileSystem.readFileString(server.environmentIdPath)).trim(),
+        );
+        const owner = configuredClaudePlanOwner(
+          self,
+          Object.keys(settings.agentPlacement.machines).length,
+        );
         const role = isAssistantChannel(project, thread) ? "assistant" : "projects";
-        const store = new ClaudePlanChoiceStore(path.join(server.stateDir, "claude-plan-choices.sqlite"));
+        const store = new ClaudePlanChoiceStore(
+          path.join(server.stateDir, "claude-plan-choices.sqlite"),
+        );
         try {
           accountId = store.get(owner, desiredInstanceId, role).accountId ?? undefined;
         } finally {
           store.close();
         }
-        if (previousAccountId !== accountId && activeSession && (thread.session?.status === "running" || thread.session?.status === "starting" ||
-          activeSession.activeTurnId || activeSession.claudeHasBackgroundWork)) {
+        if (
+          previousAccountId !== accountId &&
+          activeSession &&
+          (thread.session?.status === "running" ||
+            thread.session?.status === "starting" ||
+            activeSession.activeTurnId ||
+            activeSession.claudeHasBackgroundWork)
+        ) {
           return thread.id;
         }
         accountChanged = previousAccountId !== accountId;
         if (accountChanged && cursor) {
           const previous = config.accounts?.find((entry) => entry.id === previousAccountId);
           const next = config.accounts?.find((entry) => entry.id === accountId);
-          const previousHome = yield* resolveClaudeHomePath({ homePath: previous?.configDir ?? config.homePath }, environment);
-          const nextHome = yield* resolveClaudeHomePath({ homePath: next?.configDir ?? config.homePath }, environment);
-          accountHandover = Boolean(previousAccountId && !previous) ||
-            (yield* Effect.promise(() => claudeAccountHistoryMode(previousHome, nextHome))) === "handover";
+          const previousHome = yield* resolveClaudeHomePath(
+            { homePath: previous?.configDir ?? config.homePath },
+            environment,
+          );
+          const nextHome = yield* resolveClaudeHomePath(
+            { homePath: next?.configDir ?? config.homePath },
+            environment,
+          );
+          accountHandover =
+            Boolean(previousAccountId && !previous) ||
+            (yield* Effect.promise(() => claudeAccountHistoryMode(previousHome, nextHome))) ===
+              "handover";
         }
       }
     }
     const handoffSource = moveRestart
       ? undefined
-      : accountHandover ? { label: "the previous Claude account", instanceId: desiredInstanceId } : yield* resolveProviderHandoffSource({
-          boundInstanceId:
-            activeSession?.providerInstanceId ??
-            binding?.providerInstanceId ??
-            thread.session?.providerInstanceId,
-          boundProvider: activeSession?.provider ?? binding?.provider,
-          desiredInfo,
-        });
+      : accountHandover
+        ? { label: "the previous Claude account", instanceId: desiredInstanceId }
+        : yield* resolveProviderHandoffSource({
+            boundInstanceId:
+              activeSession?.providerInstanceId ??
+              binding?.providerInstanceId ??
+              thread.session?.providerInstanceId,
+            boundProvider: activeSession?.provider ?? binding?.provider,
+            desiredInfo,
+          });
     const desiredLabel = providerInstanceLabel(desiredInfo);
     if (handoffSource !== undefined) {
       if (options?.allowProviderHandoff !== true) {
@@ -840,7 +877,8 @@ const make = Effect.gen(function* () {
           .pipe(Effect.forkDetach)
       : Effect.void;
 
-    const startProviderSession = (input?: {
+    const spawnProviderSession = (input?: {
+      readonly verifyClaudeResume?: boolean;
       readonly resumeCursor?: unknown;
       readonly provider?: ProviderDriverKind;
     }) =>
@@ -849,6 +887,7 @@ const make = Effect.gen(function* () {
           threadId,
           ...(preferredProvider ? { provider: preferredProvider } : {}),
           ...(accountId ? { claudeAccountId: accountId } : {}),
+          ...(input?.verifyClaudeResume ? { verifyClaudeResume: true } : {}),
           providerInstanceId: desiredInstanceId,
           ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
           ...(thread.title ? { title: thread.title } : {}),
@@ -857,6 +896,42 @@ const make = Effect.gen(function* () {
           runtimeMode: desiredRuntimeMode,
         })
         .pipe(Effect.tap(() => refreshWorkspaceSnapshot));
+
+    const startProviderSession = (input?: { readonly resumeCursor?: unknown }) =>
+      spawnProviderSession({
+        ...input,
+        verifyClaudeResume: accountChanged && !accountHandover && Boolean(cursor),
+      }).pipe(
+        Effect.catch((error) => {
+          if (
+            !isProviderAdapterRequestError(error) ||
+            error.method !== "claude.account.resume" ||
+            !binding
+          ) {
+            return Effect.fail(error);
+          }
+          return Effect.gen(function* () {
+            const pending = pendingProviderHandoffPayload({
+              fromLabel: "the previous Claude account",
+            });
+            yield* sessionDirectory.upsert({
+              threadId,
+              provider: binding.provider,
+              providerInstanceId: desiredInstanceId,
+              resumeCursor: null,
+              runtimePayload: pending,
+            });
+            const fresh = yield* spawnProviderSession();
+            yield* sessionDirectory.upsert({
+              threadId,
+              provider: fresh.provider,
+              providerInstanceId: desiredInstanceId,
+              runtimePayload: pending,
+            });
+            return fresh;
+          });
+        }),
+      );
 
     const bindSessionToThread = (session: ProviderSession) =>
       Effect.gen(function* () {
@@ -1270,6 +1345,7 @@ const make = Effect.gen(function* () {
 
         const generated = yield* textGeneration
           .generateThreadTitle({
+            claudePlanRole: yield* claudePlanThreadRole(projectionSnapshotQuery, input.threadId),
             cwd: input.cwd,
             message: input.messageText,
             ...(attachments.length > 0 ? { attachments } : {}),
@@ -1367,6 +1443,11 @@ const make = Effect.gen(function* () {
       thread.projectId,
     ).settings;
     const generated = yield* textGeneration.generateThreadTitle({
+      claudePlanRole: project
+        ? isAssistantChannel(project, thread)
+          ? "assistant"
+          : "projects"
+        : undefined,
       cwd,
       message,
       previousTitle,

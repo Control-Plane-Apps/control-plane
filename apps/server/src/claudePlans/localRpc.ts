@@ -1,3 +1,4 @@
+import { runningOnPreviousAccount } from "./running.ts";
 import { join } from "node:path";
 
 import {
@@ -30,7 +31,7 @@ export const localClaudePlans = Effect.fn("localClaudePlans")(
         message: "Connect to the configured Claude plan owner to change or view choices.",
       });
     const accounts = yield* probeClaudeAccounts(settings, instanceId);
-    return yield* Effect.try(() => {
+    const result = yield* Effect.try(() => {
       const store = new ClaudePlanChoiceStore(join(stateDir, "claude-plan-choices.sqlite"));
       try {
         let undo: SetClaudePlanInput | undefined;
@@ -74,7 +75,13 @@ export const localClaudePlans = Effect.fn("localClaudePlans")(
                   environmentId === self || revision === 0
                     ? "switched"
                     : store.receipt(owner, environmentId, instanceId, role, revision),
-                runningOnPreviousAccount: null,
+                runningOnPreviousAccount: store.running(
+                  owner,
+                  environmentId,
+                  instanceId,
+                  role,
+                  revision,
+                ),
               };
             }),
           ),
@@ -84,6 +91,16 @@ export const localClaudePlans = Effect.fn("localClaudePlans")(
         store.close();
       }
     });
+    const machines = yield* Effect.forEach(result.state.machines, (machine) =>
+      machine.environmentId === self
+        ? runningOnPreviousAccount(
+            instanceId,
+            machine.role,
+            result.state[machine.role].accountId,
+          ).pipe(Effect.map((count) => ({ ...machine, runningOnPreviousAccount: count })))
+        : Effect.succeed(machine),
+    );
+    return { ...result, state: { ...result.state, machines } };
   },
   Effect.mapError((error) =>
     error instanceof ClaudePlanError

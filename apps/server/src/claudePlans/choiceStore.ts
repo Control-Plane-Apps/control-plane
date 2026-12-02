@@ -23,7 +23,7 @@ export class ClaudePlanChoiceStore {
     ) STRICT`);
     this.db.exec(`CREATE TABLE IF NOT EXISTS claude_plan_receipts (
       owner TEXT NOT NULL, machine TEXT NOT NULL, instance TEXT NOT NULL, role TEXT NOT NULL,
-      revision INTEGER NOT NULL, status TEXT NOT NULL,
+      revision INTEGER NOT NULL, status TEXT NOT NULL, running INTEGER,
       PRIMARY KEY(owner, machine, instance, role)
     ) STRICT`);
   }
@@ -64,6 +64,21 @@ export class ClaudePlanChoiceStore {
       : "waiting";
   }
 
+  running(
+    owner: string,
+    machine: string,
+    instance: string,
+    role: ClaudePlanRole,
+    revision: number,
+  ) {
+    const count = this.db
+      .prepare(
+        "SELECT running FROM claude_plan_receipts WHERE owner=? AND machine=? AND instance=? AND role=? AND revision=?",
+      )
+      .get(owner, machine, instance, role, revision)?.running;
+    return typeof count === "number" ? count : null;
+  }
+
   acknowledge(
     owner: string,
     machine: string,
@@ -71,12 +86,13 @@ export class ClaudePlanChoiceStore {
     role: ClaudePlanRole,
     revision: number,
     status: string,
+    running: number | null,
   ) {
     this.db
-      .prepare(`INSERT INTO claude_plan_receipts VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(owner,machine,instance,role) DO UPDATE SET revision=excluded.revision,status=excluded.status
+      .prepare(`INSERT INTO claude_plan_receipts VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(owner,machine,instance,role) DO UPDATE SET revision=excluded.revision,status=excluded.status,running=excluded.running
       WHERE excluded.revision >= revision`)
-      .run(owner, machine, instance, role, revision, status);
+      .run(owner, machine, instance, role, revision, status, running);
   }
 
   assignments(owner: string) {

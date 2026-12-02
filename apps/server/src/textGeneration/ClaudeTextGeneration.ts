@@ -7,6 +7,10 @@
  *
  * @module ClaudeTextGeneration
  */
+import { join } from "node:path";
+import * as Path from "effect/Path";
+import { ServerConfig } from "../config.ts";
+import { ClaudePlanChoiceStore } from "../claudePlans/choiceStore.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -14,7 +18,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 
-import { type ClaudeSettings, type ModelSelection } from "@t3tools/contracts";
+import { type ClaudePlanRole, type ClaudeSettings, type ModelSelection } from "@t3tools/contracts";
 import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@t3tools/shared/git";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 
@@ -77,7 +81,9 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
 ) {
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const fileSystem = yield* FileSystem.FileSystem;
-  const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
+  const server = yield* Effect.serviceOption(ServerConfig);
+  const path = yield* Path.Path;
+  const defaultEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
   const scopedModelCatalog = modelCatalog.pipe(
     Effect.map((catalog) => scopeClaudeModelCatalog(catalog, claudeSettings.customModels)),
   );
@@ -123,6 +129,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
    */
   const runClaudeJson = Effect.fn("runClaudeJson")(function* <S extends Schema.Top>({
     operation,
+    claudePlanRole,
     cwd,
     prompt,
     outputSchemaJson,
@@ -133,11 +140,54 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       | "generatePrContent"
       | "generateBranchName"
       | "generateThreadTitle";
+    claudePlanRole?: ClaudePlanRole | undefined;
     cwd: string;
     prompt: string;
     outputSchemaJson: S;
     modelSelection: ModelSelection;
   }): Effect.fn.Return<S["Type"], TextGenerationError, S["DecodingServices"]> {
+    let claudeEnvironment = defaultEnvironment;
+    if (claudeSettings.accounts?.length) {
+      if (!claudePlanRole || Option.isNone(server))
+        return yield* new TextGenerationError({
+          operation,
+          detail: "Cannot resolve Claude account for this thread.",
+        });
+      const owner =
+        process.env.T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID?.trim() ||
+        (yield* fileSystem
+          .readFileString(server.value.environmentIdPath)
+          .pipe(
+            Effect.mapError(
+              () => new TextGenerationError({ operation, detail: "Missing environment identity." }),
+            ),
+          )).trim();
+      const selected = yield* Effect.try({
+        try: () => {
+          const store = new ClaudePlanChoiceStore(
+            join(server.value.stateDir, "claude-plan-choices.sqlite"),
+          );
+          try {
+            return store.get(owner, modelSelection.instanceId, claudePlanRole).accountId;
+          } finally {
+            store.close();
+          }
+        },
+        catch: () =>
+          new TextGenerationError({ operation, detail: "Could not read Claude plan choice." }),
+      });
+      const account = claudeSettings.accounts.find((entry) => entry.id === selected);
+      if (selected && !account)
+        return yield* new TextGenerationError({
+          operation,
+          detail: "Selected Claude account is unavailable.",
+        });
+      if (account)
+        claudeEnvironment = yield* makeClaudeEnvironment(
+          { homePath: account.configDir },
+          environment,
+        ).pipe(Effect.provideService(Path.Path, path));
+    }
     const catalog = yield* scopedModelCatalog;
     const resolvedModelSelection = {
       ...modelSelection,
@@ -330,6 +380,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         prompt,
         outputSchemaJson: outputSchema,
         modelSelection: input.modelSelection,
+        claudePlanRole: input.claudePlanRole,
       });
 
       return {
@@ -359,6 +410,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         prompt,
         outputSchemaJson: outputSchema,
         modelSelection: input.modelSelection,
+        claudePlanRole: input.claudePlanRole,
       });
 
       return {
@@ -380,6 +432,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         prompt,
         outputSchemaJson: outputSchema,
         modelSelection: input.modelSelection,
+        claudePlanRole: input.claudePlanRole,
       });
 
       return {
@@ -402,6 +455,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         prompt,
         outputSchemaJson: outputSchema,
         modelSelection: input.modelSelection,
+        claudePlanRole: input.claudePlanRole,
       });
 
       return {

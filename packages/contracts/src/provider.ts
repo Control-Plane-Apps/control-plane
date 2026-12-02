@@ -54,6 +54,7 @@ export type ProviderSession = typeof ProviderSession.Type;
 
 export const ProviderSessionStartInput = Schema.Struct({
   claudeAccountId: Schema.optionalKey(TrimmedNonEmptyString),
+  verifyClaudeResume: Schema.optionalKey(Schema.Boolean),
   threadId: ThreadId,
   provider: Schema.optional(ProviderDriverKind),
   // See ProviderSession for the migration story.

@@ -470,6 +470,7 @@ interface ClaudeSessionContext {
 }
 
 interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
+  readonly initializationResult?: () => Promise<unknown>;
   readonly setModel: (model?: string) => Promise<void>;
   readonly setPermissionMode: (mode: PermissionMode) => Promise<void>;
   readonly setMaxThinkingTokens: (maxThinkingTokens: number | null) => Promise<void>;
@@ -2226,7 +2227,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
     const resumeCursor = {
       threadId,
-      ...(context.startInput.claudeAccountId ? { claudeAccountId: context.startInput.claudeAccountId } : {}),
+      ...(context.startInput.claudeAccountId
+        ? { claudeAccountId: context.startInput.claudeAccountId }
+        : {}),
       ...(context.resumeSessionId ? { resume: context.resumeSessionId } : {}),
       ...(context.lastAssistantUuid ? { resumeSessionAt: context.lastAssistantUuid } : {}),
       turnCount: context.turnStartMessageIds.length,
@@ -4455,12 +4458,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const account = claudeSettings.accounts?.find((entry) => entry.id === input.claudeAccountId);
       if (input.claudeAccountId && !account) {
         return yield* new ProviderAdapterValidationError({
-          provider: PROVIDER, operation: "startSession", issue: "Selected Claude account is no longer configured.",
+          provider: PROVIDER,
+          operation: "startSession",
+          issue: "Selected Claude account is no longer configured.",
         });
       }
-      const accountSettings = account ? { ...claudeSettings, homePath: account.configDir } : claudeSettings;
+      const accountSettings = account
+        ? { ...claudeSettings, homePath: account.configDir }
+        : claudeSettings;
       const accountEnvironment = account
-        ? yield* makeClaudeEnvironment(accountSettings, options?.environment).pipe(Effect.provideService(Path.Path, path))
+        ? yield* makeClaudeEnvironment(accountSettings, options?.environment).pipe(
+            Effect.provideService(Path.Path, path),
+          )
         : claudeEnvironment;
 
       const existingContext = sessions.get(input.threadId);
@@ -5112,6 +5121,24 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           }),
       });
 
+      if (input.verifyClaudeResume && existingResumeSessionId) {
+        yield* Effect.tryPromise(async () => {
+          if (!queryRuntime.initializationResult) throw new Error("Resume handshake unavailable");
+          await queryRuntime.initializationResult();
+        }).pipe(
+          Effect.timeout("30 seconds"),
+          Effect.onError(() => Effect.sync(() => queryRuntime.close())),
+          Effect.mapError(
+            () =>
+              new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "claude.account.resume",
+                detail: "Claude could not resume on the selected account.",
+              }),
+          ),
+        );
+      }
+
       const session: ProviderSession = {
         threadId,
         provider: PROVIDER,
@@ -5639,7 +5666,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   );
 
   const listSessions: ClaudeAdapterShape["listSessions"] = () =>
-    Effect.sync(() => Array.from(sessions.values(), ({ session, liveTaskIds }) => ({ ...session, ...(liveTaskIds.size ? { claudeHasBackgroundWork: true } : {}) })));
+    Effect.sync(() =>
+      Array.from(sessions.values(), ({ session, liveTaskIds }) => ({
+        ...session,
+        ...(liveTaskIds.size ? { claudeHasBackgroundWork: true } : {}),
+      })),
+    );
 
   const hasSession: ClaudeAdapterShape["hasSession"] = (threadId) =>
     Effect.sync(() => {

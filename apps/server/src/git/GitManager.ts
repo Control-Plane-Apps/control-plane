@@ -1,3 +1,4 @@
+import { claudePlanThreadRole } from "../claudePlans/threadRole.ts";
 import * as Arr from "effect/Array";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
@@ -34,6 +35,7 @@ import {
   SourceControlProviderError,
   type SourceControlProviderKind,
   type SourceControlWritingStyleSettings,
+  type ClaudePlanRole,
   type ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -95,6 +97,7 @@ export type GitBranchPullRequest = NonNullable<VcsStatusResult["pr"]> & {
 };
 
 interface SourceControlTextGenerationSettings {
+  readonly claudePlanRole?: ClaudePlanRole | undefined;
   readonly modelSelection: ModelSelection;
   readonly style: SourceControlWritingStyleSettings;
 }
@@ -1876,6 +1879,7 @@ export const make = Effect.gen(function* () {
           stagedPatch: limitContext(context.stagedPatch, 50_000),
           ...(input.includeBranch ? { includeBranch: true } : {}),
           ...(policy ? { policy } : {}),
+          claudePlanRole: input.settings.claudePlanRole,
           modelSelection: input.settings.modelSelection,
         })
         .pipe(Effect.map((result) => sanitizeCommitMessage(result)));
@@ -2067,6 +2071,7 @@ export const make = Effect.gen(function* () {
       diffPatch: limitContext(rangeContext.diffPatch, 60_000),
       ...(changeRequestTemplate ? { changeRequestTemplate } : {}),
       ...(policy ? { policy } : {}),
+      claudePlanRole: settings.claudePlanRole,
       modelSelection: settings.modelSelection,
     });
 
@@ -2695,12 +2700,17 @@ export const make = Effect.gen(function* () {
         let commitMessageForStep = input.commitMessage;
         let preResolvedCommitSuggestion: CommitAndBranchSuggestion | undefined = undefined;
 
+        const claudePlanRole = yield* claudePlanThreadRole(
+          Option.getOrUndefined(projectionQuery),
+          input.threadId,
+        );
         const textGenerationSettings = yield* projectSettingsFor(input).pipe(
           Effect.flatMap((settings) =>
             settings.sourceControlWriterModelSelection === null
               ? Effect.succeed({
                   modelSelection: settings.textGenerationModelSelection,
                   style: settings.sourceControlWritingStyle,
+                  claudePlanRole,
                 })
               : providerRegistry.getProviders.pipe(
                   Effect.map((providers) => ({
@@ -2709,6 +2719,7 @@ export const make = Effect.gen(function* () {
                       providers,
                     ),
                     style: settings.sourceControlWritingStyle,
+                    claudePlanRole,
                   })),
                 ),
           ),
