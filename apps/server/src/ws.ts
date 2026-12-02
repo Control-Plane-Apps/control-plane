@@ -1,3 +1,4 @@
+import { localClaudePlans } from "./claudePlans/localRpc.ts";
 import {
   sameUsageLimitCommandCoverage,
   withUsageLimitsCommands,
@@ -2395,6 +2396,18 @@ const makeWsRpcLayer = (
         [WS_METHODS.serverProbe]: (_input) =>
           observeRpcEffect(WS_METHODS.serverProbe, Effect.succeed({}), {
             "rpc.aggregate": "server",
+          }),
+        [WS_METHODS.serverGetClaudePlans]: (input) =>
+          Effect.gen(function* () {
+            const self = (yield* serverEnvironment.getDescriptor).environmentId;
+            return (yield* localClaudePlans(config.stateDir, self, yield* serverSettings.getSettings, input.instanceId)).state;
+          }),
+        [WS_METHODS.serverSetClaudePlan]: (input) =>
+          Effect.gen(function* () {
+            const self = (yield* serverEnvironment.getDescriptor).environmentId;
+            const result = yield* localClaudePlans(config.stateDir, self, yield* serverSettings.getSettings, input.instanceId, input);
+            if (!result.undo) return yield* Effect.die(new Error("Missing Claude plan change receipt"));
+            return { state: result.state, undo: result.undo };
           }),
         [WS_METHODS.serverGetConfig]: (_input) =>
           observeRpcEffect(

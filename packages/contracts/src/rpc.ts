@@ -1,4 +1,4 @@
-import { ClaudePlanState, SetClaudePlanInput, SetClaudePlanResult } from "./claudePlans.ts";
+import { ClaudePlanError, ClaudePlanState, SetClaudePlanInput, SetClaudePlanResult } from "./claudePlans.ts";
 import {
   AssistantNeedsYouError,
   AssistantNeedsYouResult,
@@ -525,13 +525,13 @@ const WsServerProbeRpc = Rpc.make(WS_METHODS.serverProbe, {
 const WsServerGetClaudePlansRpc = Rpc.make(WS_METHODS.serverGetClaudePlans, {
   payload: Schema.Struct({ instanceId: ProviderInstanceId }),
   success: ClaudePlanState,
-  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+  error: Schema.Union([ClaudePlanError, ServerSettingsError, EnvironmentAuthorizationError]),
 });
 
 const WsServerSetClaudePlanRpc = Rpc.make(WS_METHODS.serverSetClaudePlan, {
   payload: SetClaudePlanInput,
   success: SetClaudePlanResult,
-  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+  error: Schema.Union([ClaudePlanError, ServerSettingsError, EnvironmentAuthorizationError]),
 });
 
 const WsServerGetConfigRpc = Rpc.make(WS_METHODS.serverGetConfig, {

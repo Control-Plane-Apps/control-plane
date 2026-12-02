@@ -54,3 +54,7 @@ export const SetClaudePlanResult = Schema.Struct({
   state: ClaudePlanState,
   undo: SetClaudePlanInput,
 });
+
+export class ClaudePlanError extends Schema.TaggedError<ClaudePlanError>()("ClaudePlanError", {
+  message: Schema.String,
+}) {}
