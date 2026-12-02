@@ -5,8 +5,7 @@ import {
   type OrchestrationThread,
   type OrchestrationThreadShell,
 } from "@t3tools/contracts";
-import type { Nodes } from "mdast";
-import { fromMarkdown } from "mdast-util-from-markdown";
+import { noticeExcerpt } from "@t3tools/shared/noticeExcerpt";
 
 type NoticeEvent = "completion" | "approval" | "input" | "failed";
 type NoticeDetail = Pick<OrchestrationThread, "messages" | "activities">;
@@ -18,39 +17,8 @@ const fallback = {
   failed: "Thread failed",
 } as const;
 
-function plainText(node: Nodes): string {
-  switch (node.type) {
-    case "text":
-      return node.value.replace(/https?:\/\/[^\s]+/gi, "").replace(/~~(.+?)~~/g, "$1");
-    case "code":
-    case "inlineCode":
-      return node.value;
-    case "image":
-    case "imageReference":
-      return node.alt ?? "";
-    case "break":
-      return "\n";
-    case "definition":
-    case "footnoteDefinition":
-    case "footnoteReference":
-    case "yaml":
-    case "html":
-    case "thematicBreak":
-      return "";
-    case "listItem":
-      return node.children
-        .map(plainText)
-        .join("\n")
-        .replace(/^\[[ xX]\]\s+/, "");
-    default:
-      return node.children
-        .map(plainText)
-        .join(["root", "list", "blockquote"].includes(node.type) ? "\n" : "");
-  }
-}
-
 export function resolveThreadNoticeCopy(
-  thread: Pick<OrchestrationThreadShell, "title" | "id" | "latestTurn">,
+  thread: Pick<OrchestrationThreadShell, "title" | "id" | "latestTurn" | "noticePreview">,
   project: Pick<OrchestrationProjectShell, "title" | "assistant"> | null | undefined,
   event: NoticeEvent,
   getDetail?: () => NoticeDetail | null,
@@ -61,6 +29,10 @@ export function resolveThreadNoticeCopy(
   }
 
   const turn = thread.latestTurn;
+  const preview = thread.noticePreview;
+  if (preview && preview.turnId === turn?.turnId && preview.kind === event) {
+    return { ...noticeLines(preview.text), projectName };
+  }
   const detail = turn && event !== "failed" ? getDetail?.() : null;
   let source: string | undefined;
   if (detail && turn) {
@@ -89,16 +61,11 @@ export function resolveThreadNoticeCopy(
               .join("\n");
     }
   }
-  const lines = source
-    ? plainText(fromMarkdown(source))
-        .split("\n")
-        .map((line) => line.trim())
-        .filter(Boolean)
-    : [];
-  const first = lines[0] ?? fallback[event];
-  return {
-    title: lines.length > 1 ? first + "…" : first,
-    fullText: lines.length ? lines.join("\n") : first,
-    projectName,
-  };
+  const text = source && noticeExcerpt(source);
+  return { ...noticeLines(text || fallback[event]), projectName };
+}
+
+function noticeLines(fullText: string) {
+  const end = fullText.indexOf("\n");
+  return { title: end < 0 ? fullText : fullText.slice(0, end) + "…", fullText };
 }

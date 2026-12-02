@@ -378,6 +378,10 @@
     "./previewFailureReason": {
       "types": "./src/previewFailureReason.ts",
       "import": "./src/previewFailureReason.ts"
+    },
+    "./noticeExcerpt": {
+      "types": "./src/noticeExcerpt.ts",
+      "import": "./src/noticeExcerpt.ts"
     }
   },
   "scripts": {
@@ -390,11 +394,13 @@
     "@t3tools/contracts": "workspace:*",
     "effect": "catalog:",
     "jose": "catalog:",
+    "mdast-util-from-markdown": "^2.0.3",
     "yaml": "catalog:"
   },
   "devDependencies": {
     "@effect/platform-node": "catalog:",
     "@effect/vitest": "catalog:",
+    "@types/mdast": "^4.0.4",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"
   }

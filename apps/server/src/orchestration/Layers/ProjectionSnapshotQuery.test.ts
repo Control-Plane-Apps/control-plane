@@ -100,6 +100,54 @@ it.effect("reads project shells without loading threads or resolving excluded pr
   }).pipe(Effect.provide(layer));
 });
 
+it.effect("bounds coordinator notice payloads across 50 Projects without N+1 shell reads", () => {
+  const layer = OrchestrationProjectionSnapshotQueryLive.pipe(
+    Layer.provide(ThreadBackgroundLiveness.layer),
+    Layer.provide(ThreadPlanProgress.layer),
+    Layer.provide(
+      Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+        resolve: () => Effect.succeed(null),
+      }),
+    ),
+    Layer.provideMerge(SqlitePersistenceMemory),
+  );
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const query = yield* ProjectionSnapshotQuery;
+    const counter = makeSqlStatementCounter();
+    const snapshot = query.getShellSnapshot().pipe(Effect.withTracer(counter.tracer));
+    yield* snapshot;
+    const baselineStatements = counter.count();
+    assert.isAbove(baselineStatements, 0);
+    const now = "2026-12-02T00:00:00Z";
+    yield* sql`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM ids WHERE n < 50)
+      INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,assistant_json,created_at,updated_at)
+      SELECT 'p-'||n, 'Project '||n, '/tmp/project-'||n, '[]', json_object('coordinatorThreadId','manager-'||n), ${now}, ${now} FROM ids`;
+    yield* sql`INSERT INTO projection_threads(thread_id,project_id,title,model_selection_json,latest_turn_id,created_at,updated_at)
+      SELECT role || substr(project_id,3), project_id, title, '{"provider":"codex","model":"gpt-5-codex"}',
+             role || 'turn-' || substr(project_id,3), ${now}, ${now}
+      FROM projection_projects CROSS JOIN (SELECT 'manager-' AS role UNION ALL SELECT 'agent-')`;
+    yield* sql`INSERT INTO projection_turns(thread_id,turn_id,assistant_message_id,state,requested_at,completed_at,checkpoint_files_json)
+      SELECT thread_id,latest_turn_id,'reply-'||thread_id,'completed',${now},${now},'[]' FROM projection_threads`;
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,turn_id,role,text,is_streaming,created_at,updated_at)
+      SELECT assistant_message_id,thread_id,turn_id,'assistant','**Ready for '||thread_id||'.** '||${"The report passed review. ".repeat(400)},0,${now},${now}
+      FROM projection_turns`;
+    const populated = yield* snapshot;
+    assert.strictEqual(counter.count() - baselineStatements, baselineStatements);
+    const previews = populated.threads.flatMap((t) => (t.noticePreview ? [t.noticePreview] : []));
+    assert.strictEqual(populated.projects.length, 50);
+    assert.strictEqual(populated.threads.length, 100);
+    assert.strictEqual(previews.length, 50);
+    assert.isTrue(previews.every((p) => p.text.length <= 300 && p.text.endsWith("…")));
+    const original = JSON.stringify({
+      ...populated,
+      threads: populated.threads.map(({ noticePreview: _notice, ...thread }) => thread),
+    });
+    const serialized = JSON.stringify(populated);
+    assert.isBelow(Buffer.byteLength(serialized) - Buffer.byteLength(original), 20_000);
+  }).pipe(Effect.provide(layer));
+});
+
 const projectionSnapshotLayer = it.layer(
   OrchestrationProjectionSnapshotQueryLive.pipe(
     Layer.provide(ThreadBackgroundLiveness.layer),

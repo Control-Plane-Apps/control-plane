@@ -5,7 +5,7 @@ import {
   TurnId,
   type OrchestrationThreadActivity,
 } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { resolveThreadNoticeCopy } from "./threadNoticeCopy";
 
 const turnId = TurnId.make("turn");
@@ -80,6 +80,36 @@ describe("thread notice copy", () => {
       });
     },
   );
+
+  it.each(["completion", "approval", "input"] as const)(
+    "uses the shell's %s preview without touching the detail cache",
+    (kind) => {
+      const getDetail = vi.fn();
+      const preview = { kind, turnId, text: "Ready to review.\nAll checks passed." };
+      expect(
+        resolveThreadNoticeCopy({ ...thread, noticePreview: preview }, project, kind, getDetail),
+      ).toEqual({
+        title: "Ready to review.…",
+        fullText: preview.text,
+        projectName: "Design",
+      });
+      expect(getDetail).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects a shell preview for an older turn or different event", () => {
+    const preview = { kind: "completion" as const, turnId: TurnId.make("old"), text: "Old result" };
+    expect(
+      resolveThreadNoticeCopy({ ...thread, noticePreview: preview }, project, "completion").title,
+    ).toBe("New reply");
+    expect(
+      resolveThreadNoticeCopy(
+        { ...thread, noticePreview: { ...preview, turnId } },
+        project,
+        "input",
+      ).title,
+    ).toBe("Needs your answer");
+  });
 
   it("rejects stale turns, intermediate messages and incomplete streams", () => {
     const messages = [

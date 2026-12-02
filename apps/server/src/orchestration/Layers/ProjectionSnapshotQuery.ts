@@ -38,6 +38,7 @@ import {
   type ThreadPullRequestLink,
   withoutSchedulePrompts,
 } from "@t3tools/contracts";
+import { noticeExcerpt } from "@t3tools/shared/noticeExcerpt";
 import { legacyLinkedPullRequestOf } from "@t3tools/shared/threadPullRequests";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
@@ -48,6 +49,7 @@ import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as SqlSchema from "effect/unstable/sql/SqlSchema";
+import type { Fragment } from "effect/unstable/sql/Statement";
 
 import {
   isPersistenceError,
@@ -178,6 +180,32 @@ const ProjectionLatestTurnDbRowSchema = Schema.Struct({
   sourceProposedPlanId: Schema.NullOr(OrchestrationProposedPlanId),
   replyTo: Schema.NullOr(ThreadId),
 });
+// SQLite counts Unicode code points for substr. Fetch one extra to detect clipping.
+const NOTICE_SOURCE_LIMIT = 8192;
+const ShellLatestTurnRow = ProjectionLatestTurnDbRowSchema.mapFields(
+  Struct.assign({ noticeSource: Schema.NullOr(Schema.String) }),
+);
+
+function shellNotice(
+  turn: typeof ShellLatestTurnRow.Type | undefined,
+  thread: typeof ProjectionThreadDbRowSchema.Type,
+): Pick<OrchestrationThreadShell, "noticePreview"> {
+  if (!turn?.noticeSource || turn.turnId !== thread.latestTurnId) return {};
+  const source = turn.noticeSource;
+  // Only count code points for inputs long enough to hit the SQL prefix limit.
+  const clipped =
+    source.length > NOTICE_SOURCE_LIMIT && Array.from(source).length > NOTICE_SOURCE_LIMIT;
+  const text = noticeExcerpt(source, clipped);
+  if (!text) return {};
+  const kind =
+    thread.pendingApprovalCount > 0
+      ? "approval"
+      : thread.pendingUserInputCount > 0
+        ? "input"
+        : "completion";
+  return { noticePreview: { turnId: turn.turnId, kind, text } };
+}
+
 const ProjectionStateDbRowSchema = ProjectionState;
 const ProjectionCountsRowSchema = Schema.Struct({
   projectCount: Schema.Number,
@@ -991,15 +1019,53 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
+  // SQLite evaluates only the selected CASE arm. Ordinary threads and turns without a notice
+  // do not read assistant messages or request payloads. Both shell paths use this
+  // expression in their existing latest-turn query.
+  const noticeSourceColumn = () => sql`CASE
+      WHEN coordinator.project_id IS NULL THEN NULL
+      WHEN threads.pending_approval_count > 0 OR threads.pending_user_input_count > 0 THEN (
+        WITH ${pinnedThreadActivityIdsCte(sql`threads.thread_id`)}
+        SELECT CASE activity.kind
+          WHEN 'approval.requested' THEN CASE
+            WHEN json_type(activity.payload_json, '$.detail') = 'text'
+            THEN substr(json_extract(activity.payload_json, '$.detail'), 1, ${NOTICE_SOURCE_LIMIT + 1}) END
+          ELSE (SELECT substr(json_extract(q.value, '$.question'), 1, ${NOTICE_SOURCE_LIMIT + 1})
+                FROM json_each(activity.payload_json, '$.questions') q
+                WHERE json_type(activity.payload_json, '$.questions') = 'array' AND q.type = 'object'
+                  AND json_type(q.value, '$.question') = 'text'
+                  AND trim(json_extract(q.value, '$.question')) != ''
+                ORDER BY q.key LIMIT 1)
+        END
+        FROM pinned_activity_ids AS pinned
+        JOIN projection_thread_activities AS activity ON activity.activity_id = pinned.activity_id
+        WHERE activity.turn_id = turns.turn_id AND activity.kind = CASE
+          WHEN threads.pending_approval_count > 0 THEN 'approval.requested'
+          ELSE 'user-input.requested' END
+        ORDER BY activity.created_at DESC, activity.activity_id DESC LIMIT 1
+      )
+      WHEN turns.state = 'completed' THEN (
+        SELECT substr(m.text, 1, ${NOTICE_SOURCE_LIMIT + 1}) FROM projection_thread_messages m
+        WHERE m.message_id = turns.assistant_message_id AND m.thread_id = turns.thread_id
+          AND m.turn_id = turns.turn_id AND m.role = 'assistant' AND m.is_streaming = 0
+      )
+    END`;
+
+  // Extract the role once per Project, including when many agents share the same Project.
   const listActiveLatestTurnRows = SqlSchema.findAll({
     Request: ActiveThreadRowsRequest,
-    Result: ProjectionLatestTurnDbRowSchema,
+    Result: ShellLatestTurnRow,
     execute: (request) =>
       sql`
+        WITH coordinators AS MATERIALIZED (
+          SELECT project_id, json_extract(assistant_json, '$.coordinatorThreadId') AS thread_id
+          FROM projection_projects WHERE assistant_json IS NOT NULL AND deleted_at IS NULL
+        )
         SELECT
           turns.thread_id AS "threadId",
           turns.turn_id AS "turnId",
           turns.state,
+          ${noticeSourceColumn()} AS "noticeSource",
           turns.requested_at AS "requestedAt",
           turns.started_at AS "startedAt",
           turns.completed_at AS "completedAt",
@@ -1011,6 +1077,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         JOIN projection_turns turns
           ON turns.thread_id = threads.thread_id
           AND turns.turn_id = threads.latest_turn_id
+        LEFT JOIN coordinators coordinator
+          ON coordinator.project_id = threads.project_id AND coordinator.thread_id = threads.thread_id
         LEFT JOIN projection_thread_messages pm ON pm.message_id = turns.pending_message_id
         WHERE threads.deleted_at IS NULL
           AND threads.archived_at IS NULL
@@ -1717,14 +1785,18 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   });
 
   const getLatestTurnRowByThread = SqlSchema.findOneOption({
-    Request: ThreadIdLookupInput,
-    Result: ProjectionLatestTurnDbRowSchema,
-    execute: ({ threadId }) =>
+    Request: Schema.Struct({
+      ...ThreadIdLookupInput.fields,
+      shell: Schema.optional(Schema.Boolean),
+    }),
+    Result: ShellLatestTurnRow,
+    execute: ({ threadId, shell }) =>
       sql`
         SELECT
           turns.thread_id AS "threadId",
           turns.turn_id AS "turnId",
           turns.state,
+          ${shell ? noticeSourceColumn() : sql`NULL`} AS "noticeSource",
           turns.requested_at AS "requestedAt",
           turns.started_at AS "startedAt",
           turns.completed_at AS "completedAt",
@@ -1736,6 +1808,13 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         JOIN projection_turns turns
           ON turns.thread_id = threads.thread_id
           AND turns.turn_id = threads.latest_turn_id
+        ${
+          shell
+            ? sql`LEFT JOIN projection_projects coordinator ON coordinator.project_id = threads.project_id
+                      AND coordinator.deleted_at IS NULL
+                      AND json_extract(coordinator.assistant_json, '$.coordinatorThreadId') = threads.thread_id`
+            : sql``
+        }
         LEFT JOIN projection_thread_messages pm ON pm.message_id = turns.pending_message_id
         WHERE threads.thread_id = ${threadId}
           AND threads.deleted_at IS NULL
@@ -1908,7 +1987,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
-  const pinnedThreadActivityIdsCte = (threadId: string) => sql`
+  const pinnedThreadActivityIdsCte = (threadId: string | Fragment) => sql`
 pending_approval_requests AS (
           SELECT request_id, thread_id
           FROM projection_pending_approvals
@@ -1943,22 +2022,21 @@ pending_approval_requests AS (
               ORDER BY activity.created_at DESC, activity.activity_id DESC
             ) AS request_order
           FROM pending_user_input_thread AS pending
-          CROSS JOIN projection_thread_activities AS activity
+          -- Read the three input lifecycle kinds without scanning the entire thread timeline.
+          CROSS JOIN projection_thread_activities AS activity INDEXED BY idx_projection_thread_activities_thread_kind
           WHERE activity.thread_id = pending.thread_id
+            AND activity.kind IN ('user-input.requested', 'user-input.resolved', 'provider.user-input.respond.failed')
             AND (
-              activity.kind IN ('user-input.requested', 'user-input.resolved')
+              activity.kind != 'provider.user-input.respond.failed'
               OR (
-                activity.kind = 'provider.user-input.respond.failed'
-                AND (
-                  lower(COALESCE(json_extract(activity.payload_json, '$.detail'), ''))
-                    LIKE '%stale pending user-input request%'
-                  OR lower(COALESCE(json_extract(activity.payload_json, '$.detail'), ''))
-                    LIKE '%unknown pending user-input request%'
-                  OR lower(COALESCE(json_extract(activity.payload_json, '$.detail'), ''))
-                    LIKE '%unknown pending user input request%'
-                  OR lower(COALESCE(json_extract(activity.payload_json, '$.detail'), ''))
-                    LIKE '%unknown pending codex user input request%'
-                )
+                lower(COALESCE(json_extract(activity.payload_json, '$.detail'), ''))
+                  LIKE '%stale pending user-input request%'
+                OR lower(COALESCE(json_extract(activity.payload_json, '$.detail'), ''))
+                  LIKE '%unknown pending user-input request%'
+                OR lower(COALESCE(json_extract(activity.payload_json, '$.detail'), ''))
+                  LIKE '%unknown pending user input request%'
+                OR lower(COALESCE(json_extract(activity.payload_json, '$.detail'), ''))
+                  LIKE '%unknown pending codex user input request%'
               )
             )
             AND json_extract(activity.payload_json, '$.requestId') IS NOT NULL
@@ -2805,7 +2883,7 @@ pending_approval_requests AS (
               const repositoryIdentities =
                 yield* resolveRepositoryIdentitiesForProjects(projectRows);
               const latestTurnByThread = new Map(
-                latestTurnRows.map((row) => [row.threadId, mapLatestTurn(row)] as const),
+                latestTurnRows.map((row) => [row.threadId, row] as const),
               );
               const sessionByThread = new Map(
                 sessionRows.map((row) => [row.threadId, mapSessionRow(row)] as const),
@@ -2823,8 +2901,9 @@ pending_approval_requests AS (
                       )
                     : Result.failVoid,
                 ),
-                threads: Arr.filterMap(threadRows, (row) =>
-                  row.deletedAt === null
+                threads: Arr.filterMap(threadRows, (row) => {
+                  const turn = latestTurnByThread.get(row.threadId);
+                  return row.deletedAt === null
                     ? Result.succeed({
                         id: row.threadId,
                         projectId: row.projectId,
@@ -2840,7 +2919,8 @@ pending_approval_requests AS (
                           row.projectId,
                           repositoryIdentities.get(row.projectId),
                         ),
-                        latestTurn: latestTurnByThread.get(row.threadId) ?? null,
+                        latestTurn: turn ? mapLatestTurn(turn) : null,
+                        ...shellNotice(turn, row),
                         createdAt: row.createdAt,
                         updatedAt: row.updatedAt,
                         archivedAt: row.archivedAt,
@@ -2864,8 +2944,8 @@ pending_approval_requests AS (
                         ),
                         planProgress: threadPlanProgress.getThreadPlanProgress(row.threadId),
                       } satisfies OrchestrationThreadShell)
-                    : Result.failVoid,
-                ),
+                    : Result.failVoid;
+                }),
                 updatedAt: updatedAt ?? "1970-01-01T00:00:00.000Z",
               };
 
@@ -3309,40 +3389,52 @@ pending_approval_requests AS (
     handoff,
   ) =>
     Effect.gen(function* () {
-      const [threadRow, latestTurnRow, sessionRow, pullRequestRows] = yield* Effect.all([
-        getActiveThreadRowById({ threadId, handoff }).pipe(
-          Effect.mapError(
-            toPersistenceSqlOrDecodeError(
-              "ProjectionSnapshotQuery.getThreadShellById:getThread:query",
-              "ProjectionSnapshotQuery.getThreadShellById:getThread:decodeRow",
+      const [threadRow, latestTurnRow, sessionRow, pullRequestRows] = yield* sql
+        .withTransaction(
+          Effect.all([
+            getActiveThreadRowById({ threadId, handoff }).pipe(
+              Effect.mapError(
+                toPersistenceSqlOrDecodeError(
+                  "ProjectionSnapshotQuery.getThreadShellById:getThread:query",
+                  "ProjectionSnapshotQuery.getThreadShellById:getThread:decodeRow",
+                ),
+              ),
             ),
-          ),
-        ),
-        getLatestTurnRowByThread({ threadId }).pipe(
-          Effect.mapError(
-            toPersistenceSqlOrDecodeError(
-              "ProjectionSnapshotQuery.getThreadShellById:getLatestTurn:query",
-              "ProjectionSnapshotQuery.getThreadShellById:getLatestTurn:decodeRow",
+            getLatestTurnRowByThread({ threadId, shell: true }).pipe(
+              Effect.mapError(
+                toPersistenceSqlOrDecodeError(
+                  "ProjectionSnapshotQuery.getThreadShellById:getLatestTurn:query",
+                  "ProjectionSnapshotQuery.getThreadShellById:getLatestTurn:decodeRow",
+                ),
+              ),
             ),
-          ),
-        ),
-        getThreadSessionRowByThread({ threadId }).pipe(
-          Effect.mapError(
-            toPersistenceSqlOrDecodeError(
-              "ProjectionSnapshotQuery.getThreadShellById:getSession:query",
-              "ProjectionSnapshotQuery.getThreadShellById:getSession:decodeRow",
+            getThreadSessionRowByThread({ threadId }).pipe(
+              Effect.mapError(
+                toPersistenceSqlOrDecodeError(
+                  "ProjectionSnapshotQuery.getThreadShellById:getSession:query",
+                  "ProjectionSnapshotQuery.getThreadShellById:getSession:decodeRow",
+                ),
+              ),
             ),
-          ),
-        ),
-        listThreadPullRequestRowsByThread({ threadId }).pipe(
-          Effect.mapError(
-            toPersistenceSqlOrDecodeError(
-              "ProjectionSnapshotQuery.getThreadShellById:listPullRequests:query",
-              "ProjectionSnapshotQuery.getThreadShellById:listPullRequests:decodeRows",
+            listThreadPullRequestRowsByThread({ threadId }).pipe(
+              Effect.mapError(
+                toPersistenceSqlOrDecodeError(
+                  "ProjectionSnapshotQuery.getThreadShellById:listPullRequests:query",
+                  "ProjectionSnapshotQuery.getThreadShellById:listPullRequests:decodeRows",
+                ),
+              ),
             ),
+          ]),
+        )
+        .pipe(
+          Effect.mapError((error) =>
+            isPersistenceError(error)
+              ? error
+              : toPersistenceSqlError("ProjectionSnapshotQuery.getThreadShellById:transaction")(
+                  error,
+                ),
           ),
-        ),
-      ]);
+        );
 
       if (Option.isNone(threadRow)) {
         return Option.none<OrchestrationThreadShell>();
@@ -3367,6 +3459,7 @@ pending_approval_requests AS (
         ),
         branchPullRequest: threadRow.value.branchPullRequest,
         latestTurn: Option.isSome(latestTurnRow) ? mapLatestTurn(latestTurnRow.value) : null,
+        ...shellNotice(Option.getOrUndefined(latestTurnRow), threadRow.value),
         createdAt: threadRow.value.createdAt,
         updatedAt: threadRow.value.updatedAt,
         archivedAt: threadRow.value.archivedAt,

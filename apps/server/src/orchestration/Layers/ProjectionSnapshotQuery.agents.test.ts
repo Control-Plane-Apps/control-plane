@@ -1,5 +1,6 @@
 import {
   CommandId,
+  EventId,
   MessageId,
   ProjectId,
   ProviderInstanceId,
@@ -52,14 +53,14 @@ const REQUEST = MessageId.make("message-agents-request");
 let commandCount = 0;
 const nextCommandId = (label: string) => CommandId.make(`cmd-agents-${label}-${++commandCount}`);
 
-const createThread = (threadId: ThreadId, title: string) =>
+const createThread = (threadId: ThreadId, title: string, projectId = PROJECT) =>
   Effect.gen(function* () {
     const engine = yield* OrchestrationEngineService;
     yield* engine.dispatch({
       type: "thread.create",
       commandId: nextCommandId("create"),
       threadId,
-      projectId: PROJECT,
+      projectId,
       title,
       modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
       runtimeMode: "full-access",
@@ -109,6 +110,24 @@ const runTurn = (input: {
       commandId: nextCommandId("running"),
       threadId: input.threadId,
       session: session("running", input.turnId),
+      createdAt,
+    });
+    const finalMessageId = MessageId.make(`final-${input.turnId}`);
+    yield* engine.dispatch({
+      type: "thread.message.assistant.delta",
+      commandId: nextCommandId("delta"),
+      threadId: input.threadId,
+      turnId: input.turnId,
+      messageId: finalMessageId,
+      delta: "## Summary\n\n**The report is ready.**",
+      createdAt,
+    });
+    yield* engine.dispatch({
+      type: "thread.message.assistant.complete",
+      commandId: nextCommandId("final"),
+      threadId: input.threadId,
+      turnId: input.turnId,
+      messageId: finalMessageId,
       createdAt,
     });
     yield* engine.dispatch({
@@ -165,10 +184,24 @@ engineLayer("ProjectionSnapshotQuery agent requests", (it) => {
       assert.strictEqual(agentShell.latestTurn?.state, "completed");
       assert.strictEqual(agentShell.latestTurn?.replyTo, COORDINATOR);
       const coordinatorShell = Option.getOrThrow(yield* snapshots.getThreadShellById(COORDINATOR));
+      assert.notProperty(agentShell, "noticePreview");
+      assert.deepEqual(coordinatorShell.noticePreview, {
+        turnId: TurnId.make("turn-agents-user"),
+        kind: "completion",
+        text: "The report is ready.",
+      });
       assert.isNotNull(coordinatorShell.latestTurn);
       assert.notProperty(coordinatorShell.latestTurn, "replyTo");
 
       const shell = yield* snapshots.getShellSnapshot();
+      assert.deepEqual(
+        shell.threads.find((thread) => thread.id === COORDINATOR)?.noticePreview,
+        coordinatorShell.noticePreview,
+      );
+      assert.notProperty(
+        shell.threads.find((thread) => thread.id === AGENT),
+        "noticePreview",
+      );
       const latestTurnOf = (threadId: ThreadId) =>
         shell.threads.find((thread) => thread.id === threadId)?.latestTurn;
       assert.strictEqual(latestTurnOf(AGENT)?.replyTo, COORDINATOR);
@@ -193,6 +226,91 @@ engineLayer("ProjectionSnapshotQuery agent requests", (it) => {
       const archived = yield* snapshots.getArchivedShellSnapshot();
       const archivedAgent = archived.threads.find((thread) => thread.id === AGENT);
       assert.strictEqual(archivedAgent?.latestTurn?.replyTo, COORDINATOR);
+    }),
+  );
+
+  it.effect("projects only open requests from the notice turn, with approval taking priority", () =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const snapshots = yield* ProjectionSnapshotQuery;
+      const projectId = ProjectId.make("question-project");
+      const threadId = ThreadId.make("question-coordinator");
+      const turnId = TurnId.make("question-turn");
+      yield* engine.dispatch({
+        type: "project.create",
+        commandId: nextCommandId("project"),
+        projectId,
+        title: "Project",
+        workspaceRoot: "/tmp/project-questions",
+        createdAt,
+      });
+      yield* createThread(threadId, "Renamed coordinator", projectId);
+      yield* engine.dispatch({
+        type: "project.meta.update",
+        commandId: nextCommandId("coordinator"),
+        projectId,
+        assistant: { coordinatorThreadId: threadId },
+      });
+      yield* runTurn({ threadId, messageId: MessageId.make("question-start"), turnId });
+
+      let sequence = 0;
+      const activity = (kind: string, payload: object, requestTurn: TurnId | null) => {
+        const time = new Date(Date.parse(createdAt) + ++sequence * 1000).toISOString();
+        return engine.dispatch({
+          type: "thread.activity.append",
+          commandId: nextCommandId(kind),
+          threadId,
+          activity: {
+            id: EventId.make(`activity-${sequence}`),
+            tone: "info",
+            kind,
+            summary: kind,
+            payload,
+            turnId: requestTurn,
+            createdAt: time,
+          },
+          createdAt: time,
+        });
+      };
+      const notice = () =>
+        Effect.gen(function* () {
+          const thread = Option.getOrThrow(yield* snapshots.getThreadShellById(threadId));
+          const bulk = (yield* snapshots.getShellSnapshot()).threads.find((t) => t.id === threadId);
+          assert.deepEqual(thread.noticePreview, bulk?.noticePreview);
+          return thread.noticePreview;
+        });
+      const ask = (question: string, requestId: string, turn: TurnId) =>
+        activity(
+          "user-input.requested",
+          { requestId, questions: [{ question, header: "Design", id: "1", options: [] }] },
+          turn,
+        );
+      yield* ask("Older question?", "q-old", TurnId.make("prior-turn"));
+      assert.isUndefined(yield* notice());
+      yield* ask("**Ship on Friday?**", "q-current", turnId);
+      assert.deepEqual(yield* notice(), { turnId, kind: "input", text: "Ship on Friday?" });
+      yield* activity(
+        "approval.requested",
+        { requestId: "approval", requestKind: "command", detail: "Run `pnpm test`" },
+        turnId,
+      );
+      assert.deepEqual(yield* notice(), { turnId, kind: "approval", text: "Run pnpm test" });
+      yield* activity("approval.resolved", { requestId: "approval", decision: "accept" }, null);
+      assert.deepEqual(yield* notice(), { turnId, kind: "input", text: "Ship on Friday?" });
+      yield* activity("user-input.resolved", { requestId: "q-current" }, null);
+      assert.isUndefined(yield* notice());
+      yield* activity(
+        "user-input.requested",
+        { requestId: "malformed", questions: ["bad", { question: 3 }] },
+        turnId,
+      );
+      assert.isUndefined(yield* notice());
+      yield* activity(
+        "approval.requested",
+        { requestId: "bad-approval", detail: { summary: "unexpected object" } },
+        turnId,
+      );
+      assert.isUndefined(yield* notice());
     }),
   );
 });
