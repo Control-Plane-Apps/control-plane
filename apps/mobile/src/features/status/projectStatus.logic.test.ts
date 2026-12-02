@@ -1,9 +1,16 @@
-import { parseStatusReply, type ProjectStatus } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ThreadId,
+  type StatusRemoteAgent,
+  parseStatusReply,
+  type ProjectStatus,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   applyStatusReplyTag,
   describeDecisionDeadline,
+  describeRemoteAgent,
   formatStatusAge,
   groupProjectStatuses,
   HOLD_BUTTON_LABEL,
@@ -228,5 +235,55 @@ describe("stalled rows", () => {
     };
     expect(statusStallFor(stale, new Map(), NOW, 15)?.reason).toBe("No update for 45m");
     expect(statusStallFor(stale, new Map(), NOW, 0)).toBeNull();
+  });
+});
+
+describe("remote linked agent labels", () => {
+  const agent: StatusRemoteAgent = {
+    title: "Field report",
+    threadId: ThreadId.make("worker"),
+    machineId: EnvironmentId.make("pc"),
+    machineLabel: "NickPC",
+    state: "open",
+    phase: "running",
+    createdAt: "2026-12-02T12:00:00.000Z",
+    lastActivityAt: null,
+    endedAt: null,
+  };
+
+  it("shows the same compact working label with and without a route", () => {
+    const open = describeRemoteAgent(agent, "connected", true);
+    expect(open).toEqual({
+      label: "Field report · NickPC",
+      tone: "working",
+      description: "Field report · running · NickPC",
+      canOpen: true,
+    });
+    const unpaired = describeRemoteAgent(agent, undefined, false);
+    expect(unpaired).toEqual({
+      ...open,
+      canOpen: false,
+      description:
+        "Field report · running · NickPC. Add NickPC under Settings, Connections to open this thread",
+    });
+    expect(describeRemoteAgent(agent, "disconnected", true).description).toContain(
+      "Reconnect to NickPC",
+    );
+    expect(describeRemoteAgent(agent, "connected", false).canOpen).toBe(false);
+  });
+
+  it("spells out attention states and keeps a settled agent quiet", () => {
+    for (const phase of ["waiting_for_approval", "waiting_for_input", "failed"] as const) {
+      expect(describeRemoteAgent({ ...agent, phase }, "connected", true)).toMatchObject({
+        label: `Field report · ${phase.replaceAll("_", " ")} · NickPC`,
+        tone: "attention",
+      });
+    }
+    expect(
+      describeRemoteAgent({ ...agent, unreachableSince: agent.createdAt }, undefined, false),
+    ).toMatchObject({ label: "Field report · machine unreachable · NickPC", tone: "attention" });
+    expect(
+      describeRemoteAgent({ ...agent, state: "settled", phase: "stale" }, undefined, false),
+    ).toMatchObject({ label: "Field report · NickPC", tone: "idle" });
   });
 });

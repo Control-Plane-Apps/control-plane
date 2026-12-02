@@ -229,15 +229,15 @@ function RemoteBoard({
                       onChanged={refresh}
                     />
                   ) : null}
-                  {status.remoteAgents?.map((agent) => (
-                    <div className="text-xs text-muted-foreground" key={agent.threadId}>
-                      <RemoteAgentLink agent={agent} />
-                    </div>
-                  ))}
-                  {status.detail ? (
+                  {status.detail || status.remoteAgents?.length ? (
                     <details className="text-xs text-muted-foreground">
                       <summary>Details</summary>
                       {status.detail}
+                      {status.remoteAgents?.map((agent) => (
+                        <div key={agent.threadId}>
+                          <RemoteAgentLink agent={agent} />
+                        </div>
+                      ))}
                     </details>
                   ) : null}
                 </li>

@@ -6,7 +6,6 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   isAutoAcceptArmed,
-  statusRemoteAgentLabel,
   type StatusRemoteAgent,
   statusKindOf,
   type EnvironmentId,
@@ -29,6 +28,8 @@ import {
   canToggleAutoAccept,
   describeDecisionDeadline,
   describeLiveAgent,
+  describeRemoteAgent,
+  type LiveAgentTone,
   formatDeadlineShort,
   formatStatusAge,
   isStatusStale,
@@ -42,23 +43,55 @@ interface DetailSource {
   readonly agentTitles?: Readonly<Record<string, string>> | undefined;
 }
 
-export function RemoteAgentLink({ agent }: { agent: StatusRemoteAgent }) {
+function AgentLabel({
+  label,
+  tone,
+  description,
+  onOpen,
+}: {
+  label: string;
+  tone: LiveAgentTone;
+  description: string;
+  onOpen?: (() => void) | undefined;
+}) {
+  const palette = useTaskPalette();
+  const color =
+    tone === "working" ? palette.working : tone === "attention" ? palette.needsYou : palette.queued;
+  const content = (
+    <>
+      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: color }} />
+      <Text className="shrink text-[14px]" style={{ color }} numberOfLines={1}>
+        {label}
+      </Text>
+    </>
+  );
+  const classes = "min-h-8 flex-row items-center gap-1.5";
+  return onOpen ? (
+    <Pressable
+      accessibilityRole="link"
+      accessibilityLabel={`Open ${description}`}
+      className={classes}
+      onPress={onOpen}
+    >
+      {content}
+    </Pressable>
+  ) : (
+    <View accessible accessibilityRole="text" accessibilityLabel={description} className={classes}>
+      {content}
+    </View>
+  );
+}
+
+function RemoteAgentLink({ agent }: { agent: StatusRemoteAgent }) {
   const shell = useThreadShell(scopeThreadRef(agent.machineId, agent.threadId));
   const { presentation } = useEnvironmentPresentation(agent.machineId);
   const openThread = useOpenThread();
-  const label = statusRemoteAgentLabel(agent);
-  if (!shell || presentation?.connection.phase !== "connected") {
-    return <Text className="text-[14px] text-foreground-muted">{label} · thread unavailable</Text>;
-  }
+  const { canOpen, ...label } = describeRemoteAgent(agent, presentation?.connection.phase, !!shell);
   return (
-    <Pressable
-      accessibilityRole="link"
-      accessibilityLabel={`Open ${label}`}
-      className="min-h-8 justify-center"
-      onPress={() => openThread(agent.machineId, agent.threadId)}
-    >
-      <Text className="text-[14px] text-foreground">{label}</Text>
-    </Pressable>
+    <AgentLabel
+      {...label}
+      onOpen={canOpen ? () => openThread(agent.machineId, agent.threadId) : undefined}
+    />
   );
 }
 
@@ -74,27 +107,8 @@ function LinkedAgent({
   const thread = useThreadShell(scopeThreadRef(environmentId, threadId));
   const title = thread?.title.trim();
   const agent = title && title !== threadId ? describeLiveAgent(thread) : null;
-  const palette = useTaskPalette();
   if (agent === null) return null;
-  const color =
-    agent.tone === "working"
-      ? palette.working
-      : agent.tone === "attention"
-        ? palette.needsYou
-        : palette.queued;
-  return (
-    <Pressable
-      accessibilityRole="link"
-      accessibilityLabel={`Open ${agent.label}`}
-      onPress={() => onOpenThread(threadId)}
-      className="min-h-8 flex-row items-center gap-1.5"
-    >
-      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: color }} />
-      <Text className="text-[14px]" style={{ color }} numberOfLines={1}>
-        {agent.label}
-      </Text>
-    </Pressable>
-  );
+  return <AgentLabel {...agent} description={agent.label} onOpen={() => onOpenThread(threadId)} />;
 }
 
 export function StatusRowDetails({

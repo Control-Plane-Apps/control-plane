@@ -12,7 +12,6 @@ import {
   groupProjectStatuses,
   STATUS_GROUP_LABEL,
 } from "../status/projectStatus.logic";
-import { RemoteAgentLink } from "../status/StatusRowDetails";
 import { YourMoveActions } from "../status/YourMoveActions";
 import { UndoBanner, useUndoNotice } from "../tasks/taskUi";
 import { useMobileTaskStore, useTaskToday } from "../tasks/useMobileTasks";
@@ -186,9 +185,6 @@ export function LinkedBoard({
                     ? `${status.waitingOn ?? status.summary} · ${formatElapsed(statusKindSince(status), now)}`
                     : status.summary}
                 </Text>
-                {status.remoteAgents?.map((agent) => (
-                  <RemoteAgentLink key={agent.threadId} agent={agent} />
-                ))}
               </View>
             ))}
           </View>

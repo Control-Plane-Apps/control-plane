@@ -9,7 +9,6 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   isAutoAcceptArmed,
-  statusRemoteAgentLabel,
   type StatusRemoteAgent,
   statusKindOf,
   type EnvironmentId,
@@ -26,6 +25,7 @@ import { toastManager } from "../ui/toast";
 import {
   canToggleAutoAccept,
   decisionKey,
+  describeRemoteAgent,
   describeDecisionDeadline,
   formatDeadlineShort,
   formatStatusAge,
@@ -76,25 +76,80 @@ export function useStatusAutomation(environmentId: EnvironmentId, projectId: Pro
   });
 }
 
+function AgentLabel({
+  label,
+  tone,
+  description,
+  onOpen,
+}: {
+  label: string;
+  tone: LiveAgentTone;
+  description?: string;
+  onOpen?: (() => void) | undefined;
+}) {
+  const classes = cn(
+    "inline-flex min-w-0 items-center gap-1.5",
+    tone === "working"
+      ? "text-info-foreground"
+      : tone === "attention"
+        ? "text-warning-foreground"
+        : "text-muted-foreground",
+  );
+  const content = (
+    <>
+      <span
+        aria-hidden
+        className={cn(
+          "size-1.5 shrink-0 rounded-full",
+          tone === "working"
+            ? "bg-info"
+            : tone === "attention"
+              ? "bg-warning"
+              : "bg-muted-foreground/40",
+        )}
+      />
+      <span className="truncate">{label}</span>
+    </>
+  );
+  return onOpen ? (
+    <button
+      type="button"
+      title={description}
+      aria-label={description}
+      className={cn(
+        classes,
+        "cursor-pointer underline-offset-2 hover:underline focus-visible:underline focus-visible:outline-none",
+      )}
+      onClick={onOpen}
+    >
+      {content}
+    </button>
+  ) : (
+    <span title={description} className={classes}>
+      {content}
+    </span>
+  );
+}
+
 export function RemoteAgentLink({ agent }: { agent: StatusRemoteAgent }) {
   const ref = scopeThreadRef(agent.machineId, agent.threadId);
   const shell = useThreadShell(ref);
   const machine = useEnvironment(agent.machineId);
   const navigate = useNavigate();
-  const label = statusRemoteAgentLabel(agent);
-  if (!shell || machine?.connection.phase !== "connected") {
-    return <span>{label} · thread unavailable</span>;
-  }
+  const { canOpen, ...label } = describeRemoteAgent(agent, machine?.connection.phase, !!shell);
   return (
-    <button
-      type="button"
-      className="text-left underline-offset-2 hover:underline focus-visible:underline"
-      onClick={() =>
-        void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) })
+    <AgentLabel
+      {...label}
+      onOpen={
+        canOpen
+          ? () =>
+              void navigate({
+                to: "/$environmentId/$threadId",
+                params: buildThreadRouteParams(ref),
+              })
+          : undefined
       }
-    >
-      {label}
-    </button>
+    />
   );
 }
 
@@ -149,31 +204,11 @@ export function StatusRowDetails({
           )
           .map((agent) => (
             <span key={agent.threadId} className="inline-flex min-w-0 items-center gap-1.5">
-              <button
-                type="button"
-                className={cn(
-                  "inline-flex min-w-0 cursor-pointer items-center gap-1.5 underline-offset-2 hover:underline focus-visible:underline focus-visible:outline-none",
-                  agent.tone === "working"
-                    ? "text-info-foreground"
-                    : agent.tone === "attention"
-                      ? "text-warning-foreground"
-                      : "text-muted-foreground",
-                )}
-                onClick={() => onOpenThread?.(agent.threadId)}
-              >
-                <span
-                  aria-hidden
-                  className={cn(
-                    "size-1.5 shrink-0 rounded-full",
-                    agent.tone === "working"
-                      ? "bg-info"
-                      : agent.tone === "attention"
-                        ? "bg-warning"
-                        : "bg-muted-foreground/40",
-                  )}
-                />
-                <span className="truncate">{agent.label}</span>
-              </button>
+              <AgentLabel
+                label={agent.label}
+                tone={agent.tone}
+                onOpen={() => onOpenThread?.(agent.threadId)}
+              />
               <span aria-hidden>·</span>
             </span>
           ))}

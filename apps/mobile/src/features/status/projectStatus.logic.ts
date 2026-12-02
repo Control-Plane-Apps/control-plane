@@ -9,6 +9,8 @@ import {
   statusReplyText,
   statusStallOf,
   remoteStatusAgentShell,
+  statusRemoteAgentLabel,
+  type StatusRemoteAgent,
   visibleProjectStatuses,
   type StatusAgentShell,
   type StatusStall,
@@ -203,6 +205,41 @@ export function canToggleAutoAccept(
 }
 
 export type LiveAgentTone = "working" | "attention" | "idle";
+
+export function describeRemoteAgent(
+  agent: StatusRemoteAgent,
+  connectionPhase: string | undefined,
+  hasShell: boolean,
+) {
+  const fullLabel = statusRemoteAgentLabel(agent);
+  const active = agent.state === "open" || agent.state === "pending";
+  const unreachable = active && (agent.unreachableSince != null || agent.phase === "stale");
+  const needsAttention =
+    unreachable ||
+    agent.state === "lost" ||
+    (agent.state === "open" &&
+      (agent.phase === "failed" ||
+        agent.phase === "waiting_for_input" ||
+        agent.phase === "waiting_for_approval"));
+  const working =
+    agent.state === "pending" ||
+    (active && (agent.phase === "starting" || agent.phase === "running"));
+  const tone: LiveAgentTone = needsAttention ? "attention" : working ? "working" : "idle";
+  const disabledReason =
+    connectionPhase === undefined
+      ? `Add ${agent.machineLabel} under Settings, Connections to open this thread`
+      : connectionPhase !== "connected"
+        ? `Reconnect to ${agent.machineLabel} to open this thread`
+        : !hasShell
+          ? `Thread unavailable on ${agent.machineLabel}`
+          : null;
+  return {
+    label: needsAttention ? fullLabel : `${agent.title} · ${agent.machineLabel}`,
+    tone,
+    canOpen: disabledReason === null,
+    description: disabledReason ? `${fullLabel}. ${disabledReason}` : fullLabel,
+  };
+}
 
 type LiveAgentShell = Pick<
   OrchestrationThreadShell,
