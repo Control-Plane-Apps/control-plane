@@ -298,7 +298,25 @@ describe("ReachHost", () => {
   it.effect("lists its Projects for the overview, never a global Assistant", () =>
     run(
       Effect.gen(function* () {
+        yield* dispatch({
+          type: "project.status.set",
+          commandId: cid(),
+          projectId: ACME,
+          actorThreadId: ACME_COORD,
+          createdAt: AT,
+          change: {
+            kind: "upsert",
+            id: "rollout",
+            title: "Rollout",
+            summary: "Review invites",
+            state: "working",
+            agents: [ACME_COORD],
+          },
+        });
         const result = yield* call("overview", {}, OverviewResult);
+        expect(result.ok && result.value.projects[0]?.agentTitles).toEqual({
+          [ACME_COORD]: "Acme",
+        });
         expect(result.ok && result.value.projects.map((project) => project.title)).toEqual([
           "Acme",
         ]);

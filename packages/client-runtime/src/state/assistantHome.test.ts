@@ -68,7 +68,13 @@ it("selects only open Decide rows across legacy and typed Project boards", () =>
   });
   const row = question("typed", AT);
   const decisions = selectAssistantDecisions([
-    board("mini", [question("legacy", AT), { ...row, decision: undefined }]),
+    {
+      ...board("mini", [
+        { ...question("legacy", AT), agents: [ThreadId.make("reviewer")] },
+        { ...row, decision: undefined },
+      ]),
+      agentTitles: { reviewer: "Review inspector invitations" },
+    },
     board("macbook", [
       { ...row, kind: "decide" },
       ...(["your-move", "waiting", "in-progress", "queued"] as const).map((kind) => ({
@@ -80,6 +86,9 @@ it("selects only open Decide rows across legacy and typed Project boards", () =>
     ]),
   ]);
   expect(decisions.map((item) => item.status.id).sort()).toEqual(["legacy", "typed"]);
+  expect(decisions.find((item) => item.status.id === "legacy")?.agentTitles).toEqual({
+    reviewer: "Review inspector invitations",
+  });
 });
 
 describe("collectNeedsYou", () => {

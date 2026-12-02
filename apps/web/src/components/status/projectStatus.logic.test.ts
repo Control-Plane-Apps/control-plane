@@ -224,6 +224,7 @@ describe("decision deadlines", () => {
 
 type Shell = Parameters<typeof describeLiveAgent>[0];
 const shell = (overrides: Partial<NonNullable<Shell>> = {}): NonNullable<Shell> => ({
+  id: ThreadId.make("pdf-agent-id"),
   title: "PDF agent",
   archivedAt: null,
   settledAt: null,
@@ -248,6 +249,8 @@ const runningTurn = (startedAt: string) =>
 describe("describeLiveAgent", () => {
   it("reports only what the thread is really doing", () => {
     expect(describeLiveAgent(null, NOW)).toBeNull();
+    expect(describeLiveAgent(shell({ title: "  " }), NOW)).toBeNull();
+    expect(describeLiveAgent(shell({ title: "pdf-agent-id" }), NOW)).toBeNull();
     expect(describeLiveAgent(shell({ archivedAt: at(-HOUR) }), NOW)).toBeNull();
     expect(
       describeLiveAgent(

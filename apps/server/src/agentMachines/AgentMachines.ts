@@ -144,6 +144,8 @@ export interface AgentMachinesShape {
     machineId: string,
     options?: { readonly fresh?: boolean },
   ) => Effect.Effect<OrchestrationShellSnapshot, PeerError>;
+  /** Peek only. Reading a title must never trigger a fetch from a peer. */
+  readonly cachedShell?: (machineId: string) => OrchestrationShellSnapshot | undefined;
   readonly thread: (
     machineId: string,
     threadId: string,
@@ -1697,6 +1699,7 @@ const make = Effect.gen(function* () {
         detail: "The linked machine refused the token.",
       }).pipe(Effect.asVoid),
     homeLabel: environment.getDescriptor.pipe(Effect.map((descriptor) => descriptor.label)),
+    cachedShell: (id) => shells.get(id)?.snapshot,
     statusActionsFor: (id) => identities.get(id)?.statusActions,
     statusQuestionsFor: (id) => identities.get(id)?.statusQuestions,
     linked: settingsService.getSettings.pipe(

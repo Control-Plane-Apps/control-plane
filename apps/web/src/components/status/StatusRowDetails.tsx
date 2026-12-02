@@ -75,7 +75,7 @@ export function StatusRowDetails({
   now,
   summary,
   liveAgents,
-  unavailableAgents,
+  agentTitles,
   onOpenThread,
   automation,
   className,
@@ -86,7 +86,7 @@ export function StatusRowDetails({
   now: number;
   summary?: string;
   liveAgents?: readonly { threadId: ThreadId; label: string; tone: LiveAgentTone }[];
-  unavailableAgents?: readonly ThreadId[];
+  agentTitles?: Readonly<Record<string, string>> | undefined;
   onOpenThread?: (threadId: ThreadId) => void;
   automation?: { pending: boolean; setEnabled: (enabled: boolean) => void };
   className?: string;
@@ -139,11 +139,16 @@ export function StatusRowDetails({
             <span aria-hidden>·</span>
           </span>
         ))}
-        {unavailableAgents?.map((threadId) => (
-          <span key={threadId} className="break-all text-muted-foreground">
-            Agent {threadId} · live state unavailable
-          </span>
-        ))}
+        {agentTitles &&
+          status.agents?.map((threadId) => {
+            const candidate = agentTitles[threadId];
+            const title = typeof candidate === "string" ? candidate.trim() : "";
+            return title && title !== threadId ? (
+              <span key={threadId} className="text-muted-foreground">
+                {title} <span aria-hidden>·</span>
+              </span>
+            ) : null;
+          })}
         <span>updated {formatStatusAge(status.updatedAt, now)}</span>
         {deadline != null ? (
           <>
@@ -162,18 +167,17 @@ export function StatusRowDetails({
           </>
         ) : null}
       </p>
-      {decision?.deadline !== undefined && canToggleAutoAccept(decision, now) ? (
+      {automation && decision?.deadline !== undefined && canToggleAutoAccept(decision, now) ? (
         <label className="flex cursor-pointer items-center gap-2 text-xs">
           <Switch
             size="sm"
             checked={isAutoAcceptArmed(decision)}
-            disabled={!automation || automation.pending}
-            onCheckedChange={(checked) => automation?.setEnabled(checked)}
+            disabled={automation.pending}
+            onCheckedChange={automation.setEnabled}
           />
           <span>
             Go with the recommendation if I don't reply by{" "}
             {formatDeadlineShort(decision.deadline, now)}
-            {!automation && " (connect directly to change)"}
           </span>
         </label>
       ) : null}

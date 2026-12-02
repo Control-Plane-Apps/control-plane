@@ -213,6 +213,7 @@ export type LiveAgentTone = "working" | "attention" | "idle";
 
 type LiveAgentShell = Pick<
   OrchestrationThreadShell,
+  | "id"
   | "title"
   | "archivedAt"
   | "settledAt"
@@ -232,6 +233,8 @@ export function describeLiveAgent(
   nowMs: number,
 ): { readonly label: string; readonly tone: LiveAgentTone } | null {
   if (shell === null || shell.archivedAt !== null) return null;
+  const title = shell.title.trim();
+  if (!title || title === shell.id) return null;
   const status = resolveSidebarThreadStatus(shell);
   switch (status) {
     case "working": {

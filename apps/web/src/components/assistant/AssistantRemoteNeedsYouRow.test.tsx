@@ -1,4 +1,4 @@
-import type { AssistantNeedsYouEntry } from "@t3tools/contracts";
+import { ThreadId, type AssistantNeedsYouEntry } from "@t3tools/contracts";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
@@ -155,5 +155,55 @@ it("expands the linked board payload, preserves expansion on refresh and keeps r
   );
   expect(open).toHaveBeenCalledOnce();
   expect(disclosure().props["aria-expanded"]).toBe(true);
+  await act(async () => renderer.unmount());
+});
+
+it("uses linked agent titles when provided and describes automation without an unavailable switch", async () => {
+  const linked = ThreadId.make("0b04ef52-7008-4c79-a7d0-8dd1581d4d27");
+  const missing = ThreadId.make("06ed80d5-91c6-4df1-83d9-1a18f6e09407");
+  const decision = item.status.decision;
+  const row = (optedIn: boolean, agentTitles?: Record<string, string>) => (
+    <AssistantRemoteNeedsYouRow
+      first
+      now={now}
+      onReply={() => {}}
+      item={{
+        ...item,
+        ...(agentTitles && { agentTitles }),
+        status: {
+          ...item.status,
+          agents: [linked, missing],
+          decision: {
+            ...decision,
+            deadline: "2026-11-27T12:00:00.000Z",
+            ...(optedIn && {
+              autoAccept: { openedAt: decision.openedAt, enabledAt: decision.openedAt },
+            }),
+          },
+        },
+      }}
+    />
+  );
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(row(false));
+  });
+  const trigger = renderer.root
+    .findAllByType("button")
+    .find((button) => button.props["aria-expanded"] === false)!;
+  expect(trigger.props.className).not.toContain("hover:bg-");
+  expect(trigger.props.className).toContain("focus-visible:ring");
+  await act(async () => trigger.props.onClick());
+  const markup = () => JSON.stringify(renderer.toJSON());
+  expect(markup()).not.toContain(linked);
+  expect(markup()).not.toContain(missing);
+  expect(markup()).toContain("reminds you");
+  expect(renderer.root.findAllByProps({ role: "switch" })).toHaveLength(0);
+  await act(async () => renderer.update(row(true, { [linked]: "Compare report layouts" })));
+  expect(markup()).toContain("Compare report layouts");
+  expect(markup()).not.toContain(missing);
+  expect(markup()).not.toContain(linked);
+  expect(markup()).toContain("goes ahead");
+  expect(renderer.root.findAllByProps({ role: "switch" })).toHaveLength(0);
   await act(async () => renderer.unmount());
 });

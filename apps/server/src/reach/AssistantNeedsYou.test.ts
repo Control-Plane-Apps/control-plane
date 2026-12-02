@@ -18,6 +18,7 @@ import * as Fiber from "effect/Fiber";
 import { TestClock } from "effect/testing";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import { makePeerThread, peerProject } from "../agentMachines/testFixtures.ts";
 import { ServerConfig } from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEngine.ts";
@@ -56,6 +57,7 @@ const QUESTION: ProjectStatus = {
 let reachIds: string[] | null = null;
 let oldPeer = false;
 let peerSnapshotSequence = 10;
+let peerAgentTitles: Record<string, string> | undefined;
 let peerProjectId: string = ACME;
 let peerProjectCount = 1;
 let returned: ProjectStatus[] = [QUESTION];
@@ -73,6 +75,7 @@ const peer = {
           title: "Remote Acme",
           coordinatorThreadId: "remote-coord",
           coordinatorPhase: "idle",
+          ...(peerAgentTitles === undefined ? {} : { agentTitles: peerAgentTitles }),
           ...(!oldPeer ? { statuses: returned, mark: "trio" } : {}),
           needsYou: returned
             .filter((status) => status.decision)
@@ -179,6 +182,7 @@ const run = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     reachIds = null;
     oldPeer = false;
     peerSnapshotSequence = 10;
+    peerAgentTitles = undefined;
     peer.online = true;
     peer.id = "env-mini";
     peerProjectId = ACME;
@@ -254,11 +258,63 @@ describe("AssistantNeedsYou", () => {
           const result = yield* service.read;
           const board = result.boards?.find((board) => board.environmentId === peer.id);
           expect(board?.statuses).toEqual([decision]);
+          expect(board?.agentTitles).toBeUndefined();
           expect(scripted.calls.some((call) => call.op === "status.list")).toBe(legacy);
         }),
       ),
     );
   }
+  it.effect(
+    "uses owner titles when supplied and scoped cached titles on older owners without extra reads",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const reviewer = ThreadId.make("reviewer");
+          const outside = ThreadId.make("outside");
+          returned = [{ ...QUESTION, agents: [reviewer, outside] }];
+          const cached = {
+            updatedAt: AT,
+            snapshotSequence: 5,
+            projects: [
+              {
+                ...peerProject,
+                id: ACME,
+                assistant: { coordinatorThreadId: ThreadId.make("remote-coord") },
+              },
+            ],
+            threads: [
+              makePeerThread(reviewer, { projectId: ACME, title: "Check inspector invitations" }),
+              makePeerThread(outside, { projectId: HOME, title: "Another Project" }),
+              makePeerThread("irrelevant", { projectId: ACME, title: "An unlinked thread" }),
+            ],
+          };
+          for (const version of ["0.0.104", "0.0.106", "with-titles"]) {
+            oldPeer = version === "0.0.104";
+            peerAgentTitles =
+              version === "with-titles" ? { reviewer: "Updated invitation review" } : undefined;
+            const service = yield* make.pipe(
+              Effect.provideService(Reach, {
+                ...scripted.service,
+                cachedShell: (id) => (id === peer.id ? cached : undefined),
+              }),
+            );
+            scripted.calls.length = 0;
+            const result = yield* service.read;
+            const titles = peerAgentTitles ?? { reviewer: "Check inspector invitations" };
+            expect(result.boards?.find((b) => b.environmentId === peer.id)?.agentTitles).toEqual(
+              titles,
+            );
+            expect(result.items.find((i) => i.environmentId === peer.id)?.agentTitles).toEqual(
+              titles,
+            );
+            expect(scripted.calls.map((c) => c.op)).toEqual(
+              oldPeer ? ["overview", "status.list"] : ["overview"],
+            );
+          }
+        }),
+      ),
+  );
+
   it.effect("rolls up three legacy action rows from a server-only board with zero questions", () =>
     run(
       Effect.gen(function* () {

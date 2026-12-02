@@ -17,6 +17,9 @@ import {
   statusKindSince,
 } from "./projectStatus.ts";
 
+/** Titles of referenced threads in this Project, when the board owner supplied them. */
+export const StatusAgentTitles = Schema.Record(Schema.String, Schema.String);
+
 /** An open question together with its server-owned routing identity. */
 export const AssistantNeedsYouEntry = Schema.Struct({
   environmentId: EnvironmentId,
@@ -25,6 +28,7 @@ export const AssistantNeedsYouEntry = Schema.Struct({
   projectTitle: Schema.String,
   mark: Schema.optional(Schema.String),
   coordinatorThreadId: ThreadId,
+  agentTitles: Schema.optional(StatusAgentTitles),
   status: Schema.Struct({ ...ProjectStatus.fields, decision: ProjectStatusDecision }),
   stale: Schema.Boolean,
 });
@@ -49,6 +53,7 @@ export const AssistantStatusBoard = Schema.Struct({
   projectTitle: Schema.String,
   mark: Schema.optional(Schema.String),
   coordinatorThreadId: ThreadId,
+  agentTitles: Schema.optional(StatusAgentTitles),
   stale: Schema.Boolean,
   statuses: Schema.Array(ProjectStatus),
 });

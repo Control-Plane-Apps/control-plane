@@ -15,7 +15,7 @@ import { AssistantProjectTag } from "./AssistantProjectTag";
 
 type CardSource = Pick<
   AssistantStatusBoard,
-  "projectId" | "environmentId" | "projectTitle" | "mark"
+  "projectId" | "environmentId" | "projectTitle" | "mark" | "agentTitles"
 >;
 type DetailsProps = {
   source: CardSource;
@@ -98,7 +98,7 @@ export function AssistantStatusCard({
           type="button"
           aria-expanded={expanded}
           aria-controls={expanded ? id : undefined}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-(--r-row) text-start text-xs text-muted-foreground hover:bg-(--hover) focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-(--r-row) text-start text-xs text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
           onClick={() => setExpanded(!expanded)}
         >
           <AssistantProjectTag
@@ -137,7 +137,7 @@ export function AssistantStatusCard({
           {direct ? (
             <ConnectedDetails {...details} />
           ) : (
-            <StatusRowDetails {...details} unavailableAgents={status.agents ?? []} />
+            <StatusRowDetails {...details} agentTitles={source.agentTitles} />
           )}
         </div>
       )}

@@ -15,7 +15,7 @@ import { useOpenThread } from "./useNeedsYouActions";
 export function OverviewStatusDisclosure(props: {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
-  readonly machineLabel: string;
+  readonly agentTitles?: Readonly<Record<string, string>> | undefined;
   readonly direct: boolean;
   readonly status: ProjectStatus;
   readonly now: number;

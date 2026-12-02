@@ -234,6 +234,7 @@ export function selectAssistantDecisions(
         projectTitle: board.projectTitle,
         ...(board.mark == null ? {} : { mark: board.mark }),
         machineLabel: board.machineLabel,
+        ...(board.agentTitles === undefined ? {} : { agentTitles: board.agentTitles }),
         coordinatorThreadId: board.coordinatorThreadId,
         stale: board.stale,
         status: { ...status, decision: status.decision },

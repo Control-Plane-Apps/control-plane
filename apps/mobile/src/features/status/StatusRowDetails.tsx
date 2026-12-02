@@ -35,7 +35,7 @@ interface DetailSource {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
   readonly direct: boolean;
-  readonly machineLabel?: string;
+  readonly agentTitles?: Readonly<Record<string, string>> | undefined;
 }
 
 function LinkedAgent({
@@ -48,7 +48,8 @@ function LinkedAgent({
   readonly onOpenThread: (id: ThreadId) => void;
 }) {
   const thread = useThreadShell(scopeThreadRef(environmentId, threadId));
-  const agent = describeLiveAgent(thread);
+  const title = thread?.title.trim();
+  const agent = title && title !== threadId ? describeLiveAgent(thread) : null;
   const palette = useTaskPalette();
   if (agent === null) return null;
   const color =
@@ -145,21 +146,24 @@ export function StatusRowDetails({
       {decision?.why ? (
         <Text className="text-[15px] text-foreground-muted">Why: {decision.why}</Text>
       ) : null}
-      {source.direct ? (
-        status.agents?.map((id) => (
-          <LinkedAgent
-            key={id}
-            threadId={id}
-            environmentId={source.environmentId}
-            onOpenThread={onOpenThread}
-          />
-        ))
-      ) : status.agents?.length ? (
-        <Text className="text-sm text-foreground-muted">
-          {status.agents.length} linked {status.agents.length === 1 ? "agent" : "agents"} · Live
-          state unavailable
-        </Text>
-      ) : null}
+      {source.direct
+        ? status.agents?.map((id) => (
+            <LinkedAgent
+              key={id}
+              threadId={id}
+              environmentId={source.environmentId}
+              onOpenThread={onOpenThread}
+            />
+          ))
+        : status.agents?.map((id) => {
+            const candidate = source.agentTitles?.[id];
+            const title = typeof candidate === "string" ? candidate.trim() : "";
+            return title && title !== id ? (
+              <Text key={id} className="text-[14px] text-foreground-muted">
+                {title}
+              </Text>
+            ) : null;
+          })}
       <Text
         className={
           stale ? "text-[14px] text-warning-foreground" : "text-[14px] text-foreground-muted"
@@ -169,29 +173,27 @@ export function StatusRowDetails({
         {deadline ? (
           <Text style={{ color: deadline.tone === "handled" ? undefined : palette.warningText }}>
             {"  · "}
-            {deadline.text}
+            {!source.direct &&
+            deadline.tone === "pending" &&
+            decision?.deadline &&
+            isAutoAcceptArmed(decision)
+              ? `goes ahead ${formatDeadlineShort(decision.deadline, now)} if no reply`
+              : deadline.text}
           </Text>
         ) : null}
       </Text>
-      {decision?.deadline && canToggleAutoAccept(decision, now) ? (
-        <View>
-          <View className="min-h-11 flex-row items-center gap-3">
-            <Text className="flex-1 text-[15px] text-foreground">
-              Go with the recommendation if I don't reply by{" "}
-              {formatDeadlineShort(decision.deadline, now)}
-            </Text>
-            <ThemedSwitch
-              accessibilityLabel="Go with the recommendation at the deadline"
-              value={isAutoAcceptArmed(decision)}
-              disabled={!source.direct || busy}
-              onValueChange={setAutoAccept}
-            />
-          </View>
-          {!source.direct ? (
-            <Text className="text-xs text-foreground-muted">
-              Connect to {source.machineLabel ?? "the Project’s Mac"} to change this setting.
-            </Text>
-          ) : null}
+      {source.direct && decision?.deadline && canToggleAutoAccept(decision, now) ? (
+        <View className="min-h-11 flex-row items-center gap-3">
+          <Text className="flex-1 text-[15px] text-foreground">
+            Go with the recommendation if I don't reply by{" "}
+            {formatDeadlineShort(decision.deadline, now)}
+          </Text>
+          <ThemedSwitch
+            accessibilityLabel="Go with the recommendation at the deadline"
+            value={isAutoAcceptArmed(decision)}
+            disabled={busy}
+            onValueChange={setAutoAccept}
+          />
         </View>
       ) : null}
       {kind !== "your-move" && status.url && /^https?:\/\//i.test(status.url) ? (

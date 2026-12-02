@@ -5,7 +5,7 @@
  *
  * @module reachProtocol
  */
-import { AssistantNeedsYouReplyInput, ProjectStatus } from "@t3tools/contracts";
+import { AssistantNeedsYouReplyInput, ProjectStatus, StatusAgentTitles } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { NonNegativeInt } from "@t3tools/contracts";
 
@@ -206,6 +206,7 @@ export const OverviewProject = Schema.Struct({
   coordinatorThreadId: Schema.String,
   coordinatorPhase: Schema.String,
   statuses: Schema.optional(Schema.Array(ProjectStatus)),
+  agentTitles: Schema.optional(StatusAgentTitles),
   needsYou: Schema.Array(
     Schema.Struct({
       status: Schema.optional(ProjectStatus),
