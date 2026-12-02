@@ -23,6 +23,7 @@ import * as AcpErrors from "effect-acp/errors";
 import type * as AcpSchema from "effect-acp/schema";
 
 import { ServerConfig } from "../../config.ts";
+import { assertDesignHandoff, useProjectRole } from "./designHandoff.testUtils.ts";
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../antigravityAuthSupport.ts";
 import type { AcpSessionRuntimeEvent } from "../acp/AcpSessionRuntime.ts";
 import { makeAntigravityAcpRuntime } from "../acp/AntigravityAcpSupport.ts";
@@ -302,6 +303,24 @@ const layer = ServerConfig.layerTest(process.cwd(), {
 }).pipe(Layer.provideMerge(NodeServices.layer));
 
 it.layer(layer)("AntigravityAdapter", (it) => {
+  it.effect.each(["coordinator", "agent"] as const)(
+    "delivers design handoff instructions to the %s",
+    (role) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        yield* useProjectRole(threadId, role);
+        yield* h.adapter.startSession({ threadId, cwd: process.cwd(), runtimeMode: "full-access" });
+        const sending = yield* h.adapter
+          .sendTurn({ threadId, input: "Read the design" })
+          .pipe(Effect.forkChild);
+        const prompt = yield* h.nextPrompt;
+        const instructions = prompt.content[1];
+        assertDesignHandoff(instructions?.type === "text" ? instructions.text : undefined, role);
+        yield* Deferred.succeed(prompt.result, { stopReason: "end_turn" });
+        yield* Fiber.join(sending);
+      }),
+  );
+
   it.effect(
     "runs native auth, resume, models, commands, and streaming through the ACP transport",
     () =>

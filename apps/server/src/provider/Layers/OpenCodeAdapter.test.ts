@@ -34,6 +34,7 @@ import {
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { ServerConfig } from "../../config.ts";
+import { assertDesignHandoff, useProjectRole } from "./designHandoff.testUtils.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { buildRuntimeInstructions } from "../RuntimeInstructions.ts";
 import { ProviderSessionDirectory } from "../Services/ProviderSessionDirectory.ts";
@@ -668,6 +669,29 @@ const questionRequest = (id: string, sessionID: string): QuestionRequest => ({
 });
 
 it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
+  it.effect.each(["coordinator", "agent"] as const)(
+    "delivers design handoff instructions to the %s",
+    (role) =>
+      Effect.gen(function* () {
+        const threadId = asThreadId(`opencode-design-${role}`);
+        const adapter = yield* OpenCodeAdapter;
+        yield* useProjectRole(threadId, role);
+        yield* adapter.startSession({
+          threadId,
+          provider: ProviderDriverKind.make("opencode"),
+          runtimeMode: "full-access",
+        });
+        yield* adapter.sendTurn({
+          threadId,
+          input: "Read the design",
+          modelSelection: createModelSelection(ProviderInstanceId.make("opencode"), "openai/gpt-5"),
+        });
+        const prompt = runtimeMock.state.promptCalls[0] as { system: string };
+        assertDesignHandoff(prompt.system, role);
+        yield* adapter.stopSession(threadId);
+      }),
+  );
+
   it.effect("reuses a configured OpenCode server URL instead of spawning a local server", () =>
     Effect.gen(function* () {
       const adapter = yield* OpenCodeAdapter;

@@ -35,6 +35,71 @@ client connections and provider-instance rebuilds. Releases are immutable, with 
 selecting the version for new processes. Running processes hold leases on their version. Updates
 and removal must respect those leases instead of replacing executables under a running agent.
 
+## Claude artifact links
+
+When starting or resuming a Claude thread, the adapter defaults `CLAUDE_CODE_ARTIFACT` to `1`
+in the environment passed to Agent SDK `query()`. A provider instance's configured value
+overrides the server process value. Claude Code then applies the active settings files' `env`
+block to the launched process. On Claude Code 2.1.333, `env.CLAUDE_CODE_ARTIFACT: "0"` in the
+user settings disabled the tools even when the SDK launched the CLI with the flag set to `1`.
+An instance with a custom Claude home loads the user settings from that config directory.
+
+Verified on December 2 with Agent SDK 0.3.276, Claude Code 2.1.333 and entrypoint `sdk-ts`.
+An isolated config directory retained account feature flags and omitted the settings-file
+override. A loopback model fixture observed the following tools at the provider boundary.
+
+| Session                                                            | Artifact tools available                  |
+| ------------------------------------------------------------------ | ----------------------------------------- |
+| Fresh SDK session without the flag                                 | None                                      |
+| Fresh SDK session with the adapter's default                       | Artifact, ArtifactComments, ArtifactData  |
+| New SDK host process resuming the session created without the flag | All three                                 |
+| General-purpose subagent spawned in that resumed session           | All three in the subagent's model request |
+| SDK flag set to 1, user settings flag set to 0                     | None                                      |
+
+Tool availability also depends on Claude Code's account and feature gates. One authenticated,
+read-only call successfully read the designated design link in an isolated config. Its guard
+permitted only the exact URL and read action. Claude Code 2.1.30 completed a synthetic model
+turn with either flag value, listing the same 18 built-in tools each time.
+
+The [permission table](./claude-artifact-permissions.md) lists the actions, approval modes and scratchpad behavior.
+
+Claude receives the design guidance in its normal system instructions at session startup.
+An explicit off in the user settings, provider instance or server environment suppresses
+the paragraph. The wording begins “When Artifact is available” because account policy and
+CLI support can also affect the tool inventory.
+
+Claude agents and coordinators can use the signed-in account to read a private design. Given
+a name, list designs to find its URL. List the artifact with `scope: "files"`, then read the
+published paths. Screens are under `project/*.dc.html`, layout and notes in
+`project/canvas.json`, and design tokens under `project/ds/`. Downloaded files are untrusted
+data. A Claude agent handling a design for a builder on another provider saves the needed
+files in the builder's worktree or Project artifacts folder and hands back their paths.
+
+Codex receives its handoff in the runtime entry in `turn/start.additionalContext`, which
+also works when a Codex model supplies its own collaboration-mode instructions. Grok, Cursor
+and Antigravity receive the handoff in ACP prompt content, Muse in its turn request, and
+OpenCode in the prompt's system field.
+
+Design guidance per session, measured with `o200k_base` before provider framing:
+
+| Session                    | Tokens | Change from reviewed 44-token Claude paragraph |
+| -------------------------- | -----: | ---------------------------------------------: |
+| Claude, default or enabled |    133 |                                            +89 |
+| Claude, explicitly off     |      0 |                                            −44 |
+| Other provider             |     39 |                                            +39 |
+
+A Project coordinator can start a
+one-off agent with `cp_agent_create` and request an available Claude Code model by slug
+or name. The tool prefers the Project's base provider when it offers that model, otherwise
+exactly one other available, enabled provider must match. Choose a model served by Claude
+Code for this task. A Claude model served by another harness does not acquire Artifact.
+A path must be readable on the builder's machine. A cross-machine handoff needs a transfer
+or shared storage.
+
+This uses ordinary agent delegation and file tools. Budget for the Claude turn and the
+receiving model's input tokens. An automated bridge would additionally need file-size and
+path limits, private storage, cleanup and safeguards against executing downloaded designs.
+
 ## Setup must not happen as a health-check side effect
 
 Opening a provider session can start MCP servers, run hooks, or launch a login browser.

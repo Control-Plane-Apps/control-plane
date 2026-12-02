@@ -22,6 +22,7 @@ import {
   buildCodexDeveloperInstructions,
   splitForCodexContext,
 } from "../CodexDeveloperInstructions.ts";
+import { NON_CLAUDE_DESIGN_INSTRUCTIONS } from "../RuntimeInstructions.ts";
 import { codexSessionAppServerArgs } from "./codexLaunchArgs.ts";
 import {
   buildTurnStartParams,
@@ -513,6 +514,17 @@ describe("Project block on every Codex model", () => {
             NodeAssert.equal(
               params.collaborationMode?.settings.developer_instructions,
               buildCodexDeveloperInstructions(interactionMode),
+            );
+            const handoffCopies = Object.values(params.additionalContext ?? {}).reduce(
+              (count, entry) =>
+                count + entry.value.split(NON_CLAUDE_DESIGN_INSTRUCTIONS).length - 1,
+              0,
+            );
+            NodeAssert.equal(handoffCopies, 1);
+            NodeAssert.ok(
+              params.additionalContext?.t3_code_runtime?.value.includes(
+                NON_CLAUDE_DESIGN_INSTRUCTIONS,
+              ),
             );
             NodeAssert.equal(projectContext(params), block.inline);
             NodeAssert.match(

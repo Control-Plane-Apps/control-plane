@@ -1,4 +1,5 @@
-import { buildRuntimeInstructions } from "../RuntimeInstructions.ts";
+import { setAssistantRuntime, clearAssistantRuntime } from "../assistantRuntime.ts";
+import { CLAUDE_DESIGN_INSTRUCTIONS, buildRuntimeInstructions } from "../RuntimeInstructions.ts";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -437,7 +438,8 @@ describe("ClaudeAdapterLive", () => {
   });
 
   it.effect("derives bypass permission mode from full-access runtime policy", () => {
-    const harness = makeHarness();
+    const configDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "claude-bypass-env-"));
+    const harness = makeHarness({ environment: { CLAUDE_CONFIG_DIR: configDir } });
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
       yield* adapter.startSession({
@@ -456,6 +458,9 @@ describe("ClaudeAdapterLive", () => {
       assert.equal(createInput?.options.permissionMode, "bypassPermissions");
       assert.equal(createInput?.options.allowDangerouslySkipPermissions, true);
     }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => NodeFS.rmSync(configDir, { recursive: true, force: true })),
+      ),
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
@@ -589,6 +594,93 @@ describe("ClaudeAdapterLive", () => {
       Effect.provide(harness.layer),
     );
   });
+
+  for (const role of ["agent", "coordinator"]) {
+    for (const [settingsFlag, launchFlag, enabled] of [
+      ["0", "1", false],
+      ["1", "0", true],
+      [undefined, "off", false],
+      [undefined, undefined, true],
+    ] as const) {
+      it.effect(
+        `uses settings flag ${settingsFlag} over launch flag ${launchFlag} for ${role} design instructions`,
+        () => {
+          const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "claude-design-env-"));
+          const configDir = NodePath.join(home, ".claude");
+          NodeFS.mkdirSync(configDir);
+          if (settingsFlag !== undefined) {
+            NodeFS.writeFileSync(
+              NodePath.join(configDir, "settings.json"),
+              JSON.stringify({ env: { CLAUDE_CODE_ARTIFACT: settingsFlag } }),
+            );
+          }
+          const harness = makeHarness({
+            environment: {
+              ...(role === "agent"
+                ? { HOME: home, USERPROFILE: home }
+                : { CLAUDE_CONFIG_DIR: configDir }),
+              CLAUDE_CODE_ARTIFACT: launchFlag,
+            },
+          });
+          const threadId = ThreadId.make(`claude-design-${role}`);
+          const roleText = `<control_plane_project role="${role}">Test project</control_plane_project>`;
+          return Effect.gen(function* () {
+            setAssistantRuntime(threadId, { roleKey: role, inline: roleText, pointer: roleText });
+            const adapter = yield* ClaudeAdapter;
+            yield* adapter.startSession({
+              threadId,
+              runtimeMode: "full-access",
+              ...(role === "coordinator"
+                ? { resumeCursor: { resume: CLAUDE_ORIGINAL_SESSION_ID } }
+                : {}),
+            });
+            const query = harness.getLastCreateQueryInput()!;
+            const prompt = query.options.systemPrompt;
+            assert(typeof prompt === "object" && "append" in prompt);
+            assert.include(prompt.append!, roleText);
+            assert.equal(prompt.append!.includes(CLAUDE_DESIGN_INSTRUCTIONS), enabled);
+            assert.equal(query.options.env?.CLAUDE_CODE_ARTIFACT, launchFlag ?? "1");
+            assert.isUndefined(query.options.hooks?.UserPromptSubmit);
+            yield* adapter.sendTurn({ threadId, input: "Read my design", attachments: [] });
+            const first = yield* Effect.promise(() => readFirstPromptMessage(query));
+            assert.isUndefined(first?.isSynthetic);
+            assert.isUndefined(first?.shouldQuery);
+            assert.deepEqual(first?.message.content, [{ type: "text", text: "Read my design" }]);
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                clearAssistantRuntime(threadId);
+                NodeFS.rmSync(home, { recursive: true, force: true });
+              }),
+            ),
+            Effect.provideService(Random.Random, makeDeterministicRandomService()),
+            Effect.provide(harness.layer),
+          );
+        },
+      );
+    }
+  }
+
+  for (const flag of [undefined, "0", "1", ""]) {
+    it.effect(`passes the artifact flag to query with launch value ${String(flag)}`, () => {
+      const harness = makeHarness({ environment: { CLAUDE_CODE_ARTIFACT: flag } });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+        assert.equal(
+          harness.getLastCreateQueryInput()?.options.env?.CLAUDE_CODE_ARTIFACT,
+          flag ?? "1",
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  }
 
   it.effect("runs Claude SDK sessions with the configured CLAUDE_CONFIG_DIR", () => {
     const harness = makeHarness({ claudeConfig: { homePath: "~/.claude-work" } });
@@ -1686,6 +1778,60 @@ describe("ClaudeAdapterLive", () => {
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
+  });
+
+  it.effect("renders streamed artifact reads without putting the result into the timeline", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const collected = yield* Stream.takeUntil(
+        adapter.streamEvents,
+        (event) => event.type === "item.completed",
+      ).pipe(Stream.runCollect, Effect.forkChild);
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        runtimeMode: "full-access",
+      });
+      yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "Read the design",
+        attachments: [],
+      });
+      const common = { session_id: "artifact-session", parent_tool_use_id: null };
+      const input = { action: "read", url: "https://claude.ai/artifact/example" };
+      for (const event of [
+        {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "tool_use", id: "artifact-read", name: "Artifact", input: {} },
+        },
+        {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "input_json_delta", partial_json: encodeUnknownJsonString(input) },
+        },
+      ]) {
+        harness.query.emit({ ...common, type: "stream_event", event } as unknown as SDKMessage);
+      }
+      harness.query.emit({
+        ...common,
+        type: "user",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "artifact-read", content: "fixture-body" }],
+        },
+      } as unknown as SDKMessage);
+
+      const events = Array.from(yield* Fiber.join(collected));
+      const completed = events.find((event) => event.type === "item.completed");
+      assert(completed?.type === "item.completed");
+      assert.equal(completed.payload.title, `Read artifact ${input.url}`);
+      assert.deepEqual(completed.payload.data, { toolName: "Artifact" });
+      assert(
+        !encodeUnknownJsonString(events.map((event) => event.payload)).includes("fixture-body"),
+      );
+    }).pipe(Effect.provide(harness.layer));
   });
 
   it.effect("maps Claude reasoning deltas, streamed tool inputs, and tool results", () => {
@@ -6079,6 +6225,82 @@ describe("ClaudeAdapterLive", () => {
       Effect.provide(harness.layer),
     );
   });
+
+  for (const runtimeMode of [
+    "approval-required",
+    "auto-accept-edits",
+    "auto",
+    "full-access",
+  ] as const) {
+    it.effect(
+      `applies per-call artifact permissions to parent and subagent calls in ${runtimeMode}`,
+      () => {
+        const harness = makeHarness();
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const session = yield* adapter.startSession({
+            threadId: THREAD_ID,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            runtimeMode,
+          });
+          yield* Stream.take(adapter.streamEvents, 3).pipe(Stream.runDrain);
+          const options = harness.getLastCreateQueryInput()?.options;
+          const callback = options?.canUseTool;
+          assert(callback);
+          assert.deepEqual(
+            typeof options?.settings === "object" ? options.settings.permissions?.ask : undefined,
+            runtimeMode === "full-access"
+              ? undefined
+              : ["Artifact", "ArtifactComments", "ArtifactData"],
+          );
+          const base = {
+            signal: yield* Effect.abortSignal,
+            requestId: "artifact-request",
+            toolUseID: "artifact-call",
+          };
+          const url = "https://claude.ai/artifact/example";
+          let sent = 0;
+          for (const agent of [{}, { agentID: "child" }]) {
+            const read = yield* Effect.promise(() =>
+              callback("Artifact", { action: "read", url }, { ...base, ...agent }),
+            );
+            assert.equal(read?.behavior, "allow");
+            const decision = callback(
+              "Artifact",
+              { url, file_path: "design.html" },
+              { ...base, ...agent },
+            );
+            if (runtimeMode !== "full-access") {
+              const event = yield* Stream.runHead(adapter.streamEvents);
+              assert(event._tag === "Some" && event.value.type === "request.opened");
+              assert.equal(event.value.payload.requestType, "mcp_elicitation_approval");
+              assert.equal(event.value.payload.detail, `Publish artifact ${url} from design.html`);
+              assert.equal(event.value.payload.appName, "Claude Artifacts");
+              assert.deepEqual(event.value.payload.options, [
+                { decision: "accept", label: "Allow once" },
+                { decision: "decline", label: "Decline" },
+              ]);
+              assert.deepEqual(event.value.payload.args, {
+                toolName: "Artifact",
+                toolUseId: base.toolUseID,
+              });
+              assert(event.value.requestId);
+              yield* adapter.respondToRequest(
+                session.threadId,
+                ApprovalRequestId.make(event.value.requestId),
+                "decline",
+              );
+              yield* Stream.take(adapter.streamEvents, 1).pipe(Stream.runDrain);
+            }
+            const result = yield* Effect.promise(() => decision);
+            assert(result);
+            if (result.behavior === "allow") sent++;
+          }
+          assert.equal(sent, runtimeMode === "full-access" ? 2 : 0);
+        }).pipe(Effect.provide(harness.layer));
+      },
+    );
+  }
 
   it.effect("bridges approval request/response lifecycle through canUseTool", () => {
     const harness = makeHarness();

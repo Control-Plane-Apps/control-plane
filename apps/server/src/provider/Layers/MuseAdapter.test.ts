@@ -18,6 +18,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { ServerConfig } from "../../config.ts";
+import { assertDesignHandoff, useProjectRole } from "./designHandoff.testUtils.ts";
 import { clearMcpProviderSession, setMcpProviderSession } from "../../mcp/McpProviderSession.ts";
 import { clearAssistantRuntime, setAssistantRuntime } from "../assistantRuntime.ts";
 import type { MuseItem } from "../museProtocol.ts";
@@ -171,6 +172,20 @@ const item = (fields: Partial<MuseItem> & Pick<MuseItem, "itemId" | "kind">): Mu
 });
 
 describe("MuseAdapter", () => {
+  it.effect.each(["coordinator", "agent"] as const)(
+    "delivers design handoff instructions to the %s",
+    (role) =>
+      Effect.gen(function* () {
+        const threadId = THREAD_ID;
+        const fake = yield* makeFakeMuse();
+        const harness = yield* makeHarness(fake);
+        yield* useProjectRole(threadId, role);
+        yield* start(harness);
+        yield* harness.adapter.sendTurn({ threadId, input: "Read the design" });
+        assertDesignHandoff(textOf(yield* fake.takeCall("turn/start")), role);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("starts a native session and streams a turn's reply to completion", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeMuse();
