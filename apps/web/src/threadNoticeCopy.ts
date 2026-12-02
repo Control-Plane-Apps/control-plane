@@ -67,5 +67,6 @@ export function resolveThreadNoticeCopy(
 
 function noticeLines(fullText: string) {
   const end = fullText.indexOf("\n");
-  return { title: end < 0 ? fullText : fullText.slice(0, end) + "…", fullText };
+  const line = end < 0 ? fullText : fullText.slice(0, end);
+  return { title: line.replace(/(?<=[^.])\.$/, ""), fullText };
 }

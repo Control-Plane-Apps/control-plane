@@ -328,7 +328,7 @@ describe("thread notifications", () => {
           role: "assistant",
           turnId: "turn-coordinator",
           streaming: false,
-          text: "**Reports ready**",
+          text: "**Reports ready.**\nBoth projects passed.",
         },
       ],
       activities: [],

@@ -74,7 +74,7 @@ describe("thread notice copy", () => {
           activities: [],
         })),
       ).toEqual({
-        title: "Published the changes.…",
+        title: "Published the changes",
         fullText: "Published the changes.\nSee notes.md.",
         projectName: "Design",
       });
@@ -89,13 +89,25 @@ describe("thread notice copy", () => {
       expect(
         resolveThreadNoticeCopy({ ...thread, noticePreview: preview }, project, kind, getDetail),
       ).toEqual({
-        title: "Ready to review.…",
+        title: "Ready to review",
         fullText: preview.text,
         projectName: "Design",
       });
       expect(getDetail).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    ["Ready.", "Ready"],
+    ["Which day?\nFriday works.", "Which day?"],
+    ["All clear!\nThe build passed.", "All clear!"],
+    ["Waiting...", "Waiting..."],
+  ])("keeps the full text of %s while formatting its headline", (text, headline) => {
+    const noticePreview = { kind: "completion" as const, turnId, text };
+    const copy = resolveThreadNoticeCopy({ ...thread, noticePreview }, project, "completion");
+    expect(copy.title).toBe(headline);
+    expect(copy.fullText).toBe(text);
+  });
 
   it("rejects a shell preview for an older turn or different event", () => {
     const preview = { kind: "completion" as const, turnId: TurnId.make("old"), text: "Old result" };
