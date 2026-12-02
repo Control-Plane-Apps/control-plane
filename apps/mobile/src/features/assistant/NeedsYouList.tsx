@@ -119,6 +119,9 @@ function NeedsYouCard(props: {
           <Text className="text-[14.5px] font-t3-medium text-foreground-secondary">Other</Text>
         </Pressable>
       </View>
+      {item.stale ? (
+        <Text className="text-sm text-foreground-muted">{item.machineLabel} isn't reachable.</Text>
+      ) : null}
       {composing && !item.stale ? (
         <Modal visible transparent animationType="slide" onRequestClose={() => setComposing(false)}>
           <T3KeyboardCommands

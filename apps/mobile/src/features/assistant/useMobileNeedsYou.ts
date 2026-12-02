@@ -2,6 +2,7 @@ import {
   compareAssistantDecisions,
   mergeAssistantStatusBoards,
 } from "@t3tools/client-runtime/state/assistant-home";
+import { peerSupportsStatusActions } from "@t3tools/client-runtime/state/statusActionSupport";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   visibleProjectStatuses,
@@ -20,7 +21,6 @@ import { environmentPresentations } from "../../state/presentation";
 import { environmentShell } from "../../state/shell";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
-import { useMobileTasks } from "../tasks/useMobileTasks";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 
 export type NeedsYouItem = AssistantNeedsYouEntry & {
@@ -55,10 +55,10 @@ const sourcesAtom = Atom.make((get) => {
 });
 
 export function useMobileStatusOverview(homeId: EnvironmentId | null) {
-  const { tasks } = useMobileTasks();
   const projects = useProjects();
   const { liveEnvironmentIds, clientSnapshotSequences, machineLabels } = useAtomValue(sourcesAtom);
-  const reach = useEnvironmentServerConfig(homeId)?.settings.assistant?.projects ?? null;
+  const config = useEnvironmentServerConfig(homeId);
+  const reach = config?.settings.assistant?.projects ?? null;
   const query = useEnvironmentQuery(
     homeId === null
       ? null
@@ -66,7 +66,13 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
   );
   return useMemo(() => {
     if (homeId === null)
-      return { decisions: [], moves: [], boards: [], directIds: liveEnvironmentIds };
+      return {
+        decisions: [],
+        moves: [],
+        boards: [],
+        directIds: liveEnvironmentIds,
+        remoteBoardsNotice: null,
+      };
     const projectByKey = new Map(projects.map((p) => [scopedProjectKey(p.environmentId, p.id), p]));
     const homeUnavailable = !liveEnvironmentIds.has(homeId) || query.error !== null;
     const boards = mergeAssistantStatusBoards({
@@ -89,14 +95,12 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
       machineLabels,
     }).map((board) => ({ ...board, statuses: visibleProjectStatuses(board.statuses) }));
     const decisions: NeedsYouItem[] = [];
-    const savedTasks = new Set(tasks.map((task) => task.id));
+    const machines = new Map(
+      query.data?.machines.map((machine) => [machine.environmentId, machine]),
+    );
     const moves = boards.flatMap((board) =>
       board.statuses
-        .filter(
-          (status) =>
-            statusKindOf(status) === "your-move" &&
-            !(status.taskId && savedTasks.has(status.taskId)),
-        )
+        .filter((status) => statusKindOf(status) === "your-move")
         .map((status) => ({ board, status })),
     );
     for (const board of boards) {
@@ -120,17 +124,29 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
         });
       }
     }
+    const remoteBoardsNotice =
+      query.data &&
+      query.data.boards === undefined &&
+      query.data.machines.some(
+        (machine) =>
+          machine.environmentId !== homeId && !liveEnvironmentIds.has(machine.environmentId),
+      )
+        ? `Update Control Plane on ${config?.environment.label ?? machineLabels.get(homeId) ?? "the Assistant machine"} to see full boards from other machines.`
+        : null;
     return {
+      remoteBoardsNotice,
       boards,
       decisions: decisions.sort(compareAssistantDecisions),
       directIds: liveEnvironmentIds,
       moves: moves.map((move) => ({
         ...move,
+        statusActions: liveEnvironmentIds.has(move.board.environmentId)
+          ? undefined
+          : peerSupportsStatusActions(machines.get(move.board.environmentId), config?.environment),
         via: liveEnvironmentIds.has(move.board.environmentId) ? move.board.environmentId : homeId,
       })),
     };
   }, [
-    tasks,
     liveEnvironmentIds,
     clientSnapshotSequences,
     machineLabels,
@@ -139,6 +155,7 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
     query.data,
     query.error,
     reach,
+    config?.environment,
   ]);
 }
 
