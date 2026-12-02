@@ -285,10 +285,12 @@ export function useTaskActions(
     const run = async (
       title: string,
       execute: (environmentId: EnvironmentId) => Promise<{ readonly _tag: string }>,
+      quiet = false,
     ): Promise<boolean> => {
       if (environmentId === null) return false;
       const result = await execute(environmentId);
       if (result._tag === "Success") return true;
+      if (quiet) return false;
       if (isAtomCommandInterrupted(result as never)) return false;
       Alert.alert(title, macFailureMessage(result));
       return false;
@@ -371,18 +373,22 @@ export function useTaskActions(
       create: async (input: NewTaskInput): Promise<TaskId | null> => {
         const taskId = input.taskId ?? (uuidv4() as TaskId);
         if (input.taskId && macKnows(taskId)) return taskId;
-        const ok = await run("Could not add the task", (id) =>
-          create({
-            environmentId: id,
-            input: {
-              taskId,
-              title: input.title,
-              home: input.home,
-              ...(input.notes !== undefined ? { notes: input.notes } : {}),
-              ...(input.recurrence !== undefined ? { recurrence: input.recurrence } : {}),
-              ...(input.links !== undefined ? { links: input.links } : {}),
-            },
-          }),
+        const ok = await run(
+          "Could not add the task",
+          (id) =>
+            create({
+              environmentId: id,
+              input: {
+                taskId,
+                ...(input.taskId ? { reserved: true } : {}),
+                title: input.title,
+                home: input.home,
+                ...(input.notes !== undefined ? { notes: input.notes } : {}),
+                ...(input.recurrence !== undefined ? { recurrence: input.recurrence } : {}),
+                ...(input.links !== undefined ? { links: input.links } : {}),
+              },
+            }),
+          input.taskId !== undefined,
         );
         return ok ? taskId : null;
       },

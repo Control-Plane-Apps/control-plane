@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { ExecutionEnvironmentDescriptor } from "./environment.ts";
+import { ExecutionEnvironmentDescriptor, supportsAssistantStatusActions } from "./environment.ts";
 
 const decodeDescriptor = Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor);
 
@@ -14,6 +14,24 @@ const descriptor = {
 } as const;
 
 describe("ExecutionEnvironmentDescriptor", () => {
+  it("uses the advertised status action capability and recognizes the original release", () => {
+    for (const [serverVersion, expected] of [
+      ["0.0.104", false],
+      ["0.0.105", false],
+      ["0.0.106", true],
+    ] as const) {
+      expect(
+        supportsAssistantStatusActions(decodeDescriptor({ ...descriptor, serverVersion })),
+      ).toBe(expected);
+      const explicit = decodeDescriptor({
+        ...descriptor,
+        serverVersion,
+        capabilities: { assistantStatusActions: !expected },
+      });
+      expect(supportsAssistantStatusActions(explicit)).toBe(!expected);
+    }
+  });
+
   it("requires an advertised required-worktree bootstrap capability", () => {
     expect(decodeDescriptor(descriptor).capabilities.requiredWorktreeBootstrap).toBeUndefined();
     expect(

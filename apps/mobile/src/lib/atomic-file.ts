@@ -11,6 +11,15 @@ let tempFileSequence = 0;
  */
 export async function writeFileAtomically(file: File, contents: string): Promise<void> {
   const { File: FileConstructor } = await import("expo-file-system");
+  writeFileAtomicallySync(FileConstructor, file, contents);
+}
+
+/** Keep the snapshot read, rename and publication in the same JS turn. */
+export function writeFileAtomicallySync(
+  FileConstructor: typeof File,
+  file: File,
+  contents: string,
+): void {
   tempFileSequence += 1;
   const temp = new FileConstructor(file.parentDirectory, `${file.name}.${tempFileSequence}.tmp`);
   temp.create({ intermediates: true, overwrite: true });

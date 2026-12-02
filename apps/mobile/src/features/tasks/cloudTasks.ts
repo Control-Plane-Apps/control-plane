@@ -32,6 +32,7 @@ import { Directory, File, Paths } from "expo-file-system";
 import * as SecureStore from "expo-secure-store";
 import { AppState, Platform } from "react-native";
 
+import { writeFileAtomicallySync } from "../../lib/atomic-file";
 import { uuidv4 } from "../../lib/uuid";
 
 // Fork-owned. The phone's own copy of the task list, synced straight with the
@@ -87,13 +88,7 @@ function readJson<T>(name: string): T | null {
 }
 
 function writeJson(name: string, value: unknown): void {
-  try {
-    const dir = dataDir();
-    if (!dir.exists) dir.create({ intermediates: true });
-    new File(dir, name).write(JSON.stringify(value));
-  } catch {
-    // Device-local cache; the next sync rewrites it.
-  }
+  writeFileAtomicallySync(File, new File(dataDir(), name), JSON.stringify(value));
 }
 
 const intentKey = (intent: Pick<TaskIntent, "horizon" | "startsOn">) =>
@@ -116,6 +111,7 @@ class CloudTaskStore {
   private readonly listeners = new Set<() => void>();
   private readonly engine: TaskSyncEngine;
   private editTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly creating = new Map<TaskId, Promise<void>>();
   private interval: ReturnType<typeof setInterval> | null = null;
   private started = false;
 
@@ -183,7 +179,11 @@ class CloudTaskStore {
   }
 
   private cacheList(): void {
-    writeJson("tasks.json", { tasks: this.snapshot.tasks, intents: this.snapshot.intents });
+    try {
+      writeJson("tasks.json", { tasks: this.snapshot.tasks, intents: this.snapshot.intents });
+    } catch {
+      // The authoritative mirror and outbox can rebuild this cache.
+    }
   }
 
   private start(): void {
@@ -296,7 +296,27 @@ class CloudTaskStore {
   }
 
   async create(input: LocalTaskInput): Promise<void> {
-    await this.write([createLocalTask(input, new Date().toISOString())]);
+    const pending = this.creating.get(input.id);
+    if (pending) return pending;
+    if (this.has(input.id)) return;
+    const task = createLocalTask(input, new Date().toISOString());
+    const persist = async () => {
+      // Publish the new ID only after it is recoverable. A simultaneous Add must
+      // not acknowledge the board while the phone is still writing its outbox.
+      const queued = await this.engine.onLocalTask(task.id, task);
+      if (!this.has(task.id)) {
+        const tasks = [...this.snapshot.tasks, task];
+        if (!queued) {
+          // Before the first cloud merge the list is the only durable copy.
+          writeJson("tasks.json", { tasks, intents: this.snapshot.intents });
+        }
+        this.emit({ tasks }, queued);
+      }
+      this.scheduleSync();
+    };
+    const write = persist().finally(() => this.creating.delete(input.id));
+    this.creating.set(input.id, write);
+    return write;
   }
 
   async patch(taskId: TaskId, patch: TaskPatch): Promise<boolean> {

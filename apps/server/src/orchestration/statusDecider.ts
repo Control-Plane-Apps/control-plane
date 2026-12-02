@@ -682,6 +682,7 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
       ...rest,
       state: "needs-you",
       kind: "your-move",
+      userUndoFrom: command.version,
       kindSince: nextStatusVersion(command.version, command.createdAt),
       updatedAt: command.createdAt,
     });
@@ -705,7 +706,9 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
   }
   return yield* statusEvent(command, status.id, {
     ...status,
-    ...(command.action === "done" ? { userDoneFrom: command.version } : {}),
+    ...(command.action === "done"
+      ? { userDoneFrom: command.version }
+      : { taskAddedFrom: command.version }),
     state: "done",
     kind: "done",
     doneAt: command.createdAt,

@@ -9,7 +9,13 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import { TaskId } from "./taskId.ts";
-import { ProjectStatus, ProjectStatusDecision, ProjectStatusId } from "./projectStatus.ts";
+import {
+  ProjectStatus,
+  ProjectStatusDecision,
+  ProjectStatusId,
+  statusKindOf,
+  statusKindSince,
+} from "./projectStatus.ts";
 
 /** An open question together with its server-owned routing identity. */
 export const AssistantNeedsYouEntry = Schema.Struct({
@@ -29,6 +35,7 @@ export const AssistantNeedsYouMachine = Schema.Struct({
   label: Schema.String,
   /** Source snapshot version, including empty boards, for comparing cached copies. */
   snapshotSequence: Schema.optional(NonNegativeInt),
+  statusActions: Schema.optionalKey(Schema.Boolean),
   state: Schema.Literals(["online", "offline", "error"]),
   detail: Schema.optional(Schema.String),
 });
@@ -52,11 +59,46 @@ export const AssistantStatusActionInput = Schema.Struct({
   coordinatorThreadId: ThreadId,
   statusId: ProjectStatusId,
   version: IsoDateTime,
+  taskId: Schema.optionalKey(TaskId),
   action: Schema.Literals(["prepare-task", "task-added", "done", "undo-done"]),
 });
 export type AssistantStatusActionInput = typeof AssistantStatusActionInput.Type;
-export const AssistantStatusActionResult = Schema.Struct({ taskId: Schema.optional(TaskId) });
+export const AssistantStatusActionResult = Schema.Struct({
+  taskId: Schema.optional(TaskId),
+  alreadyAdded: Schema.optionalKey(Schema.Boolean),
+});
 export type AssistantStatusActionResult = typeof AssistantStatusActionResult.Type;
+
+/** Confirm a lost reply only from the exact action version or reserved task. */
+export function reconciledStatusAction(
+  input: AssistantStatusActionInput,
+  row: ProjectStatus | undefined,
+): AssistantStatusActionResult | undefined {
+  if (!row || row.id !== input.statusId) return undefined;
+  const kind = statusKindOf(row);
+  switch (input.action) {
+    case "prepare-task":
+      if (kind === "done" && row.taskAddedFrom === input.version && row.taskId)
+        return { taskId: row.taskId, alreadyAdded: true };
+      return kind === "your-move" && statusKindSince(row) === input.version && row.taskId
+        ? { taskId: row.taskId }
+        : undefined;
+    case "task-added":
+      return kind === "done" &&
+        !row.userDoneFrom &&
+        row.taskId &&
+        (row.taskAddedFrom === undefined
+          ? row.taskId === input.taskId
+          : row.taskAddedFrom === input.version &&
+            (input.taskId === undefined || row.taskId === input.taskId))
+        ? {}
+        : undefined;
+    case "done":
+      return kind === "done" && row.userDoneFrom === input.version ? {} : undefined;
+    case "undo-done":
+      return kind === "your-move" && row.userUndoFrom === input.version ? {} : undefined;
+  }
+}
 
 export const AssistantNeedsYouResult = Schema.Struct({
   boards: Schema.optional(Schema.Array(AssistantStatusBoard)),

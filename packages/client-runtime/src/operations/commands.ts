@@ -4,6 +4,8 @@ import {
   type ClientOrchestrationCommand,
 } from "@t3tools/contracts";
 import * as Crypto from "effect/Crypto";
+import * as Stream from "effect/Stream";
+import * as Option from "effect/Option";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
@@ -13,6 +15,7 @@ import {
   type EnvironmentRpcSuccess,
   type EnvironmentRpcUnavailableError,
   request,
+  subscribe,
 } from "../rpc/client.ts";
 
 type CommandType = ClientOrchestrationCommand["type"];
@@ -34,7 +37,7 @@ export type ReorderProjectInput = CommandInput<"project.reorder">;
 export type DeleteProjectInput = CommandInput<"project.delete">;
 export type AutomateProjectStatusInput = CommandInput<"project.status.automate">;
 export type DismissProjectStatusInput = CommandInput<"project.status.dismiss">;
-export type CreateTaskInput = CommandInput<"task.create">;
+export type CreateTaskInput = CommandInput<"task.create"> & { readonly reserved?: boolean };
 export type UpdateTaskInput = CommandInput<"task.update">;
 export type DeleteTaskInput = CommandInput<"task.delete">;
 export type RespondToTaskProposalInput = CommandInput<"task.proposal.respond">;
@@ -179,7 +182,37 @@ function taskCommand<
 }
 
 /** The user's own task writes. Coordinators can only propose, through their MCP tool. */
-export const createTask = taskCommand("task.create");
+const dispatchTaskCreate = taskCommand("task.create");
+export const createTask = Effect.fn("EnvironmentCommands.createTask")(function* ({
+  reserved,
+  ...input
+}: CreateTaskInput) {
+  if (!reserved) return yield* dispatchTaskCreate(input);
+  // Every device and relaunch presents the same receipt for the reserved task.
+  return yield* dispatchTaskCreate({
+    ...input,
+    commandId: CommandId.make(`status-task:${input.taskId}`),
+  }).pipe(
+    Effect.catch((failure) =>
+      Effect.gen(function* () {
+        // Task Sync may already have applied the task here, without a local create receipt.
+        const current = yield* subscribe(ORCHESTRATION_WS_METHODS.subscribeShell, {}).pipe(
+          Stream.filter((item) => item.kind === "snapshot"),
+          Stream.runHead,
+          Effect.timeoutOption("4 seconds"),
+          Effect.map(Option.flatten),
+          Effect.orElseSucceed(() => Option.none()),
+        );
+        if (
+          Option.isSome(current) &&
+          current.value.snapshot.tasks?.some((task) => task.id === input.taskId)
+        )
+          return { sequence: current.value.snapshot.snapshotSequence };
+        return yield* Effect.fail(failure);
+      }),
+    ),
+  );
+});
 export const updateTask = taskCommand("task.update");
 export const deleteTask = taskCommand("task.delete");
 export const respondToTaskProposal = taskCommand("task.proposal.respond");

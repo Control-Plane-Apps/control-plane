@@ -10,6 +10,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import * as NodeCrypto from "node:crypto";
 import {
+  supportsAssistantStatusActions,
   CommandId,
   HANDOFF_TRANSCRIPT_MAX_CHARS,
   ProjectId,
@@ -168,6 +169,7 @@ export interface AgentMachinesShape {
   /** How this machine is named to a linked one. */
   readonly homeLabel: Effect.Effect<string>;
   /** Every linked machine, enabled for placement or not: all are in the Assistant's reach. */
+  readonly statusActionsFor?: (id: string) => boolean | undefined;
   readonly linked: Effect.Effect<ReadonlyArray<{ readonly id: string; readonly label: string }>>;
   /** Posts one cross-server reach op; fails fast for a few seconds after a failed call. */
   readonly reach: (
@@ -268,7 +270,7 @@ const make = Effect.gen(function* () {
   const health = new Map<string, Health>();
   const lastSeen = new Map<string, number>();
   const shells = new Map<string, { snapshot: OrchestrationShellSnapshot; atMs: number }>();
-  const identities = new Map<string, number>();
+  const identities = new Map<string, { verifiedAt: number; statusActions: boolean }>();
   const renewal = new Map<string, RenewalTrouble>();
   const linkChanges = yield* Queue.sliding<void>(1);
   /** Serializes token writes: a renewal in flight can never restore a token unlink removed. */
@@ -334,11 +336,14 @@ const make = Effect.gen(function* () {
           detail: "This machine needs to be linked again.",
         });
       }
-      const verifiedAt = identities.get(machineId);
+      const verifiedAt = identities.get(machineId)?.verifiedAt;
       const now = yield* nowMs;
       if (freshIdentity || verifiedAt === undefined || now - verifiedAt > IDENTITY_TTL_MS) {
-        yield* requirePeerIdentity(config.baseUrl, machineId);
-        identities.set(machineId, now);
+        const descriptor = yield* requirePeerIdentity(config.baseUrl, machineId);
+        identities.set(machineId, {
+          verifiedAt: now,
+          statusActions: supportsAssistantStatusActions(descriptor),
+        });
       }
       const result = yield* use({ baseUrl: config.baseUrl, token: stored.value.token, config });
       yield* record(machineId, { status: "connected" });
@@ -1687,6 +1692,7 @@ const make = Effect.gen(function* () {
         detail: "The linked machine refused the token.",
       }).pipe(Effect.asVoid),
     homeLabel: environment.getDescriptor.pipe(Effect.map((descriptor) => descriptor.label)),
+    statusActionsFor: (id) => identities.get(id)?.statusActions,
     linked: settingsService.getSettings.pipe(
       Effect.map((settings) =>
         Object.entries(settings.agentPlacement.machines).map(([id, config]) => ({

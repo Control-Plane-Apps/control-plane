@@ -2,9 +2,11 @@ import * as NodeCrypto from "node:crypto";
 import {
   AssistantNeedsYouError,
   CommandId,
+  reconciledStatusAction,
   TaskId,
   type AssistantStatusActionInput,
 } from "@t3tools/contracts";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -41,7 +43,7 @@ export const makeStatusUserAction = Effect.gen(function* () {
       const taskId = TaskId.make(NodeCrypto.randomUUID());
       // Every preparation validates the row again. A completed transfer can safely replay its receipt.
       const receipt = input.action === "prepare-task" ? NodeCrypto.randomUUID() : key;
-      yield* engine
+      const dispatched = yield* engine
         .dispatch({
           type: "project.status.action",
           commandId: CommandId.make(`status-action:${input.action}:${receipt}`),
@@ -53,8 +55,14 @@ export const makeStatusUserAction = Effect.gen(function* () {
           taskId,
           createdAt: DateTime.formatIso(yield* DateTime.now),
         })
-        .pipe(Effect.mapError((e) => new AssistantNeedsYouError({ detail: e.message })));
-      if (input.action !== "prepare-task") return {};
+        .pipe(
+          Effect.mapError((e) => new AssistantNeedsYouError({ detail: e.message })),
+          Effect.result,
+        );
+      if (input.action !== "prepare-task") {
+        if (Result.isFailure(dispatched)) return yield* dispatched.failure;
+        return {};
+      }
       const shell = yield* snapshots.getProjectShellById(input.projectId).pipe(
         Effect.mapError(
           () =>
@@ -63,13 +71,20 @@ export const makeStatusUserAction = Effect.gen(function* () {
             }),
         ),
       );
-      const row = Option.getOrUndefined(shell)?.assistant?.statuses?.find(
-        (row) => row.id === input.statusId,
-      );
-      if (!row?.taskId || row.kind !== "your-move" || row.kindSince !== input.version)
-        return yield* new AssistantNeedsYouError({
-          detail: "This action changed while reserving the task. Refresh the board.",
-        });
-      return { taskId: row.taskId };
+      const project = Option.getOrUndefined(shell);
+      const board = project?.assistant;
+      const row =
+        project?.deletedAt == null &&
+        board?.archivedAt == null &&
+        board?.coordinatorThreadId === input.coordinatorThreadId
+          ? board.statuses?.find((entry) => entry.id === input.statusId)
+          : undefined;
+      const saved = reconciledStatusAction(input, row);
+      if (saved?.alreadyAdded) return saved;
+      if (Result.isFailure(dispatched)) return yield* dispatched.failure;
+      if (saved) return saved;
+      return yield* new AssistantNeedsYouError({
+        detail: "This action changed while reserving the task. Refresh the board.",
+      });
     });
 });

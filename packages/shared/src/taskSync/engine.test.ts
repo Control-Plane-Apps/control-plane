@@ -233,6 +233,17 @@ describe("TaskSyncEngine", () => {
     expect(cloud.tasks.get("local-1")?.scheduledDate).toBe("2026-11-13");
   });
 
+  it("orders a newly persisted task after an older one before the UI publishes it", async () => {
+    const cloud = new FakeCloud();
+    cloud.seedTask({ id: "earlier", title: "Earlier task", sortOrder: 19 });
+    const { engine } = setup(cloud);
+    await engine.verify("fixture@example.invalid", "123456");
+    const added = localTask("next", { createdAt: "2026-12-02T12:00:00.000Z" });
+    expect(await engine.onLocalTask(added.id, added)).toBe(true);
+    await engine.sync();
+    expect(cloud.tasks.get("next")?.sortOrder).toBe(20);
+  });
+
   it("queues local edits only after the first merge, and pushes them on the next sync", async () => {
     const cloud = new FakeCloud();
     cloud.seedTask({ id: "t1", title: "Draft list", scheduledDate: "2026-11-13" });

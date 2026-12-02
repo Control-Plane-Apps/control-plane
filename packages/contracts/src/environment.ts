@@ -162,6 +162,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Server stores the coordinator's Status board (`statuses` on the assistant marker).
       Absent on older and upstream servers, so clients hide the Status panel. */
   projectStatus: Schema.optionalKey(Schema.Boolean),
+  /** Supports versioned user actions on local and linked Project status boards. */
+  assistantStatusActions: Schema.optionalKey(Schema.Boolean),
   /** Server stores personal Tasks (`tasks` on the shell snapshot). Absent on older
       and upstream servers, so clients hide Tasks. */
   tasks: Schema.optionalKey(Schema.Boolean),
@@ -223,6 +225,18 @@ export const ExecutionEnvironmentDescriptor = Schema.Struct({
   capabilities: ExecutionEnvironmentCapabilities,
 });
 export type ExecutionEnvironmentDescriptor = typeof ExecutionEnvironmentDescriptor.Type;
+
+/** 0.0.106 shipped status actions before the feature had a capability flag. */
+export function supportsAssistantStatusActions(
+  descriptor: Pick<ExecutionEnvironmentDescriptor, "serverVersion" | "capabilities">,
+): boolean {
+  const advertised = descriptor.capabilities.assistantStatusActions;
+  if (advertised !== undefined) return advertised;
+  const version = /^(\d+)\.(\d+)\.(\d+)(?:\+[^ ]+)?$/.exec(descriptor.serverVersion);
+  return (
+    !!version && (Number(version[1]) > 0 || Number(version[2]) > 0 || Number(version[3]) >= 106)
+  );
+}
 
 export const EnvironmentConnectionState = Schema.Literals([
   "connecting",
