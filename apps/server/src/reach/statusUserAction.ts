@@ -71,12 +71,9 @@ export const makeStatusUserAction = Effect.gen(function* () {
             }),
         ),
       );
-      const project = Option.getOrUndefined(shell);
-      const board = project?.assistant;
+      const board = Option.getOrUndefined(shell)?.assistant;
       const row =
-        project?.deletedAt == null &&
-        board?.archivedAt == null &&
-        board?.coordinatorThreadId === input.coordinatorThreadId
+        board?.archivedAt == null && board?.coordinatorThreadId === input.coordinatorThreadId
           ? board.statuses?.find((entry) => entry.id === input.statusId)
           : undefined;
       const saved = reconciledStatusAction(input, row);
