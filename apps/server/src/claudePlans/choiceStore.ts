@@ -21,6 +21,11 @@ export class ClaudePlanChoiceStore {
       revision INTEGER NOT NULL, identity TEXT, accountId TEXT,
       PRIMARY KEY (owner, instance, role)
     ) STRICT`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS claude_plan_receipts (
+      owner TEXT NOT NULL, machine TEXT NOT NULL, instance TEXT NOT NULL, role TEXT NOT NULL,
+      revision INTEGER NOT NULL, status TEXT NOT NULL,
+      PRIMARY KEY(owner, machine, instance, role)
+    ) STRICT`);
   }
 
   close() {
@@ -28,28 +33,117 @@ export class ClaudePlanChoiceStore {
   }
 
   get(owner: string, instance: string, role: ClaudePlanRole): StoredChoice {
-    const row = this.db.prepare(
-      "SELECT revision, identity, accountId FROM claude_plan_choices WHERE owner=? AND instance=? AND role=?",
-    ).get(owner, instance, role);
-    return row ? {
-      revision: Number(row.revision),
-      identity: row.identity === null ? null : String(row.identity),
-      accountId: row.accountId === null ? null : String(row.accountId),
-    } : initialChoice;
+    const row = this.db
+      .prepare(
+        "SELECT revision, identity, accountId FROM claude_plan_choices WHERE owner=? AND instance=? AND role=?",
+      )
+      .get(owner, instance, role);
+    return row
+      ? {
+          revision: Number(row.revision),
+          identity: row.identity === null ? null : String(row.identity),
+          accountId: row.accountId === null ? null : String(row.accountId),
+        }
+      : initialChoice;
   }
 
-  /** The owner compares and increments in the same write transaction. */
-  set(owner: string, instance: string, role: ClaudePlanRole, expectedRevision: number, accountId: string | null, identity: string | null) {
+  receipt(
+    owner: string,
+    machine: string,
+    instance: string,
+    role: ClaudePlanRole,
+    revision: number,
+  ) {
+    const status = this.db
+      .prepare(
+        "SELECT status FROM claude_plan_receipts WHERE owner=? AND machine=? AND instance=? AND role=? AND revision=?",
+      )
+      .get(owner, machine, instance, role, revision)?.status;
+    return status === "switched" || status === "needsSignIn" || status === "updateRequired"
+      ? status
+      : "waiting";
+  }
+
+  acknowledge(
+    owner: string,
+    machine: string,
+    instance: string,
+    role: ClaudePlanRole,
+    revision: number,
+    status: string,
+  ) {
+    this.db
+      .prepare(`INSERT INTO claude_plan_receipts VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(owner,machine,instance,role) DO UPDATE SET revision=excluded.revision,status=excluded.status
+      WHERE excluded.revision >= revision`)
+      .run(owner, machine, instance, role, revision, status);
+  }
+
+  assignments(owner: string) {
+    return this.db
+      .prepare("SELECT instance, role, revision, identity FROM claude_plan_choices WHERE owner=?")
+      .all(owner);
+  }
+
+  /** A pending identity fences older deliveries while the previous account remains active. */
+  receive(
+    owner: string,
+    instance: string,
+    role: ClaudePlanRole,
+    revision: number,
+    identity: string | null,
+    matchedAccount: string | null,
+  ) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const previous = this.get(owner, instance, role);
-      if (previous.revision !== expectedRevision) throw new Error("The choice changed. Refresh and try again.");
-      const revision = expectedRevision + 1;
-      this.db.prepare(`INSERT INTO claude_plan_choices (owner, instance, role, revision, identity, accountId)
+      if (
+        revision < previous.revision ||
+        (revision === previous.revision && identity !== previous.identity)
+      ) {
+        throw new Error("Stale Claude plan revision.");
+      }
+      const waiting = identity !== null && matchedAccount === null;
+      this.db
+        .prepare(`INSERT INTO claude_plan_choices (owner, instance, role, revision, identity, accountId)
         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(owner, instance, role) DO UPDATE SET
-        revision=excluded.revision, identity=excluded.identity, accountId=excluded.accountId`).run(
-        owner, instance, role, revision, identity, accountId,
-      );
+        revision=excluded.revision, identity=excluded.identity, accountId=excluded.accountId`)
+        .run(
+          owner,
+          instance,
+          role,
+          revision,
+          identity,
+          waiting ? previous.accountId : matchedAccount,
+        );
+      this.db.exec("COMMIT");
+      return waiting ? ("needsSignIn" as const) : ("switched" as const);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** The owner compares and increments in the same write transaction. */
+  set(
+    owner: string,
+    instance: string,
+    role: ClaudePlanRole,
+    expectedRevision: number,
+    accountId: string | null,
+    identity: string | null,
+  ) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const previous = this.get(owner, instance, role);
+      if (previous.revision !== expectedRevision)
+        throw new Error("The choice changed. Refresh and try again.");
+      const revision = expectedRevision + 1;
+      this.db
+        .prepare(`INSERT INTO claude_plan_choices (owner, instance, role, revision, identity, accountId)
+        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(owner, instance, role) DO UPDATE SET
+        revision=excluded.revision, identity=excluded.identity, accountId=excluded.accountId`)
+        .run(owner, instance, role, revision, identity, accountId);
       this.db.exec("COMMIT");
       return { previous, revision };
     } catch (error) {

@@ -219,6 +219,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 
 export const ExecutionEnvironmentDescriptor = Schema.Struct({
+  claudePlanOwnerEnvironmentId: Schema.optionalKey(EnvironmentId),
   environmentId: EnvironmentId,
   label: TrimmedNonEmptyString,
   platform: ExecutionEnvironmentPlatform,

@@ -1,3 +1,4 @@
+import { CLAUDE_PLAN_PEER_PATH, type ClaudePlanAssignment } from "../claudePlans/peer.ts";
 /**
  * The home server's HTTP client for a linked machine. It uses only the
  * environment routes every server already serves, with a bearer token limited
@@ -540,3 +541,22 @@ export const retirePeerToken = (
   token: string,
 ): Effect.Effect<void, PeerError, HttpClient.HttpClient> =>
   postLinkToken(baseUrl, LINK_RETIRE_ROUTE_PATH, token, {}).pipe(Effect.asVoid);
+
+export const sendClaudePlanAssignment = (
+  baseUrl: string,
+  token: string,
+  assignment: ClaudePlanAssignment,
+) =>
+  postLinkToken(baseUrl, CLAUDE_PLAN_PEER_PATH, token, assignment).pipe(
+    Effect.flatMap((body) => {
+      const receipt = Schema.decodeUnknownOption(
+        Schema.Struct({
+          status: Schema.Literals(["switched", "needsSignIn"]),
+          revision: Schema.Int,
+        }),
+      )(body);
+      return Option.isSome(receipt) && receipt.value.revision === assignment.revision
+        ? Effect.succeed(receipt.value.status)
+        : Effect.fail(new PeerError({ kind: "rejected", detail: "Invalid Claude plan receipt." }));
+    }),
+  );

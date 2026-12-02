@@ -1,3 +1,7 @@
+import { join } from "node:path";
+import { ServerConfig } from "../config.ts";
+import { ClaudePlanChoiceStore } from "../claudePlans/choiceStore.ts";
+import { ClaudePlanAssignment } from "../claudePlans/peer.ts";
 /**
  * Linked machines: linking, tokens, health, and the inputs placement needs.
  * The bearer token lives in the secret store, never in settings, and is sent
@@ -60,6 +64,7 @@ import {
   PeerError,
   postPeerReach,
   renewPeerToken,
+  sendClaudePlanAssignment,
   requirePeerIdentity,
   retirePeerToken,
   validatePeerBaseUrl,
@@ -131,6 +136,7 @@ export interface PlacementInputs {
 }
 
 export interface AgentMachinesShape {
+  readonly syncClaudePlans?: Effect.Effect<void>;
   readonly manage: (
     input: AgentMachinesInput,
   ) => Effect.Effect<AgentMachinesResult, AgentMachinesError>;
@@ -1657,8 +1663,56 @@ const make = Effect.gen(function* () {
       }
     });
 
+  const syncClaudePlans = Effect.gen(function* () {
+    const owner = process.env.T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID?.trim();
+    if (!owner || owner !== (yield* environment.getDescriptor).environmentId) return;
+    const peers = Object.keys((yield* placementSettings).machines).filter((id) => id !== owner);
+    if (!peers.length) return;
+    const server = yield* ServerConfig;
+    const db = new ClaudePlanChoiceStore(join(server.stateDir, "claude-plan-choices.sqlite"));
+    yield* Effect.gen(function* () {
+      for (const row of db.assignments(owner)) {
+        const assignment = Schema.decodeUnknownSync(ClaudePlanAssignment)({
+          instanceId: row.instance,
+          role: row.role,
+          revision: row.revision,
+          identity: row.identity,
+        });
+        for (const peer of peers) {
+          if (
+            db.receipt(owner, peer, assignment.instanceId, assignment.role, assignment.revision) ===
+            "switched"
+          )
+            continue;
+          const status = yield* withPeer(peer, ({ baseUrl, token }) =>
+            sendClaudePlanAssignment(baseUrl, token, assignment),
+          ).pipe(
+            Effect.catch((error) =>
+              Effect.succeed(error.kind === "incompatible" ? "updateRequired" : "waiting"),
+            ),
+          );
+          db.acknowledge(
+            owner,
+            peer,
+            assignment.instanceId,
+            assignment.role,
+            assignment.revision,
+            status,
+          );
+        }
+      }
+    }).pipe(Effect.ensuring(Effect.sync(() => db.close())));
+  });
+  const serverConfig = yield* Effect.serviceOption(ServerConfig);
+
   return {
     manage,
+    syncClaudePlans: Option.isSome(serverConfig)
+      ? syncClaudePlans.pipe(
+          Effect.provideService(ServerConfig, serverConfig.value),
+          Effect.ignoreCause,
+        )
+      : Effect.void,
     resolveModel: (id, projectId, base, requested) =>
       withPeer(id, ({ baseUrl, token }) =>
         fetchPeerReadiness(
@@ -1759,6 +1813,10 @@ export const AgentMachinesLive = Layer.effect(AgentMachines, make);
 export const AgentMachineLinkRenewalLive = Layer.effectDiscard(
   Effect.gen(function* () {
     const machines = yield* AgentMachines;
+    if (machines.syncClaudePlans)
+      yield* forkParked(
+        machines.syncClaudePlans.pipe(Effect.repeat(Schedule.spaced("30 seconds"))),
+      );
     yield* forkParked(
       Effect.gen(function* () {
         while (true) {

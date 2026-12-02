@@ -210,6 +210,13 @@ export const make = Effect.gen(function* () {
   const hostTimeZone = (yield* HostTimeZoneSource)();
 
   const descriptor: ExecutionEnvironmentDescriptor = {
+    ...(process.env.T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID?.trim()
+      ? {
+          claudePlanOwnerEnvironmentId: EnvironmentId.make(
+            process.env.T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID.trim(),
+          ),
+        }
+      : {}),
     environmentId,
     label,
     platform: {

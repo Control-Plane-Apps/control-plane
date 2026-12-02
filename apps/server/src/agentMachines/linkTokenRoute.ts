@@ -1,3 +1,10 @@
+import { join } from "node:path";
+import { ClaudePlanAssignment, CLAUDE_PLAN_PEER_PATH } from "../claudePlans/peer.ts";
+import { claudeAccountIdentity, probeClaudeAccounts } from "../claudePlans/accounts.ts";
+import { ClaudePlanChoiceStore } from "../claudePlans/choiceStore.ts";
+import { ServerConfig } from "../config.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 /**
  * `POST /api/agent-machine/renew` and `POST /api/agent-machine/retire`: a
  * linked machine trades its link token for a fresh one, and later gives the
@@ -19,6 +26,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstab
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { bearerOnly } from "../reach/route.ts";
 import {
+  linkSubjectHolder,
   isLinkTokenScopes,
   LINK_HOLDER_ID_PATTERN,
   LINK_RENEW_ROUTE_PATH,
@@ -101,7 +109,53 @@ export const retire = Effect.gen(function* () {
   return HttpServerResponse.jsonUnsafe({ revoked });
 });
 
+const receivePlan = Effect.gen(function* () {
+  const authenticated = yield* authenticateLinkToken;
+  if ("reject" in authenticated) return authenticated.reject;
+  const holder = linkSubjectHolder(authenticated.session.subject);
+  const owner = process.env.T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID?.trim();
+  if (!holder || holder !== owner) return HttpServerResponse.text("Forbidden", { status: 403 });
+  const self = (yield* (yield* ServerEnvironment).getDescriptor).environmentId;
+  const settings = yield* (yield* ServerSettingsService).getSettings;
+  if (self === owner || !Object.hasOwn(settings.agentPlacement.machines, owner)) {
+    return HttpServerResponse.text("Forbidden", { status: 403 });
+  }
+  const body = Schema.decodeUnknownOption(Schema.fromJsonString(ClaudePlanAssignment))(
+    yield* authenticated.request.text,
+  );
+  if (Option.isNone(body)) return HttpServerResponse.text("Bad Request", { status: 400 });
+  const { instanceId, role, revision, identity } = body.value;
+  const accounts = yield* probeClaudeAccounts(settings, instanceId);
+  const matches = accounts.filter(
+    (entry) => entry.email && claudeAccountIdentity(entry.email) === identity,
+  );
+  const stateDir = (yield* ServerConfig).stateDir;
+  const result = yield* Effect.try(() => {
+    const store = new ClaudePlanChoiceStore(join(stateDir, "claude-plan-choices.sqlite"));
+    try {
+      return store.receive(
+        owner,
+        instanceId,
+        role,
+        revision,
+        identity,
+        matches.length === 1 ? matches[0]!.id : null,
+      );
+    } finally {
+      store.close();
+    }
+  }).pipe(Effect.option);
+  return Option.isNone(result)
+    ? HttpServerResponse.text("Conflicting revision", { status: 409 })
+    : HttpServerResponse.jsonUnsafe({ status: result.value, revision });
+}).pipe(
+  Effect.catchCause(() =>
+    Effect.succeed(HttpServerResponse.text("Plan update failed", { status: 503 })),
+  ),
+);
+
 export const linkTokenRouteLayer = Layer.mergeAll(
+  HttpRouter.add("POST", CLAUDE_PLAN_PEER_PATH, receivePlan),
   HttpRouter.add("POST", LINK_RENEW_ROUTE_PATH, renew),
   HttpRouter.add("POST", LINK_RETIRE_ROUTE_PATH, retire),
 );
