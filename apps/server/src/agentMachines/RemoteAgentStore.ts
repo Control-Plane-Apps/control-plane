@@ -44,6 +44,8 @@ export class RemoteAgentStoreError extends Schema.TaggedError<RemoteAgentStoreEr
 
 export interface RemoteAgentStoreShape {
   readonly list: Effect.Effect<ReadonlyArray<RemoteAgentRecord>, RemoteAgentStoreError>;
+  /** Read the atomically replaced registry while a shell reader holds a SQLite transaction. */
+  readonly listForStatus: RemoteAgentStoreShape["list"];
   /** Verify the on-disk association inventory before a coordinator move. */
   readonly listForMove: Effect.Effect<ReadonlyArray<RemoteAgentRecord>, RemoteAgentStoreError>;
   /** Atomically replace this fenced Project's associations, preserving records belonging to others. */
@@ -306,6 +308,17 @@ const make = Effect.gen(function* () {
 
   return {
     list,
+    // Writers take the registry semaphore before SQLite. Shell readers already
+    // hold SQLite, so read the complete old or new file without that semaphore.
+    listForStatus: read.pipe(
+      Effect.flatMap((records) =>
+        Option.isSome(records)
+          ? Effect.succeed(records.value)
+          : Effect.fail(
+              new RemoteAgentStoreError({ detail: "Could not read linked agent placements." }),
+            ),
+      ),
+    ),
     listForMove,
     replaceForMove,
     get,

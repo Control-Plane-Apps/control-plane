@@ -134,6 +134,11 @@ has one row per workstream. Expand a row to see its details and linked agents.
   (`statusStallMinutes` in the server settings; 0 turns it off). The coordinator gets one message
   asking it to update or close the row, and is also reminded whenever an agent on a row finishes,
   fails, or is stopped or settled.
+- An agent running on a linked machine shows its title, state and machine in the expanded row.
+  Open it from a client connected to that machine. When the home server loses contact, Status
+  shows the machine as unreachable. It allows one minute for a reconnect before warning that
+  activity is unconfirmed. The usual stall timer counts from the outage or the latest row update,
+  whichever is later.
 - On a stale or stalled row, expand it and choose **Ask for update** to start a reply asking for
   one.
 - Marking a workstream done removes it from the board immediately. Rows explicitly linked to a

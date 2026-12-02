@@ -1,9 +1,10 @@
 import * as Schema from "effect/Schema";
 
+import { AgentPhase } from "./agentPhase.ts";
 import { TaskId } from "./taskId.ts";
 import { OrchestrationRemoteUserMessageSource } from "./remoteUserSource.ts";
 
-import { IsoDateTime, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { EnvironmentId, IsoDateTime, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 // Fork-owned. A Project's Status board: one record per workstream, written by
 // the coordinator through `cp_status_set`. Imports only baseSchemas so
@@ -123,6 +124,31 @@ export const ProjectStatusDecision = Schema.Struct({
 });
 export type ProjectStatusDecision = typeof ProjectStatusDecision.Type;
 
+export const StatusRemoteAgent = Schema.Struct({
+  threadId: ThreadId,
+  machineId: EnvironmentId,
+  machineLabel: TrimmedNonEmptyString,
+  title: Schema.String,
+  phase: AgentPhase,
+  state: Schema.Literals(["pending", "open", "settled", "lost"]),
+  createdAt: IsoDateTime,
+  lastActivityAt: Schema.NullOr(IsoDateTime),
+  endedAt: Schema.NullOr(IsoDateTime),
+  unreachableSince: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+});
+export type StatusRemoteAgent = typeof StatusRemoteAgent.Type;
+
+export function statusRemoteAgentLabel(agent: StatusRemoteAgent): string {
+  const state =
+    (agent.state === "open" || agent.state === "pending") &&
+    (agent.unreachableSince || agent.phase === "stale")
+      ? "machine unreachable"
+      : agent.state === "open"
+        ? agent.phase.replaceAll("_", " ")
+        : agent.state;
+  return `${agent.title} · ${state} · ${agent.machineLabel}`;
+}
+
 export const ProjectStatus = Schema.Struct({
   ...kindFields,
   scheduleId: Schema.optional(TrimmedNonEmptyString),
@@ -137,6 +163,7 @@ export const ProjectStatus = Schema.Struct({
   detail: Schema.optional(TrimmedNonEmptyString),
   /** Agent threads on this workstream; the UI shows their live state. */
   agents: Schema.optional(Schema.Array(ThreadId)),
+  remoteAgents: Schema.optionalKey(Schema.Array(StatusRemoteAgent)),
   decision: Schema.optional(ProjectStatusDecision),
   taskId: Schema.optional(TaskId),
   taskAddedFrom: Schema.optional(IsoDateTime),
@@ -371,7 +398,9 @@ export function statusReplyText(title: string, body: string, ref?: StatusReplyRe
 /** Action cards name the item being discussed. Other workstreams can name a linked conversation. */
 export function statusReplyDisplayTitle(
   statusTitle: string,
-  status: Pick<ProjectStatus, "agents" | "state" | "kind" | "decision"> | undefined,
+  status:
+    | Pick<ProjectStatus, "agents" | "remoteAgents" | "state" | "kind" | "decision">
+    | undefined,
   threadTitle: (id: ThreadId) => string | null,
 ): string {
   if (status) {
@@ -380,7 +409,12 @@ export function statusReplyDisplayTitle(
   }
   const agents = status?.agents;
   const only = agents?.length === 1 ? agents[0] : undefined;
-  return (only && threadTitle(only)) || statusTitle;
+  return (
+    (only &&
+      (status?.remoteAgents?.find((agent) => agent.threadId === only)?.title ??
+        threadTitle(only))) ||
+    statusTitle
+  );
 }
 
 export function composerReplyLabel(title: string, who: string): string {
@@ -489,6 +523,7 @@ export function answeredLabel(decision: {
  * importing only baseSchemas.
  */
 export interface StatusAgentShell {
+  readonly unreachable?: boolean;
   readonly archivedAt: string | null;
   readonly settledAt: string | null;
   readonly hasPendingApprovals: boolean;
@@ -516,6 +551,28 @@ export function isStatusAgentLive(shell: StatusAgentShell | null): boolean {
   if (session === "running" || session === "starting") return true;
   if (session === "error") return false;
   return shell.backgroundLiveness === "working" || shell.backgroundLiveness === "monitoring";
+}
+
+/** Allow one minute for a transient disconnect, then use the configured stall clock. */
+export function remoteStatusAgentShell(agent: StatusRemoteAgent, nowMs: number): StatusAgentShell {
+  const open = agent.state === "open" || agent.state === "pending";
+  const unreachable = open && (agent.unreachableSince != null || agent.phase === "stale");
+  const at = agent.endedAt ?? agent.unreachableSince ?? agent.lastActivityAt ?? agent.createdAt;
+  const inGrace = unreachable && nowMs - Date.parse(at) < 60_000;
+  const live =
+    open && (unreachable ? inGrace : agent.phase === "running" || agent.phase === "starting");
+  return {
+    unreachable,
+    archivedAt: agent.state === "lost" ? at : null,
+    settledAt: agent.state === "settled" ? at : null,
+    hasPendingApprovals: open && !unreachable && agent.phase === "waiting_for_approval",
+    hasPendingUserInput: open && !unreachable && agent.phase === "waiting_for_input",
+    session: { status: live ? "running" : "idle", updatedAt: at },
+    latestTurn:
+      agent.phase === "completed" && !unreachable
+        ? { state: "completed", requestedAt: at, startedAt: null, completedAt: at }
+        : null,
+  };
 }
 
 function latestMs(values: ReadonlyArray<string | null | undefined>): number | null {
@@ -601,7 +658,13 @@ export function statusStallOf(
   if (idleMs < stallMinutes * 60_000) return null;
   const duration = formatStallDuration(idleMs);
   return linked
-    ? { kind: "agents-stopped", sinceMs, reason: `No agent running for ${duration}` }
+    ? {
+        kind: "agents-stopped",
+        sinceMs,
+        reason: agents.some((agent) => agent?.unreachable)
+          ? `Cannot confirm agent activity for ${duration}`
+          : `No agent running for ${duration}`,
+      }
     : { kind: "no-agents", sinceMs, reason: `No update for ${duration}` };
 }
 

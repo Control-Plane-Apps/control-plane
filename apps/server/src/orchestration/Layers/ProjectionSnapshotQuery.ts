@@ -1,4 +1,8 @@
 import {
+  makeStatusPlacements,
+  withStatusPlacements,
+} from "../../agentMachines/statusPlacements.ts";
+import {
   AgentSessionImportSource,
   ApprovalRequestId,
   ChatAttachment,
@@ -16,6 +20,7 @@ import {
   OrchestrationThread,
   OrchestrationThreadDetailSnapshot,
   ProjectAssistant,
+  type RemoteAgentRecord,
   ProjectScript,
   ProjectIconOverride,
   TurnId,
@@ -411,6 +416,7 @@ function mapSessionRow(
 function mapProjectShellRow(
   row: Schema.Schema.Type<typeof ProjectionProjectDbRowSchema>,
   repositoryIdentity: OrchestrationProject["repositoryIdentity"],
+  placements: readonly RemoteAgentRecord[],
 ): OrchestrationProjectShell {
   return {
     id: row.projectId,
@@ -426,7 +432,20 @@ function mapProjectShellRow(
     orderKey: row.orderKey ?? null,
     // Omitted for workspaces so they stay off the wire. Schedule prompts
     // never ride the shell; `schedules.status` returns them.
-    ...(row.assistant ? { assistant: withoutSchedulePrompts(row.assistant) } : {}),
+    ...(row.assistant
+      ? {
+          assistant: {
+            ...withoutSchedulePrompts(row.assistant),
+            ...(row.assistant.statuses
+              ? {
+                  statuses: row.assistant.statuses.map((status) =>
+                    withStatusPlacements(status, row.projectId, placements),
+                  ),
+                }
+              : {}),
+          },
+        }
+      : {}),
     scripts: row.scripts,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -513,6 +532,13 @@ function toPersistenceSqlOrDecodeError(sqlOperation: string, decodeOperation: st
 }
 
 const makeProjectionSnapshotQuery = Effect.gen(function* () {
+  const placements = yield* makeStatusPlacements;
+  const placementsFor = (
+    rows: readonly Schema.Schema.Type<typeof ProjectionProjectDbRowSchema>[],
+  ) =>
+    rows.some((row) => row.assistant?.statuses?.some((status) => status.agents?.length))
+      ? placements.pipe(Effect.orElseSucceed(() => []))
+      : Effect.succeed([]);
   const threadBackgroundLiveness = yield* ThreadBackgroundLivenessService;
   const threadPlanProgress = yield* ThreadPlanProgressService;
   const sql = yield* SqlClient.SqlClient;
@@ -2844,6 +2870,7 @@ pending_approval_requests AS (
             const repositoryIdentities = yield* resolveRepositoryIdentitiesForProjects(projectRows);
             const pullRequestsByThread = groupPullRequestRowsByThread(pullRequestRows);
 
+            const statusPlacements = yield* placementsFor(projectRows);
             const snapshot = {
               snapshotSequence: computeSnapshotSequence(stateRows),
               tasks: yield* listTasks(sql),
@@ -2851,7 +2878,11 @@ pending_approval_requests AS (
               projects: Arr.filterMap(projectRows, (row) =>
                 row.deletedAt === null
                   ? Result.succeed(
-                      mapProjectShellRow(row, repositoryIdentities.get(row.projectId) ?? null),
+                      mapProjectShellRow(
+                        row,
+                        repositoryIdentities.get(row.projectId) ?? null,
+                        statusPlacements,
+                      ),
                     )
                   : Result.failVoid,
               ),
@@ -3013,12 +3044,17 @@ pending_approval_requests AS (
                 sessionRows.map((row) => [row.threadId, mapSessionRow(row)] as const),
               );
 
+              const statusPlacements = yield* placementsFor(projectRows);
               const snapshot = {
                 snapshotSequence: computeSnapshotSequence(stateRows),
                 projects: Arr.filterMap(projectRows, (row) =>
                   row.deletedAt === null && activeProjectIds.has(row.projectId)
                     ? Result.succeed(
-                        mapProjectShellRow(row, repositoryIdentities.get(row.projectId) ?? null),
+                        mapProjectShellRow(
+                          row,
+                          repositoryIdentities.get(row.projectId) ?? null,
+                          statusPlacements,
+                        ),
                       )
                     : Result.failVoid,
                 ),
@@ -3197,9 +3233,14 @@ pending_approval_requests AS (
         ),
       ),
       Effect.flatMap((projects) =>
-        resolveRepositoryIdentitiesForProjects(projects).pipe(
-          Effect.map((identities) =>
-            projects.map((row) => mapProjectShellRow(row, identities.get(row.projectId) ?? null)),
+        Effect.all([
+          resolveRepositoryIdentitiesForProjects(projects),
+          placementsFor(projects),
+        ]).pipe(
+          Effect.map(([identities, records]) =>
+            projects.map((row) =>
+              mapProjectShellRow(row, identities.get(row.projectId) ?? null, records),
+            ),
           ),
         ),
       ),
@@ -3217,13 +3258,14 @@ pending_approval_requests AS (
       Effect.flatMap((option) =>
         Option.isNone(option)
           ? Effect.succeed(Option.none<OrchestrationProjectShell>())
-          : repositoryIdentityResolver
-              .resolve(option.value.workspaceRoot)
-              .pipe(
-                Effect.map((repositoryIdentity) =>
-                  Option.some(mapProjectShellRow(option.value, repositoryIdentity)),
-                ),
+          : Effect.all([
+              repositoryIdentityResolver.resolve(option.value.workspaceRoot),
+              placementsFor([option.value]),
+            ]).pipe(
+              Effect.map(([repositoryIdentity, records]) =>
+                Option.some(mapProjectShellRow(option.value, repositoryIdentity, records)),
               ),
+            ),
       ),
     );
 

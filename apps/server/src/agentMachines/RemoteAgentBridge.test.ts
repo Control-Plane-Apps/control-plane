@@ -138,14 +138,38 @@ describe("RemoteAgentBridge delivery", () => {
     "pushes a finished request into the coordinator, wakes the reactor, and leaves the agent open for follow-ups",
     () =>
       Effect.gen(function* () {
-        const h = harness();
+        const h = harness({
+          project: homeProject({
+            coordinatorThreadId: COORDINATOR,
+            statuses: [
+              {
+                id: "pricing",
+                state: "working",
+                title: "Pricing",
+                summary: "Investigate pricing",
+                agents: [ThreadId.make("remote-1")],
+                updatedAt: TEST_NOW,
+              },
+            ],
+          }),
+        });
         const record = yield* h.run(
           Effect.gen(function* () {
             const bridge = yield* RemoteAgentBridge;
             const store = yield* RemoteAgentStore;
             yield* seed(h, {}, { latestTurn: completedTurn() }, finishedMessages);
             yield* bridge.pollOnce;
-            return Option.getOrThrow(yield* store.get("remote-1"));
+            const open = Option.getOrThrow(yield* store.get("remote-1"));
+            yield* bridge.pollOnce;
+            const refreshCount = () =>
+              h.appended.filter((command) => command.type === "project.meta.update").length;
+            expect(refreshCount()).toBe(2);
+            yield* bridge.pollOnce;
+            expect(refreshCount()).toBe(2);
+            yield* store.put({ ...open, state: "settled", endedAt: TEST_NOW });
+            yield* bridge.pollOnce;
+            expect(refreshCount()).toBe(3);
+            return open;
           }),
         );
         const [push] = h.pushes();
@@ -158,6 +182,7 @@ describe("RemoteAgentBridge delivery", () => {
           expect(push.message.messageId).toBe("cp-push:remote-1:cp-agent-message:coordinator:r1");
           expect(push.message.text).toContain('Result from agent "Pricing (on Mac Mini)"');
           expect(push.message.text).toContain("Plan B wins.");
+          expect(push.message.text).toContain('"Pricing" [status:pricing]');
           expect(push.message.source).toMatchObject({ kind: "agent", threadId: "remote-1" });
           // A pushed turn never owes a result of its own.
           expect(push.message.source).not.toHaveProperty("replyTo");
@@ -490,6 +515,8 @@ describe("RemoteAgentBridge machine health", () => {
           return { down, up: Option.getOrThrow(yield* store.get("remote-1")) };
         }),
       );
+      expect(results.down.unreachableSince).toBeDefined();
+      expect(results.up.unreachableSince).toBeUndefined();
       expect(results.down.lastPhase).toBe("stale");
       expect(results.down.inFlight).not.toBeNull();
       expect(results.down.waitId).toBeTruthy();
@@ -510,9 +537,13 @@ describe("RemoteAgentBridge machine health", () => {
           yield* seed(h, {}, { latestTurn: completedTurn() }, finishedMessages);
           h.peer.state.unauthorized = true;
           yield* bridge.pollOnce;
+          const firstFailure = Option.getOrThrow(yield* store.get("remote-1")).unreachableSince;
+          expect(firstFailure).toBeDefined();
           yield* TestClock.adjust(Duration.hours(30));
           yield* bridge.pollOnce;
-          return Option.getOrThrow(yield* store.get("remote-1"));
+          const current = Option.getOrThrow(yield* store.get("remote-1"));
+          expect(current.unreachableSince).toBe(firstFailure);
+          return current;
         }),
       );
       expect(h.pushes()).toEqual([]);

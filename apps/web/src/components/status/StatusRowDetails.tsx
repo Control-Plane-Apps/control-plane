@@ -1,9 +1,16 @@
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { useNavigate } from "@tanstack/react-router";
+import { useEnvironment } from "../../state/environments";
+import { useThreadShell } from "../../state/entities";
+import { buildThreadRouteParams } from "../../threadRoutes";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
   isAutoAcceptArmed,
+  statusRemoteAgentLabel,
+  type StatusRemoteAgent,
   statusKindOf,
   type EnvironmentId,
   type ProjectId,
@@ -69,6 +76,28 @@ export function useStatusAutomation(environmentId: EnvironmentId, projectId: Pro
   });
 }
 
+export function RemoteAgentLink({ agent }: { agent: StatusRemoteAgent }) {
+  const ref = scopeThreadRef(agent.machineId, agent.threadId);
+  const shell = useThreadShell(ref);
+  const machine = useEnvironment(agent.machineId);
+  const navigate = useNavigate();
+  const label = statusRemoteAgentLabel(agent);
+  if (!shell || machine?.connection.phase !== "connected") {
+    return <span>{label} · thread unavailable</span>;
+  }
+  return (
+    <button
+      type="button"
+      className="text-left underline-offset-2 hover:underline focus-visible:underline"
+      onClick={() =>
+        void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) })
+      }
+    >
+      {label}
+    </button>
+  );
+}
+
 export function StatusRowDetails({
   id,
   status,
@@ -109,38 +138,48 @@ export function StatusRowDetails({
         <p>Recommended: {decision.recommendation}</p>
       ) : null}
       <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs">
-        {liveAgents?.map((agent) => (
-          <span key={agent.threadId} className="inline-flex min-w-0 items-center gap-1.5">
-            <button
-              type="button"
-              className={cn(
-                "inline-flex min-w-0 cursor-pointer items-center gap-1.5 underline-offset-2 hover:underline focus-visible:underline focus-visible:outline-none",
-                agent.tone === "working"
-                  ? "text-info-foreground"
-                  : agent.tone === "attention"
-                    ? "text-warning-foreground"
-                    : "text-muted-foreground",
-              )}
-              onClick={() => onOpenThread?.(agent.threadId)}
-            >
-              <span
-                aria-hidden
+        {status.remoteAgents
+          ?.filter((agent) => status.agents?.includes(agent.threadId))
+          .map((agent) => (
+            <RemoteAgentLink key={agent.threadId} agent={agent} />
+          ))}
+        {liveAgents
+          ?.filter(
+            (local) => !status.remoteAgents?.some((agent) => agent.threadId === local.threadId),
+          )
+          .map((agent) => (
+            <span key={agent.threadId} className="inline-flex min-w-0 items-center gap-1.5">
+              <button
+                type="button"
                 className={cn(
-                  "size-1.5 shrink-0 rounded-full",
+                  "inline-flex min-w-0 cursor-pointer items-center gap-1.5 underline-offset-2 hover:underline focus-visible:underline focus-visible:outline-none",
                   agent.tone === "working"
-                    ? "bg-info"
+                    ? "text-info-foreground"
                     : agent.tone === "attention"
-                      ? "bg-warning"
-                      : "bg-muted-foreground/40",
+                      ? "text-warning-foreground"
+                      : "text-muted-foreground",
                 )}
-              />
-              <span className="truncate">{agent.label}</span>
-            </button>
-            <span aria-hidden>·</span>
-          </span>
-        ))}
+                onClick={() => onOpenThread?.(agent.threadId)}
+              >
+                <span
+                  aria-hidden
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    agent.tone === "working"
+                      ? "bg-info"
+                      : agent.tone === "attention"
+                        ? "bg-warning"
+                        : "bg-muted-foreground/40",
+                  )}
+                />
+                <span className="truncate">{agent.label}</span>
+              </button>
+              <span aria-hidden>·</span>
+            </span>
+          ))}
         {agentTitles &&
           status.agents?.map((threadId) => {
+            if (status.remoteAgents?.some((agent) => agent.threadId === threadId)) return null;
             const candidate = agentTitles[threadId];
             const title = typeof candidate === "string" ? candidate.trim() : "";
             return title && title !== threadId ? (

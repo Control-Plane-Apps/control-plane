@@ -6,6 +6,8 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   isAutoAcceptArmed,
+  statusRemoteAgentLabel,
+  type StatusRemoteAgent,
   statusKindOf,
   type EnvironmentId,
   type ProjectId,
@@ -16,6 +18,8 @@ import { useRef, useState } from "react";
 import { Alert, Linking, Pressable, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";
 import { ThemedSwitch } from "../../components/ThemedSwitch";
+import { useOpenThread } from "../assistant/useNeedsYouActions";
+import { useEnvironmentPresentation } from "../../state/presentation";
 import { useThreadShell } from "../../state/entities";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -36,6 +40,26 @@ interface DetailSource {
   readonly projectId: ProjectId;
   readonly direct: boolean;
   readonly agentTitles?: Readonly<Record<string, string>> | undefined;
+}
+
+export function RemoteAgentLink({ agent }: { agent: StatusRemoteAgent }) {
+  const shell = useThreadShell(scopeThreadRef(agent.machineId, agent.threadId));
+  const { presentation } = useEnvironmentPresentation(agent.machineId);
+  const openThread = useOpenThread();
+  const label = statusRemoteAgentLabel(agent);
+  if (!shell || presentation?.connection.phase !== "connected") {
+    return <Text className="text-[14px] text-foreground-muted">{label} · thread unavailable</Text>;
+  }
+  return (
+    <Pressable
+      accessibilityRole="link"
+      accessibilityLabel={`Open ${label}`}
+      className="min-h-8 justify-center"
+      onPress={() => openThread(agent.machineId, agent.threadId)}
+    >
+      <Text className="text-[14px] text-foreground">{label}</Text>
+    </Pressable>
+  );
 }
 
 function LinkedAgent({
@@ -146,24 +170,27 @@ export function StatusRowDetails({
       {decision?.why ? (
         <Text className="text-[15px] text-foreground-muted">Why: {decision.why}</Text>
       ) : null}
-      {source.direct
-        ? status.agents?.map((id) => (
+      {status.agents?.map((id) => {
+        const remote = status.remoteAgents?.find((agent) => agent.threadId === id);
+        if (remote) return <RemoteAgentLink key={id} agent={remote} />;
+        if (source.direct) {
+          return (
             <LinkedAgent
               key={id}
               threadId={id}
               environmentId={source.environmentId}
               onOpenThread={onOpenThread}
             />
-          ))
-        : status.agents?.map((id) => {
-            const candidate = source.agentTitles?.[id];
-            const title = typeof candidate === "string" ? candidate.trim() : "";
-            return title && title !== id ? (
-              <Text key={id} className="text-[14px] text-foreground-muted">
-                {title}
-              </Text>
-            ) : null;
-          })}
+          );
+        }
+        const candidate = source.agentTitles?.[id];
+        const title = typeof candidate === "string" ? candidate.trim() : "";
+        return title && title !== id ? (
+          <Text key={id} className="text-[14px] text-foreground-muted">
+            {title}
+          </Text>
+        ) : null;
+      })}
       <Text
         className={
           stale ? "text-[14px] text-warning-foreground" : "text-[14px] text-foreground-muted"

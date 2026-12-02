@@ -8,6 +8,7 @@ import {
   statusKindOf,
   type ProjectStatusKind,
   statusStallOf,
+  remoteStatusAgentShell,
   visibleProjectStatuses,
   type StatusAgentShell,
   type StatusStall,
@@ -79,14 +80,17 @@ export function groupProjectStatuses<
  * gone). Null when it is not stalled or stall detection is off.
  */
 export function statusStallFor(
-  status: Pick<ProjectStatus, "state" | "updatedAt" | "agents" | "dismissedAt">,
+  status: Pick<ProjectStatus, "state" | "updatedAt" | "agents" | "dismissedAt" | "remoteAgents">,
   shellsById: ReadonlyMap<string, StatusAgentShell>,
   nowMs: number,
   stallMinutes: number,
 ): StatusStall | null {
   return statusStallOf(
     status,
-    (status.agents ?? []).map((id) => shellsById.get(id) ?? null),
+    (status.agents ?? []).map((id) => {
+      const remote = status.remoteAgents?.find((agent) => agent.threadId === id);
+      return remote ? remoteStatusAgentShell(remote, nowMs) : (shellsById.get(id) ?? null);
+    }),
     nowMs,
     stallMinutes,
   );

@@ -1,5 +1,10 @@
 import * as ServerSettings from "../../../serverSettings.ts";
-import { RemoteAgentsLocalOnly } from "../../../agentMachines/testFixtures.ts";
+import { RemoteAgentStore } from "../../../agentMachines/RemoteAgentStore.ts";
+import {
+  MemoryRemoteAgentStore,
+  makeRecord,
+  RemoteAgentsLocalOnly,
+} from "../../../agentMachines/testFixtures.ts";
 import {
   CommandId,
   PROJECT_STATUS_LIMIT,
@@ -96,6 +101,7 @@ const TestLayer = Layer.mergeAll(
       Layer.provideMerge(NodeServices.layer),
     ),
   ),
+  Layer.provideMerge(MemoryRemoteAgentStore),
 );
 
 let commandCounter = 0;
@@ -1610,6 +1616,54 @@ describe("Stalled rows", () => {
     state: "working",
     agents: [PDF],
   } as const;
+
+  it.effect("follows a remote placement through work, disconnect and completion", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const tools = yield* statusTools;
+        const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+        const record = makeRecord({
+          homeProjectId: PROJECT_ID,
+          creatorThreadId: COORDINATOR,
+          lastPhase: "running",
+          createdAt: NOW,
+        });
+        yield* store.put(record);
+        const row = { ...PDF_ROW, agents: [record.threadId] };
+        const saved = yield* tools.set(COORDINATOR, row);
+        expect(saved.warning).toBeUndefined();
+        expect(saved.status?.remoteAgents).toMatchObject([
+          { title: "Pricing", machineId: "mini", phase: "running" },
+        ]);
+        const foreign = yield* tools.set(OTHER_COORDINATOR, row).pipe(Effect.flip);
+        expect(foreign.message).toContain("is not a thread in this Project");
+        yield* at(30);
+        yield* reactor.sweep;
+        expect(yield* nudges).toHaveLength(0);
+        const unreachableSince = DateTime.formatIso(yield* DateTime.now);
+        yield* store.put({ ...record, lastPhase: "stale", unreachableSince });
+        expect((yield* tools.list(COORDINATOR)).stalled).toBeUndefined();
+        yield* at(44);
+        yield* reactor.sweep;
+        expect(yield* nudges).toHaveLength(0);
+        yield* at(45);
+        yield* reactor.sweep;
+        yield* reactor.sweep;
+        expect(yield* nudges).toHaveLength(1);
+        expect((yield* tools.list(COORDINATOR)).stalled?.[0]?.id).toBe("pdf");
+        yield* store.put({ ...record, lastPhase: "completed" });
+        expect(
+          (yield* tools.list(COORDINATOR, ["agents"], { stale: true })).statuses.map(
+            (status) => status.id,
+          ),
+        ).toEqual(["pdf"]);
+        expect((yield* tools.set(COORDINATOR, row)).warning).toContain(
+          "none of its agents is running",
+        );
+      }),
+    ),
+  );
 
   it.effect("nudges the coordinator once when no linked agent has run for 15 minutes", () =>
     withSeededEngine(

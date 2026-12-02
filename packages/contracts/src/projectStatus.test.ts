@@ -7,6 +7,9 @@ import { ProjectStatusUpdatedPayload } from "./orchestration.ts";
 
 import {
   answeredLabel,
+  remoteStatusAgentShell,
+  isStatusAgentLive,
+  StatusRemoteAgent,
   ProjectStatus,
   ProjectStatusKind,
   statusStateForKind,
@@ -179,6 +182,30 @@ describe("statusStallOf", () => {
     state: "working" as const,
     updatedAt: ago(updatedMinutesAgo),
     ...(agents !== undefined ? { agents } : {}),
+  });
+
+  it("uses the first failed observation for both the reconnect grace and the stall timer", () => {
+    const row = working(180, ["remote"]);
+    const peer = Schema.decodeUnknownSync(StatusRemoteAgent)({
+      threadId: "remote",
+      machineId: "peer",
+      machineLabel: "Test machine",
+      title: "Test worker",
+      phase: "stale",
+      state: "open",
+      createdAt: ago(200),
+      lastActivityAt: ago(150),
+      endedAt: null,
+      unreachableSince: ago(0),
+    });
+    const observe = (minutes: number) => remoteStatusAgentShell(peer, NOW_MS + minutes * 60_000);
+    expect(isStatusAgentLive(observe(0.5))).toBe(true);
+    expect(isStatusAgentLive(observe(1))).toBe(false);
+    expect(statusStallOf(row, [observe(14)], NOW_MS + 14 * 60_000, 15)).toBeNull();
+    expect(statusStallOf(row, [observe(15)], NOW_MS + 15 * 60_000, 15)).toMatchObject({
+      sinceMs: NOW_MS,
+      reason: "Cannot confirm agent activity for 15m",
+    });
   });
 
   it("stalls a working row once its agents have all stopped for the threshold", () => {

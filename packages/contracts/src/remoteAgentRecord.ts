@@ -2,17 +2,8 @@ import * as Schema from "effect/Schema";
 import { AgentHandoffPhase, AgentWorkspaceCheckpoint } from "./agentPlacement.ts";
 import { RuntimeMode } from "./orchestration.ts";
 
-export const AgentPhase = Schema.Literals([
-  "idle",
-  "starting",
-  "running",
-  "waiting_for_approval",
-  "waiting_for_input",
-  "completed",
-  "failed",
-  "stale",
-]);
-export type AgentPhase = typeof AgentPhase.Type;
+import { AgentPhase } from "./agentPhase.ts";
+export { AgentPhase } from "./agentPhase.ts";
 
 export const RemoteAgentRequest = Schema.Struct({
   /** `cp-remote:*`, the message id the peer stores. */
@@ -62,6 +53,7 @@ export const RemoteAgentRecord = Schema.Struct({
   inFlight: Schema.NullOr(RemoteAgentRequest),
   queuedSends: Schema.Array(RemoteAgentQueuedSend),
   lastPhase: AgentPhase,
+  unreachableSince: Schema.optionalKey(Schema.String),
   lastActivityAt: Schema.NullOr(Schema.String),
   workspacePosition: Schema.optionalKey(Schema.NullOr(AgentWorkspaceCheckpoint)),
   workspaceCheckpoint: Schema.optionalKey(Schema.NullOr(AgentWorkspaceCheckpoint)),

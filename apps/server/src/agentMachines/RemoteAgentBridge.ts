@@ -33,6 +33,7 @@ import { agentPushId } from "../orchestration/agentProtocol.ts";
 import { formatAgentResult, type AgentResultOutcome } from "../orchestration/agentPushes.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { agentStatusReminder } from "../orchestration/statusFreshness.ts";
 import { forkParked } from "../serverActivation.ts";
 import { AgentMachines } from "./AgentMachines.ts";
 import { PeerError } from "./AgentMachineClient.ts";
@@ -96,7 +97,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     phase: RemoteAgentRecord["lastPhase"],
     at: string | null,
   ) =>
-    phase === record.lastPhase && at === null
+    phase === record.lastPhase && (at === null || at === record.lastActivityAt)
       ? Effect.void
       : update(record, (current) => ({
           ...current,
@@ -210,6 +211,16 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             outcome,
             text,
             questions: [],
+            statusNote:
+              resolved.target === resolved.project.assistant?.coordinatorThreadId
+                ? agentStatusReminder(
+                    resolved.project.assistant.statuses,
+                    record.threadId,
+                    outcome.kind === "finished" || outcome.kind === "stopped"
+                      ? outcome.kind
+                      : "failed",
+                  )
+                : undefined,
           }),
           attachments: [],
           // No replyTo: a pushed turn never owes a result of its own.
@@ -271,7 +282,10 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     yield* update(record, (current) => ({
       ...current,
       inFlight: null,
-      lastPhase: verdict.outcome.kind === "finished" ? "completed" : "failed",
+      lastPhase:
+        verdict.outcome.kind === "finished"
+          ? remotePhase({ thread: view, reachable: true, requestPending: false })
+          : "failed",
     }));
   });
 
@@ -304,6 +318,15 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     const snapshot = yield* Effect.result(machines.shell(machineId, { fresh: true }));
     if (snapshot._tag === "Failure") {
       const error: PeerError = snapshot.failure;
+      const unreachableSince = yield* nowIso;
+      for (const record of records) {
+        if (!record.unreachableSince) {
+          yield* update(record, (current) => ({
+            ...current,
+            unreachableSince: current.unreachableSince ?? unreachableSince,
+          }));
+        }
+      }
       if (error.kind === "unauthorized") {
         // Hold: a machine that needs a fresh link does not fail healthy agents.
         nextPollAt.set(machineId, now + BACKOFF_MAX_MS);
@@ -331,6 +354,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     nextPollAt.delete(machineId);
 
     for (const record of records) {
+      if (record.unreachableSince) {
+        yield* update(record, ({ unreachableSince: _, ...current }) => current);
+      }
       const thread: OrchestrationThreadShell | undefined = snapshot.success.threads.find(
         (candidate) => candidate.id === record.threadId && candidate.archivedAt === null,
       );
@@ -413,8 +439,66 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     }
   });
 
+  // A placement lives outside the orchestration log. Give existing shell subscribers
+  // a new Project sequence when a linked agent changes, including stop/settle calls
+  // made outside this bridge. Do not rewrite the row or reset its stall clock.
+  const published = new Map<string, Map<string, string>>();
+  const refreshStatusPanels = Effect.fn("RemoteAgentBridge.refreshStatusPanels")(function* (
+    records: readonly RemoteAgentRecord[],
+  ) {
+    const groups = Map.groupBy(records, (record) => record.homeProjectId);
+    for (const id of new Set([...published.keys(), ...groups.keys()])) {
+      const before = published.get(id);
+      const after = new Map(
+        (groups.get(id) ?? []).map(
+          (record) =>
+            [
+              record.threadId,
+              JSON.stringify([
+                record.machineId,
+                record.machineLabel,
+                record.title,
+                record.state,
+                record.lastPhase,
+                record.unreachableSince,
+                record.endedAt,
+                record.lastPhase === "idle" ? record.lastActivityAt : null,
+              ]),
+            ] as const,
+        ),
+      );
+      const changed = (agent: string) => before?.get(agent) !== after.get(agent);
+      if (before?.size === after.size && ![...after.keys()].some(changed)) continue;
+      const projectId = ProjectId.make(id);
+      const refreshed = yield* Effect.gen(function* () {
+        const project = Option.getOrUndefined(yield* snapshots.getProjectShellById(projectId));
+        if (project?.assistant?.statuses?.some((row) => row.agents?.some(changed))) {
+          yield* engine.dispatch({
+            type: "project.meta.update",
+            projectId,
+            commandId: CommandId.make(
+              `remote-status:${projectId}:${yield* nowMs}:${yield* Random.nextInt}`,
+            ),
+          });
+        }
+      }).pipe(
+        Effect.as(true),
+        Effect.tapError((error) =>
+          Effect.logWarning("Could not refresh linked Status panels", error),
+        ),
+        Effect.orElseSucceed(() => false),
+      );
+      if (refreshed) {
+        if (after.size) published.set(id, after);
+        else published.delete(id);
+      }
+    }
+  });
+
   const pollOnce = Effect.gen(function* () {
-    const open = (yield* store.list).filter(isBusyRecord);
+    const records = yield* store.list;
+    yield* refreshStatusPanels(records);
+    const open = records.filter(isBusyRecord);
     const byMachine = Map.groupBy(open, (record) => record.machineId);
     yield* Effect.forEach(
       [...byMachine],
