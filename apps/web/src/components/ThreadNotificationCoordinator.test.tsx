@@ -11,6 +11,7 @@ const state = vi.hoisted(() => ({
   focused: true,
   visible: "visible",
   live: true,
+  detail: vi.fn(),
   completedAt: null as string | null,
   archivedAt: null as string | null,
   input: false,
@@ -36,7 +37,14 @@ vi.mock("@effect/atom-react", () => ({
   useAtomValue: () => ({
     status: state.live ? "live" : "disconnected",
     snapshot: Option.some({
-      projects: [{ id: "project-1", title: "Personal", schedules: [] }],
+      projects: [
+        {
+          id: "project-1",
+          title: "Personal",
+          assistant: { coordinatorThreadId: "thread-coordinator" },
+          schedules: [],
+        },
+      ],
       threads: [
         {
           id: "thread-1",
@@ -67,6 +75,7 @@ vi.mock("@effect/atom-react", () => ({
                 session: null,
                 latestTurn: {
                   turnId: "turn-coordinator",
+                  assistantMessageId: "final",
                   state: state.coordinatorCompletedAt ? "completed" : "running",
                   completedAt: state.coordinatorCompletedAt,
                 },
@@ -91,6 +100,7 @@ vi.mock("../hooks/useSettings", () => ({
 vi.mock("../state/environments", () => ({
   useEnvironments: () => ({ environments: [{ environmentId: "env-1" }] }),
 }));
+vi.mock("../state/threads", () => ({ peekCachedThread: state.detail }));
 vi.mock("../state/shell", () => ({
   environmentShell: { stateValueAtom: vi.fn() },
 }));
@@ -122,6 +132,7 @@ async function complete() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  state.detail.mockReturnValue(null);
   Object.assign(state, {
     mode: "off",
     inApp: true,
@@ -223,8 +234,8 @@ describe("thread notifications", () => {
     await render();
     expect(alert).toHaveBeenCalledTimes(1);
     expect(state.notification).toHaveBeenCalledTimes(1);
-    expect(state.notification).toHaveBeenCalledWith(title, {
-      body: "Fix the login form",
+    expect(state.notification).toHaveBeenCalledWith("Fix the login form", {
+      body: `${title} · Personal`,
       tag: "env-1:thread-1",
       silent: true,
     });
@@ -310,15 +321,44 @@ describe("thread notifications", () => {
       );
     });
 
+    const detail = {
+      messages: [
+        {
+          id: "final",
+          role: "assistant",
+          turnId: "turn-coordinator",
+          streaming: false,
+          text: "**Reports ready**",
+        },
+      ],
+      activities: [],
+    };
+
+    it("uses the same turn's cached reply and project for a background Mac alert", async () => {
+      state.focused = false;
+      state.coordinatorCompletedAt = null;
+      await render();
+      state.detail.mockReturnValue(detail);
+      state.coordinatorCompletedAt = "2026-09-13T10:01:00.000Z";
+      await render();
+      expect(state.detail).toHaveBeenCalledWith("env-1", "thread-coordinator");
+      expect(state.notification).toHaveBeenCalledWith(
+        "Reports ready",
+        expect.objectContaining({ body: "Personal" }),
+      );
+    });
+
     it("alerts for the coordinator's reply instead of the agent's result", async () => {
       state.coordinatorCompletedAt = null;
       await render();
       state.completedAt = "2026-09-13T10:00:00.000Z";
       state.coordinatorCompletedAt = "2026-09-13T10:01:00.000Z";
       await render();
+      state.detail.mockReturnValue(detail);
+      await render();
       expect(state.notice).toHaveBeenCalledTimes(1);
       expect(state.notice).toHaveBeenLastCalledWith(
-        expect.objectContaining({ title: "Personal", kind: "success" }),
+        expect.objectContaining({ title: "New reply", projectName: "Personal", kind: "success" }),
       );
     });
   });
@@ -329,8 +369,8 @@ describe("thread notifications", () => {
     await render();
     await complete();
     expect(state.notice).not.toHaveBeenCalled();
-    expect(state.notification).toHaveBeenCalledWith("Thread completed", {
-      body: "Fix the login form",
+    expect(state.notification).toHaveBeenCalledWith("Fix the login form", {
+      body: "Personal",
       tag: "env-1:thread-1",
       silent: true,
     });

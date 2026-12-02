@@ -10,6 +10,8 @@ import * as Option from "effect/Option";
 import { useCallback, useEffect, useRef } from "react";
 
 import { getClientSettings, useClientSettings } from "../hooks/useSettings";
+import { peekCachedThread } from "../state/threads";
+import { resolveThreadNoticeCopy } from "../threadNoticeCopy";
 import { addSidebarNotice } from "../sidebarNotices";
 import { useRightPanelStore } from "../rightPanelStore";
 import { useEnvironments } from "../state/environments";
@@ -148,6 +150,16 @@ function EnvironmentNotifications({
             : status === "failed"
               ? "Thread failed"
               : "Input needed";
+      const project = shell.snapshot.value.projects.find(({ id }) => id === thread.projectId);
+      const event =
+        kind === "completion"
+          ? "completion"
+          : status === "approval" || status === "failed"
+            ? status
+            : "input";
+      const copy = resolveThreadNoticeCopy(thread, project, event, () =>
+        peekCachedThread(environmentId, thread.id),
+      );
       const showInApp =
         inAppNotificationsEnabled &&
         document.visibilityState === "visible" &&
@@ -180,12 +192,10 @@ function EnvironmentNotifications({
             },
           });
         } else {
-          const project = shell.snapshot.value.projects.find(({ id }) => id === thread.projectId);
           addSidebarNotice({
             id: JSON.stringify([environmentId, thread.id]),
             kind: kind === "completion" ? "success" : "needs-you",
-            title: thread.title,
-            projectName: project?.title ?? "",
+            ...copy,
             onOpen,
           });
         }
@@ -199,8 +209,10 @@ function EnvironmentNotifications({
       )
         continue;
       try {
-        const notification = new Notification(title, {
-          body: thread.title,
+        const notification = new Notification(copy.title, {
+          body: [kind === "input" && copy.title !== title ? title : "", copy.projectName]
+            .filter(Boolean)
+            .join(" · "),
           tag: `${environmentId}:${thread.id}`,
           silent: true,
         });

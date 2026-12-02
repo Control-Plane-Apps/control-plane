@@ -22,6 +22,7 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 vi.mock("../sidebarNotices", () => ({ addSidebarNotice: state.notice }));
 vi.mock("./ui/toast", () => ({ toastManager: { add: state.toast } }));
+vi.mock("../state/threads", () => ({ peekCachedThread: () => null }));
 vi.mock("../state/shell", () => ({ environmentShell: { stateValueAtom: (id: string) => id } }));
 vi.mock("../state/environments", () => ({
   useEnvironments: () => ({
@@ -259,7 +260,7 @@ it("badges background failures with in-app notifications enabled", async () => {
   await render();
   state.shells.set("one", shell({ latestTurn: { ...thread.latestTurn, state: "error" } }));
   await render();
-  expect(TestNotification.sent[0]?.title).toBe("Thread failed");
+  expect(TestNotification.sent[0]?.options.body).toBe("Thread failed");
   expect(state.badge).toHaveBeenLastCalledWith(1);
   expect(state.toast).not.toHaveBeenCalled();
 });

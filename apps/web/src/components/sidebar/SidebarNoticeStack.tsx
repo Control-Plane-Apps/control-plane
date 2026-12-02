@@ -1,6 +1,7 @@
 import { XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { dismissSidebarNotice, pauseSidebarNotices, useSidebarNotices } from "../../sidebarNotices";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import "./SidebarNoticeStack.css";
 
 function ageLabel(elapsed: number) {
@@ -82,33 +83,47 @@ export function SidebarNoticeStack() {
           aria-hidden={index !== 0}
           style={{ insetInline: index * 6, bottom: index * 6, zIndex: 3 - index }}
         >
-          <button
-            type="button"
-            className="sidebar-notice-open"
-            ref={index === 0 ? front : undefined}
-            onClick={() => {
-              if (!card.exiting) {
-                dismissSidebarNotice(card.id);
-                card.onOpen();
-              }
-            }}
-          >
-            <span className="sidebar-notice-dot" />
-            <span className="sidebar-notice-copy">
-              <span className="sidebar-notice-title">{card.title}</span>
-              <span className="sidebar-notice-meta">
-                {card.kind === "needs-you" && (
-                  <>
-                    <strong>Needs you</strong>
-                    {" · "}
-                  </>
-                )}
-                {card.projectName}
-                {cards.length > 1 && ` · 1 of ${cards.length}`}
+          <Tooltip>
+            <TooltipTrigger
+              type="button"
+              className="sidebar-notice-open"
+              aria-label={[
+                card.fullText ?? card.title,
+                card.kind === "needs-you" && "Needs you",
+                card.projectName,
+                cards.length > 1 && `1 of ${cards.length}`,
+                ageLabel(now - card.arrived),
+              ]
+                .filter(Boolean)
+                .join(", ")}
+              ref={index === 0 ? front : undefined}
+              onClick={() => {
+                if (!card.exiting) {
+                  dismissSidebarNotice(card.id);
+                  card.onOpen();
+                }
+              }}
+            >
+              <span className="sidebar-notice-dot" />
+              <span className="sidebar-notice-copy">
+                <span className="sidebar-notice-title">{card.title}</span>
+                <span className="sidebar-notice-meta">
+                  {card.kind === "needs-you" && (
+                    <>
+                      <strong>Needs you</strong>
+                      {" · "}
+                    </>
+                  )}
+                  {card.projectName}
+                  {cards.length > 1 && ` · 1 of ${cards.length}`}
+                </span>
               </span>
-            </span>
-            <span className="sidebar-notice-age">{ageLabel(now - card.arrived)}</span>
-          </button>
+              <span className="sidebar-notice-age">{ageLabel(now - card.arrived)}</span>
+            </TooltipTrigger>
+            <TooltipPopup className="max-w-sm whitespace-pre-wrap wrap-anywhere">
+              {card.fullText ?? card.title}
+            </TooltipPopup>
+          </Tooltip>
           {index === 0 && (
             <button
               type="button"

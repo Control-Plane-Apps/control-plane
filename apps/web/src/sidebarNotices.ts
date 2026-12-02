@@ -4,6 +4,7 @@ interface NoticeInput {
   id: string;
   kind: "success" | "needs-you";
   title: string;
+  fullText?: string;
   projectName: string;
   onOpen: () => void;
 }
