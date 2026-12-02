@@ -23,6 +23,9 @@ import { useTaskActions } from "../tasks/useTaskActions";
 import { toastManager } from "../ui/toast";
 import { Button } from "../ui/button";
 
+const disabledActionStyle =
+  "disabled:border-dashed disabled:border-border disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100";
+
 export function YourMoveActions(props: {
   environmentId: EnvironmentId;
   projectId: ProjectId;
@@ -198,7 +201,13 @@ export function YourMoveActions(props: {
           {unavailable ?? `${taskStoreLabel} isn't reachable for Tasks.`}
         </p>
       ) : null}
-      <Button size="xs" variant="outline" disabled={disabled} onClick={() => void run(false)}>
+      <Button
+        size="xs"
+        variant="outline"
+        className={disabledActionStyle}
+        disabled={disabled}
+        onClick={() => void run(false)}
+      >
         Done
       </Button>
       {status.url && /^https?:\/\//i.test(status.url) ? (
@@ -214,11 +223,17 @@ export function YourMoveActions(props: {
       <Button
         size="xs"
         variant="ghost"
+        className={disabledActionStyle}
         disabled={disabled || !taskActions.available || !taskConnection.connected}
         onClick={() => void run(true)}
       >
         Add to Tasks
       </Button>
+      {busy ? (
+        <span role="status" className="text-xs text-muted-foreground">
+          Saving…
+        </span>
+      ) : null}
     </div>
   );
 }
