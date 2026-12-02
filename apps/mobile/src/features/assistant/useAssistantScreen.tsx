@@ -139,7 +139,7 @@ export function useAssistantScreen<
   );
 
   const header = useMemo(() => {
-    const overviewLabel = `Overview, ${inputCount} need you`;
+    const overviewLabel = inputCount > 0 ? `Overview (${inputCount})` : "Overview";
     const actions = [
       {
         label: overviewLabel,
@@ -189,7 +189,8 @@ export function useAssistantScreen<
           withNativeGlassHeaderItem<NativeStackHeaderItemButton>({
             type: "button",
             label: "",
-            accessibilityLabel: label,
+            accessibilityLabel:
+              identifier === "assistant-needs-you" ? `Overview, ${inputCount} need you` : label,
             icon: { type: "sfSymbol" as const, name: icon },
             identifier,
             onPress,
