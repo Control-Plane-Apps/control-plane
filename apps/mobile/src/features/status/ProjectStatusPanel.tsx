@@ -29,6 +29,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useThreadOutboxMessages } from "../../state/use-thread-outbox";
 import { ShimmeringWorkContent } from "../threads/thread-work-log";
 import { useMobileTasks } from "../tasks/useMobileTasks";
+import { useMobileTasks } from "../tasks/useMobileTasks";
 import { RowSeparator, symbol, UndoBanner, useTaskPalette, useUndoNotice } from "../tasks/taskUi";
 import {
   ASK_FOR_UPDATE_PROMPT,
@@ -70,6 +71,7 @@ export interface ProjectStatusPanelProps {
 
 export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
   const { project } = props;
+  const { tasks } = useMobileTasks();
   const now = useMinuteNow();
   const statuses = project.assistant?.statuses ?? [];
   const coordinatorThreadId = project.assistant?.coordinatorThreadId ?? null;
