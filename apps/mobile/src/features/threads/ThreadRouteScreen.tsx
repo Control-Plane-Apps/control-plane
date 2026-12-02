@@ -32,7 +32,7 @@ import {
   projectScriptRuntimeEnv,
   resolveProjectScripts,
 } from "@t3tools/shared/projectScripts";
-import { Alert, Platform, ScrollView, View } from "react-native";
+import { Alert, Platform, ScrollView, useWindowDimensions, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useWorkspaceState } from "../../state/workspace";
 import { remoteAgentConnectionHint } from "@t3tools/client-runtime/state/assistants";
@@ -57,6 +57,7 @@ import { LoadingScreen } from "../../components/LoadingScreen";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { sidebarThreadReadAt } from "@t3tools/client-runtime/state/thread-status";
 import { markThreadVisited } from "../../state/thread-visits";
+import { isIPhone } from "../../lib/isIPhone";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { connectionTone } from "../connection/connectionTone";
 import {
@@ -381,12 +382,25 @@ function ThreadRouteContent(
   // A chat's task proposals draw inline, under the reply of the turn that made them.
   const phoneProject =
     Platform.OS === "ios" && !layout.usesSplitView ? selectedThreadProject : null;
+  const safeAreaInsets = useSafeAreaInsets();
+  const { width: windowWidth } = useWindowDimensions();
+  const phoneCoordinator = isIPhone && assistantTimeline?.role === "coordinator";
+  // Reserve the wider toolbar on both sides so UIKit can center even a truncated title.
+  const hasStatusCount = assistantHeader.iosItems.some(
+    (item) => item.type === "custom" && item.identifier === "thread-right-status-count",
+  );
+  const titleSideInset =
+    Math.max(safeAreaInsets.left, safeAreaInsets.right) + (hasStatusCount ? 120 : 72);
+  const projectTitleMaxWidth = phoneCoordinator
+    ? Math.max(0, windowWidth - 2 * titleSideInset)
+    : undefined;
   const projectHeader = useCallback(
     () =>
       phoneProject && (
         <View
           accessible
           accessibilityLabel={phoneProject.title}
+          style={{ maxWidth: projectTitleMaxWidth }}
           className="flex-row items-center gap-2"
         >
           <ProjectFavicon
@@ -408,7 +422,7 @@ function ThreadRouteContent(
           </AppText>
         </View>
       ),
-    [phoneProject],
+    [phoneProject, projectTitleMaxWidth],
   );
   const shownFeed = assistantScreen?.feed ?? composer.selectedThreadFeed;
   const proposalAccessory = useThreadTaskProposalAccessory({
@@ -632,7 +646,6 @@ function ThreadRouteContent(
   // The workspace inspector column spans the full window height. On iOS the
   // panes bring their own nested native headers (which underlap the status
   // bar); elsewhere the pane content pads itself below the top inset.
-  const safeAreaInsets = useSafeAreaInsets();
   const inspectorHeaderInset = Platform.OS === "ios" ? 0 : safeAreaInsets.top;
   const GitInspector = useCallback(
     () => (
@@ -1269,6 +1282,7 @@ function ThreadRouteContent(
       <NativeStackScreenOptions
         optionsVersion={[
           compactRightHeaderItems,
+          projectTitleMaxWidth,
           phoneProject?.title,
           phoneProject?.mark,
           phoneProject?.projectIcon,
@@ -1288,6 +1302,12 @@ function ThreadRouteContent(
               : phoneProject
                 ? projectHeader
                 : selectedThread.title,
+          // UIKit's editor style pins custom titles beside Back. Navigator centers them.
+          unstable_navigationItemStyle: phoneCoordinator
+            ? "navigator"
+            : usesNativeHeaderGlass
+              ? "editor"
+              : undefined,
           headerTitleStyle: usesNativeHeaderGlass
             ? {
                 fontSize: 17,

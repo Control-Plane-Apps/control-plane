@@ -232,6 +232,7 @@ describe("buildHomeSections partition", () => {
     const finished = {
       ...placement,
       threadId: ThreadId.make("finished"),
+      title: "finished",
       state: "settled" as const,
       phase: "completed" as const,
       endedAt: NOW,
@@ -912,10 +913,9 @@ describe("buildHomeSections search", () => {
     ).toBe(true);
   });
 
-  it("never shows a matching settled agent under its Project", () => {
+  it("shows a matching settled agent under its Project during search", () => {
     const { items } = buildHomeSections(input({ searchQuery: "done" }));
-    expect(trace(items)).not.toContain("agent:done");
-    expect(trace(items)).not.toContain("project:personal (open)");
+    expect(trace(items)).toEqual(["section:projects", "project:personal (open)", "agent:done"]);
   });
 
   it("matches a Project by its name or its coordinator, never as a thread row", () => {
