@@ -77,7 +77,23 @@ export function YourMoveActions(props: {
         });
         if (!created) return;
       }
-      await send("task-added");
+      async function confirmAdded() {
+        try {
+          await send("task-added");
+        } catch (error) {
+          Alert.alert(
+            "Task added to Today",
+            error instanceof Error
+              ? `The board update failed. ${error.message}`
+              : "The board update failed. Retry to finish the transfer.",
+            [
+              { text: "Close", style: "cancel" },
+              { text: "Retry", onPress: () => void confirmAdded() },
+            ],
+          );
+        }
+      }
+      await confirmAdded();
     } catch (error) {
       Alert.alert(
         "Could not update this item",
