@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import type { MenuAction } from "@react-native-menu/menu";
 import {
   StackActions,
@@ -532,7 +533,11 @@ export function NewProjectScreen({ route }: StaticScreenProps<NewProjectRoutePar
     { id: "choose", title: "Choose emoji…", image: "face.smiling" },
     {
       id: "automatic",
-      title: existingWorkspace?.projectIcon ? "Keep workspace icon" : "Use automatic icon",
+      title: existingWorkspace?.projectIcon
+        ? isIPhone
+          ? "Keep current icon"
+          : "Keep workspace icon"
+        : "Use automatic icon",
       image: "arrow.uturn.backward",
       ...(chosenIcon === undefined ? { attributes: { disabled: true } } : {}),
     },

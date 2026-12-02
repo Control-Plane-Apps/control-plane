@@ -1,6 +1,13 @@
-import { useNavigation, usePreventRemove, type StaticScreenProps } from "@react-navigation/native";
+import { isPhoneTaskDestination } from "../../lib/phoneTaskDestination";
+import { isIPhone } from "../../lib/isIPhone";
+import {
+  StackActions,
+  useNavigation,
+  usePreventRemove,
+  type StaticScreenProps,
+} from "@react-navigation/native";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Alert, View } from "react-native";
+import { Alert, Pressable, View } from "react-native";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -28,7 +35,9 @@ type NewTaskDraftRouteParams = {
   readonly incomingShareId?: string | string[];
 };
 
-export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraftRouteParams>) {
+export function NewTaskDraftRouteScreen({
+  route,
+}: StaticScreenProps<NewTaskDraftRouteParams | undefined>) {
   const params = useMemo(() => route.params ?? {}, [route.params]);
   const pendingTaskId = Array.isArray(params.pendingTaskId)
     ? params.pendingTaskId[0]
@@ -48,8 +57,8 @@ export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraf
         ? params.environmentId[0]
         : params.environmentId,
       projectId: Array.isArray(params.projectId) ? params.projectId[0] : params.projectId,
-      branch: params.branch,
-      worktreePath: params.worktreePath,
+      branch: isIPhone ? null : params.branch,
+      worktreePath: isIPhone ? null : params.worktreePath,
       cloning: (Array.isArray(params.cloning) ? params.cloning[0] : params.cloning) === "1",
     }),
     [params],
@@ -67,7 +76,14 @@ export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraf
   );
   const environmentId = project?.environmentId;
   const workspaceRoot = project?.workspaceRoot;
-  const needsPreparation = Boolean(initialProjectRef.branch && !pendingTaskId && !draftId);
+  const needsPreparation =
+    !isIPhone && Boolean(initialProjectRef.branch && !pendingTaskId && !draftId);
+  const invalidPhoneDestination =
+    isIPhone &&
+    !pendingTaskId &&
+    !draftId &&
+    Boolean(initialProjectRef.environmentId || initialProjectRef.projectId) &&
+    !isPhoneTaskDestination(project);
 
   const [pendingCheckouts, setPendingCheckouts] = useState(0);
   const checkoutTail = useRef(Promise.resolve());
@@ -147,6 +163,27 @@ export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraf
   // Send/queue remain unavailable on failure while the unlocked route closes.
   const preparingBranch = checkoutPending || (needsPreparation && result?._tag !== "Success");
 
+  if (invalidPhoneDestination)
+    return (
+      <View className="flex-1 items-center justify-center bg-sheet px-6">
+        <NativeStackScreenOptions options={{ title: "New task" }} />
+        {!waitingForProject && (
+          <>
+            <Text>This Project is unavailable.</Text>
+            <Pressable
+              accessibilityRole="button"
+              className="p-3"
+              onPress={() =>
+                navigation.dispatch(StackActions.replace("NewTask", { chooseDestination: true }))
+              }
+            >
+              <Text className="text-primary">Choose a Project</Text>
+            </Pressable>
+          </>
+        )}
+      </View>
+    );
+
   return (
     <>
       <NativeStackScreenOptions
@@ -162,9 +199,11 @@ export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraf
         <NewTaskDraftScreen
           initialProjectRef={preparedProjectRef}
           incomingShareId={
-            Array.isArray(params.incomingShareId)
-              ? params.incomingShareId[0]
-              : params.incomingShareId
+            isIPhone
+              ? undefined
+              : Array.isArray(params.incomingShareId)
+                ? params.incomingShareId[0]
+                : params.incomingShareId
           }
           pendingTaskId={pendingTaskId}
           draftId={draftId}

@@ -1,3 +1,6 @@
+import { isIPhone } from "../../lib/isIPhone";
+import { projectSourceLabel } from "@t3tools/contracts";
+import { NewTaskDraftScreen } from "./NewTaskDraftScreen";
 import { MaterialListRow } from "../../components/MaterialListRow";
 import { NativeHeaderToolbar, NativeStackScreenOptions } from "../../native/StackHeader";
 import {
@@ -31,6 +34,8 @@ import { getProjectScopeSelectionTarget } from "./new-task-project-selection";
 import { setAddProjectClosesSheet } from "../projects/AddProjectScreen.logic";
 
 type NewTaskRouteParams = {
+  readonly chooseDestination?: boolean;
+  readonly returnToDraft?: boolean;
   readonly incomingShareId?: string | string[];
 };
 
@@ -77,19 +82,28 @@ function deriveProjectEmptyState(catalogState: WorkspaceState): {
   ) {
     return {
       title: "Connecting to environment",
-      detail: "Loading workspaces from the saved environment.",
+      detail: isIPhone
+        ? "Loading Projects from the saved environment."
+        : "Loading workspaces from the saved environment.",
       loading: true,
     };
   }
 
   return {
-    title: "No workspaces found",
-    detail: "The connected environment did not report any workspaces.",
+    title: isIPhone ? "No Projects yet" : "No workspaces found",
+    detail: isIPhone
+      ? "Create a Project to get started."
+      : "The connected environment did not report any workspaces.",
     loading: false,
   };
 }
 
-export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRouteParams | undefined>) {
+export function NewTaskRouteScreen(props: StaticScreenProps<NewTaskRouteParams | undefined>) {
+  if (isIPhone && !props.route.params?.chooseDestination) return <NewTaskDraftScreen />;
+  return <TaskDestinationPicker {...props} />;
+}
+
+function TaskDestinationPicker({ route }: StaticScreenProps<NewTaskRouteParams | undefined>) {
   const projects = useProjects();
   const { projectScopes, selectedEnvironmentId, setProject } = useNewTaskFlow();
   const { state: catalogState } = useWorkspaceState();
@@ -101,7 +115,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
   const routeShareId = Array.isArray(route.params?.incomingShareId)
     ? route.params.incomingShareId[0]
     : route.params?.incomingShareId;
-  const incomingShare = routeShareId ? getShare(routeShareId) : null;
+  const incomingShare = !isIPhone && routeShareId ? getShare(routeShareId) : null;
   const incomingShareSubtitle = incomingShare
     ? incomingShare.attachments.length === 0
       ? "Choose a workspace for what you shared"
@@ -109,7 +123,11 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
         ? `Choose a workspace for the ${incomingShare.attachments[0]?.type === "image" ? "image" : "file"} you shared`
         : `Choose a workspace for the ${incomingShare.attachments.length} ${incomingShare.attachments.every((attachment) => attachment.type === "image") ? "images" : "files"} you shared`
     : null;
-  const screenTitle = incomingShare ? "Start a task" : "Choose workspace";
+  const screenTitle = isIPhone
+    ? "Choose a Project"
+    : incomingShare
+      ? "Start a task"
+      : "Choose workspace";
   const projectEmptyState = deriveProjectEmptyState(catalogState);
   // Same quiet period as Home: hold "Loading"/"Connecting" back for five seconds.
   const loadingTextVisible = useConnectionStatusVisible(
@@ -126,6 +144,14 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
     : null;
 
   function openAddProject() {
+    if (isIPhone) {
+      navigation
+        .getParent()
+        ?.dispatch(
+          StackActions.replace("ProjectSheet", { screen: "NewProject", params: { mode: "new" } }),
+        );
+      return;
+    }
     setAddProjectClosesSheet(false);
     navigation.dispatch(StackActions.push("AddProject"));
   }
@@ -143,6 +169,19 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
         );
         return;
       }
+    }
+    if (isIPhone) {
+      setProject(project);
+      if (route.params?.returnToDraft && navigation.canGoBack()) navigation.goBack();
+      else
+        navigation.dispatch(
+          StackActions.replace("NewTaskDraft", {
+            environmentId: project.environmentId,
+            projectId: project.id,
+            title: projectSourceLabel(project),
+          }),
+        );
+      return;
     }
     const state = navigation.getState();
     const previousRoute = state?.routes[state.index - 1];
@@ -302,7 +341,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                   onPress={openAddProject}
                 >
                   <Text className="text-sm font-t3-bold text-primary-foreground">
-                    Add new workspace
+                    {isIPhone ? "New Project" : "Add new workspace"}
                   </Text>
                 </Pressable>
               )}
@@ -357,7 +396,9 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                   >
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel={scope.title}
+                      accessibilityLabel={
+                        isIPhone ? projectSourceLabel(selectionTarget) : scope.title
+                      }
                       disabled={reservedDestinationProject !== null}
                       onPress={() => void selectProject(selectionTarget)}
                       className="flex-row items-center gap-3 bg-card px-4 py-3.5"
@@ -373,17 +414,19 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                       </View>
                       <View className="min-w-0 flex-1">
                         <Text className={cn("text-base leading-snug", "font-t3-bold")}>
-                          {scope.title}
+                          {isIPhone ? projectSourceLabel(selectionTarget) : scope.title}
                         </Text>
-                        <Text
-                          className="text-xs leading-snug text-foreground-muted"
-                          ellipsizeMode="middle"
-                          numberOfLines={1}
-                        >
-                          {hasMultipleProjects
-                            ? `${scope.projects.length} workspaces`
-                            : selectionTarget.workspaceRoot}
-                        </Text>
+                        {!isIPhone && (
+                          <Text
+                            className="text-xs leading-snug text-foreground-muted"
+                            ellipsizeMode="middle"
+                            numberOfLines={1}
+                          >
+                            {hasMultipleProjects
+                              ? `${scope.projects.length} workspaces`
+                              : selectionTarget.workspaceRoot}
+                          </Text>
+                        )}
                       </View>
                       <SymbolView
                         name="chevron.right"

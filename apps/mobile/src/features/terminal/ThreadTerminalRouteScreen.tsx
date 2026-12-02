@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import { DEFAULT_TERMINAL_ID, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { type KnownTerminalSession } from "@t3tools/client-runtime/state/terminal";
 import type { MenuAction } from "@react-native-menu/menu";
@@ -1035,7 +1036,7 @@ export function ThreadTerminalRouteScreen(props: ThreadTerminalRouteScreenProps)
         id: "terminal-new",
         title: "Open new terminal",
         image: "plus",
-        subtitle: `Start another shell in ${basename(selectedThreadProject?.workspaceRoot ?? null) ?? "this workspace"}`,
+        subtitle: `Start another shell in ${basename(selectedThreadProject?.workspaceRoot ?? null) ?? (isIPhone ? "this folder" : "this workspace")}`,
       },
     ],
     [fontSize, selectedThreadProject?.workspaceRoot, terminalId, terminalMenuSessions],
@@ -1131,7 +1132,11 @@ export function ThreadTerminalRouteScreen(props: ThreadTerminalRouteScreenProps)
       <View className="flex-1 bg-screen">
         <EmptyState
           title="Thread unavailable"
-          detail="This terminal route needs an active thread and workspace."
+          detail={
+            isIPhone
+              ? "Open a thread with a working folder to use its terminal."
+              : "This terminal route needs an active thread and workspace."
+          }
         />
       </View>
     );
@@ -1142,7 +1147,11 @@ export function ThreadTerminalRouteScreen(props: ThreadTerminalRouteScreenProps)
       <View className="flex-1 bg-screen">
         <EmptyState
           title="Terminal unavailable"
-          detail="This thread does not have a workspace root yet, so there is nowhere to open a shell."
+          detail={
+            isIPhone
+              ? "This thread needs a working folder before it can open a shell."
+              : "This thread does not have a workspace root yet, so there is nowhere to open a shell."
+          }
         />
       </View>
     );
@@ -1271,7 +1280,7 @@ export function ThreadTerminalRouteScreen(props: ThreadTerminalRouteScreenProps)
             <NativeHeaderToolbar.MenuAction
               icon="plus"
               onPress={handleOpenNewTerminal}
-              subtitle={`Start another shell in ${basename(selectedThreadProject.workspaceRoot) ?? "this workspace"}`}
+              subtitle={`Start another shell in ${basename(selectedThreadProject.workspaceRoot) ?? (isIPhone ? "this folder" : "this workspace")}`}
             >
               <NativeHeaderToolbar.Label>Open new terminal</NativeHeaderToolbar.Label>
             </NativeHeaderToolbar.MenuAction>

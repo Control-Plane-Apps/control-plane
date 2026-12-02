@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import { planDefaultModelOverridePatch } from "@t3tools/client-runtime/state/assistant-flows";
 import {
   isAtomCommandInterrupted,
@@ -324,7 +325,9 @@ export function useProjectActions() {
         const confirmed = await confirm({
           title: `Move "${project.title}" to Tasks?`,
           message: [
-            "It becomes a plain workspace: the coordinator and agents stay as ordinary threads, and the files stay on disk.",
+            isIPhone
+              ? "The coordinator and agents remain available through thread search. The files stay on disk."
+              : "It becomes a plain workspace: the coordinator and agents stay as ordinary threads, and the files stay on disk.",
             ...(scheduleWarning === null ? [] : [scheduleWarning]),
           ].join(" "),
           confirmText: "Move to Tasks",

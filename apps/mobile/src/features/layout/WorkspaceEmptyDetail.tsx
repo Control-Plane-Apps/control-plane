@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import { SymbolView } from "../../components/AppSymbol";
 import { Platform, Pressable, View } from "react-native";
 
@@ -23,7 +24,11 @@ export function WorkspaceEmptyDetail(props: {
         <View className="w-full max-w-[430px]">
           <EmptyState
             title="No environments connected"
-            detail="Add an environment to load workspaces and start coding sessions."
+            detail={
+              isIPhone
+                ? "Connect an environment to see your Projects and threads."
+                : "Add an environment to load workspaces and start coding sessions."
+            }
             variant="plain"
             {...(Platform.OS === "android"
               ? {

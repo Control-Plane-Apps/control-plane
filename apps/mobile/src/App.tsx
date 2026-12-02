@@ -1,9 +1,10 @@
+import { isIPhone } from "./lib/isIPhone";
 import { useFonts } from "expo-font";
 import * as Linking from "expo-linking";
 import * as Notifications from "expo-notifications";
 import * as SplashScreen from "expo-splash-screen";
 import { useEffect, useMemo, useState } from "react";
-import { Platform, StatusBar, View } from "react-native";
+import { StatusBar, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -63,8 +64,6 @@ const appLinking = {
   config: { initialRouteName: "Home" },
   filter: shouldHandleAppLink,
 };
-
-const isIPhone = Platform.OS === "ios" && !Platform.isPad;
 
 function ResolveIPhoneLaunch({ onReady }: { readonly onReady: (launch: InitialLaunch) => void }) {
   const url = Linking.useLinkingURL();

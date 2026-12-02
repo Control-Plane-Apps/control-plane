@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import type {
   EnvironmentId,
   ProjectId,
@@ -560,7 +561,9 @@ export function useComposerCommandMenu({
     error:
       trigger?.kind === "pull-request"
         ? pullRequestProjectId === null || pullRequestRepository === null
-          ? "Pull requests are unavailable for this workspace."
+          ? isIPhone
+            ? "Pull requests are unavailable for this repository."
+            : "Pull requests are unavailable for this workspace."
           : pullRequestSearch.error
         : null,
     onSelect,

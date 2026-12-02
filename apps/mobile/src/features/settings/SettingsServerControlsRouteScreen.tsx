@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollView";
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
@@ -198,14 +199,19 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
           {!hasConnectedSelection || reference === null ? (
             <Text className="px-2 text-base text-foreground-muted">
               {projectSelected
-                ? "Select a workspace with a checkout on a connected environment."
+                ? isIPhone
+                  ? "Select a Project with a checkout on a connected environment."
+                  : "Select a workspace with a checkout on a connected environment."
                 : "Use the filter above to select a connected environment."}
             </Text>
           ) : (
             <>
               {projectSelected ? (
                 <SettingsProjectOverridesSection
-                  projectLabel={selectedProject?.label ?? "Unavailable workspace"}
+                  projectLabel={
+                    selectedProject?.label ??
+                    (isIPhone ? "Unavailable Project" : "Unavailable workspace")
+                  }
                   hasOverrides={targets.some((target) =>
                     PAGE_PROJECT_KEYS[props.page].some((key) => target.sources[key] === "project"),
                   )}
@@ -342,7 +348,9 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                     label="Check provider updates"
                     subtitle={
                       projectSelected
-                        ? "Environment-wide setting. Select All workspaces to change it."
+                        ? isIPhone
+                          ? "Select Environment defaults to change this environment-wide setting."
+                          : "Environment-wide setting. Select All workspaces to change it."
                         : "Check installed provider CLIs for newer versions."
                     }
                     value={uniform("enableProviderUpdateChecks")}
@@ -423,7 +431,9 @@ function MixedValuesLabel(props: { readonly projectSelected: boolean }) {
     <Text
       accessibilityLabel={
         props.projectSelected
-          ? "Selected workspace checkouts use different values"
+          ? isIPhone
+            ? "Selected Project checkouts use different values"
+            : "Selected workspace checkouts use different values"
           : "Selected environments use different values"
       }
       className="px-2 text-sm text-foreground-muted android:px-4"

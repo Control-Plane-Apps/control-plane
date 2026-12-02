@@ -61,6 +61,7 @@ export function buildSettledWorkspaceGroups(input: {
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly projectGroupingMode: SidebarProjectGroupingMode;
+  readonly groupByFolder?: boolean;
   readonly settlementEnvironmentIds?: ReadonlySet<EnvironmentId>;
   readonly now: string;
 }): SettledWorkspaceGroup[] {
@@ -75,6 +76,16 @@ export function buildSettledWorkspaceGroups(input: {
     settledShelfExpanded: true,
   });
   if (layout.settledShelfHeaderIndex === null) return [];
+
+  if (input.groupByFolder === false) {
+    return [
+      {
+        key: "threads",
+        title: "Threads",
+        threads: layout.items.slice(layout.settledShelfHeaderIndex).map((item) => item.thread),
+      },
+    ];
+  }
 
   const scopeByProjectKey = new Map<string, { key: string; title: string }>();
   for (const scope of buildHomeProjectScopes({

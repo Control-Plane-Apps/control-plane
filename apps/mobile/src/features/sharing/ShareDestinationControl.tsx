@@ -1,3 +1,4 @@
+import { isPhoneTaskDestination } from "../../lib/phoneTaskDestination";
 import { useNavigation } from "@react-navigation/native";
 import { isGlobalAssistant } from "@t3tools/contracts";
 import { useRef, useState } from "react";
@@ -22,9 +23,7 @@ export function ShareDestinationControl({
   const insets = useSafeAreaInsets();
   const [visible, setVisible] = useState(false);
   const moving = useRef(false);
-  const destinations = projects.filter(
-    (p) => p.assistant != null && p.assistant.archivedAt == null,
-  );
+  const destinations = projects.filter(isPhoneTaskDestination);
   return (
     <>
       <Pressable
@@ -49,7 +48,7 @@ export function ShareDestinationControl({
           </View>
           <ScrollView>
             {destinations.map((project) => {
-              const threadId = project.assistant!.coordinatorThreadId;
+              const threadId = project.assistant.coordinatorThreadId;
               const key = scopedThreadKey(project.environmentId, threadId);
               return (
                 <Pressable

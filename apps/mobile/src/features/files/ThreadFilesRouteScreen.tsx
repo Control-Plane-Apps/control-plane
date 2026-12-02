@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import { NativeHeaderToolbar, NativeStackScreenOptions } from "../../native/StackHeader";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import type { MenuAction } from "@react-native-menu/menu";
@@ -278,7 +279,11 @@ function FilesUnavailable() {
       <NativeStackScreenOptions options={{ title: "Files" }} />
       <EmptyState
         title="Files unavailable"
-        detail="This thread does not have an active workspace path."
+        detail={
+          isIPhone
+            ? "This thread has no active folder."
+            : "This thread does not have an active workspace path."
+        }
       />
     </View>
   );

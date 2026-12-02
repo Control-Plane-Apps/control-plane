@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import type { SidebarTitleState } from "@t3tools/client-runtime/state/thread-status";
 import type { SidebarRollupStatus } from "@t3tools/client-runtime/state/assistant-lists";
 import type {
@@ -503,7 +504,11 @@ export function HomeSectionList(
           {...(fullSwipeWidth !== undefined ? { fullSwipeWidth } : {})}
           onSelectThread={handleSelectThread}
           onDeleteThread={confirmDeleteThread}
-          {...(options.agent ? { agent: agentRowActions } : { onNewThreadOnBranch })}
+          {...(options.agent
+            ? { agent: agentRowActions }
+            : isIPhone
+              ? {}
+              : { onNewThreadOnBranch })}
           onArchiveThread={archiveThread}
           onRenameThread={renameThread}
           onRegenerateThreadTitle={regenerateThreadTitle}

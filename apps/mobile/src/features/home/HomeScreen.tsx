@@ -1,3 +1,4 @@
+import { isIPhone } from "../../lib/isIPhone";
 import {
   type EnvironmentProject,
   type EnvironmentThreadShell,
@@ -82,7 +83,9 @@ function deriveEmptyState(catalogState: WorkspaceState): {
   if (!catalogState.hasConnections) {
     return {
       title: "No environments connected",
-      detail: "Add an environment to load workspaces and start coding sessions.",
+      detail: isIPhone
+        ? "Add an environment to open the Assistant and your Projects."
+        : "Add an environment to load workspaces and start coding sessions.",
       loading: false,
     };
   }
@@ -107,7 +110,9 @@ function deriveEmptyState(catalogState: WorkspaceState): {
 
   return {
     title: "Connecting to environment",
-    detail: "Loading workspaces and threads from the saved environment.",
+    detail: isIPhone
+      ? "Loading Projects and threads from the saved environment."
+      : "Loading workspaces and threads from the saved environment.",
     loading: true,
   };
 }
@@ -169,7 +174,11 @@ export function HomeScreen(props: HomeScreenProps) {
   );
 
   const model = useHomeSections({
-    hideWorkspaceSection: Platform.OS === "ios",
+    workspaceListMode: isIPhone
+      ? "search-threads"
+      : Platform.OS === "ios"
+        ? "filtered-folders"
+        : "folders",
     projects: props.projects,
     threads: props.threads,
     pendingTasks: props.pendingTasks,
@@ -287,7 +296,7 @@ export function HomeScreen(props: HomeScreenProps) {
   // Both sections always render with the shell loaded, so the list is only
   // empty when a search matches nothing.
   const listEmpty =
-    hasSearchQuery && threadSearch.isPending ? null : (
+    (isIPhone && !hasSearchQuery) || (hasSearchQuery && threadSearch.isPending) ? null : (
       <CenteredListEmpty
         title="No results"
         detail={`No threads matching "${props.searchQuery}".`}

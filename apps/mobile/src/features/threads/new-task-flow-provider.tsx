@@ -1,3 +1,10 @@
+import {
+  canSubmitPhoneDraft,
+  existingPhoneTaskThread,
+  isPhoneTaskDestination,
+} from "../../lib/phoneTaskDestination";
+import { useAssistantDestination } from "../assistant/useAssistantEntry";
+import { isIPhone } from "../../lib/isIPhone";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type {
@@ -11,6 +18,8 @@ import type {
 } from "@t3tools/contracts";
 import {
   CommandId,
+  isGlobalAssistant,
+  projectSourceLabel,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
   DEFAULT_SERVER_SETTINGS,
@@ -40,7 +49,7 @@ import {
 } from "../../lib/modelOptions";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { projectEnvironment } from "../../state/projects";
+import { environmentProjects, projectEnvironment } from "../../state/projects";
 import { useEnvironmentQuery } from "../../state/query";
 import {
   appendComposerDraftAttachments,
@@ -231,31 +240,52 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
   const threads = useThreadShells();
   const { savedConnectionsById } = useSavedRemoteConnections();
   const groupingSettings = useMobileProjectGroupingSettings();
+  const { picked: assistantDestination } = useAssistantDestination();
   const { enabled: legacyPlanModeEnabled, loaded: planModePreferenceLoaded } =
     useLegacyPlanModeState();
-  // The composer's workspace list leaves out Project folders; New agent
-  // reaches one through the route's projectId instead.
-  const workspaceProjects = useMemo(() => selectWorkspaceProjects(projects), [projects]);
-  const projectScopes = useMemo(
-    () =>
-      sortHomeProjectScopes({
-        scopes: buildHomeProjectScopes({
-          projects: workspaceProjects,
-          environmentId: null,
-          projectGroupingMode: groupingSettings.sidebarProjectGroupingMode,
-        }),
-        threads,
-        pendingTasks: [],
-        projectSortOrder: "updated_at",
-      }),
-    [groupingSettings.sidebarProjectGroupingMode, workspaceProjects, threads],
+  const destinationProjects = useMemo(
+    () => (isIPhone ? projects.filter(isPhoneTaskDestination) : selectWorkspaceProjects(projects)),
+    [projects],
   );
+  const projectScopes = useMemo(() => {
+    if (isIPhone) {
+      // Projects keep their identities even when two use the same checkout.
+      return destinationProjects
+        .map((project) => ({
+          key: scopedProjectKey(project.environmentId, project.id),
+          title: projectSourceLabel(project),
+          representative: project,
+          projects: [project],
+          projectRefs: [{ environmentId: project.environmentId, projectId: project.id }],
+        }))
+        .sort(
+          (left, right) =>
+            Number(isGlobalAssistant(right.representative)) -
+              Number(isGlobalAssistant(left.representative)) ||
+            left.title.localeCompare(right.title),
+        );
+    }
+    return sortHomeProjectScopes({
+      scopes: buildHomeProjectScopes({
+        projects: destinationProjects,
+        environmentId: null,
+        projectGroupingMode: groupingSettings.sidebarProjectGroupingMode,
+      }),
+      threads,
+      pendingTasks: [],
+      projectSortOrder: "updated_at",
+    });
+  }, [groupingSettings.sidebarProjectGroupingMode, destinationProjects, threads]);
 
   const [selectedEnvironmentIdOverride, setSelectedEnvironmentId] = useState<EnvironmentId | null>(
     null,
   );
-  // Default to an environment that has a workspace, not one holding only Projects.
-  const defaultEnvironmentId = (workspaceProjects[0] ?? projects[0])?.environmentId ?? null;
+  const phoneDefault = isPhoneTaskDestination(assistantDestination?.project ?? undefined)
+    ? assistantDestination?.project
+    : null;
+  const defaultEnvironmentId =
+    (isIPhone ? (phoneDefault ?? destinationProjects[0]) : (destinationProjects[0] ?? projects[0]))
+      ?.environmentId ?? null;
   const selectedEnvironmentId =
     selectedEnvironmentIdOverride !== null &&
     projects.some((project) => project.environmentId === selectedEnvironmentIdOverride)
@@ -264,7 +294,14 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
   const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null);
   // The new-task draft the composer is bound to. Null until a project is
   // chosen; each New Task entry mints its own, so a project can hold several.
-  const [activeDraftKey, setActiveDraftKey] = useState<string | null>(null);
+  const [activeDraftKey, setActiveDraftKeyState] = useState<string | null>(null);
+  // A child can bind an explicit Project during the same effect pass that the
+  // provider first sees the default Assistant. Observe that binding immediately.
+  const activeDraftKeyRef = useRef<string | null>(null);
+  const setActiveDraftKey = useCallback((key: string | null) => {
+    activeDraftKeyRef.current = key;
+    setActiveDraftKeyState(key);
+  }, []);
   const [submitting, setSubmitting] = useState(false);
   const [branchQuery, setBranchQuery] = useState("");
   const [expandedProvider, setExpandedProvider] = useState<string | null>(null);
@@ -294,7 +331,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
       }
       releaseEditingQueuedMessage(editing.messageId);
     }
-  }, []);
+  }, [setActiveDraftKey]);
 
   const projectsForEnvironment = useMemo(
     () =>
@@ -316,7 +353,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
     return {
       environmentId: editingPendingTask.environmentId,
       id: creation.projectId,
-      title: creation.projectTitle ?? "Unknown workspace",
+      title: creation.projectTitle ?? (isIPhone ? "Original destination" : "Unknown workspace"),
       // Deliberately empty when the snapshot has no cwd — downstream consumers
       // (branch queries, worktree bootstrap) must skip it, not receive a
       // fabricated path.
@@ -340,7 +377,11 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
     selectedProjectKey ===
       scopedProjectKey(editingPendingProject.environmentId, editingPendingProject.id)
       ? editingPendingProject
-      : (projectsForEnvironment.find((project) => project.assistant == null) ?? null));
+      : isIPhone
+        ? selectedProjectKey === null
+          ? (phoneDefault ?? null)
+          : null
+        : (projectsForEnvironment.find((project) => project.assistant == null) ?? null));
 
   // Only offer machines that actually host the currently selected repository, so
   // switching computers moves the same repo across machines instead of jumping to
@@ -404,7 +445,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
   // scoped to the queued message, so new-task drafts stay intact.
   const selectedProjectDraftKey = editingPendingTask
     ? pendingTaskDraftKey(editingPendingTask.messageId)
-    : selectedProject
+    : selectedProject || isIPhone
       ? activeDraftKey
       : null;
   // selectedProject can resolve without setProject ever running (the
@@ -413,8 +454,18 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
   // still needs a draft to write into, so bind one the moment a project is
   // in view and nothing else owns the key.
   useEffect(() => {
-    if (activeDraftKey !== null || editingPendingTask !== null || selectedProject === null) {
+    if (
+      activeDraftKeyRef.current !== null ||
+      editingPendingTaskRef.current !== null ||
+      activeDraftKey !== null ||
+      editingPendingTask !== null ||
+      selectedProject === null
+    ) {
       return;
+    }
+    if (isIPhone) {
+      setSelectedEnvironmentId(selectedProject.environmentId);
+      setSelectedProjectKey(scopedProjectKey(selectedProject.environmentId, selectedProject.id));
     }
     setActiveDraftKey(
       createNewTaskDraft({
@@ -422,7 +473,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
         projectId: selectedProject.id,
       }),
     );
-  }, [activeDraftKey, editingPendingTask, selectedProject]);
+  }, [activeDraftKey, editingPendingTask, selectedProject, setActiveDraftKey]);
   const selectedProjectDraft = useComposerDraft(selectedProjectDraftKey);
   const prompt = selectedProjectDraft.text;
   const attachments = selectedProjectDraft.attachments;
@@ -712,11 +763,12 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
         setActiveDraftKey(createNewTaskDraft(target));
       }
     },
-    [activeDraftKey],
+    [activeDraftKey, setActiveDraftKey],
   );
 
   const setProject = useCallback(
     (project: EnvironmentProject) => {
+      if (isIPhone && (!isPhoneTaskDestination(project) || editingPendingTaskRef.current)) return;
       carryDraftContentTo(project);
       setSelectedEnvironmentId(project.environmentId);
       setSelectedProjectKey(scopedProjectKey(project.environmentId, project.id));
@@ -731,14 +783,12 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
       if (!isNewTaskDraftKey(draftKey) || !stamp) {
         return false;
       }
-      // The stamped project must be loaded: selectedProject falls back to
-      // the environment's first project otherwise, and the draft would be
-      // sent somewhere the user never chose.
+      // iPhone can keep an orphaned draft open for an explicit destination change.
       const projectLoaded = projects.some(
         (project) =>
           project.environmentId === stamp.environmentId && project.id === stamp.projectId,
       );
-      if (!projectLoaded) {
+      if (!projectLoaded && !isIPhone) {
         return false;
       }
       setActiveDraftKey(draftKey);
@@ -746,13 +796,13 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
       setSelectedProjectKey(scopedProjectKey(stamp.environmentId, stamp.projectId));
       return true;
     },
-    [projects],
+    [projects, setActiveDraftKey],
   );
 
   const selectEnvironment = useCallback(
     (environmentId: EnvironmentId) => {
       // A Project lives in one environment.
-      if (selectedProject?.assistant != null) {
+      if (isIPhone || selectedProject?.assistant != null) {
         return;
       }
       const match = resolveEnvironmentProjectMatch(
@@ -976,6 +1026,15 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
         return null;
       }
       const draft = getComposerDraftSnapshot(selectedProjectDraftKey);
+      if (isIPhone && !editingPendingTask) {
+        const liveProject = appAtomRegistry.get(
+          environmentProjects.projectAtom({
+            environmentId: selectedProject.environmentId,
+            projectId: selectedProject.id,
+          }),
+        );
+        if (!canSubmitPhoneDraft(liveProject, draft.project)) return null;
+      }
       const text = draft.text.trim();
       // Use the displayed selection rules without substituting an unavailable
       // Antigravity model while the task is queued.
@@ -984,7 +1043,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
           selectedEnvironmentServerConfig,
           draft.modelSelection ?? null,
         ) ?? selectedModel;
-      if (text.length === 0 || !draftModelSelection) {
+      if ((text.length === 0 && (!isIPhone || !draft.attachments.length)) || !draftModelSelection) {
         return null;
       }
       // Fall back to the resolved mode (server default) so queued tasks drain
@@ -1007,9 +1066,12 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
       const projectCwd = usingPendingSnapshot
         ? editingPendingTask?.creation?.projectCwd
         : selectedProject.workspaceRoot;
-      return {
+      const assistantThread = isIPhone
+        ? existingPhoneTaskThread(selectedProject, editingPendingTask !== null)
+        : undefined;
+      const message: QueuedThreadMessage = {
         environmentId: selectedProject.environmentId,
-        threadId: ThreadId.make(metadata.threadId),
+        threadId: assistantThread ?? ThreadId.make(metadata.threadId),
         messageId: MessageId.make(metadata.messageId),
         commandId: CommandId.make(metadata.commandId),
         text,
@@ -1026,6 +1088,11 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
             (candidate) => candidate.instanceId === draftModelSelection.instanceId,
           ),
         }),
+        createdAt: metadata.createdAt,
+      };
+      if (assistantThread) return message;
+      return {
+        ...message,
         creation: {
           projectId: selectedProject.id,
           ...(projectTitle !== undefined ? { projectTitle } : {}),
@@ -1048,7 +1115,6 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
             ? { startFromOrigin: true }
             : {}),
         },
-        createdAt: metadata.createdAt,
       };
     },
     [
