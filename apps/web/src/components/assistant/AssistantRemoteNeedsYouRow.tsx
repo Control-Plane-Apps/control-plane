@@ -19,7 +19,9 @@ export function AssistantRemoteNeedsYouRow({
   first,
   now,
   onReply,
+  onQuestion,
 }: {
+  onQuestion?: () => void;
   onReply: () => void;
   item: AssistantNeedsYouEntry;
   first: boolean;
@@ -34,6 +36,7 @@ export function AssistantRemoteNeedsYouRow({
       ask={item.status.decision.question}
       machine={remoteDecisionSource(item)}
       first={first}
+      {...(onQuestion ? { onReply: onQuestion } : {})}
       decision
     >
       <RemoteDecisionActions key={item.status.decision.openedAt} item={item} onReply={onReply} />

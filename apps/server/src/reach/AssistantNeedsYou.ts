@@ -294,6 +294,7 @@ export const make = Effect.gen(function* () {
           environmentId: EnvironmentId.make(machine.id),
           label: machine.label,
           ...(statusActions === undefined ? {} : { statusActions }),
+          statusQuestions: reach.statusQuestionsFor?.(machine.id) === true,
           ...(snapshotSequence === undefined ? {} : { snapshotSequence }),
           state: overview.stale
             ? ("offline" as const)
@@ -363,6 +364,7 @@ export const make = Effect.gen(function* () {
         environmentId: self.environmentId,
         label: self.label,
         statusActions: true,
+        statusQuestions: true,
         snapshotSequence: current.snapshot.snapshotSequence,
         state: "online",
       },
@@ -442,6 +444,10 @@ export const make = Effect.gen(function* () {
         return yield* new AssistantNeedsYouError({
           detail: "This machine is no longer linked to the Assistant.",
         });
+      if (input.questionId !== undefined && reach.statusQuestionsFor?.(machine.id) !== true)
+        return yield* new AssistantNeedsYouError({
+          detail: `Update Control Plane on ${machine.label} to ask about this item.`,
+        });
       // The callee validates its own environment, live Project, coordinator, question and revision atomically with the append.
       return yield* reach
         .call(machine, "status.reply", input, current.caller, AssistantNeedsYouReplyResult, {
@@ -460,7 +466,7 @@ export const make = Effect.gen(function* () {
           Effect.mapError(
             (error) =>
               new AssistantNeedsYouError({
-                detail: `${error.detail} The answer was not confirmed; refresh before trying again.`,
+                detail: `${error.detail} The ${input.questionId === undefined ? "answer" : "question"} was not confirmed; refresh before trying again.`,
               }),
           ),
         );

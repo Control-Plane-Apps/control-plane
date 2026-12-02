@@ -4,6 +4,7 @@ import { Button } from "../ui/button";
 
 export function ComposerReplyBar(props: {
   label: string;
+  asking?: boolean;
   drift?: "removed" | "changed" | null;
   onRemove: () => void;
 }) {
@@ -15,7 +16,7 @@ export function ComposerReplyBar(props: {
       <ReplyIcon aria-hidden className="size-[15px] shrink-0 text-(--text-3)" />
       <Tooltip>
         <TooltipTrigger render={<span className="min-w-0 flex-1 truncate" />}>
-          <span className="text-(--text-3)">Replying to </span>
+          <span className="text-(--text-3)">{props.asking ? "Asking about " : "Replying to "}</span>
           <span className="font-medium text-(--text)">{props.label}</span>
           {props.drift && (
             <span className="text-(--text-3)">
@@ -30,7 +31,7 @@ export function ComposerReplyBar(props: {
         variant="ghost"
         size="icon-xs"
         className="size-[26px] shrink-0 text-(--text-3) hover:text-(--text)"
-        aria-label={`Stop replying to ${props.label}`}
+        aria-label={`${props.asking ? "Stop asking about" : "Stop replying to"} ${props.label}`}
         onClick={props.onRemove}
       >
         <XIcon className="size-3.5" />

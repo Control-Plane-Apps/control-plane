@@ -9,6 +9,7 @@ import {
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
+import { randomUUID } from "../../lib/utils";
 import { resolveStorage } from "../../lib/storage";
 
 /**
@@ -25,6 +26,10 @@ const MAX_TAGS = 100;
  */
 export interface StatusReplyTag {
   readonly title: string;
+  readonly asking?: true;
+  readonly lastQuestionText?: string;
+  /** Used by the drift notice only. It never appears in an unversioned question. */
+  readonly observedOpenedAt?: string;
   /** A Project reachable only through the Assistant home server. */
   readonly relay?: Omit<AssistantNeedsYouReplyInput, "text">;
   readonly statusId?: string;
@@ -46,6 +51,10 @@ function sameTag(a: StatusReplyTag | undefined, b: StatusReplyTag): boolean {
   return (
     a !== undefined &&
     a.title === b.title &&
+    a.asking === b.asking &&
+    a.lastQuestionText === b.lastQuestionText &&
+    a.observedOpenedAt === b.observedOpenedAt &&
+    a.relay?.questionId === b.relay?.questionId &&
     a.statusId === b.statusId &&
     a.openedAt === b.openedAt &&
     a.relay?.environmentId === b.relay?.environmentId &&
@@ -83,8 +92,10 @@ export const useStatusReplyStore = create<StatusReplyState>()(
   ),
 );
 
-const { text: _text, ...relayFields } = AssistantNeedsYouReplyInput.fields;
-const isRelayTarget = Schema.is(Schema.Struct(relayFields));
+const isReplyInput = Schema.is(AssistantNeedsYouReplyInput);
+function isRelayTarget(value: unknown): value is NonNullable<StatusReplyTag["relay"]> {
+  return typeof value === "object" && value !== null && isReplyInput({ ...value, text: "draft" });
+}
 
 export function remoteStatusReplyTagFor(item: AssistantNeedsYouEntry): StatusReplyTag {
   return {
@@ -99,19 +110,76 @@ export function remoteStatusReplyTagFor(item: AssistantNeedsYouEntry): StatusRep
   };
 }
 
+type StatusQuestionOwner = Pick<
+  AssistantNeedsYouEntry,
+  "environmentId" | "projectId" | "coordinatorThreadId"
+>;
+
+export function statusQuestionTagFor(
+  status: Pick<ProjectStatus, "id" | "title" | "decision">,
+  owner?: StatusQuestionOwner,
+): StatusReplyTag {
+  return {
+    title: status.title,
+    statusId: status.id,
+    asking: true,
+    ...(status.decision ? { observedOpenedAt: status.decision.openedAt } : {}),
+    ...(owner
+      ? {
+          relay: {
+            environmentId: owner.environmentId,
+            projectId: owner.projectId,
+            coordinatorThreadId: owner.coordinatorThreadId,
+            statusId: status.id,
+            questionId: randomUUID(),
+          },
+        }
+      : {}),
+  };
+}
+
+/** A lost receipt can be retried after reload. Editing the question starts a new message. */
+export function prepareRelayReply(tag: StatusReplyTag, text: string) {
+  const relay = tag.relay;
+  if (!relay) return null;
+  if (!relay.questionId || tag.lastQuestionText === text) {
+    return { tag, input: { ...relay, text } };
+  }
+  const target =
+    tag.lastQuestionText === undefined ? relay : { ...relay, questionId: randomUUID() };
+  return {
+    tag: { ...tag, relay: target, lastQuestionText: text },
+    input: { ...target, text },
+  };
+}
+
 function readTag(value: unknown): StatusReplyTag | null {
   // Tags saved before workstream ids were plain titles: keep them title-only.
   if (typeof value === "string") return value.trim().length > 0 ? { title: value } : null;
   if (value === null || typeof value !== "object") return null;
-  const { title, statusId, openedAt, relay } = value as Record<string, unknown>;
+  const { title, statusId, openedAt, asking, observedOpenedAt, lastQuestionText, relay } =
+    value as Record<string, unknown>;
   if (typeof title !== "string" || title.trim().length === 0) return null;
+  if (asking === true && (typeof statusId !== "string" || !statusId.trim())) return null;
   // Never degrade a damaged remote target into a local Assistant message.
-  if (relay !== undefined && !isRelayTarget(relay)) return null;
+  if (
+    relay !== undefined &&
+    (!isRelayTarget(relay) || (asking === true) !== (relay.questionId !== undefined))
+  )
+    return null;
   return {
     title,
     ...(relay ? { relay } : {}),
+    ...(relay?.questionId && typeof lastQuestionText === "string" ? { lastQuestionText } : {}),
+    ...(asking === true ? { asking: true as const } : {}),
+    ...(asking === true &&
+    typeof observedOpenedAt === "string" &&
+    Number.isFinite(Date.parse(observedOpenedAt))
+      ? { observedOpenedAt }
+      : {}),
     ...(typeof statusId === "string" && statusId.length > 0 ? { statusId } : {}),
-    ...(typeof statusId === "string" &&
+    ...(asking !== true &&
+    typeof statusId === "string" &&
     typeof openedAt === "string" &&
     Number.isFinite(Date.parse(openedAt))
       ? { openedAt }
@@ -142,7 +210,7 @@ export function useStatusReplyTag(threadKey: string | null): StatusReplyTag | nu
   );
 }
 
-/** The tag a Reply on `status` starts: its id, and its question's version when it has one. */
+/** Other answers the decision the user saw, even if a newer version arrives. */
 export function statusReplyTagFor(
   status: Pick<ProjectStatus, "id" | "title" | "decision">,
 ): StatusReplyTag {
@@ -160,7 +228,7 @@ export function applyStatusReplyTag(text: string, tag: StatusReplyTag | null): s
     ? statusReplyText(tag.title, text)
     : statusReplyText(tag.title, text, {
         statusId: tag.statusId,
-        ...(tag.openedAt !== undefined ? { openedAt: tag.openedAt } : {}),
+        ...(!tag.asking && tag.openedAt !== undefined ? { openedAt: tag.openedAt } : {}),
       });
 }
 
@@ -174,6 +242,9 @@ function referenceOf(tag: StatusReplyTag): string {
 function tagOfReply(reply: NonNullable<ReturnType<typeof parseStatusReply>>): StatusReplyTag {
   return {
     title: reply.title,
+    ...(reply.statusId !== undefined && reply.revision === undefined
+      ? { asking: true as const }
+      : {}),
     ...(reply.statusId !== undefined ? { statusId: reply.statusId } : {}),
     // `Date.parse` of this ISO string gives back the same revision the server compares.
     ...(reply.statusId !== undefined && reply.revision !== undefined
@@ -194,11 +265,10 @@ export function statusReplyTagDrift(
   if (tag.statusId === undefined) return null;
   const status = statuses.find((entry) => entry.id === tag.statusId);
   if (status === undefined) return "removed";
-  if (tag.openedAt === undefined) return null;
+  const observed = tag.asking ? tag.observedOpenedAt : tag.openedAt;
+  if (observed === undefined) return null;
   const current = status.decision?.openedAt;
-  return current !== undefined && Date.parse(current) === Date.parse(tag.openedAt)
-    ? null
-    : "changed";
+  return current !== undefined && Date.parse(current) === Date.parse(observed) ? null : "changed";
 }
 
 /**

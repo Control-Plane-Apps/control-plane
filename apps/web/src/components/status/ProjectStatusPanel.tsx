@@ -53,7 +53,9 @@ import { useTasks } from "../../state/tasks";
 const MINUTE_MS = 60_000;
 
 export interface ProjectStatusActions {
-  /** Puts a "Re: <title>" tag on the coordinator's composer, keeping its draft. */
+  /** Opens a question about the item, independent of its decision version. */
+  readonly onQuestion: (status: ProjectStatus) => void;
+  /** Other opens a reply to the decision version currently shown. */
   readonly onReply: (status: ProjectStatus) => void;
   /** The same tag, with a short question when the draft is empty. */
   readonly onAskForUpdate: (status: ProjectStatus) => void;
@@ -260,12 +262,12 @@ function StatusRow(props: {
   const stale =
     (group === "decide" || group === "in-progress") && isStatusStale(status.updatedAt, now);
   const decision = status.decision;
-  // Rows showing a question offer Reply beside it; every other row gets a
-  // compact one in its header, which names the workstream only.
+  // Other answers the decision. The header icon asks about the workstream.
   const placement = statusReplyPlacement(status, group);
   const asking = placement === "question" && decision !== undefined;
   const answered = placement === "answered" ? decision : undefined;
-  const headerReply = placement === "header";
+  const questionIcon = group === "decide" || group === "your-move";
+  const headerReply = placement === "header" || questionIcon;
   return (
     <li
       className={cn(
@@ -334,10 +336,20 @@ function StatusRow(props: {
           ) : null}
         </button>
         {headerReply ? (
-          <StatusRowReply
-            title={status.title}
-            onReply={() => actions.onReply(headerReplyTarget(status))}
-          />
+          <div
+            className={
+              placement === "header" ? undefined : "relative flex h-0 items-center self-center"
+            }
+          >
+            <StatusRowReply
+              title={status.title}
+              onReply={() =>
+                questionIcon
+                  ? actions.onQuestion(status)
+                  : actions.onReply(headerReplyTarget(status))
+              }
+            />
+          </div>
         ) : null}
       </div>
       {group === "waiting" ? (

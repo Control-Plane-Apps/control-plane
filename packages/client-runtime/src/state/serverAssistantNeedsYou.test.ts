@@ -47,7 +47,6 @@ const makeHarness = Effect.fn("ServerAssistantNeedsYouTest.makeHarness")(functio
 ) {
   let reads = 0;
   const client = {
-    ...actionClient,
     [WS_METHODS.subscribeServerConfig]: () => Stream.never,
     [WS_METHODS.serverAssistantNeedsYou]: () =>
       Effect.gen(function* () {
@@ -59,6 +58,7 @@ const makeHarness = Effect.fn("ServerAssistantNeedsYouTest.makeHarness")(functio
         } satisfies AssistantNeedsYouResult;
       }),
     [WS_METHODS.serverAssistantNeedsYouReply]: () => Effect.succeed({ queued: true }),
+    ...actionClient,
   } as unknown as WsRpcProtocolClient;
   const session: RpcSession = {
     client,
@@ -167,6 +167,44 @@ it.effect("refreshes the shared aggregate after a queued reply succeeds", () =>
       yield* harness.waitForRead(2);
       expect(harness.reads()).toBe(2);
       unmount();
+    }),
+  ),
+);
+
+it.effect("coalesces only identical question retries and keeps the answer separate", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const send = vi.fn(() => Effect.succeed({ queued: true }));
+      const harness = yield* makeHarness(undefined, {
+        [WS_METHODS.serverAssistantNeedsYouReply]: send,
+      });
+      const target = {
+        environmentId: EnvironmentId.make("owner"),
+        projectId: ProjectId.make("pilot"),
+        coordinatorThreadId: ThreadId.make("coordinator"),
+        statusId: ProjectStatusId.make("batch"),
+      };
+      const post = (input: { text: string; questionId?: string; openedAt?: string }) =>
+        harness.atoms.assistantNeedsYouReply.run(harness.registry, {
+          environmentId: HOME,
+          input: { ...target, ...input },
+        });
+      const first = {
+        questionId: "08b4b918-2274-40eb-bfd7-a9afff7fba9b",
+        text: "Which accounts qualify?",
+      };
+      const second = {
+        questionId: "61ec5ff2-52f0-498f-a0cd-ecbd52f51b33",
+        text: "Who notifies them?",
+      };
+      const edited = { ...first, text: "Can you send the account list?" };
+      const answer = { openedAt: "2026-11-23T12:00:00.000Z", text: "Start with 20" };
+      yield* Effect.promise(() =>
+        Promise.all([post(first), post(first), post(edited), post(second), post(answer)]),
+      );
+      expect(send).toHaveBeenCalledTimes(4);
+      for (const input of [first, edited, second, answer])
+        expect(send).toHaveBeenCalledWith({ ...target, ...input });
     }),
   ),
 );

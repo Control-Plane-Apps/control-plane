@@ -1,6 +1,8 @@
 import {
   statusDecisionButtonReplyText,
   type AssistantNeedsYouEntry,
+  type AssistantNeedsYouMachine,
+  type ExecutionEnvironmentCapabilities,
   type EnvironmentId,
 } from "@t3tools/contracts";
 
@@ -29,4 +31,16 @@ export function needsYouAnswerRoute(
       },
     },
   } as const;
+}
+
+/** The home and owner must both recognize the unversioned relay before offering it. */
+export function canRelayStatusQuestion(
+  host: ExecutionEnvironmentCapabilities | undefined,
+  owner: Pick<AssistantNeedsYouMachine, "state" | "statusQuestions"> | undefined,
+) {
+  return (
+    host?.assistantStatusQuestions === true &&
+    owner?.state === "online" &&
+    owner.statusQuestions === true
+  );
 }

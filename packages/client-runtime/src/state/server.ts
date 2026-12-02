@@ -1214,6 +1214,8 @@ export function createServerEnvironmentAtoms<R, E>(
             input.coordinatorThreadId,
             input.statusId,
             input.openedAt,
+            input.questionId,
+            input.questionId === undefined ? undefined : input.text,
           ]),
       },
       onSuccess: ({ environmentId }, registry) =>

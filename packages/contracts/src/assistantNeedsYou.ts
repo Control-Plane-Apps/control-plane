@@ -36,6 +36,7 @@ export const AssistantNeedsYouMachine = Schema.Struct({
   /** Source snapshot version, including empty boards, for comparing cached copies. */
   snapshotSequence: Schema.optional(NonNegativeInt),
   statusActions: Schema.optionalKey(Schema.Boolean),
+  statusQuestions: Schema.optionalKey(Schema.Boolean),
   state: Schema.Literals(["online", "offline", "error"]),
   detail: Schema.optional(Schema.String),
 });
@@ -112,9 +113,13 @@ export const AssistantNeedsYouReplyInput = Schema.Struct({
   projectId: ProjectId,
   coordinatorThreadId: ThreadId,
   statusId: ProjectStatusId,
-  openedAt: IsoDateTime,
+  /** Answers name the decision version. Questions have their own stable retry id instead. */
+  openedAt: Schema.optionalKey(IsoDateTime),
+  questionId: Schema.optionalKey(Schema.String.check(Schema.isUUID())),
   text: TrimmedNonEmptyString.check(Schema.isMaxLength(20_000)),
-});
+}).check(
+  Schema.makeFilter((input) => (input.openedAt === undefined) !== (input.questionId === undefined)),
+);
 export type AssistantNeedsYouReplyInput = typeof AssistantNeedsYouReplyInput.Type;
 
 export const AssistantNeedsYouReplyResult = Schema.Struct({ queued: Schema.Boolean });

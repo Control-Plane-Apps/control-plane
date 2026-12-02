@@ -21,6 +21,7 @@ import { environmentPresentations } from "../../state/presentation";
 import { environmentShell } from "../../state/shell";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { canRelayStatusQuestion } from "./needsYouAnswerRoute";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 
 export type NeedsYouItem = AssistantNeedsYouEntry & {
@@ -30,6 +31,7 @@ export type NeedsYouItem = AssistantNeedsYouEntry & {
   > & { readonly workspaceRoot: string | null };
   readonly homeId: EnvironmentId;
   readonly direct: boolean;
+  readonly canAsk: boolean;
 };
 
 const sourcesAtom = Atom.make((get) => {
@@ -98,6 +100,10 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
     const machines = new Map(
       query.data?.machines.map((machine) => [machine.environmentId, machine]),
     );
+    const canAsk = (item: { environmentId: EnvironmentId; stale: boolean }) =>
+      !item.stale &&
+      (liveEnvironmentIds.has(item.environmentId) ||
+        canRelayStatusQuestion(config?.environment.capabilities, machines.get(item.environmentId)));
     const moves = boards.flatMap((board) =>
       board.statuses
         .filter((status) => statusKindOf(status) === "your-move")
@@ -106,6 +112,7 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
     const decisions: NeedsYouItem[] = selectAssistantDecisions(boards).map((item) => ({
       ...item,
       homeId,
+      canAsk: canAsk(item),
       direct: liveEnvironmentIds.has(item.environmentId),
       project: projectByKey.get(scopedProjectKey(item.environmentId, item.projectId)) ?? {
         id: item.projectId,
@@ -139,6 +146,8 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
       directIds: liveEnvironmentIds,
       moves: moves.map((move) => ({
         ...move,
+        homeId,
+        canAsk: canAsk(move.board),
         statusActions: liveEnvironmentIds.has(move.board.environmentId)
           ? undefined
           : peerSupportsStatusActions(machines.get(move.board.environmentId), config?.environment),

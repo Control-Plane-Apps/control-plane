@@ -223,6 +223,15 @@ export function isStatusMessageId(id: string): boolean {
   return id.startsWith(STATUS_MESSAGE_PREFIX);
 }
 
+/** One durable held message per clarification, independent of the decision version. */
+export function statusQuestionMessageId(
+  projectId: string,
+  statusId: string,
+  questionId: string,
+): string {
+  return `${STATUS_MESSAGE_PREFIX}${projectId}:${statusId}:question:${questionId}`;
+}
+
 export function statusReminderMessageId(
   projectId: string,
   statusId: string,

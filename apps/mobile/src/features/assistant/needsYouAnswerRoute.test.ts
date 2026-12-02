@@ -5,7 +5,7 @@ import {
   type AssistantNeedsYouEntry,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { needsYouAnswerRoute } from "./needsYouAnswerRoute";
+import { canRelayStatusQuestion, needsYouAnswerRoute } from "./needsYouAnswerRoute";
 
 const openedAt = "2026-12-01T12:00:00.000Z";
 const linked = {
@@ -58,4 +58,29 @@ describe("iPhone Needs you answer routing", () => {
       expect(needsYouAnswerRoute({ ...linked, direct }, " ")).toBeNull();
     }
   });
+});
+
+it("offers relay questions only when both the home and online owner advertise support", () => {
+  expect(canRelayStatusQuestion(undefined, { state: "online", statusQuestions: true })).toBe(false);
+  expect(canRelayStatusQuestion({ assistantStatusQuestions: true }, { state: "online" })).toBe(
+    false,
+  );
+  expect(
+    canRelayStatusQuestion(
+      { assistantStatusQuestions: false },
+      { state: "online", statusQuestions: true },
+    ),
+  ).toBe(false);
+  expect(
+    canRelayStatusQuestion(
+      { assistantStatusQuestions: true },
+      { state: "offline", statusQuestions: true },
+    ),
+  ).toBe(false);
+  expect(
+    canRelayStatusQuestion(
+      { assistantStatusQuestions: true },
+      { state: "online", statusQuestions: true },
+    ),
+  ).toBe(true);
 });

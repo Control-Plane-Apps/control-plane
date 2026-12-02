@@ -182,7 +182,16 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
     machines:
       aggregate?.machines.map((machine) => {
         const supported = peerSupportsStatusActions(machine, home?.serverConfig?.environment);
-        return supported === undefined ? machine : { ...machine, statusActions: supported };
+        return {
+          ...machine,
+          ...(supported === undefined ? {} : { statusActions: supported }),
+          statusQuestions:
+            !failed &&
+            !homeUnavailable &&
+            machine.state === "online" &&
+            home?.serverConfig?.environment?.capabilities?.assistantStatusQuestions === true &&
+            machine.statusQuestions === true,
+        };
       }) ?? [],
     ...(remoteBoardsNotice ? { remoteBoardsNotice } : {}),
     refresh,

@@ -21,6 +21,8 @@ const source = vi.hoisted(() => ({
   projects: [] as EnvironmentProject[],
   reach: null as string[] | null,
   homePhase: "connected",
+  homeQuestions: false,
+  navigate: vi.fn(),
   peerPhase: "connected",
   sequences: new Map<string, number>(),
   refreshers: [] as Array<(registry: AtomRegistry.AtomRegistry) => void>,
@@ -97,7 +99,7 @@ vi.mock("../tasks/useTaskActions", () => ({
   useTaskActions: () => ({ available: false, create: vi.fn() }),
 }));
 vi.mock("~/state/tasks", () => ({ useTasks: () => ({ environmentId: null, tasks: [] }) }));
-vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
+vi.mock("@tanstack/react-router", () => ({ useNavigate: () => source.navigate }));
 vi.mock("../assistants/useAssistantActions", () => ({ useAssistantProjectMenu: () => vi.fn() }));
 vi.mock("../ProjectFavicon", () => ({ ProjectFavicon: () => null }));
 vi.mock("../status/ProjectStatusPanel", () => ({ useMinuteNow: () => Date.now() }));
@@ -110,9 +112,13 @@ vi.mock("./useAssistant", () => ({
   useAssistantHomeEnvironment: () => ({
     environmentId: "mini",
     connection: { phase: source.homePhase },
-    serverConfig: { settings: { assistant: { projects: source.reach } } },
+    serverConfig: {
+      environment: { capabilities: { assistantStatusQuestions: source.homeQuestions } },
+      settings: { assistant: { projects: source.reach } },
+    },
   }),
 }));
+import { useStatusReplyStore, applyStatusReplyTag } from "../status/statusReplyStore";
 import { useAssistantNeedsYouState } from "./useAssistantNeedsYou";
 import { SidebarAssistantRow } from "./SidebarAssistantRow";
 import {
@@ -171,7 +177,24 @@ it("shares the list and count across servers using the Assistant home's reach", 
         stale: false,
       },
     ],
+    boards: [
+      {
+        environmentId: remote.environmentId,
+        machineLabel: "Unconnected server",
+        projectId: remote.id,
+        projectTitle: remote.title,
+        coordinatorThreadId: remote.assistant!.coordinatorThreadId,
+        statuses: remote.assistant!.statuses!,
+        stale: false,
+      },
+    ],
     machines: [
+      {
+        environmentId: remote.environmentId,
+        label: "Server only",
+        state: "online",
+        statusQuestions: true,
+      },
       {
         environmentId: EnvironmentId.make("macbook"),
         label: "Direct MacBook",
@@ -223,7 +246,12 @@ it("shares the list and count across servers using the Assistant home's reach", 
           onMove={vi.fn()}
         />
         <AssistantOverview
-          assistant={{ assistant: { statuses: [] } } as unknown as EnvironmentProject}
+          assistant={
+            {
+              environmentId: "mini",
+              assistant: { coordinatorThreadId: "assistant-coord", statuses: [] },
+            } as unknown as EnvironmentProject
+          }
           needsYou={rows}
           needsYouStatus={state}
         />
@@ -274,6 +302,49 @@ it("shares the list and count across servers using the Assistant home's reach", 
   expect(renderedText(renderer.toJSON())).toContain("Unconnected server");
   expect(renderedText(renderer.toJSON())).not.toContain("Could not check Direct MacBook");
   expect(renderedText(renderer.toJSON())).not.toContain("Home cannot reach it");
+  const icons = () =>
+    overview
+      .findAllByType("button")
+      .filter((button) => button.props["aria-label"] === "Reply to Status");
+  expect(icons()).toHaveLength(1);
+  await act(async () => icons()[0]!.props.onClick());
+  expect(source.navigate).toHaveBeenCalledWith(
+    expect.objectContaining({
+      params: { environmentId: "macbook", threadId: "control-plane-coord" },
+    }),
+  );
+  const tags = () => Object.values(useStatusReplyStore.getState().tagsByThreadKey);
+  expect(tags().some((tag) => tag.asking && !tag.relay && tag.openedAt === undefined)).toBe(true);
+  assertConsumersAgree(2);
+  source.homeQuestions = true;
+  await update();
+  expect(icons()).toHaveLength(2);
+  for (const icon of icons()) await act(async () => icon.props.onClick());
+  const remoteQuestion = tags().find((tag) => tag.relay)!;
+  expect(remoteQuestion.relay).toMatchObject({
+    projectId: remote.id,
+    coordinatorThreadId: remote.assistant!.coordinatorThreadId,
+    questionId: expect.any(String),
+  });
+  expect(applyStatusReplyTag("Why?", remoteQuestion)).toBe(
+    "Re: Status [status:assistant-tasks]\n\nWhy?",
+  );
+  const other = overview
+    .findAllByType("button")
+    .filter((button) => button.children.includes("Other"));
+  expect(other.every((button) => !button.props.disabled)).toBe(true);
+  for (const button of other) await act(async () => button.props.onClick());
+  const remoteAnswer = tags().find((tag) => tag.relay)!;
+  expect(remoteAnswer.relay?.openedAt).toBe(remoteQuestion.observedOpenedAt);
+  expect(remoteAnswer.relay?.questionId).toBeUndefined();
+  assertConsumersAgree(2);
+  source.aggregate = {
+    ...source.aggregate,
+    machines: source.aggregate.machines.map((machine) => ({ ...machine, statusQuestions: false })),
+  };
+  await update();
+  expect(icons()).toHaveLength(1);
+  source.homeQuestions = false;
   source.reach = null;
   await update();
   assertConsumersAgree(3);

@@ -2,7 +2,6 @@ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environ
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   type AssistantStatusBoard as StatusBoard,
-  type AssistantNeedsYouEntry,
   statusKindSince,
   countStatusesNeedingUser,
   type ProjectStatus,
@@ -16,6 +15,7 @@ import { useCallback, useMemo, useState } from "react";
 import { useServerConfigs, useThreadShell } from "~/state/entities";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { YourMoveActions } from "../status/YourMoveActions";
+import { StatusRowReply } from "../status/StatusRowReply";
 import { AssistantRemoteNeedsYouRow } from "./AssistantRemoteNeedsYouRow";
 import type { AssistantNeedsYouState } from "./useAssistantNeedsYou";
 import { ProjectStatusPanelContent, useMinuteNow } from "../status/ProjectStatusPanel";
@@ -29,7 +29,12 @@ import {
 import { StatusRefreshButton } from "../status/StatusRefreshButton";
 import { useStatusRefresh } from "../status/useStatusRefresh";
 import { setComposerReply } from "../chat/composerReplyContext";
-import { statusReplyTagFor } from "../status/statusReplyStore";
+import {
+  remoteStatusReplyTagFor,
+  statusQuestionTagFor,
+  statusReplyTagFor,
+  type StatusReplyTag,
+} from "../status/statusReplyStore";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { useAssistantOverviewStore } from "./assistantOverviewStore";
 import { useSendStatusDecision, useSendToThread } from "./useAssistant";
@@ -45,7 +50,7 @@ const boardKey = (board: StatusBoard) => `${board.environmentId}:${board.project
 export function AssistantStatusBoard(props: {
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly state: AssistantNeedsYouState;
-  readonly onRemoteReply: (entry: AssistantNeedsYouEntry) => void;
+  readonly onRemoteReply: (tag: StatusReplyTag) => void;
 }) {
   const storedKey = useAssistantOverviewStore((state) => state.statusProjectKey);
   const setStoredKey = useAssistantOverviewStore((state) => state.setStatusProjectKey);
@@ -132,6 +137,12 @@ export function AssistantStatusBoard(props: {
               props.state.machines.find((m) => m.environmentId === selected.environmentId)
                 ?.statusActions
             }
+            questionsSupported={
+              !selected.stale &&
+              props.state.machines.some(
+                (m) => m.environmentId === selected.environmentId && m.statusQuestions === true,
+              )
+            }
             onReply={props.onRemoteReply}
             refresh={props.state.refresh}
           />
@@ -144,12 +155,14 @@ export function AssistantStatusBoard(props: {
 function RemoteBoard({
   board,
   peerSupportsActions,
+  questionsSupported,
   onReply,
   refresh,
 }: {
   board: StatusBoard;
   peerSupportsActions: boolean | undefined;
-  onReply: (entry: AssistantNeedsYouEntry) => void;
+  questionsSupported: boolean;
+  onReply: (tag: StatusReplyTag) => void;
   refresh: () => void;
 }) {
   const now = useMinuteNow();
@@ -168,6 +181,7 @@ function RemoteBoard({
           </h3>
           <ul className="divide-y rounded-lg border border-border">
             {statuses.map((status) => {
+              const ask = () => onReply(statusQuestionTagFor(status, board));
               if (group === "decide" && status.decision) {
                 const entry = { ...board, status: { ...status, decision: status.decision } };
                 return (
@@ -176,13 +190,21 @@ function RemoteBoard({
                     item={entry}
                     first
                     now={now}
-                    onReply={() => onReply(entry)}
+                    onReply={() => onReply(remoteStatusReplyTagFor(entry))}
+                    {...(questionsSupported ? { onQuestion: ask } : {})}
                   />
                 );
               }
               return (
-                <li key={status.id} className="space-y-1.5 p-2.5">
-                  <p className="text-sm font-medium">{status.title}</p>
+                <li key={status.id} className="group/row space-y-1.5 p-2.5">
+                  <div className="flex items-center">
+                    <p className="min-w-0 flex-1 text-sm font-medium">{status.title}</p>
+                    {group === "your-move" && questionsSupported && (
+                      <div className="relative flex h-0 items-center">
+                        <StatusRowReply title={status.title} onReply={ask} />
+                      </div>
+                    )}
+                  </div>
                   <p
                     className={
                       group === "waiting"
@@ -270,10 +292,10 @@ function CoordinatorBoard({ project }: { project: EnvironmentProject }) {
   // until the coordinator records the answer.
   const [sent, setSent] = useState<ReadonlySet<string>>(() => new Set());
 
-  const openCoordinator = (status: ProjectStatus) => {
+  const openCoordinator = (tag: StatusReplyTag) => {
     setComposerReply(scopedThreadKey(coordinatorRef), {
       kind: "status",
-      tag: statusReplyTagFor(status),
+      tag,
     });
     void navigate({
       to: "/$environmentId/$threadId",
@@ -310,8 +332,9 @@ function CoordinatorBoard({ project }: { project: EnvironmentProject }) {
       threadRef={coordinatorRef}
       project={project}
       stallMinutes={statusStallMinutesOf(serverConfig.settings?.statusStallMinutes)}
-      onReply={openCoordinator}
-      onAskForUpdate={openCoordinator}
+      onReply={(status) => openCoordinator(statusReplyTagFor(status))}
+      onQuestion={(status) => openCoordinator(statusQuestionTagFor(status))}
+      onAskForUpdate={(status) => openCoordinator(statusReplyTagFor(status))}
       onGoWithRecommendation={(status) => {
         if (status.decision) void answer(status, recommendationButtonLabel(status.decision));
       }}

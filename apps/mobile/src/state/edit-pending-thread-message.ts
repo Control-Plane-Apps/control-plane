@@ -77,7 +77,11 @@ export async function editPendingThreadMessage(message: QueuedThreadMessage): Pr
       setStatusReplyTag(draftKey, {
         title: status.title,
         ...(status.statusId ? { statusId: status.statusId } : {}),
-        ...(revisionDate ? { openedAt: revisionDate.toISOString() } : {}),
+        ...(revisionDate
+          ? { openedAt: revisionDate.toISOString() }
+          : status.statusId
+            ? { asking: true }
+            : {}),
       });
     } else if (quote !== null) {
       setQuoteReply(draftKey, {

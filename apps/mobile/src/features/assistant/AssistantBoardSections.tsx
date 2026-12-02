@@ -1,6 +1,4 @@
-import { scopedThreadKey } from "../../lib/scopedEntities";
-import { setStatusReplyTag } from "../status/statusReplyStore";
-import { StatusReplyAction } from "../status/StatusReplyAction";
+import { OverviewQuestionAction } from "./OverviewQuestionAction";
 import { statusKindSince, type AssistantStatusBoard } from "@t3tools/contracts";
 import { todayTasks } from "@t3tools/client-runtime/state/projects";
 import { useState } from "react";
@@ -11,7 +9,6 @@ import { FoundationCard } from "../../components/FoundationSurfaces";
 import { useMinuteNow } from "../../lib/useMinuteNow";
 import {
   formatElapsed,
-  statusReplyTagFor,
   groupProjectStatuses,
   STATUS_GROUP_LABEL,
 } from "../status/projectStatus.logic";
@@ -21,7 +18,7 @@ import { useMobileTaskStore, useTaskToday } from "../tasks/useMobileTasks";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
 import { StatusProjectTag } from "./StatusProjectTag";
 import { AssistantSectionHeader, NeedsYouList } from "./NeedsYouList";
-import { useOpenThread, useSentNeedsYouKeys, type NeedsYouActions } from "./useNeedsYouActions";
+import { useSentNeedsYouKeys, type NeedsYouActions } from "./useNeedsYouActions";
 import { type useMobileStatusOverview } from "./useMobileNeedsYou";
 
 type Overview = ReturnType<typeof useMobileStatusOverview>;
@@ -75,16 +72,7 @@ function MoveCard({
 }) {
   const [expanded, setExpanded] = useState(false);
   const { board, status, via } = move;
-  const openThread = useOpenThread();
   const direct = via === board.environmentId && !board.stale;
-  const reply = () => {
-    if (!direct) return;
-    setStatusReplyTag(
-      scopedThreadKey(board.environmentId, board.coordinatorThreadId),
-      statusReplyTagFor(status, false),
-    );
-    openThread(board.environmentId, board.coordinatorThreadId);
-  };
   return (
     <FoundationCard className="gap-2">
       <StatusProjectTag projectId={board.projectId} title={board.projectTitle} mark={board.mark} />
@@ -107,10 +95,9 @@ function MoveCard({
             status={status}
           />
         </View>
-        <StatusReplyAction
-          onPress={reply}
-          disabledHint={direct ? undefined : `Connect to ${board.machineLabel} to reply.`}
-        />
+        {move.canAsk ? (
+          <OverviewQuestionAction {...board} homeId={move.homeId} status={status} direct={direct} />
+        ) : null}
       </View>
     </FoundationCard>
   );

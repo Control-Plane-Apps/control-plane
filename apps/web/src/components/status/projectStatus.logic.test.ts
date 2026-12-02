@@ -1,4 +1,4 @@
-import { statusReplyTagFor } from "./statusReplyStore";
+import { applyStatusReplyTag, statusQuestionTagFor, statusReplyTagFor } from "./statusReplyStore";
 import {
   PROJECT_STATUS_STALE_MS,
   parseStatusReply,
@@ -291,6 +291,14 @@ describe("replies", () => {
     });
   });
 
+  it("keeps the recommendation available even if an icon question repeats its label", () => {
+    const prompt = applyStatusReplyTag(payouts.decision.answer, statusQuestionTagFor(payouts));
+    const sentKeys = sentRecommendationKeys([{ role: "user", text: prompt }], [payouts]);
+    expect(isRecommendationPending({ status: payouts, queue: [{ prompt }], sentKeys })).toBe(false);
+    const answer = recommendationReplyText(payouts, payouts.decision);
+    expect(isRecommendationQueued([{ prompt }, { prompt: answer }], payouts)).toBe(true);
+  });
+
   it("recognizes a legacy versioned decline in the queue or conversation", () => {
     const prompt = `Re: Payouts [status:payouts@${Date.parse(payouts.decision.openedAt)}]\n\nDecline`;
     expect(parseStatusReply(prompt)).toEqual({
@@ -366,7 +374,7 @@ describe("replies", () => {
 describe("statusReplyPlacement", () => {
   const openedAt = "2026-11-11T11:00:00.000Z";
   const question = { question: "Pilot?", recommendation: "Pilot with 5", openedAt };
-  it("gives every row exactly one Reply, in its header when no question shows", () => {
+  it("locates the existing answer controls or the workstream header", () => {
     for (const state of ["working", "queued", "done"] as const) {
       expect(statusReplyPlacement({ state })).toBe("header");
     }

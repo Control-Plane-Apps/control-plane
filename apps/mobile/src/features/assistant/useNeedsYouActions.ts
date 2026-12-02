@@ -134,7 +134,7 @@ export function useNeedsYouActions(): NeedsYouActions {
       const coordinatorThreadId = item.coordinatorThreadId;
       if (!item.direct) return;
       const draftKey = scopedThreadKey(item.project.environmentId, coordinatorThreadId);
-      setStatusReplyTag(draftKey, statusReplyTagFor(item.status, true));
+      setStatusReplyTag(draftKey, statusReplyTagFor(item.status, "answer"));
       openThread(item.project.environmentId, coordinatorThreadId);
     },
     [openThread],

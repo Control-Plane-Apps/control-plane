@@ -932,6 +932,43 @@ describe("AssistantNeedsYou", () => {
       }),
     ),
   );
+  it.effect("forwards a question only to an owner advertising support and keeps its retry id", () =>
+    run(
+      Effect.gen(function* () {
+        const input = {
+          environmentId: EnvironmentId.make(peer.id),
+          projectId: ACME,
+          coordinatorThreadId: ThreadId.make("remote-coord"),
+          statusId: "question",
+          questionId: "71e40542-68ba-456c-a923-d1dec86b9bad",
+          text: "What does this cover?",
+        };
+        for (const supported of [undefined, false, true]) {
+          const service = yield* make.pipe(
+            Effect.provideService(Reach, {
+              ...scripted.service,
+              statusQuestionsFor: () => supported,
+            }),
+          );
+          expect(
+            (yield* service.read).machines.find((m) => m.environmentId === peer.id)
+              ?.statusQuestions,
+          ).toBe(supported === true);
+          if (!supported) {
+            expect((yield* service.reply(input).pipe(Effect.flip)).detail).toContain(
+              "Update Control Plane on Mac mini",
+            );
+            expect(sent).toHaveLength(0);
+          } else {
+            expect(yield* service.reply(input)).toEqual({ queued: true });
+            expect(sent).toEqual([input]);
+            expect(scripted.calls.at(-1)?.fresh).toBe(true);
+          }
+        }
+      }),
+    ),
+  );
+
   it.effect("routes an unconnected-server reply through a fresh verified reach op", () =>
     run(
       Effect.gen(function* () {

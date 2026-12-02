@@ -18,7 +18,12 @@ import { buildThreadRouteParams } from "../../threadRoutes";
 import { AssistantStatusCard } from "./AssistantStatusCard";
 import { recommendationButtonLabel } from "../status/projectStatus.logic";
 import { setComposerReply } from "../chat/composerReplyContext";
-import { remoteStatusReplyTagFor, statusReplyTagFor } from "../status/statusReplyStore";
+import {
+  remoteStatusReplyTagFor,
+  statusQuestionTagFor,
+  statusReplyTagFor,
+  type StatusReplyTag,
+} from "../status/statusReplyStore";
 import { YourMoveActions } from "../status/YourMoveActions";
 import { useMinuteNow } from "../status/ProjectStatusPanel";
 import { Button } from "../ui/button";
@@ -51,6 +56,33 @@ export interface AssistantOverviewProps {
 export function AssistantOverview(props: AssistantOverviewProps) {
   const { needsYou } = props;
   const composer = useComposerHandleContext();
+  const navigate = useNavigate();
+  const openRemote = (tag: StatusReplyTag) => {
+    const id = props.composerThreadId ?? props.assistant.assistant?.coordinatorThreadId;
+    if (!id) return;
+    const key = scopedThreadKey(scopeThreadRef(props.assistant.environmentId, id));
+    setComposerReply(key, { kind: "status", tag });
+    composer?.current?.focusAtEnd();
+  };
+  const openQuestion = (
+    owner: AssistantNeedsYouEntry | AssistantStatusBoard,
+    status: ProjectStatus,
+    direct: boolean,
+  ) => {
+    if (!direct) {
+      openRemote(statusQuestionTagFor(status, owner));
+      return;
+    }
+    const ref = scopeThreadRef(owner.environmentId, owner.coordinatorThreadId);
+    setComposerReply(scopedThreadKey(ref), { kind: "status", tag: statusQuestionTagFor(status) });
+    void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
+  };
+  const supportsQuestions = (owner: AssistantNeedsYouEntry | AssistantStatusBoard) =>
+    !owner.stale &&
+    props.needsYouStatus?.machines.some(
+      (machine) =>
+        machine.environmentId === owner.environmentId && machine.statusQuestions === true,
+    ) === true;
   const unavailableMachines =
     props.needsYouStatus?.machines.filter(
       (machine) =>
@@ -107,15 +139,9 @@ export function AssistantOverview(props: AssistantOverviewProps) {
               ])}
               now={now}
               item={item}
-              onRemoteReply={() => {
-                const id = props.composerThreadId ?? props.assistant.assistant?.coordinatorThreadId;
-                if (!id) return;
-                const threadKey = scopedThreadKey(
-                  scopeThreadRef(props.assistant.environmentId, id),
-                );
-                setComposerReply(threadKey, { kind: "status", tag: remoteStatusReplyTagFor(item) });
-                composer?.current?.focusAtEnd();
-              }}
+              onRemoteReply={() => openRemote(remoteStatusReplyTagFor(item))}
+              onQuestion={(direct) => openQuestion(item, item.status, direct)}
+              remoteQuestions={supportsQuestions(item)}
               first={index === 0}
               live={props.needsYouStatus?.liveEnvironmentIds.has(item.environmentId) ?? false}
             />
@@ -145,6 +171,8 @@ export function AssistantOverview(props: AssistantOverviewProps) {
               direct={
                 props.needsYouStatus!.liveEnvironmentIds.has(board.environmentId) && !board.stale
               }
+              remoteQuestions={supportsQuestions(board)}
+              onQuestion={(direct) => openQuestion(board, status, direct)}
               peerSupportsActions={
                 props.needsYouStatus!.machines.find(
                   (machine) => machine.environmentId === board.environmentId,
@@ -171,6 +199,8 @@ function MoveCard({
   now,
   direct,
   peerSupportsActions,
+  remoteQuestions,
+  onQuestion,
   refresh,
 }: {
   board: AssistantStatusBoard;
@@ -178,14 +208,10 @@ function MoveCard({
   now: number;
   direct: boolean;
   peerSupportsActions: boolean | undefined;
+  remoteQuestions: boolean;
+  onQuestion: (direct: boolean) => void;
   refresh: () => void;
 }) {
-  const navigate = useNavigate();
-  const openReply = () => {
-    const ref = scopeThreadRef(board.environmentId, board.coordinatorThreadId);
-    setComposerReply(scopedThreadKey(ref), { kind: "status", tag: statusReplyTagFor(status) });
-    void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
-  };
   return (
     <AssistantStatusCard
       source={board}
@@ -193,7 +219,7 @@ function MoveCard({
       direct={direct}
       now={now}
       ask={status.action ?? status.summary}
-      {...(direct && !status.decision ? { onReply: openReply } : {})}
+      {...(direct || remoteQuestions ? { onReply: () => onQuestion(direct) } : {})}
     >
       <YourMoveActions
         environmentId={board.environmentId}
@@ -215,8 +241,12 @@ function NeedsYouRow({
   now,
   live,
   onRemoteReply,
+  onQuestion,
+  remoteQuestions,
 }: {
   onRemoteReply: () => void;
+  onQuestion: (direct: boolean) => void;
+  remoteQuestions: boolean;
   item: AssistantNeedsYouEntry;
   first: boolean;
   now: number;
@@ -241,6 +271,7 @@ function NeedsYouRow({
       direct={direct}
       ask={item.status.decision.question}
       {...(!direct ? { machine: remoteDecisionSource(item) } : {})}
+      {...(direct || remoteQuestions ? { onReply: () => onQuestion(direct) } : {})}
       first={first}
       decision
     >

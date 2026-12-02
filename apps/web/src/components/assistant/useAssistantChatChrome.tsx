@@ -10,7 +10,6 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   ASSISTANT_BRIEF_SCHEDULE_ID,
   type AssistantStatusBoard as StatusBoard,
-  type AssistantNeedsYouEntry,
   type EnvironmentId,
   type OrchestrationMessage,
   type OrchestrationThreadActivity,
@@ -23,7 +22,7 @@ import { type ReactNode, useCallback, useMemo } from "react";
 
 import { useComposerHandleContext } from "~/composerHandleContext";
 import { setComposerReply } from "../chat/composerReplyContext";
-import { remoteStatusReplyTagFor } from "../status/statusReplyStore";
+import type { StatusReplyTag } from "../status/statusReplyStore";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { useAssistantOverviewStore } from "./assistantOverviewStore";
 import { useProjects, useThreadShellsForProjectRefs } from "~/state/entities";
@@ -199,8 +198,8 @@ export function useAssistantChatChrome(input: {
     )?.mark,
     onOpen: () => openBoard(board),
   }));
-  const replyToRemote = (entry: AssistantNeedsYouEntry) => {
-    setComposerReply(scopedThreadKey(ref), { kind: "status", tag: remoteStatusReplyTagFor(entry) });
+  const replyToRemote = (tag: StatusReplyTag) => {
+    setComposerReply(scopedThreadKey(ref), { kind: "status", tag });
     composer?.current?.focusAtEnd();
   };
 

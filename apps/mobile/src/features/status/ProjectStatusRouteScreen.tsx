@@ -78,9 +78,13 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
       if (project === null) return;
       const state = navigation.getState();
       const below = state?.routes[(state?.index ?? 0) - 1];
-      const params = below?.params as { threadId?: string } | undefined;
+      const params = below?.params as { threadId?: string; environmentId?: string } | undefined;
       navigation.goBack();
-      if (below?.name !== "Thread" || params?.threadId !== threadId) {
+      if (
+        below?.name !== "Thread" ||
+        params?.threadId !== threadId ||
+        params.environmentId !== project.environmentId
+      ) {
         navigation.dispatch(
           StackActions.push("Thread", {
             environmentId: String(project.environmentId),

@@ -1,14 +1,13 @@
-import { composerReplyLabel, projectSourceLabel } from "@t3tools/contracts";
+import { projectSourceLabel } from "@t3tools/contracts";
 import { useState } from "react";
 import { sentNeedsYouKey } from "./useMobileNeedsYou";
-import { KeyboardAvoidingView, Modal, Platform, Pressable, View } from "react-native";
+import { Pressable, View } from "react-native";
 
 import { useMinuteNow } from "../../lib/useMinuteNow";
 import { OverviewStatusDisclosure } from "./OverviewStatusDisclosure";
-import { SymbolView } from "../../components/AppSymbol";
-import { AppText as Text, AppTextInput } from "../../components/AppText";
-import { ReplyBar } from "../threads/ComposerReplyBar";
-import { T3KeyboardCommands } from "../../native/T3KeyboardCommands";
+import { OverviewQuestionAction } from "./OverviewQuestionAction";
+import { LinkedStatusComposer } from "./LinkedStatusComposer";
+import { AppText as Text } from "../../components/AppText";
 import { FoundationCard } from "../../components/FoundationSurfaces";
 import { StatusProjectTag } from "./StatusProjectTag";
 import { mobileRadii } from "../../lib/mobileFoundations";
@@ -54,8 +53,7 @@ function NeedsYouCard(props: {
   readonly actions: NeedsYouActions;
 }) {
   const { item, actions, sent } = props;
-  const [reply, setReply] = useState("");
-  const [composing, setComposing] = useState(false);
+  const [answerVersion, setAnswerVersion] = useState<string | null>(null);
   const disabled = sent || item.stale;
   const { project, status } = item;
   const label = needsYouAnswerLabel(status.decision);
@@ -80,97 +78,59 @@ function NeedsYouCard(props: {
         expanded={props.expanded}
         onToggle={props.onToggle}
       />
-      <View className="mt-0.5 flex-row flex-wrap items-center gap-1.5">
-        <Pressable
-          accessibilityLabel={
-            sent ? `You answered ${status.title}` : `${label}, the recommended answer`
-          }
-          accessibilityRole="button"
-          accessibilityState={{ disabled }}
-          className={
-            disabled
-              ? "max-w-full min-h-[38px] justify-center rounded-full bg-subtle-strong px-4 py-1.5"
-              : "max-w-full min-h-[38px] justify-center rounded-full bg-primary px-4 py-1.5"
-          }
-          disabled={disabled}
-          hitSlop={{ top: 3, bottom: 3 }}
-          onPress={() => actions.answer(item, label)}
-          style={pressedOpacity}
-        >
-          <Text
+      <View className="mt-0.5 flex-row items-center gap-1">
+        <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-1.5">
+          <Pressable
+            accessibilityLabel={
+              sent ? `You answered ${status.title}` : `${label}, the recommended answer`
+            }
+            accessibilityRole="button"
+            accessibilityState={{ disabled }}
             className={
               disabled
-                ? "text-[14.5px] font-t3-medium text-foreground-muted"
-                : "text-[14.5px] font-t3-medium text-primary-foreground"
+                ? "max-w-full min-h-[38px] justify-center rounded-full bg-subtle-strong px-4 py-1.5"
+                : "max-w-full min-h-[38px] justify-center rounded-full bg-primary px-4 py-1.5"
             }
+            disabled={disabled}
+            hitSlop={{ top: 3, bottom: 3 }}
+            onPress={() => actions.answer(item, label)}
+            style={pressedOpacity}
           >
-            {sent ? "You answered" : label}
-          </Text>
-        </Pressable>
-        <Pressable
-          accessibilityLabel={`Other, reply to ${status.title}`}
-          accessibilityRole="button"
-          className="min-h-[38px] justify-center px-4"
-          hitSlop={{ top: 3, bottom: 3 }}
-          disabled={disabled}
-          onPress={() => (item.direct ? actions.reply(item) : setComposing(true))}
-          style={pressedOpacity}
-        >
-          <Text className="text-[14.5px] font-t3-medium text-foreground-secondary">Other</Text>
-        </Pressable>
+            <Text
+              className={
+                disabled
+                  ? "text-[14.5px] font-t3-medium text-foreground-muted"
+                  : "text-[14.5px] font-t3-medium text-primary-foreground"
+              }
+            >
+              {sent ? "You answered" : label}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityLabel={`Other, reply to ${status.title}`}
+            accessibilityRole="button"
+            className="min-h-[38px] justify-center px-4"
+            hitSlop={{ top: 3, bottom: 3 }}
+            disabled={disabled}
+            onPress={() =>
+              item.direct ? actions.reply(item) : setAnswerVersion(status.decision.openedAt)
+            }
+            style={pressedOpacity}
+          >
+            <Text className="text-[14.5px] font-t3-medium text-foreground-secondary">Other</Text>
+          </Pressable>
+        </View>
+        {!sent && item.canAsk ? <OverviewQuestionAction {...item} /> : null}
       </View>
       {item.stale ? (
         <Text className="text-sm text-foreground-muted">{item.machineLabel} isn't reachable.</Text>
       ) : null}
-      {composing && !item.stale ? (
-        <Modal visible transparent animationType="slide" onRequestClose={() => setComposing(false)}>
-          <T3KeyboardCommands
-            enabledCommands={reply.length ? [] : ["paletteDismiss"]}
-            onCommand={() => setComposing(false)}
-          >
-            <KeyboardAvoidingView
-              behavior={Platform.OS === "ios" ? "padding" : undefined}
-              className="flex-1 justify-end bg-black/25"
-            >
-              <View className="mx-2 mb-3 overflow-hidden rounded-[22px] border border-border bg-card">
-                <ReplyBar
-                  label={composerReplyLabel(status.title, "Coordinator")}
-                  empty={!reply.length}
-                  onClear={() => setComposing(false)}
-                />
-                <AppTextInput
-                  accessibilityLabel="Reply"
-                  placeholder="Ask anything"
-                  autoFocus
-                  multiline
-                  value={reply}
-                  onChangeText={setReply}
-                  className="max-h-48 min-h-16 px-3 py-2 text-base"
-                />
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Send reply"
-                  disabled={sent || !reply.trim()}
-                  onPress={async () => {
-                    if (await actions.answer(item, reply.trim())) {
-                      setComposing(false);
-                      setReply("");
-                    }
-                  }}
-                  className="mb-2 mr-2 size-9 items-center justify-center self-end rounded-full bg-primary"
-                  style={{ opacity: reply.trim() ? 1 : 0.5 }}
-                >
-                  <SymbolView
-                    name="arrow.up"
-                    size={18}
-                    tintColorClassName="accent-primary-foreground"
-                    type="monochrome"
-                  />
-                </Pressable>
-              </View>
-            </KeyboardAvoidingView>
-          </T3KeyboardCommands>
-        </Modal>
+      {answerVersion === status.decision.openedAt && !disabled ? (
+        <LinkedStatusComposer
+          title={status.title}
+          onSend={(body) => actions.answer(item, body)}
+          onClose={() => setAnswerVersion(null)}
+        />
       ) : null}
     </FoundationCard>
   );
@@ -189,7 +149,7 @@ export function NeedsYouList(props: {
         const key = JSON.stringify([item.environmentId, item.projectId, item.status.id]);
         return (
           <NeedsYouCard
-            key={sentNeedsYouKey(item)}
+            key={key}
             item={item}
             now={now}
             actions={props.actions}

@@ -183,11 +183,9 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
                       onToggle={() => toggle(status.id)}
                       sending={isRecommendationPending({ status, queuedTexts, sentKeys })}
                       onAnswer={(label) => void answerDecision(status, label)}
-                      onReply={(withQuestion) =>
-                        props.onReply(statusReplyTagFor(status, withQuestion))
-                      }
+                      onReply={(intent) => props.onReply(statusReplyTagFor(status, intent))}
                       onAskForUpdate={() =>
-                        props.onReply(statusReplyTagFor(status, false), ASK_FOR_UPDATE_PROMPT)
+                        props.onReply(statusReplyTagFor(status, "header"), ASK_FOR_UPDATE_PROMPT)
                       }
                       onDone={undo.show}
                       onOpenThread={props.onOpenThread}
@@ -214,7 +212,7 @@ function StatusRow(props: {
   readonly onToggle: () => void;
   readonly sending: boolean;
   readonly onAnswer: (label: string) => void;
-  readonly onReply: (withQuestion: boolean) => void;
+  readonly onReply: (intent: "ask" | "answer" | "header") => void;
   readonly onAskForUpdate: () => void;
   readonly onDone: (label: string, undo: () => void) => void;
   readonly onOpenThread: (threadId: ThreadId) => void;
@@ -305,7 +303,7 @@ function StatusRow(props: {
             <IconButton
               label={`Reply to ${status.title}`}
               icon="arrowshape.turn.up.left"
-              onPress={() => props.onReply(false)}
+              onPress={() => props.onReply("header")}
             />
           </View>
         ) : null}
@@ -346,7 +344,7 @@ function StatusRow(props: {
                 status={status}
               />
             </View>
-            <StatusReplyAction onPress={() => props.onReply(false)} />
+            <StatusReplyAction onPress={() => props.onReply("ask")} />
           </View>
         </View>
       ) : null}
@@ -355,22 +353,25 @@ function StatusRow(props: {
           <Text className="text-[15px] leading-[22px] text-foreground-secondary">
             {decision.question}
           </Text>
-          <View className="flex-row flex-wrap items-center gap-1.5">
-            <ControlPill
-              label={props.sending ? "Sending..." : answerLabel}
-              variant="primary"
-              className="max-w-full"
-              disabled={props.sending}
-              accessibilityLabel={`${answerLabel}, the recommended answer to ${status.title}`}
-              onPress={() => props.onAnswer(answerLabel)}
-            />
-            <ControlPill
-              label="Other"
-              variant="pill"
-              className="border-0"
-              accessibilityLabel={`Other, reply to ${status.title}`}
-              onPress={() => props.onReply(true)}
-            />
+          <View className="flex-row items-center gap-1">
+            <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-1.5">
+              <ControlPill
+                label={props.sending ? "Sending..." : answerLabel}
+                variant="primary"
+                className="max-w-full"
+                disabled={props.sending}
+                accessibilityLabel={`${answerLabel}, the recommended answer to ${status.title}`}
+                onPress={() => props.onAnswer(answerLabel)}
+              />
+              <ControlPill
+                label="Other"
+                variant="pill"
+                className="border-0"
+                accessibilityLabel={`Other, reply to ${status.title}`}
+                onPress={() => props.onReply("answer")}
+              />
+            </View>
+            <StatusReplyAction onPress={() => props.onReply("ask")} />
           </View>
         </View>
       ) : answered !== undefined ? (
@@ -385,7 +386,7 @@ function StatusRow(props: {
               label="Other"
               tone="secondary"
               accessibilityLabel={`Reply to ${status.title}`}
-              onPress={() => props.onReply(true)}
+              onPress={() => props.onReply("answer")}
             />
           </View>
         </View>

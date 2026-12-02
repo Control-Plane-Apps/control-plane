@@ -170,6 +170,7 @@ export interface AgentMachinesShape {
   readonly homeLabel: Effect.Effect<string>;
   /** Every linked machine, enabled for placement or not: all are in the Assistant's reach. */
   readonly statusActionsFor?: (id: string) => boolean | undefined;
+  readonly statusQuestionsFor?: (id: string) => boolean | undefined;
   readonly linked: Effect.Effect<ReadonlyArray<{ readonly id: string; readonly label: string }>>;
   /** Posts one cross-server reach op; fails fast for a few seconds after a failed call. */
   readonly reach: (
@@ -270,7 +271,10 @@ const make = Effect.gen(function* () {
   const health = new Map<string, Health>();
   const lastSeen = new Map<string, number>();
   const shells = new Map<string, { snapshot: OrchestrationShellSnapshot; atMs: number }>();
-  const identities = new Map<string, { verifiedAt: number; statusActions: boolean }>();
+  const identities = new Map<
+    string,
+    { verifiedAt: number; statusActions: boolean; statusQuestions: boolean }
+  >();
   const renewal = new Map<string, RenewalTrouble>();
   const linkChanges = yield* Queue.sliding<void>(1);
   /** Serializes token writes: a renewal in flight can never restore a token unlink removed. */
@@ -343,6 +347,7 @@ const make = Effect.gen(function* () {
         identities.set(machineId, {
           verifiedAt: now,
           statusActions: supportsAssistantStatusActions(descriptor),
+          statusQuestions: descriptor.capabilities.assistantStatusQuestions === true,
         });
       }
       const result = yield* use({ baseUrl: config.baseUrl, token: stored.value.token, config });
@@ -1693,6 +1698,7 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.asVoid),
     homeLabel: environment.getDescriptor.pipe(Effect.map((descriptor) => descriptor.label)),
     statusActionsFor: (id) => identities.get(id)?.statusActions,
+    statusQuestionsFor: (id) => identities.get(id)?.statusQuestions,
     linked: settingsService.getSettings.pipe(
       Effect.map((settings) =>
         Object.entries(settings.agentPlacement.machines).map(([id, config]) => ({

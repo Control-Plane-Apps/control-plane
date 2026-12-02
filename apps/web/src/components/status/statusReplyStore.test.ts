@@ -1,12 +1,14 @@
-import { parseStatusReply } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId, parseStatusReply } from "@t3tools/contracts";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
 import {
   applyStatusReplyTag,
   mergeStatusReplyState,
+  prepareRelayReply,
   restoreStatusReplyPrompts,
   statusReplyTagDrift,
   statusReplyTagFor,
+  statusQuestionTagFor,
   useStatusReplyStore,
 } from "./statusReplyStore";
 
@@ -41,6 +43,63 @@ describe("statusReplyStore", () => {
       title: "Report PDF export",
       statusId: "pdf",
     });
+  });
+
+  it("keeps a clarification unversioned after a wording change, persistence and queue restoration", () => {
+    const tag = statusQuestionTagFor(payouts);
+    const reworded = {
+      ...payouts,
+      decision: {
+        ...payouts.decision,
+        question: "Who should pilot?",
+        openedAt: "2026-11-12T10:00:00Z",
+      },
+    };
+    expect(statusReplyTagDrift(tag, [reworded])).toBe("changed");
+    const persisted = mergeStatusReplyState(
+      { tagsByThreadKey: { coordinator: tag } },
+      useStatusReplyStore.getState(),
+    );
+    const sent = applyStatusReplyTag("Which teams?", persisted.tagsByThreadKey.coordinator!);
+    expect(sent).toBe("Re: Payouts [status:payouts]\n\nWhich teams?");
+    const restored = restoreStatusReplyPrompts([sent], null, true);
+    expect(restored.tag).toMatchObject({ asking: true, statusId: "payouts" });
+    expect(applyStatusReplyTag(restored.prompts[0]!, restored.tag)).toBe(sent);
+    expect(
+      parseStatusReply(applyStatusReplyTag("Pilot with three.", statusReplyTagFor(reworded)))
+        ?.revision,
+    ).toBe(Date.parse(reworded.decision.openedAt));
+  });
+
+  it("retains a relay question id for retry and gives the next question a fresh id", () => {
+    const owner = {
+      environmentId: EnvironmentId.make("linked"),
+      projectId: ProjectId.make("project"),
+      coordinatorThreadId: ThreadId.make("coordinator"),
+    };
+    const first = statusQuestionTagFor(payouts, owner);
+    const second = statusQuestionTagFor(payouts, owner);
+    const store = useStatusReplyStore.getState();
+    store.setTag("home", first);
+    expect(
+      mergeStatusReplyState(useStatusReplyStore.getState(), store).tagsByThreadKey.home,
+    ).toEqual(first);
+    expect(first.relay).toEqual({ ...owner, statusId: payouts.id, questionId: expect.any(String) });
+    store.setTag("home", second);
+    expect(useStatusReplyStore.getState().tagsByThreadKey.home).toEqual(second);
+    expect(second.relay?.questionId).not.toBe(first.relay?.questionId);
+    const attempt = prepareRelayReply(first, "Which release?")!;
+    expect(attempt.input.questionId).toBe(first.relay?.questionId);
+    const reloaded = mergeStatusReplyState({ tagsByThreadKey: { home: attempt.tag } }, store)
+      .tagsByThreadKey.home!;
+    expect(prepareRelayReply(reloaded, "Which release?")?.input).toEqual(attempt.input);
+    const edited = prepareRelayReply(reloaded, "Which two releases?")!;
+    expect(edited.input.questionId).not.toBe(attempt.input.questionId);
+    expect(prepareRelayReply(edited.tag, "Which two releases?")?.input).toEqual(edited.input);
+    const malformed = { ...first, relay: { ...first.relay, openedAt: OPENED } };
+    expect(
+      mergeStatusReplyState({ tagsByThreadKey: { bad: malformed } }, store).tagsByThreadKey,
+    ).toEqual({});
   });
 
   it("restores a remote destination and drops broken routing data instead of sending locally", () => {

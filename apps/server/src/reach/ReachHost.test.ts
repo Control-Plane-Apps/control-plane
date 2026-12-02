@@ -503,6 +503,153 @@ describe("ReachHost", () => {
         }),
       ),
   );
+  it.effect(
+    "relays two distinct questions without answering, replays retries, then accepts the button answer",
+    () =>
+      run(
+        Effect.gen(function* () {
+          yield* dispatch({
+            type: "project.status.set",
+            commandId: cid(),
+            projectId: ACME,
+            actorThreadId: ACME_COORD,
+            change: {
+              kind: "upsert",
+              statusKind: "decide",
+              id: "batch",
+              title: "Invoice export",
+              state: "needs-you",
+              summary: "Choose a batch size",
+              question: "Start with 20 accounts?",
+              recommendation: "Limit the pilot to active accounts.",
+              answer: "Start with 20",
+              deadline: "2026-11-25T12:00:00.000Z",
+            },
+            createdAt: AT,
+          });
+          yield* dispatch({
+            type: "project.status.automate",
+            commandId: cid(),
+            projectId: ACME,
+            statusId: "batch",
+            openedAt: AT,
+            enabled: true,
+            createdAt: AT,
+          });
+          const projects = yield* ProjectionProjectRepository;
+          const board = projects
+            .getById({ projectId: ACME })
+            .pipe(Effect.map((project) => Option.getOrThrow(project).assistant!.statuses));
+          const before = yield* board;
+          expect(before?.[0]?.decision?.autoAccept?.openedAt).toBe(AT);
+          const target = {
+            environmentId: SELF,
+            projectId: ACME,
+            coordinatorThreadId: ACME_COORD,
+            statusId: "batch",
+          };
+          const first = {
+            ...target,
+            questionId: "08b4b918-2274-40eb-bfd7-a9afff7fba9b",
+            text: "Which accounts qualify?",
+          };
+          const second = {
+            ...target,
+            questionId: "61ec5ff2-52f0-498f-a0cd-ecbd52f51b33",
+            text: "Who will notify them?",
+          };
+          const reply = (input: unknown) =>
+            call("status.reply", input, AssistantNeedsYouReplyResult);
+          expect((yield* reply(first)).ok).toBe(true);
+          expect((yield* reply(first)).ok).toBe(true);
+          expect((yield* reply({ ...first, text: "Edited after a lost response" })).ok).toBe(false);
+          expect((yield* reply(second)).ok).toBe(true);
+          expect(yield* board).toEqual(before);
+          expect((yield* reply({ ...target, openedAt: AT, text: "Start with 20" })).ok).toBe(true);
+          expect((yield* board)?.[0]?.decision?.answeredWith).toBe("recommendation");
+          expect((yield* reply(second)).ok).toBe(true);
+          expect(
+            (yield* reply({ ...second, questionId: "4acbdf59-51bd-4f42-a8c2-a41130bbf2fb" })).ok,
+          ).toBe(false);
+          const messages = yield* (yield* ProjectionThreadMessageRepository).listByThreadId({
+            threadId: ACME_COORD,
+          });
+          expect(messages).toHaveLength(3);
+          expect(new Set(messages.map((m) => m.messageId)).size).toBe(3);
+          expect(messages.map((m) => m.text)).toEqual(
+            expect.arrayContaining([
+              "Re: Invoice export [status:batch]\n\nWhich accounts qualify?",
+              "Re: Invoice export [status:batch]\n\nWho will notify them?",
+              `Re: Invoice export [status:batch@${Date.parse(AT)}]\n\nStart with 20`,
+            ]),
+          );
+          for (const message of messages)
+            expect(message.source).toMatchObject({
+              kind: "remote-user",
+              environmentId: MINI.environmentId,
+              threadId: "mini-assistant",
+            });
+        }),
+      ),
+  );
+
+  it.effect(
+    "questions a Your move item only through the verified Assistant and live coordinator",
+    () =>
+      run(
+        Effect.gen(function* () {
+          yield* dispatch({
+            type: "project.status.set",
+            commandId: cid(),
+            projectId: ACME,
+            actorThreadId: ACME_COORD,
+            change: {
+              kind: "upsert",
+              statusKind: "your-move",
+              id: "invite",
+              title: "Invite the inspector",
+              state: "needs-you",
+              summary: "Add an inspector",
+              action: "Send an invitation to the pilot.",
+            },
+            createdAt: AT,
+          });
+          const input = {
+            environmentId: SELF,
+            projectId: ACME,
+            coordinatorThreadId: ACME_COORD,
+            statusId: "invite",
+            questionId: "499d84a5-185d-45ed-82f1-e89037cedace",
+            text: "Which email should I use?",
+          };
+          expect(
+            (yield* call("status.reply", input, AssistantNeedsYouReplyResult, {
+              environmentId: "another-peer",
+              label: "Other",
+            })).ok,
+          ).toBe(false);
+          expect(
+            (yield* call(
+              "status.reply",
+              { ...input, coordinatorThreadId: ASSISTANT },
+              AssistantNeedsYouReplyResult,
+            )).ok,
+          ).toBe(false);
+          expect(
+            (yield* call("status.reply", { ...input, openedAt: AT }, AssistantNeedsYouReplyResult))
+              .ok,
+          ).toBe(false);
+          expect((yield* call("status.reply", input, AssistantNeedsYouReplyResult)).ok).toBe(true);
+          const messages = yield* (yield* ProjectionThreadMessageRepository).listByThreadId({
+            threadId: ACME_COORD,
+          });
+          expect(messages.map((m) => m.text)).toEqual([
+            "Re: Invite the inspector [status:invite]\n\nWhich email should I use?",
+          ]);
+        }),
+      ),
+  );
+
   it.effect("refuses a confirmed linked peer that does not run the Assistant", () =>
     run(
       Effect.gen(function* () {
