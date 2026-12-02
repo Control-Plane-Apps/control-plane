@@ -10,6 +10,7 @@ import * as Option from "effect/Option";
 import { useCallback, useEffect, useRef } from "react";
 
 import { getClientSettings, useClientSettings } from "../hooks/useSettings";
+import { addSidebarNotice } from "../sidebarNotices";
 import { useRightPanelStore } from "../rightPanelStore";
 import { useEnvironments } from "../state/environments";
 import { environmentShell } from "../state/shell";
@@ -147,33 +148,47 @@ function EnvironmentNotifications({
             : status === "failed"
               ? "Thread failed"
               : "Input needed";
-      if (hasNotificationSound(mode)) {
+      const showInApp =
+        inAppNotificationsEnabled &&
+        document.visibilityState === "visible" &&
+        document.hasFocus() &&
+        (activeEnvironmentId !== environmentId || activeThreadId !== thread.id);
+      if (hasNotificationSound(mode) && (!showInApp || status === "failed")) {
         void playNotificationSound(kind, () =>
           hasNotificationSound(getClientSettings().notificationMode),
         );
       }
-      if (
-        inAppNotificationsEnabled &&
-        document.visibilityState === "visible" &&
-        document.hasFocus() &&
-        (activeEnvironmentId !== environmentId || activeThreadId !== thread.id)
-      ) {
-        const toastId = toastManager.add({
-          type: kind === "completion" ? "success" : status === "failed" ? "error" : "warning",
-          title,
-          description: thread.title,
-          data: { hideCopyButton: true },
-          actionProps: {
-            children: "Open thread",
-            onClick: () => {
-              toastManager.close(toastId);
-              void navigate({
-                to: "/$environmentId/$threadId",
-                params: { environmentId, threadId: thread.id },
-              });
+      if (showInApp) {
+        const onOpen = () => {
+          void navigate({
+            to: "/$environmentId/$threadId",
+            params: { environmentId, threadId: thread.id },
+          });
+        };
+        if (status === "failed") {
+          const toastId = toastManager.add({
+            type: "error",
+            title,
+            description: thread.title,
+            data: { hideCopyButton: true },
+            actionProps: {
+              children: "Open thread",
+              onClick: () => {
+                toastManager.close(toastId);
+                onOpen();
+              },
             },
-          },
-        });
+          });
+        } else {
+          const project = shell.snapshot.value.projects.find(({ id }) => id === thread.projectId);
+          addSidebarNotice({
+            id: JSON.stringify([environmentId, thread.id]),
+            kind: kind === "completion" ? "success" : "needs-you",
+            title: thread.title,
+            projectName: project?.title ?? "",
+            onOpen,
+          });
+        }
         continue;
       }
       if (

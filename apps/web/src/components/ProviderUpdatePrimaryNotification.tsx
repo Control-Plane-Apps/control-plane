@@ -1,13 +1,15 @@
 import { useNavigate } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
-import { DownloadIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef } from "react";
-import { type ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts";
+import { type ProviderInstanceId } from "@t3tools/contracts";
 
 import { primaryServerProvidersAtom, serverEnvironment } from "../state/server";
 import { usePrimaryEnvironment } from "../state/environments";
 import { useDismissedProviderUpdateNotificationKeys } from "../providerUpdateDismissal";
-import { PROVIDER_ICON_BY_PROVIDER } from "./chat/providerIconUtils";
+import {
+  showProviderUpdatePrompt,
+  closeProviderUpdatePrompt,
+} from "./sidebar/SidebarProviderUpdatePrompt";
 import {
   canOneClickUpdateProviderCandidate,
   collectProviderUpdateCandidates,
@@ -20,14 +22,14 @@ import {
   shouldShowPrimaryProviderUpdateToast,
   type ProviderUpdateToastView,
 } from "./ProviderUpdateLaunchNotification.logic";
-import { hiddenToastActionProps, stackedThreadToast, toastManager } from "./ui/toast";
+import { stackedThreadToast, toastManager } from "./ui/toast";
 import { useAtomCommand } from "../state/use-atom-command";
 
 const seenProviderUpdateNotificationKeys = new Set<string>();
 type ProviderUpdateToastId = ReturnType<typeof toastManager.add>;
 
 type ActiveProviderUpdateToast =
-  | { readonly kind: "prompt"; readonly key: string; readonly toastId: ProviderUpdateToastId }
+  | { readonly kind: "prompt"; readonly key: string }
   | {
       readonly kind: "update";
       readonly key: string;
@@ -35,46 +37,12 @@ type ActiveProviderUpdateToast =
       readonly providerCount: number;
     };
 
-function ProviderUpdateToastIcon({ provider }: { provider: ProviderDriverKind }) {
-  const ProviderIcon = PROVIDER_ICON_BY_PROVIDER[provider];
-
-  if (!ProviderIcon) {
-    return (
-      <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
-        <DownloadIcon aria-hidden="true" className="size-4 text-success" strokeWidth={2.5} />
-      </span>
-    );
-  }
-
-  return (
-    <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
-      <ProviderIcon aria-hidden="true" className="size-4" />
-      <span className="absolute -right-1 -bottom-1 inline-flex size-3 items-center justify-center rounded-full bg-popover">
-        <DownloadIcon aria-hidden="true" className="size-2.5 text-success" strokeWidth={2.5} />
-      </span>
-    </span>
-  );
-}
-
-function addProviderUpdateToast(input: {
+function reportProviderUpdateError(input: {
   readonly view: ProviderUpdateToastView;
-  readonly openSettings: (toastId: ProviderUpdateToastId) => void;
+  readonly openSettings: () => void;
 }) {
-  if (input.view.type === "loading" || input.view.type === "success") {
-    return toastManager.add({
-      type: input.view.type,
-      title: input.view.title,
-      description: input.view.description,
-      timeout: 0,
-      actionProps: hiddenToastActionProps,
-      data: {
-        hideCopyButton: true,
-        ...(input.view.dismissAfterVisibleMs !== undefined
-          ? { dismissAfterVisibleMs: input.view.dismissAfterVisibleMs }
-          : {}),
-      },
-    });
-  }
+  // The sidebar pill already renders progress, success and unchanged results.
+  if (input.view.type !== "error") return;
 
   let toastId!: ProviderUpdateToastId;
   toastId = toastManager.add(
@@ -85,7 +53,10 @@ function addProviderUpdateToast(input: {
       timeout: 0,
       actionProps: {
         children: "Settings",
-        onClick: () => input.openSettings(toastId),
+        onClick: () => {
+          toastManager.close(toastId);
+          input.openSettings();
+        },
       },
       actionVariant: "outline",
       data: {
@@ -93,7 +64,6 @@ function addProviderUpdateToast(input: {
       },
     }),
   );
-  return toastId;
 }
 
 /**
@@ -118,7 +88,8 @@ export function ProviderUpdatePrimaryNotification() {
     return () => {
       const activeToast = activeToastRef.current;
       if (activeToast?.kind === "prompt") {
-        toastManager.close(activeToast.toastId);
+        seenProviderUpdateNotificationKeys.delete(activeToast.key);
+        closeProviderUpdatePrompt(activeToast.key);
       }
       activeToastRef.current = null;
     };
@@ -135,25 +106,9 @@ export function ProviderUpdatePrimaryNotification() {
     [providers, updateProviders],
   );
 
-  const openProviderSettings = useCallback(
-    (toastId?: ProviderUpdateToastId) => {
-      const activeToast = activeToastRef.current;
-      if (toastId !== undefined) {
-        toastManager.close(toastId);
-      } else if (activeToast?.kind === "prompt") {
-        toastManager.close(activeToast.toastId);
-      }
-      if (
-        activeToast &&
-        (toastId === undefined ||
-          (activeToast.kind === "prompt" && activeToast.toastId === toastId))
-      ) {
-        activeToastRef.current = null;
-      }
-      void navigate({ to: "/settings/providers" });
-    },
-    [navigate],
-  );
+  const openProviderSettings = useCallback(() => {
+    void navigate({ to: "/settings/providers" });
+  }, [navigate]);
 
   useEffect(() => {
     const activeToast = activeToastRef.current;
@@ -172,14 +127,14 @@ export function ProviderUpdatePrimaryNotification() {
       return;
     }
 
-    addProviderUpdateToast({ view, openSettings: openProviderSettings });
+    reportProviderUpdateError({ view, openSettings: openProviderSettings });
     activeToastRef.current = null;
   }, [providers, openProviderSettings]);
 
   useEffect(() => {
     const activeToast = activeToastRef.current;
     if (activeToast?.kind === "prompt" && activeToast.key !== notificationKey) {
-      toastManager.close(activeToast.toastId);
+      closeProviderUpdatePrompt(activeToast.key);
       activeToastRef.current = null;
     }
 
@@ -196,12 +151,7 @@ export function ProviderUpdatePrimaryNotification() {
 
     const initialView = getProviderUpdateInitialToastView({ updateProviders, oneClickProviders });
 
-    let toastId!: ProviderUpdateToastId;
     let updateStarted = false;
-    const openSettings = () => openProviderSettings(toastId);
-    const dismissPrompt = () => {
-      dismissNotificationKey(notificationKey);
-    };
 
     const runUpdates = () => {
       if (updateStarted || oneClickProviders.length === 0 || !primaryEnvironment) {
@@ -219,7 +169,7 @@ export function ProviderUpdatePrimaryNotification() {
       };
       activeToastRef.current = activeUpdate;
 
-      toastManager.close(toastId);
+      closeProviderUpdatePrompt(notificationKey);
 
       void (async () => {
         const results = [];
@@ -242,7 +192,7 @@ export function ProviderUpdatePrimaryNotification() {
 
         const failedMessage = firstFailedProviderUpdateMessage(results);
         if (failedMessage) {
-          addProviderUpdateToast({
+          reportProviderUpdateError({
             view: getProviderUpdateRejectedToastView(providerCount, failedMessage),
             openSettings: openProviderSettings,
           });
@@ -259,49 +209,28 @@ export function ProviderUpdatePrimaryNotification() {
           providerCount,
         });
         if (shouldShowPrimaryProviderUpdateToast(view)) {
-          addProviderUpdateToast({ view, openSettings: openProviderSettings });
+          reportProviderUpdateError({ view, openSettings: openProviderSettings });
           activeToastRef.current = null;
         }
       })();
     };
 
-    toastId = toastManager.add(
-      stackedThreadToast({
-        type: initialView.type,
-        title: initialView.title,
-        description: initialView.description,
-        timeout: 0,
-        actionProps:
-          oneClickProviders.length > 0
-            ? {
-                children: "Update",
-                onClick: runUpdates,
-              }
-            : {
-                children: "Settings",
-                onClick: openSettings,
-              },
-        actionVariant: "outline",
-        data: {
-          leadingIcon:
-            updateProviders.length === 1 ? (
-              <ProviderUpdateToastIcon provider={updateProviders[0]!.driver} />
-            ) : undefined,
-          hideCopyButton: true,
-          onClose: dismissPrompt,
-          ...(oneClickProviders.length > 0
-            ? {
-                secondaryActionProps: {
-                  children: "Settings",
-                  onClick: openSettings,
-                },
-                secondaryActionVariant: "outline" as const,
-              }
-            : {}),
-        },
-      }),
-    );
-    activeToastRef.current = { kind: "prompt", key: notificationKey, toastId };
+    showProviderUpdatePrompt({
+      key: notificationKey,
+      title: initialView.title,
+      description: initialView.description,
+      onSettings: () => {
+        closeProviderUpdatePrompt(notificationKey);
+        activeToastRef.current = null;
+        openProviderSettings();
+      },
+      ...(oneClickProviders.length ? { onUpdate: runUpdates } : {}),
+      onDismiss: () => {
+        activeToastRef.current = null;
+        dismissNotificationKey(notificationKey);
+      },
+    });
+    activeToastRef.current = { kind: "prompt", key: notificationKey };
   }, [
     updateProvider,
     dismissNotificationKey,

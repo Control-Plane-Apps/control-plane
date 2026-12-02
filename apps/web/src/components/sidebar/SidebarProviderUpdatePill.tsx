@@ -6,10 +6,7 @@ import { CircleCheckIcon, DownloadIcon, TriangleAlertIcon, XIcon } from "lucide-
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 
 import { primaryServerProvidersAtom } from "../../state/server";
-import {
-  getProviderUpdateSidebarPillView,
-  type ProviderUpdateSidebarPillView,
-} from "../ProviderUpdateLaunchNotification.logic";
+import { getProviderUpdateSidebarPillView } from "../ProviderUpdateLaunchNotification.logic";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { Button } from "../ui/button";
 
@@ -44,10 +41,6 @@ export function SidebarProviderUpdatePill() {
   const navigate = useNavigate();
   const providers = useAtomValue(primaryServerProvidersAtom);
   const [dismissedKeys, setDismissedKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const [renderedView, setRenderedView] = useState<ProviderUpdateSidebarPillView | null>(null);
-  const [pendingView, setPendingView] = useState<ProviderUpdateSidebarPillView | null>(null);
-  const [exitingKey, setExitingKey] = useState<string | null>(null);
-  const [dismissAfterExitKey, setDismissAfterExitKey] = useState<string | null>(null);
   const [visibleAfterIso, setVisibleAfterIso] = useState<string | undefined>();
   const effectiveVisibleAfterIso = visibleAfterIso ?? latestProviderCheckedAt(providers);
   const view = getProviderUpdateSidebarPillView(providers, {
@@ -66,95 +59,32 @@ export function SidebarProviderUpdatePill() {
   const openProviderSettings = useCallback(() => {
     void navigate({ to: "/settings/providers" });
   }, [navigate]);
-  const displayedView = renderedView ?? view;
-  const dismissAfterVisibleMs = displayedView?.dismissAfterVisibleMs;
-  const viewKey = displayedView?.key ?? null;
-  const showDismissProgress =
-    dismissAfterVisibleMs !== undefined &&
-    displayedView?.tone !== "loading" &&
-    exitingKey !== viewKey;
-
-  const startExit = useCallback(
-    (key: string, nextView: ProviderUpdateSidebarPillView | null, dismissKey?: string) => {
-      if (exitingKey === key) {
-        return;
-      }
-      setPendingView(nextView);
-      setExitingKey(key);
-      setDismissAfterExitKey(dismissKey ?? null);
-    },
-    [exitingKey],
-  );
-
+  const viewKey = view?.key;
+  const dismissAfterVisibleMs = view?.dismissAfterVisibleMs;
+  const dismiss = useCallback((key: string) => {
+    setDismissedKeys((previous) => new Set(previous).add(key));
+  }, []);
   useEffect(() => {
-    if (exitingKey !== null) {
-      return;
-    }
-    if (!renderedView) {
-      if (view) {
-        setRenderedView(view);
-      }
-      return;
-    }
-    if (!view) {
-      startExit(renderedView.key, null);
-      return;
-    }
-    if (view.key !== renderedView.key) {
-      startExit(renderedView.key, view);
-      return;
-    }
-  }, [exitingKey, renderedView, startExit, view]);
+    if (!dismissAfterVisibleMs || !viewKey) return;
+    const timer = window.setTimeout(() => dismiss(viewKey), dismissAfterVisibleMs);
+    return () => window.clearTimeout(timer);
+  }, [dismiss, dismissAfterVisibleMs, viewKey]);
 
-  useEffect(() => {
-    if (!dismissAfterVisibleMs || !viewKey) {
-      return;
-    }
-    if (exitingKey === viewKey) {
-      return;
-    }
-    const timeoutId = window.setTimeout(() => {
-      startExit(viewKey, null, viewKey);
-    }, dismissAfterVisibleMs);
-
-    return () => window.clearTimeout(timeoutId);
-  }, [dismissAfterVisibleMs, exitingKey, startExit, viewKey]);
-
-  if (!displayedView) {
+  if (!view) {
     return null;
   }
 
   return (
     <div
-      className={`group/provider-update relative flex min-h-7 w-full shrink-0 items-center overflow-hidden rounded-lg text-[0.6875rem] leading-4 font-medium transform-gpu transition-all duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform ${
-        PROVIDER_UPDATE_PILL_STYLES[displayedView.tone]
-      } ${
-        exitingKey === displayedView.key
-          ? "pointer-events-none translate-y-1.5 opacity-0"
-          : "translate-y-0 opacity-100"
-      }`}
-      onTransitionEnd={(event) => {
-        if (event.target !== event.currentTarget) {
-          return;
-        }
-        if (!displayedView || exitingKey !== displayedView.key) {
-          return;
-        }
-        if (dismissAfterExitKey === displayedView.key) {
-          setDismissedKeys((previous) => new Set(previous).add(displayedView.key));
-        }
-        setRenderedView(pendingView);
-        setPendingView(null);
-        setExitingKey(null);
-        setDismissAfterExitKey(null);
-      }}
+      aria-live="polite"
+      className={`group/provider-update relative flex min-h-7 w-full shrink-0 items-center overflow-hidden rounded-lg text-[0.6875rem] leading-4 font-medium ${PROVIDER_UPDATE_PILL_STYLES[view.tone]}`}
     >
-      {showDismissProgress ? (
+      {dismissAfterVisibleMs && view.tone !== "loading" ? (
         <div
-          key={displayedView.key}
+          key={view.key}
           aria-hidden="true"
-          className={`pointer-events-none absolute inset-y-0 left-0 w-full origin-left animate-[provider-update-pill-countdown_var(--provider-update-pill-dismiss-ms)_linear_forwards] border-r border-current/15 shadow-[inset_0_1px_0_rgb(255_255_255_/_0.08)] ${
-            PROVIDER_UPDATE_PILL_PROGRESS_STYLES[displayedView.tone]
+          className={`pointer-events-none absolute inset-y-0 left-0 w-full origin-left motion-safe:animate-[provider-update-pill-countdown_var(--provider-update-pill-dismiss-ms)_linear_forwards] border-r border-current/15 ${
+            PROVIDER_UPDATE_PILL_PROGRESS_STYLES[view.tone]
           }`}
           style={
             {
@@ -163,32 +93,31 @@ export function SidebarProviderUpdatePill() {
           }
         />
       ) : null}
-      <div className="pointer-events-none absolute inset-0 rounded-lg transition-colors" />
       <Tooltip>
         <TooltipTrigger
           render={
             <button
               type="button"
-              aria-label={displayedView.description}
+              aria-label={view.description}
               className="provider-update-main relative z-[1] flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left"
               onClick={openProviderSettings}
             >
-              {displayedView.tone === "loading" ? (
+              {view.tone === "loading" ? (
                 <Spinner className="size-3.5 shrink-0" />
-              ) : displayedView.tone === "success" ? (
+              ) : view.tone === "success" ? (
                 <CircleCheckIcon className="size-3.5 shrink-0" />
-              ) : displayedView.tone === "error" ? (
+              ) : view.tone === "error" ? (
                 <TriangleAlertIcon className="size-3.5 shrink-0" />
               ) : (
                 <DownloadIcon className="size-3.5 shrink-0" />
               )}
-              <span className="min-w-0 wrap-break-word">{displayedView.title}</span>
+              <span className="min-w-0 wrap-break-word">{view.title}</span>
             </button>
           }
         />
-        <TooltipPopup side="top">{displayedView.description}</TooltipPopup>
+        <TooltipPopup side="top">{view.description}</TooltipPopup>
       </Tooltip>
-      {displayedView.dismissible && (
+      {view.dismissible && (
         <Tooltip>
           <TooltipTrigger
             render={
@@ -197,7 +126,7 @@ export function SidebarProviderUpdatePill() {
                 variant="ghost"
                 aria-label="Dismiss provider update notice"
                 className="relative z-[1] mr-1 [--control-icon-color:currentColor] rounded-md text-inherit opacity-70 hover:bg-transparent hover:opacity-100"
-                onClick={() => startExit(displayedView.key, null, displayedView.key)}
+                onClick={() => dismiss(view.key)}
               >
                 <XIcon className="size-3.5 shrink-0" />
               </Button>

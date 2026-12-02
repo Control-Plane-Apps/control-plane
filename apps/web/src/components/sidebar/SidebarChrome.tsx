@@ -28,6 +28,8 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
 import { openCommandPalette } from "../../commandPaletteBus";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuShortcut, MenuTrigger } from "../ui/menu";
+import { SidebarNoticeStack } from "./SidebarNoticeStack";
+import { SidebarProviderUpdatePrompt } from "./SidebarProviderUpdatePrompt";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
@@ -154,7 +156,7 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
   }, [canGoBack, closeMobileSidebar, navigate]);
 
   return (
-    <SidebarMenu className="flex-row flex-nowrap items-center [&>li]:flex [&>li]:items-center">
+    <SidebarMenu className="min-h-12 flex-row flex-nowrap items-center px-2.5 py-1 [&>li]:flex [&>li]:items-center">
       {currentFooterPage ? (
         <SidebarMenuItem className="min-w-0 flex-1">
           <SidebarMenuButton onClick={handleBackClick}>
@@ -244,9 +246,23 @@ export const SidebarChromeFooter = memo(function SidebarChromeFooter({
   onToggleSettledView?: () => void;
 }) {
   return (
-    <SidebarFooter className="min-h-12 justify-center px-2.5 py-1">
-      <SidebarProviderUpdatePill />
-      <SidebarUpdateArchitectureWarning />
+    <SidebarFooter className="shrink-0 gap-0 p-0">
+      <div className="mx-2 flex flex-col [&>.sidebar-notices:has(.sidebar-notice)]:mb-1.5">
+        <div className="pb-1.5 empty:hidden">
+          <SidebarUpdateArchitectureWarning />
+        </div>
+        <div className="pb-1.5 empty:hidden">
+          <SidebarProviderUpdatePrompt />
+        </div>
+        <SidebarNoticeStack />
+        <div className="grid grid-rows-[0fr] has-[.provider-update-main]:grid-rows-[1fr] motion-safe:transition-[grid-template-rows] motion-safe:duration-180 motion-safe:ease-[cubic-bezier(0.22,1,0.36,1)]">
+          <div className="min-h-0 overflow-hidden">
+            <div className="min-h-[2.125rem] pb-1.5">
+              <SidebarProviderUpdatePill />
+            </div>
+          </div>
+        </div>
+      </div>
       <SidebarUtilityMenu
         settledViewOpen={settledViewOpen}
         onToggleSettledView={onToggleSettledView}

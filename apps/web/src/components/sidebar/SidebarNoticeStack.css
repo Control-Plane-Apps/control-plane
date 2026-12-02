@@ -1,0 +1,123 @@
+.sidebar-notices {
+  position: relative;
+  flex: none;
+}
+.sidebar-notice {
+  position: absolute;
+  height: 44px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: var(--r-row, 8px);
+  animation: notice-enter 200ms cubic-bezier(0.2, 0, 0, 1);
+  transition:
+    inset 200ms cubic-bezier(0.2, 0, 0, 1),
+    opacity 150ms cubic-bezier(0.4, 0, 1, 1);
+}
+.sidebar-notice[data-depth="0"] {
+  transition-duration: 150ms;
+}
+.sidebar-notice[data-depth="2"] {
+  opacity: 0.7;
+}
+.sidebar-notice[data-exiting="true"] {
+  opacity: 0;
+  pointer-events: none;
+  animation: none;
+}
+.sidebar-notice:is(:hover, :focus-within) {
+  border-color: var(--border-strong);
+}
+.sidebar-notice-open {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  padding: 0 10px 0 12px;
+  gap: 10px;
+  align-items: center;
+  text-align: start;
+  border-radius: inherit;
+  cursor: pointer;
+}
+.sidebar-notice-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--ok);
+}
+.sidebar-notice[data-kind="needs-you"] .sidebar-notice-dot {
+  background: var(--tile-amber-fg);
+}
+.sidebar-notice-copy {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+.sidebar-notice-copy > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-notice-title {
+  font-size: calc(13px * var(--ui-scale, 1));
+  line-height: 17px;
+  font-weight: 500;
+  color: var(--text);
+}
+.sidebar-notice-meta,
+.sidebar-notice-age {
+  font-size: calc(12px * var(--ui-scale, 1));
+  line-height: 16px;
+  color: var(--text-3);
+}
+.sidebar-notice-meta strong {
+  font-weight: 500;
+  color: var(--tile-amber-fg);
+}
+.sidebar-notice-age {
+  align-self: start;
+  margin-top: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-notice-dismiss {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  background: var(--hover);
+  color: var(--text-3);
+  border-radius: 6px;
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+}
+.sidebar-notice:is(:hover, :focus-within) .sidebar-notice-dismiss {
+  opacity: 1;
+  pointer-events: auto;
+}
+.sidebar-notice:is(:hover, :focus-within) .sidebar-notice-age {
+  visibility: hidden;
+  min-width: 22px;
+}
+@keyframes notice-enter {
+  from {
+    transform: translateY(8px);
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-notice {
+    transition-property: opacity;
+    animation-name: notice-fade;
+  }
+}
+@keyframes notice-fade {
+  from {
+    opacity: 0;
+  }
+}
