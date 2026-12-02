@@ -1,5 +1,7 @@
 import {
+  type AssistantStatusActionInput,
   type EnvironmentId,
+  reconciledStatusAction,
   type ServerConfig,
   type ServerConfigStreamEvent,
   type ServerLifecycleWelcomePayload,
@@ -34,6 +36,7 @@ import {
 } from "./runtime.ts";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import { isTransportConnectionErrorMessage } from "../errors/transport.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
 import { EnvironmentCacheStore } from "../platform/persistence.ts";
 import {
@@ -54,6 +57,49 @@ import {
 
 // Exported server state includes this type in its inferred public return type.
 export type { ServerConfigProjection } from "./serverConfigProjection.ts";
+
+const executeStatusAction = Effect.fn("executeStatusAction")(function* (
+  input: AssistantStatusActionInput,
+) {
+  const supervisor = yield* EnvironmentSupervisor;
+  const write = request(WS_METHODS.serverAssistantStatusAction, input);
+  return yield* write.pipe(
+    Effect.catch((failure) =>
+      Effect.gen(function* () {
+        const message = "detail" in failure ? String(failure.detail) : failure.message;
+        if (
+          !isTransportConnectionErrorMessage(message) &&
+          !/did not answer in time|timed out/i.test(message)
+        )
+          return yield* Effect.fail(failure);
+
+        if (supervisor.target.environmentId === input.environmentId) {
+          const snapshot = yield* subscribe("orchestration.subscribeShell", {}).pipe(
+            Stream.filter((item) => item.kind === "snapshot"),
+            Stream.runHead,
+            Effect.timeoutOption("4 seconds"),
+            Effect.map(Option.flatten),
+            Effect.orElseSucceed(() => Option.none()),
+          );
+          if (Option.isSome(snapshot)) {
+            const board = snapshot.value.snapshot.projects.find(
+              (project) => project.id === input.projectId,
+            )?.assistant;
+            if (board?.coordinatorThreadId === input.coordinatorThreadId) {
+              const saved = reconciledStatusAction(
+                input,
+                board.statuses?.find((row) => row.id === input.statusId),
+              );
+              if (saved) return saved;
+            }
+          }
+        }
+        // Older peers return a durable receipt when the same version is submitted again.
+        return yield* write;
+      }),
+    ),
+  );
+});
 
 export type ServerUpdateStage = "downloading" | "installing" | "resuming";
 
@@ -1151,6 +1197,7 @@ export function createServerEnvironmentAtoms<R, E>(
     assistantStatusAction: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:assistant-status-action",
       tag: WS_METHODS.serverAssistantStatusAction,
+      execute: executeStatusAction,
       onSuccess: ({ environmentId }, registry) =>
         Effect.sync(() => registry.refresh(assistantNeedsYou({ environmentId, input: {} }))),
     }),
