@@ -11,7 +11,6 @@ import { projectSourceLabel, type Task } from "@t3tools/contracts";
 import { PlusIcon } from "lucide-react";
 import { useId, useMemo, useState, type ReactNode, type MouseEvent } from "react";
 
-import { cn } from "../../lib/utils";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -23,6 +22,15 @@ import {
   type TaskOrderOverride,
 } from "./taskDrag.logic";
 import { TaskGripIcon, TaskCheckbox, TaskRow, type TaskRowContext } from "./TaskRow";
+
+/** Reserve the same grip gutter for tasks, completed rows and inline entry. */
+export function TaskGroupCard({ children }: { readonly children: ReactNode }) {
+  return (
+    <div className="rounded-xl border border-border bg-card [--task-content-start:calc(var(--spacing)*8)] [&>ul:not(:empty)+form]:border-t">
+      {children}
+    </div>
+  );
+}
 
 /** Lists hold one expanded row at a time across the page. */
 export function useExpandedTask() {
@@ -97,7 +105,7 @@ export function TaskList(props: {
       items={ids}
       strategy={reorderable ? verticalListSortingStrategy : noShuffle}
     >
-      <ul aria-label={props.label} className="-ms-2.5 flex flex-col gap-0.5">
+      <ul aria-label={props.label} className="flex flex-col divide-y divide-border">
         {tasks.map((task) => (
           <TaskRow
             key={task.id}
@@ -145,7 +153,7 @@ export function AddTaskRow(props: {
   const [busy, setBusy] = useState(false);
   return (
     <form
-      className="-ms-2.5 mt-0.5 flex items-center gap-3 rounded-[10px] px-2.5 py-[9px] text-(--text-3) focus-within:bg-(--hover)"
+      className="flex items-center gap-3 rounded-b-[inherit] py-[9px] ps-(--task-content-start) pe-2.5 text-(--text-3) focus-within:bg-(--hover)"
       onSubmit={async (event) => {
         event.preventDefault();
         const title = value.trim();
@@ -176,8 +184,7 @@ export function AddTaskRow(props: {
 export function ProposedTasks(props: {
   readonly tasks: ReadonlyArray<Task>;
   readonly context: TaskRowContext;
-  readonly variant?: "list" | "card";
-  readonly showWorkstream?: boolean;
+  readonly title?: string;
 }) {
   const { tasks, context } = props;
   if (tasks.length === 0) return null;
@@ -185,9 +192,9 @@ export function ProposedTasks(props: {
     for (const task of tasks) void context.actions.respond(task, true);
   };
   return (
-    <section aria-label="Proposed" className="flex flex-col gap-2.5">
+    <section aria-label={props.title ?? "Proposed"} className="flex flex-col gap-2.5">
       <div className="flex items-center justify-between gap-2 text-[0.78125rem] font-medium text-(--text-3)">
-        <h3>Proposed</h3>
+        <h3>{props.title ?? "Proposed"}</h3>
         {tasks.length > 1 ? (
           <button
             type="button"
@@ -200,82 +207,42 @@ export function ProposedTasks(props: {
       </div>
       <ul className="flex flex-col gap-2.5">
         {tasks.map((task) => (
-          <ProposedTaskRow
-            key={task.id}
-            task={task}
-            context={context}
-            compact={props.variant === "card"}
-            showHome={
-              props.variant !== "card" ||
-              task.home.kind !== "date" ||
-              task.home.date !== context.today ||
-              task.home.reminderTime !== undefined
-            }
-            showWorkstream={props.showWorkstream === true}
-          />
+          <ProposedTaskRow key={task.id} task={task} context={context} />
         ))}
       </ul>
     </section>
   );
 }
 
-function ProposedTaskRow(props: {
-  readonly task: Task;
-  readonly context: TaskRowContext;
-  readonly compact: boolean;
-  readonly showHome: boolean;
-  readonly showWorkstream: boolean;
-}) {
+function ProposedTaskRow(props: { readonly task: Task; readonly context: TaskRowContext }) {
   const { task, context } = props;
-  const project = context.projects.find((p) => p.id === task.links?.projectId);
   const source = context.projects.find((candidate) => candidate.id === task.proposal?.projectId);
-  const status =
-    task.links?.statusId === undefined
-      ? undefined
-      : project?.assistant?.statuses?.find((s) => s.id === task.links!.statusId);
   const sourceLabel = source ? projectSourceLabel(source, "coordinator") : "Coordinator";
-  const homeLabel = props.showHome ? formatTaskHome(task.home, context.today) : null;
+  const homeLabel =
+    task.home.kind === "date" &&
+    task.home.date === context.today &&
+    task.home.reminderTime === undefined
+      ? null
+      : formatTaskHome(task.home, context.today);
   return (
     <li
       data-task-id={task.id}
-      className={cn(
-        "min-w-0 rounded-(--r-panel) ring-1 ring-border ring-inset transition-colors duration-700 data-[highlighted=true]:bg-(--selected)",
-        props.compact
-          ? "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1.5 px-3 py-2.5"
-          : "flex flex-col gap-2.5 p-3",
-      )}
+      className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1.5 rounded-(--r-panel) px-3 py-2.5 ring-1 ring-border ring-inset transition-colors duration-700 data-[highlighted=true]:bg-(--selected)"
     >
-      {props.compact ? (
-        <Tooltip>
-          <TooltipTrigger
-            render={<span className="col-span-2 line-clamp-2 break-words text-sm leading-5" />}
-          >
-            {task.title}
-          </TooltipTrigger>
-          <TooltipPopup>{task.title}</TooltipPopup>
-        </Tooltip>
-      ) : (
-        <span className="break-words text-sm leading-5">{task.title}</span>
-      )}
-      <div
-        className={cn(
-          "flex min-w-0 items-center gap-x-1.5 gap-y-1 text-[0.78125rem] leading-[1.0625rem] text-(--text-3)",
-          props.compact ? "overflow-hidden whitespace-nowrap" : "flex-wrap",
-        )}
-      >
+      <Tooltip>
+        <TooltipTrigger
+          render={<span className="col-span-2 line-clamp-2 break-words text-sm leading-5" />}
+        >
+          {task.title}
+        </TooltipTrigger>
+        <TooltipPopup>{task.title}</TooltipPopup>
+      </Tooltip>
+      <div className="flex min-w-0 items-center gap-x-1.5 overflow-hidden text-[0.78125rem] leading-[1.0625rem] whitespace-nowrap text-(--text-3)">
         {source ? <ProjectFavicon project={source} className="size-4 shrink-0" /> : null}
-        <span className={props.compact ? "truncate" : undefined}>{sourceLabel}</span>
-        {homeLabel !== null ? (
-          <span className={props.compact ? "truncate" : undefined}>· {homeLabel}</span>
-        ) : null}
-        {props.showWorkstream && status ? (
-          <span className="inline-flex items-center gap-1">
-            <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-success" />
-            {status.title}
-          </span>
-        ) : null}
+        <span className="truncate">{sourceLabel}</span>
+        {homeLabel !== null ? <span className="truncate">· {homeLabel}</span> : null}
       </div>
-      <div className={cn("flex items-center gap-1.5", !props.compact && "flex-wrap")}>
+      <div className="flex items-center gap-1.5">
         <Button
           size="compact"
           className="px-3 text-[0.78125rem] sm:text-[0.78125rem]"

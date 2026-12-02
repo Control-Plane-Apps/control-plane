@@ -211,7 +211,8 @@ describe("TaskRow desktop interactions", () => {
     expect(row.props["data-selected"]).toBe(true);
     expect(row.props.className).not.toContain("bg-");
     const surface = row.findAllByType("div")[0]!;
-    expect(surface.props.className).toContain("px-2.5");
+    expect(surface.props.className).toContain("ps-(--task-content-start)");
+    expect(surface.props.className).toContain("pe-2.5");
     expect(surface.props.className).toContain("rounded-[10px]");
     expect(surface.props.className).toContain("group-data-[selected=true]/task:bg-(--selected)");
     expect(surface.props.className).not.toContain("bg-primary");

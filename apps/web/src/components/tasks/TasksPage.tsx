@@ -64,6 +64,7 @@ import {
   AddTaskRow,
   ProposedTasks,
   TaskDragPreview,
+  TaskGroupCard,
   TaskList,
   TasksSectionLabel,
   useExpandedTask,
@@ -239,11 +240,11 @@ function RangeTab(props: {
       aria-selected={props.selected}
       aria-label={label}
       className={cn(
-        "inline-flex h-[30px] cursor-pointer items-center rounded-full border border-transparent px-[11px] text-[0.8125rem] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "inline-flex h-[30px] cursor-pointer items-center rounded-full border-0 px-3 text-[0.8125rem] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
         props.selected
           ? "bg-(--selected) text-foreground"
           : "text-(--text-2) hover:bg-(--hover) hover:text-foreground",
-        dropping && "border-primary border-dashed",
+        dropping && "outline-1 -outline-offset-1 outline-dashed outline-primary",
       )}
       onClick={props.onSelect}
     >
@@ -493,7 +494,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
         >
           {showCompleted ? "Completed" : "Show completed"} · {done.length}
         </button>
-        {showCompleted ? list(done, label, false) : null}
+        {showCompleted ? <TaskGroupCard>{list(done, label, false)}</TaskGroupCard> : null}
       </>
     ) : null;
   let aside: ReactNode = null;
@@ -514,7 +515,9 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
       body = (
         <div>
           <div className="pt-4">
-            <AddTaskRow onAdd={add({ kind: "date", date: today })} />
+            <TaskGroupCard>
+              <AddTaskRow onAdd={add({ kind: "date", date: today })} />
+            </TaskGroupCard>
           </div>
           {quickAddShortcut ? (
             <p className="flex items-center gap-2 pt-3 text-muted-foreground text-sm">
@@ -529,8 +532,10 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
           {open.length === 0 && proposals.length === 0 ? (
             <p className="py-6 text-muted-foreground text-sm">Nothing on today's plate.</p>
           ) : null}
-          {list(open, "Today")}
-          <AddTaskRow onAdd={add({ kind: "date", date: today })} />
+          <TaskGroupCard>
+            {list(open, "Today")}
+            <AddTaskRow onAdd={add({ kind: "date", date: today })} />
+          </TaskGroupCard>
           {completedSection(done, "Completed today")}
         </div>
       );
@@ -545,7 +550,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
               onSave={saveIntent("week")}
             />
           </AsideSection>
-          <ProposedTasks tasks={proposals} context={context} variant="card" />
+          <ProposedTasks tasks={proposals} context={context} />
         </>
       );
     }
@@ -571,14 +576,11 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
           className="pt-4 text-[0.9375rem]"
           onSave={saveIntent(horizon)}
         />
-        {proposedHere.length > 0 ? (
-          <div className="pt-5">
-            <ProposedTasks tasks={proposedHere} context={context} />
-          </div>
-        ) : null}
         <TasksSectionLabel>Committed</TasksSectionLabel>
-        {list(committed, "Committed", true, true)}
-        <AddTaskRow label="Add a commitment" onAdd={add({ kind: "period", horizon, ...period })} />
+        <TaskGroupCard>
+          {list(committed, "Committed", true, true)}
+          <AddTaskRow onAdd={add({ kind: "period", horizon, ...period })} />
+        </TaskGroupCard>
         {completedSection(committedTasks(tasks, horizon, today, "completed"))}
       </>
     );
@@ -595,6 +597,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
             />
           </AsideSection>
         ) : null}
+        <ProposedTasks tasks={proposedHere} context={context} />
         <AsideSection>
           <Link
             to="/tasks/$view"
@@ -614,41 +617,59 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
       <>
         <p className="pt-1 text-muted-foreground text-sm">Next 7 days</p>
         <div className="flex flex-col gap-3 pt-5">
-          {groups.map((group) => {
-            const proposedThatDay = proposedTasksOnDate(tasks, group.date);
-            return (
-              <TaskDayDropZone
-                key={group.date}
-                date={group.date}
-                label={formatTaskDayTitle(group.date)}
-                className="rounded-xl border border-transparent px-2.5 pt-3 pb-1 transition-colors data-[day-drop-over=true]:border-primary data-[day-drop-over=true]:border-dashed data-[day-drop-over=true]:bg-primary/5"
-              >
-                <div className="flex items-baseline gap-2 pb-1">
-                  <h2 className="font-semibold text-[0.9375rem]">
-                    {formatTaskDayTitle(group.date)}
-                  </h2>
-                  <span className="text-muted-foreground text-xs">
-                    {formatUpcomingOffset(group.date, today)}
-                  </span>
-                  <span className="ms-auto text-muted-foreground text-xs">
-                    {group.tasks.length === 0
-                      ? ""
-                      : `${group.tasks.length} ${group.tasks.length === 1 ? "task" : "tasks"}`}
-                  </span>
-                </div>
-                {proposedThatDay.length > 0 ? (
-                  <div className="pt-1 pb-1.5">
-                    <ProposedTasks tasks={proposedThatDay} context={context} />
+          {groups.map((group) => (
+            <TaskDayDropZone
+              key={group.date}
+              date={group.date}
+              label={formatTaskDayTitle(group.date)}
+              className="rounded-xl transition-colors data-[day-drop-over=true]:outline-dashed data-[day-drop-over=true]:outline-primary data-[day-drop-over=true]:bg-primary/5"
+            >
+              {group.tasks.length === 0 ? (
+                <details
+                  onToggle={(event) => {
+                    if (event.currentTarget.open)
+                      event.currentTarget.querySelector("input")?.focus();
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Escape" || !event.currentTarget.open) return;
+                    event.stopPropagation();
+                    event.currentTarget.open = false;
+                    event.currentTarget.querySelector("summary")?.focus();
+                  }}
+                >
+                  <summary className="flex cursor-pointer list-none flex-wrap items-baseline gap-x-2 rounded-md py-1.5 text-[length:var(--fs-secondary)] text-(--text-3) hover:bg-(--hover) focus-visible:outline-2 focus-visible:outline-ring">
+                    <span className="font-medium">{formatTaskDayTitle(group.date)}</span>
+                    <span className="text-xs">{formatUpcomingOffset(group.date, today)}</span>
+                    <span className="ms-auto">
+                      Nothing planned · <span className="text-(--text-2)">+ Add</span>
+                    </span>
+                  </summary>
+                  <TaskGroupCard>
+                    <AddTaskRow onAdd={add({ kind: "date", date: group.date })} />
+                  </TaskGroupCard>
+                </details>
+              ) : (
+                <>
+                  <div className="flex items-baseline gap-2">
+                    <TasksSectionLabel>{formatTaskDayTitle(group.date)}</TasksSectionLabel>
+                    <span className="text-muted-foreground text-xs">
+                      {formatUpcomingOffset(group.date, today)}
+                    </span>
+                    <span className="ms-auto text-muted-foreground text-xs">
+                      {group.tasks.length} {group.tasks.length === 1 ? "task" : "tasks"}
+                    </span>
                   </div>
-                ) : null}
-                {list(group.tasks, formatTaskDayTitle(group.date), true, true)}
-                <AddTaskRow onAdd={add({ kind: "date", date: group.date })} />
-                {completedSection(
-                  completedGroups.find((entry) => entry.date === group.date)?.tasks ?? [],
-                )}
-              </TaskDayDropZone>
-            );
-          })}
+                  <TaskGroupCard>
+                    {list(group.tasks, formatTaskDayTitle(group.date), true, true)}
+                    <AddTaskRow onAdd={add({ kind: "date", date: group.date })} />
+                  </TaskGroupCard>
+                </>
+              )}
+              {completedSection(
+                completedGroups.find((entry) => entry.date === group.date)?.tasks ?? [],
+              )}
+            </TaskDayDropZone>
+          ))}
         </div>
       </>
     );
@@ -663,6 +684,17 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
             onSave={saveIntent("week")}
           />
         </AsideSection>
+        {groups.map(({ date }) => {
+          const proposals = proposedTasksOnDate(tasks, date);
+          return proposals.length > 0 ? (
+            <ProposedTasks
+              key={date}
+              title={`Proposed · ${formatTaskDayTitle(date)}`}
+              tasks={proposals}
+              context={context}
+            />
+          ) : null;
+        })}
       </>
     );
   } else {
@@ -678,6 +710,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
     ];
     const addHome = defaultHomeForView("all", search, today);
     const proposedHere = proposedTasksForView(tasks, "all", today, filter);
+    if (proposedHere.length > 0) aside = <ProposedTasks tasks={proposedHere} context={context} />;
     body = (
       <>
         <div role="tablist" aria-label="Backlog filter" className="flex flex-wrap gap-1.5 pt-4">
@@ -712,23 +745,20 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
             done.length === 0 ? (
               <p className="py-6 text-muted-foreground text-sm">Nothing completed yet.</p>
             ) : (
-              list(done, "Completed", false)
+              <TaskGroupCard>{list(done, "Completed", false)}</TaskGroupCard>
             )
           ) : (
             <>
-              {proposedHere.length > 0 ? (
-                <div className="pb-3">
-                  <ProposedTasks tasks={proposedHere} context={context} />
-                </div>
-              ) : null}
               {filter !== "recurring" ? (
-                <AddTaskRow label="Add to backlog" onAdd={add(addHome)} />
+                <TaskGroupCard>
+                  {list(open, "Tasks", filter !== "all")}
+                  <AddTaskRow onAdd={add(addHome)} />
+                </TaskGroupCard>
               ) : null}
-              {list(open, "Tasks", filter !== "all")}
               {recurring.length > 0 ? (
                 <>
                   {filter === "all" ? <TasksSectionLabel>Recurring</TasksSectionLabel> : null}
-                  {list(recurring, "Recurring")}
+                  <TaskGroupCard>{list(recurring, "Recurring")}</TaskGroupCard>
                 </>
               ) : null}
               {completedSection(done)}
@@ -756,8 +786,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
               <div
                 ref={mainRef}
                 className={cn(
-                  "mx-auto w-full px-5 pt-8 sm:px-10 sm:pt-10",
-                  view === "today" ? "@container/today max-w-[1360px]" : "max-w-[980px]",
+                  "@container/tasks mx-auto w-full max-w-[1360px] px-5 pt-8 sm:px-10 sm:pt-10",
                   selectedTasks.length > 0 ? "pb-28" : "pb-16",
                 )}
               >
@@ -799,15 +828,8 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
                     goTo(next, projectFilter === null ? {} : { project: projectFilter })
                   }
                 />
-                <div
-                  className={cn(
-                    "flex flex-col gap-9",
-                    view === "today"
-                      ? "@min-[54rem]/today:flex-row @min-[54rem]/today:justify-between"
-                      : "lg:flex-row lg:gap-12",
-                  )}
-                >
-                  <div className={cn("min-w-0 flex-1", view === "today" && "max-w-[760px]")}>
+                <div className="flex flex-col gap-9 @min-[54rem]/tasks:flex-row @min-[54rem]/tasks:justify-between">
+                  <div className="min-w-0 max-w-[760px] flex-1">
                     {environmentId !== null &&
                     !taskEnvironmentStatus.connected &&
                     taskEnvironmentStatus.phase !== null ? (
@@ -823,14 +845,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
                     {body}
                   </div>
                   {aside !== null ? (
-                    <aside
-                      className={cn(
-                        "flex min-w-0 shrink-0 flex-col gap-9 pt-1.5",
-                        view === "today"
-                          ? "max-w-[760px] @min-[54rem]/today:w-[clamp(380px,36cqw,420px)]"
-                          : "lg:w-[260px]",
-                      )}
-                    >
+                    <aside className="flex min-w-0 max-w-[760px] shrink-0 flex-col gap-9 pt-1.5 @min-[54rem]/tasks:w-[clamp(380px,36cqw,420px)]">
                       {aside}
                     </aside>
                   ) : null}
