@@ -7,6 +7,7 @@ import { IncomingShareNavigation } from "./IncomingShareNavigation";
 const mock = vi.hoisted(() => ({
   intent: "default",
   navigate: vi.fn(),
+  getState: vi.fn<() => NavigationState>(),
   consumeShare: vi.fn(async () => {}),
   merge: vi.fn(async () => ({ skippedAttachmentCount: 0 })),
   cleanup: vi.fn(),
@@ -23,7 +24,9 @@ vi.mock("react-native", () => ({
   Platform: { OS: "ios", isPad: false },
   Alert: { alert: mock.alert },
 }));
-vi.mock("@react-navigation/native", () => ({ useNavigation: () => ({ navigate: mock.navigate }) }));
+vi.mock("@react-navigation/native", () => ({
+  useNavigation: () => ({ navigate: mock.navigate, getState: mock.getState }),
+}));
 vi.mock("../../components/AppText", () => ({ AppText: () => null }));
 vi.mock("../connection/useConnectionStatusVisible", () => ({
   useConnectionStatusVisible: () => false,
@@ -71,6 +74,7 @@ const state: NavigationState = {
 beforeEach(() => {
   vi.clearAllMocks();
   mock.intent = "default";
+  mock.getState.mockReturnValue(state);
   const document = Object.assign(new EventTarget(), { nodeType: 9 });
   vi.stubGlobal("document", document);
   vi.stubGlobal("window", { document, HTMLIFrameElement: EventTarget });
@@ -131,4 +135,14 @@ it("keeps an unpersisted share recoverable until the user dismisses it", async (
   await act(async () => dismiss?.onPress());
   expect(mock.consumeShare).toHaveBeenCalledExactlyOnceWith(mock.share.id);
   expect(mock.cleanup).toHaveBeenCalledExactlyOnceWith(mock.share.attachments);
+});
+
+it("preserves a newer target reached while the Assistant share is being saved", async () => {
+  const write = Promise.withResolvers<{ skippedAttachmentCount: number }>();
+  mock.merge.mockReturnValueOnce(write.promise);
+  await render();
+  mock.getState.mockReturnValue({ ...state, routes: [{ name: "Thread", key: "linked-thread" }] });
+  await act(async () => write.resolve({ skippedAttachmentCount: 0 }));
+  expect(mock.consumeShare).toHaveBeenCalledExactlyOnceWith(mock.share.id);
+  expect(mock.navigate).not.toHaveBeenCalled();
 });

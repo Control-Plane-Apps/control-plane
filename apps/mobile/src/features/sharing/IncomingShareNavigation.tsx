@@ -28,6 +28,10 @@ export function IncomingShareNavigation({ state }: { readonly state: NavigationS
   const { pendingShare, consumeShare, isLoading, initialShareIds } = useIncomingShare();
   const { environments } = useEnvironments();
   const sheetWasVisible = useRef(false);
+  const receivedOn = useRef<{
+    id: string;
+    route: NavigationState["routes"][number] | undefined;
+  } | null>(null);
   const importing = useRef(new Set<string>());
   const presentation = useRef(EMPTY_INCOMING_SHARE_PRESENTATION_STATE);
   const [attempt, retry] = useState(0);
@@ -59,6 +63,7 @@ export function IncomingShareNavigation({ state }: { readonly state: NavigationS
           environments.find((e) => e.environmentId === thread.environmentId)?.serverConfig ?? null,
       });
       if (selected.status === "pending") return;
+      const originalRoute = receivedOn.current?.route;
       importing.current.add(share.id);
       void (async () => {
         await waitForComposerDraftsLoaded();
@@ -72,7 +77,14 @@ export function IncomingShareNavigation({ state }: { readonly state: NavigationS
         });
         await consumeShare(share.id);
         scheduleUnusedComposerAttachmentCleanup(share.attachments);
-        if (!(intent === "target" && initialShareIds.includes(share.id))) {
+        const current = navigation.getState();
+        const activeRoute = current?.routes[current.index];
+        // A link or tap received during draft hydration owns the newer route.
+        if (
+          activeRoute?.key === originalRoute?.key &&
+          activeRoute?.params === originalRoute?.params &&
+          !(intent === "target" && initialShareIds.includes(share.id))
+        ) {
           navigation.navigate("Thread", {
             environmentId: thread.environmentId,
             threadId: thread.id,
@@ -109,6 +121,9 @@ export function IncomingShareNavigation({ state }: { readonly state: NavigationS
       return;
     }
     if (Platform.OS === "ios" && !Platform.isPad) {
+      if (receivedOn.current?.id !== share.id) {
+        receivedOn.current = { id: share.id, route: state.routes[state.index] };
+      }
       if (
         share.attachments.some((a) => a.type === "file") &&
         !environments.find((e) => e.environmentId === assistant?.environmentId)?.serverConfig
