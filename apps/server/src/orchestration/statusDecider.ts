@@ -569,7 +569,6 @@ export function requireOpenStatusQuestion(
     board.coordinatorThreadId === thread.id &&
     thread.deletedAt === null &&
     thread.archivedAt === null &&
-    thread.settledAt === null &&
     row &&
     isStatusNeedingUser(row) &&
     ["decide", "your-move"].includes(statusKindOf(row)) &&

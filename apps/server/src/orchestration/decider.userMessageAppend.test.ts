@@ -6,6 +6,7 @@ import {
   MessageId,
   ProjectId,
   ProviderInstanceId,
+  statusQuestionMessageId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -93,6 +94,64 @@ it.layer(NodeServices.layer)("thread.message.user.append", (it) => {
       expect(events.map((event) => event.type)).toEqual(["thread.message-sent"]);
       expect(events[0]?.metadata.deferredTurn).toBe(true);
       expect(events[0]?.payload).toMatchObject({ messageId, role: "user", turnId: null });
+    }),
+  );
+
+  it.effect("a relayed question wakes a settled coordinator and leaves its decision open", () =>
+    Effect.gen(function* () {
+      const initial = yield* readModelWithThread;
+      const decision = {
+        question: "Proceed?",
+        recommendation: "Start the pilot",
+        openedAt: createdAt,
+      };
+      const readModel = {
+        ...initial,
+        projects: initial.projects.map((project) => ({
+          ...project,
+          assistant: {
+            coordinatorThreadId: threadId,
+            statuses: [
+              {
+                id: "pilot",
+                title: "Pilot",
+                state: "needs-you" as const,
+                summary: "Choose the pilot scope",
+                updatedAt: createdAt,
+                decision,
+              },
+            ],
+          },
+        })),
+        threads: initial.threads.map((thread) => ({
+          ...thread,
+          settledAt: createdAt,
+          settledOverride: "settled" as const,
+        })),
+      };
+      const message = {
+        messageId: MessageId.make(
+          statusQuestionMessageId(projectId, "pilot", "106ea776-ec90-4c19-8293-8ae79f9a6688"),
+        ),
+        text: "Re: Pilot [status:pilot]\n\nWhich accounts qualify?",
+        attachments: [],
+      };
+      const appended = yield* decideOrchestrationCommand({
+        command: { ...appendCommand, message },
+        readModel,
+      });
+      const events = Array.isArray(appended) ? appended : [appended];
+      expect(events.map((event) => event.type)).toEqual(["thread.message-sent"]);
+      const queued = yield* projectEvent(readModel, { ...events[0]!, sequence: 3 });
+      const started = yield* decideOrchestrationCommand({
+        command: { ...turnStartCommand, message: { ...message, role: "user" } },
+        readModel: queued,
+      });
+      expect((Array.isArray(started) ? started : [started]).map((event) => event.type)).toEqual([
+        "thread.unsettled",
+        "thread.turn-start-requested",
+      ]);
+      expect(queued.projects[0]?.assistant?.statuses?.[0]?.decision).toEqual(decision);
     }),
   );
 
