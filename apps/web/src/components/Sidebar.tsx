@@ -2696,12 +2696,13 @@ export default function Sidebar() {
     // Projects come first, as in the list. Search rows are click-only, so a
     // coordinator hit only navigates.
     return [
-      ...assistantModels.flatMap(({ coordinator, sections }) => [
+      ...assistantModels.flatMap(({ coordinator, sections, entry }) => [
         ...(coordinator === null ? [] : [coordinator]),
         ...sections.standing,
         ...sections.active,
         ...sections.snoozed,
-        ...sections.settled.filter((thread) => !thread.remoteAgent),
+        ...sections.settled,
+        ...(entry.searchOnlyAgents ?? []),
       ]),
       ...workspaceSearchThreads,
     ];

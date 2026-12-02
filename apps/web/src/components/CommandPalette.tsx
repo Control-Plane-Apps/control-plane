@@ -19,7 +19,10 @@ import {
 } from "@t3tools/client-runtime/operations/projects";
 import { connectionStatusText } from "@t3tools/client-runtime/connection";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
-import { isRemoteAgentOffline } from "@t3tools/client-runtime/state/assistants";
+import {
+  isRemoteAgentOffline,
+  searchableAssistantAgents,
+} from "@t3tools/client-runtime/state/assistants";
 import { useProjectAgentLists } from "../hooks/useProjectAgentLists";
 import { resolveThreadReferenceCopyTarget } from "@t3tools/shared/threadReference";
 import {
@@ -745,9 +748,9 @@ function OpenCommandPaletteDialog(props: {
       : assistantPartition.assistants;
     return [
       ...assistantPartition.workspaceThreads,
-      ...entries.flatMap(({ coordinator, agents }) => [
-        ...(coordinator ? [coordinator] : []),
-        ...agents.filter((thread) => !thread.remoteAgent || !thread.settledAt),
+      ...entries.flatMap((entry) => [
+        ...(entry.coordinator ? [entry.coordinator] : []),
+        ...searchableAssistantAgents(entry),
       ]),
     ];
   }, [assistantPartition]);
@@ -1279,7 +1282,6 @@ function OpenCommandPaletteDialog(props: {
                 owner ?? projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null
               }
               projectTitle={owner?.title ?? projectTitle ?? null}
-
               branch={thread.branch}
               worktreePath={thread.worktreePath}
               isCurrent={

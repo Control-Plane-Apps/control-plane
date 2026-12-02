@@ -2,6 +2,7 @@ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environ
 import {
   partitionAssistants,
   remoteAgentConnectionHint,
+  searchableAssistantAgents,
 } from "@t3tools/client-runtime/state/assistants";
 import type {
   EnvironmentProject,
@@ -55,8 +56,9 @@ export function useProjectAgentLists(
       string,
       { thread: EnvironmentThreadShell; project: EnvironmentProject }
     >();
-    for (const { project, agents } of partition.assistants) {
-      for (const thread of agents) {
+    for (const entry of partition.assistants) {
+      const { project } = entry;
+      for (const thread of searchableAssistantAgents(entry)) {
         if (thread.remoteAgent)
           index.set(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)), {
             thread,
