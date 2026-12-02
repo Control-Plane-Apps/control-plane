@@ -138,10 +138,18 @@ export const StatusRemoteAgent = Schema.Struct({
 });
 export type StatusRemoteAgent = typeof StatusRemoteAgent.Type;
 
-export function statusRemoteAgentLabel(agent: StatusRemoteAgent): string {
+export function statusRemoteAgentOfflineAt(agent: StatusRemoteAgent): number | null {
+  if (agent.state !== "open" && agent.state !== "pending") return null;
+  const since =
+    agent.unreachableSince ??
+    (agent.phase === "stale" ? (agent.lastActivityAt ?? agent.createdAt) : null);
+  return since === null ? null : Date.parse(since) + REMOTE_AGENT_OUTAGE_GRACE_MS;
+}
+
+export function statusRemoteAgentLabel(agent: StatusRemoteAgent, nowMs = Date.now()): string {
+  const offlineAt = statusRemoteAgentOfflineAt(agent);
   const state =
-    (agent.state === "open" || agent.state === "pending") &&
-    (agent.unreachableSince || agent.phase === "stale")
+    offlineAt !== null && nowMs >= offlineAt
       ? "machine unreachable"
       : agent.state === "open"
         ? agent.phase.replaceAll("_", " ")
@@ -556,9 +564,10 @@ export function isStatusAgentLive(shell: StatusAgentShell | null): boolean {
 /** Allow one minute for a transient disconnect, then use the configured stall clock. */
 export function remoteStatusAgentShell(agent: StatusRemoteAgent, nowMs: number): StatusAgentShell {
   const open = agent.state === "open" || agent.state === "pending";
-  const unreachable = open && (agent.unreachableSince != null || agent.phase === "stale");
+  const offlineAt = statusRemoteAgentOfflineAt(agent);
+  const unreachable = offlineAt !== null;
   const at = agent.endedAt ?? agent.unreachableSince ?? agent.lastActivityAt ?? agent.createdAt;
-  const inGrace = unreachable && nowMs - Date.parse(at) < REMOTE_AGENT_OUTAGE_GRACE_MS;
+  const inGrace = offlineAt !== null && nowMs < offlineAt;
   const live =
     open && (unreachable ? inGrace : agent.phase === "running" || agent.phase === "starting");
   return {

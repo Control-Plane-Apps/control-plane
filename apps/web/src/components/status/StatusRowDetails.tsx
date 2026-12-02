@@ -10,13 +10,14 @@ import {
 import {
   isAutoAcceptArmed,
   type StatusRemoteAgent,
+  statusRemoteAgentOfflineAt,
   statusKindOf,
   type EnvironmentId,
   type ProjectId,
   type ProjectStatus,
   type ThreadId,
 } from "@t3tools/contracts";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useState, useEffect } from "react";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { cn } from "../../lib/utils";
@@ -131,12 +132,24 @@ function AgentLabel({
   );
 }
 
-export function RemoteAgentLink({ agent }: { agent: StatusRemoteAgent }) {
+export function RemoteAgentLink({ agent, now }: { agent: StatusRemoteAgent; now: number }) {
   const ref = scopeThreadRef(agent.machineId, agent.threadId);
   const shell = useThreadShell(ref);
   const machine = useEnvironment(agent.machineId);
   const navigate = useNavigate();
-  const { canOpen, ...label } = describeRemoteAgent(agent, machine?.connection.phase, !!shell);
+  const offlineAt = statusRemoteAgentOfflineAt(agent);
+  const [transitionAt, setTransitionAt] = useState(0);
+  useEffect(() => {
+    if (offlineAt === null || now >= offlineAt) return;
+    const timer = setTimeout(() => setTransitionAt(offlineAt), Math.max(0, offlineAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [offlineAt, now]);
+  const { canOpen, ...label } = describeRemoteAgent(
+    agent,
+    machine?.connection.phase,
+    !!shell,
+    Math.max(now, transitionAt),
+  );
   return (
     <AgentLabel
       {...label}
@@ -169,7 +182,12 @@ export function StatusRowDetails({
   status: ProjectStatus;
   now: number;
   summary?: string;
-  liveAgents?: readonly { threadId: ThreadId; label: string; tone: LiveAgentTone }[];
+  liveAgents?: readonly {
+    threadId: ThreadId;
+    label: string;
+    description: string;
+    tone: LiveAgentTone;
+  }[];
   agentTitles?: Readonly<Record<string, string>> | undefined;
   onOpenThread?: (threadId: ThreadId) => void;
   automation?: { pending: boolean; setEnabled: (enabled: boolean) => void };
@@ -196,7 +214,7 @@ export function StatusRowDetails({
         {status.remoteAgents
           ?.filter((agent) => status.agents?.includes(agent.threadId))
           .map((agent) => (
-            <RemoteAgentLink key={agent.threadId} agent={agent} />
+            <RemoteAgentLink key={agent.threadId} agent={agent} now={now} />
           ))}
         {liveAgents
           ?.filter(
@@ -206,6 +224,7 @@ export function StatusRowDetails({
             <span key={agent.threadId} className="inline-flex min-w-0 items-center gap-1.5">
               <AgentLabel
                 label={agent.label}
+                description={agent.description}
                 tone={agent.tone}
                 onOpen={() => onOpenThread?.(agent.threadId)}
               />

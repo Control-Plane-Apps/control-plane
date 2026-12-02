@@ -250,6 +250,7 @@ function StatusRow(props: {
   readonly liveAgents: ReadonlyArray<{
     readonly threadId: ThreadId;
     readonly label: string;
+    readonly description: string;
     readonly tone: "working" | "attention" | "idle";
   }>;
   readonly onOpenThread: (threadId: ThreadId) => void;

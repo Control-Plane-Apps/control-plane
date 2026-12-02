@@ -7,13 +7,14 @@ import {
 import {
   isAutoAcceptArmed,
   type StatusRemoteAgent,
+  statusRemoteAgentOfflineAt,
   statusKindOf,
   type EnvironmentId,
   type ProjectId,
   type ProjectStatus,
   type ThreadId,
 } from "@t3tools/contracts";
-import { useRef, useState } from "react";
+import { useRef, useState, useEffect } from "react";
 import { Alert, Linking, Pressable, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";
 import { ThemedSwitch } from "../../components/ThemedSwitch";
@@ -82,11 +83,23 @@ function AgentLabel({
   );
 }
 
-function RemoteAgentLink({ agent }: { agent: StatusRemoteAgent }) {
+function RemoteAgentLink({ agent, now }: { agent: StatusRemoteAgent; now: number }) {
   const shell = useThreadShell(scopeThreadRef(agent.machineId, agent.threadId));
   const { presentation } = useEnvironmentPresentation(agent.machineId);
   const openThread = useOpenThread();
-  const { canOpen, ...label } = describeRemoteAgent(agent, presentation?.connection.phase, !!shell);
+  const offlineAt = statusRemoteAgentOfflineAt(agent);
+  const [transitionAt, setTransitionAt] = useState(0);
+  useEffect(() => {
+    if (offlineAt === null || now >= offlineAt) return;
+    const timer = setTimeout(() => setTransitionAt(offlineAt), Math.max(0, offlineAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [offlineAt, now]);
+  const { canOpen, ...label } = describeRemoteAgent(
+    agent,
+    presentation?.connection.phase,
+    !!shell,
+    Math.max(now, transitionAt),
+  );
   return (
     <AgentLabel
       {...label}
@@ -108,7 +121,7 @@ function LinkedAgent({
   const title = thread?.title.trim();
   const agent = title && title !== threadId ? describeLiveAgent(thread) : null;
   if (agent === null) return null;
-  return <AgentLabel {...agent} description={agent.label} onOpen={() => onOpenThread(threadId)} />;
+  return <AgentLabel {...agent} onOpen={() => onOpenThread(threadId)} />;
 }
 
 export function StatusRowDetails({
@@ -186,7 +199,7 @@ export function StatusRowDetails({
       ) : null}
       {status.agents?.map((id) => {
         const remote = status.remoteAgents?.find((agent) => agent.threadId === id);
-        if (remote) return <RemoteAgentLink key={id} agent={remote} />;
+        if (remote) return <RemoteAgentLink key={id} agent={remote} now={now} />;
         if (source.direct) {
           return (
             <LinkedAgent

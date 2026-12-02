@@ -498,14 +498,19 @@ describe("RemoteAgentBridge routing", () => {
 });
 
 describe("RemoteAgentBridge machine health", () => {
-  it.effect("marks agents stale while the machine is down and delivers when it returns", () =>
+  it.effect("preserves the observed phase after one failed poll and delivers on reconnect", () =>
     Effect.gen(function* () {
       const h = harness();
       const results = yield* h.run(
         Effect.gen(function* () {
           const bridge = yield* RemoteAgentBridge;
           const store = yield* RemoteAgentStore;
-          yield* seed(h, {}, { latestTurn: completedTurn() }, finishedMessages);
+          yield* seed(
+            h,
+            { lastPhase: "running" },
+            { latestTurn: completedTurn() },
+            finishedMessages,
+          );
           h.peer.state.reachable = false;
           yield* bridge.pollOnce;
           const down = Option.getOrThrow(yield* store.get("remote-1"));
@@ -518,7 +523,7 @@ describe("RemoteAgentBridge machine health", () => {
       );
       expect(results.down.unreachableSince).toBeDefined();
       expect(results.up.unreachableSince).toBeUndefined();
-      expect(results.down.lastPhase).toBe("stale");
+      expect(results.down.lastPhase).toBe("running");
       expect(results.down.inFlight).not.toBeNull();
       expect(results.down.waitId).toBeFalsy();
       expect(results.up.waitId).toBe(results.down.waitId);

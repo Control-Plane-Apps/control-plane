@@ -251,39 +251,56 @@ describe("remote linked agent labels", () => {
     endedAt: null,
   };
 
+  const now = Date.parse(agent.createdAt);
+
   it("shows the same compact working label with and without a route", () => {
-    const open = describeRemoteAgent(agent, "connected", true);
+    const open = describeRemoteAgent(agent, "connected", true, now);
     expect(open).toEqual({
-      label: "Field report · NickPC",
+      label: "Field report",
       tone: "working",
       description: "Field report · running · NickPC",
       canOpen: true,
     });
-    const unpaired = describeRemoteAgent(agent, undefined, false);
+    const unpaired = describeRemoteAgent(agent, undefined, false, now);
     expect(unpaired).toEqual({
       ...open,
       canOpen: false,
       description:
         "Field report · running · NickPC. Add NickPC under Settings, Connections to open this thread",
     });
-    expect(describeRemoteAgent(agent, "disconnected", true).description).toContain(
+    expect(describeRemoteAgent(agent, "disconnected", true, now).description).toContain(
       "Reconnect to NickPC",
     );
-    expect(describeRemoteAgent(agent, "connected", false).canOpen).toBe(false);
+    expect(describeRemoteAgent(agent, "connected", false, now).canOpen).toBe(false);
   });
 
-  it("spells out attention states and keeps a settled agent quiet", () => {
+  it("leaves attention state in the dot and accessible description", () => {
     for (const phase of ["waiting_for_approval", "waiting_for_input", "failed"] as const) {
-      expect(describeRemoteAgent({ ...agent, phase }, "connected", true)).toMatchObject({
-        label: `Field report · ${phase.replaceAll("_", " ")} · NickPC`,
+      expect(describeRemoteAgent({ ...agent, phase }, "connected", true, now)).toMatchObject({
+        label: agent.title,
         tone: "attention",
+        description: `Field report · ${phase.replaceAll("_", " ")} · NickPC`,
       });
     }
+  });
+
+  it("preserves the last observed presentation through the grace period and shows Offline at expiry", () => {
+    const outage = { ...agent, unreachableSince: agent.createdAt };
+    expect(describeRemoteAgent(outage, undefined, false, now + 59_999)).toEqual(
+      describeRemoteAgent(agent, undefined, false, now),
+    );
+    expect(describeRemoteAgent(outage, undefined, false, now + 60_000)).toMatchObject({
+      label: "Field report · Offline",
+      tone: "attention",
+    });
     expect(
-      describeRemoteAgent({ ...agent, unreachableSince: agent.createdAt }, undefined, false),
-    ).toMatchObject({ label: "Field report · machine unreachable · NickPC", tone: "attention" });
+      describeRemoteAgent({ ...outage, phase: "stale" }, undefined, false, now + 59_999).label,
+    ).toBe(agent.title);
     expect(
-      describeRemoteAgent({ ...agent, state: "settled", phase: "stale" }, undefined, false),
-    ).toMatchObject({ label: "Field report · NickPC", tone: "idle" });
+      describeRemoteAgent({ ...outage, state: "settled" }, undefined, false, now + 60_000),
+    ).toMatchObject({
+      label: agent.title,
+      tone: "idle",
+    });
   });
 });

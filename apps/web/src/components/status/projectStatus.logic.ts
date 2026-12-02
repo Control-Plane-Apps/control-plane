@@ -10,6 +10,7 @@ import {
   statusStallOf,
   remoteStatusAgentShell,
   statusRemoteAgentLabel,
+  statusRemoteAgentOfflineAt,
   type StatusRemoteAgent,
   visibleProjectStatuses,
   type StatusAgentShell,
@@ -221,12 +222,14 @@ export function describeRemoteAgent(
   agent: StatusRemoteAgent,
   connectionPhase: string | undefined,
   hasShell: boolean,
+  nowMs: number,
 ) {
-  const fullLabel = statusRemoteAgentLabel(agent);
+  const fullLabel = statusRemoteAgentLabel(agent, nowMs);
   const active = agent.state === "open" || agent.state === "pending";
-  const unreachable = active && (agent.unreachableSince != null || agent.phase === "stale");
+  const offlineAt = statusRemoteAgentOfflineAt(agent);
+  const offline = offlineAt !== null && nowMs >= offlineAt;
   const needsAttention =
-    unreachable ||
+    offline ||
     agent.state === "lost" ||
     (agent.state === "open" &&
       (agent.phase === "failed" ||
@@ -245,7 +248,7 @@ export function describeRemoteAgent(
           ? `Thread unavailable on ${agent.machineLabel}`
           : null;
   return {
-    label: needsAttention ? fullLabel : `${agent.title} · ${agent.machineLabel}`,
+    label: offline ? `${agent.title} · Offline` : agent.title,
     tone,
     canOpen: disabledReason === null,
     description: disabledReason ? `${fullLabel}. ${disabledReason}` : fullLabel,
@@ -269,34 +272,33 @@ type LiveAgentShell = Pick<
  * What an agent the coordinator tied to a workstream is doing right now, from
  * the app's own thread state. Null when the thread is gone or archived.
  */
-export function describeLiveAgent(
-  shell: LiveAgentShell | null,
-  nowMs: number,
-): { readonly label: string; readonly tone: LiveAgentTone } | null {
+export function describeLiveAgent(shell: LiveAgentShell | null, nowMs: number) {
   if (shell === null || shell.archivedAt !== null) return null;
   const title = shell.title.trim();
   if (!title || title === shell.id) return null;
   const status = resolveSidebarThreadStatus(shell);
+  const present = (tone: LiveAgentTone, state: string) => ({
+    label: shell.title,
+    tone,
+    description: `${shell.title} · ${state}`,
+  });
   switch (status) {
     case "working": {
       const since = shell.latestTurn?.startedAt ?? shell.latestTurn?.requestedAt ?? null;
       const elapsed = since === null ? "" : formatElapsedDurationLabel(since, nowMs);
       const running = elapsed === "" || elapsed === "just now" ? "working" : `working ${elapsed}`;
-      return { label: `${shell.title} · ${running}`, tone: "working" };
+      return present("working", running);
     }
     case "monitoring":
-      return { label: `${shell.title} · monitoring`, tone: "working" };
+      return present("working", "monitoring");
     case "approval":
-      return { label: `${shell.title} · needs approval`, tone: "attention" };
+      return present("attention", "needs approval");
     case "input":
-      return { label: `${shell.title} · needs input`, tone: "attention" };
+      return present("attention", "needs input");
     case "failed":
-      return { label: `${shell.title} · failed`, tone: "attention" };
+      return present("attention", "failed");
     case "ready":
-      return {
-        label: `${shell.title} · ${shell.settledAt !== null ? "settled" : "idle"}`,
-        tone: "idle",
-      };
+      return present("idle", shell.settledAt !== null ? "settled" : "idle");
   }
 }
 

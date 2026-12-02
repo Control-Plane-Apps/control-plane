@@ -25,6 +25,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Struct from "effect/Struct";
 import * as Random from "effect/Random";
 import type * as Scope from "effect/Scope";
 
@@ -329,16 +330,16 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       nextPollAt.set(machineId, now + wait);
       for (const record of records) {
         if (record.handoff || record.stoppingAt) continue;
-        const holdDue = (current: RemoteAgentRecord) =>
+        const outageConfirmed = (current: RemoteAgentRecord) =>
           !unauthorized &&
-          current.state === "open" &&
-          !current.waitId &&
           current.unreachableSince != null &&
           now - toMs(current.unreachableSince) >= REMOTE_AGENT_OUTAGE_GRACE_MS;
+        const holdDue = (current: RemoteAgentRecord) =>
+          current.state === "open" && !current.waitId && outageConfirmed(current);
         let held = record;
         if (
           !record.unreachableSince ||
-          (!unauthorized && record.lastPhase !== "stale") ||
+          (outageConfirmed(record) && record.lastPhase !== "stale") ||
           holdDue(record)
         ) {
           const saved = yield* store.update(record.threadId, (current) => {
@@ -353,7 +354,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             return {
               ...current,
               unreachableSince: current.unreachableSince ?? unreachableSince,
-              ...(!unauthorized ? { lastPhase: "stale" as const } : {}),
+              ...(outageConfirmed(current) ? { lastPhase: "stale" as const } : {}),
               ...(holdDue(current) ? { waitId: `${current.threadId}:${now}` } : {}),
             };
           });
@@ -378,7 +379,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     for (const observed of records) {
       let record = observed;
       if (record.unreachableSince) {
-        yield* update(record, ({ unreachableSince: _, ...current }) => current);
+        yield* update(record, (current) => Struct.omit(current, ["unreachableSince"]));
       }
       const thread: OrchestrationThreadShell | undefined = snapshot.success.threads.find(
         (candidate) => candidate.id === record.threadId && candidate.archivedAt === null,

@@ -1,5 +1,6 @@
 import type { AgentWorkspaceProbe, RemoteAgentRecord } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Struct from "effect/Struct";
 import * as Option from "effect/Option";
 
 import type { AgentMachinesShape } from "./AgentMachines.ts";
@@ -53,7 +54,7 @@ export const recoverOutageHold = Effect.fn("recoverOutageHold")(function* (
         originalRoot(current) !== root
       )
         return current;
-      const { unreachableSince: _, ...reachable } = current;
+      const reachable = Struct.omit(current, ["unreachableSince"]);
       return { ...reachable, waitId: null, lastResumedWaitId: waitId };
     }),
   );

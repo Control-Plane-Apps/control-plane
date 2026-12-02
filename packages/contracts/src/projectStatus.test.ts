@@ -186,7 +186,7 @@ describe("statusStallOf", () => {
 
   it("uses the first failed observation for both the reconnect grace and the stall timer", () => {
     const row = working(180, ["remote"]);
-    const peer = Schema.decodeUnknownSync(StatusRemoteAgent)({
+    const peer = decodeRemoteAgent({
       threadId: "remote",
       machineId: "peer",
       machineLabel: "Test machine",
@@ -369,6 +369,7 @@ describe("status refresh", () => {
   });
 });
 
+const decodeRemoteAgent = Schema.decodeUnknownSync(StatusRemoteAgent);
 const decodeStatus = Schema.decodeUnknownSync(ProjectStatus);
 const decodeUpdated = Schema.decodeUnknownSync(ProjectStatusUpdatedPayload);
 

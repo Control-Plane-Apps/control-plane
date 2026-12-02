@@ -235,7 +235,7 @@ function RemoteBoard({
                       {status.detail}
                       {status.remoteAgents?.map((agent) => (
                         <div key={agent.threadId}>
-                          <RemoteAgentLink agent={agent} />
+                          <RemoteAgentLink agent={agent} now={now} />
                         </div>
                       ))}
                     </details>

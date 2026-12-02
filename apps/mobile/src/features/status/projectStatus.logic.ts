@@ -10,6 +10,7 @@ import {
   statusStallOf,
   remoteStatusAgentShell,
   statusRemoteAgentLabel,
+  statusRemoteAgentOfflineAt,
   type StatusRemoteAgent,
   visibleProjectStatuses,
   type StatusAgentShell,
@@ -210,12 +211,14 @@ export function describeRemoteAgent(
   agent: StatusRemoteAgent,
   connectionPhase: string | undefined,
   hasShell: boolean,
+  nowMs: number,
 ) {
-  const fullLabel = statusRemoteAgentLabel(agent);
+  const fullLabel = statusRemoteAgentLabel(agent, nowMs);
   const active = agent.state === "open" || agent.state === "pending";
-  const unreachable = active && (agent.unreachableSince != null || agent.phase === "stale");
+  const offlineAt = statusRemoteAgentOfflineAt(agent);
+  const offline = offlineAt !== null && nowMs >= offlineAt;
   const needsAttention =
-    unreachable ||
+    offline ||
     agent.state === "lost" ||
     (agent.state === "open" &&
       (agent.phase === "failed" ||
@@ -234,7 +237,7 @@ export function describeRemoteAgent(
           ? `Thread unavailable on ${agent.machineLabel}`
           : null;
   return {
-    label: needsAttention ? fullLabel : `${agent.title} · ${agent.machineLabel}`,
+    label: offline ? `${agent.title} · Offline` : agent.title,
     tone,
     canOpen: disabledReason === null,
     description: disabledReason ? `${fullLabel}. ${disabledReason}` : fullLabel,
@@ -254,26 +257,26 @@ type LiveAgentShell = Pick<
 >;
 
 /** What an agent on a workstream is doing now. Null when it is gone or archived. */
-export function describeLiveAgent(
-  shell: LiveAgentShell | null,
-): { readonly label: string; readonly tone: LiveAgentTone } | null {
+export function describeLiveAgent(shell: LiveAgentShell | null) {
   if (shell === null || shell.archivedAt !== null) return null;
+  const present = (tone: LiveAgentTone, state: string) => ({
+    label: shell.title,
+    tone,
+    description: `${shell.title} · ${state}`,
+  });
   switch (resolveSidebarThreadStatus(shell)) {
     case "working":
-      return { label: `${shell.title} · working`, tone: "working" };
+      return present("working", "working");
     case "monitoring":
-      return { label: `${shell.title} · monitoring`, tone: "working" };
+      return present("working", "monitoring");
     case "approval":
-      return { label: `${shell.title} · needs approval`, tone: "attention" };
+      return present("attention", "needs approval");
     case "input":
-      return { label: `${shell.title} · needs input`, tone: "attention" };
+      return present("attention", "needs input");
     case "failed":
-      return { label: `${shell.title} · failed`, tone: "attention" };
+      return present("attention", "failed");
     case "ready":
-      return {
-        label: `${shell.title} · ${shell.settledAt !== null ? "settled" : "idle"}`,
-        tone: "idle",
-      };
+      return present("idle", shell.settledAt !== null ? "settled" : "idle");
   }
 }
 
