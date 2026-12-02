@@ -29,7 +29,7 @@ export function ShareDestinationControl({
       <Pressable
         accessibilityRole="button"
         onPress={() => setVisible(true)}
-        className="self-start px-4 py-2"
+        className="mx-3 mb-1 self-start rounded-full bg-sheet-solid px-3 py-2"
       >
         <AppText className="text-xs text-foreground">Choose another Project</AppText>
       </Pressable>
