@@ -1,9 +1,11 @@
+import * as NodeCrypto from "node:crypto";
 import {
   AssistantNeedsYouError,
   CommandId,
   isStatusNeedingUser,
   MessageId,
   statusAnswerMessageId,
+  statusQuestionMessageId,
   statusReplyText,
   type AssistantNeedsYouReplyInput,
   type OrchestrationRemoteUserMessageSource,
@@ -18,7 +20,7 @@ import { OrchestrationEngineService } from "../orchestration/Services/Orchestrat
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 
-/** The same held, version-checked user answer used by notification replies. */
+/** Enqueue an answer or a clarifying question in the owning coordinator’s thread. */
 export const makeStatusQuestionReply = Effect.gen(function* () {
   const snapshots = yield* ProjectionSnapshotQuery;
   const engine = yield* OrchestrationEngineService;
@@ -49,10 +51,11 @@ export const makeStatusQuestionReply = Effect.gen(function* () {
         marker.archivedAt != null ||
         marker.scope === "global" ||
         marker.coordinatorThreadId !== input.coordinatorThreadId ||
-        status === undefined ||
-        decision === undefined ||
-        decision.openedAt !== input.openedAt ||
-        !isStatusNeedingUser(status)
+        (input.questionId === undefined &&
+          (!status ||
+            !decision ||
+            decision.openedAt !== input.openedAt ||
+            !isStatusNeedingUser(status)))
       ) {
         return yield* new AssistantNeedsYouError({
           detail: "This question changed or no longer needs you. Refresh before replying.",
@@ -82,17 +85,26 @@ export const makeStatusQuestionReply = Effect.gen(function* () {
       );
       const createdAt = DateTime.formatIso(yield* DateTime.now);
       const queued = !isDeliveryIdle(thread.session, Option.getOrNull(pending), createdAt);
-      const messageId = statusAnswerMessageId(input.projectId, status.id, decision.openedAt);
+      // Only answers share a message id across the entire decision version.
+      const messageId =
+        input.questionId === undefined
+          ? statusAnswerMessageId(input.projectId, input.statusId, decision!.openedAt)
+          : statusQuestionMessageId(input.projectId, input.statusId, input.questionId);
+      // If a draft was edited after a lost response, its old receipt cannot confirm the new text.
+      const commandId =
+        input.questionId === undefined
+          ? messageId
+          : `${messageId}:${NodeCrypto.createHash("sha256").update(input.text).digest("hex")}`;
       yield* engine
         .dispatch({
           type: "thread.message.user.append",
-          commandId: CommandId.make(messageId),
+          commandId: CommandId.make(commandId),
           threadId: marker.coordinatorThreadId,
           message: {
             messageId: MessageId.make(messageId),
-            text: statusReplyText(status.title, input.text, {
-              statusId: status.id,
-              openedAt: decision.openedAt,
+            text: statusReplyText(status?.title ?? input.statusId, input.text, {
+              statusId: input.statusId,
+              openedAt: input.openedAt,
             }),
             attachments: [],
             ...(source === undefined ? {} : { source }),

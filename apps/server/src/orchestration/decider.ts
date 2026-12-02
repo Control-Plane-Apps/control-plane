@@ -72,6 +72,7 @@ import {
   decideStatusDeadline,
   decideStatusSet,
   statusReplyEvents,
+  requireOpenStatusQuestion,
 } from "./statusDecider.ts";
 import {
   decideTaskCreate,
@@ -2020,6 +2021,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         threadId: command.threadId,
       });
       yield* rejectUnavailablePeerDelivery(command, thread);
+      yield* requireOpenStatusQuestion(readModel, command, thread);
       yield* requireReplyTo(readModel, command.threadId, command.message, command.type);
       if (thread.messages.some((message) => message.id === command.message.messageId)) {
         return yield* new OrchestrationCommandInvariantError({

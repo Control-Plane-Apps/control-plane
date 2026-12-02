@@ -6,7 +6,6 @@ import {
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   answeredLabel,
-  isAutoAcceptArmed,
   statusKindSince,
   PROJECT_STATUS_QUESTION_MAX,
   type ProjectStatus,
@@ -15,43 +14,32 @@ import {
   type StatusStall,
   type ThreadId,
 } from "@t3tools/contracts";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
 import { useNavigate } from "@tanstack/react-router";
 import { tasksForStatus } from "@t3tools/client-runtime/state/projects";
 import type { Task } from "@t3tools/contracts";
-import { ChevronRightIcon, ListTodoIcon, ReplyIcon } from "lucide-react";
+import { ChevronRightIcon, ListTodoIcon } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
 
 import { cn } from "../../lib/utils";
 import { useRightPanelStore } from "../../rightPanelStore";
 import { useServerConfigs, useThreadShellsForProjectRefs } from "../../state/entities";
-import { projectEnvironment } from "../../state/projects";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { Button } from "../ui/button";
 import { statusTextClasses } from "../ui/status-pill";
 import { ScrollArea } from "../ui/scroll-area";
-import { Switch } from "../ui/switch";
-import { toastManager } from "../ui/toast";
+import { StatusRowDetails, useStatusAutomation } from "./StatusRowDetails";
 import { YourMoveActions } from "./YourMoveActions";
+import { StatusRowReply } from "./StatusRowReply";
 import { DecisionAge } from "./DecisionAge";
 import {
   STATUS_GROUP_LABEL,
-  canToggleAutoAccept,
-  decisionKey,
-  describeDecisionDeadline,
   describeLiveAgent,
-  formatDeadlineShort,
   formatStatusAge,
   formatStatusAgeShort,
   isRecommendationPending,
   groupProjectStatuses,
   isStatusStale,
   recommendationButtonLabel,
-  showsFullRecommendation,
   headerReplyTarget,
   statusReplyPlacement,
   statusStallFor,
@@ -65,7 +53,9 @@ import { useTasks } from "../../state/tasks";
 const MINUTE_MS = 60_000;
 
 export interface ProjectStatusActions {
-  /** Puts a "Re: <title>" tag on the coordinator's composer, keeping its draft. */
+  /** Opens a question about the item, independent of its decision version. */
+  readonly onQuestion: (status: ProjectStatus) => void;
+  /** Other opens a reply to the decision version currently shown. */
   readonly onReply: (status: ProjectStatus) => void;
   /** The same tag, with a short question when the draft is empty. */
   readonly onAskForUpdate: (status: ProjectStatus) => void;
@@ -162,41 +152,7 @@ export function ProjectStatusPanelContent(
     props.onRequestRefresh === undefined ? null : <StatusRefreshButton refresh={refresh} />;
   const threadKey = scopedThreadKey(threadRef);
   const queuedMessages = useQueuedMessages(threadKey);
-  const automateStatus = useAtomCommand(projectEnvironment.automateStatus, {
-    reportFailure: false,
-  });
-  // Toggles in flight, by decision version, so a second click waits for the first.
-  const [automating, setAutomating] = useState<ReadonlySet<string>>(() => new Set());
-  const setAutoAccept = async (status: ProjectStatus, enabled: boolean) => {
-    const decision = status.decision;
-    if (decision === undefined) return;
-    const key = decisionKey(status, decision);
-    setAutomating((current) => new Set(current).add(key));
-    const result = await automateStatus({
-      environmentId: project.environmentId,
-      input: {
-        projectId: project.id,
-        statusId: status.id,
-        openedAt: decision.openedAt,
-        enabled,
-      },
-    });
-    setAutomating((current) => {
-      const next = new Set(current);
-      next.delete(key);
-      return next;
-    });
-    if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
-    const error = squashAtomCommandFailure(result);
-    toastManager.add({
-      type: "error",
-      title: `Could not change ${status.title}`,
-      description:
-        error instanceof Error
-          ? error.message
-          : "The decision changed since you saw it. Review it and try again.",
-    });
-  };
+  const automationFor = useStatusAutomation(project.environmentId, project.id);
   const openThread = (threadId: ThreadId) =>
     void navigate({
       to: "/$environmentId/$threadId",
@@ -261,11 +217,7 @@ export function ProjectStatusPanelContent(
                         queue: queuedMessages,
                         sentKeys: props.sentRecommendations,
                       })}
-                      automating={
-                        status.decision !== undefined &&
-                        automating.has(decisionKey(status, status.decision))
-                      }
-                      onSetAutoAccept={(enabled) => void setAutoAccept(status, enabled)}
+                      automation={automationFor(status)}
                       liveAgents={(status.agents ?? []).flatMap((threadId) => {
                         const live = describeLiveAgent(threadsById.get(threadId) ?? null, now);
                         return live === null ? [] : [{ threadId, ...live }];
@@ -294,8 +246,7 @@ function StatusRow(props: {
   readonly expanded: boolean;
   readonly onToggle: () => void;
   readonly sending: boolean;
-  readonly automating: boolean;
-  readonly onSetAutoAccept: (enabled: boolean) => void;
+  readonly automation: { pending: boolean; setEnabled: (enabled: boolean) => void };
   readonly liveAgents: ReadonlyArray<{
     readonly threadId: ThreadId;
     readonly label: string;
@@ -311,13 +262,12 @@ function StatusRow(props: {
   const stale =
     (group === "decide" || group === "in-progress") && isStatusStale(status.updatedAt, now);
   const decision = status.decision;
-  const deadline = decision === undefined ? null : describeDecisionDeadline(decision, now);
-  // Rows showing a question offer Reply beside it; every other row gets a
-  // compact one in its header, which names the workstream only.
+  // Other answers the decision. The header icon asks about the workstream.
   const placement = statusReplyPlacement(status, group);
   const asking = placement === "question" && decision !== undefined;
   const answered = placement === "answered" ? decision : undefined;
-  const headerReply = placement === "header";
+  const questionIcon = group === "decide" || group === "your-move";
+  const headerReply = placement === "header" || questionIcon;
   return (
     <li
       className={cn(
@@ -386,18 +336,19 @@ function StatusRow(props: {
           ) : null}
         </button>
         {headerReply ? (
-          <div className="mt-1 flex w-0 shrink-0 items-center gap-0.5 overflow-hidden group-hover/row:me-1 group-hover/row:w-auto group-focus-within/row:me-1 group-focus-within/row:w-auto [@media(hover:none)]:me-1 [@media(hover:none)]:w-auto">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              className="text-muted-foreground hover:text-foreground"
-              aria-label={`Reply to ${status.title}`}
-              title="Reply"
-              onClick={() => actions.onReply(headerReplyTarget(status))}
-            >
-              <ReplyIcon />
-            </Button>
+          <div
+            className={
+              placement === "header" ? undefined : "relative flex h-0 items-center self-center"
+            }
+          >
+            <StatusRowReply
+              title={status.title}
+              onReply={() =>
+                questionIcon
+                  ? actions.onQuestion(status)
+                  : actions.onReply(headerReplyTarget(status))
+              }
+            />
           </div>
         ) : null}
       </div>
@@ -435,81 +386,15 @@ function StatusRow(props: {
         </ul>
       ) : null}
       {expanded ? (
-        <div
+        <StatusRowDetails
           id={detailsId}
-          className={cn(
-            "flex flex-col gap-1.5 text-(length:--fs-secondary) leading-(--lh-secondary) text-(--text-2)",
-            asking ? "pt-2" : "px-2.5 pb-3",
-          )}
+          status={status}
+          now={now}
+          liveAgents={props.liveAgents}
+          onOpenThread={props.onOpenThread}
+          automation={props.automation}
+          className={asking ? "pt-2" : "px-2.5 pb-3"}
         >
-          {status.detail !== undefined ? <p>{status.detail}</p> : null}
-          {decision?.why !== undefined ? <p>Why: {decision.why}</p> : null}
-          {decision !== undefined && showsFullRecommendation(decision) ? (
-            <p>Recommended: {decision.recommendation}</p>
-          ) : null}
-          <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs">
-            {props.liveAgents.map((agent) => (
-              <span key={agent.threadId} className="inline-flex min-w-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  className={cn(
-                    "inline-flex min-w-0 cursor-pointer items-center gap-1.5 underline-offset-2 hover:underline focus-visible:underline focus-visible:outline-none",
-                    agent.tone === "working"
-                      ? "text-info-foreground"
-                      : agent.tone === "attention"
-                        ? "text-warning-foreground"
-                        : "text-muted-foreground",
-                  )}
-                  onClick={() => props.onOpenThread(agent.threadId)}
-                >
-                  <span
-                    aria-hidden
-                    className={cn(
-                      "size-1.5 shrink-0 rounded-full",
-                      agent.tone === "working"
-                        ? "bg-info"
-                        : agent.tone === "attention"
-                          ? "bg-warning"
-                          : "bg-muted-foreground/40",
-                    )}
-                  />
-                  <span className="truncate">{agent.label}</span>
-                </button>
-                <span aria-hidden>·</span>
-              </span>
-            ))}
-            <span>updated {formatStatusAge(status.updatedAt, now)}</span>
-            {deadline !== null ? (
-              <>
-                <span aria-hidden>·</span>
-                <span
-                  className={cn(
-                    deadline.tone === "overdue"
-                      ? "font-medium text-destructive-foreground"
-                      : deadline.tone === "pending"
-                        ? "text-warning-foreground"
-                        : undefined,
-                  )}
-                >
-                  {deadline.text}
-                </span>
-              </>
-            ) : null}
-          </p>
-          {decision?.deadline !== undefined && canToggleAutoAccept(decision, now) ? (
-            <label className="flex cursor-pointer items-center gap-2 text-xs">
-              <Switch
-                size="sm"
-                checked={isAutoAcceptArmed(decision)}
-                disabled={props.automating}
-                onCheckedChange={(checked) => props.onSetAutoAccept(checked)}
-              />
-              <span>
-                Go with the recommendation if I don't reply by{" "}
-                {formatDeadlineShort(decision.deadline, now)}
-              </span>
-            </label>
-          ) : null}
           {stale || stall !== null ? (
             <div>
               <Button
@@ -522,7 +407,7 @@ function StatusRow(props: {
               </Button>
             </div>
           ) : null}
-        </div>
+        </StatusRowDetails>
       ) : null}
       {asking ? (
         <div className="flex flex-col gap-2.5 pt-2.5">

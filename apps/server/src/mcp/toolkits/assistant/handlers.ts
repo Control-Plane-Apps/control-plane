@@ -9,6 +9,7 @@
  *
  * @module assistantHandlers
  */
+import { statusAgentTitles } from "../../../reach/statusAgentTitles.ts";
 import {
   agentManagerRole,
   ASSISTANT_ASK_ACTIVITY_KIND,
@@ -99,6 +100,7 @@ export function overviewProjectsOf(snapshot: OrchestrationShellSnapshot) {
       coordinatorThreadId: marker.coordinatorThreadId,
       coordinatorPhase: threadPhase(threadsById.get(marker.coordinatorThreadId)),
       statuses,
+      agentTitles: statusAgentTitles(project.id, statuses, threadsById),
       needsYou: statuses.flatMap((status) =>
         status.decision !== undefined && isStatusNeedingUser(status)
           ? [

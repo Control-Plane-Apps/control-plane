@@ -1,3 +1,4 @@
+import { assistantDecisionLabel } from "@t3tools/client-runtime/state/assistant-home";
 import { ActivityIndicator, View } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
@@ -9,11 +10,11 @@ import { AssistantMark } from "./AssistantMark";
 import type { AssistantEntry } from "./useAssistantEntry";
 
 export function AssistantHomeRow({ entry }: { readonly entry: AssistantEntry }) {
-  const count = entry.needsYouCount;
+  const count = entry.decisionCount;
   return (
     <RowPressable
       accessibilityHint="Opens the Assistant"
-      accessibilityLabel={count > 0 ? `Assistant, ${count} need you` : "Assistant"}
+      accessibilityLabel={assistantDecisionLabel(count, entry.incomplete)}
       accessibilityRole="button"
       accessibilityState={{ busy: entry.opening || entry.pending, disabled: entry.pending }}
       disabled={entry.pending}
@@ -30,7 +31,7 @@ export function AssistantHomeRow({ entry }: { readonly entry: AssistantEntry }) 
           Assistant
         </Text>
         {entry.opening ? <ActivityIndicator colorClassName="accent-icon-muted" /> : null}
-        <HomeCountBadge count={count} tone={entry.hasDecisions ? "decide" : "neutral"} />
+        <HomeCountBadge count={count} />
         <SymbolView
           name="chevron.right"
           size={16}

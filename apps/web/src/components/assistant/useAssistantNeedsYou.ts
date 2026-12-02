@@ -1,6 +1,6 @@
 import { useAtomValue, RegistryContext } from "@effect/atom-react";
 import {
-  compareAssistantDecisions,
+  selectAssistantDecisions,
   mergeAssistantStatusBoards,
 } from "@t3tools/client-runtime/state/assistant-home";
 import { peerSupportsStatusActions } from "@t3tools/client-runtime/state/statusActionSupport";
@@ -157,7 +157,6 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
     ],
   );
   const { items, moves } = useMemo(() => {
-    const items: AssistantNeedsYouEntry[] = [];
     const moves: Array<{
       board: AssistantStatusBoard;
       status: AssistantStatusBoard["statuses"][number];
@@ -165,22 +164,10 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
     for (const board of boards) {
       for (const status of visibleProjectStatuses(board.statuses)) {
         const kind = statusKindOf(status);
-        if (kind === "decide" && status.decision && status.decision.answeredAt === undefined) {
-          items.push({
-            environmentId: board.environmentId,
-            projectId: board.projectId,
-            projectTitle: board.projectTitle,
-            ...(board.mark == null ? {} : { mark: board.mark }),
-            machineLabel: board.machineLabel,
-            coordinatorThreadId: board.coordinatorThreadId,
-            stale: board.stale,
-            status: { ...status, decision: status.decision },
-          });
-        }
         if (kind === "your-move") moves.push({ board, status });
       }
     }
-    return { items: items.sort(compareAssistantDecisions), moves };
+    return { items: selectAssistantDecisions(boards), moves };
   }, [boards]);
   const refresh = useCallback(() => {
     if (homeId !== null)
@@ -195,7 +182,16 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
     machines:
       aggregate?.machines.map((machine) => {
         const supported = peerSupportsStatusActions(machine, home?.serverConfig?.environment);
-        return supported === undefined ? machine : { ...machine, statusActions: supported };
+        return {
+          ...machine,
+          ...(supported === undefined ? {} : { statusActions: supported }),
+          statusQuestions:
+            !failed &&
+            !homeUnavailable &&
+            machine.state === "online" &&
+            home?.serverConfig?.environment?.capabilities?.assistantStatusQuestions === true &&
+            machine.statusQuestions === true,
+        };
       }) ?? [],
     ...(remoteBoardsNotice ? { remoteBoardsNotice } : {}),
     refresh,

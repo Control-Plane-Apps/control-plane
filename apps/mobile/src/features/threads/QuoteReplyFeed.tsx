@@ -198,7 +198,11 @@ export function SentReplyLine(props: {
   quote: ParsedQuoteReply | null;
 }) {
   const actions = useContext(QuoteReplyFeedContext);
-  const title = useReplyTitle(props.status);
+  const resolvedTitle = useReplyTitle(props.status);
+  const title =
+    props.status?.statusId && props.status.revision === undefined
+      ? props.status.title
+      : resolvedTitle;
   const quote = props.quote;
   const jump =
     quote && actions?.resolveQuote(quote).canJump

@@ -92,6 +92,19 @@ describe("editing a pending message", () => {
       openedAt,
     });
   });
+  it("restores a pending clarification as Asking about without a version", async () => {
+    expect(
+      await editPendingThreadMessage({
+        ...message,
+        text: "Re: Launch [status:launch]\n\nWhich customers?",
+      }),
+    ).toBe(true);
+    expect(state.setStatusReplyTag).toHaveBeenCalledWith(expect.any(String), {
+      title: "Launch",
+      statusId: "launch",
+      asking: true,
+    });
+  });
   it("keeps an invalid legacy reply timestamp as editable text", async () => {
     const text = "Re: Launch [status:launch@9999999999999999]\n\nEarlier draft";
     expect(await editPendingThreadMessage({ ...message, text })).toBe(true);

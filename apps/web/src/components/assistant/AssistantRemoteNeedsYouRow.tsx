@@ -6,13 +6,11 @@ import {
 import { CheckIcon } from "lucide-react";
 import { useState } from "react";
 
-import { cn } from "~/lib/utils";
+import { AssistantStatusCard } from "./AssistantStatusCard";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
-import { DecisionAge } from "../status/DecisionAge";
 import { recommendationButtonLabel } from "../status/projectStatus.logic";
 import { Button } from "../ui/button";
-import { AssistantProjectTag } from "./AssistantProjectTag";
 import { useAssistantHomeEnvironment } from "./useAssistant";
 
 /** Replies stay on the Assistant connection; the browser need not know the other machine. */
@@ -21,11 +19,41 @@ export function AssistantRemoteNeedsYouRow({
   first,
   now,
   onReply,
+  onQuestion,
 }: {
+  onQuestion?: () => void;
   onReply: () => void;
   item: AssistantNeedsYouEntry;
   first: boolean;
   now: number;
+}) {
+  return (
+    <AssistantStatusCard
+      source={item}
+      status={item.status}
+      now={now}
+      direct={false}
+      ask={item.status.decision.question}
+      machine={remoteDecisionSource(item)}
+      first={first}
+      {...(onQuestion ? { onReply: onQuestion } : {})}
+      decision
+    >
+      <RemoteDecisionActions key={item.status.decision.openedAt} item={item} onReply={onReply} />
+    </AssistantStatusCard>
+  );
+}
+
+export function remoteDecisionSource(item: AssistantNeedsYouEntry) {
+  return item.machineLabel + (item.stale ? " · Last known question, machine unavailable" : "");
+}
+
+export function RemoteDecisionActions({
+  item,
+  onReply,
+}: {
+  item: AssistantNeedsYouEntry;
+  onReply: () => void;
 }) {
   const home = useAssistantHomeEnvironment();
   const reply = useAtomCommand(serverEnvironment.assistantNeedsYouReply, { reportFailure: false });
@@ -63,22 +91,7 @@ export function AssistantRemoteNeedsYouRow({
   };
 
   return (
-    <li
-      className={cn("px-3.5 py-3", !first && "border-t border-border")}
-      data-testid="assistant-needs-you-row"
-    >
-      <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-        <AssistantProjectTag
-          project={{ id: item.projectId, title: item.projectTitle, mark: item.mark }}
-        />
-        <span className="truncate font-medium text-foreground">{status.title}</span>
-        <DecisionAge openedAt={status.decision.openedAt} now={now} />
-      </div>
-      <p className="mt-1 text-xs text-muted-foreground">
-        {item.machineLabel}
-        {item.stale ? " · Last known question, machine unavailable" : ""}
-      </p>
-      <p className="mt-1.5 mb-2 text-sm leading-snug text-foreground">{status.decision.question}</p>
+    <>
       <div className="flex flex-wrap items-center gap-1.5">
         <Button size="sm" disabled={disabled} onClick={() => void send(answerLabel)}>
           {sent ? <CheckIcon aria-hidden /> : null}
@@ -93,6 +106,6 @@ export function AssistantRemoteNeedsYouRow({
           {error}
         </p>
       ) : null}
-    </li>
+    </>
   );
 }

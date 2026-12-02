@@ -317,11 +317,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   const selectedThreadKey = scopedThreadKey(props.environmentId, props.selectedThread.id);
   const composerEditorRef = useRef<ComposerEditorHandle>(null);
   const reply = useReplyContext(selectedThreadKey);
-  useEffect(() => {
-    if (!reply) return;
-    const timer = setTimeout(() => composerEditorRef.current?.focus(), 350);
-    return () => clearTimeout(timer);
-  }, [reply]);
   const draftMessageRef = useRef(props.draftMessage);
   draftMessageRef.current = props.draftMessage;
   const composerOverlayRef = useRef<View>(null);
@@ -1092,6 +1087,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   />
                 ) : null}
                 <ThreadComposer
+                  replyContext={reply}
                   replyBar={
                     reply ? (
                       <ComposerReplyBar

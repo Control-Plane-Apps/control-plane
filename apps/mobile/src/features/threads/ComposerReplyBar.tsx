@@ -62,18 +62,27 @@ export function ComposerReplyBar(props: {
   useHardwareKeyboardCommand(focused && empty ? "paletteDismiss" : NO_COMMANDS, clear);
   const title = useReplyTitle(reply.kind === "status" ? reply.tag : null);
   const label = composerReplyLabel(
-    title,
+    reply.kind === "status" && reply.tag.asking ? reply.tag.title : title,
     reply.kind === "status" ? "Coordinator" : reply.quote.displayLabel,
   );
-  return <ReplyBar label={label} onClear={clear} empty={empty} />;
+  return (
+    <ReplyBar
+      label={label}
+      asking={reply.kind === "status" && !!reply.tag.asking}
+      onClear={clear}
+      empty={empty}
+    />
+  );
 }
 
 export function ReplyBar({
   label,
   onClear,
   empty,
+  asking = false,
 }: {
   label: string;
+  asking?: boolean;
   onClear: () => void;
   empty: boolean;
 }) {
@@ -89,7 +98,8 @@ export function ReplyBar({
         type="monochrome"
       />
       <Text className="min-w-0 flex-1 text-[13px] text-foreground-muted" numberOfLines={1}>
-        Replying to <Text className="font-t3-medium text-foreground">{label}</Text>
+        {asking ? "Asking about" : "Replying to"}{" "}
+        <Text className="font-t3-medium text-foreground">{label}</Text>
       </Text>
       <Pressable
         testID="clear-composer-reply"

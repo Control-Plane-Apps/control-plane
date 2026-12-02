@@ -1,4 +1,4 @@
-import { statusReplyTagFor } from "./statusReplyStore";
+import { applyStatusReplyTag, statusQuestionTagFor, statusReplyTagFor } from "./statusReplyStore";
 import {
   PROJECT_STATUS_STALE_MS,
   parseStatusReply,
@@ -224,6 +224,7 @@ describe("decision deadlines", () => {
 
 type Shell = Parameters<typeof describeLiveAgent>[0];
 const shell = (overrides: Partial<NonNullable<Shell>> = {}): NonNullable<Shell> => ({
+  id: ThreadId.make("pdf-agent-id"),
   title: "PDF agent",
   archivedAt: null,
   settledAt: null,
@@ -248,6 +249,8 @@ const runningTurn = (startedAt: string) =>
 describe("describeLiveAgent", () => {
   it("reports only what the thread is really doing", () => {
     expect(describeLiveAgent(null, NOW)).toBeNull();
+    expect(describeLiveAgent(shell({ title: "  " }), NOW)).toBeNull();
+    expect(describeLiveAgent(shell({ title: "pdf-agent-id" }), NOW)).toBeNull();
     expect(describeLiveAgent(shell({ archivedAt: at(-HOUR) }), NOW)).toBeNull();
     expect(
       describeLiveAgent(
@@ -289,6 +292,14 @@ describe("replies", () => {
       statusId: "payouts",
       revision,
     });
+  });
+
+  it("keeps the recommendation available even if an icon question repeats its label", () => {
+    const prompt = applyStatusReplyTag(payouts.decision.answer, statusQuestionTagFor(payouts));
+    const sentKeys = sentRecommendationKeys([{ role: "user", text: prompt }], [payouts]);
+    expect(isRecommendationPending({ status: payouts, queue: [{ prompt }], sentKeys })).toBe(false);
+    const answer = recommendationReplyText(payouts, payouts.decision);
+    expect(isRecommendationQueued([{ prompt }, { prompt: answer }], payouts)).toBe(true);
   });
 
   it("recognizes a legacy versioned decline in the queue or conversation", () => {
@@ -366,7 +377,7 @@ describe("replies", () => {
 describe("statusReplyPlacement", () => {
   const openedAt = "2026-11-11T11:00:00.000Z";
   const question = { question: "Pilot?", recommendation: "Pilot with 5", openedAt };
-  it("gives every row exactly one Reply, in its header when no question shows", () => {
+  it("locates the existing answer controls or the workstream header", () => {
     for (const state of ["working", "queued", "done"] as const) {
       expect(statusReplyPlacement({ state })).toBe("header");
     }

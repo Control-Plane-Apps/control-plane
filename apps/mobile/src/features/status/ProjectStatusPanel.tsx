@@ -1,12 +1,6 @@
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { tasksForStatus } from "@t3tools/client-runtime/state/projects";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
 import {
   answeredLabel,
-  isAutoAcceptArmed,
   statusKindSince,
   type ProjectStatus,
   statusStallMinutesOf,
@@ -19,24 +13,18 @@ import { Alert, Pressable, ScrollView, View, type ScrollViewProps } from "react-
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { ControlPill } from "../../components/ControlPill";
-import { ThemedSwitch } from "../../components/ThemedSwitch";
+import { StatusReplyAction } from "./StatusReplyAction";
+import { StatusRowDetails } from "./StatusRowDetails";
 import { useMinuteNow } from "../../lib/useMinuteNow";
 import { cn } from "../../lib/cn";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useServerConfigs, useThreadShells } from "../../state/entities";
-import { projectEnvironment } from "../../state/projects";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { useThreadOutboxMessages } from "../../state/use-thread-outbox";
 import { ShimmeringWorkContent } from "../threads/thread-work-log";
-import { useMobileTasks } from "../tasks/useMobileTasks";
 import { RowSeparator, symbol, UndoBanner, useTaskPalette, useUndoNotice } from "../tasks/taskUi";
 import {
   ASK_FOR_UPDATE_PROMPT,
   STATUS_GROUP_LABEL,
-  canToggleAutoAccept,
-  describeDecisionDeadline,
-  describeLiveAgent,
-  formatDeadlineShort,
   formatElapsed,
   formatStatusAge,
   groupProjectStatuses,
@@ -45,7 +33,6 @@ import {
   recommendationButtonLabel,
   recommendationKey,
   statusDecisionButtonReplyText,
-  showsFullRecommendation,
   statusReplyPlacement,
   statusReplyTagFor,
   statusStallFor,
@@ -74,7 +61,13 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
   const statuses = project.assistant?.statuses ?? [];
   const coordinatorThreadId = project.assistant?.coordinatorThreadId ?? null;
   const threads = useThreadShells();
-  const threadsById = useMemo(() => new Map(threads.map((t) => [t.id, t])), [threads]);
+  const threadsById = useMemo(
+    () =>
+      new Map(
+        threads.filter((t) => t.environmentId === project.environmentId).map((t) => [t.id, t]),
+      ),
+    [threads, project.environmentId],
+  );
   const stallMinutes = statusStallMinutesOf(
     useServerConfigs().get(project.environmentId)?.settings?.statusStallMinutes,
   );
@@ -87,7 +80,6 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
     }
     return byId;
   }, [now, stallMinutes, statuses, threadsById]);
-  const { tasks } = useMobileTasks();
   const groups = useMemo(
     () => groupProjectStatuses(statuses, new Set(stalls.keys())),
     [stalls, statuses],
@@ -105,24 +97,7 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
   // One-tap answers sent from here, until the server marks the decision answered.
   const [sentKeys, setSentKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
-  const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
   const undo = useUndoNotice();
-  const automate = useAtomCommand(projectEnvironment.automateStatus, { reportFailure: false });
-
-  const mark = (key: string, on: boolean) =>
-    setBusy((current) => {
-      const next = new Set(current);
-      if (on) next.add(key);
-      else next.delete(key);
-      return next;
-    });
-
-  const reportFailure = (title: string, result: unknown, fallback: string) => {
-    if (isAtomCommandInterrupted(result as never)) return;
-    const error = squashAtomCommandFailure(result as never);
-    Alert.alert(title, error instanceof Error ? error.message : fallback);
-  };
-
   const inFlight = useRef(new Set<string>());
   const answerDecision = async (status: ProjectStatus, label: string) => {
     const decision = status.decision;
@@ -148,25 +123,6 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
       Alert.alert(`Could not answer ${status.title}`, "Try again in a moment.");
     } finally {
       inFlight.current.delete(key);
-    }
-  };
-
-  const setAutoAccept = async (status: ProjectStatus, enabled: boolean) => {
-    const decision = status.decision;
-    if (decision === undefined) return;
-    const key = `automate:${status.id}`;
-    mark(key, true);
-    const result = await automate({
-      environmentId: project.environmentId,
-      input: { projectId: project.id, statusId: status.id, openedAt: decision.openedAt, enabled },
-    });
-    mark(key, false);
-    if (result._tag !== "Success") {
-      reportFailure(
-        `Could not change ${status.title}`,
-        result,
-        "The decision changed since you saw it. Review it and try again.",
-      );
     }
   };
 
@@ -225,21 +181,12 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
                       stall={stalls.get(status.id) ?? null}
                       expanded={expanded.has(status.id)}
                       onToggle={() => toggle(status.id)}
-                      linkedTasks={tasksForStatus(tasks, project.id, status.id).map((t) => t.title)}
                       sending={isRecommendationPending({ status, queuedTexts, sentKeys })}
-                      automating={busy.has(`automate:${status.id}`)}
-                      liveAgents={(status.agents ?? []).flatMap((threadId) => {
-                        const live = describeLiveAgent(threadsById.get(threadId) ?? null);
-                        return live === null ? [] : [{ threadId, ...live }];
-                      })}
                       onAnswer={(label) => void answerDecision(status, label)}
-                      onReply={(withQuestion) =>
-                        props.onReply(statusReplyTagFor(status, withQuestion))
-                      }
+                      onReply={(intent) => props.onReply(statusReplyTagFor(status, intent))}
                       onAskForUpdate={() =>
-                        props.onReply(statusReplyTagFor(status, false), ASK_FOR_UPDATE_PROMPT)
+                        props.onReply(statusReplyTagFor(status, "header"), ASK_FOR_UPDATE_PROMPT)
                       }
-                      onSetAutoAccept={(enabled) => void setAutoAccept(status, enabled)}
                       onDone={undo.show}
                       onOpenThread={props.onOpenThread}
                     />
@@ -263,18 +210,10 @@ function StatusRow(props: {
   readonly stall: StatusStall | null;
   readonly expanded: boolean;
   readonly onToggle: () => void;
-  readonly linkedTasks: ReadonlyArray<string>;
   readonly sending: boolean;
-  readonly automating: boolean;
-  readonly liveAgents: ReadonlyArray<{
-    readonly threadId: ThreadId;
-    readonly label: string;
-    readonly tone: "working" | "attention" | "idle";
-  }>;
   readonly onAnswer: (label: string) => void;
-  readonly onReply: (withQuestion: boolean) => void;
+  readonly onReply: (intent: "ask" | "answer" | "header") => void;
   readonly onAskForUpdate: () => void;
-  readonly onSetAutoAccept: (enabled: boolean) => void;
   readonly onDone: (label: string, undo: () => void) => void;
   readonly onOpenThread: (threadId: ThreadId) => void;
 }) {
@@ -292,11 +231,7 @@ function StatusRow(props: {
       ? formatElapsed(statusKindSince(status), now)
       : null;
   const answered = placement === "answered" ? decision : undefined;
-  const headerReply = placement === "header";
-  const deadline = decision === undefined ? null : describeDecisionDeadline(decision, now);
-  const agentColor = (tone: "working" | "attention" | "idle") =>
-    tone === "working" ? palette.working : tone === "attention" ? palette.needsYou : palette.queued;
-
+  const headerReply = placement === "header" && group !== "your-move";
   return (
     <View>
       <View className="flex-row items-start">
@@ -349,7 +284,7 @@ function StatusRow(props: {
               {status.waitingOn ?? status.summary} · {formatElapsed(statusKindSince(status), now)}
             </Text>
           ) : null}
-          {expanded || (group === "needs-you" && !asking) || stall !== null ? (
+          {!expanded && ((group === "needs-you" && !asking) || stall !== null) ? (
             <Text className="pt-0.5 text-[14px] leading-[19px] text-foreground-tertiary">
               {status.summary}
             </Text>
@@ -362,27 +297,13 @@ function StatusRow(props: {
               {stall.reason}. The coordinator was asked to update it.
             </Text>
           ) : null}
-          {expanded &&
-            props.linkedTasks.map((title) => (
-              <View key={title} className="flex-row items-center gap-1.5 pt-1">
-                <SymbolView
-                  name={symbol("checklist")}
-                  size={11}
-                  tintColorClassName="accent-icon-muted"
-                  type="monochrome"
-                />
-                <Text className="text-[13px] text-foreground-muted" numberOfLines={1}>
-                  {title}
-                </Text>
-              </View>
-            ))}
         </Pressable>
         {expanded && headerReply ? (
           <View className="flex-row items-center pr-1 pt-0.5">
             <IconButton
               label={`Reply to ${status.title}`}
               icon="arrowshape.turn.up.left"
-              onPress={() => props.onReply(false)}
+              onPress={() => props.onReply("header")}
             />
           </View>
         ) : null}
@@ -390,74 +311,16 @@ function StatusRow(props: {
 
       {expanded ? (
         <View className="gap-2 px-4 pb-3 pt-1">
-          {status.detail !== undefined ? (
-            <Text className="text-[15px] text-foreground-muted">{status.detail}</Text>
-          ) : null}
-          {decision?.why !== undefined ? (
-            <Text className="text-[15px] text-foreground-muted">Why: {decision.why}</Text>
-          ) : null}
-          {decision !== undefined && showsFullRecommendation(decision) ? (
-            <Text className="text-[15px] text-foreground-muted">
-              Recommended: {decision.recommendation}
-            </Text>
-          ) : null}
-          {props.liveAgents.map((agent) => (
-            <Pressable
-              key={agent.threadId}
-              accessibilityRole="link"
-              accessibilityLabel={`Open ${agent.label}`}
-              onPress={() => props.onOpenThread(agent.threadId)}
-              className="min-h-8 flex-row items-center gap-1.5"
-            >
-              <View
-                style={{
-                  width: 6,
-                  height: 6,
-                  borderRadius: 3,
-                  backgroundColor: agentColor(agent.tone),
-                }}
-              />
-              <Text
-                className="text-[14px]"
-                style={{ color: agentColor(agent.tone) }}
-                numberOfLines={1}
-              >
-                {agent.label}
-              </Text>
-            </Pressable>
-          ))}
-          <Text
-            className={cn(
-              "text-[14px]",
-              stale ? "text-warning-foreground" : "text-foreground-muted",
-            )}
-          >
-            Updated {formatStatusAge(status.updatedAt, now)}
-            {deadline !== null ? (
-              <Text
-                style={{
-                  color: deadline.tone === "handled" ? undefined : palette.warningText,
-                }}
-              >
-                {"  · "}
-                {deadline.text}
-              </Text>
-            ) : null}
-          </Text>
-          {decision?.deadline !== undefined && canToggleAutoAccept(decision, now) ? (
-            <View className="min-h-11 flex-row items-center gap-3">
-              <Text className="flex-1 text-[15px] text-foreground">
-                Go with the recommendation if I don't reply by{" "}
-                {formatDeadlineShort(decision.deadline, now)}
-              </Text>
-              <ThemedSwitch
-                accessibilityLabel="Go with the recommendation at the deadline"
-                value={isAutoAcceptArmed(decision)}
-                disabled={props.automating}
-                onValueChange={props.onSetAutoAccept}
-              />
-            </View>
-          ) : null}
+          <StatusRowDetails
+            source={{
+              environmentId: props.project.environmentId,
+              projectId: props.project.id,
+              direct: true,
+            }}
+            status={status}
+            now={now}
+            onOpenThread={props.onOpenThread}
+          />
           {group !== "done" ? (
             <View className="flex-row">
               <PillButton label="Ask for update" tone="secondary" onPress={props.onAskForUpdate} />
@@ -471,13 +334,18 @@ function StatusRow(props: {
           <Text className="text-[15px] text-foreground-secondary">
             {status.action ?? status.summary}
           </Text>
-          <YourMoveActions
-            onDone={props.onDone}
-            coordinatorThreadId={props.project.assistant?.coordinatorThreadId}
-            environmentId={props.project.environmentId}
-            projectId={props.project.id}
-            status={status}
-          />
+          <View className="flex-row items-center gap-1">
+            <View className="min-w-0 flex-1">
+              <YourMoveActions
+                onDone={props.onDone}
+                coordinatorThreadId={props.project.assistant?.coordinatorThreadId}
+                environmentId={props.project.environmentId}
+                projectId={props.project.id}
+                status={status}
+              />
+            </View>
+            <StatusReplyAction onPress={() => props.onReply("ask")} />
+          </View>
         </View>
       ) : null}
       {asking ? (
@@ -485,22 +353,25 @@ function StatusRow(props: {
           <Text className="text-[15px] leading-[22px] text-foreground-secondary">
             {decision.question}
           </Text>
-          <View className="flex-row flex-wrap items-center gap-1.5">
-            <ControlPill
-              label={props.sending ? "Sending..." : answerLabel}
-              variant="primary"
-              className="max-w-full"
-              disabled={props.sending}
-              accessibilityLabel={`${answerLabel}, the recommended answer to ${status.title}`}
-              onPress={() => props.onAnswer(answerLabel)}
-            />
-            <ControlPill
-              label="Other"
-              variant="pill"
-              className="border-0"
-              accessibilityLabel={`Other, reply to ${status.title}`}
-              onPress={() => props.onReply(true)}
-            />
+          <View className="flex-row items-center gap-1">
+            <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-1.5">
+              <ControlPill
+                label={props.sending ? "Sending..." : answerLabel}
+                variant="primary"
+                className="max-w-full"
+                disabled={props.sending}
+                accessibilityLabel={`${answerLabel}, the recommended answer to ${status.title}`}
+                onPress={() => props.onAnswer(answerLabel)}
+              />
+              <ControlPill
+                label="Other"
+                variant="pill"
+                className="border-0"
+                accessibilityLabel={`Other, reply to ${status.title}`}
+                onPress={() => props.onReply("answer")}
+              />
+            </View>
+            <StatusReplyAction onPress={() => props.onReply("ask")} />
           </View>
         </View>
       ) : answered !== undefined ? (
@@ -515,7 +386,7 @@ function StatusRow(props: {
               label="Other"
               tone="secondary"
               accessibilityLabel={`Reply to ${status.title}`}
-              onPress={() => props.onReply(true)}
+              onPress={() => props.onReply("answer")}
             />
           </View>
         </View>

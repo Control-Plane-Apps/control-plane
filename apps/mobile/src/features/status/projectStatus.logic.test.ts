@@ -117,16 +117,63 @@ describe("one-tap answer", () => {
 describe("replies", () => {
   it("tags a question reply with its version and a header reply with the workstream only", () => {
     const row = status({ id: "pdf", title: "Report PDF export", state: "needs-you", decision });
-    expect(statusReplyTagFor(row, true)).toEqual({
+    expect(statusReplyTagFor(row, "answer")).toEqual({
       title: "Report PDF export",
       statusId: "pdf",
       openedAt: OPENED,
     });
-    expect(statusReplyTagFor(row, false)).toEqual({ title: "Report PDF export", statusId: "pdf" });
-    expect(applyStatusReplyTag("Keep them together.", statusReplyTagFor(row, false))).toBe(
+    expect(statusReplyTagFor(row, "header")).toEqual({
+      title: "Report PDF export",
+      statusId: "pdf",
+    });
+    expect(applyStatusReplyTag("Keep them together.", statusReplyTagFor(row, "header"))).toBe(
       "Re: Report PDF export [status:pdf]\n\nKeep them together.",
     );
     expect(applyStatusReplyTag("Plain.", null)).toBe("Plain.");
+  });
+
+  it("keeps two clarifications unversioned across changed wording and leaves the subsequent answer versioned", () => {
+    const row = status({ id: "pdf", title: "Report export", state: "needs-you", decision });
+    const updated = {
+      ...row,
+      decision: {
+        ...decision,
+        question: "Approve this layout?",
+        openedAt: "2026-11-13T17:30:00.000Z",
+      },
+    };
+    const first = statusReplyTagFor(row, "ask");
+    const second = statusReplyTagFor(updated, "ask");
+    expect(first).toEqual(second);
+    expect(first.asking).toBe(true);
+    expect(
+      parseStatusReply(
+        applyStatusReplyTag("After the wording changed?", {
+          ...first,
+          openedAt: updated.decision.openedAt,
+        }),
+      )?.revision,
+    ).toBeUndefined();
+    const queuedTexts = [
+      applyStatusReplyTag("Which file?", first),
+      applyStatusReplyTag("Hold", second),
+    ];
+    for (const text of queuedTexts) {
+      expect(parseStatusReply(text)?.statusId).toBe("pdf");
+      expect(parseStatusReply(text)?.revision).toBeUndefined();
+    }
+    expect(isRecommendationPending({ status: updated, queuedTexts, sentKeys: new Set() })).toBe(
+      false,
+    );
+    const answer = applyStatusReplyTag("Hold", statusReplyTagFor(updated, "answer"));
+    expect(parseStatusReply(answer)?.revision).toBe(Date.parse(updated.decision.openedAt));
+    expect(
+      isRecommendationPending({
+        status: updated,
+        queuedTexts: [...queuedTexts, answer],
+        sentKeys: new Set(),
+      }),
+    ).toBe(true);
   });
 
   it("places Reply beside a question, an answered question, or in the header", () => {

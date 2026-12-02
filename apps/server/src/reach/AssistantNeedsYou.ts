@@ -41,6 +41,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { StatusListResult } from "../mcp/toolkits/agents/tools.ts";
 import { Reach, type ReachMachine } from "./Reach.ts";
 import type { ReachCaller } from "./reachProtocol.ts";
+import { statusAgentTitles } from "./statusAgentTitles.ts";
 import { makeStatusUserAction } from "./statusUserAction.ts";
 import { makeStatusQuestionReply } from "./statusQuestionReply.ts";
 
@@ -216,6 +217,12 @@ export const make = Effect.gen(function* () {
           }
         }
       }
+      // An older owner supplies row ids only. Reuse any shell already read for agent placement or bridging.
+      const cached = overview.result?.projects.some((p) => p.agentTitles === undefined)
+        ? reach.cachedShell?.(machine.id)
+        : undefined;
+      const cachedProjects = new Map(cached?.projects.map((p) => [p.id as string, p]));
+      const cachedThreads = new Map(cached?.threads.map((t) => [t.id, t]));
       for (const project of overview.result?.projects ?? []) {
         let projectStale = overview.stale;
         let statuses: ReadonlyArray<ProjectStatus> =
@@ -273,8 +280,16 @@ export const make = Effect.gen(function* () {
             }
           }
         }
+        const cachedBoard = cachedProjects.get(project.projectId)?.assistant;
+        const agentTitles =
+          project.agentTitles ??
+          (cachedBoard?.coordinatorThreadId === project.coordinatorThreadId &&
+          cachedBoard.archivedAt == null
+            ? statusAgentTitles(project.projectId, statuses, cachedThreads)
+            : undefined);
         entries.push({
           source: {
+            ...(agentTitles === undefined ? {} : { agentTitles }),
             environmentId: EnvironmentId.make(machine.id),
             machineLabel: machine.label,
             projectId: ProjectId.make(project.projectId),
@@ -294,6 +309,7 @@ export const make = Effect.gen(function* () {
           environmentId: EnvironmentId.make(machine.id),
           label: machine.label,
           ...(statusActions === undefined ? {} : { statusActions }),
+          statusQuestions: reach.statusQuestionsFor?.(machine.id) === true,
           ...(snapshotSequence === undefined ? {} : { snapshotSequence }),
           state: overview.stale
             ? ("offline" as const)
@@ -363,6 +379,7 @@ export const make = Effect.gen(function* () {
         environmentId: self.environmentId,
         label: self.label,
         statusActions: true,
+        statusQuestions: true,
         snapshotSequence: current.snapshot.snapshotSequence,
         state: "online",
       },
@@ -381,6 +398,7 @@ export const make = Effect.gen(function* () {
         items.push({ ...source, status: { ...status, decision: status.decision } });
       }
     };
+    const threadsById = new Map(current.snapshot.threads.map((thread) => [thread.id, thread]));
     for (const project of current.snapshot.projects) {
       if (!isLiveProject(project) || !isProjectInAssistantReach(current.settings, project.id))
         continue;
@@ -390,6 +408,11 @@ export const make = Effect.gen(function* () {
           machineLabel: self.label,
           projectId: project.id,
           projectTitle: project.title,
+          agentTitles: statusAgentTitles(
+            project.id,
+            project.assistant!.statuses ?? [],
+            threadsById,
+          ),
           ...(project.mark ? { mark: project.mark } : {}),
           coordinatorThreadId: project.assistant!.coordinatorThreadId,
           stale: false,
@@ -442,6 +465,10 @@ export const make = Effect.gen(function* () {
         return yield* new AssistantNeedsYouError({
           detail: "This machine is no longer linked to the Assistant.",
         });
+      if (input.questionId !== undefined && reach.statusQuestionsFor?.(machine.id) !== true)
+        return yield* new AssistantNeedsYouError({
+          detail: `Update Control Plane on ${machine.label} to ask about this item.`,
+        });
       // The callee validates its own environment, live Project, coordinator, question and revision atomically with the append.
       return yield* reach
         .call(machine, "status.reply", input, current.caller, AssistantNeedsYouReplyResult, {
@@ -460,7 +487,7 @@ export const make = Effect.gen(function* () {
           Effect.mapError(
             (error) =>
               new AssistantNeedsYouError({
-                detail: `${error.detail} The answer was not confirmed; refresh before trying again.`,
+                detail: `${error.detail} The ${input.questionId === undefined ? "answer" : "question"} was not confirmed; refresh before trying again.`,
               }),
           ),
         );

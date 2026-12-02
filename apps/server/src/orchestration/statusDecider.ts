@@ -23,6 +23,7 @@ import {
   isAssistantChannel,
   type OrchestrationCommand,
   type OrchestrationReadModel,
+  type OrchestrationThread,
   type OrchestrationMessageSource,
   type ProjectAssistant,
   type ProjectStatus,
@@ -33,6 +34,8 @@ import {
   withStatusKind,
   statusKindOf,
   statusKindSince,
+  isStatusMessageId,
+  statusQuestionMessageId,
   statusStateForKind,
   parseStatusReply,
   isStatusRecommendationBody,
@@ -544,9 +547,46 @@ export const decideStatusAutomate = Effect.fn("decideStatusAutomate")(function* 
   });
 });
 
+/** Validate a new relay question in the same transaction as its append. Retries replay the command receipt. */
+export function requireOpenStatusQuestion(
+  readModel: OrchestrationReadModel,
+  command: Extract<OrchestrationCommand, { type: "thread.message.user.append" }>,
+  thread: OrchestrationThread,
+) {
+  const id = command.message.messageId;
+  if (!isStatusMessageId(id)) return Effect.void;
+  const questionId = id.match(/:question:([\da-f-]{36})$/i)?.[1];
+  if (questionId === undefined) return Effect.void;
+  const project = readModel.projects.find((p) => p.id === thread.projectId && p.deletedAt === null);
+  const board = project?.assistant;
+  const ref = parseStatusReply(command.message.text);
+  const row = board?.statuses?.find((entry) => entry.id === ref?.statusId);
+  if (
+    project &&
+    board &&
+    board.scope !== "global" &&
+    board.archivedAt == null &&
+    board.coordinatorThreadId === thread.id &&
+    thread.deletedAt === null &&
+    thread.archivedAt === null &&
+    row &&
+    isStatusNeedingUser(row) &&
+    ["decide", "your-move"].includes(statusKindOf(row)) &&
+    ref?.revision === undefined &&
+    id === statusQuestionMessageId(project.id, row.id, questionId)
+  )
+    return Effect.void;
+  return Effect.fail(
+    invariant(
+      command.type,
+      "This item is no longer open in that coordinator. Refresh before asking.",
+    ),
+  );
+}
+
 /**
- * The user's own message (local or forwarded by the verified Assistant) in a coordinator thread that starts
- * `Re: <title>` answers that workstream's open decision. Planned with the
+ * The user's own message (local or forwarded by the verified Assistant) in a coordinator thread carrying
+ * a versioned Status reply answers that version of the open decision. Planned with the
  * message itself, so no deadline can act between the reply and its record.
  */
 export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (

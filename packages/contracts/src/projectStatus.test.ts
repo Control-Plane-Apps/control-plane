@@ -39,13 +39,23 @@ describe("project status helpers", () => {
     const b = ThreadId.make("b");
     const lookup = (id: ThreadId) => (id === a ? "NC repair requests (Derek)" : null);
     const title = (agents: ThreadId[]) =>
-      statusReplyDisplayTitle("Review form", { agents }, lookup);
+      statusReplyDisplayTitle("Review form", { agents, state: "working" }, lookup);
     expect(composerReplyLabel(title([a]), "Coordinator")).toBe("NC repair requests (Derek)");
     expect(composerReplyLabel(title([a, b]), "Coordinator")).toBe("Review form (Coordinator)");
     expect(composerReplyLabel("Repair form (Derek)", "You")).toBe("Repair form (Derek) (You)");
     expect(composerReplyLabel("Room scan (week goal: ship)", "Coordinator")).toBe(
       "Room scan (week goal: ship) (Coordinator)",
     );
+    expect(
+      statusReplyDisplayTitle("Share sample report", { state: "needs-you", agents: [a] }, lookup),
+    ).toBe("Share sample report");
+    expect(
+      statusReplyDisplayTitle(
+        "Choose report layout",
+        { state: "needs-you", kind: "decide", agents: [a] },
+        lookup,
+      ),
+    ).toBe("Choose report layout");
     expect(title([b])).toBe("Review form");
     expect(title([])).toBe("Review form");
   });

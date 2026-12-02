@@ -297,17 +297,19 @@ export interface StatusReplyTag {
   readonly title: string;
   readonly statusId?: string;
   readonly openedAt?: string;
+  readonly asking?: true;
 }
 
-/** A Reply on a row with a question names that version; a header Reply names the workstream only. */
+/** Only an answer references a specific version of the decision. */
 export function statusReplyTagFor(
   status: Pick<ProjectStatus, "id" | "title" | "decision">,
-  withQuestion: boolean,
+  intent: "ask" | "answer" | "header",
 ): StatusReplyTag {
   return {
     title: status.title,
     statusId: status.id,
-    ...(withQuestion && status.decision !== undefined
+    ...(intent === "ask" ? { asking: true as const } : {}),
+    ...(intent === "answer" && status.decision !== undefined
       ? { openedAt: status.decision.openedAt }
       : {}),
   };
@@ -320,6 +322,6 @@ export function applyStatusReplyTag(text: string, tag: StatusReplyTag | null): s
     ? statusReplyText(tag.title, text)
     : statusReplyText(tag.title, text, {
         statusId: tag.statusId,
-        ...(tag.openedAt !== undefined ? { openedAt: tag.openedAt } : {}),
+        ...(!tag.asking && tag.openedAt !== undefined ? { openedAt: tag.openedAt } : {}),
       });
 }

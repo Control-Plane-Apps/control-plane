@@ -323,7 +323,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         });
       },
       onReplyStatus: (project: EnvironmentProject, status: ProjectStatus) => {
-        const threadId = prepareStatusReply(project, statusReplyTagFor(status, true));
+        const threadId = prepareStatusReply(project, statusReplyTagFor(status, "answer"));
         if (threadId !== null) openThread(project, threadId);
       },
       onOpenThread: openThread,

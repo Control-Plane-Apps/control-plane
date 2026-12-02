@@ -244,8 +244,10 @@ import {
 import {
   applyStatusReplyTag,
   restoreStatusReplyPrompts,
+  prepareRelayReply,
   statusReplyTagDrift,
   statusReplyTagFor,
+  statusQuestionTagFor,
   useStatusReplyStore,
   useStatusReplyTag,
 } from "./status/statusReplyStore";
@@ -4842,6 +4844,11 @@ export default function ChatView(props: ChatViewProps) {
     },
     [activeThreadKey],
   );
+  const startStatusQuestion = (status: ProjectStatus) => {
+    if (!activeThreadKey) return;
+    setComposerReply(activeThreadKey, { kind: "status", tag: statusQuestionTagFor(status) });
+    composerRef.current?.focusAtEnd();
+  };
   const askStatusUpdate = useCallback(
     (status: ProjectStatus) => startStatusReply(status, ASK_FOR_UPDATE_PROMPT),
     [startStatusReply],
@@ -4911,11 +4918,13 @@ export default function ChatView(props: ChatViewProps) {
   const replyLabel =
     statusReplyTag !== null
       ? composerReplyLabel(
-          statusReplyDisplayTitle(statusReplyTag.title, statusReplySource, (id) => {
-            if (!activeProject) return null;
-            const thread = readThreadShell(scopeThreadRef(activeProject.environmentId, id));
-            return thread?.projectId === activeProject.id ? thread.title : null;
-          }),
+          statusReplyTag.asking
+            ? statusReplyTag.title
+            : statusReplyDisplayTitle(statusReplyTag.title, statusReplySource, (id) => {
+                if (!activeProject) return null;
+                const thread = readThreadShell(scopeThreadRef(activeProject.environmentId, id));
+                return thread?.projectId === activeProject.id ? thread.title : null;
+              }),
           "Coordinator",
         )
       : quoteReplyDraft !== null
@@ -4928,6 +4937,7 @@ export default function ChatView(props: ChatViewProps) {
     replyLabel !== null ? (
       <ComposerReplyBar
         label={replyLabel}
+        asking={statusReplyTag?.asking === true}
         drift={
           statusReplyTag && !statusReplyTag.relay
             ? statusReplyTagDrift(statusReplyTag, projectStatuses)
@@ -7751,11 +7761,15 @@ export default function ChatView(props: ChatViewProps) {
         return;
       }
       if (!prompt.trim()) return;
+      const attempt = prepareRelayReply(relayTag, prompt.trim());
+      if (!attempt) return;
+      if (attempt.tag !== relayTag)
+        useStatusReplyStore.getState().setTag(activeThreadKey, attempt.tag);
       sendInFlightRef.current = true;
       try {
         const result = await sendRelayedReply({
           environmentId,
-          input: { ...relayTag.relay, text: prompt.trim() },
+          input: attempt.input,
         });
         if (result._tag === "Failure") {
           if (!isAtomCommandInterrupted(result)) {
@@ -7767,9 +7781,10 @@ export default function ChatView(props: ChatViewProps) {
           }
           return;
         }
-        if (useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey] === relayTag) {
-          clearComposerReply(activeThreadKey);
+        if (useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey] === attempt.tag) {
           const current = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+          if (!attempt.tag.asking || current?.prompt === prompt)
+            clearComposerReply(activeThreadKey);
           if (current?.prompt === prompt) {
             setComposerDraftPrompt(composerDraftTarget, "");
             if (currentRouteThreadKeyRef.current === routeThreadKey) {
@@ -10263,6 +10278,7 @@ export default function ChatView(props: ChatViewProps) {
         threadRef={activeThreadRef}
         project={activeProject}
         onReply={startStatusReply}
+        onQuestion={startStatusQuestion}
         onAskForUpdate={askStatusUpdate}
         onGoWithRecommendation={sendStatusAnswer}
         sentRecommendations={sentStatusRecommendations}

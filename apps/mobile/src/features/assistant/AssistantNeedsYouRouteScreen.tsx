@@ -32,7 +32,7 @@ export function AssistantNeedsYouRouteScreen({
         paddingBottom: Math.max(insets.bottom, 24),
       }}
     >
-      <AssistantBoardSections overview={overview} actions={actions} homeId={environmentId} />
+      <AssistantBoardSections overview={overview} actions={actions} showEmpty />
     </ScrollView>
   );
 }

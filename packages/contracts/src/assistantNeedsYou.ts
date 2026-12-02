@@ -17,6 +17,9 @@ import {
   statusKindSince,
 } from "./projectStatus.ts";
 
+/** Titles of referenced threads in this Project, when the board owner supplied them. */
+export const StatusAgentTitles = Schema.Record(Schema.String, Schema.String);
+
 /** An open question together with its server-owned routing identity. */
 export const AssistantNeedsYouEntry = Schema.Struct({
   environmentId: EnvironmentId,
@@ -25,6 +28,7 @@ export const AssistantNeedsYouEntry = Schema.Struct({
   projectTitle: Schema.String,
   mark: Schema.optional(Schema.String),
   coordinatorThreadId: ThreadId,
+  agentTitles: Schema.optional(StatusAgentTitles),
   status: Schema.Struct({ ...ProjectStatus.fields, decision: ProjectStatusDecision }),
   stale: Schema.Boolean,
 });
@@ -36,6 +40,7 @@ export const AssistantNeedsYouMachine = Schema.Struct({
   /** Source snapshot version, including empty boards, for comparing cached copies. */
   snapshotSequence: Schema.optional(NonNegativeInt),
   statusActions: Schema.optionalKey(Schema.Boolean),
+  statusQuestions: Schema.optionalKey(Schema.Boolean),
   state: Schema.Literals(["online", "offline", "error"]),
   detail: Schema.optional(Schema.String),
 });
@@ -48,6 +53,7 @@ export const AssistantStatusBoard = Schema.Struct({
   projectTitle: Schema.String,
   mark: Schema.optional(Schema.String),
   coordinatorThreadId: ThreadId,
+  agentTitles: Schema.optional(StatusAgentTitles),
   stale: Schema.Boolean,
   statuses: Schema.Array(ProjectStatus),
 });
@@ -112,9 +118,13 @@ export const AssistantNeedsYouReplyInput = Schema.Struct({
   projectId: ProjectId,
   coordinatorThreadId: ThreadId,
   statusId: ProjectStatusId,
-  openedAt: IsoDateTime,
+  /** Answers name the decision version. Questions have their own stable retry id instead. */
+  openedAt: Schema.optionalKey(IsoDateTime),
+  questionId: Schema.optionalKey(Schema.String.check(Schema.isUUID())),
   text: TrimmedNonEmptyString.check(Schema.isMaxLength(20_000)),
-});
+}).check(
+  Schema.makeFilter((input) => (input.openedAt === undefined) !== (input.questionId === undefined)),
+);
 export type AssistantNeedsYouReplyInput = typeof AssistantNeedsYouReplyInput.Type;
 
 export const AssistantNeedsYouReplyResult = Schema.Struct({ queued: Schema.Boolean });
