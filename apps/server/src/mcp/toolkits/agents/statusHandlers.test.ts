@@ -810,7 +810,11 @@ describe("StatusDeadlineReactor", () => {
         );
         yield* restarted.sweep;
         expect(yield* reminders).toHaveLength(1);
-        yield* tools.set(COORDINATOR, { id: "payouts", question: "Release to everyone?" });
+        yield* tools.set(COORDINATOR, {
+          id: "payouts",
+          question: "Release to everyone?",
+          answer: "Release",
+        });
         yield* reactor.sweep;
         expect(yield* reminders).toHaveLength(1);
         yield* TestClock.setTime(firstDue + threeDays);

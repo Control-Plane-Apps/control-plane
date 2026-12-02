@@ -406,6 +406,7 @@ describe("stalled rows and freshness", () => {
     const groups = groupProjectStatuses(
       [row("a", "working"), row("b", "working"), row("q", "queued"), row("d", "done")],
       new Set(["b", "q"]),
+      NOW_MS,
     );
     expect(groups.map((group) => [group.group, group.statuses.map((s) => s.id)])).toEqual([
       ["in-progress", ["b", "q", "a"]],
