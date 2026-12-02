@@ -22,6 +22,8 @@ const POINTER_HARNESSES = new Set(["Cursor", "Grok", "Antigravity"]);
  */
 export function buildRuntimeInstructions(runtime: {
   readonly harness: string;
+  /** Effective Claude artifact environment setting at launch. */
+  readonly claudeArtifactFlag?: string | undefined;
   readonly model?: string | undefined;
   readonly modelName?: string | undefined;
   readonly reasoningEffort?: string | undefined;
@@ -38,9 +40,13 @@ export function buildRuntimeInstructions(runtime: {
     modelName && modelName !== model ? `${modelName} (model slug: ${model})` : model;
   const modelInfo = model && model !== "auto" && model !== "default" ? `, as ${modelLabel}` : "";
   const effortInfo = effort ? ` with ${effort} reasoning effort` : "";
-  // Claude learns which tools are enabled from the running SDK session.
-  const artifactInstructions =
-    harness === "Claude Code" ? "" : `\n\n${NON_CLAUDE_DESIGN_INSTRUCTIONS}`;
+  const designInstructions =
+    harness !== "Claude Code"
+      ? NON_CLAUDE_DESIGN_INSTRUCTIONS
+      : /^(1|true|yes|on)$/i.test((runtime.claudeArtifactFlag ?? "1").trim())
+        ? CLAUDE_DESIGN_INSTRUCTIONS
+        : "";
+  const artifactInstructions = designInstructions ? `\n\n${designInstructions}` : "";
   const instructions = `<runtime_info>In case you're asked: you are running in Control Plane through the ${harness} harness${modelInfo}${effortInfo}. No need to mention this otherwise. You can embed images and videos in your response using Markdown with absolute file paths.</runtime_info>${artifactInstructions}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`;
   const project = runtime.threadId
     ? buildProjectInstructions(runtime.harness, runtime.threadId, runtime.projectForm)

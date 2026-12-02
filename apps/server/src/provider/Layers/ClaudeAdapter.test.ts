@@ -438,7 +438,8 @@ describe("ClaudeAdapterLive", () => {
   });
 
   it.effect("derives bypass permission mode from full-access runtime policy", () => {
-    const harness = makeHarness();
+    const configDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "claude-bypass-env-"));
+    const harness = makeHarness({ environment: { CLAUDE_CONFIG_DIR: configDir } });
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
       yield* adapter.startSession({
@@ -457,6 +458,9 @@ describe("ClaudeAdapterLive", () => {
       assert.equal(createInput?.options.permissionMode, "bypassPermissions");
       assert.equal(createInput?.options.allowDangerouslySkipPermissions, true);
     }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => NodeFS.rmSync(configDir, { recursive: true, force: true })),
+      ),
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
@@ -592,15 +596,33 @@ describe("ClaudeAdapterLive", () => {
   });
 
   for (const role of ["agent", "coordinator"]) {
-    for (const enabled of [false, true]) {
+    for (const [settingsFlag, launchFlag, enabled] of [
+      ["0", "1", false],
+      ["1", "0", true],
+      [undefined, "off", false],
+      [undefined, undefined, true],
+    ] as const) {
       it.effect(
-        `gates ${role} design instructions on the first Claude SDK tool inventory (${enabled})`,
+        `uses settings flag ${settingsFlag} over launch flag ${launchFlag} for ${role} design instructions`,
         () => {
-          const harness = makeHarness();
-          Object.assign(harness.query, {
-            initializationResult: async () => ({ claude_code_version: "2.1.333" }),
+          const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "claude-design-env-"));
+          const configDir = NodePath.join(home, ".claude");
+          NodeFS.mkdirSync(configDir);
+          if (settingsFlag !== undefined) {
+            NodeFS.writeFileSync(
+              NodePath.join(configDir, "settings.json"),
+              JSON.stringify({ env: { CLAUDE_CODE_ARTIFACT: settingsFlag } }),
+            );
+          }
+          const harness = makeHarness({
+            environment: {
+              ...(role === "agent"
+                ? { HOME: home, USERPROFILE: home }
+                : { CLAUDE_CONFIG_DIR: configDir }),
+              CLAUDE_CODE_ARTIFACT: launchFlag,
+            },
           });
-          const threadId = ThreadId.make(`claude-design-${role}-${enabled}`);
+          const threadId = ThreadId.make(`claude-design-${role}`);
           const roleText = `<control_plane_project role="${role}">Test project</control_plane_project>`;
           return Effect.gen(function* () {
             setAssistantRuntime(threadId, { roleKey: role, inline: roleText, pointer: roleText });
@@ -612,57 +634,25 @@ describe("ClaudeAdapterLive", () => {
                 ? { resumeCursor: { resume: CLAUDE_ORIGINAL_SESSION_ID } }
                 : {}),
             });
-            yield* adapter.sendTurn({ threadId, input: "Read my design", attachments: [] });
             const query = harness.getLastCreateQueryInput()!;
-            const systemPrompt = query.options.systemPrompt;
-            assert(typeof systemPrompt === "object" && "append" in systemPrompt);
-            assert.include(systemPrompt.append!, roleText);
-            assert.notInclude(systemPrompt.append!, CLAUDE_DESIGN_INSTRUCTIONS);
-            const prompts = query.prompt[Symbol.asyncIterator]();
-            const probe = (yield* Effect.promise(() => prompts.next())).value as SDKUserMessage;
-            assert.strictEqual(probe.shouldQuery, false);
-            assert.strictEqual(probe.isSynthetic, true);
-            harness.query.emit({
-              type: "system",
-              subtype: "init",
-              tools: enabled ? ["Artifact"] : [],
-            } as unknown as SDKMessage);
-            harness.query.emit({
-              type: "result",
-              subtype: "success",
-              user_message_uuid: probe.uuid,
-              num_turns: 0,
-            } as unknown as SDKMessage);
-            const real = (yield* Effect.promise(() => prompts.next())).value as SDKUserMessage;
-            assert.isUndefined(real.shouldQuery);
-            const hook = query.options.hooks!.UserPromptSubmit![0]!.hooks[0]!;
-            const submit = () =>
-              hook(
-                {
-                  hook_event_name: "UserPromptSubmit",
-                  session_id: "s",
-                  transcript_path: "",
-                  cwd: "",
-                  prompt: "Read my design",
-                },
-                undefined,
-                { signal: new AbortController().signal },
-              );
-            assert.deepEqual(
-              yield* Effect.promise(submit),
-              enabled
-                ? {
-                    hookSpecificOutput: {
-                      hookEventName: "UserPromptSubmit",
-                      additionalContext: CLAUDE_DESIGN_INSTRUCTIONS,
-                    },
-                  }
-                : {},
-            );
-            assert.deepEqual(yield* Effect.promise(submit), {});
-            assert.equal((yield* adapter.listSessions())[0]?.status, "running");
+            const prompt = query.options.systemPrompt;
+            assert(typeof prompt === "object" && "append" in prompt);
+            assert.include(prompt.append!, roleText);
+            assert.equal(prompt.append!.includes(CLAUDE_DESIGN_INSTRUCTIONS), enabled);
+            assert.equal(query.options.env?.CLAUDE_CODE_ARTIFACT, launchFlag ?? "1");
+            assert.isUndefined(query.options.hooks?.UserPromptSubmit);
+            yield* adapter.sendTurn({ threadId, input: "Read my design", attachments: [] });
+            const first = yield* Effect.promise(() => readFirstPromptMessage(query));
+            assert.isUndefined(first?.isSynthetic);
+            assert.isUndefined(first?.shouldQuery);
+            assert.deepEqual(first?.message.content, [{ type: "text", text: "Read my design" }]);
           }).pipe(
-            Effect.ensuring(Effect.sync(() => clearAssistantRuntime(threadId))),
+            Effect.ensuring(
+              Effect.sync(() => {
+                clearAssistantRuntime(threadId);
+                NodeFS.rmSync(home, { recursive: true, force: true });
+              }),
+            ),
             Effect.provideService(Random.Random, makeDeterministicRandomService()),
             Effect.provide(harness.layer),
           );

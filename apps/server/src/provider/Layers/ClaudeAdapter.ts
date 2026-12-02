@@ -8,7 +8,6 @@
  * @module ClaudeAdapterLive
  */
 
-import * as NodeCrypto from "node:crypto";
 import * as NodeUtil from "node:util";
 import {
   type CanUseTool,
@@ -26,6 +25,7 @@ import {
   type SDKUserMessage,
   type ModelUsage,
 } from "@anthropic-ai/claude-agent-sdk";
+import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import { parseCliArgs } from "@t3tools/shared/cliArgs";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
 import {
@@ -35,7 +35,6 @@ import {
   isArtifactRead,
   isArtifactTool,
 } from "./claudeArtifactTools.ts";
-import { createClaudeArtifactInstructions } from "./claudeArtifactInstructions.ts";
 import { type ClaudeScopedLimitNames, claudeRateLimitEventToUpdate } from "./claudeUsageLimits.ts";
 import {
   ApprovalRequestId,
@@ -101,7 +100,7 @@ import * as McpProviderSession from "../../mcp/McpProviderSession.ts";
 import { resolveClaudeSdkExecutablePath } from "../Drivers/ClaudeExecutable.ts";
 import { claudeSignedOutMessage, makeClaudeEnvironment } from "../Drivers/ClaudeHome.ts";
 import { planClaudeSkillDispatch } from "../Drivers/ClaudeSkillDispatch.ts";
-import { discoverClaudeSkills } from "../Drivers/ClaudeSkills.ts";
+import { discoverClaudeSkills, resolveClaudeConfigDirPath } from "../Drivers/ClaudeSkills.ts";
 import { buildRuntimeInstructions } from "../RuntimeInstructions.ts";
 import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
@@ -128,6 +127,9 @@ import { spawnAndCollect } from "../providerSnapshot.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 const decodeUnknownJsonStringExit = Schema.decodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
+const decodeArtifactEnvironment = Schema.decodeUnknownEffect(
+  fromLenientJson(Schema.Struct({ env: Schema.Struct({ CLAUDE_CODE_ARTIFACT: Schema.String }) })),
+);
 const encodeHistoryArgs = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeHistoryFork = Schema.decodeSync(
   Schema.fromJsonString(Schema.Struct({ sessionId: Schema.String })),
@@ -420,7 +422,6 @@ interface ClaudeSessionContext {
   startInput: Parameters<ClaudeAdapterShape["startSession"]>[0];
   readonly turnStartMessageIds: Array<string | null>;
   readonly promptQueue: Queue.Queue<PromptQueueItem>;
-  readonly designInstructions: ReturnType<typeof createClaudeArtifactInstructions>;
   readonly query: ClaudeQueryRuntime;
   streamFiber: Fiber.Fiber<void, Error> | undefined;
   readonly startedAt: string;
@@ -467,7 +468,6 @@ interface ClaudeSessionContext {
 }
 
 interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
-  readonly initializationResult?: () => Promise<unknown>;
   readonly setModel: (model?: string) => Promise<void>;
   readonly setPermissionMode: (mode: PermissionMode) => Promise<void>;
   readonly setMaxThinkingTokens: (maxThinkingTokens: number | null) => Promise<void>;
@@ -4193,7 +4193,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     context: ClaudeSessionContext,
     message: SDKMessage,
   ) {
-    if (context.designInstructions.consume(message)) return;
     yield* logNativeSdkMessage(context, message);
     yield* ensureThreadId(context, message);
 
@@ -4312,7 +4311,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     options?: { readonly emitExitEvent?: boolean },
   ) {
     if (context.stopped) return;
-    context.designInstructions.stop();
 
     // Schedule process termination before any cleanup that can wait on the
     // provider. The SDK closes stdin, then escalates from SIGTERM to SIGKILL.
@@ -4980,7 +4978,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(input.cwd ? [input.cwd] : []),
         serverConfig.attachmentsDir,
       ];
-      const designInstructions = createClaudeArtifactInstructions(NodeCrypto.randomUUID());
+      const artifactLaunchValue = claudeEnvironment.CLAUDE_CODE_ARTIFACT ?? "1";
+      const configDir = yield* resolveClaudeConfigDirPath(
+        claudeSettings,
+        claudeEnvironment,
+        input.cwd,
+      ).pipe(Effect.provideService(Path.Path, path));
+      const artifactFlag = yield* fileSystem
+        .readFileString(path.join(configDir, "settings.json"))
+        .pipe(
+          Effect.flatMap(decodeArtifactEnvironment),
+          Effect.map((settings) => settings.env.CLAUDE_CODE_ARTIFACT),
+          Effect.orElseSucceed(() => artifactLaunchValue),
+        );
       const queryOptions: ClaudeQueryOptions = {
         ...(input.cwd ? { cwd: input.cwd } : {}),
         ...(apiModelId ? { model: apiModelId } : {}),
@@ -4989,7 +4999,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           type: "preset",
           preset: "claude_code",
           // Model and effort can change after this session-level prompt is set.
-          append: buildRuntimeInstructions({ harness: "Claude Code", threadId: input.threadId }),
+          append: buildRuntimeInstructions({
+            harness: "Claude Code",
+            threadId: input.threadId,
+            claudeArtifactFlag: artifactFlag,
+          }),
         },
         settingSources: [...CLAUDE_SETTING_SOURCES],
         // `ultracode` is a Claude Code setting, not an API effort level. It is
@@ -5016,17 +5030,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(newSessionId ? { sessionId: newSessionId } : {}),
         includePartialMessages: true,
         canUseTool,
-        hooks: {
-          ...(input.runtimeMode !== "full-access" ? scratchpadReads.hooks : {}),
-          UserPromptSubmit: [{ hooks: [designInstructions.onPrompt] }],
-        },
+        ...(input.runtimeMode !== "full-access" ? { hooks: scratchpadReads.hooks } : {}),
         onUserDialog,
         supportedDialogKinds: ["resume_return"],
         // Claude Code applies settings.json env after receiving this launch environment.
         env: McpProviderSession.withAgentDeviceEnvironment(
           {
             ...claudeEnvironment,
-            CLAUDE_CODE_ARTIFACT: claudeEnvironment.CLAUDE_CODE_ARTIFACT ?? "1",
+            CLAUDE_CODE_ARTIFACT: artifactLaunchValue,
           },
           mcpSession,
         ),
@@ -5072,11 +5083,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         "claude.query.path_to_executable": claudeBinaryPath,
       });
 
-      let queryRuntime: ClaudeQueryRuntime;
-      queryRuntime = yield* Effect.try({
+      const queryRuntime = yield* Effect.try({
         try: () =>
           createQuery({
-            prompt: designInstructions.prepare(prompt, () => queryRuntime.initializationResult?.()),
+            prompt,
             options: queryOptions,
           }),
         catch: (cause) =>
@@ -5117,7 +5127,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           ? [...resumeState.turnStartMessageIds]
           : Array.from({ length: resumeState?.turnCount ?? 0 }, () => null),
         promptQueue,
-        designInstructions,
         query: queryRuntime,
         streamFiber: undefined,
         startedAt,

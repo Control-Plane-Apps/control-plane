@@ -63,14 +63,10 @@ turn with either flag value, listing the same 18 built-in tools each time.
 
 The [permission table](./claude-artifact-permissions.md) lists the actions, approval modes and scratchpad behavior.
 
-The design instructions are built into Control Plane. Claude Code 2.1.333 advertises its
-tools after its first prompt-submit hook. Before the first user prompt, Control Plane uses a
-synthetic SDK message with `shouldQuery: false` to obtain the running CLI's tool inventory.
-The CLI makes no model request for this message. Older or unrecognized versions skip the
-probe. The prompt hook adds the instructions only after the CLI advertises `Artifact`.
-A resumed session with the tool disabled receives no new instructions. Claude can replay
-guidance already recorded in earlier turns, so the wording also conditions its use on
-current availability. After compaction, the next prompt can receive the guidance again.
+Claude receives the design guidance in its normal system instructions at session startup.
+An explicit off in the user settings, provider instance or server environment suppresses
+the paragraph. The wording begins “When Artifact is available” because account policy and
+CLI support can also affect the tool inventory.
 
 Claude agents and coordinators can use the signed-in account to read a private design. Given
 a name, list designs to find its URL. List the artifact with `scope: "files"`, then read the
@@ -84,8 +80,13 @@ also works when a Codex model supplies its own collaboration-mode instructions. 
 and Antigravity receive the handoff in ACP prompt content, Muse in its turn request, and
 OpenCode in the prompt's system field.
 
-The built-in guidance is 133 tokens for Claude and 39 for other providers, measured with
-`o200k_base` before provider framing. The Claude guidance replaced a 44-token instruction.
+Design guidance per session, measured with `o200k_base` before provider framing:
+
+| Session                    | Tokens | Change from reviewed 44-token Claude paragraph |
+| -------------------------- | -----: | ---------------------------------------------: |
+| Claude, default or enabled |    133 |                                            +89 |
+| Claude, explicitly off     |      0 |                                            −44 |
+| Other provider             |     39 |                                            +39 |
 
 A Project coordinator can start a
 one-off agent with `cp_agent_create` and request an available Claude Code model by slug

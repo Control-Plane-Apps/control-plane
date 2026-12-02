@@ -17,9 +17,19 @@ describe("buildRuntimeInstructions", () => {
     expect(instructions).toContain("call list_thread_pull_requests and link any PR");
   });
 
-  it("reserves direct design guidance for a Claude session with a confirmed Artifact tool", () => {
+  it("uses the effective Claude artifact flag for conditional design guidance", () => {
     const claude = buildRuntimeInstructions({ harness: "Claude Code" });
-    expect(claude).not.toContain(CLAUDE_DESIGN_INSTRUCTIONS);
+    expect(claude).toContain(CLAUDE_DESIGN_INSTRUCTIONS);
+    for (const claudeArtifactFlag of ["1", " true ", "yes", "ON"]) {
+      expect(buildRuntimeInstructions({ harness: "Claude Code", claudeArtifactFlag })).toContain(
+        CLAUDE_DESIGN_INSTRUCTIONS,
+      );
+    }
+    for (const claudeArtifactFlag of ["0", "false", "off", "no", "", "unknown", "y", "t"]) {
+      expect(
+        buildRuntimeInstructions({ harness: "Claude Code", claudeArtifactFlag }),
+      ).not.toContain(CLAUDE_DESIGN_INSTRUCTIONS);
+    }
     expect(claude).not.toContain(NON_CLAUDE_DESIGN_INSTRUCTIONS);
     for (const harness of ["Codex", "Grok", "Muse", "OpenCode", "Cursor", "Antigravity"]) {
       const instructions = buildRuntimeInstructions({ harness });
