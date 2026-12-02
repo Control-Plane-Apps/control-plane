@@ -200,6 +200,7 @@ export const TaskDeliverInput = Schema.Struct({
 
 /** One Project the callee's coordinators run, as the Assistant's overview lists it. */
 export const OverviewProject = Schema.Struct({
+  mark: Schema.optional(Schema.String),
   projectId: Schema.String,
   title: Schema.String,
   coordinatorThreadId: Schema.String,

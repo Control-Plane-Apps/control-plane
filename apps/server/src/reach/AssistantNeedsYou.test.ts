@@ -72,7 +72,7 @@ const peer = {
           title: "Remote Acme",
           coordinatorThreadId: "remote-coord",
           coordinatorPhase: "idle",
-          ...(!oldPeer ? { statuses: returned } : {}),
+          ...(!oldPeer ? { statuses: returned, mark: "trio" } : {}),
           needsYou: returned
             .filter((status) => status.decision)
             .map((status) => ({
@@ -229,6 +229,8 @@ describe("AssistantNeedsYou", () => {
         const result = yield* service.read;
         expect(result.items.map((item) => item.environmentId)).toEqual([SELF, peer.id]);
         expect(result.items.map((item) => item.projectId)).toEqual([ACME, ACME]);
+        expect(result.items.find((item) => item.environmentId === peer.id)?.mark).toBe("trio");
+        expect(result.boards?.find((board) => board.environmentId === peer.id)?.mark).toBe("trio");
       }),
     ),
   );

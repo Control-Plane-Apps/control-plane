@@ -94,6 +94,7 @@ export function overviewProjectsOf(snapshot: OrchestrationShellSnapshot) {
     const statuses = sortProjectStatuses(marker.statuses ?? []).filter(isStatusBoardVisible);
     return {
       projectId: project.id as string,
+      ...(project.mark ? { mark: project.mark } : {}),
       title: project.title,
       coordinatorThreadId: marker.coordinatorThreadId,
       coordinatorPhase: threadPhase(threadsById.get(marker.coordinatorThreadId)),
