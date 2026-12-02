@@ -8,7 +8,7 @@
  * @module ClaudeAdapterLive
  */
 
-import { randomUUID } from "node:crypto";
+import * as NodeCrypto from "node:crypto";
 import * as NodeUtil from "node:util";
 import {
   type CanUseTool,
@@ -4980,7 +4980,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(input.cwd ? [input.cwd] : []),
         serverConfig.attachmentsDir,
       ];
-      const designInstructions = createClaudeArtifactInstructions(randomUUID());
+      const designInstructions = createClaudeArtifactInstructions(NodeCrypto.randomUUID());
       const queryOptions: ClaudeQueryOptions = {
         ...(input.cwd ? { cwd: input.cwd } : {}),
         ...(apiModelId ? { model: apiModelId } : {}),
