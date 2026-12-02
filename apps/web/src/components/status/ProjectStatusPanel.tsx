@@ -49,7 +49,6 @@ import {
   formatStatusAgeShort,
   isRecommendationPending,
   groupProjectStatuses,
-  statusesOutsideTasks,
   isStatusStale,
   recommendationButtonLabel,
   showsFullRecommendation,
@@ -151,12 +150,8 @@ export function ProjectStatusPanelContent(
   }, [now, project.assistant?.statuses, props.stallMinutes, threadsById]);
   const { tasks } = useTasks();
   const groups = useMemo(
-    () =>
-      groupProjectStatuses(
-        statusesOutsideTasks(project.assistant?.statuses ?? [], tasks),
-        new Set(stalls.keys()),
-      ),
-    [project.assistant?.statuses, stalls, tasks],
+    () => groupProjectStatuses(project.assistant?.statuses ?? [], new Set(stalls.keys())),
+    [project.assistant?.statuses, stalls],
   );
   const refresh = useStatusRefresh({
     environmentId: project.environmentId,

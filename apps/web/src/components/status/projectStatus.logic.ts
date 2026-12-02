@@ -13,7 +13,6 @@ import {
   type StatusStall,
   type OrchestrationThreadShell,
   type ProjectStatus,
-  type Task,
   type ProjectStatusDecision,
 } from "@t3tools/contracts";
 
@@ -49,14 +48,6 @@ export function statusGroupOf(
 ): StatusGroup {
   const kind = statusKindOf(status);
   return kind === "decide" && status.decision?.answeredAt !== undefined ? "in-progress" : kind;
-}
-
-/** A successful Add to Tasks leaves only the task visible while its board confirmation travels. */
-export function statusesOutsideTasks(rows: readonly ProjectStatus[], tasks: readonly Task[]) {
-  const taskIds = new Set(tasks.map((task) => task.id));
-  return rows.filter(
-    (row) => !(statusKindOf(row) === "your-move" && row.taskId && taskIds.has(row.taskId)),
-  );
 }
 
 /**

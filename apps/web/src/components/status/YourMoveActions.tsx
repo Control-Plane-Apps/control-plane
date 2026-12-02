@@ -1,10 +1,17 @@
 import {
   statusKindSince,
+  supportsAssistantStatusActions,
+  type TaskId,
   type EnvironmentId,
   type ProjectId,
   type ProjectStatus,
   type ThreadId,
 } from "@t3tools/contracts";
+import {
+  squashAtomCommandFailure,
+  isAtomCommandInterrupted,
+} from "@t3tools/client-runtime/state/runtime";
+import { statusActionFailureMessage } from "@t3tools/client-runtime/state/statusActionSupport";
 import { useRef, useState } from "react";
 
 import { useEnvironment } from "~/state/environments";
@@ -22,31 +29,58 @@ export function YourMoveActions(props: {
   coordinatorThreadId: ThreadId;
   status: ProjectStatus;
   stale?: boolean;
+  machineLabel?: string;
+  peerSupportsActions?: boolean | undefined;
   onChanged?: () => void;
 }) {
   const { environmentId, projectId, coordinatorThreadId, status } = props;
   const direct = useEnvironment(environmentId);
   const home = useAssistantHomeEnvironment();
-  const target =
-    direct?.connection.phase === "connected"
-      ? environmentId
-      : home?.connection.phase === "connected"
-        ? home.environmentId
-        : null;
+  const directlyConnected = direct?.connection.phase === "connected";
+  const route = directlyConnected ? direct : home;
+  const target = directlyConnected ? environmentId : home?.environmentId;
+  const ownerLabel =
+    props.machineLabel ?? direct?.serverConfig?.environment.label ?? direct?.label ?? environmentId;
+  const routeLabel = directlyConnected
+    ? ownerLabel
+    : (home?.serverConfig?.environment.label ?? home?.label ?? ownerLabel);
+  const descriptor = route?.serverConfig?.environment;
+  const unavailable =
+    route?.connection.phase !== "connected"
+      ? `${routeLabel} isn't reachable`
+      : props.stale
+        ? `${ownerLabel} isn't reachable`
+        : descriptor && !supportsAssistantStatusActions(descriptor)
+          ? `Update Control Plane on ${routeLabel} to use this`
+          : !directlyConnected && props.peerSupportsActions === false
+            ? `Update Control Plane on ${ownerLabel} to use this`
+            : null;
   const { tasks, environmentId: tasksEnvironmentId } = useTasks();
   const today = useTaskToday();
   const taskConnection = useTaskEnvironmentStatus();
+  const taskStore = useEnvironment(tasksEnvironmentId);
+  const taskStoreLabel =
+    taskStore?.serverConfig?.environment.label ??
+    taskStore?.label ??
+    tasksEnvironmentId ??
+    "your Tasks machine";
   const taskActions = useTaskActions(tasksEnvironmentId);
-  const execute = useAtomCommand(serverEnvironment.assistantStatusAction, "Status action failed");
+  const execute = useAtomCommand(serverEnvironment.assistantStatusAction, {
+    reportFailure: false,
+    reportDefect: false,
+  });
   const lock = useRef(false);
   const [busy, setBusy] = useState(false);
-  const disabled = busy || props.stale || target === null;
+  const disabled = busy || unavailable !== null || target == null;
   const run = async (addTask: boolean) => {
-    if (disabled || lock.current || target === null) return;
+    if (disabled || lock.current || target == null) return;
     lock.current = true;
     setBusy(true);
-    const send = (action: "done" | "undo-done" | "prepare-task" | "task-added") =>
-      execute({
+    const send = async (
+      action: "done" | "undo-done" | "prepare-task" | "task-added",
+      taskId?: TaskId,
+    ) => {
+      const result = await execute({
         environmentId: target,
         input: {
           environmentId,
@@ -55,12 +89,29 @@ export function YourMoveActions(props: {
           statusId: status.id,
           version: statusKindSince(status),
           action,
+          ...(taskId ? { taskId } : {}),
         },
       });
+      if (
+        action !== "task-added" &&
+        result._tag !== "Success" &&
+        !isAtomCommandInterrupted(result)
+      ) {
+        toastManager.add({
+          type: "error",
+          title: statusActionFailureMessage(
+            squashAtomCommandFailure(result),
+            ownerLabel,
+            routeLabel,
+          ),
+        });
+      }
+      return result;
+    };
     try {
       if (addTask) {
         const reservation = await send("prepare-task");
-        if (reservation._tag !== "Success") return;
+        if (reservation._tag !== "Success" || reservation.value.alreadyAdded === true) return;
         if (!reservation.value.taskId) {
           toastManager.add({
             type: "error",
@@ -72,34 +123,49 @@ export function YourMoveActions(props: {
         const taskId = reservation.value.taskId;
         if (!tasks.some((task) => task.id === taskId)) {
           const notes = [status.detail, status.url].filter(Boolean).join("\n\n");
-          const created = await taskActions.create({
-            taskId,
-            title: status.action ?? status.summary,
-            ...(notes ? { notes } : {}),
-            home: { kind: "date", date: today },
-            ...(tasksEnvironmentId === environmentId
-              ? { links: { projectId, threadId: coordinatorThreadId, statusId: status.id } }
-              : {}),
-          });
-          if (!created) return;
+          const created = await taskActions
+            .create({
+              taskId,
+              title: status.action ?? status.summary,
+              ...(notes ? { notes } : {}),
+              home: { kind: "date", date: today },
+              ...(tasksEnvironmentId === environmentId
+                ? { links: { projectId, threadId: coordinatorThreadId, statusId: status.id } }
+                : {}),
+            })
+            .catch(() => null);
+          if (!created) {
+            toastManager.add({
+              type: "error",
+              title: `Could not confirm the task on ${taskStoreLabel}.`,
+              description: "Retry Add to Tasks to finish saving it.",
+            });
+            return;
+          }
         }
         const confirm = async () => {
-          const result = await send("task-added");
+          const result = await send("task-added", taskId);
           if (result._tag === "Success") {
             props.onChanged?.();
-          } else {
-            const id = toastManager.add({
-              type: "error",
-              title: "Task added to Today. Board update still pending.",
-              actionProps: {
-                children: "Retry",
-                onClick: () => {
-                  toastManager.close(id);
-                  void confirm();
-                },
-              },
-            });
+            return;
           }
+          if (isAtomCommandInterrupted(result)) return;
+          const id = toastManager.add({
+            type: "error",
+            title: "Task added to Today. Board update still pending.",
+            description: statusActionFailureMessage(
+              squashAtomCommandFailure(result),
+              ownerLabel,
+              routeLabel,
+            ),
+            actionProps: {
+              children: "Retry",
+              onClick: () => {
+                toastManager.close(id);
+                void confirm();
+              },
+            },
+          });
         };
         await confirm();
       } else {
@@ -127,6 +193,11 @@ export function YourMoveActions(props: {
   };
   return (
     <div className="flex flex-wrap items-center gap-1.5">
+      {unavailable || !taskConnection.connected ? (
+        <p className="basis-full text-xs text-muted-foreground">
+          {unavailable ?? `${taskStoreLabel} isn't reachable for Tasks.`}
+        </p>
+      ) : null}
       <Button size="xs" variant="outline" disabled={disabled} onClick={() => void run(false)}>
         Done
       </Button>
