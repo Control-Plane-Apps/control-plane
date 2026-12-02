@@ -4,8 +4,14 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { DEFAULT_SERVER_SETTINGS, ThreadId, type EnvironmentId } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  findGlobalAssistantProject,
+  ThreadId,
+  type EnvironmentId,
+} from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import * as Option from "effect/Option";
 import { AsyncResult } from "effect/unstable/reactivity";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { Alert } from "react-native";
@@ -17,6 +23,7 @@ import {
 } from "../../lib/modelOptions";
 import { useProjects } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
+import { useEnvironmentShellState } from "../../state/shell";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { isAssistantPending, pickAssistantEnvironment } from "./assistantScreen.logic";
@@ -69,6 +76,14 @@ export function useOpenAssistant(input: {
   readonly onOpenThread: (thread: { environmentId: EnvironmentId; id: ThreadId }) => void;
 }): Omit<AssistantEntry, "needsYouCount" | "hasDecisions"> | null {
   const { picked, pending, serverConfig } = useAssistantDestination();
+  const shell = useEnvironmentShellState(picked?.environmentId ?? null);
+  // A connected transport can report capabilities before it delivers the Project list.
+  // Only create a coordinator after the live snapshot confirms there isn't one.
+  const waitingForProjects =
+    picked?.project === null &&
+    (shell.status !== "live" ||
+      Option.isNone(shell.snapshot) ||
+      findGlobalAssistantProject(shell.snapshot.value.projects) !== undefined);
   const ensure = useAtomCommand(serverEnvironment.assistantEnsure, { reportFailure: false });
   const [opening, setOpening] = useState(false);
   const openingRef = useRef(false);
@@ -82,7 +97,7 @@ export function useOpenAssistant(input: {
     [onUnavailable, quiet],
   );
   const open = useCallback(() => {
-    if (picked === null || openingRef.current) return;
+    if (picked === null || waitingForProjects || openingRef.current) return;
     const coordinatorThreadId = picked.project?.assistant?.coordinatorThreadId;
     // Already here: open it without a round trip.
     if (coordinatorThreadId !== undefined) {
@@ -129,7 +144,7 @@ export function useOpenAssistant(input: {
         );
       }
     });
-  }, [ensure, onOpenThread, picked, reportUnavailable, serverConfig]);
+  }, [ensure, onOpenThread, picked, reportUnavailable, serverConfig, waitingForProjects]);
 
   if (picked === null) {
     return pending
@@ -144,7 +159,7 @@ export function useOpenAssistant(input: {
   }
   return {
     environmentId: picked.environmentId,
-    pending: false,
+    pending: waitingForProjects,
     project: picked.project,
     opening,
     open,
