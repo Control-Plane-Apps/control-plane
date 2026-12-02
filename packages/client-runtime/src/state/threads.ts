@@ -16,7 +16,7 @@ import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { Atom } from "effect/unstable/reactivity";
+import { Atom, type AtomRegistry } from "effect/unstable/reactivity";
 
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { connectionProjectionPhase } from "../connection/model.ts";
@@ -952,6 +952,17 @@ export function createEnvironmentThreadStateAtoms<R, E>(
   });
 
   return {
+    // Reading the resume cache never mounts the live atom or opens a subscription.
+    peekThread(
+      registry: AtomRegistry.AtomRegistry,
+      environmentId: EnvironmentIdType,
+      threadId: ThreadIdType,
+    ) {
+      const atom = resumeFamily(threadKey({ environmentId, threadId }));
+      if (!registry.getNodes().has(atom)) return null;
+      const snapshot = registry.get(atom).snapshot;
+      return snapshot ? Option.getOrNull(snapshot.state.data) : null;
+    },
     stateAtom: (environmentId: EnvironmentIdType, threadId: ThreadIdType) =>
       family(threadKey({ environmentId, threadId })),
   };

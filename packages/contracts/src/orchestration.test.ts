@@ -63,6 +63,7 @@ const decodeOrchestrationLatestTurn = Schema.decodeUnknownEffect(OrchestrationLa
 const decodeOrchestrationProposedPlan = Schema.decodeUnknownEffect(OrchestrationProposedPlan);
 const decodeOrchestrationSession = Schema.decodeUnknownEffect(OrchestrationSession);
 const decodeOrchestrationThread = Schema.decodeUnknownEffect(OrchestrationThread);
+const decodeNoticePreview = Schema.decodeUnknownSync(OrchestrationThreadShell.fields.noticePreview);
 const decodeOrchestrationThreadShell = Schema.decodeUnknownEffect(OrchestrationThreadShell);
 const encodeThreadCreatedPayload = Schema.encodeEffect(ThreadCreatedPayload);
 
@@ -786,6 +787,7 @@ it.effect("defaults settled fields when decoding historical thread data", () =>
     assert.strictEqual(thread.settledAt, null);
     assert.strictEqual(shell.settledOverride, null);
     assert.strictEqual(shell.settledAt, null);
+    assert.strictEqual(shell.noticePreview, undefined);
     // Pre-link servers omit the array entirely.
     assert.deepStrictEqual(thread.pullRequests, []);
     assert.deepStrictEqual(shell.pullRequests, []);
@@ -1911,3 +1913,9 @@ it.effect("keeps remote user provenance server-only while decoding persisted mes
     );
   }),
 );
+
+it("bounds coordinator notice previews on the shell wire", () => {
+  const preview = { turnId: "turn", kind: "completion", text: "a".repeat(300) };
+  assert.deepStrictEqual(decodeNoticePreview(preview), preview);
+  assert.throws(() => decodeNoticePreview({ ...preview, text: "a".repeat(301) }));
+});

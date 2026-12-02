@@ -1030,7 +1030,15 @@ export const OrchestrationProjectShell = Schema.Struct({
 });
 export type OrchestrationProjectShell = typeof OrchestrationProjectShell.Type;
 
+export const NOTICE_EXCERPT_MAX_LENGTH = 300;
+const ThreadNoticePreview = Schema.Struct({
+  turnId: TurnId,
+  kind: Schema.Literals(["completion", "input", "approval"]),
+  text: TrimmedNonEmptyString.check(Schema.isMaxLength(NOTICE_EXCERPT_MAX_LENGTH)),
+});
+
 export const OrchestrationThreadShell = Schema.Struct({
+  noticePreview: Schema.optional(ThreadNoticePreview),
   id: ThreadId,
   projectId: ProjectId,
   title: TrimmedNonEmptyString,
