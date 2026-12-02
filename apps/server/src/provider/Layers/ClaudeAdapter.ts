@@ -27,6 +27,13 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import { parseCliArgs } from "@t3tools/shared/cliArgs";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
+import {
+  artifactToolNames,
+  artifactToolLabel,
+  createArtifactScratchpadReads,
+  isArtifactRead,
+  isArtifactTool,
+} from "./claudeArtifactTools.ts";
 import { type ClaudeScopedLimitNames, claudeRateLimitEventToUpdate } from "./claudeUsageLimits.ts";
 import {
   ApprovalRequestId,
@@ -1483,6 +1490,7 @@ function workflowAgentStatus(entry: ClaudeWorkflowAgentEntry): RuntimeTaskStatus
 }
 
 function summarizeToolRequest(toolName: string, input: Record<string, unknown>): string {
+  if (isArtifactTool(toolName)) return artifactToolLabel(toolName, input);
   const imagePath = readToolImagePath(toolName, input);
   if (imagePath) {
     return imagePath;
@@ -2804,7 +2812,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           ...(tool.detail ? { detail: tool.detail } : {}),
           data: {
             toolName: tool.toolName,
-            input: tool.input,
+            ...(!isArtifactTool(tool.toolName) ? { input: tool.input } : {}),
           },
         },
         providerRefs: nativeProviderRefs(context, {
@@ -3000,7 +3008,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         let nextTool: ToolInFlight = {
           ...tool,
           itemType,
-          title: titleForTool(itemType),
+          title: isArtifactTool(tool.toolName) ? (detail ?? tool.title) : titleForTool(itemType),
           partialInputJson,
           ...(parsedInput ? { input: parsedInput } : {}),
           ...(detail ? { detail } : {}),
@@ -3048,7 +3056,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(nextTool.parentToolUseId ? { parentToolUseId: nextTool.parentToolUseId } : {}),
             data: {
               toolName: nextTool.toolName,
-              input: nextTool.input,
+              ...(!isArtifactTool(nextTool.toolName) ? { input: nextTool.input } : {}),
             },
           },
           providerRefs: nativeProviderRefs(context, {
@@ -3111,7 +3119,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           : {};
       const itemType = classifyToolItemType(toolName, toolInput);
       const itemId = block.id;
-      const detail = summarizeToolRequest(toolName, toolInput);
+      const detail =
+        isArtifactTool(toolName) && Object.keys(toolInput).length === 0
+          ? "Artifact request"
+          : summarizeToolRequest(toolName, toolInput);
       const inputFingerprint =
         Object.keys(toolInput).length > 0 ? toolInputFingerprint(toolInput) : undefined;
 
@@ -3127,7 +3138,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         itemId,
         itemType,
         toolName,
-        title: titleForTool(itemType),
+        title: isArtifactTool(toolName) ? detail : titleForTool(itemType),
         detail,
         input: toolInput,
         partialInputJson: "",
@@ -3155,7 +3166,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           ...(tool.parentToolUseId ? { parentToolUseId: tool.parentToolUseId } : {}),
           data: {
             toolName: tool.toolName,
-            input: toolInput,
+            ...(!isArtifactTool(toolName) ? { input: toolInput } : {}),
           },
         },
         providerRefs: nativeProviderRefs(context, {
@@ -3213,8 +3224,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const toolUseResult = readClaudeToolUseResult(message);
       const toolData = {
         toolName: tool.toolName,
-        input: tool.input,
-        result: toolResult.block,
+        ...(!isArtifactTool(tool.toolName) ? { input: tool.input, result: toolResult.block } : {}),
       };
 
       const updatedStamp = yield* makeEventStamp();
@@ -4693,6 +4703,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         return { behavior: "completed" as const, result: action };
       });
 
+      const scratchpadReads = createArtifactScratchpadReads();
       const canUseToolEffect = Effect.fn("canUseTool")(function* (
         toolName: Parameters<CanUseTool>[0],
         toolInput: Parameters<CanUseTool>[1],
@@ -4736,15 +4747,22 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         }
 
         const runtimeMode = input.runtimeMode ?? "full-access";
-        if (runtimeMode === "full-access") {
+        const scratchpadRead = scratchpadReads.take(callbackOptions.toolUseID, toolName, toolInput);
+        if (
+          runtimeMode === "full-access" ||
+          scratchpadRead ||
+          isArtifactRead(toolName, toolInput)
+        ) {
           return {
             behavior: "allow",
-            updatedInput: toolInput,
+            updatedInput: scratchpadRead ?? toolInput,
           } satisfies PermissionResult;
         }
 
         const requestId = ApprovalRequestId.make(yield* randomUUIDv4);
-        const requestType = classifyRequestType(toolName);
+        const requestType = isArtifactTool(toolName)
+          ? "mcp_elicitation_approval"
+          : classifyRequestType(toolName);
         const detail = summarizeToolRequest(toolName, toolInput);
         const decisionDeferred = yield* Deferred.make<ProviderApprovalDecision>();
         const pendingApproval: PendingApproval = {
@@ -4766,9 +4784,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           payload: {
             requestType,
             detail,
+            ...(isArtifactTool(toolName)
+              ? {
+                  appName: "Claude Artifacts",
+                  options: [
+                    { decision: "accept" as const, label: "Allow once" },
+                    { decision: "decline" as const, label: "Decline" },
+                  ],
+                }
+              : {}),
             args: {
               toolName,
-              input: toolInput,
+              ...(!isArtifactTool(toolName) ? { input: toolInput } : {}),
               ...(callbackOptions.toolUseID ? { toolUseId: callbackOptions.toolUseID } : {}),
             },
           },
@@ -4780,7 +4807,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             method: "canUseTool/request",
             payload: {
               toolName,
-              input: toolInput,
+              ...(isArtifactTool(toolName) ? { detail } : { input: toolInput }),
             },
           },
         });
@@ -4836,7 +4863,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           return {
             behavior: "allow",
             updatedInput: toolInput,
-            ...(decision === "acceptForSession"
+            ...(decision === "acceptForSession" && !isArtifactTool(toolName)
               ? {
                   updatedPermissions: toSessionPermissionUpdates(
                     toolName,
@@ -4923,6 +4950,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           ? "bypassPermissions"
           : runtimeModeToPermission[input.runtimeMode]);
       const settings = {
+        // Ask rules route even SDK auto-approved actions to canUseTool.
+        ...(input.runtimeMode !== "full-access"
+          ? { permissions: { ask: [...artifactToolNames] } }
+          : {}),
         ...(typeof thinking === "boolean" ? { alwaysThinkingEnabled: thinking } : {}),
         ...(requestThinkingSummaries ? { showThinkingSummaries: true } : {}),
         ...(fastMode ? { fastMode: true } : {}),
@@ -4978,9 +5009,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(newSessionId ? { sessionId: newSessionId } : {}),
         includePartialMessages: true,
         canUseTool,
+        ...(input.runtimeMode !== "full-access" ? { hooks: scratchpadReads.hooks } : {}),
         onUserDialog,
         supportedDialogKinds: ["resume_return"],
-        env: McpProviderSession.withAgentDeviceEnvironment(claudeEnvironment, mcpSession),
+        // Claude Code applies settings.json env after receiving this launch environment.
+        env: McpProviderSession.withAgentDeviceEnvironment(
+          {
+            ...claudeEnvironment,
+            CLAUDE_CODE_ARTIFACT: claudeEnvironment.CLAUDE_CODE_ARTIFACT ?? "1",
+          },
+          mcpSession,
+        ),
         additionalDirectories,
         ...(Object.keys(extraArgs).length > 0 ? { extraArgs } : {}),
         ...(mcpSession

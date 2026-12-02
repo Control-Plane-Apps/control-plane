@@ -35,6 +35,43 @@ client connections and provider-instance rebuilds. Releases are immutable, with 
 selecting the version for new processes. Running processes hold leases on their version. Updates
 and removal must respect those leases instead of replacing executables under a running agent.
 
+## Claude artifact links
+
+When starting or resuming a Claude thread, the adapter defaults `CLAUDE_CODE_ARTIFACT` to `1`
+in the environment passed to Agent SDK `query()`. A provider instance's configured value
+overrides the server process value. Claude Code then applies the active settings files' `env`
+block to the launched process. On Claude Code 2.1.333, `env.CLAUDE_CODE_ARTIFACT: "0"` in the
+user settings disabled the tools even when the SDK launched the CLI with the flag set to `1`.
+An instance with a custom Claude home loads the user settings from that config directory.
+
+Verified on December 2 with Agent SDK 0.3.276, Claude Code 2.1.333 and entrypoint `sdk-ts`.
+An isolated config directory retained account feature flags and omitted the settings-file
+override. A loopback model fixture observed the following tools at the provider boundary.
+
+| Session                                                            | Artifact tools available                  |
+| ------------------------------------------------------------------ | ----------------------------------------- |
+| Fresh SDK session without the flag                                 | None                                      |
+| Fresh SDK session with the adapter's default                       | Artifact, ArtifactComments, ArtifactData  |
+| New SDK host process resuming the session created without the flag | All three                                 |
+| General-purpose subagent spawned in that resumed session           | All three in the subagent's model request |
+| SDK flag set to 1, user settings flag set to 0                     | None                                      |
+
+Tool availability also depends on Claude Code's account and feature gates. One authenticated,
+read-only call successfully read the designated design link in an isolated config. Its guard
+permitted only the exact URL and read action. Claude Code 2.1.30 completed a synthetic model
+turn with either flag value, listing the same 18 built-in tools each time.
+
+The [permission table](./claude-artifact-permissions.md) lists the actions, approval modes and scratchpad behavior.
+
+Codex, Grok, Muse and OpenCode do not receive these Claude-native tools. A possible handoff
+would run one short Claude SDK turn on the same machine, restrict it to reading a user-supplied
+artifact URL, and copy the downloaded files into a new private directory. The receiving agent
+could then use its normal file tools. This would consume one Claude turn plus the receiving
+model's cost to read selected files. A fixed dollar estimate would depend on the account plan,
+model and file sizes. An implementation would need to validate paths and size limits, avoid
+executing downloaded HTML or scripts, treat text as untrusted input and clean up local copies.
+Linked machines would need an explicit file transfer. This handoff is a design option only.
+
 ## Setup must not happen as a health-check side effect
 
 Opening a provider session can start MCP servers, run hooks, or launch a login browser.
