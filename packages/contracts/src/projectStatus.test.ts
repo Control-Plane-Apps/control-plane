@@ -49,6 +49,13 @@ describe("project status helpers", () => {
     expect(
       statusReplyDisplayTitle("Share sample report", { state: "needs-you", agents: [a] }, lookup),
     ).toBe("Share sample report");
+    expect(
+      statusReplyDisplayTitle(
+        "Choose report layout",
+        { state: "needs-you", kind: "decide", agents: [a] },
+        lookup,
+      ),
+    ).toBe("Choose report layout");
     expect(title([b])).toBe("Review form");
     expect(title([])).toBe("Review form");
   });

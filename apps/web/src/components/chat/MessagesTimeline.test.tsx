@@ -766,36 +766,43 @@ describe("MessagesTimeline", () => {
     expect(markup).not.toContain("h-28 w-52 max-w-full");
   });
 
-  it("shows the linked thread title above the bubble and keeps the status reference out of the text", () => {
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...buildProps()}
-        assistantTimeline={
-          {
-            role: "coordinator",
-            statuses: [{ id: "outreach", agents: ["drafting"] }],
-            projectThreadTitle: (id: string) => (id === "drafting" ? "Draft outreach (Ada)" : null),
-            onOpenThread: () => {},
-          } as unknown as AssistantTimeline
-        }
-        timelineEntries={[
-          buildUserTimelineEntry(
-            "Re: Spring inspector outreach drafts [status:outreach@1794324000000]\n\nKeep the referral line.",
-          ),
-        ]}
-      />,
-    );
+  it.each([
+    ["@1794324000000", "Draft outreach (Ada)", "Spring inspector outreach drafts"],
+    ["", "Spring inspector outreach drafts", "Draft outreach (Ada)"],
+  ])(
+    "shows the reply title and hides the status reference for revision %s",
+    (revision, title, hiddenTitle) => {
+      const markup = renderToStaticMarkup(
+        <MessagesTimeline
+          {...buildProps()}
+          assistantTimeline={
+            {
+              role: "coordinator",
+              statuses: [{ id: "outreach", agents: ["drafting"] }],
+              projectThreadTitle: (id: string) =>
+                id === "drafting" ? "Draft outreach (Ada)" : null,
+              onOpenThread: () => {},
+            } as unknown as AssistantTimeline
+          }
+          timelineEntries={[
+            buildUserTimelineEntry(
+              `Re: Spring inspector outreach drafts [status:outreach${revision}]\n\nKeep the referral line.`,
+            ),
+          ]}
+        />,
+      );
 
-    expect(markup).toContain("data-sent-reply-title");
-    expect(markup).toContain("Draft outreach (Ada)");
-    expect(markup).not.toContain("Spring inspector outreach drafts");
-    expect(markup.indexOf("data-sent-reply-title")).toBeLessThan(
-      markup.indexOf("data-user-message-bubble"),
-    );
-    expect(markup).toContain("Keep the referral line.");
-    expect(markup).not.toContain("[status:");
-    expect(markup).not.toContain("1794324000000");
-  });
+      expect(markup).toContain("data-sent-reply-title");
+      expect(markup).toContain(title);
+      expect(markup).not.toContain(hiddenTitle);
+      expect(markup.indexOf("data-sent-reply-title")).toBeLessThan(
+        markup.indexOf("data-user-message-bubble"),
+      );
+      expect(markup).toContain("Keep the referral line.");
+      expect(markup).not.toContain("[status:");
+      expect(markup).not.toContain("1794324000000");
+    },
+  );
 
   it("renders a quote reply as a compact quote that links to its original", () => {
     const original = {

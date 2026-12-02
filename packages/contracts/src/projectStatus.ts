@@ -374,7 +374,10 @@ export function statusReplyDisplayTitle(
   status: Pick<ProjectStatus, "agents" | "state" | "kind" | "decision"> | undefined,
   threadTitle: (id: ThreadId) => string | null,
 ): string {
-  if (status && statusKindOf(status) === "your-move") return statusTitle;
+  if (status) {
+    const kind = statusKindOf(status);
+    if (kind === "decide" || kind === "your-move") return statusTitle;
+  }
   const agents = status?.agents;
   const only = agents?.length === 1 ? agents[0] : undefined;
   return (only && threadTitle(only)) || statusTitle;

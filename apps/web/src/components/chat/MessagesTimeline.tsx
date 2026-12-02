@@ -2199,7 +2199,7 @@ function UserTimelineRow({
     quoteReplyDisplayLabelFromStored(quoteReply.label, inCoordinator ? "Coordinator" : "Assistant");
   const board = ctx.assistantTimeline;
   const replyTitle =
-    statusReply && board
+    statusReply && board && !(statusReply.statusId && statusReply.revision === undefined)
       ? statusReplyDisplayTitle(
           statusReply.title,
           board.statuses?.find((status) => status.id === statusReply.statusId),

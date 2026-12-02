@@ -35,7 +35,7 @@ export function needsYouAnswerRoute(
 
 /** The home and owner must both recognize the unversioned relay before offering it. */
 export function canRelayStatusQuestion(
-  host: ExecutionEnvironmentCapabilities | undefined,
+  host: Pick<ExecutionEnvironmentCapabilities, "assistantStatusQuestions"> | undefined,
   owner: Pick<AssistantNeedsYouMachine, "state" | "statusQuestions"> | undefined,
 ) {
   return (
