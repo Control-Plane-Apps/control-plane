@@ -1,8 +1,9 @@
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { useNavigation, type NavigationState } from "@react-navigation/native";
+import type { NavigationState } from "@react-navigation/native";
 import { useCallback, useEffect, useRef } from "react";
 import { AppState } from "react-native";
 
+import { appNavigationRef } from "../demo/DemoModeFrame";
 import { useInitialLaunchIntent } from "../../lib/initialLaunchIntent";
 import { useIncomingShare } from "../sharing/IncomingShareProvider";
 import { useOpenAssistant } from "./useAssistantEntry";
@@ -11,22 +12,21 @@ import { useOpenAssistant } from "./useAssistantEntry";
  * A later foreground, back gesture or reconnection must preserve the user's route. */
 export function DefaultAssistantLaunch({ state }: { readonly state: NavigationState }) {
   const intent = useInitialLaunchIntent();
-  const navigation = useNavigation();
   const { pendingShare, isLoading } = useIncomingShare();
   const initialHomeKey = useRef(
     state.routes.length === 1 && state.routes[0]?.name === "Home" ? state.routes[0].key : null,
   );
   const cancelled = useRef(false);
   const attempted = useRef(false);
-  const openThread = useCallback(
-    (thread: { environmentId: EnvironmentId; id: ThreadId }) => {
-      const current = navigation.getState();
-      if (!cancelled.current && current?.routes[current.index]?.key === initialHomeKey.current) {
-        navigation.navigate("Thread", { environmentId: thread.environmentId, threadId: thread.id });
-      }
-    },
-    [navigation],
-  );
+  const openThread = useCallback((thread: { environmentId: EnvironmentId; id: ThreadId }) => {
+    const current = appNavigationRef.getRootState();
+    if (!cancelled.current && current?.routes[current.index]?.key === initialHomeKey.current) {
+      appNavigationRef.navigate("Thread", {
+        environmentId: thread.environmentId,
+        threadId: thread.id,
+      });
+    }
+  }, []);
   const assistant = useOpenAssistant({ onOpenThread: openThread, quiet: true });
 
   useEffect(() => {

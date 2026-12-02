@@ -24,8 +24,8 @@ vi.mock("react-native", () => ({
   Platform: { OS: "ios", isPad: false },
   Alert: { alert: mock.alert },
 }));
-vi.mock("@react-navigation/native", () => ({
-  useNavigation: () => ({ navigate: mock.navigate, getState: mock.getState }),
+vi.mock("../demo/DemoModeFrame", () => ({
+  appNavigationRef: { navigate: mock.navigate, getRootState: mock.getState },
 }));
 vi.mock("../../components/AppText", () => ({ AppText: () => null }));
 vi.mock("../connection/useConnectionStatusVisible", () => ({

@@ -1,10 +1,11 @@
-import { useNavigation, type NavigationState } from "@react-navigation/native";
+import type { NavigationState } from "@react-navigation/native";
 import { type EnvironmentId, type ThreadId } from "@t3tools/contracts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Platform, Pressable, View } from "react-native";
 
 import { AppText } from "../../components/AppText";
 import { useConnectionStatusVisible } from "../connection/useConnectionStatusVisible";
+import { appNavigationRef } from "../demo/DemoModeFrame";
 import { useInitialLaunchIntent } from "../../lib/initialLaunchIntent";
 import { useEnvironments } from "../../state/environments";
 import { selectIncomingShareAttachmentsForServer } from "./incoming-share-model";
@@ -23,7 +24,6 @@ import {
 } from "./incoming-share-presentation";
 
 export function IncomingShareNavigation({ state }: { readonly state: NavigationState }) {
-  const navigation = useNavigation();
   const intent = useInitialLaunchIntent();
   const { pendingShare, consumeShare, isLoading, initialShareIds } = useIncomingShare();
   const { environments } = useEnvironments();
@@ -77,7 +77,7 @@ export function IncomingShareNavigation({ state }: { readonly state: NavigationS
         });
         await consumeShare(share.id);
         scheduleUnusedComposerAttachmentCleanup(share.attachments);
-        const current = navigation.getState();
+        const current = appNavigationRef.getRootState();
         const activeRoute = current?.routes[current.index];
         // A link or tap received during draft hydration owns the newer route.
         if (
@@ -85,7 +85,7 @@ export function IncomingShareNavigation({ state }: { readonly state: NavigationS
           activeRoute?.params === originalRoute?.params &&
           !(intent === "target" && initialShareIds.includes(share.id))
         ) {
-          navigation.navigate("Thread", {
+          appNavigationRef.navigate("Thread", {
             environmentId: thread.environmentId,
             threadId: thread.id,
           });
@@ -102,7 +102,7 @@ export function IncomingShareNavigation({ state }: { readonly state: NavigationS
         })
         .finally(() => importing.current.delete(share.id));
     },
-    [consumeShare, dismiss, environments, initialShareIds, intent, navigation, share],
+    [consumeShare, dismiss, environments, initialShareIds, intent, share],
   );
   const assistant = useOpenAssistant({ onOpenThread, quiet: true, onUnavailable });
   const waitingForAssistant =
@@ -162,7 +162,7 @@ export function IncomingShareNavigation({ state }: { readonly state: NavigationS
         .catch((error: Error) => Alert.alert("Could not dismiss shared content", error.message));
     }
     if (transition.shareIdToPresent)
-      navigation.navigate("NewTaskSheet", {
+      appNavigationRef.navigate("NewTaskSheet", {
         screen: "NewTask",
         params: { incomingShareId: share.id },
       });
@@ -174,7 +174,6 @@ export function IncomingShareNavigation({ state }: { readonly state: NavigationS
     initialShareIds,
     intent,
     isLoading,
-    navigation,
     share,
     state,
   ]);

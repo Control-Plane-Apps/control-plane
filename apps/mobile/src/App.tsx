@@ -130,6 +130,7 @@ function AppNavigation({
   // DemoModeFrame remounts navigation when switching data sets. A launch link
   // (including a cached real Assistant) belongs only to the first navigator.
   const [firstLaunch] = useState(launch);
+  const [ready, setReady] = useState(false);
   const navigationTheme = useMobileNavigationTheme();
   const linking = useMemo(
     () =>
@@ -142,12 +143,15 @@ function AppNavigation({
     [firstLaunch],
   );
   return (
-    <InitialLaunchIntent.Provider value={firstLaunch?.intent ?? "none"}>
+    <InitialLaunchIntent.Provider value={ready ? (firstLaunch?.intent ?? "none") : "pending"}>
       <Navigation
         ref={appNavigationRef}
         linking={linking}
         theme={navigationTheme}
-        onReady={onReady}
+        onReady={() => {
+          setReady(true);
+          onReady();
+        }}
       />
     </InitialLaunchIntent.Provider>
   );
