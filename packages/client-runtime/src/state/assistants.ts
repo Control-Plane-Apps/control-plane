@@ -46,6 +46,15 @@ export interface AssistantEntry<P, T> {
   readonly coordinator: T | null;
   /** Unarchived threads in the Project folder other than the coordinator. */
   readonly agents: readonly T[];
+  /** The home lost the placement, but a connected worker still has an unarchived thread. */
+  readonly searchOnlyAgents?: readonly T[];
+}
+
+/** Search and Recent Threads keep the worker's history, including settled agents. */
+export function searchableAssistantAgents<P, T>(entry: AssistantEntry<P, T>): readonly T[] {
+  return entry.searchOnlyAgents?.length
+    ? [...entry.agents, ...entry.searchOnlyAgents]
+    : entry.agents;
 }
 
 export interface AssistantPartition<P, T> {
@@ -122,6 +131,7 @@ export function partitionAssistants(
       coordinatorThreadId: ThreadId;
       coordinator: EnvironmentThreadShell | null;
       agents: EnvironmentThreadShell[];
+      searchOnlyAgents: EnvironmentThreadShell[];
     }
   >();
   const globalKeys = new Set<string>();
@@ -145,6 +155,7 @@ export function partitionAssistants(
       coordinatorThreadId: project.assistant.coordinatorThreadId,
       coordinator: null,
       agents: [],
+      searchOnlyAgents: [],
     });
   }
 
@@ -188,10 +199,19 @@ export function partitionAssistants(
 
   for (const [key, { project, agent }] of claims) {
     const worker = workerShells.get(key);
-    if (agent.state === "lost" || worker?.archivedAt != null) continue;
-    draftByProject
-      .get(`${project.environmentId}:${project.id}`)
-      ?.agents.push(remoteProjectAgentRow(project, agent, worker, nowMs));
+    const draft = draftByProject.get(`${project.environmentId}:${project.id}`);
+    if (!draft || worker?.archivedAt != null) continue;
+    if (agent.state === "lost") {
+      if (!worker) continue;
+      const row = { ...worker, remoteAgent: agent };
+      if (worker.settledOverride === "settled") {
+        draft.agents.push({ ...row, snoozedUntil: null });
+      } else {
+        draft.searchOnlyAgents.push(row);
+      }
+    } else {
+      draft.agents.push(remoteProjectAgentRow(project, agent, worker, nowMs));
+    }
   }
 
   const assistants: AssistantEntry<EnvironmentProject, EnvironmentThreadShell>[] = [];
@@ -204,6 +224,7 @@ export function partitionAssistants(
       projectKey: derivePhysicalProjectKey(draft.project),
       coordinator: draft.coordinator,
       agents: draft.agents,
+      ...(draft.searchOnlyAgents.length ? { searchOnlyAgents: draft.searchOnlyAgents } : {}),
     };
     (isArchivedAssistant(draft.project) ? archivedAssistants : assistants).push(entry);
   }

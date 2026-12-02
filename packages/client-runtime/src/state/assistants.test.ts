@@ -15,6 +15,7 @@ import {
   partitionAssistants,
   planAssistantScaffold,
   rollupAssistantStatus,
+  searchableAssistantAgents,
   sectionAssistantAgents,
   selectTaskProjectOptions,
   selectWorkspaceProjects,
@@ -244,6 +245,47 @@ describe("remote Project membership", () => {
     );
     expect(sectionsFor({ ...placement, phase: "waiting_for_input" }).active).toHaveLength(1);
     expect(sectionsFor({ ...placement, state: "settled" }).settled).toHaveLength(1);
+  });
+
+  it("keeps a lost worker searchable only when its own unarchived shell still exists", () => {
+    const worker = thread("agent", "peer", { environmentId: remote });
+    const lost = { ...placement, state: "lost" } as const;
+    const remoteSettled = {
+      ...placement,
+      threadId: ThreadId.make("settled"),
+      state: "settled",
+    } as const;
+    const localSettled = thread("local", "home", { settledOverride: "settled" });
+    const project = home(lost, remoteSettled);
+    const value = partitionAssistants([project], [worker, localSettled], primary);
+    const entry = value.assistants[0]!;
+    expect(value.workspaceThreads).toEqual([]);
+    expect(entry.agents.map((agent) => agent.id)).toEqual([
+      localSettled.id,
+      remoteSettled.threadId,
+    ]);
+    expect(entry.searchOnlyAgents).toEqual([{ ...worker, remoteAgent: lost }]);
+    expect(searchableAssistantAgents(entry).map((agent) => agent.id)).toEqual([
+      localSettled.id,
+      remoteSettled.threadId,
+      worker.id,
+    ]);
+    const settledWorker = { ...worker, settledOverride: "settled" as const, settledAt: NOW };
+    const settledEntry = partitionAssistants([home(lost)], [settledWorker], primary).assistants[0]!;
+    expect(settledEntry.searchOnlyAgents).toBeUndefined();
+    expect(searchableAssistantAgents(settledEntry)).toHaveLength(1);
+    expect(
+      sectionAssistantAgents(settledEntry.agents, {
+        now: NOW,
+        supportsSettlement: true,
+        supportsSnooze: true,
+      }).settled.map((agent) => agent.id),
+    ).toEqual([worker.id]);
+    for (const shells of [[], [{ ...worker, archivedAt: NOW }]]) {
+      const partition = partitionAssistants([home(lost)], shells, primary);
+      expect(searchableAssistantAgents(partition.assistants[0]!)).toEqual([]);
+      expect(partition.workspaceThreads).toEqual([]);
+    }
   });
 
   it("projects retained rows without a worker shell and stops counting after the outage grace", () => {
