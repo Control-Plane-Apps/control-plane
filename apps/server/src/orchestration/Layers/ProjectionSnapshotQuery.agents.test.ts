@@ -14,6 +14,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
+import { RemoteAgentStore } from "../../agentMachines/RemoteAgentStore.ts";
+import { makeRecord, MemoryRemoteAgentStore } from "../../agentMachines/testFixtures.ts";
 import { ServerConfig } from "../../config.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
@@ -30,6 +32,7 @@ import { OrchestrationProjectionSnapshotQueryLive } from "./ProjectionSnapshotQu
 const engineLayer = it.layer(
   OrchestrationEngineLive.pipe(
     Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
+    Layer.provideMerge(MemoryRemoteAgentStore),
     Layer.provide(ThreadBackgroundLiveness.layer),
     Layer.provide(ThreadPlanProgress.layer),
     Layer.provideMerge(OrchestrationProjectionPipelineLive),
@@ -140,6 +143,56 @@ const runTurn = (input: {
   });
 
 engineLayer("ProjectionSnapshotQuery agent requests", (it) => {
+  it.effect("projects retained workers on their home shell without a Status item", () =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const snapshots = yield* ProjectionSnapshotQuery;
+      const store = yield* RemoteAgentStore;
+      const projectId = ProjectId.make("project-with-workers");
+      const coordinator = ThreadId.make("worker-coordinator");
+      yield* engine.dispatch({
+        type: "project.create",
+        commandId: nextCommandId("project"),
+        projectId,
+        title: "Workers",
+        workspaceRoot: "/tmp/project-with-workers",
+        createdAt,
+      });
+      yield* createThread(coordinator, "Workers", projectId);
+      yield* engine.dispatch({
+        type: "project.meta.update",
+        commandId: nextCommandId("marker"),
+        projectId,
+        assistant: { coordinatorThreadId: coordinator },
+      });
+      const record = makeRecord({ homeProjectId: projectId, creatorThreadId: coordinator });
+      yield* store.put(record);
+      yield* store.put(makeRecord({ homeProjectId: "another-project", threadId: "other" }));
+      const expected = [
+        {
+          threadId: record.threadId,
+          machineId: record.machineId,
+          machineLabel: record.machineLabel,
+          title: record.title,
+          phase: record.lastPhase,
+          state: record.state,
+          createdAt: record.createdAt,
+          lastActivityAt: null,
+          endedAt: null,
+        },
+      ];
+      const initial = (yield* snapshots.getShellSnapshot()).projects.find(
+        (p) => p.id === projectId,
+      );
+      assert.deepEqual(initial?.remoteAgents, expected);
+      const refresh = Option.getOrThrow(yield* snapshots.getProjectShellById(projectId));
+      assert.deepEqual(refresh.remoteAgents, expected);
+      yield* store.remove(record.threadId);
+      const removed = yield* snapshots.getProjectShells([projectId]);
+      assert.isUndefined(removed[0]?.remoteAgents);
+    }),
+  );
+
   it.effect("exposes a manager's request on the turn it started", () =>
     Effect.gen(function* () {
       const engine = yield* OrchestrationEngineService;

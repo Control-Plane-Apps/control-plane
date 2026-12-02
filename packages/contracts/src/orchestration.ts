@@ -35,6 +35,7 @@ import {
   ProjectStatusChange,
   ProjectStatusDeadlineOutcome,
   ProjectStatusId,
+  StatusRemoteAgent,
 } from "./projectStatus.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 import { ReachRemoteActor } from "./reach.ts";
@@ -1024,6 +1025,7 @@ export const OrchestrationProjectShell = Schema.Struct({
   // means "not arranged": clients place the project after arranged ones.
   orderKey: Schema.optional(Schema.NullOr(ProjectOrderKey)),
   assistant: Schema.optional(Schema.NullOr(ProjectAssistant)),
+  remoteAgents: Schema.optionalKey(Schema.Array(StatusRemoteAgent)),
   scripts: Schema.Array(ProjectScript),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,

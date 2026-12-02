@@ -1,5 +1,6 @@
 import {
   makeStatusPlacements,
+  projectRemoteAgent,
   withStatusPlacements,
 } from "../../agentMachines/statusPlacements.ts";
 import {
@@ -416,8 +417,11 @@ function mapSessionRow(
 function mapProjectShellRow(
   row: Schema.Schema.Type<typeof ProjectionProjectDbRowSchema>,
   repositoryIdentity: OrchestrationProject["repositoryIdentity"],
-  placements: readonly RemoteAgentRecord[],
+  placements: ReadonlyMap<string, readonly RemoteAgentRecord[]>,
 ): OrchestrationProjectShell {
+  const remoteAgents = row.assistant
+    ? placements.get(row.projectId)?.map(projectRemoteAgent)
+    : undefined;
   return {
     id: row.projectId,
     title: row.title,
@@ -434,12 +438,13 @@ function mapProjectShellRow(
     // never ride the shell; `schedules.status` returns them.
     ...(row.assistant
       ? {
+          ...(remoteAgents?.length ? { remoteAgents } : {}),
           assistant: {
             ...withoutSchedulePrompts(row.assistant),
             ...(row.assistant.statuses
               ? {
                   statuses: row.assistant.statuses.map((status) =>
-                    withStatusPlacements(status, row.projectId, placements),
+                    withStatusPlacements(status, remoteAgents ?? []),
                   ),
                 }
               : {}),
@@ -536,9 +541,12 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   const placementsFor = (
     rows: readonly Schema.Schema.Type<typeof ProjectionProjectDbRowSchema>[],
   ) =>
-    rows.some((row) => row.assistant?.statuses?.some((status) => status.agents?.length))
-      ? placements.pipe(Effect.orElseSucceed(() => []))
-      : Effect.succeed([]);
+    rows.some((row) => row.assistant)
+      ? placements.pipe(
+          Effect.map((records) => Map.groupBy(records, (record) => record.homeProjectId)),
+          Effect.orElseSucceed(() => new Map<string, RemoteAgentRecord[]>()),
+        )
+      : Effect.succeed(new Map<string, RemoteAgentRecord[]>());
   const threadBackgroundLiveness = yield* ThreadBackgroundLivenessService;
   const threadPlanProgress = yield* ThreadPlanProgressService;
   const sql = yield* SqlClient.SqlClient;
