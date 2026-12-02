@@ -143,7 +143,6 @@ export function useAssistantScreen<
     const actions = [
       {
         label: overviewLabel,
-        description: "Decisions and next moves",
         icon: "tray" as const,
         identifier: "assistant-needs-you",
         onPress: seeAllNeedsYou,
@@ -152,7 +151,6 @@ export function useAssistantScreen<
         ? [
             {
               label: "Schedules",
-              description: "Scheduled Assistant runs",
               icon: "clock" as const,
               identifier: "assistant-schedules",
               onPress: openSchedules,
@@ -161,7 +159,6 @@ export function useAssistantScreen<
         : []),
       {
         label: "Assistant settings",
-        description: "App preferences",
         icon: "gearshape" as const,
         identifier: "assistant-settings",
         onPress: openSettings,
@@ -179,10 +176,9 @@ export function useAssistantScreen<
             width: 44,
             menu: {
               title: "",
-              items: actions.map(({ label, description, icon, onPress }) => ({
+              items: actions.map(({ label, icon, onPress }) => ({
                 type: "action",
                 label,
-                description,
                 icon: { type: "sfSymbol", name: icon },
                 onPress,
               })),
