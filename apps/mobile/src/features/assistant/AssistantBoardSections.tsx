@@ -1,12 +1,17 @@
-import { statusKindSince, type AssistantStatusBoard, type EnvironmentId } from "@t3tools/contracts";
+import { scopedThreadKey } from "../../lib/scopedEntities";
+import { setStatusReplyTag } from "../status/statusReplyStore";
+import { StatusReplyAction } from "../status/StatusReplyAction";
+import { statusKindSince, type AssistantStatusBoard } from "@t3tools/contracts";
 import { todayTasks } from "@t3tools/client-runtime/state/projects";
+import { useState } from "react";
+import { OverviewStatusDisclosure } from "./OverviewStatusDisclosure";
 import { Pressable, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";
 import { FoundationCard } from "../../components/FoundationSurfaces";
 import { useMinuteNow } from "../../lib/useMinuteNow";
 import {
   formatElapsed,
-  statusGroupOf,
+  statusReplyTagFor,
   groupProjectStatuses,
   STATUS_GROUP_LABEL,
 } from "../status/projectStatus.logic";
@@ -16,61 +21,41 @@ import { useMobileTaskStore, useTaskToday } from "../tasks/useMobileTasks";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
 import { StatusProjectTag } from "./StatusProjectTag";
 import { AssistantSectionHeader, NeedsYouList } from "./NeedsYouList";
-import { useSentNeedsYouKeys, type NeedsYouActions } from "./useNeedsYouActions";
+import { useOpenThread, useSentNeedsYouKeys, type NeedsYouActions } from "./useNeedsYouActions";
 import { type useMobileStatusOverview } from "./useMobileNeedsYou";
 
 type Overview = ReturnType<typeof useMobileStatusOverview>;
 
-export function AssistantInputs({
+function AssistantInputs({
   overview,
   actions,
+  showEmpty = false,
 }: {
   readonly overview: Pick<Overview, "decisions" | "moves">;
   readonly actions: NeedsYouActions;
+  readonly showEmpty?: boolean;
 }) {
   const undo = useUndoNotice();
   const sentKeys = useSentNeedsYouKeys();
   const now = useMinuteNow();
   return (
     <>
-      {overview.decisions.length ? (
+      {overview.decisions.length || showEmpty ? (
         <View>
           <AssistantSectionHeader label="Decide" count={overview.decisions.length} />
           <NeedsYouList items={overview.decisions} actions={actions} sentKeys={sentKeys} />
         </View>
       ) : null}
-      {overview.moves.length ? (
+      {overview.moves.length || showEmpty ? (
         <View className="gap-1">
           <AssistantSectionHeader label="Your move" count={overview.moves.length} />
-          {overview.moves.map(({ board, status, via, statusActions }) => (
-            <FoundationCard
-              key={JSON.stringify([board.environmentId, board.projectId, status.id])}
-              className="gap-2"
-            >
-              <StatusProjectTag
-                projectId={board.projectId}
-                title={board.projectTitle}
-                mark={board.mark}
-              />
-              <View className="flex-row items-center gap-2">
-                <Text className="flex-1 text-base font-t3-semibold">{status.title}</Text>
-                <Text className="text-xs tabular-nums text-foreground-muted">
-                  {formatElapsed(statusKindSince(status), now)}
-                </Text>
-              </View>
-              {status.action !== status.title ? (
-                <Text className="text-[15px] text-foreground-secondary">
-                  {status.action ?? status.summary}
-                </Text>
-              ) : null}
-              <YourMoveActions
-                onDone={undo.show}
-                {...board}
-                via={via}
-                statusActions={statusActions}
-                status={status}
-              />
-            </FoundationCard>
+          {overview.moves.map((move) => (
+            <MoveCard
+              key={JSON.stringify([move.board.environmentId, move.board.projectId, move.status.id])}
+              move={move}
+              now={now}
+              onDone={undo.show}
+            />
           ))}
         </View>
       ) : null}
@@ -79,21 +64,73 @@ export function AssistantInputs({
   );
 }
 
+function MoveCard({
+  move,
+  now,
+  onDone,
+}: {
+  move: Overview["moves"][number];
+  now: number;
+  onDone: Parameters<typeof YourMoveActions>[0]["onDone"];
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const { board, status, via } = move;
+  const openThread = useOpenThread();
+  const direct = via === board.environmentId && !board.stale;
+  const reply = () => {
+    if (!direct) return;
+    setStatusReplyTag(
+      scopedThreadKey(board.environmentId, board.coordinatorThreadId),
+      statusReplyTagFor(status, false),
+    );
+    openThread(board.environmentId, board.coordinatorThreadId);
+  };
+  return (
+    <FoundationCard className="gap-2">
+      <StatusProjectTag projectId={board.projectId} title={board.projectTitle} mark={board.mark} />
+      <OverviewStatusDisclosure
+        {...board}
+        status={status}
+        direct={direct}
+        now={now}
+        ask={status.action !== status.title ? (status.action ?? status.summary) : undefined}
+        expanded={expanded}
+        onToggle={() => setExpanded((value) => !value)}
+      />
+      <View className="flex-row items-center gap-1">
+        <View className="min-w-0 flex-1">
+          <YourMoveActions
+            onDone={onDone}
+            {...board}
+            via={via}
+            statusActions={move.statusActions}
+            status={status}
+          />
+        </View>
+        <StatusReplyAction
+          onPress={reply}
+          disabledHint={direct ? undefined : `Connect to ${board.machineLabel} to reply.`}
+        />
+      </View>
+    </FoundationCard>
+  );
+}
+
 export function AssistantBoardSections({
   overview,
   actions,
-  homeId,
+  showEmpty = false,
 }: {
   readonly overview: Overview;
   readonly actions: NeedsYouActions;
-  readonly homeId: EnvironmentId;
+  readonly showEmpty?: boolean;
 }) {
   const navigation = useAppNavigation();
   const { tasks, actions: taskActions } = useMobileTaskStore();
   const today = useTaskToday();
   const rows = todayTasks(tasks, today);
   return (
-    <>
+    <View className="gap-3">
       <View>
         <AssistantSectionHeader
           label="Today"
@@ -120,48 +157,8 @@ export function AssistantBoardSections({
       {overview.remoteBoardsNotice ? (
         <Text className="text-sm text-foreground-muted">{overview.remoteBoardsNotice}</Text>
       ) : null}
-      <AssistantInputs overview={overview} actions={actions} />
-      {overview.boards.map((board) => (
-        <ProjectSummary
-          key={JSON.stringify([board.environmentId, board.projectId])}
-          board={board}
-          onPress={() =>
-            navigation.navigate("ProjectStatus", {
-              environmentId: board.environmentId,
-              projectId: board.projectId,
-              homeId,
-            })
-          }
-        />
-      ))}
-    </>
-  );
-}
-
-function ProjectSummary({
-  board,
-  onPress,
-}: {
-  readonly board: AssistantStatusBoard;
-  readonly onPress: () => void;
-}) {
-  const count = (group: "in-progress" | "waiting" | "queued") =>
-    board.statuses.filter((row) => statusGroupOf(row) === group).length;
-  const waiting = count("waiting");
-  return (
-    <Pressable
-      accessibilityRole="button"
-      onPress={onPress}
-      className="min-h-11 flex-row items-center gap-2 border-t border-border"
-    >
-      <Text className="flex-1 text-[14px]">
-        <Text className="font-t3-semibold">{board.projectTitle}</Text> · {count("in-progress")}{" "}
-        moving ·{" "}
-        <Text className={waiting ? "text-warning-foreground" : undefined}>{waiting} waiting</Text> ·{" "}
-        {count("queued")} queued
-      </Text>
-      <Text className="text-foreground-muted">›</Text>
-    </Pressable>
+      <AssistantInputs overview={overview} actions={actions} showEmpty={showEmpty} />
+    </View>
   );
 }
 

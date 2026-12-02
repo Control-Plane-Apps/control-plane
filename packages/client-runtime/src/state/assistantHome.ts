@@ -20,6 +20,7 @@ import {
   type ProjectStatus,
   type ProjectStatusDecision,
   sortProjectStatuses,
+  statusKindOf,
   assistantAskTitle,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
@@ -213,6 +214,39 @@ export function mergeAssistantNeedsYou(input: {
   return [...items.values()].sort(compareAssistantDecisions);
 }
 
+/** Visible, unanswered Decide rows in the order shown by the Assistant Overview. */
+export function selectAssistantDecisions(
+  boards: readonly AssistantStatusBoard[],
+): AssistantNeedsYouEntry[] {
+  const entries: AssistantNeedsYouEntry[] = [];
+  for (const board of boards) {
+    for (const status of board.statuses) {
+      if (
+        !isStatusBoardVisible(status) ||
+        statusKindOf(status) !== "decide" ||
+        !status.decision ||
+        status.decision.answeredAt !== undefined
+      )
+        continue;
+      entries.push({
+        environmentId: board.environmentId,
+        projectId: board.projectId,
+        projectTitle: board.projectTitle,
+        ...(board.mark == null ? {} : { mark: board.mark }),
+        machineLabel: board.machineLabel,
+        coordinatorThreadId: board.coordinatorThreadId,
+        stale: board.stale,
+        status: { ...status, decision: status.decision },
+      });
+    }
+  }
+  return entries.sort(compareAssistantDecisions);
+}
+
+export function assistantDecisionLabel(count: number, incomplete: boolean) {
+  return `Assistant, ${count} open ${count === 1 ? "decision" : "decisions"}${incomplete ? ". Decision list may be stale or incomplete." : ""}`;
+}
+
 /** Keep the earliest deadlines first, then the most recently opened decisions. */
 export function compareAssistantDecisions(
   a: AssistantNeedsYouEntry,
@@ -329,19 +363,6 @@ export function collectAskCards(
     });
   }
   return cards;
-}
-
-/**
- * Asks still waiting on a coordinator, for "Working on": an ask leaves once
- * every asked coordinator replied, or once the user dismissed it.
- */
-export function pendingAskCards(
-  asks: ReadonlyArray<AssistantAskCard>,
-  dismissedAskIds: ReadonlySet<string> = new Set(),
-): AssistantAskCard[] {
-  return asks.filter(
-    (ask) => ask.answeredCount < ask.targets.length && !dismissedAskIds.has(ask.askId),
-  );
 }
 
 /** Message ids of answers already shown inside an ask card, which the timeline can hide. */

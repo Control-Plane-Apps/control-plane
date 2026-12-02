@@ -223,8 +223,6 @@ export function useAssistantChatChrome(input: {
         composerThreadId={threadId}
         needsYou={needsYou}
         needsYouStatus={needsYouState}
-        onOpenBoard={openBoard}
-        asks={asks}
         tasksToday={tasksReach === "off" ? null : { count: tasksTodayCount, onOpen: openTasks }}
       />
     ),

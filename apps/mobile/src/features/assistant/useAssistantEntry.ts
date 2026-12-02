@@ -37,8 +37,8 @@ export interface AssistantEntry {
   readonly environmentId: EnvironmentId | null;
   readonly pending: boolean;
   readonly project: EnvironmentProject | null;
-  readonly needsYouCount: number;
-  readonly hasDecisions: boolean;
+  readonly decisionCount: number;
+  readonly incomplete: boolean;
   readonly opening: boolean;
   readonly open: () => void;
 }
@@ -74,7 +74,7 @@ export function useOpenAssistant(input: {
   readonly quiet?: boolean;
   readonly onUnavailable?: (message: string) => void;
   readonly onOpenThread: (thread: { environmentId: EnvironmentId; id: ThreadId }) => void;
-}): Omit<AssistantEntry, "needsYouCount" | "hasDecisions"> | null {
+}): Omit<AssistantEntry, "decisionCount" | "incomplete"> | null {
   const { picked, pending, serverConfig } = useAssistantDestination();
   const shell = useEnvironmentShellState(picked?.environmentId ?? null);
   // A connected transport can report capabilities before it delivers the Project list.
@@ -170,13 +170,13 @@ export function useAssistantEntry(
   input: Parameters<typeof useOpenAssistant>[0],
 ): AssistantEntry | null {
   const assistant = useOpenAssistant(input);
-  const { decisions, moves } = useMobileStatusOverview(assistant?.environmentId ?? null);
+  const { decisions, incomplete } = useMobileStatusOverview(assistant?.environmentId ?? null);
   return assistant === null
     ? null
     : {
         ...assistant,
-        needsYouCount: decisions.length + moves.length,
-        hasDecisions: decisions.length > 0,
+        decisionCount: decisions.length,
+        incomplete,
       };
 }
 

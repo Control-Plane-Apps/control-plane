@@ -1,5 +1,5 @@
 import {
-  compareAssistantDecisions,
+  selectAssistantDecisions,
   mergeAssistantStatusBoards,
 } from "@t3tools/client-runtime/state/assistant-home";
 import { peerSupportsStatusActions } from "@t3tools/client-runtime/state/statusActionSupport";
@@ -67,6 +67,7 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
   return useMemo(() => {
     if (homeId === null)
       return {
+        incomplete: false,
         decisions: [],
         moves: [],
         boards: [],
@@ -94,7 +95,6 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
       clientSnapshotSequences,
       machineLabels,
     }).map((board) => ({ ...board, statuses: visibleProjectStatuses(board.statuses) }));
-    const decisions: NeedsYouItem[] = [];
     const machines = new Map(
       query.data?.machines.map((machine) => [machine.environmentId, machine]),
     );
@@ -103,27 +103,20 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
         .filter((status) => statusKindOf(status) === "your-move")
         .map((status) => ({ board, status })),
     );
-    for (const board of boards) {
-      for (const status of board.statuses) {
-        if (statusKindOf(status) !== "decide" || !status.decision || status.decision.answeredAt)
-          continue;
-        decisions.push({
-          ...board,
-          status: { ...status, decision: status.decision },
-          homeId,
-          direct: liveEnvironmentIds.has(board.environmentId),
-          project: projectByKey.get(scopedProjectKey(board.environmentId, board.projectId)) ?? {
-            id: board.projectId,
-            environmentId: board.environmentId,
-            title: board.projectTitle,
-            mark: board.mark,
-            projectIcon: null,
-            faviconPath: null,
-            workspaceRoot: null,
-          },
-        });
-      }
-    }
+    const decisions: NeedsYouItem[] = selectAssistantDecisions(boards).map((item) => ({
+      ...item,
+      homeId,
+      direct: liveEnvironmentIds.has(item.environmentId),
+      project: projectByKey.get(scopedProjectKey(item.environmentId, item.projectId)) ?? {
+        id: item.projectId,
+        environmentId: item.environmentId,
+        title: item.projectTitle,
+        mark: item.mark,
+        projectIcon: null,
+        faviconPath: null,
+        workspaceRoot: null,
+      },
+    }));
     const remoteBoardsNotice =
       query.data &&
       query.data.boards === undefined &&
@@ -136,7 +129,13 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
     return {
       remoteBoardsNotice,
       boards,
-      decisions: decisions.sort(compareAssistantDecisions),
+      decisions,
+      incomplete:
+        homeUnavailable ||
+        boards.some((board) => board.stale) ||
+        !!query.data?.machines.some(
+          (machine) => machine.state !== "online" && !liveEnvironmentIds.has(machine.environmentId),
+        ),
       directIds: liveEnvironmentIds,
       moves: moves.map((move) => ({
         ...move,

@@ -189,7 +189,7 @@ export function useAssistantScreen<
     () =>
       !active || environmentId === null ? null : (
         <AssistantOverview brief={hasConversation ? null : brief} workingOn={workingOn}>
-          <AssistantBoardSections overview={overview} homeId={environmentId} actions={actions} />
+          <AssistantBoardSections overview={overview} actions={actions} />
         </AssistantOverview>
       ),
     [actions, active, environmentId, brief, hasConversation, overview, workingOn],

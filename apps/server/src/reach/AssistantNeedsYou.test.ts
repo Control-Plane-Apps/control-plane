@@ -235,6 +235,30 @@ describe("AssistantNeedsYou", () => {
       }),
     ),
   );
+  for (const legacy of [false, true]) {
+    it.effect(`retains expanded Status details from a ${legacy ? "legacy" : "current"} peer`, () =>
+      run(
+        Effect.gen(function* () {
+          oldPeer = legacy;
+          const decision = {
+            ...QUESTION,
+            detail: "The proof copy uses the new inspection layout.",
+            agents: [ThreadId.make("reviewer")],
+            decision: {
+              ...QUESTION.decision!,
+              why: "The inspector has already signed off on the sample.",
+            },
+          };
+          returned = [decision];
+          const service = yield* make;
+          const result = yield* service.read;
+          const board = result.boards?.find((board) => board.environmentId === peer.id);
+          expect(board?.statuses).toEqual([decision]);
+          expect(scripted.calls.some((call) => call.op === "status.list")).toBe(legacy);
+        }),
+      ),
+    );
+  }
   it.effect("rolls up three legacy action rows from a server-only board with zero questions", () =>
     run(
       Effect.gen(function* () {

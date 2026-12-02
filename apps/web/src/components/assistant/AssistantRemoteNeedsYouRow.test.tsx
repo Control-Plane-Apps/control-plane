@@ -50,7 +50,9 @@ it.each([
     );
   });
   expect(renderer.root.findByType("time").children).toEqual(["3d"]);
-  const button = renderer.root.findAllByType("button")[0]!;
+  const button = renderer.root
+    .findAllByType("button")
+    .find((button) => button.children.includes(label))!;
   expect(button.children).toContain(label);
   await act(async () => button.props.onClick());
   expect(mocks.reply).toHaveBeenLastCalledWith({
@@ -65,7 +67,11 @@ it.each([
     },
   });
   expect(JSON.stringify(renderer.toJSON())).toContain("Answer queued");
-  expect(renderer.root.findAllByType("button")[0]!.props.disabled).toBe(true);
+  expect(
+    renderer.root
+      .findAllByType("button")
+      .find((button) => button.children.includes("Answer queued"))!.props.disabled,
+  ).toBe(true);
   await act(async () => renderer.unmount());
 });
 
@@ -75,7 +81,12 @@ it("starts a composer reply without sending the recommended answer", async () =>
   await act(async () => {
     renderer = create(<AssistantRemoteNeedsYouRow item={item} first now={now} onReply={open} />);
   });
-  await act(async () => renderer.root.findAllByType("button")[1]!.props.onClick());
+  await act(async () =>
+    renderer.root
+      .findAllByType("button")
+      .find((button) => button.children.includes("Other"))!
+      .props.onClick(),
+  );
   expect(open).toHaveBeenCalledTimes(1);
   await act(async () => renderer.unmount());
 });
@@ -92,7 +103,57 @@ it("shows stale questions without allowing an answer", async () => {
       />,
     );
   });
-  expect(renderer.root.findAllByType("button").every((button) => button.props.disabled)).toBe(true);
+  expect(
+    renderer.root
+      .findAllByType("button")
+      .filter((button) => button.props["aria-expanded"] === undefined)
+      .every((button) => button.props.disabled),
+  ).toBe(true);
   expect(JSON.stringify(renderer.toJSON())).toContain("Last known question");
+  await act(async () => renderer.unmount());
+});
+
+it("expands the linked board payload, preserves expansion on refresh and keeps replies independent", async () => {
+  const open = vi.fn();
+  const render = (detail: string) => (
+    <AssistantRemoteNeedsYouRow
+      first
+      now={now}
+      onReply={open}
+      item={{
+        ...item,
+        status: {
+          ...item.status,
+          summary: "Three loading doors share the gate",
+          detail,
+          decision: { ...item.status.decision, why: "Overnight deliveries need the gate code." },
+        },
+      }}
+    />
+  );
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(render("The east gate closes at six."));
+  });
+  const disclosure = () =>
+    renderer.root
+      .findAllByType("button")
+      .find((button) => button.props["aria-expanded"] !== undefined)!;
+  expect(disclosure().props["aria-expanded"]).toBe(false);
+  await act(async () => disclosure().props.onClick());
+  const detailsId = disclosure().props["aria-controls"];
+  expect(renderer.root.findAllByProps({ id: detailsId }).length).toBeGreaterThan(0);
+  expect(JSON.stringify(renderer.toJSON())).toContain("Overnight deliveries need the gate code.");
+  await act(async () => renderer.update(render("The east gate closes at seven.")));
+  expect(disclosure().props["aria-expanded"]).toBe(true);
+  expect(JSON.stringify(renderer.toJSON())).toContain("The east gate closes at seven.");
+  await act(async () =>
+    renderer.root
+      .findAllByType("button")
+      .find((button) => button.children.includes("Other"))!
+      .props.onClick(),
+  );
+  expect(open).toHaveBeenCalledOnce();
+  expect(disclosure().props["aria-expanded"]).toBe(true);
   await act(async () => renderer.unmount());
 });

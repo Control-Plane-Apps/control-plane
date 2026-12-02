@@ -8,6 +8,15 @@ import { AtomRegistry } from "effect/unstable/reactivity";
 import { create, type ReactTestRenderer, type ReactTestRendererJSON } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
 
+// Base UI's tooltip reads `window` on mount, which the node test environment lacks.
+vi.mock("../ui/tooltip", () => ({
+  Tooltip: (props: { children: React.ReactNode }) => <>{props.children}</>,
+  TooltipTrigger: (props: { render: React.ReactElement; children: React.ReactNode }) => (
+    <props.render.type {...(props.render.props as object)}>{props.children}</props.render.type>
+  ),
+  TooltipPopup: () => null,
+}));
+
 const source = vi.hoisted(() => ({
   projects: [] as EnvironmentProject[],
   reach: null as string[] | null,
@@ -45,6 +54,7 @@ vi.mock("~/state/presentation", async () => {
   source.refreshers.push((registry) => registry.refresh(presentations));
   return { environmentPresentations: { presentationsAtom: presentations } };
 });
+vi.mock("~/state/projects", () => ({ projectEnvironment: { automateStatus: {} } }));
 vi.mock("~/state/shell", async () => {
   const { Atom } = await import("effect/unstable/reactivity");
   const Option = await import("effect/Option");
@@ -81,6 +91,7 @@ vi.mock("~/state/entities", () => ({
   useProjects: () => source.projects,
   useThreadShell: () => null,
   useThreadShells: () => [],
+  useThreadShellsForProjectRefs: () => [],
 }));
 vi.mock("../tasks/useTaskActions", () => ({
   useTaskActions: () => ({ available: false, create: vi.fn() }),
@@ -215,7 +226,6 @@ it("shares the list and count across servers using the Assistant home's reach", 
           assistant={{ assistant: { statuses: [] } } as unknown as EnvironmentProject}
           needsYou={rows}
           needsYouStatus={state}
-          asks={[]}
         />
       </>
     );
@@ -236,11 +246,7 @@ it("shares the list and count across servers using the Assistant home's reach", 
       renderer.update(view());
     });
   const assertConsumersAgree = (count: number) => {
-    const badgeNodes = renderer.root.findAll(
-      (node) =>
-        typeof node.props["aria-label"] === "string" &&
-        /questions? needs? you/.test(node.props["aria-label"]),
-    );
+    const badgeNodes = renderer.root.findAllByProps({ "data-testid": "assistant-decision-count" });
     expect(badgeNodes).toHaveLength(count === 0 ? 0 : 1);
     if (count > 0) expect(badgeNodes[0]!.children).toEqual([String(count)]);
     expect(renderer.root.findAllByProps({ "data-testid": "assistant-needs-you-row" })).toHaveLength(
@@ -259,6 +265,9 @@ it("shares the list and count across servers using the Assistant home's reach", 
     1,
   );
   expect(projectRow.findAllByProps({ role: "img", "aria-label": "Working" })).toHaveLength(1);
+  const overview = renderer.root.findByProps({ "data-testid": "assistant-overview" });
+  expect(overview.findAllByProps({ "aria-label": "Projects" })).toHaveLength(0);
+  expect(overview.findAllByType("details")).toHaveLength(0);
   assertConsumersAgree(2);
   expect(renderedText(renderer.toJSON())).toContain("control-plane");
   expect(renderedText(renderer.toJSON())).not.toContain("other");
@@ -365,7 +374,6 @@ it("keeps badge and Overview on the freshest MacBook snapshot through stale peer
           assistant={{ assistant: { statuses: [] } } as unknown as EnvironmentProject}
           needsYou={state.items}
           needsYouStatus={state}
-          asks={[]}
         />
       </>
     );
@@ -387,11 +395,7 @@ it("keeps badge and Overview on the freshest MacBook snapshot through stale peer
     });
   const assertCountAndRow = (projectTitle: string | null) => {
     const rows = renderer.root.findAllByProps({ "data-testid": "assistant-needs-you-row" });
-    const badges = renderer.root.findAll(
-      (node) =>
-        typeof node.props["aria-label"] === "string" &&
-        /questions? needs? you/.test(node.props["aria-label"]),
-    );
+    const badges = renderer.root.findAllByProps({ "data-testid": "assistant-decision-count" });
     expect(rows).toHaveLength(projectTitle === null ? 0 : 1);
     expect(badges).toHaveLength(rows.length);
     if (rows.length) expect(badges[0]!.children).toEqual(["1"]);
@@ -404,10 +408,39 @@ it("keeps badge and Overview on the freshest MacBook snapshot through stale peer
     0,
   );
 
+  const disclosure = () =>
+    renderer.root
+      .findByProps({ "data-testid": "assistant-needs-you-row" })
+      .findAllByType("button")
+      .find((button) => button.props["aria-expanded"] !== undefined)!;
+  await act(async () => disclosure().props.onClick());
+  const detailsId = disclosure().props["aria-controls"];
+  const initial = hometrace.assistant!.statuses![0]!;
+  source.projects = [
+    cp,
+    {
+      ...hometrace,
+      assistant: {
+        ...hometrace.assistant!,
+        statuses: [
+          {
+            ...initial,
+            detail: "Review the revised follow-up.",
+            decision: { ...initial.decision!, openedAt: "2026-11-23T21:25:00.000Z" },
+          },
+        ],
+      },
+    },
+  ];
+  await update();
+  expect(disclosure().props["aria-controls"]).toBe(detailsId);
+  expect(renderedText(renderer.toJSON())).toContain("Review the revised follow-up.");
+
   // The browser disconnects, but its versioned snapshot is still newer than the mini's cache.
   source.peerPhase = "offline";
   await update();
   assertCountAndRow("Hometrace");
+  expect(disclosure().props["aria-controls"]).toBe(detailsId);
   expect(renderedText(renderer.toJSON())).not.toContain("Old cleared question");
   expect(renderedText(renderer.toJSON())).toContain("Last known question, machine unavailable");
   expect(renderedText(renderer.toJSON())).toContain("Could not check MacBook");
@@ -416,7 +449,8 @@ it("keeps badge and Overview on the freshest MacBook snapshot through stale peer
   );
   const staleButtons = renderer.root
     .findAllByProps({ "data-testid": "assistant-needs-you-row" })[0]!
-    .findAllByType("button");
+    .findAllByType("button")
+    .filter((button) => button.props["aria-expanded"] === undefined);
   expect(staleButtons).toHaveLength(2);
   expect(staleButtons.every((button) => button.props.disabled)).toBe(true);
 
@@ -498,7 +532,6 @@ it("falls back to connected Projects without an outage warning only when the agg
           assistant={{ assistant: { statuses: [] } } as unknown as EnvironmentProject}
           needsYou={state.items}
           needsYouStatus={state}
-          asks={[]}
         />
       </>
     );
@@ -527,9 +560,9 @@ it("falls back to connected Projects without an outage warning only when the agg
   expect(renderer.root.findAllByProps({ "data-testid": "assistant-needs-you-row" })).toHaveLength(
     1,
   );
-  expect(renderer.root.findByProps({ "aria-label": "1 question needs you" }).children).toEqual([
-    "1",
-  ]);
+  expect(renderer.root.findByProps({ "data-testid": "assistant-decision-count" }).children).toEqual(
+    ["1"],
+  );
 
   // A real failure, or an unknown tag for a different method, is still an outage.
   source.failure = Cause.die(new Error("Connection lost"));
@@ -606,7 +639,9 @@ it("collects all three actionable rows from a Project board, including legacy ac
     );
   });
   expect(renderedText(renderer.toJSON())).toContain("1 decide · 2 actions");
-  expect(renderer.root.findByProps({ "aria-label": "3 items need you" }).children).toEqual(["3"]);
+  expect(renderer.root.findByProps({ "data-testid": "assistant-decision-count" }).children).toEqual(
+    ["1"],
+  );
   await act(async () => renderer.unmount());
   registry.dispose();
 });

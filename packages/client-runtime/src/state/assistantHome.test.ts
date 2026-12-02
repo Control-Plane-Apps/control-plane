@@ -2,6 +2,7 @@ import {
   ASSISTANT_ASK_ACTIVITY_KIND,
   ASSISTANT_PING_ACTIVITY_KIND,
   assistantAskIdOf,
+  EnvironmentId,
   EventId,
   MessageId,
   ProjectId,
@@ -18,7 +19,7 @@ import {
   collectMoving,
   collectNeedsYou,
   collectPings,
-  pendingAskCards,
+  selectAssistantDecisions,
   withoutGlobalAssistant,
 } from "./assistantHome.ts";
 
@@ -53,6 +54,32 @@ const question = (id: string, openedAt: string, deadline?: string): ProjectStatu
     openedAt,
     ...(deadline ? { deadline } : {}),
   },
+});
+
+it("selects only open Decide rows across legacy and typed Project boards", () => {
+  const board = (mac: string, statuses: ProjectStatus[]) => ({
+    environmentId: EnvironmentId.make(mac),
+    machineLabel: mac,
+    stale: mac === "mini",
+    projectId: ProjectId.make("project"),
+    projectTitle: mac,
+    coordinatorThreadId: ThreadId.make("coordinator"),
+    statuses,
+  });
+  const row = question("typed", AT);
+  const decisions = selectAssistantDecisions([
+    board("mini", [question("legacy", AT), { ...row, decision: undefined }]),
+    board("macbook", [
+      { ...row, kind: "decide" },
+      ...(["your-move", "waiting", "in-progress", "queued"] as const).map((kind) => ({
+        ...row,
+        kind,
+      })),
+      { ...row, decision: { ...row.decision!, answeredAt: AT } },
+      { ...row, dismissedAt: AT },
+    ]),
+  ]);
+  expect(decisions.map((item) => item.status.id).sort()).toEqual(["legacy", "typed"]);
 });
 
 describe("collectNeedsYou", () => {
@@ -153,24 +180,6 @@ describe("collectAskCards", () => {
     expect(card?.targets[1]?.answer).toBeNull();
     expect([...askAnswerMessageIds([card!])]).toEqual([pushId]);
     expect(assistantAskIdOf(pushId)).toBe(askId);
-  });
-
-  it("keeps an ask in Working on until every coordinator replied, or it is dismissed", () => {
-    const partly = collectAskCards(activities, messages);
-    expect(pendingAskCards(partly).map((card) => card.askId)).toEqual([askId]);
-    expect(pendingAskCards(partly, new Set([askId]))).toEqual([]);
-    const both = collectAskCards(activities, [
-      ...messages,
-      {
-        id: MessageId.make(`cp-push:b-coord:cp-send:b-coord:ask:${askId}:uuid`),
-        role: "user" as const,
-        text: 'Result from agent "B" (threadId b-coord): completed\n\nNothing.',
-        createdAt: AT,
-        source: { kind: "agent" as const, threadId: ThreadId.make("b-coord") },
-      },
-    ]);
-    expect(both[0]?.answeredCount).toBe(2);
-    expect(pendingAskCards(both)).toEqual([]);
   });
 
   it("reads pings", () => {

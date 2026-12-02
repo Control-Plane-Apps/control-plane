@@ -4,7 +4,7 @@ import { sentNeedsYouKey } from "./useMobileNeedsYou";
 import { KeyboardAvoidingView, Modal, Platform, Pressable, View } from "react-native";
 
 import { useMinuteNow } from "../../lib/useMinuteNow";
-import { formatElapsed } from "../status/projectStatus.logic";
+import { OverviewStatusDisclosure } from "./OverviewStatusDisclosure";
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
 import { ReplyBar } from "../threads/ComposerReplyBar";
@@ -48,6 +48,8 @@ export function AssistantSectionHeader(props: {
 function NeedsYouCard(props: {
   readonly item: NeedsYouItem;
   readonly sent: boolean;
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
   readonly now: number;
   readonly actions: NeedsYouActions;
 }) {
@@ -71,15 +73,13 @@ function NeedsYouCard(props: {
           <Text className="text-xs text-foreground-muted">{item.machineLabel}</Text>
         )}
       </View>
-      <View className="flex-row items-center gap-2">
-        <Text className="flex-1 text-base leading-[22px] font-t3-semibold">{status.title}</Text>
-        <Text className="text-xs tabular-nums text-foreground-muted">
-          {formatElapsed(status.decision.openedAt, props.now)}
-        </Text>
-      </View>
-      <Text className="text-[15px] leading-[22px] text-foreground-secondary">
-        {status.decision.question}
-      </Text>
+      <OverviewStatusDisclosure
+        {...item}
+        now={props.now}
+        ask={status.decision.question}
+        expanded={props.expanded}
+        onToggle={props.onToggle}
+      />
       <View className="mt-0.5 flex-row flex-wrap items-center gap-1.5">
         <Pressable
           accessibilityLabel={
@@ -182,17 +182,30 @@ export function NeedsYouList(props: {
   readonly actions: NeedsYouActions;
 }) {
   const now = useMinuteNow();
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   return (
     <View className="gap-3">
-      {props.items.map((item) => (
-        <NeedsYouCard
-          key={`${item.project.environmentId}:${item.project.id}:${item.status.id}:${item.status.decision.openedAt}`}
-          now={now}
-          item={item}
-          sent={props.sentKeys.has(sentNeedsYouKey(item))}
-          actions={props.actions}
-        />
-      ))}
+      {props.items.map((item) => {
+        const key = JSON.stringify([item.environmentId, item.projectId, item.status.id]);
+        return (
+          <NeedsYouCard
+            key={sentNeedsYouKey(item)}
+            item={item}
+            now={now}
+            actions={props.actions}
+            sent={props.sentKeys.has(sentNeedsYouKey(item))}
+            expanded={expanded.has(key)}
+            onToggle={() =>
+              setExpanded((current) => {
+                const next = new Set(current);
+                if (next.has(key)) next.delete(key);
+                else next.add(key);
+                return next;
+              })
+            }
+          />
+        );
+      })}
     </View>
   );
 }
