@@ -354,7 +354,7 @@ export function TaskRow(props: {
                 {...listeners}
                 aria-label={`Reorder ${task.title}`}
                 className={cn(
-                  "absolute start-2.5 inline-flex size-4.5 shrink-0 cursor-grab items-center justify-center rounded text-(--text-3) hover:text-(--text) active:cursor-grabbing opacity-0 outline-none",
+                  "absolute start-1 inline-flex size-4.5 shrink-0 cursor-grab items-center justify-center rounded text-(--text-3) hover:text-(--text) active:cursor-grabbing opacity-0 outline-none",
                   "group-hover/task:opacity-100 group-focus-within/task:opacity-100 focus-visible:ring-2 focus-visible:ring-ring",
                   isDragging && "cursor-grabbing opacity-100",
                 )}

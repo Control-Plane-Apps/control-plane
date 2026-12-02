@@ -24,9 +24,9 @@ import {
 import { TaskGripIcon, TaskCheckbox, TaskRow, type TaskRowContext } from "./TaskRow";
 
 /** Reserve the same grip gutter for tasks, completed rows and inline entry. */
-export function TaskGroupCard({ children }: { readonly children: ReactNode }) {
+export function TaskGroup({ children }: { readonly children: ReactNode }) {
   return (
-    <div className="rounded-xl border border-border bg-card [--task-content-start:calc(var(--spacing)*8)] [&>ul:not(:empty)+form]:border-t">
+    <div className="flex flex-col gap-0.5 [--task-content-start:calc(var(--spacing)*7)] -ms-(--task-content-start)">
       {children}
     </div>
   );
@@ -105,7 +105,7 @@ export function TaskList(props: {
       items={ids}
       strategy={reorderable ? verticalListSortingStrategy : noShuffle}
     >
-      <ul aria-label={props.label} className="flex flex-col divide-y divide-border">
+      <ul aria-label={props.label} className="flex flex-col gap-0.5">
         {tasks.map((task) => (
           <TaskRow
             key={task.id}
@@ -153,7 +153,7 @@ export function AddTaskRow(props: {
   const [busy, setBusy] = useState(false);
   return (
     <form
-      className="flex items-center gap-3 rounded-b-[inherit] py-[9px] ps-(--task-content-start) pe-2.5 text-(--text-3) focus-within:bg-(--hover)"
+      className="flex items-center gap-3 rounded-[10px] py-[9px] ps-(--task-content-start) pe-2.5 text-(--text-3) focus-within:bg-(--hover)"
       onSubmit={async (event) => {
         event.preventDefault();
         const title = value.trim();

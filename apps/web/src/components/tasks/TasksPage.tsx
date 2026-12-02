@@ -64,7 +64,7 @@ import {
   AddTaskRow,
   ProposedTasks,
   TaskDragPreview,
-  TaskGroupCard,
+  TaskGroup,
   TaskList,
   TasksSectionLabel,
   useExpandedTask,
@@ -489,12 +489,12 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
         <button
           type="button"
           aria-expanded={showCompleted}
-          className="mt-5 mb-1 cursor-pointer rounded-sm px-2.5 text-[length:var(--fs-secondary)] font-medium text-(--text-3) hover:text-foreground"
+          className="mt-5 mb-1 cursor-pointer rounded-sm text-[length:var(--fs-secondary)] font-medium text-(--text-3) hover:text-foreground"
           onClick={() => setShowCompleted((value) => !value)}
         >
           {showCompleted ? "Completed" : "Show completed"} · {done.length}
         </button>
-        {showCompleted ? <TaskGroupCard>{list(done, label, false)}</TaskGroupCard> : null}
+        {showCompleted ? <TaskGroup>{list(done, label, false)}</TaskGroup> : null}
       </>
     ) : null;
   let aside: ReactNode = null;
@@ -515,9 +515,9 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
       body = (
         <div>
           <div className="pt-4">
-            <TaskGroupCard>
+            <TaskGroup>
               <AddTaskRow onAdd={add({ kind: "date", date: today })} />
-            </TaskGroupCard>
+            </TaskGroup>
           </div>
           {quickAddShortcut ? (
             <p className="flex items-center gap-2 pt-3 text-muted-foreground text-sm">
@@ -532,10 +532,10 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
           {open.length === 0 && proposals.length === 0 ? (
             <p className="py-6 text-muted-foreground text-sm">Nothing on today's plate.</p>
           ) : null}
-          <TaskGroupCard>
+          <TaskGroup>
             {list(open, "Today")}
             <AddTaskRow onAdd={add({ kind: "date", date: today })} />
-          </TaskGroupCard>
+          </TaskGroup>
           {completedSection(done, "Completed today")}
         </div>
       );
@@ -577,10 +577,10 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
           onSave={saveIntent(horizon)}
         />
         <TasksSectionLabel>Committed</TasksSectionLabel>
-        <TaskGroupCard>
+        <TaskGroup>
           {list(committed, "Committed", true, true)}
           <AddTaskRow onAdd={add({ kind: "period", horizon, ...period })} />
-        </TaskGroupCard>
+        </TaskGroup>
         {completedSection(committedTasks(tasks, horizon, today, "completed"))}
       </>
     );
@@ -644,9 +644,9 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
                       Nothing planned · <span className="text-(--text-2)">+ Add</span>
                     </span>
                   </summary>
-                  <TaskGroupCard>
+                  <TaskGroup>
                     <AddTaskRow onAdd={add({ kind: "date", date: group.date })} />
-                  </TaskGroupCard>
+                  </TaskGroup>
                 </details>
               ) : (
                 <>
@@ -659,10 +659,10 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
                       {group.tasks.length} {group.tasks.length === 1 ? "task" : "tasks"}
                     </span>
                   </div>
-                  <TaskGroupCard>
+                  <TaskGroup>
                     {list(group.tasks, formatTaskDayTitle(group.date), true, true)}
                     <AddTaskRow onAdd={add({ kind: "date", date: group.date })} />
-                  </TaskGroupCard>
+                  </TaskGroup>
                 </>
               )}
               {completedSection(
@@ -745,20 +745,20 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
             done.length === 0 ? (
               <p className="py-6 text-muted-foreground text-sm">Nothing completed yet.</p>
             ) : (
-              <TaskGroupCard>{list(done, "Completed", false)}</TaskGroupCard>
+              <TaskGroup>{list(done, "Completed", false)}</TaskGroup>
             )
           ) : (
             <>
               {filter !== "recurring" ? (
-                <TaskGroupCard>
+                <TaskGroup>
                   {list(open, "Tasks", filter !== "all")}
                   <AddTaskRow onAdd={add(addHome)} />
-                </TaskGroupCard>
+                </TaskGroup>
               ) : null}
               {recurring.length > 0 ? (
                 <>
                   {filter === "all" ? <TasksSectionLabel>Recurring</TasksSectionLabel> : null}
-                  <TaskGroupCard>{list(recurring, "Recurring")}</TaskGroupCard>
+                  <TaskGroup>{list(recurring, "Recurring")}</TaskGroup>
                 </>
               ) : null}
               {completedSection(done)}
@@ -786,7 +786,7 @@ export function TasksPage(props: { readonly view: TasksView; readonly search: Ta
               <div
                 ref={mainRef}
                 className={cn(
-                  "@container/tasks mx-auto w-full max-w-[1360px] px-5 pt-8 sm:px-10 sm:pt-10",
+                  "@container/tasks mx-auto w-full max-w-[1360px] ps-8 pe-5 pt-8 sm:px-10 sm:pt-10",
                   selectedTasks.length > 0 ? "pb-28" : "pb-16",
                 )}
               >
