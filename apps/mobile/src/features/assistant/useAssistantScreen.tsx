@@ -5,11 +5,16 @@ import {
   isGlobalAssistant,
 } from "@t3tools/client-runtime/state/assistant-home";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { NativeStackHeaderItem } from "@react-navigation/native-stack";
+import type {
+  NativeStackHeaderItem,
+  NativeStackHeaderItemButton,
+  NativeStackHeaderItemMenu,
+} from "@react-navigation/native-stack";
 import type { OrchestrationThread, ThreadId } from "@t3tools/contracts";
 import { useCallback, useMemo, type ReactNode } from "react";
 
 import type { AndroidHeaderAction } from "../../components/AndroidScreenHeader";
+import { isIPhone } from "../../lib/isIPhone";
 import { useEnvironmentServerConfig, useProjects } from "../../state/entities";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
@@ -134,38 +139,63 @@ export function useAssistantScreen<
   );
 
   const header = useMemo(() => {
-    const iosRightItems: NativeStackHeaderItem[] = [
-      ...[
-        withNativeGlassHeaderItem({
-          type: "button",
-          label: "",
-          accessibilityLabel: `Overview, ${inputCount} need you`,
-          icon: { type: "sfSymbol" as const, name: "tray" as const },
-          identifier: "assistant-needs-you",
-          onPress: seeAllNeedsYou,
-        }),
-      ],
+    const overviewLabel = inputCount > 0 ? `Overview (${inputCount})` : "Overview";
+    const actions = [
+      {
+        label: overviewLabel,
+        icon: "tray" as const,
+        identifier: "assistant-needs-you",
+        onPress: seeAllNeedsYou,
+      },
       ...(canSchedule
         ? [
-            withNativeGlassHeaderItem({
-              type: "button",
-              label: "",
-              accessibilityLabel: "Schedules",
-              icon: { type: "sfSymbol" as const, name: "clock" as const },
+            {
+              label: "Schedules",
+              icon: "clock" as const,
               identifier: "assistant-schedules",
               onPress: openSchedules,
-            }),
+            },
           ]
         : []),
-      withNativeGlassHeaderItem({
-        type: "button",
-        label: "",
-        accessibilityLabel: "Assistant settings",
-        icon: { type: "sfSymbol" as const, name: "gearshape" as const },
+      {
+        label: "Assistant settings",
+        icon: "gearshape" as const,
         identifier: "assistant-settings",
         onPress: openSettings,
-      }),
+      },
     ];
+    const iosRightItems: NativeStackHeaderItem[] = isIPhone
+      ? [
+          withNativeGlassHeaderItem<NativeStackHeaderItemMenu>({
+            type: "menu",
+            label: "",
+            accessibilityLabel:
+              inputCount > 0 ? `Assistant actions, ${inputCount} need you` : "Assistant actions",
+            icon: { type: "sfSymbol", name: "ellipsis" },
+            identifier: "assistant-actions",
+            width: 44,
+            menu: {
+              title: "",
+              items: actions.map(({ label, icon, onPress }) => ({
+                type: "action",
+                label,
+                icon: { type: "sfSymbol", name: icon },
+                onPress,
+              })),
+            },
+          }),
+        ]
+      : actions.map(({ label, icon, identifier, onPress }) =>
+          withNativeGlassHeaderItem<NativeStackHeaderItemButton>({
+            type: "button",
+            label: "",
+            accessibilityLabel:
+              identifier === "assistant-needs-you" ? `Overview, ${inputCount} need you` : label,
+            icon: { type: "sfSymbol" as const, name: icon },
+            identifier,
+            onPress,
+          }),
+        );
     const androidActions: AndroidHeaderAction[] = [
       ...[
         {
