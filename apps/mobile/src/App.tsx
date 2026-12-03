@@ -28,8 +28,9 @@ import { OverlayPortalHost } from "./components/OverlayPortal";
 import { useAssistantDestination } from "./features/assistant/useAssistantEntry";
 import { useWorkspaceState } from "./state/workspace";
 import {
+  decideInitialLaunch,
   InitialLaunchIntent,
-  resolveInitialLaunch,
+  LAUNCH_SPLASH_CAP_MS,
   type InitialLaunch,
 } from "./lib/initialLaunchIntent";
 import { shouldHandleAppLink } from "./lib/appLinking";
@@ -69,26 +70,41 @@ function ResolveIPhoneLaunch({ onReady }: { readonly onReady: (launch: InitialLa
   const url = Linking.useLinkingURL();
   const response = Notifications.useLastNotificationResponse();
   const { state } = useWorkspaceState();
-  const { picked } = useAssistantDestination();
+  const { picked, pending } = useAssistantDestination();
+  const [timedOut, setTimedOut] = useState(false);
   useEffect(() => {
-    if (response === undefined) return;
+    const timer = setTimeout(() => setTimedOut(true), LAUNCH_SPLASH_CAP_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  useEffect(() => {
     const threadId = picked?.project?.assistant?.coordinatorThreadId;
-    // Read the native URL again to catch one delivered as the cached shell hydrated.
-    const launch = resolveInitialLaunch(
-      Linking.getLinkingURL() ?? url,
+    const launch = decideInitialLaunch({
+      // Read the native URL again to catch one delivered as the cached shell hydrated.
+      url: Linking.getLinkingURL() ?? url,
       response,
-      picked && threadId ? { environmentId: picked.environmentId, threadId } : null,
-    );
-    // Keep the launch screen while local storage resolves. Never wait on a server
-    // handshake. A cached coordinator is the initial Thread, with Home beneath it.
-    if (
-      launch.intent === "default" &&
-      !launch.url &&
-      (state.isLoadingConnections || state.hasPendingCachedShell)
-    )
-      return;
-    onReady(launch);
-  }, [onReady, picked, response, state.hasPendingCachedShell, state.isLoadingConnections, url]);
+      // A cached coordinator is the initial Thread, with Home beneath it.
+      assistant: picked && threadId ? { environmentId: picked.environmentId, threadId } : null,
+      localStateLoading: state.isLoadingConnections || state.hasPendingCachedShell,
+      // Nothing cached: an environment still connecting may deliver the Assistant.
+      assistantMayArrive:
+        state.networkStatus !== "offline" &&
+        (pending || state.hasConnectingEnvironment || state.hasPendingShellSnapshot),
+      timedOut,
+    });
+    if (launch !== null) onReady(launch);
+  }, [
+    onReady,
+    pending,
+    picked,
+    response,
+    state.hasConnectingEnvironment,
+    state.hasPendingCachedShell,
+    state.hasPendingShellSnapshot,
+    state.isLoadingConnections,
+    state.networkStatus,
+    timedOut,
+    url,
+  ]);
   return null;
 }
 

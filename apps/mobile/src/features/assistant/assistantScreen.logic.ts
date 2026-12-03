@@ -192,6 +192,19 @@ export function isAssistantPending(
   );
 }
 
+/**
+ * The Assistant overview (brief, Today, Decide, Your move) renders only once
+ * the conversation has loaded. Before that the chat shows its own loading
+ * state, so the launch never shows Today and Tasks ahead of the chat.
+ */
+export function assistantOverviewVisible(input: {
+  readonly active: boolean;
+  readonly hasEnvironment: boolean;
+  readonly detailLoaded: boolean;
+}): boolean {
+  return input.active && input.hasEnvironment && input.detailLoaded;
+}
+
 /** "7:02 AM" in the device's locale. */
 export function briefTimeLabel(iso: string): string {
   const date = new Date(iso);
