@@ -117,8 +117,7 @@ const receivePlan = Effect.gen(function* () {
   const owner = process.env.T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID?.trim();
   if (!holder || holder !== owner) return HttpServerResponse.text("Forbidden", { status: 403 });
   const self = (yield* (yield* ServerEnvironment).getDescriptor).environmentId;
-  const settings = yield* (yield* ServerSettingsService).getSettings;
-  if (self === owner || !Object.hasOwn(settings.agentPlacement.machines, owner)) {
+  if (self === owner) {
     return HttpServerResponse.text("Forbidden", { status: 403 });
   }
   const body = Schema.decodeUnknownOption(Schema.fromJsonString(ClaudePlanAssignment))(
@@ -126,6 +125,7 @@ const receivePlan = Effect.gen(function* () {
   );
   if (Option.isNone(body)) return HttpServerResponse.text("Bad Request", { status: 400 });
   const { instanceId, role, revision, identity } = body.value;
+  const settings = yield* (yield* ServerSettingsService).getSettings;
   const stateDir = (yield* ServerConfig).stateDir;
   const accounts = yield* probeClaudeAccounts(settings, instanceId, stateDir);
   const matches = accounts.filter(

@@ -1298,6 +1298,7 @@ const make = Effect.gen(function* () {
             );
 
       const generated = yield* textGeneration.generateBranchName({
+        claudePlanRole: yield* claudePlanThreadRole(projectionSnapshotQuery, input.threadId),
         cwd,
         message: input.messageText,
         ...(attachments.length > 0 ? { attachments } : {}),

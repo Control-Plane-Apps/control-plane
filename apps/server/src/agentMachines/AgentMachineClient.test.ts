@@ -4,6 +4,7 @@ import {
   AuthTokenExchangeGrantType,
   CommandId,
   MessageId,
+  ProviderInstanceId,
   ThreadId,
   type ClientOrchestrationCommand,
 } from "@t3tools/contracts";
@@ -31,6 +32,7 @@ import {
   fetchPeerThread,
   isPeerCommand,
   requirePeerIdentity,
+  sendClaudePlanAssignment,
   validatePeerBaseUrl,
   type PeerCommand,
 } from "./AgentMachineClient.ts";
@@ -251,6 +253,36 @@ const authInvalid = {
   reason: "invalid_credential",
   traceId: "trace-1",
 };
+
+describe("Claude plan assignments", () => {
+  it.effect("retries an offline or older peer with just the same revision and identity", () => {
+    const assignment = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      role: "projects" as const,
+      revision: 3,
+      identity: "1".repeat(64),
+    };
+    let status = 503;
+    const peer = fakePeer(() => ({
+      status,
+      body: { status: "switched", revision: 3, running: 1 },
+    }));
+    const send = sendClaudePlanAssignment(BASE_URL, "fake-link", assignment);
+    return Effect.gen(function* () {
+      expect((yield* Effect.flip(send)).kind).toBe("rejected");
+      status = 404;
+      expect((yield* Effect.flip(send)).kind).toBe("incompatible");
+      status = 200;
+      expect(yield* send).toEqual({ status: "switched", revision: 3, running: 1 });
+      for (const request of peer.requests) {
+        expect(request.url).toBe(BASE_URL + "/api/agent-machine/claude-plan");
+        expect(request.headers.authorization).toBe("Bearer fake-link");
+        expect(decodeJson(request.body!)).toEqual(assignment);
+      }
+      expect(PEER_COMMAND_ALLOWLIST).not.toContain("server.setClaudePlan");
+    }).pipe(Effect.provide(peer.layer));
+  });
+});
 
 describe("fetchPeerDescriptor and requirePeerIdentity", () => {
   it.effect("reads the descriptor from the well-known route", () => {
