@@ -319,7 +319,9 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
     if (!update) {
       return yield* new ServerProviderUpdateError({
         provider,
-        reason: "This provider does not support one-click updates.",
+        reason:
+          capabilities.manual?.reason ??
+          "Control Plane cannot update this provider install itself.",
       });
     }
 

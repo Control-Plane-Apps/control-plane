@@ -1,4 +1,4 @@
-import { DownloadIcon, XIcon } from "lucide-react";
+import { CopyIcon, DownloadIcon, XIcon } from "lucide-react";
 import { type ReactNode, useSyncExternalStore } from "react";
 import { Button } from "../ui/button";
 
@@ -7,6 +7,8 @@ interface ProviderUpdatePrompt {
   title: string;
   description: ReactNode;
   onUpdate?: () => void;
+  /** Copies the commands for installs Control Plane cannot update itself. */
+  copyAction?: { readonly label: string; readonly onCopy: () => void };
   onSettings: () => void;
   onDismiss: () => void;
 }
@@ -60,6 +62,12 @@ export function SidebarProviderUpdatePrompt() {
         {prompt.onUpdate && (
           <Button size="xs" variant="outline" onClick={prompt.onUpdate}>
             Update
+          </Button>
+        )}
+        {prompt.copyAction && (
+          <Button size="xs" variant="outline" onClick={prompt.copyAction.onCopy}>
+            <CopyIcon aria-hidden="true" />
+            {prompt.copyAction.label}
           </Button>
         )}
         <Button size="xs" variant="ghost" onClick={prompt.onSettings}>

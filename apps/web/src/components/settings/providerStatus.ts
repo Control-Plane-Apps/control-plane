@@ -103,25 +103,24 @@ export function getProviderVersionLabel(version: string | null | undefined) {
 export function getProviderVersionAdvisoryPresentation(
   advisory: ServerProviderVersionAdvisory | undefined,
 ): {
-  readonly detail: string;
+  /** "v0.172.0 to v0.173.0", or just the target when the current one is unknown. */
+  readonly versions: string;
+  /** Why Control Plane will not install it; null when it can. */
+  readonly manualReason: string | null;
   readonly updateCommand: string | null;
-  readonly emphasis: "normal" | "strong";
+  readonly canUpdate: boolean;
 } | null {
   if (!advisory || advisory.status === "current" || advisory.status === "unknown") {
     return null;
   }
-
-  const label = "Update available";
-  const version = advisory.latestVersion;
-  const versionLabel = getProviderVersionLabel(version);
-
+  const current = getProviderVersionLabel(advisory.currentVersion);
+  const latest = getProviderVersionLabel(advisory.latestVersion) ?? "the latest version";
   return {
-    detail:
-      advisory.message ??
-      (versionLabel
-        ? `${label}: install ${versionLabel}.`
-        : `${label}: install the latest provider version.`),
+    versions: current ? `${current} to ${latest}` : latest,
+    manualReason: advisory.canUpdate
+      ? null
+      : (advisory.message ?? "Control Plane cannot update this install itself."),
     updateCommand: advisory.updateCommand,
-    emphasis: "normal" as const,
+    canUpdate: advisory.canUpdate,
   };
 }

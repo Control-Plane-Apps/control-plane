@@ -26,7 +26,6 @@ const LATEST_VERSION_CACHE_TTL_MS = 60 * 60 * 1_000;
 const LATEST_VERSION_TIMEOUT_MS = 4_000;
 const HOMEBREW_INFO_TIMEOUT_MS = 10_000;
 const HOMEBREW_INFO_MAX_BYTES = 256 * 1_024;
-const PROVIDER_UPDATE_ACTION_TOAST_MESSAGE = "Install the update now or review provider settings.";
 
 /**
  * Ownership is re-derived from the executable this often. Installs do not
@@ -67,6 +66,17 @@ export interface ProviderMaintenanceCapabilities {
   readonly latestVersion?: string | null;
   /** Compare native release revisions when the provider does not use plain semver. */
   readonly compareVersions?: (current: string, latest: string) => number;
+  /**
+   * Why Control Plane will not run the update itself, and the command the user
+   * can run instead. Only meaningful when `update` is null.
+   */
+  readonly manual?: ProviderMaintenanceManualUpdate;
+}
+
+export interface ProviderMaintenanceManualUpdate {
+  /** One plain sentence for the user, e.g. why the install is off limits. */
+  readonly reason: string;
+  readonly command: string | null;
 }
 
 export interface ProviderMaintenanceCommandAction {
@@ -171,10 +181,7 @@ export function makeProviderMaintenanceCapabilities(input: {
       : {
           command:
             input.updateCommand ??
-            [
-              quoteUpdateExecutable(input.updateExecutable, platform),
-              ...input.updateArgs.map((arg) => quoteShellWord(arg, platform)),
-            ].join(" "),
+            formatCommand(input.updateExecutable, input.updateArgs, platform),
           executable: input.updateExecutable,
           args: input.updateArgs,
           lockKey: input.updateLockKey,
@@ -191,14 +198,44 @@ export function makeProviderMaintenanceCapabilities(input: {
 export function makeManualOnlyProviderMaintenanceCapabilities(input: {
   readonly provider: ProviderDriverKind;
   readonly packageName: string | null;
+  readonly manual?: ProviderMaintenanceManualUpdate;
 }): ProviderMaintenanceCapabilities {
-  return makeProviderMaintenanceCapabilities({
+  const capabilities = makeProviderMaintenanceCapabilities({
     provider: input.provider,
     packageName: input.packageName,
     updateExecutable: null,
     updateArgs: [],
     updateLockKey: null,
   });
+  return input.manual ? { ...capabilities, manual: input.manual } : capabilities;
+}
+
+function formatCommand(
+  executable: string,
+  args: ReadonlyArray<string>,
+  platform: NodeJS.Platform,
+): string {
+  return [
+    quoteUpdateExecutable(executable, platform),
+    ...args.map((arg) => quoteShellWord(arg, platform)),
+  ].join(" ");
+}
+
+/**
+ * The folder an updater must be able to write. An install this account
+ * cannot change (a root-owned prefix, or one a company device manager put
+ * there) is left to the user rather than failing with a permissions error.
+ */
+const isWritableDirectory = Effect.fn("isWritableDirectory")(function* (directory: string) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  return yield* fileSystem.access(directory, { writable: true }).pipe(
+    Effect.as(true),
+    Effect.orElseSucceed(() => false),
+  );
+});
+
+function readOnlyInstallReason(directory: string): string {
+  return `It is installed in ${directory}, which your account cannot change. It may be managed by your company; if this command fails, ask your IT team to update it.`;
 }
 
 export function normalizeCommandPath(commandPath: string): string {
@@ -365,9 +402,30 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
   }
   const commandPaths = [context.resolvedCommandPath, context.realCommandPath];
   const packageName = definition.npmPackageName;
+  const path = yield* Path.Path;
+  const manualWith = (reason: string, command: string | null) =>
+    makeManualOnlyProviderMaintenanceCapabilities({
+      provider: definition.provider,
+      packageName,
+      manual: { reason, command },
+    });
+  // Codex and Claude both ship an `update` subcommand that finds its own
+  // install method, so it is the safest thing to suggest for an install whose
+  // owner Control Plane could not prove.
+  const selfUpdateCommand = definition.nativeUpdate
+    ? formatCommand(context.resolvedCommandPath, definition.nativeUpdate.args, context.platform)
+    : null;
+  const unknownOwner = manualWith(
+    `Control Plane cannot tell how ${context.resolvedCommandPath} was installed, so it will not run an installer against it.`,
+    selfUpdateCommand,
+  );
 
   const nativeUpdate = definition.nativeUpdate;
   if (nativeUpdate && commandPaths.some((commandPath) => nativeUpdate.isCommandPath(commandPath))) {
+    const installDirectory = path.dirname(context.realCommandPath);
+    if (!(yield* isWritableDirectory(installDirectory))) {
+      return manualWith(readOnlyInstallReason(installDirectory), selfUpdateCommand);
+    }
     return makeProviderMaintenanceCapabilities({
       provider: definition.provider,
       packageName,
@@ -411,6 +469,24 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
   // `Cellar/node/<ver>/lib/node_modules/`, and that is npm's install, not brew's.
   const npmPrefix = yield* resolveNpmGlobalPrefix(context, packageName);
   if (npmPrefix) {
+    const npmArgs = [
+      "install",
+      "-g",
+      "--prefix",
+      npmPrefix,
+      `--allow-scripts=${packageName}`,
+      `${packageName}@latest`,
+    ];
+    // POSIX npm writes the package under `<prefix>/lib/node_modules`; Windows
+    // npm writes it beside the shims in the prefix itself.
+    const packagesDirectory =
+      context.platform === "win32" ? npmPrefix : path.join(npmPrefix, "lib", "node_modules");
+    if (!(yield* isWritableDirectory(packagesDirectory))) {
+      return manualWith(
+        readOnlyInstallReason(packagesDirectory),
+        formatCommand("npm", npmArgs, context.platform),
+      );
+    }
     // npm 12 blocks install scripts by default (empty allow-scripts allowlist)
     // and still exits 0, so a package whose postinstall finishes the install
     // (claude copies its native binary over a placeholder stub) is left broken
@@ -420,14 +496,7 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
       provider: definition.provider,
       packageName,
       updateExecutable: "npm",
-      updateArgs: [
-        "install",
-        "-g",
-        "--prefix",
-        npmPrefix,
-        `--allow-scripts=${packageName}`,
-        `${packageName}@latest`,
-      ],
+      updateArgs: npmArgs,
       updateLockKey: `npm-global:${normalizeCommandPath(npmPrefix)}`,
     });
   }
@@ -436,13 +505,20 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
   if (homebrew) {
     // Mise shims resolve to the version manager, not the provider.
     if (homebrew.kind === "formula" && homebrew.name.toLowerCase() === "mise") {
-      return manual;
+      return unknownOwner;
     }
+    const args =
+      homebrew.kind === "cask" ? ["upgrade", "--cask", homebrew.name] : ["upgrade", homebrew.name];
+    const brewCommand = ["brew", ...args].join(" ");
+    const brewNotFound = manualWith(
+      "It was installed with Homebrew, but Control Plane cannot find the brew command that manages it.",
+      brewCommand,
+    );
     const brewPath = yield* resolveCommandPath("brew", { env: context.env }).pipe(
       Effect.catchTags({ CommandResolutionError: () => Effect.succeed(null) }),
     );
     if (!brewPath) {
-      return manual;
+      return brewNotFound;
     }
     // A keg-shaped path is only Homebrew's if it sits under the prefix of the
     // `brew` that would upgrade it; `brew --prefix` is a cheap shell script.
@@ -455,10 +531,8 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
       !realBrewPrefix ||
       normalizeCommandPath(realBrewPrefix) !== normalizeCommandPath(homebrew.prefix)
     ) {
-      return manual;
+      return brewNotFound;
     }
-    const args =
-      homebrew.kind === "cask" ? ["upgrade", "--cask", homebrew.name] : ["upgrade", homebrew.name];
     // Homebrew lags npm by hours on every release, so compare against what
     // `brew upgrade` can actually deliver.
     const info = yield* runHomebrew(brewPath, ["info", "--json=v2", homebrew.name], context.env);
@@ -468,12 +542,12 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
       updateExecutable: brewPath,
       updateArgs: args,
       updateLockKey: "homebrew",
-      updateCommand: ["brew", ...args].join(" "),
+      updateCommand: brewCommand,
       latestVersion: info ? parseHomebrewLatestVersion(info, homebrew) : null,
     });
   }
 
-  return manual;
+  return unknownOwner;
 });
 
 /**
@@ -589,26 +663,20 @@ export const makeCachedProviderMaintenanceResolution = Effect.fn(
     options?.fresh ? invalidate.pipe(Effect.andThen(cached)) : cached;
 });
 
-function deriveVersionAdvisory(input: {
+function deriveVersionStatus(input: {
   readonly currentVersion: string | null;
   readonly latestVersion: string | null;
   readonly compareVersions?: (current: string, latest: string) => number;
-}): Pick<ServerProviderVersionAdvisory, "status" | "message"> {
-  if (!input.currentVersion) {
-    return { status: "unknown", message: null };
+}): ServerProviderVersionAdvisory["status"] {
+  if (!input.currentVersion || !input.latestVersion) {
+    return "unknown";
   }
-  if (!input.latestVersion) {
-    return { status: "unknown", message: null };
-  }
-  if (
-    (input.compareVersions ?? compareSemverVersions)(input.currentVersion, input.latestVersion) < 0
-  ) {
-    return {
-      status: "behind_latest",
-      message: PROVIDER_UPDATE_ACTION_TOAST_MESSAGE,
-    };
-  }
-  return { status: "current", message: null };
+  return (input.compareVersions ?? compareSemverVersions)(
+    input.currentVersion,
+    input.latestVersion,
+  ) < 0
+    ? "behind_latest"
+    : "current";
 }
 
 export function createProviderVersionAdvisory(input: {
@@ -621,20 +689,25 @@ export function createProviderVersionAdvisory(input: {
   const capabilities =
     input.maintenanceCapabilities ?? makeManualProviderMaintenanceCapabilities(input.driver);
   const latestVersion = input.latestVersion ?? null;
-  const advisory = deriveVersionAdvisory({
+  const status = deriveVersionStatus({
     currentVersion: input.currentVersion,
     latestVersion,
     ...(capabilities.compareVersions ? { compareVersions: capabilities.compareVersions } : {}),
   });
+  const canUpdate = capabilities.update !== null;
+  // A one-click install needs no explanation. A manual one says why Control
+  // Plane will not run it and hands over the command, so `updateCommand`
+  // with `canUpdate: false` means "copy and run this yourself".
+  const manual = canUpdate ? null : (capabilities.manual ?? null);
 
   return {
-    status: advisory.status,
+    status,
     currentVersion: input.currentVersion,
     latestVersion,
-    updateCommand: capabilities.update?.command ?? null,
-    canUpdate: capabilities.update !== null,
+    updateCommand: capabilities.update?.command ?? manual?.command ?? null,
+    canUpdate,
     checkedAt: input.checkedAt ?? null,
-    message: advisory.message,
+    message: status === "behind_latest" ? (manual?.reason ?? null) : null,
   };
 }
 

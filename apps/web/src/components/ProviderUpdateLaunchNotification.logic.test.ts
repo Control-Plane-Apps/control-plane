@@ -11,6 +11,7 @@ import { AsyncResult } from "effect/unstable/reactivity";
 import {
   buildLocalEnvironmentUpdateGroups,
   canOneClickUpdateProviderCandidate,
+  collectManualProviderUpdateCommands,
   collectProviderUpdateCandidates,
   collectProviderUpdateOutcomeSnapshots,
   collectUpdatedProviderSnapshots,
@@ -289,7 +290,7 @@ describe("provider update launch notification logic", () => {
     });
   });
 
-  it("describes settings-only updates without one-click support", () => {
+  it("points installs Control Plane cannot update at the Terminal command", () => {
     const view = getProviderUpdateInitialToastView({
       updateProviders: [
         updateCandidate({ driver: driver("codex"), canUpdate: false }),
@@ -298,7 +299,36 @@ describe("provider update launch notification logic", () => {
       oneClickProviders: [],
     });
 
-    expect(view.description).toBe("Codex and Cursor can be updated from provider settings.");
+    expect(view.description).toBe(
+      "Control Plane cannot update these installs itself. Copy the update command and run it in Terminal.",
+    );
+  });
+
+  it("names which providers update in place and which need Terminal", () => {
+    const codex = updateCandidate({ driver: driver("codex") });
+    const claude = updateCandidate({
+      driver: driver("claudeAgent"),
+      canUpdate: false,
+      updateCommand: "/usr/local/bin/claude update",
+    });
+    const view = getProviderUpdateInitialToastView({
+      updateProviders: [codex, claude],
+      oneClickProviders: [codex],
+    });
+
+    expect(view.description).toBe("Update installs Codex. Claude must be updated in Terminal.");
+    expect(collectManualProviderUpdateCommands([codex, claude], [codex])).toEqual([
+      { provider: claude, command: "/usr/local/bin/claude update" },
+    ]);
+  });
+
+  it("offers nothing to copy when a manual install has no known command", () => {
+    const unknown = updateCandidate({
+      driver: driver("cursor"),
+      canUpdate: false,
+      updateCommand: null,
+    });
+    expect(collectManualProviderUpdateCommands([unknown], [])).toEqual([]);
   });
 
   it("uses server update state for running progress", () => {
