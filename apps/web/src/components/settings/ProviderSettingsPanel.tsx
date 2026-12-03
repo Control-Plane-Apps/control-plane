@@ -1,3 +1,4 @@
+import { ClaudePlansSettings } from "./ClaudePlansSettings";
 import { SettingsGroup } from "./SettingsGroup";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { useAtomValue } from "@effect/atom-react";
@@ -542,6 +543,9 @@ function AccessGatedProviderSettings({
     <EnvironmentProviderSettings
       environmentId={environment.environmentId}
       environmentLabel={environment.label}
+      claudePlanSelection={
+        environment.serverConfig?.environment.capabilities?.claudePlanSelection === true
+      }
       readOnly={access.kind === "read-only"}
       deviceTabs={deviceTabs}
       targetInstanceId={targetInstanceId}
@@ -553,11 +557,13 @@ export function EnvironmentProviderSettings({
   environmentId,
   environmentLabel,
   readOnly = false,
+  claudePlanSelection = false,
   deviceTabs,
   targetInstanceId,
 }: {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
+  readonly claudePlanSelection?: boolean;
   readonly deviceTabs?: ReactNode;
   readonly targetInstanceId?: ProviderInstanceId | undefined;
   /**
@@ -985,8 +991,23 @@ export function EnvironmentProviderSettings({
     );
   };
 
+  const claudeRow =
+    selectedRow?.driver === "claudeAgent"
+      ? selectedRow
+      : rows.find((row) => row.driver === "claudeAgent" && row.isDefault);
+
   return (
     <>
+      {claudePlanSelection && claudeRow && (
+        <ClaudePlansSettings
+          key={environmentId + ":" + claudeRow.instanceId}
+          environmentId={environmentId}
+          environmentLabel={environmentLabel}
+          instanceId={claudeRow.instanceId}
+          instance={claudeRow.instance}
+          readOnly={readOnly}
+        />
+      )}
       <SettingsSection {...searchableSetting("providers")} hideTitle variant="plain">
         <div className="flex min-h-11 min-w-0 items-center gap-2 px-3 sm:px-4">
           {deviceTabs}

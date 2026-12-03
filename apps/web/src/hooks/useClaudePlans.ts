@@ -1,0 +1,221 @@
+import { useAtomValue } from "@effect/atom-react";
+import { getClaudePlans, setClaudePlan } from "@t3tools/client-runtime/claude-plans";
+import {
+  createRuntimeCommand,
+  squashAtomCommandFailure,
+  type AtomCommandResult,
+} from "@t3tools/client-runtime/state/runtime";
+import {
+  ClaudeSettings,
+  ProviderInstanceId,
+  type ClaudePlanRole,
+  type ClaudePlanState,
+  type EnvironmentId,
+  type ExecutionEnvironmentDescriptor,
+  type SetClaudePlanInput,
+} from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+import * as Option from "effect/Option";
+import { Atom } from "effect/unstable/reactivity";
+import { useCallback, useEffect, useMemo } from "react";
+import { createStore, useStore } from "zustand";
+
+import { anchoredToastManager, toastManager } from "../components/ui/toast";
+import { connectionAtomRuntime } from "../connection/runtime";
+import { useServerConfigs } from "../state/entities";
+import { useEnvironment, usePrimaryEnvironmentId } from "../state/environments";
+import { useAtomCommand } from "../state/use-atom-command";
+
+const defaultInstance = ProviderInstanceId.make("claudeAgent");
+const readPlans = createRuntimeCommand(connectionAtomRuntime, {
+  label: "Read Claude plans",
+  execute: (input: {
+    environment: ExecutionEnvironmentDescriptor;
+    instanceId: ProviderInstanceId;
+  }) => getClaudePlans(input.environment, input.instanceId),
+});
+const writePlan = createRuntimeCommand(connectionAtomRuntime, {
+  label: "Change Claude plan",
+  execute: (input: { environment: ExecutionEnvironmentDescriptor; change: SetClaudePlanInput }) =>
+    setClaudePlan(input.environment, input.change),
+});
+
+interface PlanView {
+  state?: ClaudePlanState;
+  pending: boolean;
+  error: string | null;
+  read: symbol | null;
+}
+
+const planStore = Atom.family((_key: string) =>
+  Atom.make(() => createStore<PlanView>(() => ({ pending: false, error: null, read: null }))),
+);
+
+function errorMessage(result: Extract<AtomCommandResult<unknown, unknown>, { _tag: "Failure" }>) {
+  const cause = squashAtomCommandFailure(result);
+  return cause instanceof Error ? cause.message : "Could not reach the Claude plan owner.";
+}
+
+const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
+
+function selectedAccountId(
+  state: ClaudePlanState | undefined,
+  role: ClaudePlanRole,
+  defaultFolder: string | undefined,
+) {
+  if (!state) return null;
+  const selected = state[role].accountId;
+  if (selected !== null)
+    return state.accounts.some((account) => account.id === selected) ? selected : null;
+  const matches = state.accounts.filter((account) => account.configDir.trim() === defaultFolder);
+  return matches.length === 1 ? matches[0]!.id : null;
+}
+
+export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId = defaultInstance) {
+  const primaryId = usePrimaryEnvironmentId();
+  const configs = useServerConfigs();
+  const id = environmentId === undefined ? primaryId : environmentId;
+  const config = id ? configs.get(id) : undefined;
+  const descriptor = config?.environment;
+  const ownerId = config?.settings.claudePlanOwnerEnvironmentId ?? id;
+  const environment = useMemo(
+    () =>
+      descriptor && ownerId ? { ...descriptor, claudePlanOwnerEnvironmentId: ownerId } : undefined,
+    [descriptor, ownerId],
+  );
+  const settings = ownerId ? configs.get(ownerId)?.settings : undefined;
+  const instance = settings?.providerInstances[instanceId];
+  const defaultFolder = useMemo(() => {
+    if (!settings) return undefined;
+    if (!instance)
+      return instanceId === defaultInstance ? settings.providers.claudeAgent.homePath : undefined;
+    return Option.getOrUndefined(decodeClaudeSettings(instance.config ?? {}))?.homePath;
+  }, [settings, instance, instanceId]);
+  const owner = useEnvironment(ownerId ?? null);
+  const supported =
+    environment?.capabilities.claudePlanSelection === true &&
+    (!owner?.serverConfig ||
+      owner.serverConfig.environment.capabilities.claudePlanSelection === true);
+  const offline = owner?.connection.phase !== "connected";
+  const store = useAtomValue(planStore(JSON.stringify([ownerId, instanceId])));
+  const view = useStore(store);
+  const read = useAtomCommand(readPlans, { reportFailure: false });
+  const write = useAtomCommand(writePlan, { reportFailure: false });
+
+  const refresh = useCallback(async () => {
+    if (!environment || !supported || offline || store.getState().pending || store.getState().read)
+      return;
+    const token = Symbol();
+    store.setState({ read: token });
+    const result = await read({ environment, instanceId });
+    if (store.getState().read !== token) return;
+    store.setState(
+      result._tag === "Success"
+        ? { state: result.value, error: null, read: null }
+        : { error: errorMessage(result), read: null },
+    );
+  }, [environment, supported, offline, store, read, instanceId]);
+
+  useEffect(() => {
+    if (!supported || offline) return;
+    void refresh();
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [supported, offline, refresh]);
+
+  const waiting = view.state?.machines.some((machine) => machine.status === "waiting");
+  useEffect(() => {
+    if (!waiting || !supported || offline) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [waiting, supported, offline, refresh]);
+
+  async function change(input: SetClaudePlanInput, undoing = false, anchor?: HTMLElement | null) {
+    if (!supported || !environment || store.getState().pending) return;
+    if (offline) {
+      toastManager.add({ type: "error", title: "The Claude plan owner is offline." });
+      return;
+    }
+    store.setState({ pending: true, read: null });
+    const result = await write({ environment, change: input });
+    if (result._tag === "Failure") {
+      const message = errorMessage(result);
+      if (/choice changed|revision conflict/i.test(message)) {
+        const latest = await read({ environment, instanceId });
+        const title =
+          latest._tag === "Success"
+            ? "The Claude plan choice changed. Try again."
+            : errorMessage(latest);
+        store.setState({
+          ...(latest._tag === "Success" && { state: latest.value }),
+          pending: false,
+          error: title,
+        });
+        toastManager.add({ type: "error", title });
+      } else {
+        store.setState({ pending: false, error: message });
+        toastManager.add({ type: "error", title: message });
+      }
+      return;
+    }
+    const { state, undo } = result.value;
+    store.setState({ state, pending: false, error: null });
+    const label = (role: ClaudePlanRole) =>
+      state.accounts.find((account) => account.id === selectedAccountId(state, role, defaultFolder))
+        ?.label ?? "the default plan";
+    const machines = state.machines.filter((machine) => machine.role === input.role);
+    const switched = machines.filter((machine) => machine.status === "switched").length;
+    const previous =
+      input.role === "projects"
+        ? "Assistant stays on " + label("assistant")
+        : "Projects stay on " + label("projects");
+    const title =
+      input.role === "projects"
+        ? "Projects now use " + label("projects")
+        : "Assistant now uses " + label("assistant");
+    const manager = anchor?.isConnected ? anchoredToastManager : toastManager;
+    const toastId = manager.add({
+      ...(anchor?.isConnected && {
+        positionerProps: { anchor, side: "top", align: "start" } as const,
+      }),
+      type: "success",
+      title,
+      description: `${previous}. ${switched} of ${machines.length} ${machines.length === 1 ? "machine" : "machines"} switched.`,
+      ...(!undoing && {
+        actionProps: {
+          children: "Undo",
+          onClick: () => {
+            if (store.getState().pending) return;
+            manager.close(toastId);
+            void change(undo, true, anchor);
+          },
+        },
+      }),
+    });
+  }
+
+  function select(role: ClaudePlanRole, accountId: string, anchor?: HTMLElement | null) {
+    const current = store.getState().state;
+    if (!current || selectedAccountId(current, role, defaultFolder) === accountId) return;
+    return change(
+      { instanceId, role, accountId, expectedRevision: current[role].revision },
+      false,
+      anchor,
+    );
+  }
+
+  return {
+    supported,
+    selectedAccountIds: {
+      assistant: selectedAccountId(supported ? view.state : undefined, "assistant", defaultFolder),
+      projects: selectedAccountId(supported ? view.state : undefined, "projects", defaultFolder),
+    },
+    state: supported ? view.state : undefined,
+    pending: view.pending,
+    error: supported && offline ? "The Claude plan owner is offline." : view.error,
+    refresh,
+    select,
+  };
+}
