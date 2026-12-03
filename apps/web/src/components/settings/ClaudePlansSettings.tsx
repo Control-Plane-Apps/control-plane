@@ -342,16 +342,12 @@ export function ClaudePlansSettings({
   const config =
     typeof instance.config === "object" && instance.config !== null ? instance.config : {};
   const accounts = "accounts" in config && isAccountList(config.accounts) ? config.accounts : [];
-  const currentEnv = environments.find((entry) => entry.environmentId === environmentId);
   const names = new Map<string, string>(
     Object.entries(settings.agentPlacement.machines).map(([id, machine]) => [id, machine.label]),
   );
   names.set(environmentId, environmentLabel);
   for (const env of environments) names.set(env.environmentId, env.label);
-  const owner =
-    settings.claudePlanOwnerEnvironmentId ??
-    currentEnv?.serverConfig?.environment.claudePlanOwnerEnvironmentId ??
-    environmentId;
+  const owner = settings.claudePlanOwnerEnvironmentId ?? environmentId;
   const state = plans.state;
   return (
     <div className="space-y-4">

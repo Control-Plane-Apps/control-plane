@@ -3,12 +3,14 @@ import { act, type PropsWithChildren } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
+import { Select } from "../ui/select";
 import { ClaudePlansSettings } from "./ClaudePlansSettings";
 
 const fixture = vi.hoisted(() => ({
   persist: vi.fn(),
   refresh: vi.fn(),
   settings: {
+    claudePlanOwnerEnvironmentId: null,
     agentPlacement: { machines: {} },
     providerInstances: { another: { driver: "codex" } },
   },
@@ -17,7 +19,17 @@ vi.mock("~/hooks/useSettings", () => ({ useEnvironmentSettings: () => fixture.se
 vi.mock("~/hooks/useClaudePlans", () => ({
   useClaudePlans: () => ({ supported: true, state: { accounts: [] }, refresh: fixture.refresh }),
 }));
-vi.mock("~/state/environments", () => ({ useEnvironments: () => ({ environments: [] }) }));
+vi.mock("~/state/environments", () => ({
+  useEnvironments: () => ({
+    environments: [
+      {
+        environmentId: "remote",
+        label: "Studio",
+        serverConfig: { environment: { claudePlanOwnerEnvironmentId: "previous-owner" } },
+      },
+    ],
+  }),
+}));
 vi.mock("~/state/server", () => ({ serverEnvironment: { updateSettings: {} } }));
 vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => fixture.persist }));
 vi.mock("../assistant/AssistantHomeSection", () => ({ useAssistantHomeStatus: vi.fn() }));
@@ -67,6 +79,7 @@ it("edits accounts on the selected machine while preserving stable IDs and unrel
       />,
     );
   });
+  expect(renderer.root.findByType(Select).props.value).toBe(environmentId);
   const inputs = () => renderer.root.findAllByType("input");
   const buttons = () => renderer.root.findAllByType("button");
   expect(renderer.root.findAllByType("table")).toHaveLength(0);
