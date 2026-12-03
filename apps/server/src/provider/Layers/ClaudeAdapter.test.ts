@@ -108,6 +108,8 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
     }
   }
 
+  initializationResult = (): Promise<unknown> => Promise.resolve({});
+
   readonly setModel = async (model?: string): Promise<void> => {
     this.setModelCalls.push(model);
   };
@@ -693,13 +695,16 @@ describe("ClaudeAdapterLive", () => {
         });
         return Effect.gen(function* () {
           const adapter = yield* ClaudeAdapter;
-          harness.query.emit({
-            type: "result",
-            subtype: confirmed ? "success" : "error_during_execution",
-            is_error: !confirmed,
-            num_turns: 0,
-            session_id: CLAUDE_ORIGINAL_SESSION_ID,
-          } as SDKMessage);
+          if (!confirmed) {
+            harness.query.initializationResult = () => new Promise(() => {});
+            harness.query.emit({
+              type: "result",
+              subtype: confirmed ? "success" : "error_during_execution",
+              is_error: !confirmed,
+              num_turns: 0,
+              session_id: CLAUDE_ORIGINAL_SESSION_ID,
+            } as SDKMessage);
+          }
           const started = yield* adapter
             .startSession({
               threadId: THREAD_ID,
