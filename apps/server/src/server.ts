@@ -95,6 +95,7 @@ import { ProjectCoordinatorMoveLive } from "./reach/ProjectCoordinatorMove.ts";
 import { AssistantHomeLive } from "./reach/AssistantHome.ts";
 import { AssistantNeedsYouLive } from "./reach/AssistantNeedsYou.ts";
 import { reachRouteLayer } from "./reach/route.ts";
+import { projectListRoute } from "./agentMachines/projectListInbox.ts";
 import { linkTokenRouteLayer } from "./agentMachines/linkTokenRoute.ts";
 import * as AgentCompletionReactor from "./orchestration/AgentCompletionReactor.ts";
 import * as StatusDeadlineReactor from "./orchestration/StatusDeadlineReactor.ts";
@@ -644,6 +645,7 @@ export const makeRoutesLayer = Layer.mergeAll(
     scheduleFireRouteLayer,
     reachRouteLayer,
     linkTokenRouteLayer,
+    projectListRoute,
     pushDevicesRouteLayer,
     pushActionRouteLayer,
     deviceHubProxyRouteLayer,

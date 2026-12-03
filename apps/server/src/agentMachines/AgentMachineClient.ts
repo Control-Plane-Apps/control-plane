@@ -540,3 +540,9 @@ export const retirePeerToken = (
   token: string,
 ): Effect.Effect<void, PeerError, HttpClient.HttpClient> =>
   postLinkToken(baseUrl, LINK_RETIRE_ROUTE_PATH, token, {}).pipe(Effect.asVoid);
+
+export const pushProjectList = (
+  baseUrl: string,
+  token: string,
+  body: import("@t3tools/contracts").MachineProjectUpdate,
+) => postLinkToken(baseUrl, "/api/agent-machine/project-list", token, body).pipe(Effect.asVoid);

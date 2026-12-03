@@ -1,3 +1,4 @@
+import { ProjectListSwitch } from "./ProjectListSwitch";
 import {
   AgentIntegration,
   LOCAL_AGENT_MACHINE,
@@ -476,6 +477,11 @@ function AgentMachinesBody({
   return (
     <>
       <AgentMachinesView
+        sharingEnvironmentId={
+          environment.serverConfig?.environment?.capabilities.projectListPushV1
+            ? environmentId
+            : undefined
+        }
         environmentLabel={environment.label}
         localKind={resolveEnvironmentMachineKind(environment.serverConfig)}
         localSubtitle={environmentTransportLabel(environment)}
@@ -539,6 +545,7 @@ const noRelink = () => {};
 const noCreateLink = () => {};
 
 export function AgentMachinesView({
+  sharingEnvironmentId,
   environmentLabel,
   localKind,
   localSubtitle,
@@ -558,6 +565,7 @@ export function AgentMachinesView({
   onRelink = noRelink,
   onCreateLink = noCreateLink,
 }: {
+  readonly sharingEnvironmentId?: EnvironmentId | undefined;
   readonly environmentLabel: string;
   readonly localKind: EnvironmentMachineKind;
   readonly localSubtitle: ReactNode;
@@ -717,16 +725,23 @@ export function AgentMachinesView({
               </span>
             }
             below={
-              (status?.detail && status.status !== "connected") || renewalLine !== null ? (
-                <div className="grid gap-0.5">
-                  {status?.detail && status.status !== "connected" ? (
-                    <p className="text-xs break-words text-muted-foreground/70">{status.detail}</p>
-                  ) : null}
-                  {renewalLine !== null ? (
-                    <p className="text-xs break-words text-muted-foreground/70">{renewalLine}</p>
-                  ) : null}
-                </div>
-              ) : null
+              <>
+                {sharingEnvironmentId && (
+                  <ProjectListSwitch environmentId={sharingEnvironmentId} id={machine.id} />
+                )}
+                {(status?.detail && status.status !== "connected") || renewalLine !== null ? (
+                  <div className="grid gap-0.5">
+                    {status?.detail && status.status !== "connected" ? (
+                      <p className="text-xs break-words text-muted-foreground/70">
+                        {status.detail}
+                      </p>
+                    ) : null}
+                    {renewalLine !== null ? (
+                      <p className="text-xs break-words text-muted-foreground/70">{renewalLine}</p>
+                    ) : null}
+                  </div>
+                ) : null}
+              </>
             }
           >
             {needsRelink ? (

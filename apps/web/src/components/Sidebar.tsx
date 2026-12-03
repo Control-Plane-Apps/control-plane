@@ -1,3 +1,4 @@
+import { SharedProjectLists } from "./sidebar/SharedProjectLists";
 import { SidebarWorkingDot } from "./sidebar/SidebarWorkingDot";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -4695,6 +4696,8 @@ export default function Sidebar() {
                         }
                       }
                     }
+                    if (!settledViewOpen && assistantsSectionExpanded && !projectScopeKey)
+                      items.push(<SharedProjectLists key="shared-projects" />);
                     return items;
                   })()}
                 </ul>

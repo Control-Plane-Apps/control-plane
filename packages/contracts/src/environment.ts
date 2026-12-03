@@ -166,6 +166,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   assistantStatusActions: Schema.optionalKey(Schema.Boolean),
   /** The relay accepts unversioned clarifying questions with a separate retry id. */
   assistantStatusQuestions: Schema.optionalKey(Schema.Boolean),
+  projectListPushV1: Schema.optionalKey(Schema.Boolean),
   /** Server stores personal Tasks (`tasks` on the shell snapshot). Absent on older
       and upstream servers, so clients hide Tasks. */
   tasks: Schema.optionalKey(Schema.Boolean),

@@ -63,3 +63,4 @@ export * from "./projectCoordinatorMove.ts";
 export * from "./remoteAgentRecord.ts";
 
 export * from "./projectMark.ts";
+export * from "./machineProjectList.ts";

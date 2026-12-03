@@ -7,9 +7,13 @@
  * @module AgentMachines
  */
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { expireProjectLists, readProjectLists } from "./projectListInbox.ts";
+import { projectListProjection } from "./projectListProjection.ts";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import * as NodeCrypto from "node:crypto";
 import {
+  MACHINE_PROJECT_LIST_REFRESH,
+  MachineProjectListJson,
   supportsAssistantStatusActions,
   CommandId,
   HANDOFF_TRANSCRIPT_MAX_CHARS,
@@ -48,6 +52,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionSnapshotQuery from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
+  pushProjectList,
   dispatchPeerCommand,
   exchangePairingCredential,
   fetchPeerDescriptor,
@@ -131,6 +136,8 @@ export interface PlacementInputs {
 }
 
 export interface AgentMachinesShape {
+  readonly syncProjectLists?: Effect.Effect<void>;
+  readonly projectListUi?: AgentMachinesShape["manage"];
   readonly manage: (
     input: AgentMachinesInput,
   ) => Effect.Effect<AgentMachinesResult, AgentMachinesError>;
@@ -672,6 +679,11 @@ const make = Effect.gen(function* () {
         tokenLock.withPermit,
       );
       const existing = (yield* placementSettings).machines[descriptor.environmentId];
+      if (!existing) {
+        yield* sql`UPDATE machine_project_outbox SET enabled=0,digest='deleted' WHERE destination=${descriptor.environmentId}`.pipe(
+          Effect.mapError(() => fail("Could not reset Project sharing.")),
+        );
+      }
       yield* settingsService
         .updateSettings({
           agentPlacement: {
@@ -714,15 +726,116 @@ const make = Effect.gen(function* () {
       yield* retirePeerToken(config.baseUrl, stored.value.token);
     }).pipe(withHttp, Effect.ignore);
 
+  const listLock = yield* Semaphore.make(1);
+  const pushList = (id: string) =>
+    Effect.gen(function* () {
+      const [state] = yield* sql<{ enabled: number; digest: string | null; sent: number }>`
+      SELECT enabled,digest,sent FROM machine_project_outbox WHERE destination=${id}`;
+      if (!state || (!state.enabled && state.digest === "deleted")) return;
+      const list = state.enabled
+        ? yield* projectListProjection(id, yield* store.listForStatus).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          )
+        : null;
+      const digest = list
+        ? NodeCrypto.createHash("sha256")
+            .update(Schema.encodeSync(MachineProjectListJson)(list))
+            .digest("hex")
+        : "deleted";
+      const now = yield* nowMs;
+      if (digest === state.digest && now - state.sent < MACHINE_PROJECT_LIST_REFRESH) return;
+      const sender = yield* environment.getEnvironmentId;
+      const [next] = yield* sql<{
+        revision: number;
+      }>`UPDATE machine_project_outbox SET revision=revision+1 WHERE destination=${id} RETURNING revision`;
+      if (!next) return;
+      yield* withPeer(id, ({ baseUrl, token }) =>
+        Effect.gen(function* () {
+          const descriptor = yield* requirePeerIdentity(baseUrl, id);
+          if (!descriptor.capabilities.projectListPushV1)
+            return yield* new PeerError({ kind: "incompatible", detail: "Update required" });
+          yield* pushProjectList(baseUrl, token, {
+            version: 1,
+            sender,
+            revision: next.revision,
+            list,
+          });
+        }),
+      );
+      yield* sql`UPDATE machine_project_outbox SET digest=${digest},sent=${now} WHERE destination=${id}`;
+    });
+  const disableList = (id: string) =>
+    sql`UPDATE machine_project_outbox SET enabled=0 WHERE destination=${id}`;
+  const syncProjectLists = listLock
+    .withPermit(
+      Effect.gen(function* () {
+        yield* expireProjectLists.pipe(Effect.provideService(SqlClient.SqlClient, sql));
+        const active = yield* sql<{
+          destination: string;
+        }>`SELECT destination FROM machine_project_outbox WHERE enabled=1 OR digest IS NOT 'deleted'`;
+        for (const { destination } of active) yield* pushList(destination).pipe(Effect.ignore);
+      }),
+    )
+    .pipe(Effect.ignore);
+  const projectListUi: AgentMachinesShape["manage"] = (input) =>
+    listLock
+      .withPermit(
+        Effect.gen(function* () {
+          if (input.action === "projectListRead")
+            return {
+              machines: [],
+              projectLists: yield* readProjectLists.pipe(
+                Effect.provideService(SqlClient.SqlClient, sql),
+              ),
+            };
+          if (input.action !== "projectListPreference")
+            return yield* new AgentMachinesError({ detail: "Unknown request." });
+          const id = input.id;
+          const config = yield* machineConfig(id);
+          const descriptor = yield* withHttp(requirePeerIdentity(config.baseUrl, id)).pipe(
+            Effect.option,
+          );
+          const supported = Option.isSome(descriptor)
+            ? descriptor.value.capabilities.projectListPushV1 === true
+            : null;
+          if (input.enabled !== undefined) {
+            if (!supported && input.enabled)
+              return yield* new AgentMachinesError({ detail: "Update required" });
+            yield* sql`INSERT INTO machine_project_outbox(destination,enabled) VALUES(${id},${Number(input.enabled)})
+        ON CONFLICT(destination) DO UPDATE SET enabled=excluded.enabled,digest=NULL`;
+            yield* pushList(id).pipe(Effect.ignore);
+          }
+          const [row] = yield* sql<{
+            enabled: number;
+          }>`SELECT enabled FROM machine_project_outbox WHERE destination=${id}`;
+          return {
+            machines: [],
+            projectListPreference: { supported, enabled: Boolean(row?.enabled) },
+          };
+        }),
+      )
+      .pipe(
+        Effect.mapError(
+          () => new AgentMachinesError({ detail: "Could not access Project sharing." }),
+        ),
+      );
   const unlink = (id: string) =>
     tokenLock.withPermit(
       Effect.gen(function* () {
         const fail = (detail: string) => new AgentMachinesError({ detail });
+        yield* Effect.gen(function* () {
+          yield* disableList(id);
+          yield* pushList(id).pipe(Effect.ignore);
+        }).pipe(Effect.mapError(() => fail("Could not stop Project sharing.")));
         yield* retireAtPeer(id);
         yield* settingsService
           .updateSettings({ agentPlacement: { machines: { [id]: null } } })
           .pipe(Effect.mapError(() => fail("Could not save settings.")));
         yield* secrets.remove(agentMachineSecretName(id)).pipe(Effect.ignore);
+        // Once the link is gone there is no credential with which to retry.
+        yield* sql`UPDATE machine_project_outbox SET digest='deleted' WHERE destination=${id}`.pipe(
+          Effect.ignore,
+        );
         const at = DateTime.formatIso(yield* DateTime.now);
         const records = yield* store.list.pipe(Effect.orElseSucceed(() => []));
         for (const agent of records) {
@@ -735,7 +848,7 @@ const make = Effect.gen(function* () {
         shells.delete(id);
         identities.delete(id);
         renewal.delete(id);
-      }),
+      }).pipe(listLock.withPermit),
     );
 
   /**
@@ -1630,6 +1743,9 @@ const make = Effect.gen(function* () {
         }
         case "coordinatorMove":
           return yield* new AgentMachinesError({ detail: "Use the coordinator move service." });
+        case "projectListRead":
+        case "projectListPreference":
+          return yield* new AgentMachinesError({ detail: "Client session required." });
         case "linkBack":
           // Needs this server's own pairing and the reach route; ws.ts sends it to AssistantHome.
           return yield* new AgentMachinesError({ detail: "Link back is not available here." });
@@ -1659,6 +1775,8 @@ const make = Effect.gen(function* () {
 
   return {
     manage,
+    syncProjectLists,
+    projectListUi,
     resolveModel: (id, projectId, base, requested) =>
       withPeer(id, ({ baseUrl, token }) =>
         fetchPeerReadiness(
@@ -1759,6 +1877,8 @@ export const AgentMachinesLive = Layer.effect(AgentMachines, make);
 export const AgentMachineLinkRenewalLive = Layer.effectDiscard(
   Effect.gen(function* () {
     const machines = yield* AgentMachines;
+    if (machines.syncProjectLists)
+      yield* forkParked(Effect.repeat(machines.syncProjectLists, Schedule.spaced("10 seconds")));
     yield* forkParked(
       Effect.gen(function* () {
         while (true) {

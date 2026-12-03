@@ -838,6 +838,12 @@ export const make = Effect.gen(function* () {
                 // Desktop restarts forget the previous bearer token. Replace
                 // its session, including stale entries left by older versions.
                 replaceActiveForSubjectAndMethod: grant.method === "desktop-bootstrap",
+                pairedUi:
+                  grant.method === "desktop-bootstrap" ||
+                  (grant.method === "one-time-token" &&
+                    (grant.subject === "one-time-token" ||
+                      grant.subject === INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT) &&
+                    grantedScopes.includes("terminal:operate")),
                 client: {
                   ...requestMetadata,
                   ...(grant.label ? { label: grant.label } : {}),
