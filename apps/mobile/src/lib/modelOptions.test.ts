@@ -17,17 +17,17 @@ describe("mobile model options", () => {
     const instanceId = ProviderInstanceId.make("work");
     const selection = {
       instanceId,
-      model: "gpt-6.2-astra",
-      options: [{ id: "reasoningEffort", value: "low" }],
+      model: "claude-opus",
+      options: [{ id: "effort", value: "low" }],
     };
     const config = {
       settings: {
-        providerInstances: { work: { driver: "codex", config: { astraReasoningEffort: "high" } } },
+        modelReasoningEffortDefaults: { [instanceId]: { [selection.model]: "high" } },
       },
       providers: [
         {
           instanceId,
-          driver: "codex",
+          driver: "claudeAgent",
           models: [
             {
               slug: selection.model,
@@ -35,7 +35,7 @@ describe("mobile model options", () => {
               capabilities: {
                 optionDescriptors: [
                   {
-                    id: "reasoningEffort",
+                    id: "effort",
                     type: "select",
                     options: [
                       { id: "high", label: "High" },
@@ -56,9 +56,7 @@ describe("mobile model options", () => {
       stickySelection: selection,
       modelOptions: [],
     };
-    expect(resolveNewTaskModelSelection(input)?.options).toEqual([
-      { id: "reasoningEffort", value: "high" },
-    ]);
+    expect(resolveNewTaskModelSelection(input)?.options).toEqual([{ id: "effort", value: "high" }]);
     expect(resolveNewTaskModelSelection({ ...input, draftSelection: selection })).toBe(selection);
   });
 

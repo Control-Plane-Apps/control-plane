@@ -4,12 +4,12 @@ import type {
   ServerConfig as T3ServerConfig,
 } from "@t3tools/contracts";
 import {
-  applyAstraReasoningEffortDefault,
+  applyModelReasoningEffortDefault,
   buildExplicitProviderOptionSelectionsFromDescriptors,
   getProviderOptionDescriptors,
 } from "@t3tools/shared/model";
 
-import { readAstraReasoningEffort } from "@t3tools/shared/serverSettings";
+import { readModelReasoningEffort } from "@t3tools/shared/serverSettings";
 
 export type ModelOption = {
   readonly key: string;
@@ -149,10 +149,10 @@ export function resolveNewTaskModelSelection(input: {
     input.modelOptions.find((option) => !option.isUnavailable)?.selection ??
     null;
   if (!selection || !input.config?.settings) return selection;
-  return applyAstraReasoningEffortDefault(
+  return applyModelReasoningEffortDefault(
     selection,
     input.config.providers.find((provider) => provider.instanceId === selection.instanceId),
-    readAstraReasoningEffort(input.config.settings, selection.instanceId),
+    readModelReasoningEffort(input.config.settings, selection.instanceId, selection.model),
     {
       replaceInheritedEffort: input.draftSelection == null && input.projectDefaultSelection == null,
     },

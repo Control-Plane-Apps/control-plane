@@ -5,6 +5,7 @@ import {
   type ModelSelection,
   type ServerProvider,
   type ServerProviderModel,
+  type SelectProviderOptionDescriptor,
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderOptionDescriptor,
@@ -232,48 +233,42 @@ export function codexModelFamily(slug: string): string {
   return slug.startsWith("openai.gpt-") ? slug.slice("openai.".length) : slug;
 }
 
-function astraEffortOptions(model: ServerProviderModel) {
-  if (model.isCustom || !/^gpt-\d+(?:\.\d+)*-astra$/.test(codexModelFamily(model.slug))) {
-    return [];
-  }
+export function getModelReasoningEffortDescriptor(
+  model: Pick<ServerProviderModel, "capabilities">,
+): SelectProviderOptionDescriptor | undefined {
   const descriptor = model.capabilities?.optionDescriptors?.find(
-    (candidate) => candidate.id === "reasoningEffort",
+    (candidate): candidate is SelectProviderOptionDescriptor =>
+      candidate.type === "select" &&
+      (["reasoningEffort", "effort", "reasoning"].includes(candidate.id) ||
+        (candidate.id === "variant" && candidate.label === "Reasoning")),
   );
-  return descriptor?.type === "select" ? descriptor.options : [];
+  if (!descriptor) return undefined;
+  // Prompt-injected choices are one-turn text prefixes and cannot be persisted as effort.
+  const options = descriptor.options.filter(
+    (choice) => !descriptor.promptInjectedValues?.includes(choice.id),
+  );
+  return options.length ? { ...descriptor, options } : undefined;
 }
 
-export function getAstraReasoningEffortChoices(models: ReadonlyArray<ServerProviderModel>) {
-  const choices = new Map<string, { id: string; label: string }>();
-  for (const model of models) {
-    for (const choice of astraEffortOptions(model)) {
-      if (!choices.has(choice.id)) choices.set(choice.id, choice);
-    }
-  }
-  return [...choices.values()];
-}
-
-export function applyAstraReasoningEffortDefault(
+export function applyModelReasoningEffortDefault(
   selection: ModelSelection,
-  provider: Pick<ServerProvider, "driver" | "instanceId" | "models"> | null | undefined,
+  provider: Pick<ServerProvider, "instanceId" | "models"> | null | undefined,
   effort: string | null | undefined,
   { replaceInheritedEffort = false }: { replaceInheritedEffort?: boolean } = {},
 ): ModelSelection {
-  if (!effort || provider?.driver !== "codex" || provider.instanceId !== selection.instanceId) {
-    return selection;
-  }
-  const options = selection.options ?? [];
-  if (!replaceInheritedEffort && options.some((option) => option.id === "reasoningEffort")) {
-    return selection;
-  }
+  if (!effort || provider?.instanceId !== selection.instanceId) return selection;
   const model = provider.models.find((candidate) => candidate.slug === selection.model);
-  if (!model || !astraEffortOptions(model).some((choice) => choice.id === effort)) {
+  const descriptor = model && getModelReasoningEffortDescriptor(model);
+  if (!descriptor?.options.some((choice) => choice.id === effort)) return selection;
+  const options = selection.options ?? [];
+  if (!replaceInheritedEffort && options.some((option) => option.id === descriptor.id)) {
     return selection;
   }
   return {
     ...selection,
     options: [
-      ...options.filter((option) => option.id !== "reasoningEffort"),
-      { id: "reasoningEffort", value: effort },
+      ...options.filter((option) => option.id !== descriptor.id),
+      { id: descriptor.id, value: effort },
     ],
   };
 }

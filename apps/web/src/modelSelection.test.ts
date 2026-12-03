@@ -509,9 +509,9 @@ describe("instance-scoped model selection", () => {
   });
 
   it("applies the instance effort to fresh drafts while preserving manual picks and threads", () => {
-    const id = ProviderInstanceId.make("codex_work");
-    const driver = ProviderDriverKind.make("codex");
-    const model = "gpt-6.2-astra";
+    const id = ProviderInstanceId.make("claude_work");
+    const driver = ProviderDriverKind.make("claudeAgent");
+    const model = "claude-opus";
     const snapshot = provider({ provider: driver, instanceId: id, models: [model] });
     const providers: ServerProvider[] = [
       {
@@ -523,7 +523,7 @@ describe("instance-scoped model selection", () => {
               optionDescriptors: [
                 {
                   type: "select",
-                  id: "reasoningEffort",
+                  id: "effort",
                   label: "Reasoning",
                   options: [
                     { id: "low", label: "Low" },
@@ -536,7 +536,7 @@ describe("instance-scoped model selection", () => {
         ],
       },
     ];
-    const inherited = createModelSelection(id, model, [{ id: "reasoningEffort", value: "low" }]);
+    const inherited = createModelSelection(id, model, [{ id: "effort", value: "low" }]);
     function effort(isNewDraft: boolean, modelSelectionExplicit: boolean) {
       const state = deriveEffectiveComposerModelState({
         isNewDraft,
@@ -552,7 +552,7 @@ describe("instance-scoped model selection", () => {
         projectModelSelection: null,
         settings: {
           ...DEFAULT_UNIFIED_SETTINGS,
-          providerInstances: { [id]: { driver, config: { astraReasoningEffort: "high" } } },
+          modelReasoningEffortDefaults: { [id]: { [model]: "high" } },
         },
       });
       return getComposerProviderState({
@@ -563,7 +563,7 @@ describe("instance-scoped model selection", () => {
         planModeEnabled: false,
       }).modelOptionsForDispatch;
     }
-    expect(effort(true, false)).toEqual([{ id: "reasoningEffort", value: "high" }]);
+    expect(effort(true, false)).toEqual([{ id: "effort", value: "high" }]);
     expect(effort(true, true)).toEqual(inherited.options);
     expect(effort(false, false)).toEqual(inherited.options);
   });

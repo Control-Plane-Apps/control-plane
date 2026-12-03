@@ -34,10 +34,11 @@ import * as Schema from "effect/Schema";
 import * as Equal from "effect/Equal";
 import * as Effect from "effect/Effect";
 import { DeepMutable } from "effect/Types";
-import { readAstraReasoningEffort } from "@t3tools/shared/serverSettings";
+import { readModelReasoningEffort } from "@t3tools/shared/serverSettings";
 import {
-  applyAstraReasoningEffortDefault,
+  applyModelReasoningEffortDefault,
   createModelSelection,
+  getModelReasoningEffortDescriptor,
   normalizeModelSlug,
 } from "@t3tools/shared/model";
 import { useMemo } from "react";
@@ -1255,20 +1256,22 @@ export function deriveEffectiveComposerModelState(input: {
     providerSelectionsFromModelSelection(input.projectModelSelection) ??
     null;
 
-  if (input.isNewDraft && input.selectedProvider === "codex" && input.selectedInstanceId) {
+  if (input.isNewDraft && input.selectedInstanceId) {
     const id = input.selectedInstanceId;
-    const selection = createModelSelection(id, selectedModel, modelOptions?.[id]);
+    const effort = readModelReasoningEffort(input.settings, id, selectedModel);
+    if (!effort) return { selectedModel, modelOptions };
+    const provider = input.providers.find((item) => item.instanceId === id);
+    const model = provider?.models.find((item) => item.slug === selectedModel);
+    const descriptor = model && getModelReasoningEffortDescriptor(model);
     const projectSelection = input.projectModelSelection;
     const hasProjectEffort =
       projectSelection?.instanceId === id &&
       projectSelection.model === selectedModel &&
-      projectSelection.options?.some((option) => option.id === "reasoningEffort");
-    const resolved = applyAstraReasoningEffortDefault(
-      selection,
-      input.providers.find((provider) => provider.instanceId === id),
-      readAstraReasoningEffort(input.settings, id),
-      { replaceInheritedEffort: !input.draft?.modelSelectionExplicit && !hasProjectEffort },
-    );
+      projectSelection.options?.some((option) => option.id === descriptor?.id);
+    const selection = createModelSelection(id, selectedModel, modelOptions?.[id]);
+    const resolved = applyModelReasoningEffortDefault(selection, provider, effort, {
+      replaceInheritedEffort: !input.draft?.modelSelectionExplicit && !hasProjectEffort,
+    });
     if (resolved !== selection && resolved.options) {
       return { selectedModel, modelOptions: { ...modelOptions, [id]: resolved.options } };
     }

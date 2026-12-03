@@ -1,6 +1,6 @@
 import type { ModelSelection, OrchestrationCommand } from "@t3tools/contracts";
-import { applyAstraReasoningEffortDefault } from "@t3tools/shared/model";
-import { readAstraReasoningEffort } from "@t3tools/shared/serverSettings";
+import { applyModelReasoningEffortDefault } from "@t3tools/shared/model";
+import { readModelReasoningEffort } from "@t3tools/shared/serverSettings";
 import * as Effect from "effect/Effect";
 
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
@@ -19,10 +19,10 @@ export const makeApplyNewChatModelDefaults = Effect.gen(function* () {
     if (!current) return command;
     const providers = yield* registry.getProviders;
     const apply = (selection: ModelSelection) =>
-      applyAstraReasoningEffortDefault(
+      applyModelReasoningEffortDefault(
         selection,
         providers.find((provider) => provider.instanceId === selection.instanceId),
-        readAstraReasoningEffort(current, selection.instanceId),
+        readModelReasoningEffort(current, selection.instanceId, selection.model),
       );
 
     if (create) return { ...command, modelSelection: apply(command.modelSelection) };

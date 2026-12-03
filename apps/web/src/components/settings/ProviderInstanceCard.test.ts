@@ -83,14 +83,20 @@ describe("deriveProviderModelsForDisplay", () => {
     });
   });
 
-  it("shows the saved effort for a named Codex instance and Automatic for an unset instance", () => {
-    const renderInstance = (kind: string, effort?: string) => {
+  it("shows a model-specific effort selector only for favorites with effort choices", () => {
+    const renderInstance = (
+      kind: string,
+      slug: string,
+      favorite: boolean,
+      effort?: string,
+      hasChoices = true,
+    ) => {
       const driver = ProviderDriverKind.make(kind);
       const instanceId = ProviderInstanceId.make(`${kind}_work`);
       return renderToStaticMarkup(
         createElement(ProviderInstanceCard, {
           instanceId,
-          instance: { driver, config: effort ? { astraReasoningEffort: effort } : {} },
+          instance: { driver },
           driverOption: DRIVER_OPTION_BY_VALUE[driver],
           liveProvider: {
             instanceId,
@@ -103,16 +109,18 @@ describe("deriveProviderModelsForDisplay", () => {
             checkedAt: "2026-08-27T12:00:00.000Z",
             models: [
               {
-                slug: "gpt-6.2-astra",
-                name: "Astra",
+                slug,
+                name: slug,
                 isCustom: false,
                 capabilities: {
                   optionDescriptors: [
                     {
                       type: "select",
-                      id: "reasoningEffort",
+                      id: kind === "codex" ? "reasoningEffort" : "effort",
                       label: "Reasoning effort",
-                      options: [{ id: "high", label: "High effort", isDefault: true }],
+                      options: hasChoices
+                        ? [{ id: "high", label: "High effort", isDefault: true }]
+                        : [],
                     },
                   ],
                 },
@@ -124,7 +132,9 @@ describe("deriveProviderModelsForDisplay", () => {
           mode: "editor",
           onUpdate: () => undefined,
           hiddenModels: [],
-          favoriteModels: [],
+          favoriteModels: favorite ? [slug] : [],
+          getReasoningEffort: () => effort,
+          onReasoningEffortChange: () => undefined,
           modelOrder: [],
           onHiddenModelsChange: () => undefined,
           onFavoriteModelsChange: () => undefined,
@@ -132,9 +142,14 @@ describe("deriveProviderModelsForDisplay", () => {
         }),
       );
     };
-    expect(renderInstance("codex", "high")).toContain("High effort");
-    expect(renderInstance("codex")).toContain("Automatic");
-    expect(renderInstance("claudeAgent")).not.toContain("Default Astra reasoning effort");
+    expect(renderInstance("codex", "gpt-6-sol", true, "high")).toContain("High effort");
+    expect(renderInstance("claudeAgent", "claude-opus", true)).toContain("Automatic");
+    expect(renderInstance("codex", "gpt-6-astra", false, "high")).not.toContain(
+      "Default reasoning",
+    );
+    expect(renderInstance("claudeAgent", "basic", true, undefined, false)).not.toContain(
+      "Default reasoning",
+    );
   });
 
   it("shows a redacted provider email in the editor header status line", () => {
@@ -164,6 +179,8 @@ describe("deriveProviderModelsForDisplay", () => {
         onUpdate: () => undefined,
         hiddenModels: [],
         favoriteModels: [],
+        getReasoningEffort: () => undefined,
+        onReasoningEffortChange: () => undefined,
         modelOrder: [],
         onHiddenModelsChange: () => undefined,
         onFavoriteModelsChange: () => undefined,
@@ -203,6 +220,8 @@ describe("deriveProviderModelsForDisplay", () => {
       onUpdate: () => undefined,
       hiddenModels: [],
       favoriteModels: [],
+      getReasoningEffort: () => undefined,
+      onReasoningEffortChange: () => undefined,
       modelOrder: [],
       onHiddenModelsChange: () => undefined,
       onFavoriteModelsChange: () => undefined,

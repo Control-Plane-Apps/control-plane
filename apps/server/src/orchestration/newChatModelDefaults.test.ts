@@ -4,6 +4,8 @@ import {
   DEFAULT_SERVER_SETTINGS,
   MessageId,
   type OrchestrationCommand,
+  type ModelSelection,
+  type ServerProviderModel,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -51,44 +53,61 @@ const turn = {
   createdAt,
 } as const satisfies OrchestrationCommand;
 
+const otherModel = "gpt-6-sol";
+const cursorInstanceId = ProviderInstanceId.make("cursor-work");
+const cursorModel = "composer";
+const effortModel = (slug: string, optionId: string): ServerProviderModel => ({
+  slug,
+  name: slug,
+  isCustom: false,
+  capabilities: {
+    optionDescriptors: [
+      {
+        id: optionId,
+        label: "Reasoning",
+        type: "select",
+        options: [
+          { id: "high", label: "High" },
+          { id: "low", label: "Low" },
+        ],
+      },
+    ],
+  },
+});
+const provider = {
+  instanceId,
+  driver,
+  enabled: true,
+  installed: true,
+  status: "ready",
+  version: null,
+  auth: { status: "authenticated" },
+  checkedAt: createdAt,
+  slashCommands: [],
+  skills: [],
+  models: [
+    effortModel(selection.model, "reasoningEffort"),
+    effortModel(otherModel, "reasoningEffort"),
+  ],
+} as const;
+
 const layer = Layer.merge(
   layerTest({
-    providerInstances: { [instanceId]: { driver, config: { astraReasoningEffort: "high" } } },
+    modelReasoningEffortDefaults: {
+      [instanceId]: { [selection.model]: "high", [otherModel]: "low" },
+      [cursorInstanceId]: { [cursorModel]: "high" },
+    },
   }),
   Layer.mock(ProviderRegistry)({
     getProviders: Effect.succeed([
+      provider,
       {
-        instanceId,
-        driver,
-        enabled: true,
-        installed: true,
-        status: "ready",
-        version: null,
-        auth: { status: "authenticated" },
-        checkedAt: createdAt,
-        slashCommands: [],
-        skills: [],
-        models: [
-          {
-            slug: selection.model,
-            name: "Astra",
-            isCustom: false,
-            capabilities: {
-              optionDescriptors: [
-                {
-                  id: "reasoningEffort",
-                  label: "Reasoning",
-                  type: "select",
-                  options: [
-                    { id: "high", label: "High" },
-                    { id: "low", label: "Low" },
-                  ],
-                },
-              ],
-            },
-          },
-        ],
+        ...provider,
+        instanceId: cursorInstanceId,
+        driver: ProviderDriverKind.make("cursor"),
+        models: [effortModel(cursorModel, "reasoning")],
       },
+      { ...provider, instanceId: ProviderInstanceId.make("another-codex") },
     ]),
   }),
 );
@@ -120,22 +139,47 @@ describe("new chat model defaults", () => {
     }).pipe(Effect.provide(layer)),
   );
 
-  it("keeps the live adapter config stable when only a new-chat preference changes", () => {
-    const configMap = (effort: string) =>
+  it.effect(
+    "looks up each exact model and instance and keeps the provider's effort option ID",
+    () =>
+      Effect.gen(function* () {
+        const apply = yield* makeApplyNewChatModelDefaults;
+        const selectionFor = (choice: ModelSelection) =>
+          apply({ ...create, modelSelection: choice }).pipe(
+            Effect.map((result) =>
+              result.type === "thread.create" ? result.modelSelection : null,
+            ),
+          );
+        const sol = { instanceId, model: otherModel };
+        expect(yield* selectionFor(sol)).toEqual({
+          ...sol,
+          options: [{ id: "reasoningEffort", value: "low" }],
+        });
+        const cursor = { instanceId: cursorInstanceId, model: cursorModel };
+        expect(yield* selectionFor(cursor)).toEqual({
+          ...cursor,
+          options: [{ id: "reasoning", value: "high" }],
+        });
+        const otherInstance = {
+          ...selection,
+          instanceId: ProviderInstanceId.make("another-codex"),
+        };
+        expect(yield* selectionFor(otherInstance)).toEqual(otherInstance);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it("keeps every live adapter config stable when only a new-chat preference changes", () => {
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: { [instanceId]: { driver, config: { binaryPath: "/local/codex" } } },
+    };
+    expect(
       deriveProviderInstanceConfigMap({
-        ...DEFAULT_SERVER_SETTINGS,
-        providers: {
-          ...DEFAULT_SERVER_SETTINGS.providers,
-          codex: { ...DEFAULT_SERVER_SETTINGS.providers.codex, astraReasoningEffort: effort },
+        ...settings,
+        modelReasoningEffortDefaults: {
+          [instanceId]: { [selection.model]: "high", [otherModel]: "low" },
         },
-        providerInstances: {
-          [instanceId]: {
-            driver,
-            config: { binaryPath: "/local/codex", astraReasoningEffort: effort },
-          },
-        },
-      });
-    expect(configMap("high")).toEqual(configMap("low"));
-    expect(configMap("high")[instanceId]?.config).toEqual({ binaryPath: "/local/codex" });
+      }),
+    ).toEqual(deriveProviderInstanceConfigMap(settings));
   });
 });

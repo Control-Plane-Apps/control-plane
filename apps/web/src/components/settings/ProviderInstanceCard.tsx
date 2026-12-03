@@ -28,7 +28,6 @@ import {
 
 import {
   type CustomModelDefinition,
-  getAstraReasoningEffortChoices,
   readCustomModelEntries,
   toCustomModelSetting,
 } from "@t3tools/shared/model";
@@ -41,7 +40,7 @@ import { Switch } from "../ui/switch";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import type { DriverOption } from "./providerDriverMeta";
-import { ProviderSettingsFieldRow, ProviderSettingsForm } from "./ProviderSettingsForm";
+import { ProviderSettingsForm } from "./ProviderSettingsForm";
 import { ProviderModelsSection } from "./ProviderModelsSection";
 import { ProviderInstanceIcon, providerInstanceInitials } from "../chat/ProviderInstanceIcon";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
@@ -373,6 +372,8 @@ interface ProviderInstanceCardProps {
   readonly setup?: ReactNode;
   readonly afterRuntime?: ReactNode;
   readonly hiddenModels: ReadonlyArray<string>;
+  readonly getReasoningEffort: (slug: string) => string | undefined;
+  readonly onReasoningEffortChange: (slug: string, effort: string) => void;
   readonly favoriteModels: ReadonlyArray<string>;
   readonly modelOrder: ReadonlyArray<string>;
   readonly onHiddenModelsChange: (next: ReadonlyArray<string>) => void;
@@ -417,6 +418,8 @@ export function ProviderInstanceCard({
   afterRuntime,
   hiddenModels,
   favoriteModels,
+  getReasoningEffort,
+  onReasoningEffortChange,
   modelOrder,
   onHiddenModelsChange,
   onFavoriteModelsChange,
@@ -774,33 +777,10 @@ export function ProviderInstanceCard({
           aria-disabled={readOnly || undefined}
           className={readOnly ? "opacity-50 select-none" : undefined}
         >
-          {driverKind === "codex" ? (
-            <ProviderSettingsFieldRow
-              field={{
-                key: "astraReasoningEffort",
-                label: "Default Astra reasoning effort",
-                description:
-                  "Applies to new Astra chats on this provider. Automatic uses the model default.",
-                control: "select",
-                clearWhenEmpty: "persist",
-                options: [
-                  { value: "", label: "Automatic" },
-                  ...getAstraReasoningEffortChoices(modelsForDisplay).map(({ id, label }) => ({
-                    value: id,
-                    label,
-                  })),
-                ],
-              }}
-              value={instance.config}
-              idPrefix={`provider-instance-${instanceId}`}
-              variant="settings"
-              onChange={updateConfig}
-            />
-          ) : null}
           <div className="px-3 py-3 sm:px-4">
             <p className="mb-3 text-xs text-muted-foreground">
-              Favorites, visibility, and ordering are saved on this device. Custom models are saved
-              on the selected environment.
+              Favorites, visibility, and ordering are saved on this device. Custom models and
+              default reasoning efforts are saved on the selected environment.
             </p>
             <ProviderModelsSection
               instanceId={instanceId}
@@ -809,6 +789,8 @@ export function ProviderInstanceCard({
               customModels={customModels}
               hiddenModels={hiddenModels}
               favoriteModels={favoriteModels}
+              getReasoningEffort={getReasoningEffort}
+              onReasoningEffortChange={onReasoningEffortChange}
               modelOrder={modelOrder}
               onChange={updateCustomModels}
               onHiddenModelsChange={onHiddenModelsChange}
