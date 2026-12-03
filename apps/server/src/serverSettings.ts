@@ -107,6 +107,17 @@ const foldProviderInstanceEnabledFlags = (settings: ServerSettings): ServerSetti
       config: restConfig,
     } satisfies ProviderInstanceConfig;
   }
+  // 0.0.108 preserves the opaque instance config when it rewrites settings.
+  const legacy = settings.providers.claudeAgent;
+  if (legacy.accounts?.length && !Object.hasOwn(providerInstances, "claudeAgent")) {
+    const { enabled, ...config } = legacy;
+    providerInstances.claudeAgent = {
+      driver: ProviderDriverKind.make("claudeAgent"),
+      enabled,
+      config,
+    };
+    changed = true;
+  }
   if (!changed) {
     return settings;
   }

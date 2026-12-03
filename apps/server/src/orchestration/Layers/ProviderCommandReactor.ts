@@ -250,6 +250,7 @@ const make = Effect.gen(function* () {
   const gitWorkflow = yield* GitWorkflowService;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const server = yield* ServerConfig;
   const vcsStatusBroadcaster = yield* VcsStatusBroadcaster;
   const textGeneration = yield* TextGeneration;
   const serverSettingsService = yield* ServerSettingsService;
@@ -761,7 +762,6 @@ const make = Effect.gen(function* () {
             method: "thread.turn.start",
             detail: "Could not resolve the thread's Project to select a Claude account.",
           });
-        const server = yield* ServerConfig;
         const self = EnvironmentId.make(
           (yield* fileSystem.readFileString(server.environmentIdPath)).trim(),
         );
@@ -788,6 +788,8 @@ const make = Effect.gen(function* () {
         ) {
           return thread.id;
         }
+        // Compact, runtime-setting changes, and warm starts have no message to carry history.
+        if (!options?.allowProviderHandoff && cursor) accountId = previousAccountId;
         accountChanged = previousAccountId !== accountId;
         if (accountChanged && cursor) {
           const previous = config.accounts?.find((entry) => entry.id === previousAccountId);
@@ -795,11 +797,11 @@ const make = Effect.gen(function* () {
           const previousHome = yield* resolveClaudeHomePath(
             { homePath: previous?.configDir ?? config.homePath },
             environment,
-          );
+          ).pipe(Effect.provideService(Path.Path, path));
           const nextHome = yield* resolveClaudeHomePath(
             { homePath: next?.configDir ?? config.homePath },
             environment,
-          );
+          ).pipe(Effect.provideService(Path.Path, path));
           accountHandover =
             Boolean(previousAccountId && !previous) ||
             (yield* Effect.promise(() => claudeAccountHistoryMode(previousHome, nextHome))) ===

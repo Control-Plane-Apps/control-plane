@@ -1,3 +1,4 @@
+import { ClaudePlanChoiceStore } from "../../claudePlans/choiceStore.ts";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -177,6 +178,7 @@ describe("ProviderCommandReactor", () => {
   });
 
   async function createHarness(input?: {
+    readonly planFolders?: { old: string; next: string };
     readonly baseDir?: string;
     readonly initialTitle?: string;
     readonly deferReactorStart?: boolean;
@@ -500,7 +502,20 @@ describe("ProviderCommandReactor", () => {
           generateThreadTitle,
         }),
       ),
-      Layer.provideMerge(ServerSettingsService.layerTest()),
+      Layer.provideMerge(
+        ServerSettingsService.layerTest(
+          input?.planFolders
+            ? {
+                providers: {
+                  claudeAgent: {
+                    homePath: input.planFolders.old,
+                    accounts: [{ id: "next", label: "Next", configDir: input.planFolders.next }],
+                  },
+                },
+              }
+            : {},
+        ),
+      ),
       Layer.provideMerge(
         ProviderSessionDirectoryLive.pipe(Layer.provide(ProviderSessionRuntime.layer)),
       ),
@@ -3760,6 +3775,84 @@ describe("ProviderCommandReactor", () => {
     Option.getOrUndefined(
       await harness.runEffect(harness.sessionDirectory.getBinding(ThreadId.make("thread-1"))),
     )?.runtimePayload;
+
+  it("keeps a live turn on its account and hands a failed native resume to the queued message", async () => {
+    const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "claude-plan-reactor-"));
+    const old = NodePath.join(baseDir, "old");
+    const next = NodePath.join(baseDir, "next");
+    NodeFS.mkdirSync(NodePath.join(old, "projects"), { recursive: true });
+    NodeFS.mkdirSync(next);
+    NodeFS.symlinkSync(NodePath.join(old, "projects"), NodePath.join(next, "projects"), "junction");
+    let starts = 0;
+    const harness = await createHarness({
+      baseDir,
+      planFolders: { old, next },
+      threadModelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-sonnet",
+      },
+      startSessionEffect: (session) =>
+        ++starts === 2
+          ? Effect.fail(
+              new ProviderAdapterRequestError({
+                provider: session.provider,
+                method: "claude.account.resume",
+                detail: "Synthetic resume refusal.",
+              }),
+            )
+          : Effect.succeed(session),
+    });
+    NodeFS.mkdirSync(harness.stateDir, { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(harness.stateDir, "environment-id"), "home");
+    let sent = Promise.withResolvers<void>();
+    harness.sendTurn.mockImplementation(() =>
+      Effect.sync(() => {
+        sent.resolve();
+        return { threadId: ThreadId.make("thread-1"), turnId: asTurnId("turn-1") };
+      }),
+    );
+    await dispatchUserTurn(harness, { id: "first", text: "Previous conversation" });
+    await sent.promise;
+    await harness.drain();
+    sent = Promise.withResolvers<void>();
+    expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+    const store = new ClaudePlanChoiceStore(
+      NodePath.join(harness.stateDir, "claude-plan-choices.sqlite"),
+    );
+    try {
+      store.set("home", "claudeAgent", "projects", 0, "next", "fake");
+    } finally {
+      store.close();
+    }
+    await dispatchUserTurn(harness, { id: "steer", text: "Steer the live turn" });
+    await sent.promise;
+    await harness.drain();
+    sent = Promise.withResolvers<void>();
+    expect(harness.startSession).toHaveBeenCalledTimes(1);
+    expect(harness.stopSession).not.toHaveBeenCalled();
+    const session = harness.runtimeSessions[0]!;
+    await harness.runEffect(
+      harness.sessionDirectory.upsert({
+        threadId: session.threadId,
+        provider: session.provider,
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        resumeCursor: session.resumeCursor,
+      }),
+    );
+    harness.runtimeSessions.length = 0;
+    await dispatchUserTurn(harness, { id: "queued", text: "Continue from the queue" });
+    await sent.promise;
+    await harness.drain();
+    sent = Promise.withResolvers<void>();
+    expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+      claudeAccountId: "next",
+      verifyClaudeResume: true,
+    });
+    expect(harness.startSession.mock.calls[2]?.[1]).toMatchObject({ claudeAccountId: "next" });
+    expect(harness.sendTurn.mock.calls.at(-1)?.[0]).toMatchObject({
+      input: expect.stringContaining("Previous conversation"),
+    });
+  });
 
   it("starts a moved Project thread fresh on the same provider and hands it its restored conversation", async () => {
     const harness = await createHarness();

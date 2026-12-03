@@ -14,6 +14,12 @@ export const ClaudeAccountConfig = Schema.Struct({
 });
 export type ClaudeAccountConfig = typeof ClaudeAccountConfig.Type;
 
+export const ClaudeAccountList = Schema.Array(ClaudeAccountConfig).check(
+  Schema.makeFilter(
+    (accounts) => new Set(accounts.map((account) => account.id)).size === accounts.length,
+  ),
+);
+
 export const ClaudeAccount = Schema.Struct({
   ...ClaudeAccountConfig.fields,
   signInState: Schema.Literals(["signedIn", "signedOut", "unknown"]),

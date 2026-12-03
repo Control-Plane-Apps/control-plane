@@ -174,7 +174,19 @@ describe("UsageService", () => {
                 [ProviderInstanceId.make("claude-work")]: {
                   driver: ProviderDriverKind.make("claudeAgent"),
                   enabled: false,
-                  environment: [{ name: "CLAUDE_CONFIG_DIR", value: claudeHome, sensitive: false }],
+                  config: {
+                    accounts: [
+                      { id: "secondary", label: "Secondary", configDir: claudeHome },
+                      { id: "shared", label: "Shared", configDir: NodePath.join(home, "claude") },
+                    ],
+                  },
+                  environment: [
+                    {
+                      name: "CLAUDE_CONFIG_DIR",
+                      value: NodePath.join(home, "claude"),
+                      sensitive: false,
+                    },
+                  ],
                 },
                 [ProviderInstanceId.make("codex-work")]: {
                   driver: ProviderDriverKind.make("codex"),

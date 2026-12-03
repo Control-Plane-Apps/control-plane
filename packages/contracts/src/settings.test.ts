@@ -192,6 +192,21 @@ describe("custom model settings", () => {
   });
 });
 
+describe("Claude account configuration", () => {
+  it("preserves the old settings shape when no account list is present", () => {
+    const settings = decodeClaudeSettings({ homePath: "/tmp/old-home" });
+    expect(settings).not.toHaveProperty("accounts");
+    expect(settings.homePath).toBe("/tmp/old-home");
+  });
+
+  it("rejects ambiguous local account ids", () => {
+    const account = { id: "work", label: "Work", configDir: "" };
+    expect(() =>
+      decodeClaudeSettings({ accounts: [account, { ...account, configDir: "/tmp/other" }] }),
+    ).toThrow();
+  });
+});
+
 describe("ClaudeSettings auto-compaction", () => {
   it("uses Claude's default threshold when no override is configured", () => {
     expect(decodeClaudeSettings({}).autoCompactWindow).toBe("");

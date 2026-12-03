@@ -486,7 +486,7 @@ const postLinkToken = (
     }
     return yield* response.json;
   }).pipe(
-    Effect.timeout(LINK_TOKEN_REQUEST_TIMEOUT),
+    Effect.timeout(path === CLAUDE_PLAN_PEER_PATH ? "2 minutes" : LINK_TOKEN_REQUEST_TIMEOUT),
     noRedirects,
     Effect.mapError(classifyPeerFailure),
   );

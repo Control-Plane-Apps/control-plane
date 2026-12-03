@@ -5979,6 +5979,33 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("an orchestration link cannot select a Claude plan", () =>
+    Effect.gen(function* () {
+      yield* buildAppUnderTest({});
+      const token = yield* exchangeAccessToken(defaultDesktopBootstrapToken, {
+        scope: "orchestration:read orchestration:operate",
+      });
+      const ticketResponse = yield* HttpClient.post("/api/auth/websocket-ticket", {
+        headers: { authorization: `Bearer ${token.body.access_token ?? ""}` },
+      });
+      const { ticket } = yield* responseJsonEffect<{ readonly ticket: string }>(ticketResponse);
+      const url = `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
+      const error = yield* Effect.scoped(
+        withWsRpcClient(url, (client) =>
+          client[WS_METHODS.serverSetClaudePlan]({
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            role: "projects",
+            accountId: null,
+            expectedRevision: 0,
+          }).pipe(Effect.flip),
+        ),
+      );
+      assert.equal(error._tag, "EnvironmentAuthorizationError");
+      if (error._tag === "EnvironmentAuthorizationError")
+        assert.equal(error.requiredScope, "access:write");
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("provider setup lets read-only clients observe installation but not change setup", () =>
     Effect.gen(function* () {
       let installStarts = 0;
