@@ -1,4 +1,5 @@
 import {
+  AuthTerminalOperateScope,
   AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -74,7 +75,9 @@ describe("RPC authorization scopes", () => {
   });
 
   it("keeps plan selection outside machine-link orchestration scopes", () => {
-    expect(requiredScopeForRpcMethod(WS_METHODS.serverSetClaudePlan)).toBe(AuthAccessWriteScope);
+    expect(requiredScopeForRpcMethod(WS_METHODS.serverSetClaudePlan)).toBe(
+      AuthTerminalOperateScope,
+    );
   });
 
   it("rejects unknown RPC method names", () => {

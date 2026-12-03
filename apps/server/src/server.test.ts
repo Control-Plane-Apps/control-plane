@@ -5984,11 +5984,24 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       yield* buildAppUnderTest({
         layers: { providerService: { listSessions: () => Effect.succeed([]) } },
       });
-      const url = yield* getWsServerUrl("/ws");
+      const token = yield* exchangeAccessToken(defaultDesktopBootstrapToken, {
+        scope: AuthStandardClientScopes.join(" "),
+      });
+      const ticketResponse = yield* HttpClient.post("/api/auth/websocket-ticket", {
+        headers: { authorization: `Bearer ${token.body.access_token ?? ""}` },
+      });
+      const { ticket } = yield* responseJsonEffect<{ readonly ticket: string }>(ticketResponse);
+      const url = `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
       const instanceId = ProviderInstanceId.make("claudeAgent");
       yield* Effect.scoped(
         withWsRpcClient(url, (client) =>
           Effect.gen(function* () {
+            yield* client[WS_METHODS.serverUpdateSettings]({
+              patch: {
+                claudePlanOwnerEnvironmentId: null,
+                providers: { claudeAgent: { accounts: [] } },
+              },
+            });
             const state = yield* client[WS_METHODS.serverGetClaudePlans]({ instanceId });
             assert.deepEqual(state.accounts, []);
             const choice = {
@@ -6024,6 +6037,10 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const error = yield* Effect.scoped(
         withWsRpcClient(url, (client) =>
           Effect.gen(function* () {
+            const denied = yield* client[WS_METHODS.serverGetClaudePlans]({
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+            }).pipe(Effect.flip);
+            assert.equal(denied._tag, "EnvironmentAuthorizationError");
             for (const patch of [
               { claudePlanOwnerEnvironmentId: EnvironmentId.make("other") },
               { providers: { claudeAgent: { accounts: [] } } },
@@ -6052,7 +6069,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       );
       assert.equal(error._tag, "EnvironmentAuthorizationError");
       if (error._tag === "EnvironmentAuthorizationError")
-        assert.equal(error.requiredScope, "access:write");
+        assert.equal(error.requiredScope, "terminal:operate");
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
