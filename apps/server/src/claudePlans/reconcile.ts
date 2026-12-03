@@ -16,36 +16,67 @@ export const reconcileClaudePlans = Effect.fn("reconcileClaudePlans")(function* 
     readonly status: "switched" | "needsSignIn" | "waiting" | "updateRequired";
     readonly running: number | null;
   }>,
+  inFlight = new Set<string>(),
 ) {
   if (!owner || self !== owner || !peers.length) return;
   const db = new ClaudePlanChoiceStore(join(stateDir, "claude-plan-choices.sqlite"));
   yield* Effect.gen(function* () {
-    for (const row of db.assignments(owner)) {
-      const assignment = Schema.decodeUnknownSync(ClaudePlanAssignment)({
-        instanceId: row.instance,
-        role: row.role,
-        revision: row.revision,
-        identity: row.identity,
-      });
-      for (const peer of peers) {
-        if (peer === self) continue;
-        if (
-          db.receipt(owner, peer, assignment.instanceId, assignment.role, assignment.revision) ===
-            "switched" &&
-          db.running(owner, peer, assignment.instanceId, assignment.role, assignment.revision) === 0
-        )
-          continue;
-        const receipt = yield* send(peer, assignment);
-        db.acknowledge(
-          owner,
-          peer,
-          assignment.instanceId,
-          assignment.role,
-          assignment.revision,
-          receipt.status,
-          receipt.running,
-        );
-      }
-    }
+    yield* Effect.forEach(
+      db.assignments(owner),
+      (row) =>
+        Effect.gen(function* () {
+          const assignment = Schema.decodeUnknownSync(ClaudePlanAssignment)({
+            instanceId: row.instance,
+            role: row.role,
+            revision: row.revision,
+            identity: row.identity,
+          });
+          yield* Effect.forEach(
+            peers,
+            (peer) =>
+              Effect.gen(function* () {
+                if (peer === self) return;
+                if (
+                  db.receipt(
+                    owner,
+                    peer,
+                    assignment.instanceId,
+                    assignment.role,
+                    assignment.revision,
+                  ) === "switched" &&
+                  db.running(
+                    owner,
+                    peer,
+                    assignment.instanceId,
+                    assignment.role,
+                    assignment.revision,
+                  ) === 0
+                )
+                  return;
+                const key = JSON.stringify([owner, peer, assignment]);
+                if (inFlight.has(key)) return;
+                inFlight.add(key);
+                yield* send(peer, assignment).pipe(
+                  Effect.tap((receipt) =>
+                    Effect.sync(() =>
+                      db.acknowledge(
+                        owner,
+                        peer,
+                        assignment.instanceId,
+                        assignment.role,
+                        assignment.revision,
+                        receipt.status,
+                        receipt.running,
+                      ),
+                    ),
+                  ),
+                  Effect.ensuring(Effect.sync(() => inFlight.delete(key))),
+                );
+              }),
+            { concurrency: "unbounded", discard: true },
+          );
+        }),
+      { concurrency: "unbounded", discard: true },
+    );
   }).pipe(Effect.ensuring(Effect.sync(() => db.close())));
 });

@@ -59,3 +59,56 @@ it.each(["assistant", "projects"] as const)(
     }
   },
 );
+
+it("delivers to other peers while a peer waits and coalesces overlapping sends", async () => {
+  const root = await mkdtemp(join(tmpdir(), "claude-sync-"));
+  const db = new ClaudePlanChoiceStore(join(root, "claude-plan-choices.sqlite"));
+  const blocked = Promise.withResolvers<void>();
+  const online = Promise.withResolvers<void>();
+  const sent: string[] = [];
+  const inFlight = new Set<string>();
+  const sync = () =>
+    Effect.runPromise(
+      reconcileClaudePlans(
+        root,
+        "home",
+        "home",
+        ["slow", "online"],
+        (peer) =>
+          Effect.promise(async () => {
+            sent.push(peer);
+            if (peer === "slow") await blocked.promise;
+            else online.resolve();
+            return { status: "switched" as const, running: 0 };
+          }),
+        inFlight,
+      ),
+    );
+  try {
+    db.set("home", "claudeAgent", "projects", 0, "work", "2".repeat(64));
+    const first = sync();
+    await online.promise;
+    await sync();
+    blocked.resolve();
+    await first;
+    expect(sent.sort()).toEqual(["online", "slow"]);
+  } finally {
+    blocked.resolve();
+    db.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("recounts only after the receiver has matched the same revision and identity", () => {
+  const db = new ClaudePlanChoiceStore(":memory:");
+  try {
+    db.receive("home", "claudeAgent", "assistant", 1, "one", "old", "mini");
+    db.receive("home", "claudeAgent", "assistant", 2, "two", null, "mini");
+    expect(db.appliedAccount("home", "mini", "claudeAgent", "assistant", 2, "two")).toBeNull();
+    db.receive("home", "claudeAgent", "assistant", 2, "two", "new", "mini");
+    expect(db.appliedAccount("home", "mini", "claudeAgent", "assistant", 2, "two")).toBe("new");
+    expect(db.appliedAccount("home", "mini", "claudeAgent", "assistant", 2, "other")).toBeNull();
+  } finally {
+    db.close();
+  }
+});

@@ -1661,6 +1661,7 @@ const make = Effect.gen(function* () {
       }
     });
 
+  const inFlightPlans = new Set<string>();
   const syncClaudePlans = Effect.gen(function* () {
     const owner = (yield* settingsService.getSettings).claudePlanOwnerEnvironmentId;
     if (!owner) return;
@@ -1669,18 +1670,24 @@ const make = Effect.gen(function* () {
     const peers = Object.keys((yield* placementSettings).machines).filter((id) => id !== owner);
     if (!peers.length) return;
     const server = yield* ServerConfig;
-    return yield* reconcileClaudePlans(server.stateDir, self, owner, peers, (peer, assignment) =>
-      withPeer(peer, ({ baseUrl, token }) =>
-        sendClaudePlanAssignment(baseUrl, token, assignment),
-      ).pipe(
-        Effect.catch((error) =>
-          Effect.succeed({
-            status:
-              error.kind === "incompatible" ? ("updateRequired" as const) : ("waiting" as const),
-            running: null,
-          }),
+    return yield* reconcileClaudePlans(
+      server.stateDir,
+      self,
+      owner,
+      peers,
+      (peer, assignment) =>
+        withPeer(peer, ({ baseUrl, token }) =>
+          sendClaudePlanAssignment(baseUrl, token, assignment),
+        ).pipe(
+          Effect.catch((error) =>
+            Effect.succeed({
+              status:
+                error.kind === "incompatible" ? ("updateRequired" as const) : ("waiting" as const),
+              running: null,
+            }),
+          ),
         ),
-      ),
+      inFlightPlans,
     );
   });
   const serverConfig = yield* Effect.serviceOption(ServerConfig);

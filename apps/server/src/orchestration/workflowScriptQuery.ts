@@ -22,7 +22,6 @@ import * as Effect from "effect/Effect";
 
 const SCRIPT_BYTE_CAP = 256 * 1024;
 
-
 export const readWorkflowScript = Effect.fn("orchestration.readWorkflowScript")(function* (input: {
   readonly scriptPath: string;
   readonly claudeHome?: string;
@@ -36,7 +35,10 @@ export const readWorkflowScript = Effect.fn("orchestration.readWorkflowScript")(
   }
 
   const root = yield* Effect.tryPromise({
-    try: () => NodeFSP.realpath(NodePath.join(input.claudeHome ?? NodePath.join(NodeOS.homedir(), ".claude"), "projects")),
+    try: () =>
+      NodeFSP.realpath(
+        NodePath.join(input.claudeHome ?? NodePath.join(NodeOS.homedir(), ".claude"), "projects"),
+      ),
     catch: (cause) =>
       new OrchestrationGetWorkflowScriptError({
         reason: "root-unavailable",

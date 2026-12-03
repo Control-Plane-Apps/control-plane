@@ -1,6 +1,5 @@
 import {
   AuthTerminalOperateScope,
-  AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthRelayReadScope,
