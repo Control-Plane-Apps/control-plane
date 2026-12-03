@@ -24,6 +24,7 @@ import {
   getBackgroundActivityPresetSettings,
   resolveServerBackgroundActivitySettings,
 } from "@t3tools/shared/backgroundActivitySettings";
+import { readModelReasoningEffort } from "@t3tools/shared/serverSettings";
 import * as Arr from "effect/Array";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
@@ -993,6 +994,10 @@ export function EnvironmentProviderSettings({
         }
         hiddenModels={modelPreferences.hiddenModels}
         favoriteModels={favoriteModels}
+        getReasoningEffort={(slug) => readModelReasoningEffort(settings, row.instanceId, slug)}
+        onReasoningEffortChange={(slug, effort) =>
+          updateSettings({ modelReasoningEffortDefaults: { [row.instanceId]: { [slug]: effort } } })
+        }
         modelOrder={modelPreferences.modelOrder}
         onHiddenModelsChange={(hiddenModels) =>
           updateProviderModelPreferences(row.instanceId, {

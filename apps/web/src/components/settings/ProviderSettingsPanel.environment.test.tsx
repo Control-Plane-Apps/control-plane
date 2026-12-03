@@ -261,6 +261,26 @@ describe("EnvironmentProviderSettings routing", () => {
     expect(editor?.props.instanceId).toBe(customId);
   });
 
+  it("saves a named instance's model effort on the selected server independently of favorites", () => {
+    settingsState.value = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: { [customId]: { driver: ProviderDriverKind.make("codex") } },
+      modelReasoningEffortDefaults: { [customId]: { chosen: "high", other: "low" } },
+    };
+    atoms.providers = [provider()];
+    const editor = visitElements(
+      renderPanel({ targetInstanceId: customId }),
+      (element) => element.props.instanceId === customId && element.props.mode === "editor",
+    );
+    if (!editor) throw new Error("Provider editor was not rendered");
+    expect((editor.props.getReasoningEffort as (model: string) => string)("chosen")).toBe("high");
+    (editor.props.onReasoningEffortChange as (model: string, effort: string) => void)("chosen", "");
+    expect(settingsState.updateSettings).toHaveBeenCalledExactlyOnceWith({
+      modelReasoningEffortDefaults: { [customId]: { chosen: "" } },
+    });
+    expect(settingsState.updateClientSettings).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["onFavoriteModelsChange", { favorites: [{ provider: codexId, model: "chosen" }] }],
     [

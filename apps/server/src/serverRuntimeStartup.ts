@@ -1,3 +1,4 @@
+import { makeApplyNewChatModelDefaults } from "./orchestration/newChatModelDefaults.ts";
 import {
   CommandId,
   EventId,
@@ -246,7 +247,8 @@ export const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
         if (Option.isNone(existingThreadId)) {
           const createdAt = DateTime.formatIso(yield* DateTime.now);
           const createdThreadId = ThreadId.make(yield* randomUUID);
-          yield* orchestrationEngine.dispatch({
+          const applyNewChatModelDefaults = yield* makeApplyNewChatModelDefaults;
+          yield* applyNewChatModelDefaults({
             type: "thread.create",
             commandId: CommandId.make(yield* randomUUID),
             threadId: createdThreadId,
@@ -259,7 +261,7 @@ export const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
             branch: null,
             worktreePath: null,
             createdAt,
-          });
+          }).pipe(Effect.flatMap((command) => orchestrationEngine.dispatch(command)));
           bootstrapThreadId = createdThreadId;
           bootstrapThreadCreated = true;
         } else {
