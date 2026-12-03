@@ -425,6 +425,7 @@ interface ClaudeSessionContext {
   readonly turnStartMessageIds: Array<string | null>;
   readonly promptQueue: Queue.Queue<PromptQueueItem>;
   readonly query: ClaudeQueryRuntime;
+  readonly messages: AsyncIterable<SDKMessage>;
   streamFiber: Fiber.Fiber<void, Error> | undefined;
   readonly startedAt: string;
   readonly basePermissionMode: PermissionMode | undefined;
@@ -470,7 +471,6 @@ interface ClaudeSessionContext {
 }
 
 interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
-  readonly initializationResult?: () => Promise<unknown>;
   readonly setModel: (model?: string) => Promise<void>;
   readonly setPermissionMode: (mode: PermissionMode) => Promise<void>;
   readonly setMaxThinkingTokens: (maxThinkingTokens: number | null) => Promise<void>;
@@ -4254,7 +4254,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     context: ClaudeSessionContext,
   ): Effect.Effect<void, ProviderAdapterProcessError> =>
     Stream.fromAsyncIterable(
-      context.query,
+      context.messages,
       (cause) =>
         new ProviderAdapterProcessError({
           provider: PROVIDER,
@@ -5106,36 +5106,56 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         "claude.query.path_to_executable": claudeBinaryPath,
       });
 
+      const resumeFailure = () =>
+        new ProviderAdapterRequestError({
+          provider: PROVIDER,
+          method: "claude.account.resume",
+          detail: "Claude could not resume on the selected account.",
+        });
+      if (input.verifyClaudeResume && !existingResumeSessionId) return yield* resumeFailure();
       const queryRuntime = yield* Effect.try({
-        try: () =>
-          createQuery({
-            prompt,
-            options: queryOptions,
-          }),
+        try: () => createQuery({ prompt, options: queryOptions }),
         catch: (cause) =>
-          new ProviderAdapterProcessError({
-            provider: PROVIDER,
-            threadId,
-            detail: "Failed to start Claude runtime session.",
-            cause,
-          }),
+          input.verifyClaudeResume
+            ? resumeFailure()
+            : new ProviderAdapterProcessError({
+                provider: PROVIDER,
+                threadId,
+                detail: "Failed to start Claude runtime session.",
+                cause,
+              }),
       });
-
-      if (input.verifyClaudeResume && existingResumeSessionId) {
-        yield* Effect.tryPromise(async () => {
-          if (!queryRuntime.initializationResult) throw new Error("Resume handshake unavailable");
-          await queryRuntime.initializationResult();
+      let messages: AsyncIterable<SDKMessage> = queryRuntime;
+      if (input.verifyClaudeResume) {
+        // Hold the first prompt until the resumed CLI confirms the original session.
+        // A control-channel initialization reply alone only confirms the CLI started.
+        messages = yield* Effect.tryPromise(async () => {
+          const iterator = queryRuntime[Symbol.asyncIterator]();
+          let initialization: SDKMessage | undefined;
+          while (true) {
+            const item = await iterator.next();
+            if (item.done) throw resumeFailure();
+            if (item.value.type === "result") {
+              if (
+                item.value.session_id !== existingResumeSessionId ||
+                item.value.is_error ||
+                item.value.subtype !== "success" ||
+                item.value.num_turns !== 0
+              )
+                throw resumeFailure();
+              break;
+            }
+            if (item.value.type === "system" && item.value.subtype === "init")
+              initialization = item.value;
+          }
+          return (async function* () {
+            if (initialization) yield initialization;
+            yield* { [Symbol.asyncIterator]: () => iterator };
+          })();
         }).pipe(
           Effect.timeout("30 seconds"),
           Effect.onError(() => Effect.sync(() => queryRuntime.close())),
-          Effect.mapError(
-            () =>
-              new ProviderAdapterRequestError({
-                provider: PROVIDER,
-                method: "claude.account.resume",
-                detail: "Claude could not resume on the selected account.",
-              }),
-          ),
+          Effect.mapError(resumeFailure),
         );
       }
 
@@ -5172,6 +5192,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           : Array.from({ length: resumeState?.turnCount ?? 0 }, () => null),
         promptQueue,
         query: queryRuntime,
+        messages,
         streamFiber: undefined,
         startedAt,
         basePermissionMode: permissionMode,

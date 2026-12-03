@@ -682,6 +682,53 @@ describe("ClaudeAdapterLive", () => {
     });
   }
 
+  for (const confirmed of [false, true]) {
+    it.effect(
+      `verifies cross-account resume before accepting a prompt (confirmed=${confirmed})`,
+      () => {
+        const harness = makeHarness({
+          claudeConfig: {
+            accounts: [{ id: "other", label: "Other", configDir: "/tmp/fake-claude-plan-other" }],
+          },
+        });
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          harness.query.emit({
+            type: "result",
+            subtype: confirmed ? "success" : "error_during_execution",
+            is_error: !confirmed,
+            num_turns: 0,
+            session_id: CLAUDE_ORIGINAL_SESSION_ID,
+          } as SDKMessage);
+          const started = yield* adapter
+            .startSession({
+              threadId: THREAD_ID,
+              runtimeMode: "full-access",
+              claudeAccountId: "other",
+              verifyClaudeResume: true,
+              resumeCursor: { resume: CLAUDE_ORIGINAL_SESSION_ID },
+            })
+            .pipe(Effect.result);
+          assert.equal(
+            harness.getLastCreateQueryInput()?.options.env?.CLAUDE_CONFIG_DIR,
+            "/tmp/fake-claude-plan-other",
+          );
+          assert.equal(started._tag, confirmed ? "Success" : "Failure");
+          if (started._tag === "Failure") {
+            assert.equal(started.failure._tag, "ProviderAdapterRequestError");
+            assert.equal(harness.query.closeCalls, 1);
+          } else {
+            assert.deepEqual(
+              (started.success.resumeCursor as { claudeAccountId: string }).claudeAccountId,
+              "other",
+            );
+            yield* adapter.stopSession(THREAD_ID);
+          }
+        }).pipe(Effect.provide(harness.layer));
+      },
+    );
+  }
+
   it.effect("runs Claude SDK sessions with the configured CLAUDE_CONFIG_DIR", () => {
     const harness = makeHarness({ claudeConfig: { homePath: "~/.claude-work" } });
     return Effect.gen(function* () {
