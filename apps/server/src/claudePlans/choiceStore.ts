@@ -47,6 +47,22 @@ export class ClaudePlanChoiceStore {
       : initialChoice;
   }
 
+  appliedAccount(
+    owner: string,
+    receiver: string,
+    instance: string,
+    role: ClaudePlanRole,
+    revision: number,
+    identity: string | null,
+  ) {
+    const applied = this.get(owner, instance, role);
+    return applied.revision === revision &&
+      applied.identity === identity &&
+      this.receipt(owner, receiver, instance, role, revision) === "switched"
+      ? applied.accountId
+      : null;
+  }
+
   receipt(
     owner: string,
     machine: string,
@@ -109,6 +125,7 @@ export class ClaudePlanChoiceStore {
     revision: number,
     identity: string | null,
     matchedAccount: string | null,
+    receiver?: string,
   ) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -131,6 +148,16 @@ export class ClaudePlanChoiceStore {
           revision,
           identity,
           waiting ? previous.accountId : matchedAccount,
+        );
+      if (receiver)
+        this.acknowledge(
+          owner,
+          receiver,
+          instance,
+          role,
+          revision,
+          waiting ? "needsSignIn" : "switched",
+          null,
         );
       this.db.exec("COMMIT");
       return waiting ? ("needsSignIn" as const) : ("switched" as const);

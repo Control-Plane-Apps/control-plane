@@ -2469,6 +2469,8 @@ const makeWsRpcLayer = (
               );
               if (!result.undo)
                 return yield* Effect.die(new Error("Missing Claude plan change receipt"));
+              if (agentMachines.syncClaudePlans)
+                yield* Effect.forkDetach(agentMachines.syncClaudePlans);
               return { state: result.state, undo: result.undo };
             }).pipe(
               Effect.provideService(
