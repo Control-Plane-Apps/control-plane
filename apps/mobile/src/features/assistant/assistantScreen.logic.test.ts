@@ -7,6 +7,7 @@ import {
   latestAssistantBrief,
   needsYouAnswerLabel,
   needsYouKey,
+  assistantOverviewVisible,
   isAssistantPending,
   pickAssistantEnvironment,
   withoutAnsweredMessages,
@@ -255,5 +256,19 @@ describe("withoutAskActivities", () => {
     const kept = withoutAskActivities(feed, new Set(["ask-act"]));
     expect(kept.map((entry) => entry.id)).toEqual(["g1", "m"]);
     expect(kept[0]?.activities?.map((activity) => activity.id)).toEqual(["tool"]);
+  });
+});
+
+describe("assistantOverviewVisible", () => {
+  const ready = { active: true, hasEnvironment: true, detailLoaded: true };
+  it("waits for the conversation so launch never shows Today and Tasks before the chat", () => {
+    expect(assistantOverviewVisible({ ...ready, detailLoaded: false })).toBe(false);
+  });
+  it("sits above a loaded conversation", () => {
+    expect(assistantOverviewVisible(ready)).toBe(true);
+  });
+  it("is only on the Assistant", () => {
+    expect(assistantOverviewVisible({ ...ready, active: false })).toBe(false);
+    expect(assistantOverviewVisible({ ...ready, hasEnvironment: false })).toBe(false);
   });
 });

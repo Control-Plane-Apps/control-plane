@@ -22,6 +22,7 @@ import { AssistantBoardSections } from "./AssistantBoardSections";
 import { AssistantAskCards, AssistantOverview } from "./AssistantScreenParts";
 import {
   anchorAskCards,
+  assistantOverviewVisible,
   withoutAskActivities,
   latestAssistantBrief,
   withoutAnsweredMessages,
@@ -215,14 +216,22 @@ export function useAssistantScreen<
   const hasConversation = feed.some(
     (entry) => entry.type === "message" && entry.message?.role === "assistant",
   );
+  // The overview sits above the conversation, so it waits for the messages:
+  // drawn alone while they load, it showed Today and Tasks first on launch and
+  // then scrolled away when the chat arrived.
+  const showOverview = assistantOverviewVisible({
+    active,
+    hasEnvironment: environmentId !== null,
+    detailLoaded: detail !== null,
+  });
   const listHeader = useMemo(
     () =>
-      !active || environmentId === null ? null : (
+      !showOverview ? null : (
         <AssistantOverview brief={hasConversation ? null : brief} workingOn={workingOn}>
           <AssistantBoardSections overview={overview} actions={actions} />
         </AssistantOverview>
       ),
-    [actions, active, environmentId, brief, hasConversation, overview, workingOn],
+    [actions, showOverview, brief, hasConversation, overview, workingOn],
   );
   if (!active) return null;
   return {

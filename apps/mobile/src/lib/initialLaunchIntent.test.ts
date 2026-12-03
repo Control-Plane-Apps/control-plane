@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { resolveInitialLaunch } from "./initialLaunchIntent";
+import { decideInitialLaunch, resolveInitialLaunch } from "./initialLaunchIntent";
 
 const assistant = { environmentId: "env/id", threadId: "assistant thread" };
 
@@ -21,9 +21,13 @@ describe("iPhone initial launch", () => {
     expect(resolveInitialLaunch(url, null, assistant)).toEqual({ url, intent: "target" });
   });
   it.each([
-    { deepLink: "/threads/env/thread" },
-    { cp: { cp: 1, kind: "task-reminder", environmentId: "env" } },
-  ])("lets notification handlers route a tap", (data) => {
+    [{ deepLink: "/threads/env/thread" }, "t3code://threads/env/thread"],
+    [{ cp: { cp: 1, kind: "task-reminder", environmentId: "env" } }, "t3code://tasks"],
+    [
+      { cp: { cp: 1, kind: "agent-finished", environmentId: "env", threadId: "t1" } },
+      "t3code://threads/env/t1",
+    ],
+  ])("opens a notification tap's screen first, never the Assistant (%j)", (data, url) => {
     expect(
       resolveInitialLaunch(
         null,
@@ -33,7 +37,34 @@ describe("iPhone initial launch", () => {
         },
         assistant,
       ),
-    ).toEqual({ url: null, intent: "target" });
+    ).toEqual({ url, intent: "target" });
+  });
+  it("opens a Status question tap on its board", () => {
+    expect(
+      resolveInitialLaunch(
+        null,
+        {
+          notification: {
+            request: {
+              trigger: {
+                payload: {
+                  cp: {
+                    cp: 1,
+                    kind: "status-question",
+                    environmentId: "env",
+                    threadId: "t1",
+                    projectId: "p1",
+                    statusId: "s1",
+                  },
+                },
+              },
+            },
+          },
+          actionIdentifier: "expo.modules.notifications.actions.DEFAULT",
+        },
+        assistant,
+      ),
+    ).toEqual({ url: "t3code://projects/env/p1/status", intent: "target" });
   });
   it("ignores a notification without a target", () => {
     expect(
@@ -46,5 +77,78 @@ describe("iPhone initial launch", () => {
         null,
       ),
     ).toEqual({ url: null, intent: "default" });
+  });
+});
+
+describe("iPhone launch screen", () => {
+  const base = {
+    url: null,
+    response: null,
+    assistant,
+    localStateLoading: false,
+    assistantMayArrive: false,
+    timedOut: false,
+  } as const;
+  const cachedAssistant = {
+    url: "t3code://threads/env%2Fid/assistant%20thread",
+    intent: "default",
+  } as const;
+
+  it("cold start: opens the cached Assistant as soon as it is known", () => {
+    expect(decideInitialLaunch(base)).toEqual(cachedAssistant);
+  });
+  it("relaunch after iOS ended the app: a cached Assistant does not wait on the network", () => {
+    expect(decideInitialLaunch({ ...base, assistantMayArrive: true })).toEqual(cachedAssistant);
+  });
+  it("keeps the launch screen while the notification lookup is pending", () => {
+    expect(decideInitialLaunch({ ...base, response: undefined })).toBeNull();
+  });
+  it("keeps the launch screen while local storage loads and nothing is cached yet", () => {
+    expect(decideInitialLaunch({ ...base, assistant: null, localStateLoading: true })).toBeNull();
+  });
+  it("keeps the launch screen while an environment may still deliver the Assistant", () => {
+    expect(decideInitialLaunch({ ...base, assistant: null, assistantMayArrive: true })).toBeNull();
+  });
+  it("slow or offline: the cap shows Home instead of a hanging launch screen", () => {
+    expect(
+      decideInitialLaunch({
+        ...base,
+        assistant: null,
+        response: undefined,
+        localStateLoading: true,
+        assistantMayArrive: true,
+        timedOut: true,
+      }),
+    ).toEqual({ url: null, intent: "default" });
+  });
+  it("shows Home at once when no Assistant can arrive", () => {
+    expect(decideInitialLaunch({ ...base, assistant: null })).toEqual({
+      url: null,
+      intent: "default",
+    });
+  });
+  it("a deep link opens its target without waiting for the Assistant", () => {
+    expect(
+      decideInitialLaunch({
+        ...base,
+        url: "controlplane://tasks",
+        assistant: null,
+        localStateLoading: true,
+        assistantMayArrive: true,
+      }),
+    ).toEqual({ url: "controlplane://tasks", intent: "target" });
+  });
+  it("a notification tap opens its target without waiting for the Assistant", () => {
+    expect(
+      decideInitialLaunch({
+        ...base,
+        assistant: null,
+        assistantMayArrive: true,
+        response: {
+          notification: { request: { trigger: { payload: { deepLink: "/threads/env/t" } } } },
+          actionIdentifier: "expo.modules.notifications.actions.DEFAULT",
+        },
+      }),
+    ).toEqual({ url: "t3code://threads/env/t", intent: "target" });
   });
 });
