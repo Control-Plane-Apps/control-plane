@@ -114,7 +114,8 @@ const receivePlan = Effect.gen(function* () {
   const authenticated = yield* authenticateLinkToken;
   if ("reject" in authenticated) return authenticated.reject;
   const holder = linkSubjectHolder(authenticated.session.subject);
-  const owner = process.env.T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID?.trim();
+  const settings = yield* (yield* ServerSettingsService).getSettings;
+  const owner = settings.claudePlanOwnerEnvironmentId;
   if (!holder || holder !== owner) return HttpServerResponse.text("Forbidden", { status: 403 });
   const self = (yield* (yield* ServerEnvironment).getDescriptor).environmentId;
   if (self === owner) {
@@ -125,7 +126,6 @@ const receivePlan = Effect.gen(function* () {
   );
   if (Option.isNone(body)) return HttpServerResponse.text("Bad Request", { status: 400 });
   const { instanceId, role, revision, identity } = body.value;
-  const settings = yield* (yield* ServerSettingsService).getSettings;
   const stateDir = (yield* ServerConfig).stateDir;
   const accounts = yield* probeClaudeAccounts(settings, instanceId, stateDir);
   const matches = accounts.filter(

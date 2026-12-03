@@ -3,7 +3,7 @@ import { claudeCursorAccount } from "../../claudePlans/cursor.ts";
 import { EnvironmentId, isAssistantChannel } from "@t3tools/contracts";
 import { ServerConfig } from "../../config.ts";
 import { ClaudePlanChoiceStore } from "../../claudePlans/choiceStore.ts";
-import { configuredClaudePlanOwner } from "../../claudePlans/owner.ts";
+
 import { claudeInstanceSettings } from "../../claudePlans/accounts.ts";
 import { claudeAccountHistoryMode } from "../../provider/Drivers/ClaudeAccountHistory.ts";
 import { resolveClaudeHomePath } from "../../provider/Drivers/ClaudeHome.ts";
@@ -770,10 +770,7 @@ const make = Effect.gen(function* () {
         const self = EnvironmentId.make(
           (yield* fileSystem.readFileString(server.environmentIdPath)).trim(),
         );
-        const owner = configuredClaudePlanOwner(
-          self,
-          Object.keys(settings.agentPlacement.machines).length,
-        );
+        const owner = settings.claudePlanOwnerEnvironmentId ?? self;
         const role = isAssistantChannel(project, thread) ? "assistant" : "projects";
         const store = new ClaudePlanChoiceStore(
           path.join(server.stateDir, "claude-plan-choices.sqlite"),

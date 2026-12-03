@@ -8,6 +8,7 @@ import * as Duration from "effect/Duration";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import {
+  EnvironmentId,
   ForwardCompatibleNullable,
   ProjectId,
   TrimmedNonEmptyString,
@@ -1230,6 +1231,7 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
   /** Where this environment's coordinators start new agents. Fork-owned. */
+  claudePlanOwnerEnvironmentId: Schema.optionalKey(Schema.NullOr(EnvironmentId)),
   agentPlacement: AgentPlacementSettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   /** Which sessions receive `<stateDir>/GLOBAL_AGENTS.md`. Fork-owned. */
   globalInstructions: GlobalInstructionsScopes.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
@@ -1532,6 +1534,7 @@ export const ServerSettingsPatch = Schema.Struct({
   usagePriceOverrides: Schema.optionalKey(
     Schema.Record(TrimmedNonEmptyString, Schema.NullOr(UsageModelPriceOverride)),
   ),
+  claudePlanOwnerEnvironmentId: Schema.optionalKey(Schema.NullOr(EnvironmentId)),
   agentPlacement: Schema.optionalKey(AgentPlacementSettingsPatch),
   globalInstructions: Schema.optionalKey(GlobalInstructionsScopesPatch),
   assistant: Schema.optionalKey(AssistantSettingsPatch),

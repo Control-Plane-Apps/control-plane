@@ -1,13 +1,23 @@
 import { EnvironmentId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 
-/** Operators pin the same environment ID on every linked server. */
-export function configuredClaudePlanOwner(
-  self: EnvironmentId,
-  linkedMachineCount: number,
-  configured = process.env.T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID,
-): EnvironmentId {
-  if (configured?.trim()) return Schema.decodeUnknownSync(EnvironmentId)(configured.trim());
-  if (linkedMachineCount === 0) return self;
-  throw new Error("Set T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID to the owner on each linked server.");
-}
+const decodeOwner = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      claudePlanOwnerEnvironmentId: Schema.optionalKey(Schema.NullOr(EnvironmentId)),
+    }),
+  ),
+);
+
+/** Descriptor and provider layers can read the persisted owner independently of settings hydration. */
+export const readClaudePlanOwner = (fs: FileSystem.FileSystem, settingsPath: string) =>
+  fs.readFileString(settingsPath).pipe(
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.succeed("{}"),
+    ),
+    Effect.flatMap(decodeOwner),
+    Effect.map((settings) => settings.claudePlanOwnerEnvironmentId),
+  );

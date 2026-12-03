@@ -1,3 +1,4 @@
+import { readClaudePlanOwner } from "../claudePlans/owner.ts";
 /**
  * ClaudeTextGeneration – Text generation layer using the Claude CLI.
  *
@@ -154,7 +155,11 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           detail: "Cannot resolve Claude account for this thread.",
         });
       const owner =
-        process.env.T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID?.trim() ||
+        (yield* readClaudePlanOwner(fileSystem, server.value.settingsPath).pipe(
+          Effect.mapError(
+            () => new TextGenerationError({ operation, detail: "Cannot read Claude plan owner." }),
+          ),
+        )) ??
         (yield* fileSystem
           .readFileString(server.value.environmentIdPath)
           .pipe(

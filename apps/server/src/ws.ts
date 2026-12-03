@@ -2731,6 +2731,24 @@ const makeWsRpcLayer = (
           observeRpcEffect(
             WS_METHODS.serverUpdateSettings,
             Effect.gen(function* () {
+              if (
+                patch.claudePlanOwnerEnvironmentId !== undefined ||
+                patch.providers?.claudeAgent?.accounts !== undefined ||
+                (patch.providerInstances !== undefined &&
+                  (Object.values(patch.providerInstances).some(
+                    (entry) =>
+                      entry.config &&
+                      typeof entry.config === "object" &&
+                      "accounts" in entry.config,
+                  ) ||
+                    Object.values((yield* serverSettings.getSettings).providerInstances).some(
+                      (entry) =>
+                        entry.config &&
+                        typeof entry.config === "object" &&
+                        "accounts" in entry.config,
+                    )))
+              )
+                yield* authorizeEffect("access:write", Effect.void);
               const deviceHosts = patch.deviceHosts
                 ? yield* remoteSshDeviceHosts(patch.deviceHosts).pipe(
                     Effect.provide(deviceHostContext),

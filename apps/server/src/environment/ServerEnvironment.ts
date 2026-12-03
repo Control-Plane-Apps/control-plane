@@ -1,3 +1,4 @@
+import { readClaudePlanOwner } from "../claudePlans/owner.ts";
 import {
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -209,14 +210,8 @@ export const make = Effect.gen(function* () {
   const scheduleBackend = yield* resolveScheduleBackend;
   const hostTimeZone = (yield* HostTimeZoneSource)();
 
+  const fs = yield* FileSystem.FileSystem;
   const descriptor: ExecutionEnvironmentDescriptor = {
-    ...(process.env.T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID?.trim()
-      ? {
-          claudePlanOwnerEnvironmentId: EnvironmentId.make(
-            process.env.T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID.trim(),
-          ),
-        }
-      : {}),
     environmentId,
     label,
     platform: {
@@ -278,11 +273,17 @@ export const make = Effect.gen(function* () {
     // The publish opt-in and relay link change at runtime (`t3 connect
     // publish`, the client settings toggle), so the capability is read per
     // descriptor request rather than baked in at startup.
-    getDescriptor: readAgentActivityPublishingActive(secrets).pipe(
-      Effect.map((agentActivityPublishing) =>
+    getDescriptor: Effect.all([
+      readAgentActivityPublishingActive(secrets),
+      readClaudePlanOwner(fs, serverConfig.settingsPath).pipe(
+        Effect.orElseSucceed(() => undefined),
+      ),
+    ]).pipe(
+      Effect.map(([agentActivityPublishing, owner]) =>
         // A server that defers Tasks to the Assistant's server marks them tasksDeferred.
         withTaskAuthority({
           ...descriptor,
+          ...(owner ? { claudePlanOwnerEnvironmentId: owner } : {}),
           capabilities: { ...descriptor.capabilities, agentActivityPublishing },
         }),
       ),

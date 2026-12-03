@@ -53,8 +53,10 @@ Plane tries native resume if both accounts use the same conversation directory.
 For separate histories it starts a fresh session with a shortened transcript.
 Switching is manual, including when a usage window runs out.
 
-For linked machines, set `T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID` to the same
-owner environment ID on each server. The client needs a connection to that owner
+For linked machines, set `claudePlanOwnerEnvironmentId` in each server’s settings to the same
+owner environment ID, including on the owner itself. With the setting absent or null,
+each machine owns its own choices. After changing the owner, reconnect the client
+to refresh its environment descriptor. Moving the Assistant preserves ownership. The client needs a connection to that owner
 to change a choice. Each machine matches the owner's choice to its own signed-in
 account. An offline machine catches up when it reconnects. If the account is
 missing, sign in on that machine. The previous choice stays active until the

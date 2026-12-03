@@ -1662,7 +1662,7 @@ const make = Effect.gen(function* () {
     });
 
   const syncClaudePlans = Effect.gen(function* () {
-    const owner = process.env.T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID?.trim();
+    const owner = (yield* settingsService.getSettings).claudePlanOwnerEnvironmentId;
     if (!owner) return;
     const self = yield* environment.getEnvironmentId;
     if (self !== owner) return;

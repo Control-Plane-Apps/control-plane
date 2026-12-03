@@ -13,7 +13,6 @@ import * as Effect from "effect/Effect";
 
 import { claudeAccountIdentity, probeClaudeAccounts } from "./accounts.ts";
 import { ClaudePlanChoiceStore } from "./choiceStore.ts";
-import { configuredClaudePlanOwner } from "./owner.ts";
 
 export const localClaudePlans = Effect.fn("localClaudePlans")(
   function* (
@@ -23,9 +22,7 @@ export const localClaudePlans = Effect.fn("localClaudePlans")(
     instanceId: ProviderInstanceId,
     change?: SetClaudePlanInput,
   ) {
-    const owner = yield* Effect.try(() =>
-      configuredClaudePlanOwner(self, Object.keys(settings.agentPlacement.machines).length),
-    );
+    const owner = settings.claudePlanOwnerEnvironmentId ?? self;
     if (owner !== self)
       return yield* new ClaudePlanError({
         message: "Connect to the configured Claude plan owner to change or view choices.",
