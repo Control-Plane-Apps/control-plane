@@ -1,6 +1,8 @@
+import { readClaudePlanOwner } from "./claudePlans/owner.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
   ModelSelection,
   ProjectId,
   ProjectScript,
@@ -866,6 +868,20 @@ it.layer(NodeServices.layer)("server settings", (it) => {
       assert.isFalse(persisted.providers.grok.enabled);
       assert.isFalse(persisted.providers.opencode.enabled);
       assert.isUndefined(persisted.providerInstances.grok.enabled);
+    }).pipe(Effect.provide(makeServerSettingsLayer())),
+  );
+
+  it.effect("updates and clears the persisted Claude plan owner without restarting", () =>
+    Effect.gen(function* () {
+      const settings = yield* ServerSettingsModule.ServerSettingsService;
+      const fs = yield* FileSystem.FileSystem;
+      const { settingsPath } = yield* ServerConfig.ServerConfig;
+      const owner = EnvironmentId.make("macbook");
+      yield* settings.updateSettings({ claudePlanOwnerEnvironmentId: owner });
+      assert.equal(yield* readClaudePlanOwner(fs, settingsPath), owner);
+      assert.equal((yield* settings.getSettings).claudePlanOwnerEnvironmentId, owner);
+      yield* settings.updateSettings({ claudePlanOwnerEnvironmentId: null });
+      assert.isNull(yield* readClaudePlanOwner(fs, settingsPath));
     }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 

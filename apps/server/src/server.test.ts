@@ -6023,12 +6023,31 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const url = `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
       const error = yield* Effect.scoped(
         withWsRpcClient(url, (client) =>
-          client[WS_METHODS.serverSetClaudePlan]({
-            instanceId: ProviderInstanceId.make("claudeAgent"),
-            role: "projects",
-            accountId: null,
-            expectedRevision: 0,
-          }).pipe(Effect.flip),
+          Effect.gen(function* () {
+            for (const patch of [
+              { claudePlanOwnerEnvironmentId: EnvironmentId.make("other") },
+              { providers: { claudeAgent: { accounts: [] } } },
+              {
+                providerInstances: {
+                  [ProviderInstanceId.make("claudeAgent")]: {
+                    driver: "claudeAgent" as const,
+                    config: { accounts: [] },
+                  },
+                },
+              },
+            ]) {
+              const rejection = yield* client[WS_METHODS.serverUpdateSettings]({ patch }).pipe(
+                Effect.flip,
+              );
+              assert.equal(rejection._tag, "EnvironmentAuthorizationError");
+            }
+            return yield* client[WS_METHODS.serverSetClaudePlan]({
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+              role: "projects",
+              accountId: null,
+              expectedRevision: 0,
+            }).pipe(Effect.flip);
+          }),
         ),
       );
       assert.equal(error._tag, "EnvironmentAuthorizationError");

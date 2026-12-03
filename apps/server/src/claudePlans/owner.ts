@@ -1,10 +1,11 @@
 import { EnvironmentId } from "@t3tools/contracts";
+import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 
 const decodeOwner = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(
+  fromLenientJson(
     Schema.Struct({
       claudePlanOwnerEnvironmentId: Schema.optionalKey(Schema.NullOr(EnvironmentId)),
     }),
