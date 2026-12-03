@@ -98,6 +98,10 @@ vi.mock("../../state/session", () => ({
   useEnvironmentSessionState: () => ({ data: null, hasError: false, isPending: true }),
 }));
 
+const plans = vi.hoisted(() => ({ state: { accounts: [] as string[] }, supported: true }));
+vi.mock("../../hooks/useClaudePlans", () => ({ useClaudePlans: () => plans }));
+
+import { ClaudePlansSettings } from "./ClaudePlansSettings";
 import { EnvironmentProviderSettings } from "./ProviderSettingsPanel";
 
 const environmentId = EnvironmentId.make("remote-device");
@@ -130,6 +134,7 @@ function provider(): ServerProvider {
 }
 
 function renderPanel(options?: {
+  readonly claudePlanSelection?: boolean;
   readonly readOnly?: boolean;
   readonly targetInstanceId?: ProviderInstanceId;
 }): ReactElement<Record<string, unknown>> {
@@ -137,6 +142,7 @@ function renderPanel(options?: {
   return EnvironmentProviderSettings({
     environmentId,
     environmentLabel: "Remote device",
+    claudePlanSelection: options?.claudePlanSelection ?? false,
     ...(options?.readOnly === undefined ? {} : { readOnly: options.readOnly }),
     ...(options?.targetInstanceId === undefined
       ? {}
@@ -181,6 +187,32 @@ describe("EnvironmentProviderSettings routing", () => {
     settingsSearchState.effects = [];
     commands.refresh.mockReset().mockResolvedValue({ _tag: "Success" });
     commands.updateProvider.mockReset().mockResolvedValue({ _tag: "Success" });
+  });
+
+  it("puts setup below Runtime only for the selected single-account Claude provider and promotes it for multiple accounts", () => {
+    const claude = ProviderInstanceId.make("claudeAgent");
+    function placement(count: number, selected = claude, enabled = true, capable = true) {
+      hooks.reset();
+      plans.state.accounts = Array.from({ length: count }, (_, i) => String(i));
+      settingsState.value = {
+        ...DEFAULT_UNIFIED_SETTINGS,
+        providerInstances: {
+          [claude]: { driver: ProviderDriverKind.make("claudeAgent"), enabled },
+        },
+      };
+      const panel = renderPanel({ targetInstanceId: selected, claudePlanSelection: capable });
+      const editor = visitElements(panel, (element) => element.props.mode === "editor");
+      const isPlanSettings = (element: ReactElement<Record<string, unknown>>) =>
+        element.type === ClaudePlansSettings;
+      if (visitElements(editor?.props.afterRuntime, isPlanSettings)) return "details";
+      return visitElements(panel, isPlanSettings) ? "top" : "hidden";
+    }
+    expect(placement(0)).toBe("details");
+    expect(placement(1)).toBe("details");
+    expect(placement(1, codexId)).toBe("hidden");
+    expect(placement(2, codexId)).toBe("top");
+    expect(placement(2, claude, false)).toBe("hidden");
+    expect(placement(1, claude, true, false)).toBe("hidden");
   });
 
   it("coalesces a nullable provider snapshot before rendering array-backed UI", () => {

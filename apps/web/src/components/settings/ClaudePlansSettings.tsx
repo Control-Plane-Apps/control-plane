@@ -11,7 +11,7 @@ import {
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
 import { useState } from "react";
-import { useClaudePlans } from "~/hooks/useClaudePlans";
+import type { useClaudePlans } from "~/hooks/useClaudePlans";
 import { useEnvironmentSettings } from "~/hooks/useSettings";
 import { randomUUID } from "~/lib/utils";
 import { useEnvironments } from "~/state/environments";
@@ -30,6 +30,7 @@ import { SettingsSection, SettingsRow } from "./settingsLayout";
 const isAccountList = Schema.is(ClaudeAccountList);
 
 type SettingsProps = {
+  plans: ReturnType<typeof useClaudePlans>;
   environmentId: EnvironmentId;
   environmentLabel: string;
   instanceId: ProviderInstanceId;
@@ -338,8 +339,8 @@ export function ClaudePlansSettings({
   instanceId,
   instance,
   readOnly,
+  plans,
 }: SettingsProps) {
-  const plans = useClaudePlans(environmentId, instanceId);
   const settings = useEnvironmentSettings(environmentId);
   const { environments } = useEnvironments();
   const persist = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });

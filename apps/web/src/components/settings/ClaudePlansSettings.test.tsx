@@ -16,9 +16,6 @@ const fixture = vi.hoisted(() => ({
   },
 }));
 vi.mock("~/hooks/useSettings", () => ({ useEnvironmentSettings: () => fixture.settings }));
-vi.mock("~/hooks/useClaudePlans", () => ({
-  useClaudePlans: () => ({ supported: true, state: { accounts: [] }, refresh: fixture.refresh }),
-}));
 vi.mock("~/state/environments", () => ({
   useEnvironments: () => ({
     environments: [
@@ -56,7 +53,7 @@ const environmentId = EnvironmentId.make("remote");
 const instanceId = ProviderInstanceId.make("claudeAgent");
 const instance = {
   driver: ProviderDriverKind.make("claudeAgent"),
-  enabled: false,
+  enabled: true,
   config: {
     binaryPath: "/tools/claude",
     accounts: [
@@ -76,6 +73,15 @@ beforeEach(async () => {
         environmentLabel="Studio"
         instanceId={instanceId}
         instance={instance}
+        plans={{
+          supported: true,
+          state: undefined,
+          refresh: fixture.refresh,
+          pending: false,
+          error: null,
+          select: vi.fn(),
+          selectedAccountIds: { assistant: null, projects: null },
+        }}
         readOnly={false}
       />,
     );

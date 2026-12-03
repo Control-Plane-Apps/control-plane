@@ -1,3 +1,4 @@
+import { useClaudePlans } from "../../hooks/useClaudePlans";
 import { ClaudePlansSettings } from "./ClaudePlansSettings";
 import { SettingsGroup } from "./SettingsGroup";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
@@ -886,6 +887,32 @@ export function EnvironmentProviderSettings({
     });
   };
 
+  const claudeRow =
+    selectedRow?.driver === "claudeAgent"
+      ? selectedRow
+      : rows.find((row) => row.driver === "claudeAgent" && row.isDefault);
+
+  const plans = useClaudePlans(
+    claudePlanSelection && claudeRow ? environmentId : null,
+    claudeRow?.instanceId,
+  );
+  const multiplePlans = (plans.state?.accounts.length ?? 0) >= 2;
+  const planSettings =
+    claudePlanSelection &&
+    plans.supported &&
+    claudeRow &&
+    resolveProviderInstanceEnabled(claudeRow.instance) ? (
+      <ClaudePlansSettings
+        key={environmentId + ":" + claudeRow.instanceId}
+        environmentId={environmentId}
+        environmentLabel={environmentLabel}
+        instanceId={claudeRow.instanceId}
+        instance={claudeRow.instance}
+        plans={plans}
+        readOnly={readOnly}
+      />
+    ) : null;
+
   const renderProviderInstance = (row: InstanceRow, mode: "list" | "editor") => {
     const driverOption = getDriverOption(row.driver);
     const liveProvider = serverProviders.find(
@@ -918,6 +945,9 @@ export function EnvironmentProviderSettings({
         selected={mode === "list" && selectedRow?.instanceId === row.instanceId}
         onSelect={mode === "list" ? () => setSelectedInstanceId(row.instanceId) : undefined}
         readOnly={readOnly}
+        afterRuntime={
+          mode === "editor" && row === claudeRow && !multiplePlans ? planSettings : null
+        }
         setup={
           mode === "editor" && row.driver === "antigravity" ? (
             <ProviderSetupSection
@@ -991,23 +1021,9 @@ export function EnvironmentProviderSettings({
     );
   };
 
-  const claudeRow =
-    selectedRow?.driver === "claudeAgent"
-      ? selectedRow
-      : rows.find((row) => row.driver === "claudeAgent" && row.isDefault);
-
   return (
     <>
-      {claudePlanSelection && claudeRow && (
-        <ClaudePlansSettings
-          key={environmentId + ":" + claudeRow.instanceId}
-          environmentId={environmentId}
-          environmentLabel={environmentLabel}
-          instanceId={claudeRow.instanceId}
-          instance={claudeRow.instance}
-          readOnly={readOnly}
-        />
-      )}
+      {multiplePlans && planSettings}
       <SettingsSection {...searchableSetting("providers")} hideTitle variant="plain">
         <div className="flex min-h-11 min-w-0 items-center gap-2 px-3 sm:px-4">
           {deviceTabs}

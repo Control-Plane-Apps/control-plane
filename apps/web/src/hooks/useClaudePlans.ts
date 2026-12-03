@@ -9,6 +9,7 @@ import {
 import {
   ClaudeSettings,
   ProviderInstanceId,
+  resolveProviderInstanceEnabled,
   type ClaudePlanRole,
   type ClaudePlanState,
   type EnvironmentId,
@@ -95,7 +96,12 @@ export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId 
     return Option.getOrUndefined(decodeClaudeSettings(instance.config ?? {}))?.homePath;
   }, [settings, instance, instanceId]);
   const owner = useEnvironment(ownerId ?? null);
+  const localInstance = config?.settings.providerInstances[instanceId];
+  const enabled = localInstance
+    ? resolveProviderInstanceEnabled(localInstance)
+    : instanceId === defaultInstance && config?.settings.providers.claudeAgent.enabled !== false;
   const supported =
+    enabled &&
     environment?.capabilities.claudePlanSelection === true &&
     (!owner?.serverConfig ||
       owner.serverConfig.environment.capabilities.claudePlanSelection === true);

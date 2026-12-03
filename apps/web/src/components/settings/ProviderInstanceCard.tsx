@@ -371,6 +371,7 @@ interface ProviderInstanceCardProps {
    */
   readonly headerAction?: ReactNode | undefined;
   readonly setup?: ReactNode;
+  readonly afterRuntime?: ReactNode;
   readonly hiddenModels: ReadonlyArray<string>;
   readonly favoriteModels: ReadonlyArray<string>;
   readonly modelOrder: ReadonlyArray<string>;
@@ -413,6 +414,7 @@ export function ProviderInstanceCard({
   onDelete,
   headerAction,
   setup,
+  afterRuntime,
   hiddenModels,
   favoriteModels,
   modelOrder,
@@ -849,6 +851,8 @@ export function ProviderInstanceCard({
           />
         )}
       </SettingsSection>
+
+      {afterRuntime}
 
       <SettingsSection
         title="Environment"
