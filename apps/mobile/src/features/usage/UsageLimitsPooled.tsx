@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { EnvironmentId } from "@t3tools/contracts";
 import {
+  claudePlanLimitAccounts,
   collectLimitAccounts,
   collectLimitNotices,
   collectLimitPools,
@@ -21,6 +22,7 @@ import { AppText as Text } from "../../components/AppText";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { environmentPresentations } from "../../state/presentation";
+import { useMobileClaudePlans } from "../claude-plans/useMobileClaudePlans";
 import { ResetCredits } from "./UsageLimitsSection";
 import { useProviderColors } from "./usageProviders";
 
@@ -29,6 +31,21 @@ const DRIVER_LABEL: Partial<Record<string, string>> = {
   claudeAgent: "Claude",
   grok: "Grok",
 };
+/**
+ * One Claude card per plan when the plan owner reports two or more plans,
+ * shown while the owner is among the selected environments.
+ */
+function usePlanLimitAccounts(selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null) {
+  const { state } = useMobileClaudePlans();
+  if (!state) return [];
+  if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(state.ownerEnvironmentId))
+    return [];
+  return claudePlanLimitAccounts(state, {
+    projects: state.projects.accountId,
+    assistant: state.assistant.accountId,
+  });
+}
+
 const PACE_LABEL = { ahead: "Ahead of pace", on: "On pace", under: "Under pace" } as const;
 
 function accountName(account: LimitAccount) {
@@ -210,7 +227,8 @@ export function UsageLimitsSection({
     selectedEnvironmentIds === null
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedEnvironmentIds.has(id)));
-  const pools = collectLimitPools(collectLimitAccounts(selected), now);
+  const planAccounts = usePlanLimitAccounts(selectedEnvironmentIds);
+  const pools = collectLimitPools(collectLimitAccounts(selected, planAccounts), now);
   const notices = collectLimitNotices(selected);
   const colors = useProviderColors();
   return (
@@ -223,12 +241,21 @@ export function UsageLimitsSection({
         </Text>
       ) : null}
       {pools.map((pool) => (
-        <View key={pool.driver} className="gap-3">
+        <View key={pool.key} className="gap-3">
           <View className="flex-row items-center gap-2 px-1">
             <ProviderIcon provider={pool.driver} size={18} />
-            <Text className="text-base font-t3-medium text-foreground">
+            <Text numberOfLines={1} className="shrink text-base font-t3-medium text-foreground">
               {DRIVER_LABEL[pool.driver] ?? pool.driver}
+              {pool.planGroup ? ` · ${pool.planGroup.label}` : ""}
             </Text>
+            {pool.planGroup && pool.planGroup.inUse.length > 0 ? (
+              <Text numberOfLines={1} className="ms-auto text-xs text-foreground-muted">
+                Used by{" "}
+                {pool.planGroup.inUse
+                  .map((role) => (role === "projects" ? "Projects" : "Assistant"))
+                  .join(" and ")}
+              </Text>
+            ) : null}
           </View>
           {pool.windows.map((window) => (
             <PoolWindowCard
@@ -296,10 +323,11 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
     selectedIds === null
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedIds.has(id)));
-  const accounts = collectLimitAccounts(selected);
+  const planAccounts = usePlanLimitAccounts(selectedIds);
+  const accounts = collectLimitAccounts(selected, planAccounts);
   const account = accounts.find((candidate) => candidate.key === accountKey);
   const pool = collectLimitPools(accounts, now)
-    .find((candidate) => candidate.driver === account?.driver)
+    .find((candidate) => candidate.accounts.some((entry) => entry.key === accountKey))
     ?.windows.find((candidate) => candidate.id === windowId && candidate.kind === windowKind);
   const window = pool?.members.find((member) => member.account.key === accountKey)?.window;
   const reset = pool?.resets.find((candidate) => candidate.member.account.key === accountKey);

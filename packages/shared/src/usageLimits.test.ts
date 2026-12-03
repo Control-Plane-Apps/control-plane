@@ -13,6 +13,7 @@ import {
   collectProviderUsageLimits,
   sameUsageLimitCommandCoverage,
   withUsageLimitsCommands,
+  claudePlanLimitAccounts,
   collectLimitAccounts,
   collectLimitNotices,
   collectLimitPools,
@@ -1006,5 +1007,86 @@ describe("isUsageLimitsCommand", () => {
     expect(isUsageLimitsCommand("/usage-limits explain")).toBe(false);
     expect(isUsageLimitsCommand("Explain /usage-limits")).toBe(false);
     expect(isUsageLimitsCommand("/usage")).toBe(false);
+  });
+});
+
+describe("claudePlanLimitAccounts", () => {
+  const checkedAt = "2026-09-03T11:00:00.000Z";
+  const claudeInstance = ProviderInstanceId.make("claudeAgent");
+  const planAccount = (id: string, email: string, usedPercent: number) => ({
+    id,
+    label: id === "a" ? "Home" : "Work",
+    configDir: id === "a" ? "" : `/plans/${id}`,
+    signInState: "signedIn" as const,
+    email,
+    usageLimits: { checkedAt, windows: [{ ...window, usedPercent }] },
+  });
+  const plans = (accounts: ReturnType<typeof planAccount>[]) => ({
+    instanceId: claudeInstance,
+    ownerEnvironmentId: EnvironmentId.make("env-a"),
+    accounts,
+    assistant: { accountId: "b", revision: 1 },
+    projects: { accountId: null, revision: 0 },
+    machines: [],
+  });
+  const environments = new Map([
+    [
+      EnvironmentId.make("env-a"),
+      {
+        entry: { target: { label: "Laptop" } },
+        serverConfig: {
+          providers: [
+            provider({ usageLimits: { checkedAt, windows: [window] } }),
+            provider({
+              instanceId: claudeInstance,
+              driver: ProviderDriverKind.make("claudeAgent"),
+              auth: { status: "authenticated", email: "home@example.com" },
+              usageLimits: { checkedAt, windows: [{ ...window, usedPercent: 97 }] },
+            }),
+          ],
+        },
+      },
+    ],
+  ]);
+  const selected = { projects: "a", assistant: "b" };
+
+  it("adds nothing with fewer than two plans", () => {
+    const one = plans([planAccount("a", "home@example.com", 97)]);
+    expect(claudePlanLimitAccounts(one, selected)).toEqual([]);
+    expect(
+      collectLimitPools(collectLimitAccounts(environments), now).map((pool) => pool.key),
+    ).toEqual(["codex", "claudeAgent"]);
+  });
+
+  it("gives each plan its own Claude card without counting the signed-in plan twice", () => {
+    const two = plans([
+      planAccount("a", "home@example.com", 97),
+      planAccount("b", "work@example.com", 20),
+    ]);
+    const accounts = collectLimitAccounts(environments, claudePlanLimitAccounts(two, selected));
+    expect(accounts).toHaveLength(3);
+    const pools = collectLimitPools(accounts, now);
+    expect(
+      pools.map((pool) => [pool.key, pool.planGroup, pool.accounts.map((a) => a.key)]),
+    ).toEqual([
+      ["codex", null, ["env-a:codex"]],
+      ["claudeAgent:plan:Home", { label: "Home", inUse: ["projects"] }, ["env-a:claudeAgent"]],
+      [
+        "claudeAgent:plan:Work",
+        { label: "Work", inUse: ["assistant"] },
+        ["claudePlan:claudeAgent:b"],
+      ],
+    ]);
+    expect(pools[2]!.windows[0]!.remainingPercent).toBe(80);
+  });
+
+  it("skips a plan whose limits could not be read", () => {
+    const two = plans([
+      planAccount("a", "home@example.com", 97),
+      { ...planAccount("b", "work@example.com", 0), usageLimits: { checkedAt, windows: [] } },
+    ]);
+    expect(claudePlanLimitAccounts(two, selected).map((account) => account.key)).toEqual([
+      "claudePlan:claudeAgent:a",
+    ]);
   });
 });

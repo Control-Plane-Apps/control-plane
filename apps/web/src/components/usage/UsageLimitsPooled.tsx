@@ -5,6 +5,7 @@ import {
   formatDuration,
   formatResetsIn,
   type LimitAccount,
+  type LimitPlanGroup,
   type LimitPool,
   type LimitPoolMember,
   type LimitPoolWindow,
@@ -496,6 +497,11 @@ function PoolWindowCard({
   );
 }
 
+/** `Used by Projects and Assistant`: who runs on this plan now. */
+function planInUseText(group: LimitPlanGroup): string {
+  return `Used by ${group.inUse.map((role) => (role === "projects" ? "Projects" : "Assistant")).join(" and ")}`;
+}
+
 function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: number }) {
   const color = barColor(pool.driver);
   const label = getDriverOption(pool.driver)?.label ?? String(pool.driver);
@@ -509,7 +515,12 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
           className="size-5"
           iconClassName="size-4 text-foreground/80"
         />
-        {label}
+        {pool.planGroup ? `${label} · ${pool.planGroup.label}` : label}
+        {pool.planGroup && pool.planGroup.inUse.length > 0 ? (
+          <span className="ms-auto text-xs font-normal text-muted-foreground">
+            {planInUseText(pool.planGroup)}
+          </span>
+        ) : null}
       </h2>
       {pool.windows.map((window) => (
         <PoolWindowCard key={`${window.kind}:${window.id}`} pool={window} color={color} now={now} />
@@ -525,12 +536,14 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
  */
 export function UsageLimitsPooled({
   presentations,
+  planAccounts,
   now,
 }: {
   readonly presentations: Parameters<typeof collectLimitAccounts>[0];
+  readonly planAccounts?: readonly LimitAccount[];
   readonly now: number;
 }) {
-  const pools = collectLimitPools(collectLimitAccounts(presentations), now);
+  const pools = collectLimitPools(collectLimitAccounts(presentations, planAccounts), now);
   const notices = collectLimitNotices(presentations);
   return (
     <div className="grid gap-4 lg:grid-cols-2">
@@ -540,7 +553,7 @@ export function UsageLimitsPooled({
         </p>
       ) : null}
       {pools.map((pool) => (
-        <PoolSection key={pool.driver} pool={pool} now={now} />
+        <PoolSection key={pool.key} pool={pool} now={now} />
       ))}
       <LimitNotices notices={notices} />
     </div>
