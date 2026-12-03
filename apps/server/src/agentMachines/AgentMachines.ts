@@ -679,6 +679,11 @@ const make = Effect.gen(function* () {
         tokenLock.withPermit,
       );
       const existing = (yield* placementSettings).machines[descriptor.environmentId];
+      if (!existing) {
+        yield* sql`UPDATE machine_project_outbox SET enabled=0,digest='deleted' WHERE destination=${descriptor.environmentId}`.pipe(
+          Effect.mapError(() => fail("Could not reset Project sharing.")),
+        );
+      }
       yield* settingsService
         .updateSettings({
           agentPlacement: {
@@ -821,13 +826,16 @@ const make = Effect.gen(function* () {
         yield* Effect.gen(function* () {
           yield* disableList(id);
           yield* pushList(id).pipe(Effect.ignore);
-          yield* sql`UPDATE machine_project_outbox SET digest='deleted' WHERE destination=${id}`;
         }).pipe(Effect.mapError(() => fail("Could not stop Project sharing.")));
         yield* retireAtPeer(id);
         yield* settingsService
           .updateSettings({ agentPlacement: { machines: { [id]: null } } })
           .pipe(Effect.mapError(() => fail("Could not save settings.")));
         yield* secrets.remove(agentMachineSecretName(id)).pipe(Effect.ignore);
+        // Once the link is gone there is no credential with which to retry.
+        yield* sql`UPDATE machine_project_outbox SET digest='deleted' WHERE destination=${id}`.pipe(
+          Effect.ignore,
+        );
         const at = DateTime.formatIso(yield* DateTime.now);
         const records = yield* store.list.pipe(Effect.orElseSucceed(() => []));
         for (const agent of records) {
