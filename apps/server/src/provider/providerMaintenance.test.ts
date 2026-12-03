@@ -213,22 +213,98 @@ it.layer(NodeServices.layer)("providerMaintenance", (it) => {
     });
   });
 
-  it("keeps the manual update hint when the install is behind but unowned", () => {
+  it("explains a manual install and hands over its command instead of offering to install", () => {
     expect(
       createProviderVersionAdvisory({
         driver: driver("packageTool"),
         currentVersion: "2.1.110",
         latestVersion: "2.1.117",
-        maintenanceCapabilities: manualPackageTool,
+        maintenanceCapabilities: {
+          ...manualPackageTool,
+          manual: { reason: "It is managed elsewhere.", command: "package-tool update" },
+        },
       }),
     ).toMatchObject({
       status: "behind_latest",
       latestVersion: "2.1.117",
-      updateCommand: null,
+      updateCommand: "package-tool update",
       canUpdate: false,
-      message: "Install the update now or review provider settings.",
+      message: "It is managed elsewhere.",
     });
   });
+
+  it("does not claim a one-click install can be reviewed elsewhere", () => {
+    expect(
+      createProviderVersionAdvisory({
+        driver: driver("packageTool"),
+        currentVersion: "2.1.110",
+        latestVersion: "2.1.117",
+        maintenanceCapabilities: makeProviderMaintenanceCapabilities({
+          provider: driver("packageTool"),
+          packageName: "@example/package-tool",
+          updateExecutable: "npm",
+          updateArgs: ["install", "-g", "@example/package-tool@latest"],
+          updateLockKey: "npm-global:/usr/local",
+        }),
+      }),
+    ).toMatchObject({ status: "behind_latest", canUpdate: true, message: null });
+  });
+
+  it.effect.skipIf(windowsHost)(
+    "suggests the CLI's own updater for an install no package manager owns",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* makeTempDir("t3-unowned-capabilities");
+        const binary = NodePath.join(tempDir, "opt", "bin", "native-package-tool");
+        writeExecutable(binary);
+
+        const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
+          nativePackageToolUpdate,
+          { binaryPath: binary, env: { PATH: "" } },
+        ).pipe(
+          Effect.provideService(HostProcessPlatform, "darwin"),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+        );
+
+        expect(capabilities.update).toBeNull();
+        expect(capabilities.manual).toEqual({
+          reason: `Control Plane cannot tell how ${binary} was installed, so it will not run an installer against it.`,
+          command: `${binary} update`,
+        });
+      }),
+  );
+
+  it.effect.skipIf(windowsHost || !symlinksSupported || process.getuid?.() === 0)(
+    "leaves an npm install in a folder this account cannot write to the user",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* makeTempDir("t3-npm-readonly");
+        const link = linkIntoPackage(tempDir, "package-tool", [
+          "lib",
+          "node_modules",
+          "@example",
+          "package-tool",
+        ]);
+        const packagesDirectory = NodePath.join(tempDir, "lib", "node_modules");
+        NodeFS.chmodSync(packagesDirectory, 0o555);
+
+        const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
+          packageToolUpdate,
+          { binaryPath: link, env: { PATH: "" } },
+        ).pipe(
+          Effect.provideService(HostProcessPlatform, "darwin"),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          Effect.ensuring(Effect.sync(() => NodeFS.chmodSync(packagesDirectory, 0o755))),
+        );
+
+        expect(capabilities.update).toBeNull();
+        expect(capabilities.manual?.reason).toContain(packagesDirectory);
+        expect(capabilities.manual?.command).toBe(
+          `npm install -g --prefix ${tempDir} --allow-scripts=@example/package-tool @example/package-tool@latest`,
+        );
+      }),
+    { skip: !symlinksSupported },
+  );
 
   it.effect("stays manual-only when the binary cannot be located", () =>
     resolveProviderMaintenanceCapabilitiesEffect(packageToolUpdate, {
@@ -737,7 +813,14 @@ it.layer(NodeServices.layer)("providerMaintenance", (it) => {
           ),
         );
 
-        expect(capabilities).toEqual(manualPackageTool);
+        expect(capabilities).toEqual({
+          ...manualPackageTool,
+          manual: {
+            reason:
+              "It was installed with Homebrew, but Control Plane cannot find the brew command that manages it.",
+            command: "brew upgrade package-tool",
+          },
+        });
       }),
   );
 
@@ -764,7 +847,9 @@ it.layer(NodeServices.layer)("providerMaintenance", (it) => {
           },
         ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
 
-        expect(capabilities).toEqual(manualPackageTool);
+        expect(capabilities.update).toBeNull();
+        // Without a native updater there is no command worth suggesting.
+        expect(capabilities.manual?.command).toBeNull();
       }),
   );
 

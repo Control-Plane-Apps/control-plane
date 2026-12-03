@@ -230,18 +230,42 @@ function formatProviderList(providers: ReadonlyArray<Pick<ServerProvider, "drive
   return `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}`;
 }
 
+/**
+ * Providers the server will not update itself but gave a command for. The
+ * prompt offers to copy these so it always leads somewhere.
+ */
+export function collectManualProviderUpdateCommands(
+  updateProviders: ReadonlyArray<ProviderUpdateCandidate>,
+  oneClickProviders: ReadonlyArray<ProviderUpdateCandidate>,
+): ReadonlyArray<{ readonly provider: ProviderUpdateCandidate; readonly command: string }> {
+  const oneClick = new Set(oneClickProviders.map((provider) => provider.instanceId));
+  return dedupeProvidersByDriver(updateProviders).flatMap((provider) =>
+    !oneClick.has(provider.instanceId) && provider.versionAdvisory.updateCommand
+      ? [{ provider, command: provider.versionAdvisory.updateCommand }]
+      : [],
+  );
+}
+
 export function getProviderUpdateInitialToastView(input: {
   readonly updateProviders: ReadonlyArray<ProviderUpdateCandidate>;
   readonly oneClickProviders: ReadonlyArray<ProviderUpdateCandidate>;
 }): ProviderUpdateToastView {
+  const oneClick = new Set(input.oneClickProviders.map((provider) => provider.driver));
+  const manualProviders = dedupeProvidersByDriver(input.updateProviders).filter(
+    (provider) => !oneClick.has(provider.driver),
+  );
+  const manualNoun = manualProviders.length === 1 ? "this install" : "these installs";
+  const manualDescription = `Control Plane cannot update ${manualNoun} itself. Copy the update command and run it in Terminal.`;
   return {
     phase: "initial",
     type: "warning",
     title: getProviderUpdateInitialToastTitle(input.updateProviders),
     description:
-      input.oneClickProviders.length > 0
+      manualProviders.length === 0
         ? "Install the update now or review provider settings."
-        : `${formatProviderList(input.updateProviders)} can be updated from provider settings.`,
+        : input.oneClickProviders.length === 0
+          ? manualDescription
+          : `Update installs ${formatProviderList(input.oneClickProviders)}. ${formatProviderList(manualProviders)} must be updated in Terminal.`,
   };
 }
 

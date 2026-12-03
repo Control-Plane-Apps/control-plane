@@ -129,7 +129,12 @@ it. Homebrew and npm are proven by the real path (symlinks followed): a versione
 `brew --prefix`, or `<prefix>/lib/node_modules/<pkg>/` (Windows: the shim beside `node_modules`).
 Native installer layouts and the global bin directories of pnpm, Bun, and Vite+ may match on either
 the resolved path or its real target, since those installers place real files or their own symlinks
-there. Anything unproven stays manual-only but still reports the version gap. npm updates pin
+there. An owned install in a folder this account cannot write (a root-owned npm prefix, an
+MDM-managed tree) is treated as manual too, since the updater would only fail with a permissions
+error. Anything unproven stays manual-only but still reports the version gap, with a plain reason
+and a copyable command (`updateCommand` with `canUpdate: false`): the CLI's own `update` subcommand
+when nothing else is known, since Codex and Claude both route it to whatever installed them. npm
+updates pin
 `--prefix` because the `npm` on `PATH` can belong to a different Node than the one that owns the
 provider. Homebrew
 compares against `brew info` since casks trail npm by hours; native installs share npm's version

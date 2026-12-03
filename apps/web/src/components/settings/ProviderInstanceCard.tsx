@@ -36,7 +36,6 @@ import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";
-import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Switch } from "../ui/switch";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -619,31 +618,13 @@ export function ProviderInstanceCard({
                 </code>
               ) : null}
               {versionAdvisory ? (
-                updateCommand ? (
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <Button
-                          type="button"
-                          size="icon-micro"
-                          variant="ghost-muted"
-                          className="pointer-events-auto relative shrink-0"
-                          aria-label={`Copy ${displayName} update command`}
-                          onClick={() =>
-                            copyToClipboard(updateCommand, { providerName: displayName })
-                          }
-                        >
-                          <ArrowUpCircleIcon className="size-3.5" />
-                        </Button>
-                      }
-                    />
-                    <TooltipPopup side="top">Copy update command</TooltipPopup>
-                  </Tooltip>
-                ) : (
-                  <span role="img" aria-label="Update available" className="inline-flex shrink-0">
-                    <ArrowUpCircleIcon className="size-3.5 text-muted-foreground" />
-                  </span>
-                )
+                <span
+                  role="img"
+                  aria-label={`Update available: ${versionAdvisory.versions}`}
+                  className="inline-flex shrink-0"
+                >
+                  <ArrowUpCircleIcon className="size-3.5 text-warning" />
+                </span>
               ) : null}
             </span>
             <span className="mt-0.5 flex items-start gap-1.5 text-[13px] leading-[1.45] text-muted-foreground/80">
@@ -682,97 +663,6 @@ export function ProviderInstanceCard({
         aria-disabled={readOnly || undefined}
         className={cn("inline-flex items-center gap-1", readOnly && "opacity-50")}
       >
-        {versionAdvisory ? (
-          <Popover>
-            <PopoverTrigger
-              render={
-                <Button
-                  type="button"
-                  size="icon-xs"
-                  variant="ghost"
-                  className={cn(
-                    "[--control-icon-color:currentColor]",
-                    versionAdvisory.emphasis === "strong"
-                      ? "text-warning hover:text-warning"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                  aria-label="Update available — view details"
-                >
-                  <ArrowUpCircleIcon />
-                </Button>
-              }
-            />
-            <PopoverPopup
-              side="bottom"
-              align="end"
-              className="w-[min(21rem,calc(100vw-1.5rem))] [--popup-width:min(21rem,calc(100vw-1.5rem))]"
-            >
-              <div className="grid min-w-0 gap-3">
-                <div className="grid gap-0.5">
-                  <p className="text-[13px] font-semibold leading-tight text-foreground">
-                    Update available
-                  </p>
-                  <p
-                    className={cn(
-                      "text-xs leading-snug",
-                      versionAdvisory.emphasis === "strong"
-                        ? "text-warning"
-                        : "text-muted-foreground",
-                    )}
-                  >
-                    {versionAdvisory.detail}
-                  </p>
-                </div>
-                {onRunUpdate ? (
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    className="w-full"
-                    disabled={isUpdating}
-                    onClick={onRunUpdate}
-                  >
-                    {isUpdating ? <Spinner /> : <DownloadIcon />}
-                    {isUpdating ? "Updating" : "Update now"}
-                  </Button>
-                ) : null}
-                {onRunUpdate && updateCommand ? (
-                  <div className="flex items-center gap-2 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-                    <span aria-hidden className="h-px flex-1 bg-border" />
-                    or, update manually using
-                    <span aria-hidden className="h-px flex-1 bg-border" />
-                  </div>
-                ) : null}
-                {updateCommand ? (
-                  <div className="flex min-w-0 items-center gap-1 rounded-md border border-border/70 bg-muted/40 py-0.5 pr-0.5 pl-2">
-                    <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground">
-                      {updateCommand}
-                    </code>
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <Button
-                            type="button"
-                            size="icon-xs"
-                            variant="ghost"
-                            className="shrink-0 text-muted-foreground hover:text-foreground"
-                            onClick={() =>
-                              copyToClipboard(updateCommand, { providerName: displayName })
-                            }
-                            aria-label="Copy update command"
-                          >
-                            <CopyIcon className="size-3" />
-                          </Button>
-                        }
-                      />
-                      <TooltipPopup side="top">Copy command</TooltipPopup>
-                    </Tooltip>
-                  </div>
-                ) : null}
-              </div>
-            </PopoverPopup>
-          </Popover>
-        ) : null}
         {titleTailNode}
         {onDelete ? (
           <Button
@@ -820,6 +710,16 @@ export function ProviderInstanceCard({
             </div>
           }
         />
+        {versionAdvisory ? (
+          <ProviderUpdateRow
+            advisory={versionAdvisory}
+            updateState={liveProvider?.updateState}
+            readOnly={readOnly}
+            onRunUpdate={onRunUpdate}
+            isUpdating={isUpdating}
+            onCopy={() => copyToClipboard(updateCommand ?? "", { providerName: displayName })}
+          />
+        ) : null}
       </SettingsSection>
 
       {setup ? <SettingsSection title="Setup">{setup}</SettingsSection> : null}
@@ -895,5 +795,95 @@ export function ProviderInstanceCard({
         </SettingsSection>
       ) : null}
     </>
+  );
+}
+
+/**
+ * The way out of "update available": a button when Control Plane can run the
+ * update, otherwise the reason it will not and the command to run instead.
+ * The last failed or inconclusive attempt stays visible here until the next.
+ */
+function ProviderUpdateRow({
+  advisory,
+  updateState,
+  readOnly,
+  onRunUpdate,
+  isUpdating,
+  onCopy,
+}: {
+  readonly advisory: NonNullable<ReturnType<typeof getProviderVersionAdvisoryPresentation>>;
+  readonly updateState: ServerProvider["updateState"];
+  readonly readOnly: boolean;
+  readonly onRunUpdate: (() => void) | undefined;
+  readonly isUpdating: boolean;
+  readonly onCopy: () => void;
+}) {
+  const lastAttempt =
+    !isUpdating && (updateState?.status === "failed" || updateState?.status === "unchanged")
+      ? updateState
+      : null;
+  return (
+    <SettingsRow
+      title={
+        <span className="inline-flex items-center gap-1.5">
+          <ArrowUpCircleIcon aria-hidden className="size-3.5 text-warning" />
+          Update available
+        </span>
+      }
+      description={
+        <span className="grid gap-1">
+          <span>{advisory.versions}</span>
+          {advisory.manualReason ? (
+            <span className="[overflow-wrap:anywhere]">
+              {advisory.manualReason}
+              {advisory.updateCommand ? " Run this command in Terminal:" : null}
+            </span>
+          ) : null}
+          {lastAttempt ? (
+            <span
+              role="status"
+              className={cn(
+                "[overflow-wrap:anywhere]",
+                lastAttempt.status === "failed" ? "text-destructive" : "text-warning",
+              )}
+            >
+              {lastAttempt.message ?? "The last update did not finish."}
+            </span>
+          ) : null}
+          {lastAttempt?.output ? (
+            <details className="text-xs">
+              <summary className="cursor-pointer">Updater output</summary>
+              <pre className="mt-1 max-h-40 overflow-auto rounded-md bg-muted/40 p-2 font-mono text-[11px] whitespace-pre-wrap">
+                {lastAttempt.output}
+              </pre>
+            </details>
+          ) : null}
+        </span>
+      }
+      control={
+        <div
+          inert={readOnly}
+          aria-disabled={readOnly || undefined}
+          className={cn("flex min-w-0 items-center gap-2", readOnly && "opacity-50")}
+        >
+          {advisory.canUpdate && onRunUpdate ? (
+            <Button type="button" size="sm" disabled={isUpdating} onClick={onRunUpdate}>
+              {isUpdating ? <Spinner /> : <DownloadIcon />}
+              {isUpdating ? "Updating" : lastAttempt ? "Try again" : "Update"}
+            </Button>
+          ) : advisory.updateCommand ? (
+            <div className="flex min-w-0 max-w-full items-center gap-1 rounded-md border border-border/70 bg-muted/40 py-0.5 pr-0.5 pl-2 @min-[32rem]/settings-row:max-w-72">
+              <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground">
+                {advisory.updateCommand}
+              </code>
+              <Button type="button" size="xs" variant="ghost" onClick={onCopy}>
+                <CopyIcon className="size-3" />
+                Copy
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      }
+    />
   );
 }

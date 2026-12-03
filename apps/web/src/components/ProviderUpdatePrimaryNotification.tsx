@@ -12,6 +12,7 @@ import {
 } from "./sidebar/SidebarProviderUpdatePrompt";
 import {
   canOneClickUpdateProviderCandidate,
+  collectManualProviderUpdateCommands,
   collectProviderUpdateCandidates,
   collectUpdatedProviderSnapshots,
   firstFailedProviderUpdateMessage,
@@ -24,6 +25,7 @@ import {
 } from "./ProviderUpdateLaunchNotification.logic";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { useAtomCommand } from "../state/use-atom-command";
+import { writeTextToClipboard } from "../hooks/useCopyToClipboard";
 
 const seenProviderUpdateNotificationKeys = new Set<string>();
 type ProviderUpdateToastId = ReturnType<typeof toastManager.add>;
@@ -106,9 +108,15 @@ export function ProviderUpdatePrimaryNotification() {
     [providers, updateProviders],
   );
 
-  const openProviderSettings = useCallback(() => {
-    void navigate({ to: "/settings/providers" });
-  }, [navigate]);
+  const openProviderSettings = useCallback(
+    (instanceId?: ProviderInstanceId) => {
+      void navigate({
+        to: "/settings/providers",
+        ...(instanceId ? { search: { instanceId } } : {}),
+      });
+    },
+    [navigate],
+  );
 
   useEffect(() => {
     const activeToast = activeToastRef.current;
@@ -127,7 +135,7 @@ export function ProviderUpdatePrimaryNotification() {
       return;
     }
 
-    reportProviderUpdateError({ view, openSettings: openProviderSettings });
+    reportProviderUpdateError({ view, openSettings: () => openProviderSettings() });
     activeToastRef.current = null;
   }, [providers, openProviderSettings]);
 
@@ -194,7 +202,7 @@ export function ProviderUpdatePrimaryNotification() {
         if (failedMessage) {
           reportProviderUpdateError({
             view: getProviderUpdateRejectedToastView(providerCount, failedMessage),
-            openSettings: openProviderSettings,
+            openSettings: () => openProviderSettings(),
           });
           activeToastRef.current = null;
           return;
@@ -209,10 +217,44 @@ export function ProviderUpdatePrimaryNotification() {
           providerCount,
         });
         if (shouldShowPrimaryProviderUpdateToast(view)) {
-          reportProviderUpdateError({ view, openSettings: openProviderSettings });
+          reportProviderUpdateError({ view, openSettings: () => openProviderSettings() });
           activeToastRef.current = null;
         }
       })();
+    };
+
+    // Installs Control Plane cannot update leave the user with a command to
+    // run. Acting on the prompt (copying it or opening its settings) counts as
+    // seeing this version, so the prompt does not return until a newer one.
+    const manualCommands = collectManualProviderUpdateCommands(updateProviders, oneClickProviders);
+    const actOnPrompt = () => {
+      closeProviderUpdatePrompt(notificationKey);
+      activeToastRef.current = null;
+      if (manualCommands.length > 0) {
+        dismissNotificationKey(notificationKey);
+      }
+    };
+    const copyManualCommands = () => {
+      const text = manualCommands.map(({ command }) => command).join("\n");
+      void writeTextToClipboard(text).then(
+        () => {
+          actOnPrompt();
+          toastManager.add({
+            type: "success",
+            title: manualCommands.length === 1 ? "Update command copied" : "Update commands copied",
+            description: "Paste it into Terminal and press Return.",
+          });
+        },
+        (error: unknown) => {
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              title: "Could not copy the update command",
+              description: error instanceof Error ? error.message : "Clipboard access failed.",
+            }),
+          );
+        },
+      );
     };
 
     showProviderUpdatePrompt({
@@ -220,11 +262,18 @@ export function ProviderUpdatePrimaryNotification() {
       title: initialView.title,
       description: initialView.description,
       onSettings: () => {
-        closeProviderUpdatePrompt(notificationKey);
-        activeToastRef.current = null;
-        openProviderSettings();
+        actOnPrompt();
+        openProviderSettings(manualCommands[0]?.provider.instanceId);
       },
       ...(oneClickProviders.length ? { onUpdate: runUpdates } : {}),
+      ...(manualCommands.length
+        ? {
+            copyAction: {
+              label: manualCommands.length === 1 ? "Copy command" : "Copy commands",
+              onCopy: copyManualCommands,
+            },
+          }
+        : {}),
       onDismiss: () => {
         activeToastRef.current = null;
         dismissNotificationKey(notificationKey);
