@@ -3776,6 +3776,46 @@ describe("ProviderCommandReactor", () => {
       await harness.runEffect(harness.sessionDirectory.getBinding(ThreadId.make("thread-1"))),
     )?.runtimePayload;
 
+  it("launches the global Assistant on its own account after a Projects choice", async () => {
+    const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "claude-assistant-role-"));
+    const harness = await createHarness({
+      baseDir,
+      planFolders: { old: NodePath.join(baseDir, "default"), next: NodePath.join(baseDir, "work") },
+      threadModelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-sonnet",
+      },
+    });
+    NodeFS.mkdirSync(harness.stateDir, { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(harness.stateDir, "environment-id"), "home");
+    const store = new ClaudePlanChoiceStore(
+      NodePath.join(harness.stateDir, "claude-plan-choices.sqlite"),
+    );
+    try {
+      store.set("home", "claudeAgent", "projects", 0, "next", "fake");
+    } finally {
+      store.close();
+    }
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make("mark-global"),
+        projectId: asProjectId("project-1"),
+        assistant: { coordinatorThreadId: ThreadId.make("thread-1"), scope: "global" },
+      }),
+    );
+    const sent = Promise.withResolvers<void>();
+    harness.sendTurn.mockImplementation(() =>
+      Effect.sync(() => {
+        sent.resolve();
+        return { threadId: ThreadId.make("thread-1"), turnId: asTurnId("turn-1") };
+      }),
+    );
+    await dispatchUserTurn(harness, { id: "assistant", text: "Hello Assistant" });
+    await sent.promise;
+    expect(harness.startSession.mock.calls[0]?.[1]).not.toHaveProperty("claudeAccountId");
+  });
+
   it("keeps a live turn on its account and hands a failed native resume to the queued message", async () => {
     const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "claude-plan-reactor-"));
     const old = NodePath.join(baseDir, "old");

@@ -1,7 +1,5 @@
-import { join } from "node:path";
 import { ServerConfig } from "../config.ts";
-import { ClaudePlanChoiceStore } from "../claudePlans/choiceStore.ts";
-import { ClaudePlanAssignment } from "../claudePlans/peer.ts";
+import { reconcileClaudePlans } from "../claudePlans/reconcile.ts";
 /**
  * Linked machines: linking, tokens, health, and the inputs placement needs.
  * The bearer token lives in the secret store, never in settings, and is sent
@@ -1665,49 +1663,25 @@ const make = Effect.gen(function* () {
 
   const syncClaudePlans = Effect.gen(function* () {
     const owner = process.env.T3CODE_CLAUDE_PLAN_OWNER_ENVIRONMENT_ID?.trim();
-    if (!owner || owner !== (yield* environment.getDescriptor).environmentId) return;
+    if (!owner) return;
+    const self = yield* environment.getEnvironmentId;
+    if (self !== owner) return;
     const peers = Object.keys((yield* placementSettings).machines).filter((id) => id !== owner);
     if (!peers.length) return;
     const server = yield* ServerConfig;
-    const db = new ClaudePlanChoiceStore(join(server.stateDir, "claude-plan-choices.sqlite"));
-    yield* Effect.gen(function* () {
-      for (const row of db.assignments(owner)) {
-        const assignment = Schema.decodeUnknownSync(ClaudePlanAssignment)({
-          instanceId: row.instance,
-          role: row.role,
-          revision: row.revision,
-          identity: row.identity,
-        });
-        for (const peer of peers) {
-          if (
-            db.receipt(owner, peer, assignment.instanceId, assignment.role, assignment.revision) ===
-              "switched" &&
-            db.running(owner, peer, assignment.instanceId, assignment.role, assignment.revision) ===
-              0
-          )
-            continue;
-          const receipt = yield* withPeer(peer, ({ baseUrl, token }) =>
-            sendClaudePlanAssignment(baseUrl, token, assignment),
-          ).pipe(
-            Effect.catch((error) =>
-              Effect.succeed({
-                status: error.kind === "incompatible" ? "updateRequired" : "waiting",
-                running: null,
-              }),
-            ),
-          );
-          db.acknowledge(
-            owner,
-            peer,
-            assignment.instanceId,
-            assignment.role,
-            assignment.revision,
-            receipt.status,
-            receipt.running,
-          );
-        }
-      }
-    }).pipe(Effect.ensuring(Effect.sync(() => db.close())));
+    return yield* reconcileClaudePlans(server.stateDir, self, owner, peers, (peer, assignment) =>
+      withPeer(peer, ({ baseUrl, token }) =>
+        sendClaudePlanAssignment(baseUrl, token, assignment),
+      ).pipe(
+        Effect.catch((error) =>
+          Effect.succeed({
+            status:
+              error.kind === "incompatible" ? ("updateRequired" as const) : ("waiting" as const),
+            running: null,
+          }),
+        ),
+      ),
+    );
   });
   const serverConfig = yield* Effect.serviceOption(ServerConfig);
 
