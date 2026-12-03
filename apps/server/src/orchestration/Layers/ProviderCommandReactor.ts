@@ -736,6 +736,11 @@ const make = Effect.gen(function* () {
     const binding = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
     const project = yield* resolveProject(thread.projectId);
     const cursor = activeSession?.resumeCursor ?? binding?.resumeCursor;
+    const boundInstanceId =
+      activeSession?.providerInstanceId ??
+      binding?.providerInstanceId ??
+      thread.session?.providerInstanceId;
+    const sameInstance = boundInstanceId === desiredInstanceId;
     const previousAccountId = claudeCursorAccount(cursor);
     let accountId: string | undefined;
     let accountChanged = false;
@@ -779,6 +784,7 @@ const make = Effect.gen(function* () {
           store.close();
         }
         if (
+          sameInstance &&
           previousAccountId !== accountId &&
           activeSession &&
           (thread.session?.status === "running" ||
@@ -789,8 +795,8 @@ const make = Effect.gen(function* () {
           return thread.id;
         }
         // Compact, runtime-setting changes, and warm starts have no message to carry history.
-        if (!options?.allowProviderHandoff && cursor) accountId = previousAccountId;
-        accountChanged = previousAccountId !== accountId;
+        if (sameInstance && !options?.allowProviderHandoff && cursor) accountId = previousAccountId;
+        accountChanged = sameInstance && previousAccountId !== accountId;
         if (accountChanged && cursor) {
           const previous = config.accounts?.find((entry) => entry.id === previousAccountId);
           const next = config.accounts?.find((entry) => entry.id === accountId);
@@ -814,10 +820,7 @@ const make = Effect.gen(function* () {
       : accountHandover
         ? { label: "the previous Claude account", instanceId: desiredInstanceId }
         : yield* resolveProviderHandoffSource({
-            boundInstanceId:
-              activeSession?.providerInstanceId ??
-              binding?.providerInstanceId ??
-              thread.session?.providerInstanceId,
+            boundInstanceId,
             boundProvider: activeSession?.provider ?? binding?.provider,
             desiredInfo,
           });

@@ -1,5 +1,6 @@
 import { ClaudeAccountProbeCache } from "./accountProbeCache.ts";
 import { createHash } from "node:crypto";
+import { expandHomePath } from "../pathExpansion.ts";
 
 import {
   type ClaudeAccount,
@@ -40,7 +41,9 @@ export const probeClaudeAccounts = Effect.fn("probeClaudeAccounts")(function* (
   stateDir: string,
   fresh = false,
 ) {
-  const { config, environment } = claudeInstanceSettings(settings, instanceId);
+  const { config, environment } = yield* Effect.try(() =>
+    claudeInstanceSettings(settings, instanceId),
+  );
   return yield* Effect.forEach(config.accounts ?? [], (account) =>
     Effect.gen(function* () {
       const key = JSON.stringify([stateDir, instanceId, account.id]);
@@ -58,7 +61,7 @@ export const probeClaudeAccounts = Effect.fn("probeClaudeAccounts")(function* (
       const cached = fresh ? undefined : probeCache.get(key, fingerprint, now);
       if (cached) return cached;
       const capabilities = yield* probeClaudeCapabilities(
-        { ...config, homePath: account.configDir },
+        { ...config, binaryPath: expandHomePath(config.binaryPath), homePath: account.configDir },
         environment,
       );
       const email = capabilities?.email?.trim();
