@@ -9,6 +9,7 @@ import {
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import {
+  claudePlanLimitAccounts,
   elapsedShare,
   formatDuration,
   formatResetsIn,
@@ -19,6 +20,7 @@ import {
 import { GaugeIcon, TrendingDownIcon, TrendingUpIcon } from "lucide-react";
 import { Fragment, useState } from "react";
 
+import { useClaudePlans } from "../../hooks/useClaudePlans";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
@@ -322,7 +324,7 @@ export function ResetCredits({
 
 /**
  * Subscription quota across every connected environment's providers and hubs,
- * pooled per provider. The page advances `now` on explicit refresh rather than
+ * pooled per provider, with one Claude card per plan when the user has two or more. The page advances `now` on explicit refresh rather than
  * ticking: a live clock would repaint the page for no decision-changing gain.
  */
 export function UsageLimitsSection({
@@ -333,9 +335,17 @@ export function UsageLimitsSection({
   readonly now: number;
 }) {
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
+  const plans = useClaudePlans();
   const selected =
     selectedEnvironmentIds === null
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedEnvironmentIds.has(id)));
-  return <UsageLimitsPooled presentations={selected} now={now} />;
+  // Plans belong to the owner machine, so they follow its place in the filter.
+  const ownerSelected =
+    plans.state !== undefined &&
+    (selectedEnvironmentIds === null || selectedEnvironmentIds.has(plans.state.ownerEnvironmentId));
+  const planAccounts = ownerSelected
+    ? claudePlanLimitAccounts(plans.state, plans.selectedAccountIds)
+    : [];
+  return <UsageLimitsPooled presentations={selected} planAccounts={planAccounts} now={now} />;
 }

@@ -6,10 +6,13 @@
  * @module usageLimits
  */
 import {
+  type ClaudePlanRole,
+  type ClaudePlanState,
   type EnvironmentId,
   type UsageLimitsReport,
   type ProviderInstanceId,
   type ProviderConsumeResetCreditInput,
+  ProviderDriverKind,
   type ServerProviderSlashCommand,
   isProviderAvailable,
   type ServerProvider,
@@ -84,6 +87,53 @@ export interface LimitAccount {
     readonly input: ProviderConsumeResetCreditInput;
   } | null;
   readonly limits: ServerProviderUsageLimits;
+  /**
+   * The Claude plan this account is, when the user has two or more plans.
+   * Each plan gets its own card instead of pooling with the others.
+   */
+  readonly planGroup?: LimitPlanGroup;
+}
+
+const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
+
+export interface LimitPlanGroup {
+  readonly label: string;
+  /** Roles that run on this plan now, in display order. */
+  readonly inUse: readonly ClaudePlanRole[];
+}
+
+/**
+ * The plan owner's per-plan reads as pooled-view accounts, only when there are
+ * two or more plans: with one plan the page stays a single Claude card.
+ * `selected` resolves each role's account, including the default plan.
+ */
+export function claudePlanLimitAccounts(
+  state: ClaudePlanState | null | undefined,
+  selected: Readonly<Record<ClaudePlanRole, string | null>>,
+): readonly LimitAccount[] {
+  if (!state || state.accounts.length < 2) return [];
+  return state.accounts.flatMap((account) => {
+    const limits = account.usageLimits;
+    if (!limits?.windows.length || limitsNotice(limits) !== null) return [];
+    const inUse = (["projects", "assistant"] as const).filter(
+      (role) => selected[role] === account.id,
+    );
+    return [
+      {
+        key: `claudePlan:${state.instanceId}:${account.id}`,
+        driver: CLAUDE_DRIVER,
+        displayName: null,
+        email: account.email,
+        plan: account.plan,
+        accentColor: undefined,
+        environments: [],
+        sourceLabel: null,
+        redeem: null,
+        limits,
+        planGroup: { label: account.label, inUse },
+      },
+    ];
+  });
 }
 
 /**
@@ -91,7 +141,10 @@ export interface LimitAccount {
  * entry per distinct account. The freshest reads supply windows and credits;
  * native instances supply names and environment labels.
  */
-export function collectLimitAccounts(presentations: LimitPresentations): readonly LimitAccount[] {
+export function collectLimitAccounts(
+  presentations: LimitPresentations,
+  planAccounts: readonly LimitAccount[] = [],
+): readonly LimitAccount[] {
   const accounts = new Map<string, LimitAccount>();
   const creditSources = new Map<string, LimitAccount>();
   const hubRedeems = new Map<string, LimitAccount>();
@@ -141,6 +194,9 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
       plan: previous.plan ?? next.plan,
       accentColor: previous.accentColor ?? next.accentColor,
       environments,
+      ...((previous.planGroup ?? next.planGroup)
+        ? { planGroup: previous.planGroup ?? next.planGroup }
+        : {}),
       // A hub only names the account when no environment has it natively.
       sourceLabel: environments.length > 0 ? null : (previous.sourceLabel ?? next.sourceLabel),
       redeem:
@@ -211,6 +267,11 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
       }
     }
   }
+  // Plan reads last: they only add a plan label to an account an environment
+  // or hub already reports, or stand in for a plan nothing else is signed in to.
+  for (const account of planAccounts) {
+    merge(accountKey(account.driver, account.email) ?? account.key, account);
+  }
   return [...accounts.values()];
 }
 
@@ -277,7 +338,11 @@ export interface LimitPoolWindow {
 }
 
 export interface LimitPool {
+  /** Stable per card: the driver, plus the plan label when the card is one plan. */
+  readonly key: string;
   readonly driver: ServerProvider["driver"];
+  /** Set when the card is one Claude plan rather than every account for the driver. */
+  readonly planGroup: LimitPlanGroup | null;
   readonly accounts: readonly LimitAccount[];
   readonly windows: readonly LimitPoolWindow[];
 }
@@ -306,13 +371,23 @@ export function collectLimitPools(
   accounts: readonly LimitAccount[],
   now: number,
 ): readonly LimitPool[] {
-  const byDriver = new Map<ServerProvider["driver"], LimitAccount[]>();
+  const byPool = new Map<string, LimitAccount[]>();
   for (const account of accounts) {
-    const list = byDriver.get(account.driver);
+    const key = account.planGroup
+      ? `${account.driver}:plan:${account.planGroup.label}`
+      : String(account.driver);
+    const list = byPool.get(key);
     if (list) list.push(account);
-    else byDriver.set(account.driver, [account]);
+    else byPool.set(key, [account]);
   }
-  return [...byDriver].map(([driver, members]) => {
+  // Plan cards sit together where the driver's card would have been.
+  const driverOrder = [...new Set(accounts.map((account) => account.driver))];
+  const grouped = [...byPool].sort(
+    ([, left], [, right]) =>
+      driverOrder.indexOf(left[0]!.driver) - driverOrder.indexOf(right[0]!.driver),
+  );
+  return grouped.map(([key, members]) => {
+    const driver = members[0]!.driver;
     const orderWindow = members
       .flatMap((account) => account.limits.windows)
       .sort((left, right) => WINDOW_KIND_ORDER[left.kind] - WINDOW_KIND_ORDER[right.kind])[0];
@@ -328,7 +403,13 @@ export function collectLimitPools(
         accountSortName(left).localeCompare(accountSortName(right)) ||
         left.key.localeCompare(right.key),
     );
-    return { driver, accounts: sorted, windows: poolWindows(sorted, now) };
+    return {
+      key,
+      driver,
+      planGroup: members[0]!.planGroup ?? null,
+      accounts: sorted,
+      windows: poolWindows(sorted, now),
+    };
   });
 }
 
