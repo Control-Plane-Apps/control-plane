@@ -67,3 +67,25 @@ export const setClaudePlan = Effect.fn("claudePlans.set")(function* (
   const client = yield* ownerClient(environment);
   return yield* client[WS_METHODS.serverSetClaudePlan](input);
 });
+
+export function claudePlanUsageText(account: ClaudePlanState["accounts"][number]): string | null {
+  const limits = account.usageLimits;
+  if (!limits?.windows.length || limits.unavailable) return null;
+  const usedPercent = Math.max(...limits.windows.map((window) => window.usedPercent));
+  return `${Math.round(100 - usedPercent)}% left`;
+}
+
+export function claudePlanStatusText(
+  status: ClaudePlanState["machines"][number]["status"],
+): string {
+  switch (status) {
+    case "switched":
+      return "Switched";
+    case "waiting":
+      return "Waiting";
+    case "needsSignIn":
+      return "Needs sign-in";
+    case "updateRequired":
+      return "Update required";
+  }
+}
