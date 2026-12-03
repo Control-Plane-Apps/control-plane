@@ -7,6 +7,7 @@ import {
   type ProjectScopedServerSettingKey,
   type ProjectSettingsOverrides,
   type ProviderDriverKind,
+  type ProviderInstanceId,
   type ServerProvider,
   ServerSettings,
   type ServerSettingsPatch,
@@ -65,6 +66,27 @@ const getLegacyProviderSettings = (
   provider: ProviderDriverKind,
 ): LegacyProviderSettings | undefined =>
   (settings.providers as Record<string, LegacyProviderSettings | undefined>)[provider];
+
+export function readAstraReasoningEffort(
+  settings: Pick<ServerSettings, "providers" | "providerInstances">,
+  instanceId: ProviderInstanceId,
+): string | undefined {
+  const instance = settings.providerInstances[instanceId];
+  if (!instance) {
+    return instanceId === "codex" ? settings.providers.codex.astraReasoningEffort : undefined;
+  }
+  const config = instance.config;
+  if (
+    instance.driver === "codex" &&
+    typeof config === "object" &&
+    config !== null &&
+    "astraReasoningEffort" in config &&
+    typeof config.astraReasoningEffort === "string"
+  ) {
+    return config.astraReasoningEffort.trim();
+  }
+  return undefined;
+}
 
 export function isModelSelectionProviderEnabled(
   settings: ServerSettings,

@@ -8,6 +8,7 @@ import {
   type ServerProviderModel,
 } from "@t3tools/contracts";
 
+import { DRIVER_OPTION_BY_VALUE } from "./providerDriverMeta";
 import { deriveProviderModelsForDisplay, ProviderInstanceCard } from "./ProviderInstanceCard";
 
 describe("deriveProviderModelsForDisplay", () => {
@@ -80,6 +81,60 @@ describe("deriveProviderModelsForDisplay", () => {
       isCustom: true,
       capabilities: customCapabilities,
     });
+  });
+
+  it("shows the saved effort for a named Codex instance and Automatic for an unset instance", () => {
+    const renderInstance = (kind: string, effort?: string) => {
+      const driver = ProviderDriverKind.make(kind);
+      const instanceId = ProviderInstanceId.make(`${kind}_work`);
+      return renderToStaticMarkup(
+        createElement(ProviderInstanceCard, {
+          instanceId,
+          instance: { driver, config: effort ? { astraReasoningEffort: effort } : {} },
+          driverOption: DRIVER_OPTION_BY_VALUE[driver],
+          liveProvider: {
+            instanceId,
+            driver,
+            enabled: true,
+            installed: true,
+            version: null,
+            status: "ready",
+            auth: { status: "unknown" },
+            checkedAt: "2026-08-27T12:00:00.000Z",
+            models: [
+              {
+                slug: "gpt-6.2-astra",
+                name: "Astra",
+                isCustom: false,
+                capabilities: {
+                  optionDescriptors: [
+                    {
+                      type: "select",
+                      id: "reasoningEffort",
+                      label: "Reasoning effort",
+                      options: [{ id: "high", label: "High effort", isDefault: true }],
+                    },
+                  ],
+                },
+              },
+            ],
+            slashCommands: [],
+            skills: [],
+          },
+          mode: "editor",
+          onUpdate: () => undefined,
+          hiddenModels: [],
+          favoriteModels: [],
+          modelOrder: [],
+          onHiddenModelsChange: () => undefined,
+          onFavoriteModelsChange: () => undefined,
+          onModelOrderChange: () => undefined,
+        }),
+      );
+    };
+    expect(renderInstance("codex", "high")).toContain("High effort");
+    expect(renderInstance("codex")).toContain("Automatic");
+    expect(renderInstance("claudeAgent")).not.toContain("Default Astra reasoning effort");
   });
 
   it("shows a redacted provider email in the editor header status line", () => {

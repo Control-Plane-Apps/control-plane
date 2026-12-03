@@ -3,6 +3,8 @@ import {
   MODEL_SLUG_ALIASES_BY_PROVIDER,
   ModelCapabilities,
   type ModelSelection,
+  type ServerProvider,
+  type ServerProviderModel,
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderOptionDescriptor,
@@ -228,6 +230,52 @@ export function isClaudeUltrathinkPrompt(text: string | null | undefined): boole
 /** Compare Codex model families without changing provider-owned dispatch identifiers. */
 export function codexModelFamily(slug: string): string {
   return slug.startsWith("openai.gpt-") ? slug.slice("openai.".length) : slug;
+}
+
+function astraEffortOptions(model: ServerProviderModel) {
+  if (model.isCustom || !/^gpt-\d+(?:\.\d+)*-astra$/.test(codexModelFamily(model.slug))) {
+    return [];
+  }
+  const descriptor = model.capabilities?.optionDescriptors?.find(
+    (candidate) => candidate.id === "reasoningEffort",
+  );
+  return descriptor?.type === "select" ? descriptor.options : [];
+}
+
+export function getAstraReasoningEffortChoices(models: ReadonlyArray<ServerProviderModel>) {
+  const choices = new Map<string, { id: string; label: string }>();
+  for (const model of models) {
+    for (const choice of astraEffortOptions(model)) {
+      if (!choices.has(choice.id)) choices.set(choice.id, choice);
+    }
+  }
+  return [...choices.values()];
+}
+
+export function applyAstraReasoningEffortDefault(
+  selection: ModelSelection,
+  provider: Pick<ServerProvider, "driver" | "instanceId" | "models"> | null | undefined,
+  effort: string | null | undefined,
+  { replaceInheritedEffort = false }: { replaceInheritedEffort?: boolean } = {},
+): ModelSelection {
+  if (!effort || provider?.driver !== "codex" || provider.instanceId !== selection.instanceId) {
+    return selection;
+  }
+  const options = selection.options ?? [];
+  if (!replaceInheritedEffort && options.some((option) => option.id === "reasoningEffort")) {
+    return selection;
+  }
+  const model = provider.models.find((candidate) => candidate.slug === selection.model);
+  if (!model || !astraEffortOptions(model).some((choice) => choice.id === effort)) {
+    return selection;
+  }
+  return {
+    ...selection,
+    options: [
+      ...options.filter((option) => option.id !== "reasoningEffort"),
+      { id: "reasoningEffort", value: effort },
+    ],
+  };
 }
 
 export function normalizeModelSlug(

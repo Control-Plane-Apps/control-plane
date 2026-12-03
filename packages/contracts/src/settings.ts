@@ -574,6 +574,12 @@ export const CodexSettings = makeProviderSettingsSchema(
       Schema.withDecodingDefault(Effect.succeed([])),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
+    // Default reasoning effort for new Astra chats on this instance. Empty
+    // means automatic (the model catalog default). Rendered by a dedicated
+    // control because its choices come from the live model metadata.
+    astraReasoningEffort: Schema.optionalKey(TrimmedString).pipe(
+      Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
+    ),
   },
   {
     order: ["binaryPath", "homePath", "shadowHomePath", "launchArgs"],
@@ -1360,6 +1366,7 @@ const CodexSettingsPatch = Schema.Struct({
   shadowHomePath: Schema.optionalKey(TrimmedString),
   launchArgs: Schema.optionalKey(TrimmedString),
   customModels: Schema.optionalKey(Schema.Array(CustomModelSetting)),
+  astraReasoningEffort: Schema.optionalKey(TrimmedString),
 });
 
 const ClaudeSettingsPatch = Schema.Struct({

@@ -100,6 +100,20 @@ export const deriveProviderInstanceConfigMap = (
     };
   }
 
+  // New-chat preferences are read at thread creation. Changing one must
+  // leave the live adapter and every session owned by its scope running.
+  for (const [id, entry] of Object.entries(merged)) {
+    if (
+      entry.driver === "codex" &&
+      entry.config &&
+      typeof entry.config === "object" &&
+      "astraReasoningEffort" in entry.config
+    ) {
+      const { astraReasoningEffort: _effort, ...config } = entry.config;
+      merged[id] = { ...entry, config };
+    }
+  }
+
   return merged as ProviderInstanceConfigMap;
 };
 

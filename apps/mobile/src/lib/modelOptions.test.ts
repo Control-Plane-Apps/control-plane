@@ -13,6 +13,55 @@ import {
 } from "./modelOptions";
 
 describe("mobile model options", () => {
+  it("uses the instance effort over sticky effort and honors a draft pick", () => {
+    const instanceId = ProviderInstanceId.make("work");
+    const selection = {
+      instanceId,
+      model: "gpt-6.2-astra",
+      options: [{ id: "reasoningEffort", value: "low" }],
+    };
+    const config = {
+      settings: {
+        providerInstances: { work: { driver: "codex", config: { astraReasoningEffort: "high" } } },
+      },
+      providers: [
+        {
+          instanceId,
+          driver: "codex",
+          models: [
+            {
+              slug: selection.model,
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "reasoningEffort",
+                    type: "select",
+                    options: [
+                      { id: "high", label: "High" },
+                      { id: "low", label: "Low" },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    } as unknown as ServerConfig;
+    const input = {
+      config,
+      projectDefaultSelection: null,
+      draftSelection: null,
+      stickySelection: selection,
+      modelOptions: [],
+    };
+    expect(resolveNewTaskModelSelection(input)?.options).toEqual([
+      { id: "reasoningEffort", value: "high" },
+    ]);
+    expect(resolveNewTaskModelSelection({ ...input, draftSelection: selection })).toBe(selection);
+  });
+
   it("groups models by provider and flags legacy entries", () => {
     const config = {
       providers: [

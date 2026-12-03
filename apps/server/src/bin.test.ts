@@ -1,3 +1,4 @@
+import { layerTest as serverSettingsTestLayer } from "./serverSettings.ts";
 import { GitVcsDriver } from "./vcs/GitVcsDriver.ts";
 import { ProviderRegistry } from "./provider/Services/ProviderRegistry.ts";
 // @effect-diagnostics nodeBuiltinImport:off - CLI integration exercises Node HTTP and filesystem boundaries.
@@ -383,6 +384,7 @@ const withLiveProjectCliServer = <A, E, R>(baseDir: string, run: () => Effect.Ef
     const routesLayer = HttpApiBuilder.layer(ProjectCliHttpApi).pipe(
       Layer.provide(
         orchestrationHttpApiLayer.pipe(
+          Layer.provide(serverSettingsTestLayer()),
           Layer.provide(Layer.mock(GitVcsDriver)({})),
           Layer.provide(Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([]) })),
           Layer.provide(

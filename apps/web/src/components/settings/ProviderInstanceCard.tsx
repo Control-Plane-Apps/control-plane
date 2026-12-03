@@ -28,6 +28,7 @@ import {
 
 import {
   type CustomModelDefinition,
+  getAstraReasoningEffortChoices,
   readCustomModelEntries,
   toCustomModelSetting,
 } from "@t3tools/shared/model";
@@ -40,7 +41,7 @@ import { Switch } from "../ui/switch";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import type { DriverOption } from "./providerDriverMeta";
-import { ProviderSettingsForm } from "./ProviderSettingsForm";
+import { ProviderSettingsFieldRow, ProviderSettingsForm } from "./ProviderSettingsForm";
 import { ProviderModelsSection } from "./ProviderModelsSection";
 import { ProviderInstanceIcon, providerInstanceInitials } from "../chat/ProviderInstanceIcon";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
@@ -773,6 +774,29 @@ export function ProviderInstanceCard({
           aria-disabled={readOnly || undefined}
           className={readOnly ? "opacity-50 select-none" : undefined}
         >
+          {driverKind === "codex" ? (
+            <ProviderSettingsFieldRow
+              field={{
+                key: "astraReasoningEffort",
+                label: "Default Astra reasoning effort",
+                description:
+                  "Applies to new Astra chats on this provider. Automatic uses the model default.",
+                control: "select",
+                clearWhenEmpty: "persist",
+                options: [
+                  { value: "", label: "Automatic" },
+                  ...getAstraReasoningEffortChoices(modelsForDisplay).map(({ id, label }) => ({
+                    value: id,
+                    label,
+                  })),
+                ],
+              }}
+              value={instance.config}
+              idPrefix={`provider-instance-${instanceId}`}
+              variant="settings"
+              onChange={updateConfig}
+            />
+          ) : null}
           <div className="px-3 py-3 sm:px-4">
             <p className="mb-3 text-xs text-muted-foreground">
               Favorites, visibility, and ordering are saved on this device. Custom models are saved

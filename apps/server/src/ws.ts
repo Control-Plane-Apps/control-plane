@@ -1,3 +1,4 @@
+import { makeApplyNewChatModelDefaults } from "./orchestration/newChatModelDefaults.ts";
 import { claudeInstanceSettings } from "./claudePlans/accounts.ts";
 import { claudeCursorAccount } from "./claudePlans/cursor.ts";
 import { resolveClaudeHomePath } from "./provider/Drivers/ClaudeHome.ts";
@@ -596,6 +597,7 @@ const makeWsRpcLayer = (
       const serverUpdate = yield* ServerSelfUpdate.ServerSelfUpdate;
       const config = yield* ServerConfig.ServerConfig;
       const lifecycleEvents = yield* ServerLifecycleEvents.ServerLifecycleEvents;
+      const applyNewChatModelDefaults = yield* makeApplyNewChatModelDefaults;
       const serverSettings = yield* ServerSettings.ServerSettingsService;
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
@@ -1924,7 +1926,9 @@ const makeWsRpcLayer = (
             ORCHESTRATION_WS_METHODS.dispatchCommand,
             Effect.gen(function* () {
               yield* ProjectCloneTracker.rejectCommandsDuringClone(projectCloneTracker, command);
-              const normalizedCommand = yield* normalizeDispatchCommand(command);
+              const normalizedCommand = yield* normalizeDispatchCommand(command).pipe(
+                Effect.flatMap(applyNewChatModelDefaults),
+              );
               // Archive removes the thread from the client, so this transport
               // closes its session and terminals after the command lands.
               // Settlement cleanup is driven by thread.settled events in the
@@ -2892,7 +2896,10 @@ const makeWsRpcLayer = (
                 ensureAssistant({
                   stateDir: config.stateDir,
                   request: input,
-                  engine: orchestrationEngine,
+                  dispatch: (command) =>
+                    applyNewChatModelDefaults(command).pipe(
+                      Effect.flatMap((resolved) => orchestrationEngine.dispatch(resolved)),
+                    ),
                   snapshots: projectionSnapshotQuery,
                 }),
               ),

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
-import { ProviderInstanceId, type ModelCapabilities } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId, type ModelCapabilities } from "@t3tools/contracts";
 
 import {
+  applyAstraReasoningEffortDefault,
+  getAstraReasoningEffortChoices,
   applyClaudePromptEffortPrefix,
   buildExplicitProviderOptionSelectionsFromDescriptors,
   buildProviderOptionSelectionsFromDescriptors,
@@ -61,6 +63,55 @@ const claudeCaps: ModelCapabilities = createModelCapabilities({
       currentValue: "1m",
     },
   ],
+});
+
+describe("Astra reasoning effort defaults", () => {
+  const instanceId = ProviderInstanceId.make("work");
+  const astra = {
+    slug: "openai.gpt-6.2-astra",
+    name: "Astra",
+    capabilities: codexCaps,
+    isCustom: false,
+  };
+  const sol = { ...astra, slug: "gpt-6.2-sol" };
+  const provider = { driver: ProviderDriverKind.make("codex"), instanceId, models: [sol, astra] };
+  const selection = { instanceId, model: astra.slug, options: [{ id: "fastMode", value: true }] };
+
+  it("lists distinct effort choices from discovered Astra models", () => {
+    expect(getAstraReasoningEffortChoices([sol, { ...astra, isCustom: true }])).toEqual([]);
+    expect(
+      getAstraReasoningEffortChoices([astra, { ...astra, slug: "gpt-6-astra" }]).map((x) => x.id),
+    ).toEqual(["xhigh", "high"]);
+  });
+
+  it("uses the selected instance and model's supported options", () => {
+    expect(applyAstraReasoningEffortDefault(selection, provider, "xhigh").options).toEqual([
+      ...selection.options,
+      { id: "reasoningEffort", value: "xhigh" },
+    ]);
+    for (const effort of ["", "retired"]) {
+      expect(applyAstraReasoningEffortDefault(selection, provider, effort)).toBe(selection);
+    }
+    for (const other of [
+      { ...provider, instanceId: ProviderInstanceId.make("other") },
+      { ...provider, driver: ProviderDriverKind.make("claudeAgent") },
+      { ...provider, models: [] },
+    ]) {
+      expect(applyAstraReasoningEffortDefault(selection, other, "high")).toBe(selection);
+    }
+    const otherModel = { ...selection, model: sol.slug };
+    expect(applyAstraReasoningEffortDefault(otherModel, provider, "high")).toBe(otherModel);
+  });
+
+  it("keeps explicit effort but can replace an inherited effort on a fresh draft", () => {
+    const inherited = applyAstraReasoningEffortDefault(selection, provider, "high");
+    expect(applyAstraReasoningEffortDefault(inherited, provider, "xhigh")).toBe(inherited);
+    expect(
+      applyAstraReasoningEffortDefault(inherited, provider, "xhigh", {
+        replaceInheritedEffort: true,
+      }),
+    ).toEqual(applyAstraReasoningEffortDefault(selection, provider, "xhigh"));
+  });
 });
 
 describe("descriptor helpers", () => {

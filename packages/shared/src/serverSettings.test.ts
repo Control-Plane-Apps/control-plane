@@ -5,7 +5,10 @@ import {
   ProviderInstanceId,
   UsageLimitSourceId,
   type ServerProvider,
+  ServerSettings,
+  ServerSettingsPatch,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import * as Duration from "effect/Duration";
 import { describe, expect, it } from "vite-plus/test";
 import { resolveServerBackgroundActivitySettings } from "./backgroundActivitySettings.ts";
@@ -14,16 +17,41 @@ import { resolveProjectScripts, projectScriptsInheritDefaults } from "./projectS
 import {
   applyServerSettingsPatch,
   isModelSelectionProviderEnabled,
+  readAstraReasoningEffort,
   parsePersistedServerObservabilitySettings,
   resolveSourceControlWriterModelSelection,
   resolveProjectAgentBrowserAccess,
   resolveProjectAutoPull,
 } from "./serverSettings.ts";
 
+const decodeServerSettingsPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
+const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
+const encodeServerSettings = Schema.encodeSync(ServerSettings);
+
 /** Settings after the server has folded legacy per-project fields into `projectSettingsOverrides`. */
 const FOLDED_SERVER_SETTINGS = { ...DEFAULT_SERVER_SETTINGS, projectSettingsFolded: true };
 
 describe("serverSettings helpers", () => {
+  it("persists distinct Astra preferences for legacy Codex and named instances", () => {
+    const work = ProviderInstanceId.make("work");
+    const codex = ProviderInstanceId.make("codex");
+    const patch = decodeServerSettingsPatch({
+      providers: { codex: { astraReasoningEffort: "high" } },
+      providerInstances: { work: { driver: "codex", config: { astraReasoningEffort: "low" } } },
+    });
+    const next = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, patch);
+    const stored = encodeServerSettings(next);
+    const reloaded = decodeServerSettings(JSON.parse(JSON.stringify(stored)));
+    expect(readAstraReasoningEffort(reloaded, codex)).toBe("high");
+    expect(readAstraReasoningEffort(reloaded, work)).toBe("low");
+    expect(readAstraReasoningEffort(reloaded, ProviderInstanceId.make("other"))).toBeUndefined();
+    const explicit = decodeServerSettings({
+      ...stored,
+      providerInstances: { codex: { driver: "codex", config: {} } },
+    });
+    expect(readAstraReasoningEffort(explicit, codex)).toBeUndefined();
+  });
+
   it("changes a cleanup rule without replacing the machine's other rules", () => {
     const enabled = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
       storageCleanup: { worktreeAfterDays: 8, worktreeOnMerge: true, logsAfterDays: 30 },

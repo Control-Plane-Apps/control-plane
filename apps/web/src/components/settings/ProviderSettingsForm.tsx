@@ -230,7 +230,7 @@ interface ProviderSettingsFieldRowProps {
   readonly onChange: ProviderSettingsFormProps["onChange"];
 }
 
-function ProviderSettingsFieldRow({
+export function ProviderSettingsFieldRow({
   field,
   value,
   idPrefix,
