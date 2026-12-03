@@ -2748,7 +2748,7 @@ const makeWsRpcLayer = (
                         "accounts" in entry.config,
                     )))
               )
-                yield* authorizeEffect("access:write", Effect.void);
+                yield* authorizeEffect("terminal:operate", Effect.void);
               const deviceHosts = patch.deviceHosts
                 ? yield* remoteSshDeviceHosts(patch.deviceHosts).pipe(
                     Effect.provide(deviceHostContext),

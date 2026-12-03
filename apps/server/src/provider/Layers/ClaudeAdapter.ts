@@ -471,6 +471,7 @@ interface ClaudeSessionContext {
 }
 
 interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
+  readonly initializationResult: () => Promise<unknown>;
   readonly setModel: (model?: string) => Promise<void>;
   readonly setPermissionMode: (mode: PermissionMode) => Promise<void>;
   readonly setMaxThinkingTokens: (maxThinkingTokens: number | null) => Promise<void>;
@@ -5127,29 +5128,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       });
       let messages: AsyncIterable<SDKMessage> = queryRuntime;
       if (input.verifyClaudeResume) {
-        // Hold the first prompt until the resumed CLI confirms the original session.
-        // A control-channel initialization reply alone only confirms the CLI started.
+        // The CLI loads the resumed conversation before replying to initialize.
         messages = yield* Effect.tryPromise(async () => {
           const iterator = queryRuntime[Symbol.asyncIterator]();
-          let initialization: SDKMessage | undefined;
+          const initialized = queryRuntime.initializationResult().then(() => "ready" as const);
+          const buffered: SDKMessage[] = [];
+          let pending = iterator.next();
           while (true) {
-            const item = await iterator.next();
-            if (item.done) throw resumeFailure();
-            if (item.value.type === "result") {
-              if (
-                item.value.session_id !== existingResumeSessionId ||
-                item.value.is_error ||
-                item.value.subtype !== "success" ||
-                item.value.num_turns !== 0
-              )
-                throw resumeFailure();
-              break;
-            }
-            if (item.value.type === "system" && item.value.subtype === "init")
-              initialization = item.value;
+            const item = await Promise.race([pending, initialized]);
+            if (item === "ready") break;
+            if (item.done || (item.value.type === "result" && item.value.is_error))
+              throw resumeFailure();
+            buffered.push(item.value);
+            pending = iterator.next();
           }
           return (async function* () {
-            if (initialization) yield initialization;
+            yield* buffered;
+            const first = await pending;
+            if (first.done) return;
+            yield first.value;
             yield* { [Symbol.asyncIterator]: () => iterator };
           })();
         }).pipe(
