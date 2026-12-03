@@ -5,6 +5,7 @@ import {
   type ProjectScript,
   type ResolvedKeybindingsConfig,
   type ThreadId,
+  resolveEnvironmentMachineKind,
 } from "@t3tools/contracts";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -35,13 +36,15 @@ import ProjectScriptsControl, {
 import { OpenInPicker } from "./OpenInPicker";
 import { ChatHeaderOverflowMenu } from "./ChatHeaderOverflowMenu";
 import { useRemoteOpenState, type RemoteOpenMode } from "../../remoteOpen";
-import { usePrimaryEnvironmentId } from "../../state/environments";
+import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
 import { useT3ProjectFileScripts } from "~/hooks/useT3ProjectFileScripts";
 import { useThreadActionMenu } from "~/hooks/useThreadActionMenu";
 import { readLocalApi } from "~/localApi";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ProjectMark } from "../ProjectMark";
+import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { useAssistantActions, useAssistantProjectMenu } from "../assistants/useAssistantActions";
 import {
@@ -381,7 +384,7 @@ export const ChatHeader = memo(function ChatHeader({
             <WorkspaceBreadcrumbSeparator />
           </>
         ) : null}
-        <WorkspaceBreadcrumbItem current className="min-w-10 flex-1">
+        <WorkspaceBreadcrumbItem current className="min-w-10 flex-1 gap-1">
           {coordinatorProject ? (
             <CoordinatorCrumb key={activeThreadId} project={coordinatorProject} />
           ) : renamingTitle !== null ? (
@@ -434,6 +437,9 @@ export const ChatHeader = memo(function ChatHeader({
               <TooltipPopup side="top">{activeThreadTitle}</TooltipPopup>
             </Tooltip>
           )}
+          {isServerThread && coordinatorProject === null ? (
+            <ThreadMachineBadge environmentId={activeThreadEnvironmentId} />
+          ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
       <div data-chat-header-actions className="flex shrink-0 items-center justify-end gap-1">
@@ -488,6 +494,35 @@ export const ChatHeader = memo(function ChatHeader({
     </div>
   );
 });
+
+/** Names the machine a thread runs on. Hidden until a second machine is connected. */
+export function ThreadMachineBadge({ environmentId }: { environmentId: EnvironmentId }) {
+  const { environments } = useEnvironments();
+  const environment = environments.find((entry) => entry.environmentId === environmentId);
+  if (!environment || environments.length < 2) return null;
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          // Collapses to its icon before the thread title gives up any width.
+          <Badge
+            variant="secondary"
+            size="lg"
+            aria-label={`Running on ${environment.label}`}
+            className="min-w-6 max-w-48 shrink-[999] justify-start overflow-hidden font-normal text-muted-foreground"
+          />
+        }
+      >
+        <EnvironmentMachineIcon
+          kind={resolveEnvironmentMachineKind(environment.serverConfig)}
+          className="size-3 shrink-0"
+        />
+        <span className="min-w-0 truncate">{environment.label}</span>
+      </TooltipTrigger>
+      <TooltipPopup side="top">Running on {environment.label}</TooltipPopup>
+    </Tooltip>
+  );
+}
 
 export function ProjectStatusButton(props: {
   needsCount: number;

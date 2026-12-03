@@ -1,9 +1,46 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vite-plus/test";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { ProjectStatusButton, resolveRenameCommit, shouldShowOpenInPicker } from "./ChatHeader";
+const fixture = vi.hoisted(() => ({
+  environments: [] as { environmentId: string; label: string; serverConfig: null }[],
+}));
+vi.mock("../../state/environments", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/environments")>()),
+  useEnvironments: () => ({ environments: fixture.environments }),
+}));
+
+import {
+  ProjectStatusButton,
+  resolveRenameCommit,
+  shouldShowOpenInPicker,
+  ThreadMachineBadge,
+} from "./ChatHeader";
+
+describe("ThreadMachineBadge", () => {
+  const laptop = { environmentId: "laptop", label: "Laptop", serverConfig: null };
+  const desktop = { environmentId: "desktop", label: "Desktop PC", serverConfig: null };
+  const render = (environmentId: string) =>
+    renderToStaticMarkup(
+      createElement(ThreadMachineBadge, { environmentId: EnvironmentId.make(environmentId) }),
+    );
+  beforeEach(() => {
+    fixture.environments = [laptop, desktop];
+  });
+
+  it("names the thread's own machine, local or remote", () => {
+    expect(render("laptop")).toContain("Laptop</span>");
+    expect(render("desktop")).toContain("Desktop PC</span>");
+    expect(render("desktop")).not.toContain("Laptop");
+  });
+
+  it("stays hidden with one machine or an unknown one", () => {
+    expect(render("missing")).toBe("");
+    fixture.environments = [laptop];
+    expect(render("laptop")).toBe("");
+  });
+});
 
 describe("shouldShowOpenInPicker", () => {
   const primaryEnvironmentId = EnvironmentId.make("environment-primary");
