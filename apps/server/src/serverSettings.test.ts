@@ -869,6 +869,23 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 
+  it.effect("persists Claude accounts in the instance config understood by 0.0.108", () =>
+    Effect.gen(function* () {
+      const settings = yield* ServerSettingsModule.ServerSettingsService;
+      const account = { id: "personal", label: "Personal", configDir: "" };
+      const result = yield* settings.updateSettings({
+        providers: { claudeAgent: { accounts: [account] } },
+      });
+      const instance = result.providerInstances[ProviderInstanceId.make("claudeAgent")];
+      assert.deepInclude(instance?.config, { accounts: [account] });
+      const file = yield* (yield* FileSystem.FileSystem).readFileString(
+        (yield* ServerConfig.ServerConfig).settingsPath,
+      );
+      const persisted = JSON.parse(file);
+      assert.deepEqual(persisted.providerInstances.claudeAgent.config.accounts, [account]);
+    }).pipe(Effect.provide(makeServerSettingsLayer())),
+  );
+
   it.effect("folds a legacy in-config enabled flag into the envelope on load", () =>
     Effect.gen(function* () {
       const serverConfig = yield* ServerConfig.ServerConfig;

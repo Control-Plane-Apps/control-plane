@@ -5979,6 +5979,37 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("reads and updates owner revisions over the client RPC with legacy settings", () =>
+    Effect.gen(function* () {
+      yield* buildAppUnderTest({
+        layers: { providerService: { listSessions: () => Effect.succeed([]) } },
+      });
+      const url = yield* getWsServerUrl("/ws");
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      yield* Effect.scoped(
+        withWsRpcClient(url, (client) =>
+          Effect.gen(function* () {
+            const state = yield* client[WS_METHODS.serverGetClaudePlans]({ instanceId });
+            assert.deepEqual(state.accounts, []);
+            const choice = {
+              instanceId,
+              role: "projects" as const,
+              accountId: null,
+              expectedRevision: state.projects.revision,
+            };
+            const selected = yield* client[WS_METHODS.serverSetClaudePlan](choice);
+            assert.equal(selected.undo.expectedRevision, choice.expectedRevision + 1);
+            assert.deepEqual(selected.state.assistant, state.assistant);
+            const stale = yield* Effect.flip(client[WS_METHODS.serverSetClaudePlan](choice));
+            assert.equal(stale._tag, "ClaudePlanError");
+            const undone = yield* client[WS_METHODS.serverSetClaudePlan](selected.undo);
+            assert.equal(undone.state.projects.accountId, state.projects.accountId);
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("an orchestration link cannot select a Claude plan", () =>
     Effect.gen(function* () {
       yield* buildAppUnderTest({});
