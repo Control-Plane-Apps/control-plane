@@ -43,7 +43,7 @@ export interface RenewedLinkToken {
 }
 
 /** The session behind a link token on this request, or the response to send instead. */
-const authenticateLinkToken = Effect.gen(function* () {
+export const authenticateLinkToken = Effect.gen(function* () {
   const request = bearerOnly(yield* HttpServerRequest.HttpServerRequest);
   if (request === null) {
     return { reject: HttpServerResponse.text("Unauthorized", { status: 401 }) } as const;

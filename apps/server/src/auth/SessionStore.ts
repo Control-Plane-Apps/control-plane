@@ -400,6 +400,7 @@ export class SessionStore extends Context.Service<
        * before storing this session.
        */
       readonly replaceActiveForSubjectAndMethod?: boolean;
+      readonly pairedUi?: boolean;
     }) => Effect.Effect<IssuedSession, SessionCredentialInternalError>;
     readonly verify: (token: string) => Effect.Effect<VerifiedSession, SessionCredentialError>;
     readonly issueWebSocketToken: (
@@ -746,6 +747,11 @@ export const make = Effect.gen(function* () {
           ? authSessions.createReplacingActive({ session: sessionRecord, revokedAt: issuedAt })
           : authSessions.create(sessionRecord).pipe(Effect.as([] as ReadonlyArray<AuthSessionId>))
       ).pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })));
+      if (input?.pairedUi) {
+        yield* sql`UPDATE auth_sessions SET paired_ui=1 WHERE session_id=${sessionId}`.pipe(
+          Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })),
+        );
+      }
       if (replacedSessionIds.length > 0) {
         yield* Ref.update(connectedSessionsRef, (current) => {
           const next = new Map(current);

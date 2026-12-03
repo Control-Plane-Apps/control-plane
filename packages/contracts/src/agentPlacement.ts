@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { MachineProjectList } from "./machineProjectList.ts";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 // Fork-owned. Where a coordinator's new agents run. See
@@ -134,6 +135,12 @@ export type CoordinatorMoveStatus = typeof CoordinatorMoveStatus.Type;
 
 export const AgentMachinesInput = Schema.Union([
   CoordinatorMoveInput,
+  Schema.Struct({ action: Schema.Literal("projectListRead") }),
+  Schema.Struct({
+    action: Schema.Literal("projectListPreference"),
+    id: AgentMachineId,
+    enabled: Schema.optionalKey(Schema.Boolean),
+  }),
   Schema.Struct({
     action: Schema.Literal("link"),
     /** The pairing link created on the other machine. */
@@ -282,6 +289,14 @@ export const WaitingAgent = Schema.Struct({
 export type WaitingAgent = typeof WaitingAgent.Type;
 
 export const AgentMachinesResult = Schema.Struct({
+  projectListPreference: Schema.optionalKey(
+    Schema.Struct({ supported: Schema.NullOr(Schema.Boolean), enabled: Schema.Boolean }),
+  ),
+  projectLists: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({ key: Schema.String, accepted: Schema.Int, list: MachineProjectList }),
+    ),
+  ),
   coordinatorMove: Schema.optionalKey(CoordinatorMoveStatus),
   waitingAgents: Schema.optionalKey(Schema.Array(WaitingAgent)),
   /** The entry `link` added. */

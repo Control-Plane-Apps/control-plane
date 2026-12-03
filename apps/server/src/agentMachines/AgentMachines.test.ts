@@ -6,7 +6,11 @@ import {
   HostProcessPlatform,
 } from "@t3tools/shared/hostProcess";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
-import { ProjectId, type OrchestrationProjectShell } from "@t3tools/contracts";
+import {
+  MachineProjectUpdate,
+  ProjectId,
+  type OrchestrationProjectShell,
+} from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 
@@ -175,6 +179,8 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
           Effect.andThen(respond),
         );
       }
+      if (url.pathname === "/api/agent-machine/project-list")
+        return answer(200, { accepted: true });
       if (url.pathname === "/api/agent-machine/retire") return answer(200, { revoked: true });
       if (url.pathname === "/api/orchestration/projects/peer-project/agents/remote-1/workspace") {
         return answer(200, { workspace: state.workspace, idle: state.idle });
@@ -1461,4 +1467,42 @@ describe("AgentMachines link renewal", () => {
       }),
     );
   });
+});
+
+describe("pushing a machine Project list", () => {
+  it.effect(
+    "requires explicit consent and capability, retries off, and deletes before unlink",
+    () => {
+      const h = harness({ placement: linkedMini });
+      return h.run(
+        Effect.gen(function* () {
+          const machines = yield* AgentMachines;
+          yield* storeToken();
+          const bodyOf = (raw: string) =>
+            Schema.decodeUnknownSync(Schema.fromJsonString(MachineProjectUpdate))(raw);
+          const posts = () =>
+            h.peer.requests.filter((r) => r.path === "/api/agent-machine/project-list");
+          const change = (enabled: boolean) =>
+            machines.projectListUi!({ action: "projectListPreference", id: "env-mini", enabled });
+          yield* machines.syncProjectLists!;
+          expect(posts()).toHaveLength(0);
+          expect((yield* Effect.result(change(true)))._tag).toBe("Failure");
+          expect(posts()).toHaveLength(0);
+          h.peer.state.descriptor.capabilities = { projectListPushV1: true };
+          yield* change(true);
+          expect(bodyOf(posts().at(-1)!.body!).list).toEqual({ projects: [], threads: [] });
+          h.peer.state.reachable = false;
+          yield* change(false);
+          h.peer.state.reachable = true;
+          yield* machines.syncProjectLists!;
+          expect(bodyOf(posts().at(-1)!.body!).list).toBeNull();
+          yield* change(true);
+          yield* machines.manage({ action: "unlink", id: "env-mini" });
+          expect(bodyOf(posts().at(-1)!.body!).list).toBeNull();
+          const revisions = posts().map((r) => bodyOf(r.body!).revision);
+          expect(revisions).toEqual([...new Set(revisions)].sort((a, b) => a - b));
+        }),
+      );
+    },
+  );
 });

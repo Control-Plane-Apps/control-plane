@@ -247,6 +247,7 @@ export const make = Effect.gen(function* () {
       projectStatus: true,
       assistantStatusActions: true,
       assistantStatusQuestions: true,
+      projectListPushV1: true,
       tasks: true,
       threadTitleRegeneration: true,
       threadPullRequests: true,

@@ -1,3 +1,4 @@
+import { canUseProjectListUi } from "./agentMachines/projectListAccess.ts";
 import {
   sameUsageLimitCommandCoverage,
   withUsageLimitsCommands,
@@ -2726,26 +2727,42 @@ const makeWsRpcLayer = (
         [WS_METHODS.serverAgentMachines]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverAgentMachines,
-            input.action === "coordinatorMove"
-              ? coordinatorMove.manage(input)
-              : input.action === "linkBack"
-                ? assistantHome.linkBack(input).pipe(
-                    Effect.mapError((error) => new AgentMachinesError({ detail: error.detail })),
-                    Effect.flatMap((linked) =>
-                      agentMachines
-                        .manage({ action: "check" })
-                        .pipe(Effect.map((result) => ({ ...result, linked }))),
+            input.action === "projectListRead" || input.action === "projectListPreference"
+              ? Effect.gen(function* () {
+                  const [paired] = yield* sql`SELECT 1 FROM auth_sessions
+                    WHERE session_id=${currentSessionId} AND paired_ui=1`.pipe(
+                    Effect.mapError(
+                      () => new AgentMachinesError({ detail: "Client session required." }),
                     ),
-                  )
-                : agentMachines
-                    .manage(input)
-                    .pipe(
-                      Effect.tap(() =>
-                        input.action === "unlink"
-                          ? revokeIssuedLinkTokens(serverAuth, input.id)
-                          : Effect.void,
+                  );
+                  if (
+                    !agentMachines.projectListUi ||
+                    !canUseProjectListUi(currentSession, Boolean(paired), input.action)
+                  ) {
+                    return yield* new AgentMachinesError({ detail: "Client session required." });
+                  }
+                  return yield* agentMachines.projectListUi(input);
+                })
+              : input.action === "coordinatorMove"
+                ? coordinatorMove.manage(input)
+                : input.action === "linkBack"
+                  ? assistantHome.linkBack(input).pipe(
+                      Effect.mapError((error) => new AgentMachinesError({ detail: error.detail })),
+                      Effect.flatMap((linked) =>
+                        agentMachines
+                          .manage({ action: "check" })
+                          .pipe(Effect.map((result) => ({ ...result, linked }))),
                       ),
-                    ),
+                    )
+                  : agentMachines
+                      .manage(input)
+                      .pipe(
+                        Effect.tap(() =>
+                          input.action === "unlink"
+                            ? revokeIssuedLinkTokens(serverAuth, input.id)
+                            : Effect.void,
+                        ),
+                      ),
             { "rpc.aggregate": "server" },
           ),
         [WS_METHODS.serverAgentMachinePairing]: (input) =>
