@@ -1,4 +1,3 @@
-import { useRef } from "react";
 import { useClaudePlans } from "../../hooks/useClaudePlans";
 import { Menu, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "../ui/menu";
 import { SidebarMenuButton, SidebarMenuItem } from "../ui/sidebar";
@@ -7,7 +6,6 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { describePlan, projectsShortcut } from "./ClaudePlanShortcut.logic";
 
 export function ClaudePlanShortcut() {
-  const trigger = useRef<HTMLButtonElement>(null);
   const { supported, state, pending, select, selectedAccountIds } = useClaudePlans();
   const shortcut =
     supported && state && projectsShortcut(state.accounts, selectedAccountIds.projects);
@@ -15,12 +13,11 @@ export function ClaudePlanShortcut() {
   const { badge, next, tip, current } = shortcut;
   const button = (
     <SidebarMenuButton
-      ref={trigger}
       size="icon"
       aria-label={tip}
       disabled={pending}
       onClick={(event) => {
-        if (next && !pending && event.detail < 2) void select("projects", next.id, trigger.current);
+        if (next && !pending && event.detail < 2) void select("projects", next.id);
       }}
     >
       <span
@@ -45,7 +42,7 @@ export function ClaudePlanShortcut() {
             <MenuRadioGroup
               value={current?.id ?? ""}
               onValueChange={(id) => {
-                if (!pending && id !== current?.id) void select("projects", id, trigger.current);
+                if (!pending && id !== current?.id) void select("projects", id);
               }}
             >
               {state.accounts.map((account) => (

@@ -104,6 +104,31 @@
   visibility: hidden;
   min-width: 22px;
 }
+.sidebar-notice[data-undo] .sidebar-notice-open {
+  padding-inline-end: 48px;
+}
+.sidebar-notice-undo {
+  position: absolute;
+  inset-inline-end: 6px;
+  top: 3px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-size: calc(12px * var(--ui-scale, 1));
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+.sidebar-notice-undo:is(:hover, :focus-visible) {
+  background: var(--hover);
+}
+.sidebar-notice-undo:focus-visible {
+  outline: 2px solid var(--ring);
+}
+.sidebar-notice[data-undo] .sidebar-notice-dismiss {
+  top: auto;
+  bottom: 0;
+  transform: none;
+}
 @keyframes notice-enter {
   from {
     transform: translateY(8px);

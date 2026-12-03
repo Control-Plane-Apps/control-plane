@@ -1,19 +1,22 @@
 import { create } from "zustand";
 
-interface NoticeInput {
+interface NoticeBase {
   id: string;
   kind: "success" | "needs-you";
   title: string;
   fullText?: string;
-  projectName: string;
+  onUndo?: () => void;
   onOpen: () => void;
 }
 
-interface Notice extends NoticeInput {
+type NoticeInput = NoticeBase &
+  ({ projectName: string; description?: never } | { description: string; projectName?: never });
+
+type Notice = NoticeInput & {
   arrived: number;
   deadline: number;
   exiting: boolean;
-}
+};
 
 export const useSidebarNotices = create(() => ({
   cards: [] as Notice[],

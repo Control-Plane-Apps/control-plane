@@ -12,7 +12,8 @@ const fixture = vi.hoisted(() => ({
   read: vi.fn(),
   write: vi.fn(),
   add: vi.fn(),
-  close: vi.fn(),
+  notice: vi.fn(),
+  navigate: vi.fn(),
   connected: true,
   settings: {
     claudePlanOwnerEnvironmentId: null as string | null,
@@ -21,6 +22,8 @@ const fixture = vi.hoisted(() => ({
   },
   environment: { environmentId: "local", capabilities: { claudePlanSelection: true } },
 }));
+vi.mock("../sidebarNotices", () => ({ addSidebarNotice: fixture.notice }));
+vi.mock("@tanstack/react-router", () => ({ useNavigate: () => fixture.navigate }));
 vi.mock("../connection/runtime", () => ({ connectionAtomRuntime: {} }));
 vi.mock("../state/use-atom-command", () => ({
   useAtomCommand: (cmd: { label: string }) =>
@@ -35,7 +38,7 @@ vi.mock("../state/environments", () => ({
   useEnvironment: () => ({ connection: { phase: fixture.connected ? "connected" : "offline" } }),
 }));
 vi.mock("../components/ui/toast", () => ({
-  toastManager: { add: fixture.add, close: fixture.close },
+  toastManager: { add: fixture.add },
 }));
 
 const instanceId = ProviderInstanceId.make("claudeAgent");
@@ -118,12 +121,21 @@ it("shares one pending switch across controls and sends the owner's exact Undo i
   });
   await act(async () => complete(AsyncResult.success({ state: changed, undo })));
   expect(views[0]!.state).toEqual(changed);
-  expect(fixture.add.mock.calls[0]?.[0]).toMatchObject({
+  expect(fixture.notice.mock.calls[0]?.[0]).toMatchObject({
+    id: "claude-plan-selection",
+    fullText: "Projects now use Second. Assistant stays on First · 1 of 1 machine switched",
     title: "Projects now use Second",
-    description: "Assistant stays on First. 1 of 1 machine switched.",
+    description: "Assistant stays on First · 1 of 1 machine switched",
   });
   fixture.write.mockResolvedValue(AsyncResult.success({ state, undo }));
-  await act(async () => fixture.add.mock.calls[0]?.[0].actionProps.onClick());
+  fixture.notice.mock.calls[0]?.[0].onOpen();
+  expect(fixture.navigate).toHaveBeenCalledWith({
+    to: "/settings/providers",
+    search: { environmentId: "local", instanceId },
+  });
+  await act(async () => fixture.notice.mock.calls[0]?.[0].onUndo());
+  expect(fixture.notice).toHaveBeenCalledTimes(1);
+  expect(fixture.add).not.toHaveBeenCalled();
   expect(fixture.write.mock.calls[1]?.[0].change).toBe(undo);
   expect(views[1]!.state).toEqual(state);
 });

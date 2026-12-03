@@ -48,3 +48,17 @@ it("resumes older cards with grace and grants arrivals during pause a full lifet
   vi.advanceTimersByTime(2500);
   expect(active()).toEqual([]);
 });
+
+it("replaces the previous plan notice and keeps thread notices in the stack", () => {
+  add("thread");
+  const plan = {
+    id: "claude-plan-selection",
+    kind: "success" as const,
+    description: "Assistant stays on Personal · 1 of 3 machines switched",
+    onOpen: () => {},
+  };
+  addSidebarNotice({ ...plan, title: "Projects now use Studio" });
+  addSidebarNotice({ ...plan, title: "Projects now use Personal" });
+  expect(active()).toEqual([plan.id, "thread"]);
+  expect(useSidebarNotices.getState().cards[0]?.title).toBe("Projects now use Personal");
+});

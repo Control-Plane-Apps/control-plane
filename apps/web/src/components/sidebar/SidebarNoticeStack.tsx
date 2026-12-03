@@ -79,6 +79,7 @@ export function SidebarNoticeStack() {
           data-depth={index}
           data-exiting={card.exiting}
           data-kind={card.kind}
+          data-undo={card.onUndo !== undefined || undefined}
           inert={index !== 0}
           aria-hidden={index !== 0}
           style={{ insetInline: index * 6, bottom: index * 6, zIndex: 3 - index }}
@@ -90,9 +91,9 @@ export function SidebarNoticeStack() {
               aria-label={[
                 card.fullText ?? card.title,
                 card.kind === "needs-you" && "Needs you",
-                card.projectName,
+                card.projectName ?? (card.fullText ? undefined : card.description),
                 cards.length > 1 && `1 of ${cards.length}`,
-                ageLabel(now - card.arrived),
+                !card.onUndo && ageLabel(now - card.arrived),
               ]
                 .filter(Boolean)
                 .join(", ")}
@@ -114,16 +115,31 @@ export function SidebarNoticeStack() {
                       {" · "}
                     </>
                   )}
-                  {card.projectName}
-                  {cards.length > 1 && ` · 1 of ${cards.length}`}
+                  {card.description ?? card.projectName}
+                  {card.description === undefined && cards.length > 1 && ` · 1 of ${cards.length}`}
                 </span>
               </span>
-              <span className="sidebar-notice-age">{ageLabel(now - card.arrived)}</span>
+              {!card.onUndo && (
+                <span className="sidebar-notice-age">{ageLabel(now - card.arrived)}</span>
+              )}
             </TooltipTrigger>
             <TooltipPopup className="max-w-sm whitespace-pre-wrap wrap-anywhere">
               {card.fullText ?? card.title}
             </TooltipPopup>
           </Tooltip>
+          {card.onUndo && (
+            <button
+              type="button"
+              className="sidebar-notice-undo"
+              disabled={card.exiting || index !== 0}
+              onClick={() => {
+                dismiss();
+                card.onUndo?.();
+              }}
+            >
+              Undo
+            </button>
+          )}
           {index === 0 && (
             <button
               type="button"

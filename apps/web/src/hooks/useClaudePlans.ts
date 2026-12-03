@@ -1,3 +1,4 @@
+import { useNavigate } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
 import { getClaudePlans, setClaudePlan } from "@t3tools/client-runtime/claude-plans";
 import {
@@ -20,7 +21,8 @@ import { Atom } from "effect/unstable/reactivity";
 import { useCallback, useEffect, useMemo } from "react";
 import { createStore, useStore } from "zustand";
 
-import { anchoredToastManager, toastManager } from "../components/ui/toast";
+import { addSidebarNotice } from "../sidebarNotices";
+import { toastManager } from "../components/ui/toast";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { useServerConfigs } from "../state/entities";
 import { useEnvironment, usePrimaryEnvironmentId } from "../state/environments";
@@ -72,6 +74,7 @@ function selectedAccountId(
 }
 
 export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId = defaultInstance) {
+  const navigate = useNavigate();
   const primaryId = usePrimaryEnvironmentId();
   const configs = useServerConfigs();
   const id = environmentId === undefined ? primaryId : environmentId;
@@ -132,7 +135,7 @@ export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId 
     return () => window.clearInterval(timer);
   }, [waiting, supported, offline, refresh]);
 
-  async function change(input: SetClaudePlanInput, undoing = false, anchor?: HTMLElement | null) {
+  async function change(input: SetClaudePlanInput, undoing = false) {
     if (!supported || !environment || store.getState().pending) return;
     if (offline) {
       toastManager.add({ type: "error", title: "The Claude plan owner is offline." });
@@ -162,6 +165,7 @@ export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId 
     }
     const { state, undo } = result.value;
     store.setState({ state, pending: false, error: null });
+    if (undoing) return;
     const label = (role: ClaudePlanRole) =>
       state.accounts.find((account) => account.id === selectedAccountId(state, role, defaultFolder))
         ?.label ?? "the default plan";
@@ -175,35 +179,29 @@ export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId 
       input.role === "projects"
         ? "Projects now use " + label("projects")
         : "Assistant now uses " + label("assistant");
-    const manager = anchor?.isConnected ? anchoredToastManager : toastManager;
-    const toastId = manager.add({
-      ...(anchor?.isConnected && {
-        positionerProps: { anchor, side: "top", align: "start" } as const,
-      }),
-      type: "success",
+    const description = `${previous} · ${switched} of ${machines.length} ${machines.length === 1 ? "machine" : "machines"} switched`;
+    addSidebarNotice({
+      id: "claude-plan-selection",
+      kind: "success",
       title,
-      description: `${previous}. ${switched} of ${machines.length} ${machines.length === 1 ? "machine" : "machines"} switched.`,
-      ...(!undoing && {
-        actionProps: {
-          children: "Undo",
-          onClick: () => {
-            if (store.getState().pending) return;
-            manager.close(toastId);
-            void change(undo, true, anchor);
-          },
-        },
-      }),
+      description,
+      fullText: `${title}. ${description}`,
+      onOpen: () => {
+        void navigate({
+          to: "/settings/providers",
+          search: { environmentId: environment.environmentId, instanceId },
+        });
+      },
+      onUndo: () => {
+        void change(undo, true);
+      },
     });
   }
 
-  function select(role: ClaudePlanRole, accountId: string, anchor?: HTMLElement | null) {
+  function select(role: ClaudePlanRole, accountId: string) {
     const current = store.getState().state;
     if (!current || selectedAccountId(current, role, defaultFolder) === accountId) return;
-    return change(
-      { instanceId, role, accountId, expectedRevision: current[role].revision },
-      false,
-      anchor,
-    );
+    return change({ instanceId, role, accountId, expectedRevision: current[role].revision });
   }
 
   return {
