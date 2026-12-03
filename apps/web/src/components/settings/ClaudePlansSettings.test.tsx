@@ -1,7 +1,7 @@
 import { EnvironmentId, ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
 import { act, type PropsWithChildren } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
-import { afterEach, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { Select } from "../ui/select";
 import { ClaudePlansSettings } from "./ClaudePlansSettings";
@@ -52,22 +52,23 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-it("edits accounts on the selected machine while preserving stable IDs and unrelated instance settings", async () => {
+const environmentId = EnvironmentId.make("remote");
+const instanceId = ProviderInstanceId.make("claudeAgent");
+const instance = {
+  driver: ProviderDriverKind.make("claudeAgent"),
+  enabled: false,
+  config: {
+    binaryPath: "/tools/claude",
+    accounts: [
+      { id: "keep", label: "First", configDir: "/one" },
+      { id: "remove", label: "Second", configDir: "/two" },
+    ],
+  },
+};
+beforeEach(async () => {
+  vi.clearAllMocks();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   fixture.persist.mockResolvedValue({ _tag: "Success" });
-  const environmentId = EnvironmentId.make("remote");
-  const instanceId = ProviderInstanceId.make("claudeAgent");
-  const instance = {
-    driver: ProviderDriverKind.make("claudeAgent"),
-    enabled: false,
-    config: {
-      binaryPath: "/tools/claude",
-      accounts: [
-        { id: "keep", label: "First", configDir: "/one" },
-        { id: "remove", label: "Second", configDir: "/two" },
-      ],
-    },
-  };
   await act(async () => {
     renderer = create(
       <ClaudePlansSettings
@@ -79,6 +80,18 @@ it("edits accounts on the selected machine while preserving stable IDs and unrel
       />,
     );
   });
+});
+
+it("first save persists the default owner with two unchanged accounts", async () => {
+  expect(renderer.root.findByProps({ type: "submit" }).props.disabled).toBe(false);
+  await act(async () => renderer.root.findByType("form").props.onSubmit({ preventDefault() {} }));
+  expect(fixture.persist).toHaveBeenCalledWith({
+    environmentId,
+    input: { patch: { claudePlanOwnerEnvironmentId: environmentId } },
+  });
+});
+
+it("edits accounts on the selected machine while preserving stable IDs and unrelated instance settings", async () => {
   expect(renderer.root.findByType(Select).props.value).toBe(environmentId);
   const inputs = () => renderer.root.findAllByType("input");
   const buttons = () => renderer.root.findAllByType("button");
@@ -100,6 +113,7 @@ it("edits accounts on the selected machine while preserving stable IDs and unrel
     environmentId,
     input: {
       patch: {
+        claudePlanOwnerEnvironmentId: environmentId,
         providerInstances: {
           ...fixture.settings.providerInstances,
           [instanceId]: {

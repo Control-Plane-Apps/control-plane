@@ -195,6 +195,7 @@ function Machines({
 function AccountForm({
   initial,
   initialOwner,
+  ownerUnset,
   owners,
   machine,
   disabled,
@@ -202,6 +203,7 @@ function AccountForm({
 }: {
   initial: readonly ClaudeAccountConfig[];
   initialOwner: EnvironmentId | null;
+  ownerUnset: boolean;
   owners: Map<string, string>;
   machine: string;
   disabled: boolean;
@@ -215,7 +217,10 @@ function AccountForm({
     setAccounts((previous) =>
       previous.map((account) => (account.id === id ? { ...account, ...patch } : account)),
     );
-  const dirty = JSON.stringify(initial) !== JSON.stringify(accounts) || owner !== initialOwner;
+  const dirty =
+    JSON.stringify(initial) !== JSON.stringify(accounts) ||
+    owner !== initialOwner ||
+    (ownerUnset && accounts.length >= 2);
   return (
     <form
       className="space-y-3 p-4"
@@ -391,6 +396,7 @@ export function ClaudePlansSettings({
           key={JSON.stringify([accounts, owner])}
           initial={accounts}
           initialOwner={owner}
+          ownerUnset={settings.claudePlanOwnerEnvironmentId == null}
           owners={names}
           machine={environmentLabel}
           disabled={readOnly}
@@ -399,7 +405,9 @@ export function ClaudePlansSettings({
               environmentId,
               input: {
                 patch: {
-                  ...(owner !== nextOwner ? { claudePlanOwnerEnvironmentId: nextOwner } : {}),
+                  ...(settings.claudePlanOwnerEnvironmentId !== nextOwner
+                    ? { claudePlanOwnerEnvironmentId: nextOwner }
+                    : {}),
                   ...(JSON.stringify(accounts) !== JSON.stringify(next)
                     ? {
                         providerInstances: {
