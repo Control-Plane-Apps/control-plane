@@ -81,6 +81,7 @@ export function createHomeListHeaderItems(input: {
   readonly filterMenu: HomeListFilterMenu;
   readonly onFocusSearch: () => void;
   readonly onOpenSettings: () => void;
+  readonly projectPlans?: NativeHeaderMenuItems;
   /** The iPhone Home lists settled threads on their own screen. */
   readonly onOpenSettled?: () => void;
 }): NativeStackHeaderItem[] {
@@ -97,6 +98,16 @@ export function createHomeListHeaderItems(input: {
       menu: {
         title: "",
         items: [
+          ...(input.projectPlans?.length
+            ? [
+                {
+                  type: "submenu" as const,
+                  label: "Projects use",
+                  inline: true,
+                  items: input.projectPlans,
+                },
+              ]
+            : []),
           ...toNativeHeaderMenuItems(input.filterMenu.items),
           ...(input.onOpenSettled
             ? [{ type: "action" as const, label: "View Settled", onPress: input.onOpenSettled }]

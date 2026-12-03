@@ -1,3 +1,4 @@
+import { ClaudePlansSection } from "../claude-plans/ClaudePlansSection";
 import { isIPhone } from "../../lib/isIPhone";
 import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollView";
 import { useAuth, useUser } from "@clerk/expo";
@@ -144,6 +145,7 @@ function SettingsIndexSections() {
       : (selectedProject?.label ?? (isIPhone ? "Unavailable Project" : "Unavailable workspace"));
   return (
     <>
+      {isIPhone && <ClaudePlansSection />}
       <SettingsSection title="Interface">
         <SettingsRow icon="paintbrush" label="Appearance" target="SettingsAppearance" />
         {Platform.OS === "ios" ? (
