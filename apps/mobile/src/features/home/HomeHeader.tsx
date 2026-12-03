@@ -1,3 +1,5 @@
+import { claudePlanUsageText } from "@t3tools/client-runtime/claude-plans";
+import { useMobileClaudePlans } from "../claude-plans/useMobileClaudePlans";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
 
@@ -167,6 +169,19 @@ function AndroidHomeHeader(props: HomeHeaderProps) {
 }
 
 function IosHomeHeader(props: HomeHeaderProps) {
+  const plans = useMobileClaudePlans();
+  const projectPlans = plans.accounts.map((account) => {
+    const details = plans.state?.accounts.find((entry) => entry.id === account.id);
+    const description = details && claudePlanUsageText(details);
+    return {
+      type: "action" as const,
+      label: account.label,
+      ...(description ? { description } : {}),
+      ...(plans.state?.projects.accountId === account.id ? { state: "on" as const } : {}),
+      disabled: plans.pending,
+      onPress: () => plans.choose("projects", account.id),
+    };
+  });
   const connectionStatus = useWorkspaceConnectionStatus();
   const iconColor = useUniwindTheme()["--color-icon"];
   // The list uses a fixed creation order and ignores sort/group options, so
@@ -187,7 +202,15 @@ function IosHomeHeader(props: HomeHeaderProps) {
 
   return (
     <NativeStackScreenOptions
-      optionsVersion={[filterMenu.items, showBack, backTitle, searchOpen, connectionStatus?.label]}
+      optionsVersion={[
+        projectPlans,
+        plans.state?.projects.revision,
+        filterMenu.items,
+        showBack,
+        backTitle,
+        searchOpen,
+        connectionStatus?.label,
+      ]}
       options={{
         headerShown: !searchOpen,
         headerTintColor: iconColor,
@@ -200,6 +223,7 @@ function IosHomeHeader(props: HomeHeaderProps) {
             : [],
         unstable_headerRightItems: () =>
           createHomeListHeaderItems({
+            projectPlans,
             filterIcon: hasCustomListOptions
               ? "line.3.horizontal.decrease.circle.fill"
               : "line.3.horizontal.decrease",
