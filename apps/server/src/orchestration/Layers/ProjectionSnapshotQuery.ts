@@ -108,6 +108,8 @@ const decodeAgentSessionImportSource = Schema.decodeUnknownOption(AgentSessionIm
 // activity window. Applying the limit in SQL avoids decoding an unbounded
 // payload_json set before the projector can enforce that invariant.
 const THREAD_DETAIL_ACTIVITY_LIMIT = 500;
+// Threads whose handoff markers stay in memory; each entry is a few small rows.
+const HANDOFF_MARKER_CACHE_THREADS = 2000;
 // Snapshot payloads are decoded and projected in small sequential batches so
 // one client read does not retain the raw payloads for the full activity window.
 const THREAD_DETAIL_ACTIVITY_PAYLOAD_BATCH_SIZE = 25;
@@ -1630,21 +1632,96 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
-  const handoffActivityRows = SqlSchema.findAll({
+  // Handoff markers live in the event log, which is the only record that
+  // survives a trimmed conversation. Reading them means decoding every activity
+  // event of the thread, which on a long coordinator thread froze the server
+  // for seconds on every call. The log is append-only, so the markers are kept
+  // per thread and only events after the last one read are scanned.
+  const threadStreamHeadRow = SqlSchema.findOneOption({
     Request: ThreadId,
-    Result: Schema.Struct({ activity: Schema.fromJsonString(OrchestrationThreadActivity) }),
-    // The creation boundary matters when a deleted thread ID is reused. The
-    // event stream preserves the binding even after conversation history is trimmed.
-    execute: (threadId) => sql`SELECT json_extract(payload_json,'$.activity') AS activity
+    Result: Schema.Struct({ sequence: Schema.Number, eventId: Schema.String }),
+    execute: (threadId) => sql`SELECT sequence, event_id AS "eventId"
       FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
-      AND sequence > COALESCE((SELECT MAX(sequence) FROM orchestration_events WHERE aggregate_kind = 'thread'
-        AND stream_id = ${threadId} AND event_type = 'thread.created'), 0)
-      AND event_type = 'thread.activity-appended' AND json_extract(payload_json,'$.activity.kind')
-        IN ('agent.handoff.fenced','agent.handoff.held','agent.handoff.released') ORDER BY sequence`,
+      ORDER BY sequence DESC LIMIT 1`,
   });
+  const eventStillAtSequenceRow = SqlSchema.findOneOption({
+    Request: Schema.Struct({ sequence: Schema.Number, eventId: Schema.String }),
+    Result: Schema.Struct({ sequence: Schema.Number }),
+    execute: ({ sequence, eventId }) => sql`SELECT sequence FROM orchestration_events
+      WHERE sequence = ${sequence} AND event_id = ${eventId}`,
+  });
+  const handoffMarkerRows = SqlSchema.findAll({
+    Request: Schema.Struct({
+      threadId: ThreadId,
+      afterSequence: Schema.Number,
+      throughSequence: Schema.Number,
+    }),
+    Result: Schema.Struct({
+      eventType: Schema.String,
+      activity: Schema.NullOr(Schema.fromJsonString(OrchestrationThreadActivity)),
+    }),
+    // The creation boundary matters when a deleted thread ID is reused: only
+    // markers after the latest `thread.created` count, so it is returned in
+    // order with them and resets the list below.
+    execute: ({ threadId, afterSequence, throughSequence }) => sql`SELECT event_type AS "eventType",
+        CASE WHEN event_type = 'thread.activity-appended'
+          THEN json_extract(payload_json,'$.activity') END AS activity
+      FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
+      AND sequence > ${afterSequence} AND sequence <= ${throughSequence}
+      AND (event_type = 'thread.created' OR (event_type = 'thread.activity-appended'
+        AND json_extract(payload_json,'$.activity.kind')
+          IN ('agent.handoff.fenced','agent.handoff.held','agent.handoff.released')))
+      ORDER BY sequence`,
+  });
+  const handoffMarkerCache = new Map<
+    string,
+    {
+      readonly sequence: number;
+      readonly eventId: string;
+      readonly markers: ReadonlyArray<OrchestrationThreadActivity>;
+    }
+  >();
   const getHandoffActivities: ProjectionSnapshotQueryShape["getHandoffActivities"] = (id) =>
-    handoffActivityRows(id).pipe(
-      Effect.map((rows) => rows.map((row) => row.activity)),
+    Effect.gen(function* () {
+      const head = yield* threadStreamHeadRow(id);
+      if (Option.isNone(head)) {
+        handoffMarkerCache.delete(id);
+        return [];
+      }
+      const cached = handoffMarkerCache.get(id);
+      // A rolled-back transaction can take back the events a read inside it
+      // saw, and SQLite then hands their sequences to other events. The cached
+      // head is the newest event that was read, so if it is still there,
+      // everything before it is too.
+      const base =
+        cached !== undefined &&
+        cached.sequence <= head.value.sequence &&
+        (cached.sequence === head.value.sequence
+          ? cached.eventId === head.value.eventId
+          : Option.isSome(yield* eventStillAtSequenceRow(cached)))
+          ? cached
+          : undefined;
+      if (base?.sequence === head.value.sequence) return base.markers;
+      const rows = yield* handoffMarkerRows({
+        threadId: id,
+        afterSequence: base?.sequence ?? 0,
+        throughSequence: head.value.sequence,
+      });
+      let markers = base ? [...base.markers] : [];
+      for (const row of rows) {
+        if (row.activity === null) markers = [];
+        else markers.push(row.activity);
+      }
+      handoffMarkerCache.delete(id);
+      handoffMarkerCache.set(id, { ...head.value, markers });
+      if (handoffMarkerCache.size > HANDOFF_MARKER_CACHE_THREADS) {
+        for (const oldest of handoffMarkerCache.keys()) {
+          handoffMarkerCache.delete(oldest);
+          break;
+        }
+      }
+      return markers;
+    }).pipe(
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "ProjectionSnapshotQuery.handoff:query",
@@ -1981,10 +2058,16 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           is_streaming AS "isStreaming",
           created_at AS "createdAt",
           updated_at AS "updatedAt"
-        FROM projection_thread_messages
-        WHERE thread_id = ${threadId}
-          AND (
-            turn_id IN (
+        FROM (
+          -- Two index lookups rather than one OR: a single statement walked
+          -- every message of the thread in creation order and read each row
+          -- to test its turn. The halves cannot overlap (turn set or not).
+          SELECT
+            message_id, thread_id, turn_id, role, text, attachments_json, context_json,
+            source_json, is_streaming, created_at, updated_at
+          FROM projection_thread_messages
+          WHERE thread_id = ${threadId}
+            AND turn_id IN (
               SELECT turn_id FROM projection_turns
               WHERE thread_id = ${threadId}
                 AND turn_id IS NOT NULL
@@ -2003,13 +2086,19 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
                   )
                 )
             )
-            OR (
-              turn_id IS NULL
-              AND created_at >= ${minAnchorAt}
-              AND created_at < ${beforeAnchorAt}
-            )
-          )
-        ORDER BY created_at ASC, message_id ASC
+          UNION ALL
+          SELECT
+            message_id, thread_id, turn_id, role, text, attachments_json, context_json,
+            source_json, is_streaming, created_at, updated_at
+          FROM projection_thread_messages
+          WHERE thread_id = ${threadId}
+            AND created_at >= ${minAnchorAt}
+            AND created_at < ${beforeAnchorAt}
+            AND turn_id IS NULL
+        ) AS window_messages
+        -- The unary plus keeps the planner from walking the creation index
+        -- for the whole thread just to skip this sort of the window's rows.
+        ORDER BY +created_at ASC, +message_id ASC
       `,
   });
 
