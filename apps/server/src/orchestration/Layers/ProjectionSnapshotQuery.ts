@@ -2220,21 +2220,16 @@ pending_approval_requests AS (
           payload_json AS "payload",
           sequence,
           created_at AS "createdAt"
-        FROM (
-          SELECT
-            activity_id,
-            thread_id,
-            turn_id,
-            tone,
-            kind,
-            summary,
-            payload_json,
-            sequence,
-            created_at
-          FROM projection_thread_activities
-          WHERE thread_id = ${threadId}
-            AND (
-              turn_id IN (
+        FROM projection_thread_activities
+        WHERE activity_id IN (
+          SELECT activity_id FROM (
+            -- Two lookups on idx_projection_thread_activities_thread_turn
+            -- rather than one OR, which read every activity row of the thread
+            -- to test its turn. The halves cannot overlap (turn set or not).
+            SELECT activity_id, sequence, created_at
+            FROM projection_thread_activities
+            WHERE thread_id = ${threadId}
+              AND turn_id IN (
                 SELECT turn_id FROM projection_turns
                 WHERE thread_id = ${threadId}
                   AND turn_id IS NOT NULL
@@ -2253,18 +2248,20 @@ pending_approval_requests AS (
                     )
                   )
               )
-              OR (
-                turn_id IS NULL
-                AND created_at >= ${minAnchorAt}
-                AND created_at < ${beforeAnchorAt}
-              )
-            )
+            UNION ALL
+            SELECT activity_id, sequence, created_at
+            FROM projection_thread_activities
+            WHERE thread_id = ${threadId}
+              AND turn_id IS NULL
+              AND created_at >= ${minAnchorAt}
+              AND created_at < ${beforeAnchorAt}
+          ) AS window_activities
           ORDER BY
             sequence DESC,
             created_at DESC,
             activity_id DESC
           LIMIT ${THREAD_DETAIL_ACTIVITY_LIMIT}
-        ) AS recent_activities
+        )
         ORDER BY
           sequence ASC,
           created_at ASC,
@@ -2278,39 +2275,47 @@ pending_approval_requests AS (
     execute: ({ threadId, minAnchorAt, minTurnKey, beforeAnchorAt, beforeTurnKey }) =>
       sql`
         SELECT activity_id AS "activityId"
-        FROM projection_thread_activities
-        WHERE thread_id = ${threadId}
-          AND (
-            turn_id IN (
-              SELECT turn_id FROM projection_turns
-              WHERE thread_id = ${threadId}
-                AND turn_id IS NOT NULL
-                AND (
-                  requested_at > ${minAnchorAt}
-                  OR (
-                    requested_at = ${minAnchorAt}
-                    AND turn_id >= ${minTurnKey}
+        FROM (
+          SELECT activity_id FROM (
+            -- Two lookups on idx_projection_thread_activities_thread_turn
+            -- rather than one OR, which read every activity row of the thread
+            -- to test its turn. The halves cannot overlap (turn set or not).
+            SELECT activity_id, sequence, created_at
+            FROM projection_thread_activities
+            WHERE thread_id = ${threadId}
+              AND turn_id IN (
+                SELECT turn_id FROM projection_turns
+                WHERE thread_id = ${threadId}
+                  AND turn_id IS NOT NULL
+                  AND (
+                    requested_at > ${minAnchorAt}
+                    OR (
+                      requested_at = ${minAnchorAt}
+                      AND turn_id >= ${minTurnKey}
+                    )
                   )
-                )
-                AND (
-                  requested_at < ${beforeAnchorAt}
-                  OR (
-                    requested_at = ${beforeAnchorAt}
-                    AND turn_id < ${beforeTurnKey}
+                  AND (
+                    requested_at < ${beforeAnchorAt}
+                    OR (
+                      requested_at = ${beforeAnchorAt}
+                      AND turn_id < ${beforeTurnKey}
+                    )
                   )
-                )
-            )
-            OR (
-              turn_id IS NULL
+              )
+            UNION ALL
+            SELECT activity_id, sequence, created_at
+            FROM projection_thread_activities
+            WHERE thread_id = ${threadId}
+              AND turn_id IS NULL
               AND created_at >= ${minAnchorAt}
               AND created_at < ${beforeAnchorAt}
-            )
-          )
-        ORDER BY
-          sequence DESC,
-          created_at DESC,
-          activity_id DESC
-        LIMIT ${THREAD_DETAIL_ACTIVITY_LIMIT}
+          ) AS window_activities
+          ORDER BY
+            sequence DESC,
+            created_at DESC,
+            activity_id DESC
+          LIMIT ${THREAD_DETAIL_ACTIVITY_LIMIT}
+        ) AS window_activity_ids
       `,
   });
 
