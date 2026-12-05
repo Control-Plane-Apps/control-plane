@@ -74,8 +74,8 @@ import Migration0059 from "./Migrations/059_AgentMachineLinkRenewals.ts";
 import Migration0060 from "./Migrations/060_ProjectMoveFences.ts";
 import Migration0061 from "./Migrations/061_ProjectCheckoutFenceOwner.ts";
 import Migration0063 from "./Migrations/063_ProjectStatusKinds.ts";
-import Migration0064 from "./Migrations/064_ThreadWindowAndRequestIndexes.ts";
 import Migration0062 from "./Migrations/062_ProjectionProjectMark.ts";
+import Migration0064 from "./Migrations/064_ThreadWindowAndRequestIndexes.ts";
 
 /**
  * Migration loader with all migrations defined inline.

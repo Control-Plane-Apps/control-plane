@@ -2276,7 +2276,6 @@ pending_approval_requests AS (
       sql`
         SELECT activity_id AS "activityId"
         FROM (
-          SELECT activity_id FROM (
             -- Two lookups on idx_projection_thread_activities_thread_turn
             -- rather than one OR, which read every activity row of the thread
             -- to test its turn. The halves cannot overlap (turn set or not).
@@ -2315,7 +2314,6 @@ pending_approval_requests AS (
             created_at DESC,
             activity_id DESC
           LIMIT ${THREAD_DETAIL_ACTIVITY_LIMIT}
-        ) AS window_activity_ids
       `,
   });
 
