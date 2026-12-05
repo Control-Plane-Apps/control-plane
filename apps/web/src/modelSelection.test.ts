@@ -508,6 +508,66 @@ describe("instance-scoped model selection", () => {
     ).toBe("gpt-5.6-sol");
   });
 
+  it("applies the instance effort to fresh drafts while preserving manual picks and threads", () => {
+    const id = ProviderInstanceId.make("claude_work");
+    const driver = ProviderDriverKind.make("claudeAgent");
+    const model = "claude-opus";
+    const snapshot = provider({ provider: driver, instanceId: id, models: [model] });
+    const providers: ServerProvider[] = [
+      {
+        ...snapshot,
+        models: [
+          {
+            ...snapshot.models[0]!,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  type: "select",
+                  id: "effort",
+                  label: "Reasoning",
+                  options: [
+                    { id: "low", label: "Low" },
+                    { id: "high", label: "High" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+    const inherited = createModelSelection(id, model, [{ id: "effort", value: "low" }]);
+    function effort(isNewDraft: boolean, modelSelectionExplicit: boolean) {
+      const state = deriveEffectiveComposerModelState({
+        isNewDraft,
+        draft: {
+          activeProvider: id,
+          modelSelectionExplicit,
+          modelSelectionByProvider: { [id]: inherited },
+        },
+        providers,
+        selectedProvider: driver,
+        selectedInstanceId: id,
+        threadModelSelection: isNewDraft ? null : inherited,
+        projectModelSelection: null,
+        settings: {
+          ...DEFAULT_UNIFIED_SETTINGS,
+          modelReasoningEffortDefaults: { [id]: { [model]: "high" } },
+        },
+      });
+      return getComposerProviderState({
+        provider: driver,
+        model: state.selectedModel,
+        models: providers[0]!.models,
+        modelOptions: state.modelOptions?.[id],
+        planModeEnabled: false,
+      }).modelOptionsForDispatch;
+    }
+    expect(effort(true, false)).toEqual([{ id: "effort", value: "high" }]);
+    expect(effort(true, true)).toEqual(inherited.options);
+    expect(effort(false, false)).toEqual(inherited.options);
+  });
+
   it("falls back from an explicit non-OpenCode draft with a missing model", () => {
     const instanceId = ProviderInstanceId.make("codex");
     const driver = ProviderDriverKind.make("codex");
