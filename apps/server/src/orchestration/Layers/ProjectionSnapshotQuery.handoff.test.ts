@@ -2,6 +2,7 @@ import { ThreadId } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
@@ -26,6 +27,7 @@ const layer = it.layer(
 );
 
 const thread = ThreadId.make("thread-handoff");
+const encodeJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 layer("ProjectionSnapshotQuery handoff markers", (it) => {
   const append = (eventId: string, type: string, payload: string) =>
@@ -46,7 +48,7 @@ layer("ProjectionSnapshotQuery handoff markers", (it) => {
     append(
       `event-${id}`,
       "thread.activity-appended",
-      JSON.stringify({
+      encodeJson({
         threadId: thread,
         activity: {
           id,
@@ -61,7 +63,7 @@ layer("ProjectionSnapshotQuery handoff markers", (it) => {
     );
   const markerIds = Effect.gen(function* () {
     const query = yield* ProjectionSnapshotQuery;
-    return (yield* query.getHandoffActivities(thread)).map((marker) => marker.id);
+    return (yield* query.getHandoffActivities(thread)).map((marker): string => marker.id);
   });
   const reset = Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -119,6 +121,56 @@ layer("ProjectionSnapshotQuery handoff markers", (it) => {
       yield* activity("tool-1", "tool.completed");
       yield* activity("hold-1", "agent.handoff.held");
       assert.deepEqual(yield* markerIds, ["fence-1", "hold-1"]);
+    }),
+  );
+
+  const rolledBackRelease = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* reset;
+    yield* append("created-1", "thread.created", "{}");
+    yield* activity("fence-1", "agent.handoff.fenced");
+    assert.deepEqual(yield* markerIds, ["fence-1"]);
+    yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          yield* activity("release-1", "agent.handoff.released");
+          assert.deepEqual(yield* markerIds, ["fence-1", "release-1"]);
+          return yield* Effect.fail("roll back");
+        }),
+      )
+      .pipe(Effect.flip);
+  });
+
+  it.effect("notices another event at the sequence of a rolled-back marker", () =>
+    Effect.gen(function* () {
+      yield* rolledBackRelease;
+      // Same sequence as the rolled-back release, different event.
+      yield* activity("tool-1", "tool.completed");
+      assert.deepEqual(yield* markerIds, ["fence-1"]);
+    }),
+  );
+
+  it.effect("notices a rolled-back marker once the log has grown past it", () =>
+    Effect.gen(function* () {
+      yield* rolledBackRelease;
+      yield* activity("tool-1", "tool.completed");
+      yield* activity("hold-1", "agent.handoff.held");
+      assert.deepEqual(yield* markerIds, ["fence-1", "hold-1"]);
+    }),
+  );
+
+  it.effect("never parses a marker from before the thread ID was created again", () =>
+    Effect.gen(function* () {
+      yield* reset;
+      yield* append("created-1", "thread.created", "{}");
+      yield* append(
+        "event-legacy",
+        "thread.activity-appended",
+        encodeJson({ activity: { kind: "agent.handoff.held", legacy: true } }),
+      );
+      yield* append("created-2", "thread.created", "{}");
+      yield* activity("fence-2", "agent.handoff.fenced");
+      assert.deepEqual(yield* markerIds, ["fence-2"]);
     }),
   );
 

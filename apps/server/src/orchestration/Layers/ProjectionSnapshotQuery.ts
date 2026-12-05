@@ -1656,14 +1656,13 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       afterSequence: Schema.Number,
       throughSequence: Schema.Number,
     }),
-    Result: Schema.Struct({
-      eventType: Schema.String,
-      activity: Schema.NullOr(Schema.fromJsonString(OrchestrationThreadActivity)),
-    }),
+    // Decoded only once it is known to be after the creation boundary, so a
+    // marker from an earlier use of the thread ID is never parsed.
+    Result: Schema.Struct({ activity: Schema.NullOr(Schema.String) }),
     // The creation boundary matters when a deleted thread ID is reused: only
     // markers after the latest `thread.created` count, so it is returned in
     // order with them and resets the list below.
-    execute: ({ threadId, afterSequence, throughSequence }) => sql`SELECT event_type AS "eventType",
+    execute: ({ threadId, afterSequence, throughSequence }) => sql`SELECT
         CASE WHEN event_type = 'thread.activity-appended'
           THEN json_extract(payload_json,'$.activity') END AS activity
       FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
@@ -1673,6 +1672,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           IN ('agent.handoff.fenced','agent.handoff.held','agent.handoff.released')))
       ORDER BY sequence`,
   });
+  const decodeHandoffMarker = Schema.decodeUnknownEffect(
+    Schema.fromJsonString(OrchestrationThreadActivity),
+  );
   const handoffMarkerCache = new Map<
     string,
     {
@@ -1692,7 +1694,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       // A rolled-back transaction can take back the events a read inside it
       // saw, and SQLite then hands their sequences to other events. The cached
       // head is the newest event that was read, so if it is still there,
-      // everything before it is too.
+      // everything before it is too. This holds because events are only ever
+      // appended at runtime and every event ID is a fresh UUID: a runtime
+      // delete of events, or IDs reused after a rollback, would break it.
       const base =
         cached !== undefined &&
         cached.sequence <= head.value.sequence &&
@@ -1708,10 +1712,14 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         throughSequence: head.value.sequence,
       });
       let markers = base ? [...base.markers] : [];
+      let appended: Array<string> = [];
       for (const row of rows) {
-        if (row.activity === null) markers = [];
-        else markers.push(row.activity);
+        if (row.activity === null) {
+          markers = [];
+          appended = [];
+        } else appended.push(row.activity);
       }
+      for (const activity of appended) markers.push(yield* decodeHandoffMarker(activity));
       handoffMarkerCache.delete(id);
       handoffMarkerCache.set(id, { ...head.value, markers });
       if (handoffMarkerCache.size > HANDOFF_MARKER_CACHE_THREADS) {
