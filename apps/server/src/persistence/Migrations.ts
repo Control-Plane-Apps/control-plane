@@ -75,6 +75,7 @@ import Migration0060 from "./Migrations/060_ProjectMoveFences.ts";
 import Migration0061 from "./Migrations/061_ProjectCheckoutFenceOwner.ts";
 import Migration0063 from "./Migrations/063_ProjectStatusKinds.ts";
 import Migration0062 from "./Migrations/062_ProjectionProjectMark.ts";
+import Migration0064 from "./Migrations/064_ThreadWindowAndRequestIndexes.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -150,6 +151,7 @@ const migrationEntries = [
   [61, "ProjectCheckoutFenceOwner", Migration0061],
   [62, "ProjectionProjectMark", Migration0062],
   [63, "ProjectStatusKinds", Migration0063],
+  [64, "ThreadWindowAndRequestIndexes", Migration0064],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

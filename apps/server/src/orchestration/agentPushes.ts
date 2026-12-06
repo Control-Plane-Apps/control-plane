@@ -162,7 +162,10 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       JOIN projection_threads a ON a.thread_id = m.thread_id
       LEFT JOIN projection_thread_sessions s ON s.thread_id = a.thread_id
       WHERE a.project_id = ${projectId} AND a.deleted_at IS NULL AND a.archived_at IS NULL
-        AND m.role = 'user' AND m.source_json IS NOT NULL
+        -- Both terms are answered by idx_projection_thread_messages_user_requests,
+        -- so only requests from agents reach the message rows. A NULL source
+        -- has no replyTo, which is why it needs no test of its own.
+        AND m.role = 'user'
         AND json_extract(m.source_json, '$.replyTo') IS NOT NULL
         AND (s.status IS NULL OR s.status NOT IN ('starting', 'running'))
         AND NOT EXISTS (
