@@ -72,7 +72,8 @@ describe("buildRuntimeInstructions", () => {
 
       const instructions = buildRuntimeInstructions({ harness: "Claude Code", threadId });
 
-      expect(instructions.endsWith("</pull_request_linking>\n\nINLINE BLOCK")).toBe(true);
+      expect(instructions.endsWith("</memory_ledger>\n\nINLINE BLOCK")).toBe(true);
+      expect(instructions).toContain("memory_recall");
       expect(instructions).not.toContain("POINTER");
       expect(buildRuntimeInstructions({ harness: "Claude Code" })).not.toContain("INLINE BLOCK");
       expect(

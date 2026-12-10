@@ -127,6 +127,8 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         providerInstanceId: ProviderInstanceId.make(request.providerInstanceId),
         capabilities: new Set<McpInvocationContext.McpCapability>([
           "pull-requests",
+          // Every agent on every model reads and writes the Memory Ledger.
+          "memory",
           ...request.capabilities,
         ]),
         issuedAt,
