@@ -165,6 +165,39 @@ describe("memory eval: fresh agents get the current rule, never the superseded o
     }),
   );
 
+  effectIt.effect("a Project the Ledger holds is not delivered twice", () =>
+    Effect.gen(function* () {
+      const ledger = NodePath.join(FIXTURES, "ledger");
+      const block = yield* loadAssistantRuntimeBlock({
+        project: {
+          id: "hometrace",
+          title: "hometrace",
+          workspaceRoot: NodePath.join(FIXTURES, "hometrace"),
+          assistant: { coordinatorThreadId: ThreadId.make("hometrace-coordinator") },
+        },
+        thread: { id: ThreadId.make("hometrace-agent"), title: "New agent", pinnedAt: null },
+        readFile,
+        listFiles,
+        task: "Pick a model and delegate the new outreach agent",
+        extraMemoryDirs: [
+          {
+            scope: "projects/hometrace",
+            root: NodePath.join(ledger, "projects", "hometrace"),
+            indexName: "INDEX.md",
+            topicDir: "",
+          },
+        ],
+      });
+      const inline = block?.inline ?? "";
+      // The Ledger copy wins; the folder's file and index line are gone.
+      expect(inline).toContain("LEDGER COPY: Default Claude Opus 5.5");
+      expect(inline).not.toContain("testFixtures/memory-eval/hometrace/memory/");
+      expect(inline.split("Default Claude Opus 5.5").length - 1).toBe(1);
+      // MEMORY.md's own standing rules stay.
+      expect(inline).toContain("Never use em dashes");
+    }),
+  );
+
   effectIt.effect("retired memories leave the index too", () =>
     Effect.gen(function* () {
       const cp = yield* agentBlock("control-plane", "anything");

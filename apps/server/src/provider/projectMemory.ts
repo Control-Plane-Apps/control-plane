@@ -53,6 +53,12 @@ export interface MemoryScopeDir {
   readonly indexName: string;
   /** Where topic files live, relative to root. "" for the whole root (Ledger), "memory" in a Project folder. */
   readonly topicDir: string;
+  /**
+   * Read the index's prose only: no topic files, and index lines that link to
+   * them are dropped. Set on a Project folder once the Ledger holds that Project,
+   * so the same memories are not delivered twice.
+   */
+  readonly indexOnly?: boolean | undefined;
 }
 
 /** The Project folder as a memory scope. */
@@ -239,6 +245,10 @@ export function parseMemoryFile(input: {
 export const loadMemoryScope = Effect.fnUntraced(function* (dir: MemoryScopeDir, io: MemoryIo) {
   const indexPath = NodePath.join(dir.root, dir.indexName);
   const indexText = yield* io.readFile(indexPath);
+  if (dir.indexOnly) {
+    // Not legacy: link lines to the (unloaded) topic files are dropped as missing.
+    return { dir, indexPath, indexText, entries: [], legacy: false } satisfies LoadedMemoryScope;
+  }
   const topicRoot = dir.topicDir ? NodePath.join(dir.root, dir.topicDir) : dir.root;
   const listed = io.listFiles ? yield* io.listFiles(topicRoot) : [];
   const topicFiles = listed

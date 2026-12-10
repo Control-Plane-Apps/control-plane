@@ -440,9 +440,17 @@ export const loadAssistantRuntimeBlock = Effect.fnUntraced(function* (
   if (!role || !project) return null;
   const roleKey = assistantRoleKey(input);
   // Every role gets the Project's memory: coordinators, standing and one-off agents.
+  const extraDirs = input.extraMemoryDirs ?? [];
+  // Once the Ledger holds this Project (its projects/<slug>/INDEX.md exists), the
+  // folder's memory/ files are its copies: keep only MEMORY.md's own rules.
+  let inLedger = false;
+  for (const dir of extraDirs) {
+    if (!dir.scope.startsWith("projects/")) continue;
+    if ((yield* input.readFile(NodePath.join(dir.root, dir.indexName))).trim()) inLedger = true;
+  }
   const dirs: ReadonlyArray<MemoryScopeDir> = [
-    projectMemoryDir(project.workspaceRoot),
-    ...(input.extraMemoryDirs ?? []),
+    { ...projectMemoryDir(project.workspaceRoot), indexOnly: inLedger },
+    ...extraDirs,
   ];
   const memoryScopes = yield* loadMemoryScopes(dirs, {
     readFile: input.readFile,
