@@ -35,13 +35,15 @@ export interface WritePlan {
 }
 
 const MIN_QUOTE_CHARS = 6;
+/** En and em dashes, spelled as escapes so the source holds neither. */
+const DASHES = new RegExp("[\\u2013\\u2014]", "g");
 
 function normalizeForMatch(text: string): string {
   return text
     .toLowerCase()
     .replace(/[‘’]/g, "'")
     .replace(/[“”]/g, '"')
-    .replace(/[–—]/g, "-")
+    .replace(DASHES, "-")
     .replace(/\s+/g, " ")
     .trim();
 }

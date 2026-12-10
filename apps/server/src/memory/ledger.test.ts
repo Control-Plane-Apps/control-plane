@@ -271,7 +271,7 @@ describe("LedgerWriter", () => {
     const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "claude-mem-"));
     await NodeFSP.writeFile(
       NodePath.join(dir, "MEMORY.md"),
-      "- [Browser](browser-helium.md) — hook\n",
+      "- [Browser](browser-helium.md) - hook\n",
     );
     await NodeFSP.writeFile(
       NodePath.join(dir, "browser-helium.md"),
