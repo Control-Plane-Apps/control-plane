@@ -44,6 +44,10 @@ export interface LedgerMemory {
   /** A linked design, when there is one. */
   readonly design?: string | undefined;
   readonly metadata?: { readonly type?: ClaudeMemoryKind | undefined } | undefined;
+  /** Inline the full body for every agent in this scope (read by the context loader). */
+  readonly pinned?: boolean | undefined;
+  /** Extra match terms for task-matched loading and recall. */
+  readonly keywords?: ReadonlyArray<string> | undefined;
   readonly body: string;
   /** Path relative to the ledger root, with forward slashes. */
   readonly path: string;
@@ -86,8 +90,13 @@ export function indexScopeOf(scope: string): "global" | `projects/${string}` {
 }
 
 /** Folder an index scope's INDEX.md lives in, relative to the root. */
+/**
+ * Every index scope is a self-contained folder (global/ or projects/<slug>/)
+ * holding its INDEX.md and its memories, so a loader can treat each one as
+ * one scope dir. archive/ and inbox/ sit outside all of them.
+ */
 export function indexDirOf(indexScope: string): string {
-  return indexScope === "global" ? "" : indexScope;
+  return indexScope;
 }
 
 /** Every scope a project agent should see, broadest first. */
@@ -251,6 +260,8 @@ export function parseMemoryFile(
     source: [asString(data.source), asString(data.origin)].filter(Boolean).join(", ") || undefined,
     recordedBy: asString(data.recorded_by),
     design: asString(data.design),
+    pinned: data.pinned === true ? true : undefined,
+    keywords: asStringList(data.keywords).length > 0 ? asStringList(data.keywords) : undefined,
     metadata:
       claudeKind && (CLAUDE_MEMORY_KINDS as readonly string[]).includes(claudeKind)
         ? { type: claudeKind as ClaudeMemoryKind }
@@ -277,6 +288,8 @@ export function serializeMemory(memory: Omit<LedgerMemory, "path">): string {
   if (memory.source) data.source = memory.source;
   if (memory.design) data.design = memory.design;
   if (memory.recordedBy) data.recorded_by = memory.recordedBy;
+  if (memory.pinned) data.pinned = true;
+  if (memory.keywords && memory.keywords.length > 0) data.keywords = [...memory.keywords];
   const yaml = stringifyYaml(data, { lineWidth: 0 }).trimEnd();
   return `---\n${yaml}\n---\n${memory.body.trim()}\n`;
 }

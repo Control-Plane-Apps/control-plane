@@ -193,7 +193,7 @@ export async function recall(root: string, options: RecallOptions): Promise<Reca
   const hits: RecallHit[] = [];
   for (const memory of memories) {
     const head = tokenize(
-      `${memory.title} ${memory.description ?? ""} ${memory.name ?? ""} ${memory.id} ${memory.scope}`,
+      `${memory.title} ${memory.description ?? ""} ${memory.name ?? ""} ${memory.id} ${memory.scope} ${(memory.keywords ?? []).join(" ")}`,
     );
     const body = tokenize(memory.body);
     let score = 0;

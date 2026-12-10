@@ -30,7 +30,7 @@ export function indexLine(memory: LedgerMemory, indexScope: string): string {
     .slice(indexScope === "global" ? 1 : 2)
     .join("/");
   const where = area ? ` ${area}` : "";
-  return `- [${oneLine(memory.title, MAX_TITLE_CHARS)}](${relative}) \`${memory.type}\`${where} \`${memory.id}\``;
+  return `- [${oneLine(memory.title, MAX_TITLE_CHARS)}](${relative}): \`${memory.type}\`${where} \`${memory.id}\``;
 }
 
 export function sortForIndex(memories: ReadonlyArray<LedgerMemory>): LedgerMemory[] {

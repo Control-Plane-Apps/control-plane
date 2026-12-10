@@ -79,6 +79,15 @@ describe("schema", () => {
     expect({ ...again, path: "" }).toEqual({ ...memory, path: "" });
   });
 
+  it("keeps the context loader's pinned and keywords fields", () => {
+    const memory = parseMemoryFile(
+      "---\nid: g-pref-1\ntitle: Sign off\ntype: preference\nscope: global\npinned: true\nkeywords: [email, signature]\n---\nSign as Nick.\n",
+      "global/g-pref-1.md",
+    );
+    expect(memory).toMatchObject({ pinned: true, keywords: ["email", "signature"] });
+    expect(serializeMemory(memory)).toContain("pinned: true");
+  });
+
   it("rejects scopes that would escape the folder", () => {
     expect(() => normalizeScope("../etc")).toThrow();
     expect(() => normalizeScope("projects")).toThrow();
@@ -103,6 +112,9 @@ describe("secrets", () => {
 describe("LedgerWriter", () => {
   it("creates a git repo with a global index", async () => {
     expect(await readIndex(root, "global")).toContain("# Memory index: global");
+    expect(await NodeFSP.readFile(NodePath.join(root, "global", "INDEX.md"), "utf8")).toContain(
+      "# Memory index: global",
+    );
     expect(commitCount(root)).toBe(1);
   });
 

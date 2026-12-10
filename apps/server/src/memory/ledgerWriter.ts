@@ -101,7 +101,7 @@ Nick's decisions, preferences, corrections, facts and designs, one Markdown
 file per memory. Control Plane writes this folder; edit it by hand only when
 no Control Plane server is running on this machine, and commit your change.
 
-- global/ and projects/<project>/: current memories. INDEX.md files are generated.
+- global/ and projects/<project>/: current memories, each folder with its generated INDEX.md.
 - archive/: superseded memories, kept for history. Never shown to agents.
 - inbox/: memories a model proposed, waiting for Keep or Drop.
 `;
@@ -140,7 +140,10 @@ export class LedgerWriter {
     await this.acquireLock();
     if (!hasRepo) {
       await this.writeFile("README.md", README);
-      await this.writeFile(INDEX_FILE, renderIndex("global", [], this.indexBudgetBytes));
+      await this.writeFile(
+        NodePath.posix.join(indexDirOf("global"), INDEX_FILE),
+        renderIndex("global", [], this.indexBudgetBytes),
+      );
       await this.commit("memory: create ledger", []);
     } else {
       // A crash can leave a change half applied; the last commit is the truth.
