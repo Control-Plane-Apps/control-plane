@@ -4,7 +4,8 @@ import { indexDirOf, type LedgerMemory, type MemoryType } from "./schema.ts";
 // global, projects/<slug>/ for each Project), and pinned into every agent's
 // context. Titles only, inside a byte budget, so it stays cheap to inline.
 
-export const DEFAULT_INDEX_BUDGET_BYTES = 8 * 1024;
+/** Matches the context loader's MEMORY_INDEX_BUDGET_BYTES, so a generated index is never cut there. */
+export const DEFAULT_INDEX_BUDGET_BYTES = 16_384;
 
 /** Corrections and preferences are what Nick repeats most, so they come first. */
 const TYPE_ORDER: ReadonlyArray<MemoryType> = [

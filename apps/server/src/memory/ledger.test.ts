@@ -7,7 +7,7 @@ import * as NodePath from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
-import { renderIndex } from "./ledgerIndex.ts";
+import { DEFAULT_INDEX_BUDGET_BYTES, renderIndex } from "./ledgerIndex.ts";
 import {
   findById,
   listArchive,
@@ -363,6 +363,26 @@ describe("renderIndex", () => {
     }));
     const index = renderIndex("global", memories, 4096);
     expect(Buffer.byteLength(index, "utf8")).toBeLessThanOrEqual(4096);
+    expect(index).toMatch(/- \d+ more not listed/);
+  });
+
+  it("defaults to the 16 KB budget the context loader uses", () => {
+    expect(DEFAULT_INDEX_BUDGET_BYTES).toBe(16_384);
+    const memories = Array.from({ length: 400 }, (_, i) => ({
+      id: `g-pref-${String(i).padStart(4, "0")}`,
+      type: "preference" as const,
+      scope: "global",
+      status: "current" as const,
+      title: `A fairly long preference title number ${i} that takes some room`,
+      supersedes: [],
+      validFrom: "2026-12-10",
+      body: "x",
+      path: `global/g-pref-${i}.md`,
+    }));
+    const index = renderIndex("global", memories);
+    const bytes = Buffer.byteLength(index, "utf8");
+    expect(bytes).toBeLessThanOrEqual(16_384);
+    expect(bytes).toBeGreaterThan(8 * 1024);
     expect(index).toMatch(/- \d+ more not listed/);
   });
 });

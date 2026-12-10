@@ -89,7 +89,7 @@ export interface LedgerWriterOptions {
   /** Machine label for commit trailers; defaults to the host name. */
   readonly machine?: string;
   readonly now?: () => Date;
-  /** Index byte budget per scope; defaults to 8 KB. */
+  /** Index byte budget per scope; defaults to 16 KB. */
   readonly indexBudgetBytes?: number;
   /** Called after each commit, for sync. Errors are ignored. */
   readonly onCommit?: (commit: string) => void;
