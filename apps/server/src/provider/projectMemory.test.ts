@@ -157,11 +157,11 @@ describe("loadMemoryScope and renderMemory", () => {
     Effect.gen(function* () {
       const files: Record<string, string> = {
         "MEMORY.md": Array.from(
-          { length: 400 },
+          { length: 800 },
           (_, i) => `- [Topic ${i}](memory/t${i}.md): hook`,
         ).join("\n"),
       };
-      for (let i = 0; i < 400; i += 1) {
+      for (let i = 0; i < 800; i += 1) {
         files[`memory/t${i}.md`] = memoryFile(
           { id: `t${i}`, title: `Billing topic ${i}`, keywords: "[billing]" },
           "x".repeat(3_000),
@@ -175,13 +175,16 @@ describe("loadMemoryScope and renderMemory", () => {
       expect(rendered.stats.matchedBytes).toBeGreaterThan(0);
       expect(rendered.inline).toMatch(/\(\d+ more under this heading in /);
       expect(rendered.stats.indexBytes).toBeLessThanOrEqual(MEMORY_INDEX_BUDGET_BYTES);
+      // The index budget is 16 KB (Nick, 2026-12-10), so a full index uses more than the old 8 KB.
+      expect(MEMORY_INDEX_BUDGET_BYTES).toBe(16_384);
+      expect(rendered.stats.indexBytes).toBeGreaterThan(8_192);
       expect(Buffer.byteLength(rendered.inline)).toBeLessThan(
         MEMORY_PINNED_BUDGET_BYTES +
           MEMORY_INDEX_BUDGET_BYTES +
           MEMORY_MATCHED_BUDGET_BYTES +
           4_096,
       );
-      expect(rendered.stats.listedIds.length).toBeGreaterThan(300);
+      expect(rendered.stats.listedIds.length).toBeGreaterThan(700);
       expect(rendered.pointer).toContain(NodePath.join(ROOT, "MEMORY.md"));
     }),
   );

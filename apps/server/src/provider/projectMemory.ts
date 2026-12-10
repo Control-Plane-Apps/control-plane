@@ -28,7 +28,7 @@ import { capUtf8 } from "../orchestration/agentProtocol.ts";
 /** Standing rules: the index file's prose sections plus `pinned: true` memories, per scope. */
 export const MEMORY_PINNED_BUDGET_BYTES = 8_192;
 /** The index's link lines (one per memory), per scope. */
-export const MEMORY_INDEX_BUDGET_BYTES = 8_192;
+export const MEMORY_INDEX_BUDGET_BYTES = 16_384;
 /** Task-matched memories inlined in full, per agent across scopes. */
 export const MEMORY_MATCHED_BUDGET_BYTES = 16_384;
 /** One memory or section never takes more than this. */
