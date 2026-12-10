@@ -5281,7 +5281,10 @@ describe("Project role block", () => {
 
         assert.deepEqual(credentialRequests, [threadId]);
         const stored = readAssistantRuntime(threadId);
-        assert.include(stored?.inline ?? "", "<memory>\n- Prefer small PRs\n</memory>");
+        assert.match(
+          stored?.inline ?? "",
+          /<memory path="[^"]*MEMORY\.md">\n- Prefer small PRs\n<\/memory>/,
+        );
         // The reactor compares this key against the same projection shells each turn.
         assert.equal(stored?.roleKey, assistantRoleKey({ project, thread }));
         assert.match(stored?.roleKey ?? "", /^coordinator:/);
