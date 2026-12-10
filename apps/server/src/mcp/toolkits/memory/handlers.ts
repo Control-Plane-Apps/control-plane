@@ -8,7 +8,7 @@ import * as Option from "effect/Option";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as ProjectionSnapshotQuery from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as MemoryLedger from "../../../memory/MemoryLedger.ts";
-import { scopesForProject, slugifyProject } from "../../../memory/schema.ts";
+import { projectSlugOf, scopesForProject } from "../../../memory/schema.ts";
 import { planWrite, type WriteRequest } from "../../../memory/writePolicy.ts";
 import {
   MemoryInvalidInputError,
@@ -36,11 +36,9 @@ const make = Effect.gen(function* () {
     return thread.value;
   });
 
-  const projectSlugOf = (thread: OrchestrationThreadShell) =>
+  const threadProjectSlug = (thread: OrchestrationThreadShell) =>
     snapshots.getProjectShellById(thread.projectId).pipe(
-      Effect.map((project) =>
-        Option.isSome(project) ? slugifyProject(project.value.title) : null,
-      ),
+      Effect.map((project) => (Option.isSome(project) ? projectSlugOf(project.value) : null)),
       Effect.mapError(ledgerFailed),
     );
 
@@ -58,7 +56,7 @@ const make = Effect.gen(function* () {
 
   const write = Effect.fn("MemoryToolkit.write")(function* (request: WriteRequest) {
     const thread = yield* requireThread();
-    const projectSlug = yield* projectSlugOf(thread);
+    const projectSlug = yield* threadProjectSlug(thread);
     const userMessages = request.origin === "user" ? yield* userMessagesOf(thread) : [];
     const plan = yield* Effect.try({
       try: () =>
@@ -89,7 +87,7 @@ const make = Effect.gen(function* () {
     memory_recall: (input) =>
       Effect.gen(function* () {
         const thread = yield* requireThread();
-        const projectSlug = yield* projectSlugOf(thread);
+        const projectSlug = yield* threadProjectSlug(thread);
         const scopes = input.scope
           ? [input.scope.trim().toLowerCase()]
           : scopesForProject(projectSlug);

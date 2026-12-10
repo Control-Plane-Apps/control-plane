@@ -95,6 +95,19 @@ export function scopesForProject(projectSlug: string | null | undefined): string
   return projectSlug ? ["global", `projects/${projectSlug}`] : ["global"];
 }
 
+/**
+ * A Project's ledger slug: its folder name (control-plane, hometrace), which
+ * survives a rename of the Project's title.
+ */
+export function projectSlugOf(project: { readonly workspaceRoot: string; readonly title: string }) {
+  const folder =
+    project.workspaceRoot
+      .replace(/[\\/]+$/, "")
+      .split(/[\\/]/)
+      .at(-1) ?? "";
+  return slugifyProject(folder || project.title);
+}
+
 export function slugifyProject(title: string): string {
   const slug = title
     .toLowerCase()
@@ -156,7 +169,18 @@ function typeFromClaudeKind(kind: string | undefined): MemoryType {
   }
 }
 
+/** Status words other memory formats use (Hometrace's split uses active). */
+const STATUS_ALIASES: Record<string, MemoryStatus> = {
+  active: "current",
+  live: "current",
+  archived: "superseded",
+  inactive: "superseded",
+  proposal: "proposed",
+};
+
 export interface ParseOptions {
+  /** Used when the file has no id or name: the file name without .md. */
+  readonly defaultId?: string;
   /** Used when the file has no scope (a plain Claude auto-memory file). */
   readonly defaultScope?: string;
   /** Used when the file has no valid_from. */
@@ -187,7 +211,7 @@ export function parseMemoryFile(
       : undefined;
   const claudeKind = asString(metadataRaw?.type);
   const name = asString(data.name);
-  const id = asString(data.id) ?? name;
+  const id = asString(data.id) ?? name ?? options.defaultId;
   if (!id || !isValidMemoryId(id)) {
     throw new LedgerFormatError(path, `missing or invalid id "${id ?? ""}"`);
   }
@@ -195,7 +219,8 @@ export function parseMemoryFile(
   const type = (MEMORY_TYPES as readonly string[]).includes(typeRaw ?? "")
     ? (typeRaw as MemoryType)
     : typeFromClaudeKind(claudeKind);
-  const statusRaw = asString(data.status) ?? "current";
+  const statusWord = (asString(data.status) ?? "current").toLowerCase();
+  const statusRaw = STATUS_ALIASES[statusWord] ?? statusWord;
   if (!(MEMORY_STATUSES as readonly string[]).includes(statusRaw)) {
     throw new LedgerFormatError(path, `unknown status "${statusRaw}"`);
   }
@@ -209,7 +234,8 @@ export function parseMemoryFile(
   }
   const description = asString(data.description);
   const title = asString(data.title) ?? description ?? name ?? id;
-  const validFrom = asString(data.valid_from) ?? options.defaultValidFrom ?? "1970-01-01";
+  const validFrom =
+    asString(data.valid_from) ?? asString(data.date) ?? options.defaultValidFrom ?? "1970-01-01";
   return {
     id,
     type,
@@ -222,7 +248,7 @@ export function parseMemoryFile(
     supersededBy: asString(data.superseded_by),
     validFrom,
     validTo: asString(data.valid_to),
-    source: asString(data.source),
+    source: [asString(data.source), asString(data.origin)].filter(Boolean).join(", ") || undefined,
     recordedBy: asString(data.recorded_by),
     design: asString(data.design),
     metadata:

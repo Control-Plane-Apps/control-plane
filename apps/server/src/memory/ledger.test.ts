@@ -298,6 +298,44 @@ describe("LedgerWriter", () => {
   });
 });
 
+describe("importMemoryDir", () => {
+  it("imports a split like Hometrace's: active, superseded, file names as ids", async () => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "split-mem-"));
+    await NodeFSP.mkdir(NodePath.join(dir, "design"), { recursive: true });
+    await NodeFSP.mkdir(NodePath.join(dir, "archive"), { recursive: true });
+    await NodeFSP.writeFile(
+      NodePath.join(dir, "design", "room-scan-v1.md"),
+      '---\ntitle: "Room scan 4-step flow"\ntype: design\ndate: 2026-12-04\nsource: "Nick"\nsupersedes: []\nstatus: superseded\nsuperseded_by: room-scan-v2\norigin: "MEMORY.md L1576"\n---\n- Four steps.\n',
+    );
+    await NodeFSP.writeFile(
+      NodePath.join(dir, "design", "room-scan-v2.md"),
+      '---\ntitle: "Room scan single step"\ntype: design\ndate: 2026-12-08\nsource: "Nick"\nsupersedes: [room-scan-v1]\nstatus: active\n---\n- One step.\n',
+    );
+    await NodeFSP.writeFile(NodePath.join(dir, "archive", "2026-09.md"), "# Archive 2026-09\n");
+    const result = await writer.importMemoryDir({
+      dir,
+      scope: "projects/hometrace",
+      recordedBy: "import",
+      idPrefix: "ht-",
+      recursive: true,
+    });
+    expect(result.imported.toSorted()).toEqual(["ht-room-scan-v1", "ht-room-scan-v2"]);
+    expect(result.skipped).toEqual(["archive/2026-09.md"]);
+    const live = await listCurrent(root);
+    expect(live.map((m) => [m.id, m.validFrom, m.supersedes])).toEqual([
+      ["ht-room-scan-v2", "2026-12-08", ["ht-room-scan-v1"]],
+    ]);
+    const archived = await listArchive(root);
+    expect(archived.map((m) => [m.id, m.supersededBy, m.source])).toEqual([
+      ["ht-room-scan-v1", "ht-room-scan-v2", "Nick, MEMORY.md L1576"],
+    ]);
+    const index = await readIndex(root, "projects/hometrace");
+    expect(index).toContain("Room scan single step");
+    expect(index).not.toContain("4-step");
+    await NodeFSP.rm(dir, { recursive: true, force: true });
+  });
+});
+
 describe("renderIndex", () => {
   it("stays inside its byte budget and says what it left out", () => {
     const memories = Array.from({ length: 200 }, (_, i) => ({

@@ -295,16 +295,22 @@ export class LedgerWriter {
   }
 
   /**
-   * Imports a Claude Code auto-memory folder (MEMORY.md plus one file per
-   * memory with name, description and metadata.type) into one scope, in one
-   * commit. Files whose id already exists are skipped, so it is safe to rerun.
+   * Imports a memory folder into one scope, in one commit: a Claude Code
+   * auto-memory folder (MEMORY.md plus files with name, description and
+   * metadata.type) or a split like Hometrace's (one file per memory in
+   * subfolders, title, type, date, status active or superseded, file names
+   * as ids). Superseded files go straight to archive/. Files whose id already
+   * exists are skipped, so it is safe to rerun. Files without frontmatter
+   * (index files, monthly logs) are skipped.
    */
-  importClaudeMemoryDir(input: {
+  importMemoryDir(input: {
     readonly dir: string;
     readonly scope: string;
     readonly recordedBy: string;
-    /** Prefixed to each imported name to keep ids unique across projects. */
+    /** Prefixed to each id (and its supersedes links) to keep ids unique across projects. */
     readonly idPrefix?: string;
+    /** Walk subfolders too. */
+    readonly recursive?: boolean;
   }): Promise<{
     imported: string[];
     skipped: string[];
@@ -314,12 +320,24 @@ export class LedgerWriter {
     return this.exclusive(async () => {
       const scope = normalizeScope(input.scope);
       const now = this.now();
+      const prefix = input.idPrefix ?? "";
+      const withPrefix = (id: string) => `${prefix}${id}`.slice(0, 80);
       const imported: string[] = [];
       const skipped: string[] = [];
       const redacted: string[] = [];
-      const entries = (await NodeFSP.readdir(input.dir)).filter(
-        (name) => name.endsWith(".md") && name !== "MEMORY.md",
-      );
+      const files: string[] = [];
+      const walk = async (relative: string) => {
+        for (const entry of await NodeFSP.readdir(NodePath.join(input.dir, relative), {
+          withFileTypes: true,
+        })) {
+          const rel = relative ? `${relative}/${entry.name}` : entry.name;
+          if (entry.isDirectory() && input.recursive && !entry.name.startsWith("."))
+            await walk(rel);
+          else if (entry.isFile() && entry.name.endsWith(".md") && entry.name !== "MEMORY.md")
+            files.push(rel);
+        }
+      };
+      await walk("");
       const existing = new Set(
         [
           ...(await listCurrent(this.root)),
@@ -328,21 +346,22 @@ export class LedgerWriter {
         ].map((memory) => memory.id),
       );
       try {
-        for (const name of entries.toSorted()) {
-          const text = await NodeFSP.readFile(NodePath.join(input.dir, name), "utf8");
+        for (const rel of files.toSorted()) {
+          const text = await NodeFSP.readFile(NodePath.join(input.dir, rel), "utf8");
           let parsed: LedgerMemory;
           try {
-            parsed = parseMemoryFile(text, name, {
+            parsed = parseMemoryFile(text, rel, {
               defaultScope: scope,
               defaultValidFrom: isoDate(now),
+              defaultId: NodePath.posix.basename(rel, ".md").toLowerCase(),
             });
           } catch {
-            skipped.push(name);
+            skipped.push(rel);
             continue;
           }
-          const id = `${input.idPrefix ?? ""}${parsed.id}`.slice(0, 80);
+          const id = withPrefix(parsed.id);
           if (!isValidMemoryId(id) || existing.has(id)) {
-            skipped.push(name);
+            skipped.push(rel);
             continue;
           }
           const scrubbedBody = scrubSecrets(parsed.body);
@@ -353,13 +372,20 @@ export class LedgerWriter {
             ...rest,
             id,
             scope,
-            status: "current",
             title: scrubbedTitle.text,
             body: scrubbedBody.text,
+            supersedes: parsed.supersedes.map(withPrefix),
+            supersededBy: parsed.supersededBy ? withPrefix(parsed.supersededBy) : undefined,
             recordedBy: parsed.recordedBy ?? input.recordedBy,
-            source: parsed.source ?? `import ${NodePath.basename(input.dir)}/${name}`,
+            source: parsed.source ?? `import ${NodePath.basename(input.dir)}/${rel}`,
           };
-          await this.writeFile(livePathOf(scope, id), serializeMemory(memory));
+          const target =
+            memory.status === "superseded"
+              ? archivePathOf(scope, id)
+              : memory.status === "proposed"
+                ? inboxPathOf(scope, id)
+                : livePathOf(scope, id);
+          await this.writeFile(target, serializeMemory(memory));
           imported.push(id);
           existing.add(id);
         }
@@ -375,6 +401,16 @@ export class LedgerWriter {
         throw cause;
       }
     });
+  }
+
+  /** A Claude Code auto-memory folder: flat, MEMORY.md as its index. */
+  importClaudeMemoryDir(input: {
+    readonly dir: string;
+    readonly scope: string;
+    readonly recordedBy: string;
+    readonly idPrefix?: string;
+  }) {
+    return this.importMemoryDir({ ...input, recursive: false });
   }
 
   /** Rebuilds every INDEX.md from the files, for after a hand edit or a sync merge. */
