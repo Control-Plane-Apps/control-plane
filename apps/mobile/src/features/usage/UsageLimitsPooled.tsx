@@ -30,6 +30,9 @@ const DRIVER_LABEL: Partial<Record<string, string>> = {
   codex: "Codex",
   claudeAgent: "Claude",
   grok: "Grok",
+  antigravity: "Antigravity",
+  cursor: "Cursor",
+  opencode: "OpenCode",
 };
 /**
  * One Claude card per plan when the plan owner reports two or more plans,

@@ -29,6 +29,8 @@ import {
   isCommandMissingCause,
   type ServerProviderDraft,
 } from "../providerSnapshot.ts";
+import { resolveUsageLimitsAfterProbe } from "../providerUsageLimits.ts";
+import type { AntigravityUsageLimitsReadResult } from "./antigravityUsageLimits.ts";
 
 const EMPTY_MODEL_CAPABILITIES = createModelCapabilities({ optionDescriptors: [] });
 const MAX_WORKSPACE_SNAPSHOTS = 32;
@@ -126,6 +128,7 @@ interface AntigravityProviderOptions {
   readonly maintenanceCapabilities?: ProviderMaintenanceCapabilities;
   /** Auth type and label published once a session authenticates. */
   readonly auth?: { readonly type: string; readonly label: string };
+  readonly readUsageLimits?: Effect.Effect<AntigravityUsageLimitsReadResult | undefined>;
 }
 
 /** Health uses initialize only. Session callbacks supply account-specific metadata. */
@@ -192,10 +195,14 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
               : `Antigravity did not respond to its local health check within ${HEALTH_CHECK_TIMEOUT}.`;
     const supportsTextGeneration =
       initialized !== undefined ? yield* options.supportsTextGeneration : false;
+    const usageLimitsResult =
+      initialized !== undefined && options.readUsageLimits !== undefined
+        ? yield* options.readUsageLimits
+        : undefined;
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
     const next = yield* SubscriptionRef.updateAndGet(metadata, (state) => {
       if (state.authRevision !== before.authRevision) return state;
-      const { message: _previousMessage, ...draft } = state.draft;
+      const { message: _previousMessage, usageLimits: previousUsageLimits, ...draft } = state.draft;
       const authenticated = draft.auth.status === "authenticated";
       const message =
         errorMessage ??
@@ -204,10 +211,29 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           : draft.auth.status === "unauthenticated"
             ? SIGN_IN_MESSAGE
             : AUTH_UNCHECKED_MESSAGE);
+      const nextUsageLimits = missingInstallation
+        ? undefined
+        : initialized !== undefined && options.readUsageLimits !== undefined
+          ? usageLimitsResult !== undefined
+            ? resolveUsageLimitsAfterProbe({
+                published: previousUsageLimits,
+                probed: usageLimitsResult.usageLimits,
+              })
+            : undefined
+          : previousUsageLimits;
+      const nextAuth =
+        usageLimitsResult !== undefined
+          ? {
+              ...draft.auth,
+              ...(usageLimitsResult.email !== undefined ? { email: usageLimitsResult.email } : {}),
+              ...(usageLimitsResult.plan !== undefined ? { label: usageLimitsResult.plan } : {}),
+            }
+          : draft.auth;
       return {
         ...state,
         draft: {
           ...draft,
+          auth: nextAuth,
           installed: !missingInstallation,
           version: initialized?.agentInfo?.version || draft.version,
           status: errorMessage ? "error" : authenticated ? "ready" : "warning",
@@ -227,6 +253,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
                   supportsTextGeneration && draft.auth.status !== "unauthenticated",
               }
             : {}),
+          ...(nextUsageLimits !== undefined ? { usageLimits: nextUsageLimits } : {}),
           ...(message ? { message } : {}),
         },
       } satisfies AntigravityProviderState;
@@ -282,7 +309,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           auth: {
             status: "authenticated",
             type: options.auth?.type ?? "oauth-personal",
-            label: options.auth?.label ?? "Google account",
+            label: draft.auth.label ?? options.auth?.label ?? "Google account",
+            ...(draft.auth.email !== undefined ? { email: draft.auth.email } : {}),
           },
           checkedAt: updatedAt,
           models: buildAntigravityModelsFromSession(started.sessionSetupResult),
@@ -351,25 +379,24 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
 
   const clearAccountMetadata = Effect.fn("AntigravityProvider.clearAccountMetadata")(function* () {
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
-    yield* SubscriptionRef.update(
-      metadata,
-      (state) =>
-        ({
-          authRevision: state.authRevision + 1,
-          draft: {
-            ...state.draft,
-            auth: { status: "unauthenticated" },
-            status: settings.enabled ? "warning" : "disabled",
-            message: SIGN_IN_MESSAGE,
-            checkedAt: updatedAt,
-            models: [],
-            slashCommands: [],
-            skills: [],
-            workspaceSnapshots: [],
-            supportsTextGeneration: false,
-          },
-        }) satisfies AntigravityProviderState,
-    );
+    yield* SubscriptionRef.update(metadata, (state) => {
+      const { usageLimits: _previousUsageLimits, ...draft } = state.draft;
+      return {
+        authRevision: state.authRevision + 1,
+        draft: {
+          ...draft,
+          auth: { status: "unauthenticated" },
+          status: settings.enabled ? "warning" : "disabled",
+          message: SIGN_IN_MESSAGE,
+          checkedAt: updatedAt,
+          models: [],
+          slashCommands: [],
+          skills: [],
+          workspaceSnapshots: [],
+          supportsTextGeneration: false,
+        },
+      } satisfies AntigravityProviderState;
+    });
     discoveredSkills.clear();
   });
 

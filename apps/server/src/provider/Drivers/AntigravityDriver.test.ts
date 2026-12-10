@@ -19,6 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
+import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
@@ -33,6 +34,7 @@ import {
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
   resolveAntigravityProfileDirectory,
   resolveAntigravityRuntimeTempDirectory,
+  resolveAntigravityTokenPath,
 } from "../antigravityAuthSupport.ts";
 import { NoOpProviderEventLoggers, ProviderEventLoggers } from "../Layers/ProviderEventLoggers.ts";
 import * as ModelManifest from "../ModelManifest.ts";
@@ -258,6 +260,14 @@ const testLayer = ServerConfig.layerTest(process.cwd(), {
   ),
   Layer.provideMerge(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
   Layer.provideMerge(ModelManifest.layerTest),
+  Layer.provideMerge(
+    Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.succeed(HttpClientResponse.fromWeb(request, new Response("{}", { status: 404 }))),
+      ),
+    ),
+  ),
 );
 
 it.layer(testLayer)("AntigravityDriver", (it) => {
@@ -531,6 +541,82 @@ it.layer(testLayer)("AntigravityDriver", (it) => {
       expect(snapshot.version).toBe(h.first.version);
       expect(h.launches).toEqual([]);
       expect(h.acquisitions).toEqual([]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("reads usage limits from acp_token.json on probe without launching a process", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig;
+
+      const mockHttp = HttpClient.make((request) => {
+        const respond = (body: unknown) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(JSON.stringify(body), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              }),
+            ),
+          );
+        if (request.url === "https://oauth2.googleapis.com/token") {
+          return respond({ access_token: "driver-access", expires_in: 3600 });
+        }
+        if (request.url === "https://www.googleapis.com/oauth2/v2/userinfo") {
+          return respond({ email: "nick@example.com" });
+        }
+        if (request.url.endsWith("/v1internal:loadCodeAssist")) {
+          return respond({ paidTier: { name: "Google AI Ultra" } });
+        }
+        if (request.url.endsWith("/v1internal:retrieveUserQuota")) {
+          return respond({
+            buckets: [
+              {
+                modelId: "gemini-3-flash",
+                remainingFraction: 0.85,
+                resetTime: "2026-12-10T20:00:00Z",
+              },
+            ],
+          });
+        }
+        if (request.url.endsWith("/v1internal:retrieveUserQuotaSummary")) {
+          return respond({ groups: [] });
+        }
+        return Effect.die(`unexpected url ${request.url}`);
+      });
+
+      const h = yield* makeHarness({ enabled: true }).pipe(
+        Effect.provideService(HttpClient.HttpClient, mockHttp),
+      );
+      const profileDir = resolveAntigravityProfileDirectory(config.stateDir, h.instance.instanceId);
+      const tokenPath = resolveAntigravityTokenPath(profileDir);
+      yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+      yield* fs.writeFileString(
+        tokenPath,
+        JSON.stringify({
+          token_uri: "https://oauth2.googleapis.com/token",
+          client_id: "driver-test-client",
+          client_secret: "driver-test-secret",
+          refresh_token: "driver-test-refresh",
+          project_id: "driver-test-project",
+        }),
+      );
+      const snapshot = yield* h.instance.snapshot.refresh;
+      expect(snapshot.usageLimits?.windows).toEqual([
+        {
+          id: "gemini_5h",
+          kind: "session",
+          label: "Session · Gemini",
+          usedPercent: 15,
+          windowDurationMins: 300,
+          resetsAt: "2026-12-10T20:00:00.000Z",
+        },
+      ]);
+      expect(snapshot.auth.email).toBe("nick@example.com");
+      expect(snapshot.auth.label).toBe("Google AI Ultra");
+      expect(h.launches).toEqual([]);
     }).pipe(Effect.scoped),
   );
 });
