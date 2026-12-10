@@ -56,6 +56,7 @@ import {
   StatusListInput,
 } from "../mcp/toolkits/agents/tools.ts";
 import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
+import { MemoryLedger } from "../memory/MemoryLedger.ts";
 import { checkWorkerRoute, routePlacedPeer } from "./projectMoveAgentRoutes.ts";
 import { makePlacedAgentPeerHost } from "./placedAgentPeers.ts";
 import { Reach } from "./Reach.ts";
@@ -99,6 +100,9 @@ import {
   type ReachResponse,
   type ResultsResult,
   type ThreadSendResult,
+  MEMORY_SYNC_MAX_BYTES,
+  MemorySyncInput,
+  type MemorySyncResult,
 } from "./reachProtocol.ts";
 
 /** How the route authenticated the call: the subject of the presented token. */
@@ -130,6 +134,7 @@ export const make = Effect.gen(function* () {
   const reach = yield* Reach;
   const settings = yield* ServerSettingsService;
   const remoteStore = Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore));
+  const memoryLedger = Option.getOrUndefined(yield* Effect.serviceOption(MemoryLedger));
   const placedPeers = yield* makePlacedAgentPeerHost;
   const scheduleCore = yield* makeScheduleCore;
 
@@ -429,8 +434,28 @@ export const make = Effect.gen(function* () {
     label: request.caller.label,
   });
 
+  /** A linked machine's Memory Ledger in, this one's back out. */
+  const memorySync = (request: ReachRequest) =>
+    Effect.gen(function* () {
+      if (memoryLedger === undefined) return yield* opFailed("This machine has no Memory Ledger.");
+      const input = yield* decode(MemorySyncInput)(request.input);
+      const bundle = Buffer.from(input.bundle, "base64");
+      if (bundle.byteLength === 0 || bundle.byteLength > MEMORY_SYNC_MAX_BYTES) {
+        return yield* opFailed("Memory Ledger bundle is empty or too large.");
+      }
+      const merged = yield* memoryLedger
+        .mergeBundle(bundle, request.caller.label)
+        .pipe(Effect.mapError((error) => opFailed(`Memory Ledger merge failed: ${error.detail}`)));
+      const own = yield* memoryLedger.createBundle.pipe(
+        Effect.mapError((error) => opFailed(`Memory Ledger bundle failed: ${error.detail}`)),
+      );
+      return { bundle: own.toString("base64"), commit: merged.commit } satisfies MemorySyncResult;
+    });
+
   const run = (request: ReachRequest): Effect.Effect<unknown, Error> => {
     switch (request.op) {
+      case "memory.sync":
+        return memorySync(request);
       case "project.moveStep":
         return decode(ProjectMoveStep)(request.input).pipe(
           Effect.flatMap((input) => move.step(request.caller.environmentId, input)),

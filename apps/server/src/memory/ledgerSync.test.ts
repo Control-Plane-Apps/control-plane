@@ -1,0 +1,137 @@
+// @effect-diagnostics nodeBuiltinImport:off
+// @effect-diagnostics globalDate:off
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
+
+import { listArchive, listCurrent, readIndex, recall } from "./ledgerReader.ts";
+import { LedgerWriter } from "./ledgerWriter.ts";
+
+const gitStatus = (root: string) =>
+  NodeChildProcess.execFileSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" });
+
+const base = {
+  type: "preference" as const,
+  recordedBy: "sync test (claude-opus-5-5)",
+  status: "current" as const,
+};
+
+let dirs: string[] = [];
+let mac: LedgerWriter;
+let pc: LedgerWriter;
+
+const exchange = async (from: LedgerWriter, to: LedgerWriter, label: string) =>
+  to.mergeBundle(await from.createBundle(), label);
+
+/** One round, as the hub drives it: send ours, merge theirs back. */
+const syncRound = async () => {
+  await exchange(mac, pc, "MacBook");
+  await exchange(pc, mac, "NickPC");
+};
+
+const ids = async (root: string) => (await listCurrent(root)).map((m) => m.id).toSorted();
+
+beforeEach(async () => {
+  const a = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "ledger-mac-"));
+  const b = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "ledger-pc-"));
+  dirs = [a, b];
+  mac = new LedgerWriter({ root: a, machine: "mac", now: () => new Date("2026-12-10T12:00:00Z") });
+  pc = new LedgerWriter({ root: b, machine: "pc", now: () => new Date("2026-12-10T13:00:00Z") });
+  await mac.open();
+  await pc.open();
+});
+
+afterEach(async () => {
+  await mac.close();
+  await pc.close();
+  for (const dir of dirs) await NodeFSP.rm(dir, { recursive: true, force: true });
+});
+
+describe("ledger sync", () => {
+  it("merges two independent ledgers and converges", async () => {
+    await mac.record({
+      ...base,
+      scope: "global",
+      title: "No em dashes",
+      body: "Never use em dashes.",
+    });
+    await pc.record({
+      ...base,
+      scope: "projects/hometrace",
+      title: "Say I, not we",
+      body: "Write as I in Nick's emails.",
+    });
+    await syncRound();
+    expect(await ids(mac.rootDir)).toEqual(await ids(pc.rootDir));
+    expect(await ids(mac.rootDir)).toHaveLength(2);
+    expect(await readIndex(pc.rootDir, "global")).toContain("No em dashes");
+    expect(await readIndex(mac.rootDir, "projects/hometrace")).toContain("Say I, not we");
+    expect(gitStatus(mac.rootDir)).toBe("");
+    expect(gitStatus(pc.rootDir)).toBe("");
+  });
+
+  it("a supersede on one machine reaches the other: the old rule leaves recall there", async () => {
+    const old = await mac.record({
+      ...base,
+      scope: "global",
+      title: "Use Helium for logins",
+      body: "Helium holds the logins.",
+    });
+    await syncRound();
+    const next = await pc.supersede({
+      ...base,
+      type: "correction",
+      scope: "global",
+      title: "Use the built-in browser for logins",
+      body: "Inside Control Plane use the built-in browser.",
+      supersedes: [old.memory.id],
+    });
+    await syncRound();
+    for (const root of [mac.rootDir, pc.rootDir]) {
+      expect((await recall(root, { query: "logins" })).map((hit) => hit.id)).toEqual([
+        next.memory.id,
+      ]);
+      expect(await readIndex(root, "global")).not.toContain("Helium");
+      expect((await listArchive(root)).map((m) => m.id)).toEqual([old.memory.id]);
+    }
+  });
+
+  it("the same memory superseded on both machines stays archived, both replacements live", async () => {
+    const old = await mac.record({
+      ...base,
+      scope: "global",
+      title: "Sign off as Nick",
+      body: "x",
+    });
+    await syncRound();
+    const a = await mac.supersede({
+      ...base,
+      scope: "global",
+      title: "Sign off as N",
+      body: "a",
+      supersedes: [old.memory.id],
+    });
+    const b = await pc.supersede({
+      ...base,
+      scope: "global",
+      title: "Sign off as Nick R",
+      body: "b",
+      supersedes: [old.memory.id],
+    });
+    await syncRound();
+    await exchange(mac, pc, "MacBook");
+    expect(await ids(mac.rootDir)).toEqual([a.memory.id, b.memory.id].toSorted());
+    expect(await ids(pc.rootDir)).toEqual(await ids(mac.rootDir));
+    expect(gitStatus(mac.rootDir)).toBe("");
+  });
+
+  it("does nothing when the other side has nothing new", async () => {
+    await mac.record({ ...base, scope: "global", title: "Rule", body: "x" });
+    await syncRound();
+    const again = await exchange(pc, mac, "NickPC");
+    expect(again.commit).toBeNull();
+  });
+});

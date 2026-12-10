@@ -68,6 +68,7 @@ import { ProviderInstanceRegistryHydrationLive } from "./provider/Layers/Provide
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as MemoryLedger from "./memory/MemoryLedger.ts";
+import { MemoryLedgerSyncLive } from "./memory/MemoryLedgerSync.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as DeviceService from "./device/DeviceService.ts";
@@ -286,6 +287,7 @@ const BaseReactorLayerLive = Layer.empty.pipe(
       ProjectCoordinatorMoveLive,
       AssistantNeedsYouLive,
       AgentMachineLinkRenewalLive,
+      MemoryLedgerSyncLive.pipe(Layer.provide(MemoryLedger.layer)),
     ).pipe(
       Layer.provideMerge(ReachLive),
       Layer.provideMerge(AgentMachinesLive.pipe(Layer.provide(ServerSecretStore.layer))),

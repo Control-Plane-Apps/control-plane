@@ -9,6 +9,7 @@ import * as NodeUtil from "node:util";
 import { findById, listArchive, listCurrent, listInbox } from "./ledgerReader.ts";
 import { renderIndex } from "./ledgerIndex.ts";
 import {
+  ARCHIVE_DIR,
   archivePathOf,
   INBOX_DIR,
   INDEX_FILE,
@@ -433,6 +434,84 @@ export class LedgerWriter {
     });
   }
 
+  /** This ledger's history as a git bundle, for a linked machine to merge. */
+  createBundle(): Promise<Buffer> {
+    return this.exclusive(async () => {
+      const bundlePath = NodePath.join(this.root, ".git", `sync-out-${process.pid}.bundle`);
+      try {
+        await this.git(["bundle", "create", "-q", bundlePath, "main"]);
+        return await NodeFSP.readFile(bundlePath);
+      } finally {
+        await NodeFSP.rm(bundlePath, { force: true });
+      }
+    });
+  }
+
+  /**
+   * Merges a linked machine's bundle into this ledger as one commit. This
+   * machine's writer makes the commit, so each folder keeps a single writer.
+   * Memory files have unique ids, so real conflicts are rare: indexes are
+   * rebuilt, superseded wins over live (a memory archived on either machine
+   * stays archived), and otherwise this machine's copy wins. Returns null
+   * when there was nothing new.
+   */
+  mergeBundle(
+    bundle: Uint8Array,
+    peerLabel: string,
+  ): Promise<{ commit: string | null; resolved: ReadonlyArray<string> }> {
+    return this.exclusive(async () => {
+      const bundlePath = NodePath.join(this.root, ".git", `sync-in-${process.pid}.bundle`);
+      const ref = "refs/sync/incoming";
+      await NodeFSP.writeFile(bundlePath, bundle);
+      try {
+        await this.git(["fetch", "-q", bundlePath, `+refs/heads/main:${ref}`]);
+        const contained = await this.git(["merge-base", "--is-ancestor", ref, "HEAD"]).then(
+          () => true,
+          () => false,
+        );
+        if (contained) return { commit: null, resolved: [] };
+        const resolved: string[] = [];
+        try {
+          await this.git([
+            "merge",
+            "-q",
+            "--no-ff",
+            "--no-commit",
+            "--allow-unrelated-histories",
+            ref,
+          ]);
+        } catch {
+          const conflicted = (await this.git(["diff", "--name-only", "--diff-filter=U"]))
+            .split("\n")
+            .filter(Boolean);
+          if (conflicted.length === 0) throw new Error("git merge failed without conflicts");
+          for (const path of conflicted) {
+            await this.resolveConflict(path);
+            resolved.push(path);
+          }
+        }
+        await this.enforceArchiveWins();
+        const current = await listCurrent(this.root);
+        await this.regenerateIndexes(
+          new Set<string>(["global", ...current.map((m) => indexScopeOf(m.scope))]),
+        );
+        const label = peerLabel.replace(/[\r\n]/g, " ").slice(0, 80);
+        const commit = await this.commit(`memory: sync from ${label}`, [
+          `Machine: ${this.machine}`,
+          ...(resolved.length > 0 ? [`Resolved: ${resolved.join(", ")}`] : []),
+        ]);
+        return { commit, resolved };
+      } catch (cause) {
+        await this.git(["merge", "--abort"]).catch(() => undefined);
+        await this.rollback();
+        throw cause;
+      } finally {
+        await NodeFSP.rm(bundlePath, { force: true });
+        await this.git(["update-ref", "-d", ref]).catch(() => undefined);
+      }
+    });
+  }
+
   /** Runs a git command in the ledger, for sync. Holds the writer queue. */
   withExclusiveGit<T>(fn: (git: (args: string[]) => Promise<string>) => Promise<T>): Promise<T> {
     return this.exclusive(() => fn((args) => this.git(args)));
@@ -496,6 +575,34 @@ export class LedgerWriter {
         NodePath.posix.join(indexDirOf(indexScope), INDEX_FILE),
         renderIndex(indexScope, own, this.indexBudgetBytes),
       );
+    }
+  }
+
+  private async resolveConflict(path: string) {
+    const exists = async (stage: "--ours" | "--theirs") =>
+      this.git(["checkout", stage, "--", path]).then(
+        () => true,
+        () => false,
+      );
+    const id = NodePath.posix.basename(path, ".md");
+    const archivedHere = path.startsWith(`${ARCHIVE_DIR}/`)
+      ? false
+      : (await listArchive(this.root)).some((memory) => memory.id === id);
+    if (archivedHere || !((await exists("--ours")) || (await exists("--theirs")))) {
+      await this.git(["rm", "-q", "--force", "--", path]).catch(() => undefined);
+      return;
+    }
+    await this.git(["add", "--", path]);
+  }
+
+  /** A memory archived on either machine leaves the live folders. */
+  private async enforceArchiveWins() {
+    const archived = new Set((await listArchive(this.root)).map((memory) => memory.id));
+    for (const memory of await listCurrent(this.root)) {
+      if (archived.has(memory.id)) await this.removeFile(memory.path);
+    }
+    for (const memory of await listInbox(this.root)) {
+      if (archived.has(memory.id)) await this.removeFile(memory.path);
     }
   }
 

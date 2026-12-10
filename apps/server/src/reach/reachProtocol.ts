@@ -67,8 +67,12 @@ export const ReachOp = Schema.Literals([
   "assistant.legacy.page",
   "assistant.legacy.attachment",
   "assistant.legacy.remove",
+  "memory.sync",
 ]);
 export type ReachOp = typeof ReachOp.Type;
+
+/** Largest Memory Ledger bundle exchanged in one sync, before base64. */
+export const MEMORY_SYNC_MAX_BYTES = 24 * 1024 * 1024;
 
 /** Largest body the route reads at all. */
 export const REACH_MAX_BODY_BYTES = 64 * 1024 * 1024;
@@ -82,6 +86,8 @@ const BODY_LIMITS: Partial<Record<string, number>> = {
   // A page of the Assistant's conversation, and one attachment chunk (base64).
   "assistant.history": 16 * 1024 * 1024,
   "assistant.attachment": 12 * 1024 * 1024,
+  // The caller's Memory Ledger as a git bundle (base64).
+  "memory.sync": Math.ceil((MEMORY_SYNC_MAX_BYTES * 4) / 3) + 64 * 1024,
 };
 
 /** The largest body accepted for one op. */
@@ -105,6 +111,19 @@ export const ReachResponse = Schema.Union([
 export type ReachResponse = typeof ReachResponse.Type;
 
 // ── Op inputs and results ─────────────────────────────────────────
+
+/**
+ * Memory Ledger sync: the caller sends its ledger as a git bundle, the callee
+ * merges it with its own writer and answers with its own bundle, which the
+ * caller merges with its writer. Each machine's folder keeps one writer.
+ */
+export const MemorySyncInput = Schema.Struct({ bundle: Schema.String });
+export const MemorySyncResult = Schema.Struct({
+  bundle: Schema.String,
+  /** The merge commit made here, or null when the caller sent nothing new. */
+  commit: Schema.NullOr(Schema.String),
+});
+export type MemorySyncResult = typeof MemorySyncResult.Type;
 
 export const DescribeResult = Schema.Struct({
   environmentId: Schema.String,
