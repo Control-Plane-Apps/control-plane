@@ -100,6 +100,8 @@ import { RpcSerialization, RpcServer } from "effect/unstable/rpc";
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as ServerConfig from "./config.ts";
 import { manageGlobalInstructions } from "./provider/globalInstructions.ts";
+import * as MemoryLedger from "./memory/MemoryLedger.ts";
+import { manageMemoryInbox } from "./memory/memoryInbox.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import {
@@ -694,6 +696,7 @@ const makeWsRpcLayer = (
       const assistantHome = yield* AssistantHome;
       const coordinatorMove = yield* ProjectCoordinatorMove;
       const assistantNeedsYou = yield* AssistantNeedsYou;
+      const memoryLedger = yield* MemoryLedger.MemoryLedger;
       const hostResources = yield* HostResources.HostResources;
       const processResourceMonitor = yield* ProcessResourceMonitor.ProcessResourceMonitor;
       const resourceTelemetry = yield* ResourceTelemetry.ResourceTelemetry;
@@ -2874,6 +2877,10 @@ const makeWsRpcLayer = (
           ),
         [WS_METHODS.serverAssistantHome]: (input) =>
           observeRpcEffect(WS_METHODS.serverAssistantHome, assistantHome.manage(input), {
+            "rpc.aggregate": "server",
+          }),
+        [WS_METHODS.serverMemoryInbox]: (input) =>
+          observeRpcEffect(WS_METHODS.serverMemoryInbox, manageMemoryInbox(memoryLedger, input), {
             "rpc.aggregate": "server",
           }),
         [WS_METHODS.serverGlobalInstructions]: (input) =>

@@ -1176,6 +1176,13 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:agent-machine-pairing",
       tag: WS_METHODS.serverAgentMachinePairing,
     }),
+    // Lists the Memory Ledger inbox, or keeps or drops one proposal.
+    memoryInbox: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:memory-inbox",
+      tag: WS_METHODS.serverMemoryInbox,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
     // Reads or replaces the environment's GLOBAL_AGENTS.md.
     globalInstructions: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:global-instructions",
