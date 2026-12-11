@@ -10,10 +10,11 @@ Nick's decisions, preferences, corrections, facts and designs: one Markdown file
 
 ## Hooks for week 4
 
-- Morning brief Keep or Drop: `pendingProposals(root)`, then `MemoryLedger.keepProposal` / `dropProposal`. Neither is an MCP tool: only Nick decides.
+- Keep or Drop: Nick uses Settings > Memory inbox (`server.memoryInbox` RPC, `memoryInbox.ts`); the Assistant overview and the brief show "N memories waiting" (`memoryInbox` in `cp_assistant_overview`). Agents use `memory_inbox`, `memory_accept` and `memory_drop`: accept needs Nick's exact words; drop needs them too, except the thread that proposed a memory may drop it as an exact duplicate of a current one (`duplicate_of`, checked inside the writer lock).
+- Keep leaves the id, source and recorded_by and adds `decided_by`, `decided_on` and `decision_quote`. Drop moves the file to `dropped/<scope>/<id>.md` with `status: dropped`, `drop_reason` and `duplicate_of`, in one commit. Nothing is deleted.
 - Nightly proposals: call `LedgerWriter.record` with `status: "proposed"` (or `memory_record` with `origin: "agent"`).
 - Weekly memory doctor: `listCurrent` with `issues` for unparseable files, `renderIndex` overflow for an index over budget, `listArchive` for history, `reindex()` after hand edits.
 
 ## Sync across machines
 
-Each machine keeps its own ledger and its own single writer. `MemoryLedgerSync.ts` runs on every server: every 10 minutes it does a round with each machine this one has linked, over the existing reach link (`memory.sync` op). It sends its git bundle, the other machine merges it with its own writer and answers with its bundle, and this machine merges that. With the MacBook linked to the mini and NickPC, one round brings all three to the same memories. Merge rules (`LedgerWriter.mergeBundle`): indexes are rebuilt, a memory archived on either machine stays archived, otherwise this machine's copy wins a conflict.
+Each machine keeps its own ledger and its own single writer. `MemoryLedgerSync.ts` runs on every server: every 10 minutes it does a round with each machine this one has linked, over the existing reach link (`memory.sync` op). It sends its git bundle, the other machine merges it with its own writer and answers with its bundle, and this machine merges that. With the MacBook linked to the mini and NickPC, one round brings all three to the same memories. Merge rules (`LedgerWriter.mergeBundle`, no rename detection): indexes are rebuilt, a memory archived on either machine stays archived, a proposal kept or dropped on either machine leaves every inbox (keep beats drop if they disagree), otherwise this machine's copy wins a conflict.
