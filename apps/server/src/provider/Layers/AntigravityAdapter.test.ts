@@ -608,8 +608,10 @@ it.layer(layer)("AntigravityAdapter", (it) => {
     }),
   );
 
-  it.effect("waits for native cancellation before a steer changes the model", () =>
+  it.effect("queues a mid-turn message until the running turn ends, never cancelling it", () =>
     Effect.gen(function* () {
+      // holdCancel models the real failure: a session/cancel the agent never
+      // finishes. A mid-turn message must not reach it at all.
       const h = yield* makeHarness({ holdCancel: true });
       yield* h.adapter.startSession({
         threadId,
@@ -628,38 +630,43 @@ it.layer(layer)("AntigravityAdapter", (it) => {
       const second = yield* h.adapter
         .sendTurn({
           threadId,
-          input: "Steer the turn",
+          input: "Okay you are signed in",
           modelSelection: { instanceId, model: nativeAlternative },
         })
         .pipe(Effect.forkChild);
-      expect(yield* h.nextCancellation).toBe(1);
-      expect(h.calls.slice(marker)).toEqual(["cancel:1"]);
+      for (let i = 0; i < 50; i += 1) yield* Effect.yieldNow;
+      expect(h.calls.slice(marker)).toEqual([]);
+      expect(h.hasActivePrompt()).toBe(true);
+      expect(second.pollUnsafe()).toBeUndefined();
       yield* h.emitNative({
         _tag: "ContentDelta",
-        text: "The first prompt stopped.",
+        text: "The first prompt keeps its work.",
         rawPayload: {},
       });
-      yield* Deferred.succeed(h.cancelRelease, undefined);
-      const replacement = yield* h.nextPrompt;
-      expect(replacement.content).toEqual([
-        { type: "text", text: "Steer the turn" },
+      yield* Deferred.succeed(initialPrompt.result, { stopReason: "end_turn" });
+      const firstResult = yield* Fiber.join(first);
+      const firstEnded = yield* h.waitForEvent((event) => event.type === "turn.completed");
+      expect(firstEnded.turnId).toBe(firstResult.turnId);
+      expect(firstEnded.payload).toMatchObject({ state: "completed", stopReason: "end_turn" });
+      const queued = yield* h.nextPrompt;
+      expect(queued.content).toEqual([
+        { type: "text", text: "Okay you are signed in" },
         {
           type: "text",
           text: expect.stringContaining(`Antigravity harness, as ${nativeAlternative}`),
         },
       ]);
       expect(h.calls.slice(marker)).toEqual([
-        "cancel:1",
-        "drained:1",
         `model:${nativeAlternative}`,
         "mode:default",
         "prompt:2",
       ]);
-      yield* Deferred.succeed(replacement.result, { stopReason: "end_turn" });
-      const [oldResult, newResult] = yield* Effect.all([Fiber.join(first), Fiber.join(second)]);
-      expect(oldResult.turnId).toBe(newResult.turnId);
-      yield* h.waitForEvent((event) => event.type === "turn.completed");
-      expect(h.seen.filter((event) => event.type === "turn.completed")).toHaveLength(1);
+      yield* Deferred.succeed(queued.result, { stopReason: "end_turn" });
+      const secondResult = yield* Fiber.join(second);
+      expect(secondResult.turnId).not.toBe(firstResult.turnId);
+      expect(h.calls.some((call) => call.startsWith("cancel:"))).toBe(false);
+      const completions = h.seen.filter((event) => event.type === "turn.completed");
+      expect(completions.map((event) => event.payload.state)).toEqual(["completed", "completed"]);
       expect((yield* h.adapter.listSessions())[0]).toMatchObject({
         status: "ready",
         activeTurnId: undefined,
@@ -668,7 +675,7 @@ it.layer(layer)("AntigravityAdapter", (it) => {
     }),
   );
 
-  it.effect("rejects an unavailable steer model without cancelling current work", () =>
+  it.effect("Stop still cancels the running turn and then starts the queued message", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness();
       yield* h.adapter.startSession({
@@ -677,25 +684,56 @@ it.layer(layer)("AntigravityAdapter", (it) => {
         runtimeMode: "approval-required",
       });
       const first = yield* h.adapter
-        .sendTurn({ threadId, input: "Keep working" })
+        .sendTurn({ threadId, input: "Long work" })
         .pipe(Effect.forkChild);
-      const prompt = yield* h.nextPrompt;
-      const invalid = yield* h.adapter
-        .sendTurn({
-          threadId,
-          input: "Change model",
-          modelSelection: { instanceId, model: "not-in-this-account" },
-        })
-        .pipe(Effect.exit);
-      expect(Exit.isFailure(invalid)).toBe(true);
+      yield* h.nextPrompt;
+      const second = yield* h.adapter
+        .sendTurn({ threadId, input: "Queued note" })
+        .pipe(Effect.forkChild);
+      for (let i = 0; i < 20; i += 1) yield* Effect.yieldNow;
       expect(h.calls.some((call) => call.startsWith("cancel:"))).toBe(false);
-      expect(h.hasActivePrompt()).toBe(true);
-      yield* Deferred.succeed(prompt.result, { stopReason: "end_turn" });
+      yield* h.adapter.interruptTurn(threadId);
       yield* Fiber.join(first);
+      const stopped = yield* h.waitForEvent((event) => event.type === "turn.completed");
+      expect(stopped.payload.state).toBe("cancelled");
+      const queued = yield* h.nextPrompt;
+      expect(queued.content[0]).toEqual({ type: "text", text: "Queued note" });
+      yield* Deferred.succeed(queued.result, { stopReason: "end_turn" });
+      yield* Fiber.join(second);
     }),
   );
 
-  it.effect("settles a failed steer configuration and allows a later turn", () =>
+  it.effect(
+    "rejects an unavailable model on a queued message without cancelling current work",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        yield* h.adapter.startSession({
+          threadId,
+          cwd: process.cwd(),
+          runtimeMode: "approval-required",
+        });
+        const first = yield* h.adapter
+          .sendTurn({ threadId, input: "Keep working" })
+          .pipe(Effect.forkChild);
+        const prompt = yield* h.nextPrompt;
+        const invalid = yield* h.adapter
+          .sendTurn({
+            threadId,
+            input: "Change model",
+            modelSelection: { instanceId, model: "not-in-this-account" },
+          })
+          .pipe(Effect.exit, Effect.forkChild);
+        for (let i = 0; i < 20; i += 1) yield* Effect.yieldNow;
+        expect(h.calls.some((call) => call.startsWith("cancel:"))).toBe(false);
+        expect(h.hasActivePrompt()).toBe(true);
+        yield* Deferred.succeed(prompt.result, { stopReason: "end_turn" });
+        yield* Fiber.join(first);
+        expect(Exit.isFailure(yield* Fiber.join(invalid))).toBe(true);
+      }),
+  );
+
+  it.effect("settles a failed queued configuration and allows a later turn", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness();
       yield* h.adapter.startSession({
@@ -704,7 +742,7 @@ it.layer(layer)("AntigravityAdapter", (it) => {
         runtimeMode: "approval-required",
       });
       const first = yield* h.adapter.sendTurn({ threadId, input: "First" }).pipe(Effect.forkChild);
-      yield* h.nextPrompt;
+      const firstPrompt = yield* h.nextPrompt;
       h.controls.failModel = true;
       const failed = yield* h.adapter
         .sendTurn({
@@ -712,11 +750,13 @@ it.layer(layer)("AntigravityAdapter", (it) => {
           input: "Replacement",
           modelSelection: { instanceId, model: nativeAlternative },
         })
-        .pipe(Effect.exit);
-      expect(Exit.isFailure(failed)).toBe(true);
+        .pipe(Effect.exit, Effect.forkChild);
+      yield* Deferred.succeed(firstPrompt.result, { stopReason: "end_turn" });
       yield* Fiber.join(first);
-      const ended = yield* h.waitForEvent((event) => event.type === "turn.completed");
-      expect(ended.payload.state).toBe("failed");
+      expect(Exit.isFailure(yield* Fiber.join(failed))).toBe(true);
+      const completions = h.seen.filter((event) => event.type === "turn.completed");
+      expect(completions.map((event) => event.payload.state)).toEqual(["completed", "failed"]);
+      const ended = completions[1]!;
       expect((yield* h.adapter.listSessions())[0]).toMatchObject({
         status: "error",
         activeTurnId: undefined,
@@ -1106,9 +1146,11 @@ it.layer(layer)("AntigravityAdapter", (it) => {
         } else if (stop === "cancel") {
           yield* h.adapter.interruptTurn(threadId);
         } else if (stop === "steer") {
+          // A mid-turn message queues: the running turn ends normally first.
           const steering = yield* h.adapter
             .sendTurn({ threadId, input: "Change direction" })
             .pipe(Effect.forkChild);
+          yield* Deferred.succeed(prompt.result, { stopReason: "end_turn" });
           const replacement = yield* h.nextPrompt;
           yield* Deferred.succeed(replacement.result, { stopReason: "end_turn" });
           yield* Fiber.join(steering);
@@ -1120,12 +1162,7 @@ it.layer(layer)("AntigravityAdapter", (it) => {
           taskId: "trajectory:4",
           title: "Antigravity subagent batch",
           taskType: "subagent_batch",
-          status:
-            stop === "disconnect"
-              ? "failed"
-              : stop === "cancel" || stop === "steer"
-                ? "cancelled"
-                : "idle",
+          status: stop === "disconnect" ? "failed" : stop === "cancel" ? "cancelled" : "idle",
         });
         if (stop === "disconnect")
           yield* h.waitForEvent((event) => event.type === "session.exited");

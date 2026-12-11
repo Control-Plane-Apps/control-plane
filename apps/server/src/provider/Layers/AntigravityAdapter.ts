@@ -301,7 +301,12 @@ const writeClientTextFile = Effect.fn("AntigravityAdapter.writeClientTextFile")(
   return {};
 });
 
-/** Keeps one official ACP process per thread and drains a cancelled prompt before steering. */
+/**
+ * Keeps one official ACP process per thread. A message that arrives while a
+ * turn runs waits for that turn to end: Antigravity has no safe mid-turn
+ * steer, and its `session/cancel` can stall long enough to retire the process
+ * and lose the running turn.
+ */
 export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(function* (
   settings: AntigravitySettings,
   options: AntigravityAdapterOptions,
@@ -314,6 +319,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
   const makeNativeLoggers = yield* makeAcpNativeLoggerFactory();
   const sessions = new Map<ThreadId, SessionContext>();
   const locks = yield* SynchronizedRef.make(new Map<ThreadId, Semaphore.Semaphore>());
+  const turnQueues = yield* SynchronizedRef.make(new Map<ThreadId, Semaphore.Semaphore>());
   const events = yield* PubSub.unbounded<ProviderRuntimeEvent>();
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   const randomId = crypto.randomUUIDv4.pipe(
@@ -341,6 +347,16 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
         Effect.map((lock) => [lock, new Map(current).set(threadId, lock)] as const),
       );
     }).pipe(Effect.flatMap((lock) => lock.withPermit(task)));
+
+  /** One turn per thread at a time; later sends wait in arrival order. */
+  const withTurnQueue = <A, E, R>(threadId: ThreadId, task: Effect.Effect<A, E, R>) =>
+    SynchronizedRef.modifyEffect(turnQueues, (current) => {
+      const existing = current.get(threadId);
+      if (existing) return Effect.succeed([existing, current] as const);
+      return Semaphore.make(1).pipe(
+        Effect.map((queue) => [queue, new Map(current).set(threadId, queue)] as const),
+      );
+    }).pipe(Effect.flatMap((queue) => queue.withPermit(task)));
 
   const requireSession = (threadId: ThreadId) => {
     const context = sessions.get(threadId);
@@ -971,7 +987,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
       }),
     );
 
-  const sendTurn: Adapter["sendTurn"] = Effect.fn("AntigravityAdapter.sendTurn")(function* (input) {
+  const runTurn: Adapter["sendTurn"] = Effect.fn("AntigravityAdapter.runTurn")(function* (input) {
     const context = yield* requireSession(input.threadId);
     if (input.modelSelection && input.modelSelection.instanceId !== options.instanceId) {
       return yield* new ProviderAdapterValidationError({
@@ -1059,10 +1075,9 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             });
           }
           if (context.promptFiber) {
-            yield* cancelRequests(context);
-            yield* context.runtime.cancel;
+            // Guard only: the turn queue keeps a second prompt from starting
+            // while one runs. Never cancel it to make room, let it finish.
             yield* Fiber.await(context.promptFiber);
-            yield* finishSubagents(context, "cancelled");
           }
           yield* applyAntigravityAcpModelSelection({
             runtime: context.runtime,
@@ -1165,6 +1180,11 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
       ),
     );
   });
+
+  // A message during a running turn waits for that turn to settle, then starts
+  // its own. Cancelling to steer lost the turn's work whenever Antigravity was
+  // slow to confirm the cancel (the process was then stopped).
+  const sendTurn: Adapter["sendTurn"] = (input) => withTurnQueue(input.threadId, runTurn(input));
 
   const interruptTurn: Adapter["interruptTurn"] = (threadId) =>
     Effect.gen(function* () {

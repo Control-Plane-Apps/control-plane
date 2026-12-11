@@ -436,6 +436,17 @@ export function makeGrokAdapter(grokSettings: GrokSettings, options?: GrokAdapte
     const withThreadLock = <A, E, R>(threadId: string, effect: Effect.Effect<A, E, R>) =>
       Effect.flatMap(getThreadSemaphore(threadId), (semaphore) => semaphore.withPermit(effect));
 
+    const turnQueuesRef = yield* SynchronizedRef.make(new Map<string, Semaphore.Semaphore>());
+    /** One turn per thread at a time; later sends wait in arrival order. */
+    const withTurnQueue = <A, E, R>(threadId: string, effect: Effect.Effect<A, E, R>) =>
+      SynchronizedRef.modifyEffect(turnQueuesRef, (current) => {
+        const existing = current.get(threadId);
+        if (existing) return Effect.succeed([existing, current] as const);
+        return Semaphore.make(1).pipe(
+          Effect.map((queue) => [queue, new Map(current).set(threadId, queue)] as const),
+        );
+      }).pipe(Effect.flatMap((queue) => queue.withPermit(effect)));
+
     const signalTurnLiveness = (ctx: GrokSessionContext, turnId: TurnId) =>
       Queue.offer(ctx.livenessSignals, { turnId }).pipe(Effect.asVoid);
 
@@ -1544,7 +1555,7 @@ export function makeGrokAdapter(grokSettings: GrokSettings, options?: GrokAdapte
         }).pipe(Effect.scoped),
       );
 
-    const sendTurn: GrokAdapterShape["sendTurn"] = (input) =>
+    const runTurn: GrokAdapterShape["sendTurn"] = (input) =>
       Effect.gen(function* () {
         if (/^\/always-approve(?:\s|$)/i.test(input.input?.trim() ?? "")) {
           return yield* new ProviderAdapterRequestError({
@@ -1558,10 +1569,9 @@ export function makeGrokAdapter(grokSettings: GrokSettings, options?: GrokAdapte
           input.threadId,
           Effect.gen(function* () {
             const ctx = yield* requireSession(input.threadId);
-            // A sendTurn while a prompt is in flight is a steer: reuse the
-            // active turn and cancel the in-flight ACP prompt so Grok takes
-            // the new instruction immediately, matching Claude/Codex, instead
-            // of waiting behind serialized session/prompt.
+            // sendTurn queues behind a running turn, so this is normally a new
+            // turn. The steer branches below stay as a guard for a prompt that
+            // is somehow still in flight.
             const steeringTurnId = ctx.promptsInFlight > 0 ? ctx.activeTurnId : undefined;
             const turnId = steeringTurnId ?? TurnId.make(yield* randomUUIDv4);
             // Count this prompt immediately so a superseded in-flight prompt
@@ -2039,6 +2049,12 @@ export function makeGrokAdapter(grokSettings: GrokSettings, options?: GrokAdapte
           ),
         );
       });
+
+    // A message during a running turn waits for that turn to settle, then
+    // starts its own. Steering used to cancel the running prompt, which
+    // threw away its in-progress work.
+    const sendTurn: GrokAdapterShape["sendTurn"] = (input) =>
+      withTurnQueue(input.threadId, runTurn(input));
 
     const interruptTurn: GrokAdapterShape["interruptTurn"] = (threadId, turnId) =>
       Effect.gen(function* () {
