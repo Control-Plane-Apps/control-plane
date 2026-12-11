@@ -117,6 +117,8 @@ export const AssistantOverviewResult = Schema.Struct({
   workspaces: Schema.optional(Schema.Array(AssistantOverviewWorkspaceThread)),
   /** Linked machines whose Projects are listed, and whether each answered. Absent with none. */
   machines: Schema.optional(Schema.Array(AssistantOverviewMachine)),
+  /** Memory proposals waiting for the user's Keep or Drop in Settings > Memory inbox. Absent with none. */
+  memoryInbox: Schema.optional(Schema.Int),
 });
 export type AssistantOverviewResult = typeof AssistantOverviewResult.Type;
 
@@ -205,7 +207,7 @@ const AssistantPingTool = Tool.make("cp_assistant_ping", {
 
 const AssistantOverviewTool = Tool.make("cp_assistant_overview", {
   description:
-    "Assistant only. What needs the user and what is moving across every Project in reach, on this machine and linked ones: each Project's open Status questions with recommendations, its working and queued workstreams, and recent workspace threads when allowed. `machines` says which linked machines answered; an offline machine's Projects show their last known state with stale: true.",
+    "Assistant only. What needs the user and what is moving across every Project in reach, on this machine and linked ones: each Project's open Status questions with recommendations, its working and queued workstreams, and recent workspace threads when allowed. `machines` says which linked machines answered; an offline machine's Projects show their last known state with stale: true. `memoryInbox` counts memory proposals waiting for the user in Settings > Memory inbox.",
   success: AssistantOverviewResult,
   failure: AssistantToolError,
   dependencies,
