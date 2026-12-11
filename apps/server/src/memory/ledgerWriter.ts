@@ -562,7 +562,7 @@ export class LedgerWriter {
             .filter(Boolean);
           if (conflicted.length === 0) throw new Error("git merge failed without conflicts");
           for (const path of conflicted) {
-            await this.resolveConflict(path);
+            await this.resolveConflict(path, ref);
             resolved.push(path);
           }
         }
@@ -658,21 +658,30 @@ export class LedgerWriter {
     }
   }
 
-  private async resolveConflict(path: string) {
-    const exists = async (stage: "--ours" | "--theirs") =>
-      this.git(["checkout", stage, "--", path]).then(
-        () => true,
-        () => false,
-      );
+  /**
+   * Takes this machine's copy of a conflicted file, else the peer's, from
+   * each side's commit and never from the index. git 2.43's ort finds a
+   * rename/rename even with -Xno-renames and stages one content-merged blob,
+   * conflict markers included, as both "ours" and "theirs" at both paths.
+   */
+  private async resolveConflict(path: string, theirs: string) {
     const id = NodePath.posix.basename(path, ".md");
     const archivedHere = path.startsWith(`${ARCHIVE_DIR}/`)
       ? false
       : (await listArchive(this.root)).some((memory) => memory.id === id);
-    if (archivedHere || !((await exists("--ours")) || (await exists("--theirs")))) {
-      await this.git(["rm", "-q", "--force", "--", path]).catch(() => undefined);
-      return;
+    if (!archivedHere) {
+      for (const side of ["HEAD", theirs]) {
+        const has = await this.git(["cat-file", "-e", `${side}:${path}`]).then(
+          () => true,
+          () => false,
+        );
+        if (has) {
+          await this.git(["checkout", side, "--", path]);
+          return;
+        }
+      }
     }
-    await this.git(["add", "--", path]);
+    await this.git(["rm", "-q", "--force", "--", path]).catch(() => undefined);
   }
 
   /**
