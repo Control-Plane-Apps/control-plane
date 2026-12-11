@@ -347,6 +347,12 @@ export interface LimitPool {
   readonly windows: readonly LimitPoolWindow[];
 }
 
+/**
+ * Drivers whose card leads the limits view, in this order. Antigravity comes
+ * first because one Google plan covers Gemini, Claude and GPT models.
+ */
+export const LEADING_LIMIT_DRIVERS: readonly string[] = ["antigravity"];
+
 const WINDOW_KIND_ORDER: Record<ServerProviderUsageWindow["kind"], number> = {
   session: 0,
   weekly: 1,
@@ -360,7 +366,8 @@ const WINDOW_KIND_ORDER: Record<ServerProviderUsageWindow["kind"], number> = {
  * same window land in the same pool; the kind is part of the key because
  * Codex's `primary` is a position, not a duration (five hours on paid plans,
  * a month on Free/Go), and a monthly allowance must not average into a
- * five-hour pool. Pools order by kind, then first appearance.
+ * five-hour pool. Pools order by kind, then first appearance. Cards follow
+ * LEADING_LIMIT_DRIVERS, then first appearance.
  *
  * Accounts and columns share the session reset order, soonest first. When
  * no account reports a session window, use the first window by kind instead.
@@ -380,11 +387,15 @@ export function collectLimitPools(
     if (list) list.push(account);
     else byPool.set(key, [account]);
   }
-  // Plan cards sit together where the driver's card would have been.
+  // Plan cards sit together where the driver's card would have been. Leading
+  // drivers come first; the rest keep their order of first appearance.
   const driverOrder = [...new Set(accounts.map((account) => account.driver))];
+  const driverRank = (driver: ServerProvider["driver"]) => {
+    const leading = LEADING_LIMIT_DRIVERS.indexOf(String(driver));
+    return leading === -1 ? LEADING_LIMIT_DRIVERS.length + driverOrder.indexOf(driver) : leading;
+  };
   const grouped = [...byPool].sort(
-    ([, left], [, right]) =>
-      driverOrder.indexOf(left[0]!.driver) - driverOrder.indexOf(right[0]!.driver),
+    ([, left], [, right]) => driverRank(left[0]!.driver) - driverRank(right[0]!.driver),
   );
   return grouped.map(([key, members]) => {
     const driver = members[0]!.driver;
