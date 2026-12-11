@@ -4,6 +4,10 @@ import {
   WorktreeSetupCard,
   type WorktreeSetupCardProps,
 } from "./worktree-setup-card";
+import {
+  THREAD_FEED_HEADER_REVEAL_CAP_MS,
+  threadFeedHeaderVisible,
+} from "./thread-feed-header-reveal";
 import * as Haptics from "expo-haptics";
 import { KeyboardAwareLegendList } from "@legendapp/list/keyboard";
 import { useViewabilityAmount, type LegendListRef } from "@legendapp/list/react-native";
@@ -2773,6 +2777,26 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // current overlay height before the scroll integration's next reaction;
   // on Android the declarative contentInset floor covers this same window.
   const listMountKey = `${feedThreadKey}:${presentedFeed.length === 0 ? "empty" : "filled"}`;
+  // The list header (the iPhone Assistant's overview) stays invisible until
+  // this list instance reveals its rows; see thread-feed-header-reveal.ts.
+  const [loadedListKey, setLoadedListKey] = useState<string | null>(null);
+  const [expiredListKey, setExpiredListKey] = useState<string | null>(null);
+  const hasListHeader = props.listHeader != null;
+  useEffect(() => {
+    if (!hasListHeader) return;
+    const timer = setTimeout(
+      () => setExpiredListKey(listMountKey),
+      THREAD_FEED_HEADER_REVEAL_CAP_MS,
+    );
+    return () => clearTimeout(timer);
+  }, [hasListHeader, listMountKey]);
+  const handleListLoad = useCallback(() => setLoadedListKey(listMountKey), [listMountKey]);
+  const listHeaderVisible = threadFeedHeaderVisible({
+    listMountKey,
+    loadedListKey,
+    expiredListKey,
+    feedLength: presentedFeed.length,
+  });
   useLayoutEffect(() => {
     const bottom = props.contentInsetEndAdjustment.value;
     if (bottom > 0) {
@@ -3451,6 +3475,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                   (props.listHeader == null || presentedFeed.length > 0)
                 }
                 initialScrollAtEnd
+                onLoad={handleListLoad}
                 onScroll={handleScroll}
                 onScrollBeginDrag={handleScrollBeginDrag}
                 onScrollEndDrag={handleScrollEndDrag}
@@ -3478,7 +3503,14 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                         </Text>
                       </Pressable>
                     ) : null}
-                    {props.listHeader ?? null}
+                    {props.listHeader == null ? null : (
+                      <View
+                        style={{ opacity: listHeaderVisible ? 1 : 0 }}
+                        pointerEvents={listHeaderVisible ? "auto" : "none"}
+                      >
+                        {props.listHeader}
+                      </View>
+                    )}
                   </>
                 }
                 ListFooterComponent={
