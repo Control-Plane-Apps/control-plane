@@ -53,6 +53,37 @@ const harness = (options?: FakePeerOptions) => {
 };
 
 describe("RemoteAgents.reserve and start", () => {
+  it.effect("ships the home's Project context on the first message only", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      const input = createInput({
+        home: {
+          machineId: "home-env",
+          project: { id: "project-1", title: "Acme", workspaceRoot: "/work/acme" },
+          label: "This Mac",
+        },
+        projectContext: "<placed_agent>shared rules</placed_agent>",
+      });
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const reserved = yield* remote.reserve(input);
+          return yield* remote.start(input, reserved.record);
+        }),
+      );
+      const start = peer.commands.find((command) => command.type === "thread.turn.start");
+      expect(start?.type === "thread.turn.start" && start.message.source).toMatchObject({
+        kind: "agent",
+        placementHome: { machineId: "home-env", projectId: "project-1" },
+        placementContext: "<placed_agent>shared rules</placed_agent>",
+      });
+      // The context rides in the source, never in the visible message text.
+      if (start?.type === "thread.turn.start") {
+        expect(start.message.text).not.toContain("shared rules");
+      }
+    }),
+  );
+
   it.effect("creates the peer thread and sends the first message with no creator or replyTo", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();
