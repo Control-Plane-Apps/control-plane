@@ -128,6 +128,8 @@ describe("startup context for every provider", () => {
           expect(occurrences(text, MARKER[project])).toBe(native ? 0 : 1);
           expect(text).toContain(REPOSITORY_INSTRUCTIONS_RULE);
           expectLedgerRules(text);
+          // Code-mode Codex and Antigravity defer MCP tools: every harness is told to search.
+          expect(text).toContain("If the memory_* tools are not in your tool list, search");
           if (project === "control-plane") {
             expect(text).toContain("[Built-in browser inside Control Plane; Helium outside]");
             expect(text).not.toContain("[Always use the Helium browser");
@@ -233,6 +235,7 @@ describe("agents placed on another machine", () => {
         const text = startupContext(harness);
         expect(occurrences(text, MARKER["control-plane"])).toBe(1);
         expectLedgerRules(text);
+        expect(text).toContain("If the memory_* tools are not in your tool list, search");
       }
       // Resending harnesses get a short pointer on later prompts.
       expect(
