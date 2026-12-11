@@ -43,7 +43,14 @@ export interface MemoryLedgerShape {
     decidedBy: string,
   ) => Effect.Effect<{ commit: string }, MemoryLedgerError>;
   readonly readIndex: (indexScope: string) => Effect.Effect<string, MemoryLedgerError>;
-  /** The writer itself, for sync. Opened on first call. */
+  /** This ledger as a git bundle, for a linked machine. */
+  readonly createBundle: Effect.Effect<Buffer, MemoryLedgerError>;
+  /** Merges a linked machine's bundle as one commit; commit is null when nothing was new. */
+  readonly mergeBundle: (
+    bundle: Uint8Array,
+    peerLabel: string,
+  ) => Effect.Effect<{ commit: string | null; resolved: ReadonlyArray<string> }, MemoryLedgerError>;
+  /** The writer itself. Opened on first call. */
   readonly writer: Effect.Effect<LedgerWriter, MemoryLedgerError>;
 }
 
@@ -61,27 +68,51 @@ const attempt = <A>(what: string, run: () => Promise<A>) =>
       }),
   });
 
+/**
+ * One writer per ledger folder in this process, shared by every layer that
+ * provides the service (MCP routes, reach host, sync loop), and closed when
+ * the last of them is released.
+ */
+const sharedWriters = new Map<string, { opened: Promise<LedgerWriter>; refs: number }>();
+
+const acquireWriter = (root: string) => {
+  let entry = sharedWriters.get(root);
+  if (!entry) {
+    const writer = new LedgerWriter({ root });
+    const opened: Promise<LedgerWriter> = writer.open().then(() => writer);
+    // A failed open is retried by the next caller rather than cached.
+    opened.catch(() => {
+      if (sharedWriters.get(root)?.opened === opened) sharedWriters.delete(root);
+    });
+    entry = { opened, refs: 0 };
+    sharedWriters.set(root, entry);
+  }
+  entry.refs++;
+  return entry;
+};
+
+const releaseWriter = async (
+  root: string,
+  entry: { opened: Promise<LedgerWriter>; refs: number },
+) => {
+  entry.refs--;
+  if (entry.refs > 0 || sharedWriters.get(root) !== entry) return;
+  sharedWriters.delete(root);
+  const writer = await entry.opened.catch(() => null);
+  await writer?.close();
+};
+
 export const makeForRoot = (root: string) =>
   Effect.gen(function* () {
-    let opened: Promise<LedgerWriter> | null = null;
+    let entry: { opened: Promise<LedgerWriter>; refs: number } | null = null;
+    // Opened lazily, so a machine that never uses memory never creates the folder.
     const open = () => {
-      if (!opened) {
-        const writer = new LedgerWriter({ root });
-        opened = writer.open().then(
-          () => writer,
-          (cause) => {
-            opened = null;
-            throw cause;
-          },
-        );
-      }
-      return opened;
+      if (!entry || sharedWriters.get(root) !== entry) entry = acquireWriter(root);
+      return entry.opened;
     };
     yield* Effect.addFinalizer(() =>
       Effect.promise(async () => {
-        if (!opened) return;
-        const writer = await opened.catch(() => null);
-        await writer?.close();
+        if (entry) await releaseWriter(root, entry);
       }),
     );
     const writer = attempt("open ledger", open);
@@ -95,6 +126,9 @@ export const makeForRoot = (root: string) =>
         attempt("drop", async () => (await open()).dropProposal(id, decidedBy)),
       recall: (options) => attempt("recall", () => Reader.recall(root, options)),
       readIndex: (indexScope) => attempt("read index", () => Reader.readIndex(root, indexScope)),
+      createBundle: attempt("bundle", async () => (await open()).createBundle()),
+      mergeBundle: (bundle, peerLabel) =>
+        attempt("merge", async () => (await open()).mergeBundle(bundle, peerLabel)),
     } satisfies MemoryLedgerShape;
   });
 

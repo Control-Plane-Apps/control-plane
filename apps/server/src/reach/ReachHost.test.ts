@@ -11,6 +11,12 @@ import {
   type ExecutionEnvironmentDescriptor,
   type OrchestrationCommand,
 } from "@t3tools/contracts";
+// @effect-diagnostics-next-line nodeBuiltinImport:off
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+// @effect-diagnostics-next-line nodeBuiltinImport:off
+import * as NodePath from "node:path";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -23,6 +29,9 @@ import { makeRecord } from "../agentMachines/testFixtures.ts";
 import { AgentReadResult } from "../mcp/toolkits/agents/tools.ts";
 import { AgentMessageResult, AgentPeer } from "../mcp/toolkits/threads/tools.ts";
 import { ServerConfig } from "../config.ts";
+import * as MemoryLedger from "../memory/MemoryLedger.ts";
+import { listCurrent } from "../memory/ledgerReader.ts";
+import { LedgerWriter } from "../memory/ledgerWriter.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { agentPushId } from "../orchestration/agentProtocol.ts";
 import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEngine.ts";
@@ -43,6 +52,7 @@ import {
   ConfirmResult,
   AskResult,
   DescribeResult,
+  MemorySyncResult,
   OverviewResult,
   ResultsResult,
   ThreadFindResult,
@@ -980,6 +990,59 @@ describe("ReachHost", () => {
       Effect.gen(function* () {
         const result = yield* call("status.list", { projectId: "nope" }, Schema.Unknown);
         expect(result).toEqual({ ok: false, error: "'nope' is not a Project on this machine." });
+      }),
+    ),
+  );
+
+  it.effect("merges a linked machine's Memory Ledger and answers with its own", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(async () => {
+        const make = () => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "reach-ledger-"));
+        const caller = new LedgerWriter({ root: await make(), machine: "mini" });
+        await caller.open();
+        await caller.record({
+          scope: "global",
+          type: "preference",
+          title: "No em dashes",
+          body: "Never use em dashes.",
+          recordedBy: "test",
+          status: "current",
+        });
+        return { caller, calleeRoot: await make() };
+      }),
+      ({ caller, calleeRoot }) =>
+        run(
+          Effect.gen(function* () {
+            const bundle = (yield* Effect.promise(() => caller.createBundle())).toString("base64");
+            const result = yield* call("memory.sync", { bundle }, MemorySyncResult);
+            expect(result.ok).toBe(true);
+            if (!result.ok) return;
+            expect(result.value.commit).not.toBeNull();
+            const titles = (yield* Effect.promise(() => listCurrent(calleeRoot))).map(
+              (m) => m.title,
+            );
+            expect(titles).toEqual(["No em dashes"]);
+            const back = yield* Effect.promise(() =>
+              caller.mergeBundle(Buffer.from(result.value.bundle, "base64"), "MacBook"),
+            );
+            expect(back.resolved).toEqual([]);
+          }).pipe(Effect.provide(MemoryLedger.layerForRoot(calleeRoot))),
+        ),
+      ({ caller, calleeRoot }) =>
+        Effect.promise(async () => {
+          const root = caller.rootDir;
+          await caller.close();
+          await NodeFSP.rm(root, { recursive: true, force: true });
+          await NodeFSP.rm(calleeRoot, { recursive: true, force: true });
+        }),
+    ),
+  );
+
+  it.effect("refuses a Memory Ledger sync when this server has no ledger", () =>
+    run(
+      Effect.gen(function* () {
+        const result = yield* call("memory.sync", { bundle: "AAAA" }, MemorySyncResult);
+        expect(result).toEqual({ ok: false, error: "This machine has no Memory Ledger." });
       }),
     ),
   );
