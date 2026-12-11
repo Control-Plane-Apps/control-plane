@@ -90,6 +90,8 @@ interface AssistantRuntimeThread {
   readonly id: ThreadId;
   readonly title: string;
   readonly pinnedAt?: string | null | undefined;
+  /** The provider's cwd when set; native AGENTS.md discovery starts there, not at the Project folder. */
+  readonly worktreePath?: string | null | undefined;
 }
 
 interface AssistantRuntimeTarget {
@@ -109,6 +111,73 @@ export interface AssistantRuntimeBlock {
    * Always set by the builder; absent reads as false.
    */
   readonly agents?: boolean;
+  /**
+   * The Project folder's shared AGENTS.md. Added per harness by
+   * buildProjectInstructions, except for harnesses that load it on their own.
+   */
+  readonly instructionsFile?: ProjectInstructionsFile | undefined;
+}
+
+/** The Project's shared AGENTS.md and the harnesses that already load it from their cwd. */
+export interface ProjectInstructionsFile {
+  readonly path: string;
+  readonly text: string;
+  /** Harness names (as passed to buildRuntimeInstructions) that read this file natively. */
+  readonly nativeHarnesses: ReadonlyArray<string>;
+}
+
+/** Inline cap for the Project's shared AGENTS.md; the rest stays on disk. */
+export const PROJECT_INSTRUCTIONS_CAP_BYTES = 16_384;
+
+/** Harnesses whose CLI reads AGENTS.md from its cwd on its own (Codex verified by probe, OpenCode by its docs). */
+const NATIVE_AGENTS_MD_HARNESSES: ReadonlyArray<string> = ["Codex", "OpenCode"];
+
+/** Claude Code reads CLAUDE.md, never AGENTS.md, so it loads the file only through an import line. */
+const CLAUDE_IMPORTS_AGENTS_MD = /^\s*@(?:\.\/)?AGENTS\.md\s*$/m;
+
+/** Every role: Control Plane loads the Project folder's AGENTS.md, never a repository's. */
+export const REPOSITORY_INSTRUCTIONS_RULE =
+  "When you work in a repository checkout or worktree, read its AGENTS.md (or CLAUDE.md) before changing code: Control Plane loads only the Project folder's instructions for you.";
+
+/**
+ * Which harnesses already load `<workspaceRoot>/AGENTS.md`: only when the
+ * provider starts in the Project folder (no worktree), Codex and OpenCode by
+ * their own discovery, and Claude Code when the folder's CLAUDE.md imports it.
+ */
+export function nativeInstructionHarnesses(input: {
+  readonly workspaceRoot: string;
+  readonly worktreePath?: string | null | undefined;
+  /** `<workspaceRoot>/CLAUDE.md` contents; "" when missing. */
+  readonly claudeFile: string;
+}): ReadonlyArray<string> {
+  const cwd = input.worktreePath ?? input.workspaceRoot;
+  if (NodePath.resolve(cwd) !== NodePath.resolve(input.workspaceRoot)) return [];
+  return CLAUDE_IMPORTS_AGENTS_MD.test(input.claudeFile)
+    ? [...NATIVE_AGENTS_MD_HARNESSES, "Claude Code"]
+    : NATIVE_AGENTS_MD_HARNESSES;
+}
+
+/**
+ * The AGENTS.md section a harness gets with its Project block: the file inline
+ * (or a pointer to it), left out when the harness loads it itself, then the
+ * repository rule. "" when the Project folder has no AGENTS.md.
+ */
+export function renderInstructionsFile(
+  file: ProjectInstructionsFile | undefined,
+  harness: string,
+  form: "inline" | "pointer",
+): string {
+  if (!file || !file.text.trim()) return "";
+  const rule = REPOSITORY_INSTRUCTIONS_RULE;
+  if (file.nativeHarnesses.includes(harness)) return rule;
+  if (form === "pointer")
+    return `Read the Project's shared instructions at \`${file.path}\` before acting.\n${rule}`;
+  const body = capUtf8(
+    file.text.trimEnd(),
+    PROJECT_INSTRUCTIONS_CAP_BYTES,
+    `\n[truncated: read ${file.path} for the rest]`,
+  );
+  return `<project_instructions file="${escapeAttribute(file.path)}">\n${body}\n</project_instructions>\n${rule}`;
 }
 
 type AssistantRole =
@@ -465,7 +534,12 @@ export const loadAssistantRuntimeBlock = Effect.fnUntraced(function* (
     role.kind === "agent" && role.slug !== null
       ? yield* input.readFile(NodePath.join(project.workspaceRoot, role.slug, ROLE_FILE))
       : "";
-  return buildAssistantRuntimeBlock({
+  const instructionsPath = NodePath.join(project.workspaceRoot, ROLE_FILE);
+  const instructionsText = yield* input.readFile(instructionsPath);
+  const claudeFile = instructionsText.trim()
+    ? yield* input.readFile(NodePath.join(project.workspaceRoot, "CLAUDE.md"))
+    : "";
+  const block = buildAssistantRuntimeBlock({
     ...input,
     memory: "",
     memoryScopes,
@@ -473,6 +547,19 @@ export const loadAssistantRuntimeBlock = Effect.fnUntraced(function* (
     roleFile,
     roleKey,
   });
+  if (!block || !instructionsText.trim()) return block;
+  return {
+    ...block,
+    instructionsFile: {
+      path: instructionsPath,
+      text: instructionsText,
+      nativeHarnesses: nativeInstructionHarnesses({
+        workspaceRoot: project.workspaceRoot,
+        worktreePath: input.thread?.worktreePath,
+        claudeFile,
+      }),
+    },
+  } satisfies AssistantRuntimeBlock;
 });
 
 /**
@@ -510,6 +597,13 @@ export const prepareAssistantRuntime = (input: {
     const project = Option.getOrUndefined(
       yield* input.projection.getProjectShellById(thread.projectId),
     );
+    // An agent another machine placed here: its home sent the Project context
+    // (memory, Ledger index, AGENTS.md), since this machine's Project is a bare
+    // checkout with no coordinator and no Project folder.
+    if (!resolveAssistantRole({ project, thread })) {
+      const placed = yield* placedAgentBlock(input, thread.id);
+      if (placed) return placed;
+    }
     const task = yield* agentBrief(input, project, thread);
     const block = yield* loadAssistantRuntimeBlock({
       project,
@@ -536,6 +630,87 @@ export const prepareAssistantRuntime = (input: {
       else clearAssistantRuntime(input.threadId);
     }),
   );
+
+/** The most Project context a home ships with a placed agent. */
+export const PLACED_AGENT_CONTEXT_CAP_BYTES = 98_304;
+
+/** Pointer form for a placed agent: the full context went out on its first prompt. */
+const PLACED_AGENT_POINTER =
+  "<control_plane_project role=\"placed-agent\">The Project context from your home machine was in your first prompt. Use memory_recall for the user's rules, and this machine's checkout for code.</control_plane_project>";
+
+/**
+ * The block for an agent placed here by another machine, from the context its
+ * home put on the first message. Its key stays "none", which is what this
+ * machine's Project (no coordinator) resolves to, so it never restarts the session.
+ */
+const placedAgentBlock = (
+  input: {
+    readonly projection: Partial<Pick<ProjectionSnapshotQueryShape, "getThreadDetailById">>;
+  },
+  threadId: ThreadId,
+) =>
+  Effect.gen(function* () {
+    const read = input.projection.getThreadDetailById;
+    if (!read) return null;
+    const detail = yield* Effect.suspend(() => read(threadId, { activityKinds: [] })).pipe(
+      Effect.map(Option.getOrUndefined),
+      Effect.catchCause(() => Effect.succeed(undefined)),
+    );
+    const source = detail?.messages.find((message) => message.role === "user")?.source;
+    if (source?.kind !== "agent" || !source.placementHome) return null;
+    const context = source.placementContext?.trim();
+    if (!context) return null;
+    return {
+      roleKey: "none",
+      inline: capUtf8(context, PLACED_AGENT_CONTEXT_CAP_BYTES, "\n[truncated]"),
+      pointer: PLACED_AGENT_POINTER,
+      agents: false,
+    } satisfies AssistantRuntimeBlock;
+  });
+
+/**
+ * Home side of a placed agent: the block this agent would get here, as one
+ * text, with the Project's AGENTS.md always inline (the other machine's cwd is
+ * its own checkout, so no harness there loads this folder's file). Paths in it
+ * name this machine's files, which the note says.
+ */
+export const loadPlacedAgentContext = Effect.fnUntraced(function* (input: {
+  readonly project: AssistantRuntimeProject;
+  readonly threadId: ThreadId;
+  readonly title: string;
+  readonly message: string;
+  readonly homeLabel: string;
+  readonly readFile: (absolutePath: string) => Effect.Effect<string>;
+  readonly listFiles?: MemoryIo["listFiles"];
+  readonly extraMemoryDirs?: ReadonlyArray<MemoryScopeDir> | undefined;
+  readonly global?: GlobalInstructionsSource | undefined;
+}) {
+  const thread = { id: input.threadId, title: input.title };
+  const block = withGlobalInstructions(
+    yield* loadAssistantRuntimeBlock({
+      project: input.project,
+      thread,
+      readFile: input.readFile,
+      listFiles: input.listFiles,
+      extraMemoryDirs: input.extraMemoryDirs,
+      task: `${input.title}\n${input.message}`,
+    }),
+    input.global,
+    "agent",
+  );
+  if (!block) return undefined;
+  const note = `<placed_agent home="${escapeAttribute(toSingleLine(input.homeLabel))}">You were started from ${toSingleLine(input.homeLabel)}. The Project context below was read there when you started, so paths in it are on that machine, not this one: use memory_recall for the full text of a listed memory, and this machine's own checkout for code.</placed_agent>`;
+  const instructions = renderInstructionsFile(
+    block.instructionsFile && { ...block.instructionsFile, nativeHarnesses: [] },
+    "",
+    "inline",
+  );
+  return capUtf8(
+    [note, instructions, block.inline].join("\n\n"),
+    PLACED_AGENT_CONTEXT_CAP_BYTES,
+    "\n[truncated]",
+  );
+});
 
 /** How every role reads the memory block. */
 const MEMORY_READING_RULE =

@@ -513,12 +513,18 @@ describe("loadAssistantRuntimeBlock", () => {
       });
       yield* loadAssistantRuntimeBlock({ project, thread: makeThread("coordinator"), readFile });
 
-      // Every role reads MEMORY.md; only the standing agent reads a role file.
+      // Every role reads MEMORY.md and the shared AGENTS.md; only the standing
+      // agent reads a role file. CLAUDE.md is read only when AGENTS.md has text.
+      const memory = NodePath.join(project.workspaceRoot, "MEMORY.md");
+      const shared = NodePath.join(project.workspaceRoot, "AGENTS.md");
       expect(read).toEqual([
-        NodePath.join(project.workspaceRoot, "MEMORY.md"),
-        NodePath.join(project.workspaceRoot, "MEMORY.md"),
+        memory,
+        shared,
+        memory,
         NodePath.join(project.workspaceRoot, "sales", "AGENTS.md"),
-        NodePath.join(project.workspaceRoot, "MEMORY.md"),
+        shared,
+        memory,
+        shared,
       ]);
     }),
   );

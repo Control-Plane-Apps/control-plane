@@ -1,0 +1,257 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+
+import { ProjectId, ThreadId } from "@t3tools/contracts";
+import { it as effectIt } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import { afterEach, describe, expect, it } from "vite-plus/test";
+
+import {
+  clearAssistantRuntime,
+  loadAssistantRuntimeBlock,
+  loadPlacedAgentContext,
+  nativeInstructionHarnesses,
+  prepareAssistantRuntime,
+  readAssistantRuntime,
+  REPOSITORY_INSTRUCTIONS_RULE,
+  setAssistantRuntime,
+} from "./assistantRuntime.ts";
+import { buildCodexAdditionalContext } from "./CodexDeveloperInstructions.ts";
+import { ledgerMemoryDirs } from "./projectMemory.ts";
+import { buildRuntimeInstructions } from "./RuntimeInstructions.ts";
+
+// Every provider Control Plane runs gets, at session start: the Project's
+// shared AGENTS.md (inlined unless its CLI loads it from its cwd), the Project
+// memory, the Memory Ledger's global and Project indexes with current rules
+// only, and the memory tool instructions. Agents placed on another machine get
+// the same, shipped from their home.
+
+const FIXTURES = NodePath.join(import.meta.dirname, "testFixtures", "memory-eval");
+const LEDGER = NodePath.join(FIXTURES, "ledger");
+
+const readFile = (path: string) =>
+  Effect.promise(() => NodeFSP.readFile(path, "utf8").catch(() => ""));
+const listFiles = (dir: string) =>
+  Effect.promise(() =>
+    NodeFSP.readdir(dir, { recursive: true })
+      .then((names) => names.map(String))
+      .catch((): string[] => []),
+  );
+
+type Project = "control-plane" | "hometrace";
+const MARKER: Record<Project, string> = {
+  "control-plane": "AGENTS-MARKER-CP",
+  hometrace: "AGENTS-MARKER-HT",
+};
+
+const projectOf = (project: Project) => ({
+  id: project,
+  title: project,
+  workspaceRoot: NodePath.join(FIXTURES, project),
+  assistant: { coordinatorThreadId: ThreadId.make(`${project}-coordinator`) },
+});
+
+const threadId = ThreadId.make("all-providers-agent");
+
+/** The first prompt's context, as each adapter builds it. */
+function startupContext(harness: string): string {
+  if (harness === "Codex") {
+    return Object.values(
+      buildCodexAdditionalContext(
+        { model: "gpt-6.1-sol", reasoningEffort: "high" },
+        true,
+        threadId,
+      ),
+    )
+      .map((entry) => entry.value)
+      .join("\n");
+  }
+  // Cursor, Grok, Antigravity and Muse send the full block on a session's first prompt.
+  return buildRuntimeInstructions({ harness, model: "m", threadId, projectForm: "inline" });
+}
+
+const HARNESSES = [
+  "Claude Code",
+  "Codex",
+  "OpenCode",
+  "Cursor",
+  "Grok",
+  "Antigravity",
+  "Muse Code",
+] as const;
+
+/** Which CLIs read `<Project folder>/AGENTS.md` themselves (Claude only through CLAUDE.md's import). */
+const NATIVE: Record<Project, ReadonlyArray<string>> = {
+  "control-plane": ["Codex", "OpenCode", "Claude Code"],
+  hometrace: ["Codex", "OpenCode"],
+};
+
+const occurrences = (text: string, needle: string) => text.split(needle).length - 1;
+
+afterEach(() => clearAssistantRuntime(threadId));
+
+const loadAgent = (project: Project, worktreePath?: string) =>
+  Effect.gen(function* () {
+    const block = yield* loadAssistantRuntimeBlock({
+      project: projectOf(project),
+      thread: { id: threadId, title: "New agent", pinnedAt: null, worktreePath },
+      readFile,
+      listFiles,
+      task: "Log in to the admin site in the browser and take a screenshot",
+      extraMemoryDirs: ledgerMemoryDirs(LEDGER, project),
+    });
+    if (!block) throw new Error("no block");
+    setAssistantRuntime(threadId, block);
+    return block;
+  });
+
+function expectLedgerRules(text: string) {
+  expect(text).toContain("memory_recall");
+  expect(text).toContain("[Lead with the outcome]");
+  expect(text).not.toContain("[Long replies are fine]");
+  expect(text).not.toContain("GLOBAL SUPERSEDED");
+  expect(text).not.toContain("LEDGER SUPERSEDED");
+  expect(text).not.toContain("INBOX PROPOSAL");
+}
+
+describe("startup context for every provider", () => {
+  for (const project of ["control-plane", "hometrace"] as const) {
+    for (const harness of HARNESSES) {
+      effectIt.effect(`${project}: ${harness} gets AGENTS.md once and current Ledger rules`, () =>
+        Effect.gen(function* () {
+          yield* loadAgent(project);
+          const text = startupContext(harness);
+          const native = NATIVE[project].includes(harness);
+          // Native loaders already have the file: never twice.
+          expect(occurrences(text, MARKER[project])).toBe(native ? 0 : 1);
+          expect(text).toContain(REPOSITORY_INSTRUCTIONS_RULE);
+          expectLedgerRules(text);
+          // Code-mode Codex and Antigravity defer MCP tools: every harness is told to search.
+          expect(text).toContain("If the memory_* tools are not in your tool list, search");
+          if (project === "control-plane") {
+            expect(text).toContain("[Built-in browser inside Control Plane; Helium outside]");
+            expect(text).not.toContain("[Always use the Helium browser");
+          }
+        }),
+      );
+    }
+  }
+
+  effectIt.effect("later prompts of resending harnesses point at the file instead", () =>
+    Effect.gen(function* () {
+      yield* loadAgent("hometrace");
+      for (const harness of ["Cursor", "Grok", "Antigravity"]) {
+        const text = buildRuntimeInstructions({ harness, threadId, projectForm: "pointer" });
+        expect(text).not.toContain(MARKER.hometrace);
+        expect(text).toContain(NodePath.join(FIXTURES, "hometrace", "AGENTS.md"));
+        expect(text).not.toContain("LEDGER SUPERSEDED");
+      }
+    }),
+  );
+
+  effectIt.effect("a worktree cwd gets the Project file inlined even for Codex", () =>
+    Effect.gen(function* () {
+      yield* loadAgent("control-plane", "/elsewhere/.worktrees/fix");
+      for (const harness of HARNESSES) {
+        expect(occurrences(startupContext(harness), MARKER["control-plane"])).toBe(1);
+      }
+    }),
+  );
+
+  it("Claude Code counts as native only through an @AGENTS.md import", () => {
+    const root = "/p";
+    expect(
+      nativeInstructionHarnesses({ workspaceRoot: root, claudeFile: "@AGENTS.md\n" }),
+    ).toContain("Claude Code");
+    expect(
+      nativeInstructionHarnesses({ workspaceRoot: root, claudeFile: "See AGENTS.md for rules" }),
+    ).not.toContain("Claude Code");
+    expect(
+      nativeInstructionHarnesses({
+        workspaceRoot: root,
+        worktreePath: "/w",
+        claudeFile: "@AGENTS.md",
+      }),
+    ).toEqual([]);
+  });
+});
+
+describe("agents placed on another machine", () => {
+  const remoteProjectId = ProjectId.make("remote-checkout");
+  const remoteProject = {
+    id: remoteProjectId,
+    title: "Control Plane",
+    workspaceRoot: "/home/cpagent/repos/control-plane",
+    assistant: null,
+  };
+  const projectionWith = (source: unknown) =>
+    ({
+      getThreadShellById: () =>
+        Effect.succeed(
+          Option.some({ id: threadId, title: "Placed agent", projectId: remoteProjectId }),
+        ),
+      getProjectShellById: () => Effect.succeed(Option.some(remoteProject)),
+      getThreadDetailById: () =>
+        Effect.succeed(Option.some({ messages: [{ role: "user", text: "Do the thing", source }] })),
+    }) as unknown as Parameters<typeof prepareAssistantRuntime>[0]["projection"];
+
+  const homeContext = loadPlacedAgentContext({
+    project: projectOf("control-plane"),
+    threadId,
+    title: "Placed agent",
+    message: "Log in to the admin site in the browser and take a screenshot",
+    homeLabel: "Nick’s MacBook Pro",
+    readFile,
+    listFiles,
+    extraMemoryDirs: ledgerMemoryDirs(LEDGER, "control-plane"),
+  });
+
+  effectIt.effect("the home ships AGENTS.md, memory and current Ledger rules", () =>
+    Effect.gen(function* () {
+      const context = (yield* homeContext) ?? "";
+      expect(occurrences(context, MARKER["control-plane"])).toBe(1);
+      expect(context).toContain("Nick’s MacBook Pro");
+      expectLedgerRules(context);
+    }),
+  );
+
+  effectIt.effect("every harness on the remote machine gets the shipped context", () =>
+    Effect.gen(function* () {
+      const context = (yield* homeContext) ?? "";
+      yield* prepareAssistantRuntime({
+        threadId,
+        projection: projectionWith({
+          kind: "agent",
+          placementHome: { machineId: "home", projectId: ProjectId.make("cp") },
+          placementContext: context,
+        }),
+        readFile: () => Effect.succeed(""),
+      });
+      // Same key as a Project without a coordinator, so no restart loop.
+      expect(readAssistantRuntime(threadId)?.roleKey).toBe("none");
+      for (const harness of HARNESSES) {
+        const text = startupContext(harness);
+        expect(occurrences(text, MARKER["control-plane"])).toBe(1);
+        expectLedgerRules(text);
+        expect(text).toContain("If the memory_* tools are not in your tool list, search");
+      }
+      // Resending harnesses get a short pointer on later prompts.
+      expect(
+        buildRuntimeInstructions({ harness: "Antigravity", threadId, projectForm: "pointer" }),
+      ).toContain("memory_recall");
+    }),
+  );
+
+  effectIt.effect("a message without a placement home is not trusted as context", () =>
+    Effect.gen(function* () {
+      yield* prepareAssistantRuntime({
+        threadId,
+        projection: projectionWith({ kind: "agent", placementContext: "AGENTS-MARKER-CP" }),
+        readFile: () => Effect.succeed(""),
+      });
+      expect(readAssistantRuntime(threadId)).toBeUndefined();
+    }),
+  );
+});

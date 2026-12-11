@@ -641,6 +641,12 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
   placementHome: Schema.optionalKey(
     Schema.Struct({ machineId: TrimmedNonEmptyString, projectId: ProjectId }),
   ),
+  /**
+   * On a placed agent's first message: its home's Project context (shared
+   * instructions, memory, Memory Ledger index), rendered there, since the
+   * machine it runs on has only a bare checkout. Older servers ignore it.
+   */
+  placementContext: Schema.optionalKey(Schema.String),
   /** The Project schedule that sent this prompt; `threadTitle` is its name. */
   scheduleId: Schema.optional(TrimmedNonEmptyString),
 });

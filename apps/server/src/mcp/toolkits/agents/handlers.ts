@@ -46,6 +46,7 @@ import { ProjectionThreadMessageRepositoryLive } from "../../../persistence/Laye
 import { ProjectionTurnRepositoryLive } from "../../../persistence/Layers/ProjectionTurns.ts";
 import { ProjectionThreadMessageRepository } from "../../../persistence/Services/ProjectionThreadMessages.ts";
 import { ProjectionTurnRepository } from "../../../persistence/Services/ProjectionTurns.ts";
+import { makePlacedAgentContextLoader } from "../../../provider/placedAgentContext.ts";
 import * as ProviderRegistry from "../../../provider/Services/ProviderRegistry.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import {
@@ -128,6 +129,7 @@ const make = Effect.gen(function* () {
   const statusHandlers = yield* makeStatusHandlers;
   const taskHandlers = yield* makeTaskHandlers;
   const remote = yield* RemoteAgents;
+  const placedAgentContext = yield* makePlacedAgentContextLoader;
 
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const randomUuid = crypto.randomUUIDv4.pipe(Effect.orDie);
@@ -564,6 +566,14 @@ const make = Effect.gen(function* () {
               caller.runtimeMode,
             );
             const createdAt = yield* nowIso;
+            // The other machine's Project is a bare checkout: ship this one's context.
+            const projectContext = yield* placedAgentContext({
+              project,
+              threadId,
+              title: input.title,
+              message: input.message,
+              homeLabel,
+            });
             const request = {
               machineId: target.machineId,
               machineLabel: target.machineLabel,
@@ -582,6 +592,7 @@ const make = Effect.gen(function* () {
               threadId,
               title: input.title,
               message: input.message,
+              ...(projectContext ? { projectContext } : {}),
               runtimeMode,
               baseModel: project.defaultModelSelection ?? coordinator.modelSelection,
               requestedModel: input.model,

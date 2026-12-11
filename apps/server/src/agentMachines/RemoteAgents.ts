@@ -103,6 +103,8 @@ export interface CreateRemoteInput {
   readonly threadId: string;
   readonly title: string;
   readonly message: string;
+  /** The home's rendered Project context, sent once with the first message. */
+  readonly projectContext?: string | undefined;
   readonly runtimeMode: RuntimeMode;
   /** The Project's default, else the coordinator's; the peer Project's default wins over it. */
   readonly baseModel: ModelSelection;
@@ -231,6 +233,7 @@ const make = Effect.gen(function* () {
       readonly replyTo: string;
       readonly sender: { readonly id: string; readonly title: string };
       readonly placementHome?: { machineId: string; projectId: ProjectId };
+      readonly placementContext?: string | undefined;
       readonly noResult?: true;
       readonly baselineTurnId: string | null;
       readonly createdAt: string;
@@ -322,6 +325,9 @@ const make = Effect.gen(function* () {
                   }
                 : {}),
               ...(input.placementHome ? { placementHome: input.placementHome } : {}),
+              ...(input.placementHome && input.placementContext
+                ? { placementContext: input.placementContext }
+                : {}),
               threadId: ThreadId.make(input.sender.id),
               threadTitle: input.sender.title,
             },
@@ -563,6 +569,7 @@ const make = Effect.gen(function* () {
               },
             }
           : {}),
+        ...(input.projectContext ? { placementContext: input.projectContext } : {}),
         messageId: input.ids.messageId,
         text: `${preamble}${input.message}`,
         replyTo: input.creator.id,

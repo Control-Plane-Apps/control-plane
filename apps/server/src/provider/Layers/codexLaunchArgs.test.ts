@@ -4,6 +4,8 @@ import { describe, it } from "vite-plus/test";
 
 import {
   codexAppServerArgs,
+  codexDirectMcpToolArgs,
+  codexSupportsOmitToolsFrom,
   codexExecLaunchArgs,
   resolveCodexLaunchArgs,
 } from "./codexLaunchArgs.ts";
@@ -55,5 +57,22 @@ describe("codexExecLaunchArgs", () => {
     NodeAssert.deepStrictEqual(codexExecLaunchArgs("--config --strict-config --enable --disable"), [
       "--strict-config",
     ]);
+  });
+});
+
+describe("codexDirectMcpToolArgs", () => {
+  it("lists a server's tools directly only on Codex versions that accept the key", () => {
+    NodeAssert.equal(codexSupportsOmitToolsFrom("0.173.0"), true);
+    NodeAssert.equal(codexSupportsOmitToolsFrom("0.177.1"), true);
+    NodeAssert.equal(codexSupportsOmitToolsFrom("1.0.0"), true);
+    NodeAssert.equal(codexSupportsOmitToolsFrom("0.172.9"), false);
+    NodeAssert.equal(codexSupportsOmitToolsFrom("0.99.0"), false);
+    NodeAssert.equal(codexSupportsOmitToolsFrom(undefined), false);
+    NodeAssert.equal(codexSupportsOmitToolsFrom("dev"), false);
+    NodeAssert.deepStrictEqual(codexDirectMcpToolArgs("cplane", "0.177.1"), [
+      "-c",
+      'mcp_servers.cplane.omit_tools_from=["code_mode","deferred"]',
+    ]);
+    NodeAssert.deepStrictEqual(codexDirectMcpToolArgs("cplane", null), []);
   });
 });
