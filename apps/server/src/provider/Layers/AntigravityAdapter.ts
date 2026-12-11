@@ -210,6 +210,12 @@ interface SessionContext {
   generation: number;
   stopped: boolean;
   closed: boolean;
+  /**
+   * The full Project block (memory indexes included) went out on this session's
+   * first prompt; later prompts carry the short pointer, since this harness
+   * resends the instructions with every prompt.
+   */
+  projectBlockSent: boolean;
   disconnected: boolean;
 }
 
@@ -879,6 +885,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                 session,
                 activeTurnId: undefined,
                 promptFiber: undefined,
+                projectBlockSent: false,
                 generation: 0,
                 stopped: false,
                 closed: false,
@@ -1089,6 +1096,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                       harness: "Antigravity",
                       model,
                       threadId: input.threadId,
+                      projectForm: context.projectBlockSent ? "pointer" : "inline",
                     }),
                   },
                 ],
@@ -1106,6 +1114,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
               Effect.asVoid,
             ),
           );
+          context.projectBlockSent = true;
           return { turn, fiber };
         }),
       );

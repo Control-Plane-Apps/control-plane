@@ -172,6 +172,12 @@ interface GrokSessionContext {
   livenessUpdatesInFlight: number;
   /** Prompt RPCs that returned before their turn settlement acquired the lock. */
   promptResponsesReady: number;
+  /**
+   * The full Project block (memory indexes included) went out on this session's
+   * first prompt; later prompts carry the short pointer, since this harness
+   * resends the instructions with every prompt.
+   */
+  projectBlockSent: boolean;
   currentModelId: string | undefined;
   currentReasoningEffort: string | undefined;
   stopped: boolean;
@@ -1297,6 +1303,7 @@ export function makeGrokAdapter(grokSettings: GrokSettings, options?: GrokAdapte
             pendingApprovals,
             pendingUserInputs,
             turns: [],
+            projectBlockSent: false,
             lastPlanFingerprint: undefined,
             lastKnownProposedPlanMarkdown: undefined,
             lastKnownProposedPlanTurnId: undefined,
@@ -1674,6 +1681,7 @@ export function makeGrokAdapter(grokSettings: GrokSettings, options?: GrokAdapte
                       model: displayModel,
                       reasoningEffort: normalizeGrokReasoningEffort(requestedTurnReasoningEffort),
                       threadId: input.threadId,
+                      projectForm: ctx.projectBlockSent ? "pointer" : "inline",
                     });
               for (let yieldAttempt = 0; yieldAttempt < 8; yieldAttempt += 1) {
                 yield* Effect.yieldNow;
@@ -1806,6 +1814,7 @@ export function makeGrokAdapter(grokSettings: GrokSettings, options?: GrokAdapte
                 Deferred.await(dispatched),
                 Fiber.await(fiber).pipe(Effect.asVoid),
               );
+              if (prepared.runtimeInstructions) liveCtx.projectBlockSent = true;
               return { _tag: "Started" as const, fiber };
             }),
           );

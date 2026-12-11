@@ -151,6 +151,12 @@ interface CursorSessionContext {
   promptsInFlight: number;
   assistantReply: CursorTransportFailure;
   stopped: boolean;
+  /**
+   * The full Project block (memory indexes included) went out on this session's
+   * first prompt; later prompts carry the short pointer, since this harness
+   * resends the instructions with every prompt.
+   */
+  projectBlockSent: boolean;
 }
 
 function settlePendingApprovalsAsCancelled(
@@ -797,6 +803,7 @@ export function makeCursorAdapter(
             pendingApprovals,
             pendingUserInputs,
             turns: [],
+            projectBlockSent: false,
             lastPlanFingerprint: undefined,
             activeTurnId: undefined,
             cursorSkillNames: undefined,
@@ -1089,9 +1096,10 @@ export function makeCursorAdapter(
 
           // ACP commands parse the complete text. Extra context can turn an exact
           // command into an ordinary model prompt or change its arguments.
+          const isCommand = /^\/[^\s/]+(?:\s|$)/.test(rawPrompt);
           const result = yield* ctx.acp
             .prompt({
-              prompt: /^\/[^\s/]+(?:\s|$)/.test(rawPrompt)
+              prompt: isCommand
                 ? promptParts
                 : [
                     ...promptParts,
@@ -1101,6 +1109,7 @@ export function makeCursorAdapter(
                         harness: "Cursor",
                         model: resolvedModel,
                         threadId: input.threadId,
+                        projectForm: ctx.projectBlockSent ? "pointer" : "inline",
                       }),
                     },
                   ],
@@ -1111,6 +1120,7 @@ export function makeCursorAdapter(
               ),
             );
 
+          if (!isCommand) ctx.projectBlockSent = true;
           yield* ctx.acp.drainEvents;
           const failure = ctx.assistantReply.failure;
           if (ctx.promptsInFlight === 1 && result.stopReason !== "cancelled" && failure) {

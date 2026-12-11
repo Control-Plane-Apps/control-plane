@@ -24,6 +24,7 @@ import {
   type MemoryScopeDir,
   projectMemoryDir,
   renderMemory,
+  shadowLedgerCopies,
   type RenderedMemory,
 } from "./projectMemory.ts";
 
@@ -262,6 +263,7 @@ export function buildAssistantRuntimeBlock(
   const open = `<control_plane_project role="${role.kind}" name="${escapeAttribute(name)}" folder="${escapeAttribute(folder)}">`;
   const close = "</control_plane_project>";
   const memory = renderBlockMemory(input, folder);
+  const ledgerRule = ledgerWriteRule(input.memoryScopes, folder);
 
   // The Assistant's channels: its coordinator ("Today") and every pinned thread.
   if (project.assistant?.scope === "global" && (role.kind === "coordinator" || role.standing)) {
@@ -276,6 +278,7 @@ export function buildAssistantRuntimeBlock(
       "You coordinate this Control Plane Project. The other threads in its folder are its agents.",
       `Your memory is ${memoryPath}. Keep it current. The copy below was read when this session started, and the user may have changed the file since, so re-read it from disk before relying on it and edit it in place. Never silently rewrite rules the user wrote. Every agent in this Project gets the same memory, so a rule recorded here reaches them on their next session.`,
       MEMORY_READING_RULE,
+      ...(ledgerRule ? [ledgerRule] : []),
       `The root ${ROLE_FILE} is shared by you and every agent. Coordinator-only routing and user preferences go in ${MEMORY_FILE}.`,
       "Do not reply to acknowledgements.",
       `Delegate work to agents with cp_agent_create. An agent is one-off by default and stays available for follow-ups after it reports. Pass standing: true only for a role you will reuse, and first write its role to \`${roleFilePattern}\` (slug: its title in lowercase with dashes).`,
@@ -295,6 +298,7 @@ export function buildAssistantRuntimeBlock(
       open,
       `You coordinate the Control Plane Project ${name}. The other threads in its folder are its agents.`,
       `Read \`${memoryPath}\` before acting and keep it current.`,
+      ...(ledgerRule ? [ledgerRule] : []),
       ...(memory.matchedPointer ? [memory.matchedPointer] : []),
       "Delegate with cp_agent_create; results arrive as messages, so end your turn after delegating.",
       `Before passing standing: true, write the agent's role to \`${roleFilePattern}\` (slug: its title in lowercase with dashes).`,
@@ -440,22 +444,23 @@ export const loadAssistantRuntimeBlock = Effect.fnUntraced(function* (
   if (!role || !project) return null;
   const roleKey = assistantRoleKey(input);
   // Every role gets the Project's memory: coordinators, standing and one-off agents.
-  const extraDirs = input.extraMemoryDirs ?? [];
-  // Once the Ledger holds this Project (its projects/<slug>/INDEX.md exists), the
-  // folder's memory/ files are its copies: keep only MEMORY.md's own rules.
-  let inLedger = false;
-  for (const dir of extraDirs) {
-    if (!dir.scope.startsWith("projects/")) continue;
-    if ((yield* input.readFile(NodePath.join(dir.root, dir.indexName))).trim()) inLedger = true;
-  }
+  // The folder comes first, then the Ledger (global, projects/<slug>). Where both
+  // hold a memory (same id) the Ledger copy wins and the folder copy is dropped,
+  // so nothing is delivered twice; MEMORY.md's own prose rules always stay.
   const dirs: ReadonlyArray<MemoryScopeDir> = [
-    { ...projectMemoryDir(project.workspaceRoot), indexOnly: inLedger },
-    ...extraDirs,
+    projectMemoryDir(project.workspaceRoot),
+    ...(input.extraMemoryDirs ?? []),
   ];
-  const memoryScopes = yield* loadMemoryScopes(dirs, {
-    readFile: input.readFile,
-    listFiles: input.listFiles,
-  });
+  const shadow = shadowLedgerCopies(
+    yield* loadMemoryScopes(dirs, { readFile: input.readFile, listFiles: input.listFiles }),
+  );
+  const memoryScopes = shadow.scopes;
+  if (shadow.diverged.length > 0) {
+    yield* Effect.logWarning(
+      "Project folder memories differ from their Memory Ledger copies; agents get the Ledger copy.",
+      { project: project.title, ids: shadow.diverged.slice(0, 20), count: shadow.diverged.length },
+    );
+  }
   const roleFile =
     role.kind === "agent" && role.slug !== null
       ? yield* input.readFile(NodePath.join(project.workspaceRoot, role.slug, ROLE_FILE))
@@ -563,6 +568,25 @@ function renderBlockMemory(
   });
   const matchedPointer = rendered.pointer.split("\n").slice(1).join("\n");
   return { inline: rendered.inline, pointer: rendered.pointer, matchedPointer, rendered };
+}
+
+/**
+ * Once the Ledger holds a Project, its copy wins over the folder's memory/
+ * files, so a coordinator that kept writing there would write rules no agent
+ * sees. Point it at the Ledger instead. Null when the Ledger lacks the Project.
+ */
+function ledgerWriteRule(
+  scopes: ReadonlyArray<LoadedMemoryScope> | undefined,
+  folder: string,
+): string | null {
+  const ledger = scopes?.find(
+    (scope) =>
+      scope.dir.ledger &&
+      scope.dir.scope.startsWith("projects/") &&
+      (scope.indexText.trim() || scope.entries.length > 0),
+  );
+  if (!ledger) return null;
+  return `This Project's memories are kept in the Memory Ledger (${ledger.indexPath}). Record new or changed rules there with memory_record or memory_supersede, never as new files under ${NodePath.join(folder, "memory")}: where both hold a memory the Ledger copy wins, so a folder edit would not reach agents.`;
 }
 
 function legacyScope(path: string, text: string): LoadedMemoryScope {

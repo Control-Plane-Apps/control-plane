@@ -8,6 +8,14 @@ import * as Effect from "effect/Effect";
 import { describe, expect } from "vite-plus/test";
 
 import { loadAssistantRuntimeBlock } from "./assistantRuntime.ts";
+import {
+  MEMORY_GLOBAL_INDEX_BUDGET_BYTES,
+  MEMORY_INDEX_BUDGET_BYTES,
+  ledgerMemoryDirs,
+  loadMemoryScopes,
+  renderMemory,
+  shadowLedgerCopies,
+} from "./projectMemory.ts";
 
 // Memory eval, week 1. Each case is one of Nick's real corrections, taken from
 // the Control Plane MEMORY.md and AGENTS.md, Claude's auto-memory and the
@@ -179,20 +187,15 @@ describe("memory eval: fresh agents get the current rule, never the superseded o
         readFile,
         listFiles,
         task: "Pick a model and delegate the new outreach agent",
-        extraMemoryDirs: [
-          {
-            scope: "projects/hometrace",
-            root: NodePath.join(ledger, "projects", "hometrace"),
-            indexName: "INDEX.md",
-            topicDir: "",
-          },
-        ],
+        extraMemoryDirs: ledgerMemoryDirs(ledger, "hometrace"),
       });
       const inline = block?.inline ?? "";
-      // The Ledger copy wins; the folder's file and index line are gone.
+      // The Ledger copy wins; the folder's copy and its index line are gone.
       expect(inline).toContain("LEDGER COPY: Default Claude Opus 5.5");
-      expect(inline).not.toContain("testFixtures/memory-eval/hometrace/memory/");
+      expect(inline).not.toContain("hometrace/memory/engineering/model-for-new-work.md");
       expect(inline.split("Default Claude Opus 5.5").length - 1).toBe(1);
+      // Folder memories the Ledger lacks still arrive (rules written after the import).
+      expect(inline).toContain("macbook-agent-cap.md");
       // MEMORY.md's own standing rules stay.
       expect(inline).toContain("Never use em dashes");
     }),
@@ -211,6 +214,172 @@ describe("memory eval: fresh agents get the current rule, never the superseded o
       // Current lines and the pinned prose stay.
       expect(cp?.inline).toContain("[Worktree location]");
       expect(ht?.inline).toContain("Never use em dashes");
+    }),
+  );
+});
+
+const LEDGER = NodePath.join(FIXTURES, "ledger");
+
+const ledgerAgentBlock = (project: EvalCase["project"], task: string, coordinator = false) =>
+  loadAssistantRuntimeBlock({
+    project: {
+      id: project,
+      title: project,
+      workspaceRoot: NodePath.join(FIXTURES, project),
+      assistant: { coordinatorThreadId: ThreadId.make(`${project}-coordinator`) },
+    },
+    thread: coordinator
+      ? { id: ThreadId.make(`${project}-coordinator`), title: project, pinnedAt: null }
+      : { id: ThreadId.make(`${project}-agent`), title: "New agent", pinnedAt: null },
+    readFile,
+    listFiles,
+    task,
+    extraMemoryDirs: ledgerMemoryDirs(LEDGER, project),
+  });
+
+describe("memory eval, Ledger: fresh agents get current Ledger rules at session start", () => {
+  effectIt.effect("global and project Ledger rules are injected; superseded ones never", () =>
+    Effect.gen(function* () {
+      for (const task of [
+        "Log in to the admin site in the browser and take a screenshot",
+        "Rename a CSS class in the footer",
+      ]) {
+        const block = yield* ledgerAgentBlock("control-plane", task);
+        const inline = block?.inline ?? "";
+        // Both pinned indexes, by path.
+        expect(inline).toContain(NodePath.join(LEDGER, "global", "INDEX.md"));
+        expect(inline).toContain(NodePath.join(LEDGER, "projects", "control-plane", "INDEX.md"));
+        expect(inline).toContain("[Lead with the outcome]");
+        expect(inline).toContain("[Built-in browser inside Control Plane; Helium outside]");
+        // Superseded: archived in the Ledger, even with a stale index line left behind.
+        expect(inline).not.toContain("[Long replies are fine]");
+        expect(inline).not.toContain("GLOBAL SUPERSEDED");
+        expect(inline).not.toContain("[Always use the Helium browser");
+        expect(inline).not.toContain("LEDGER SUPERSEDED");
+        // Proposals in inbox/ never reach an agent.
+        expect(inline).not.toContain("INBOX PROPOSAL");
+        expect(inline).not.toContain("Proposed browser rule");
+        // A folder memory the Ledger archived is retired too.
+        expect(inline).not.toContain("FOLDER STALE");
+        expect(block?.pointer ?? "").not.toContain("SUPERSEDED");
+      }
+      const browser = yield* ledgerAgentBlock(
+        "control-plane",
+        "Log in to the admin site in the browser and take a screenshot",
+      );
+      // A task match inlines the current Ledger memory in full.
+      expect(browser?.inline).toContain(
+        "LEDGER CURRENT: inside Control Plane always use the built-in browser",
+      );
+      const report = yield* ledgerAgentBlock("control-plane", "Write the summary report for Nick");
+      expect(report?.inline).toContain("GLOBAL CURRENT: lead every report with the outcome");
+    }),
+  );
+
+  effectIt.effect("the folder eval cases still hold with the Ledger wired in", () =>
+    Effect.gen(function* () {
+      for (const testCase of CASES) {
+        const block = yield* ledgerAgentBlock(testCase.project, testCase.task);
+        expect(block?.inline).not.toContain(testCase.superseded);
+        expect(block?.pointer).not.toContain(testCase.superseded);
+      }
+    }),
+  );
+
+  effectIt.effect("a memory in both the folder and the Ledger appears once, the Ledger copy", () =>
+    Effect.gen(function* () {
+      const block = yield* ledgerAgentBlock(
+        "control-plane",
+        "Create a git worktree and branch for the sidebar reorder fix",
+      );
+      const inline = block?.inline ?? "";
+      expect(inline).toContain("LEDGER COPY: every worktree in <repo>/.worktrees/<name>");
+      expect(inline).not.toContain("control-plane/memory/engineering/worktree-location.md");
+      expect(inline.split("[Worktree location]").length - 1).toBe(1);
+    }),
+  );
+
+  effectIt.effect("pointer harnesses (Cursor, Grok, Antigravity) are pointed at both indexes", () =>
+    Effect.gen(function* () {
+      const block = yield* ledgerAgentBlock("control-plane", "anything");
+      expect(block?.pointer).toContain(NodePath.join(LEDGER, "global", "INDEX.md"));
+      expect(block?.pointer).toContain(
+        NodePath.join(LEDGER, "projects", "control-plane", "INDEX.md"),
+      );
+    }),
+  );
+
+  effectIt.effect("coordinators are told to record in the Ledger, not the folder", () =>
+    Effect.gen(function* () {
+      const coordinator = yield* ledgerAgentBlock("control-plane", "", true);
+      expect(coordinator?.inline).toContain("Record new or changed rules there with memory_record");
+      expect(coordinator?.inline).toContain("[Lead with the outcome]");
+      expect(coordinator?.inline).not.toContain("GLOBAL SUPERSEDED");
+    }),
+  );
+
+  effectIt.effect("diverged folder copies are reported", () =>
+    Effect.gen(function* () {
+      const scopes = yield* loadMemoryScopes(
+        [
+          {
+            scope: "project",
+            root: NodePath.join(FIXTURES, "control-plane"),
+            indexName: "MEMORY.md",
+            topicDir: "memory",
+          },
+          ...ledgerMemoryDirs(LEDGER, "control-plane"),
+        ],
+        { readFile, listFiles },
+      );
+      const shadow = shadowLedgerCopies(scopes);
+      expect(shadow.shadowed).toEqual(
+        expect.arrayContaining(["cp-eng-worktree-location", "cp-eng-bare-push"]),
+      );
+      // The fixture's Ledger copy of the worktree rule is reworded, so it counts as diverged.
+      expect(shadow.diverged).toEqual(["cp-eng-worktree-location"]);
+    }),
+  );
+});
+
+describe("memory budgets with the Ledger", () => {
+  const files = new Map<string, string>();
+  const root = "/ledger";
+  const link = (scope: string, n: number) =>
+    `- [${scope} memory number ${n} with a long title about deploys and checks](m${n}.md): \`fact\` \`m${n}\``;
+  const mem = (scope: string, n: number) =>
+    `---\nid: ${scope}-m${n}\ntitle: m${n}\nstatus: current\n---\n\nbody ${n}`;
+  for (const scope of ["global", "projects/big"]) {
+    const lines = Array.from({ length: 220 }, (_, n) => link(scope, n));
+    files.set(`${root}/${scope}/INDEX.md`, `# Memory index: ${scope}\n\n${lines.join("\n")}\n`);
+    for (let n = 0; n < 220; n += 1)
+      files.set(`${root}/${scope}/m${n}.md`, mem(scope.replace("/", "-"), n));
+  }
+  const io = {
+    readFile: (path: string) => Effect.succeed(files.get(path) ?? ""),
+    listFiles: (dir: string) =>
+      Effect.succeed(
+        [...files.keys()]
+          .filter((path) => path.startsWith(`${dir}/`))
+          .map((path) => path.slice(dir.length + 1)),
+      ),
+  };
+
+  effectIt.effect("index lines stay within 16 KB total, global within its 6 KB share", () =>
+    Effect.gen(function* () {
+      const scopes = yield* loadMemoryScopes(ledgerMemoryDirs(root, "big"), io);
+      const rendered = renderMemory({ scopes, task: "" });
+      expect(rendered.stats.indexBytes).toBeLessThanOrEqual(MEMORY_INDEX_BUDGET_BYTES);
+      const globalIndex =
+        /<memory_index path="\/ledger\/global\/INDEX.md">([\s\S]*?)<\/memory_index>/.exec(
+          rendered.inline,
+        )?.[1];
+      expect(Buffer.byteLength(globalIndex ?? "", "utf8")).toBeLessThanOrEqual(
+        MEMORY_GLOBAL_INDEX_BUDGET_BYTES,
+      );
+      // The Project scope gets the rest, not just its own 16 KB.
+      expect(rendered.stats.indexBytes).toBeGreaterThan(MEMORY_INDEX_BUDGET_BYTES - 1_024);
+      expect(rendered.inline).toContain("more under this heading in /ledger/projects/big/INDEX.md");
     }),
   );
 });
