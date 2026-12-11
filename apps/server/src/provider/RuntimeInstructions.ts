@@ -13,6 +13,10 @@ const PULL_REQUEST_LINKING_INSTRUCTIONS = `<pull_request_linking>
 When the ${MCP_SERVER_NAME} MCP server exposes link_pull_request, you must use it to register every pull request you create or work on for this thread. Call link_pull_request with the full PR URL immediately after creating a PR or starting work on an existing PR. For a stack, call it for every layer, not just the current branch or the top PR. This applies when creating or updating PRs through gh, gh stack, another CLI, or the host API: those operations do not register the PRs with this thread. Linking an already-linked PR is safe. Before finishing PR work, call list_thread_pull_requests and link any PR from your work that is missing. Do not link unrelated PRs mentioned only as background. If a linking call fails, report that failure instead of claiming the PR is linked.
 </pull_request_linking>`;
 
+export const MEMORY_LEDGER_INSTRUCTIONS = `<memory_ledger>
+When the ${MCP_SERVER_NAME} MCP server exposes memory_recall, memory_record and memory_supersede, they hold the user's decisions, preferences, corrections and approved designs for every agent and model. Before work where the user may already have said how they want it done, call memory_recall. When the user says remember, from now on, always, never or don't ever, or corrects you, save it at once with memory_record (or memory_supersede when it replaces a remembered rule), origin user and their exact words in quote: do not ask first. Save your own inferences with origin agent; they wait in the user's inbox. Never put secrets in a memory.
+</memory_ledger>`;
+
 /** Harnesses that resend these instructions with every prompt get the Project pointer, not the inlined files. */
 const POINTER_HARNESSES = new Set(["Cursor", "Grok", "Antigravity"]);
 
@@ -47,7 +51,7 @@ export function buildRuntimeInstructions(runtime: {
         ? CLAUDE_DESIGN_INSTRUCTIONS
         : "";
   const artifactInstructions = designInstructions ? `\n\n${designInstructions}` : "";
-  const instructions = `<runtime_info>In case you're asked: you are running in Control Plane through the ${harness} harness${modelInfo}${effortInfo}. No need to mention this otherwise. You can embed images and videos in your response using Markdown with absolute file paths.</runtime_info>${artifactInstructions}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`;
+  const instructions = `<runtime_info>In case you're asked: you are running in Control Plane through the ${harness} harness${modelInfo}${effortInfo}. No need to mention this otherwise. You can embed images and videos in your response using Markdown with absolute file paths.</runtime_info>${artifactInstructions}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}\n\n${MEMORY_LEDGER_INSTRUCTIONS}`;
   const project = runtime.threadId
     ? buildProjectInstructions(runtime.harness, runtime.threadId, runtime.projectForm)
     : undefined;
