@@ -8,7 +8,15 @@ import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../config.ts";
 import * as Reader from "./ledgerReader.ts";
-import { LedgerWriter, type RecordInput, type WriteResult } from "./ledgerWriter.ts";
+import {
+  type DropDecision,
+  type KeepDecision,
+  LedgerWriter,
+  pendingProposals,
+  type RecordInput,
+  type WriteResult,
+} from "./ledgerWriter.ts";
+import type { LedgerMemory } from "./schema.ts";
 
 // Fork-owned. The Memory Ledger as a server service: the one writer for this
 // machine, opened on first use at <stateDir>/memory (so dev and tests never
@@ -34,14 +42,23 @@ export interface MemoryLedgerShape {
   readonly recall: (
     options: Reader.RecallOptions,
   ) => Effect.Effect<ReadonlyArray<Reader.RecallHit>, MemoryLedgerError>;
+  /** Proposals waiting for Keep or Drop, newest first. */
+  readonly listProposals: Effect.Effect<ReadonlyArray<LedgerMemory>, MemoryLedgerError>;
+  /** Where a memory is: live, inbox, archive or dropped. */
+  readonly find: (
+    id: string,
+  ) => Effect.Effect<
+    { memory: LedgerMemory; location: Reader.MemoryLocation } | null,
+    MemoryLedgerError
+  >;
   readonly keepProposal: (
     id: string,
-    decidedBy: string,
+    decision: KeepDecision,
   ) => Effect.Effect<WriteResult, MemoryLedgerError>;
   readonly dropProposal: (
     id: string,
-    decidedBy: string,
-  ) => Effect.Effect<{ commit: string }, MemoryLedgerError>;
+    decision: DropDecision,
+  ) => Effect.Effect<{ commit: string; memory: LedgerMemory }, MemoryLedgerError>;
   readonly readIndex: (indexScope: string) => Effect.Effect<string, MemoryLedgerError>;
   /** This ledger as a git bundle, for a linked machine. */
   readonly createBundle: Effect.Effect<Buffer, MemoryLedgerError>;
@@ -120,10 +137,12 @@ export const makeForRoot = (root: string) =>
       root,
       writer,
       record: (input) => attempt("record", async () => (await open()).record(input)),
-      keepProposal: (id, decidedBy) =>
-        attempt("keep", async () => (await open()).keepProposal(id, decidedBy)),
-      dropProposal: (id, decidedBy) =>
-        attempt("drop", async () => (await open()).dropProposal(id, decidedBy)),
+      listProposals: attempt("list proposals", () => pendingProposals(root)),
+      find: (id) => attempt("find", () => Reader.findById(root, id)),
+      keepProposal: (id, decision) =>
+        attempt("keep", async () => (await open()).keepProposal(id, decision)),
+      dropProposal: (id, decision) =>
+        attempt("drop", async () => (await open()).dropProposal(id, decision)),
       recall: (options) => attempt("recall", () => Reader.recall(root, options)),
       readIndex: (indexScope) => attempt("read index", () => Reader.readIndex(root, indexScope)),
       createBundle: attempt("bundle", async () => (await open()).createBundle()),

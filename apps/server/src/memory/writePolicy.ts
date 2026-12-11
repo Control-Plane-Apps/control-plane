@@ -100,3 +100,80 @@ export function planWrite(request: WriteRequest, context: WriteContext): WritePl
     note,
   };
 }
+
+/** The thread a memory was recorded or proposed in, from its source line. */
+export function sourceThreadOf(source: string | undefined): string | null {
+  const match = /^thread ([^,\s]+),/.exec(source?.trim() ?? "");
+  return match?.[1] ?? null;
+}
+
+export interface DecisionContext {
+  readonly threadId: string;
+  readonly userMessages: ReadonlyArray<string>;
+  /** "<thread title> (<model>)". */
+  readonly recordedBy: string;
+}
+
+export type DecisionPlan =
+  | { readonly ok: true; readonly decidedBy: string; readonly quote: string | undefined }
+  | { readonly ok: false; readonly reason: string };
+
+function nickQuote(context: DecisionContext, quote: string | undefined): string | undefined {
+  if (!quote || !quoteAppearsIn(quote, context.userMessages)) return undefined;
+  return `thread ${context.threadId}, Nick, ${JSON.stringify(quote.trim().slice(0, 300))}`;
+}
+
+/** An agent may keep a proposal only on Nick's own words from this thread. */
+export function planAccept(quote: string | undefined, context: DecisionContext): DecisionPlan {
+  const found = nickQuote(context, quote);
+  if (!found) {
+    return {
+      ok: false,
+      reason: quote
+        ? "Not kept: the quote was not found in a user message of this thread. Copy the user's words exactly."
+        : "Not kept: pass the user's exact words in quote. Only the user decides what becomes current.",
+    };
+  }
+  return { ok: true, decidedBy: `${context.recordedBy} for Nick`, quote: found };
+}
+
+/**
+ * An agent may drop a proposal on Nick's own words, or without them when it
+ * proposed it in this same thread and names the current memory that is an
+ * exact duplicate (the writer checks the duplicate inside its lock).
+ */
+export function planDrop(
+  input: { readonly quote?: string | undefined; readonly duplicateOf?: string | undefined },
+  proposal: { readonly source?: string | undefined },
+  context: DecisionContext,
+): DecisionPlan & { readonly requireExactDuplicate?: boolean } {
+  const found = nickQuote(context, input.quote);
+  if (found) return { ok: true, decidedBy: `${context.recordedBy} for Nick`, quote: found };
+  if (input.quote) {
+    return {
+      ok: false,
+      reason:
+        "Not dropped: the quote was not found in a user message of this thread. Copy the user's words exactly.",
+    };
+  }
+  if (!input.duplicateOf) {
+    return {
+      ok: false,
+      reason:
+        "Not dropped: pass the user's exact words in quote, or duplicate_of naming the current memory this proposal duplicates.",
+    };
+  }
+  if (sourceThreadOf(proposal.source) !== context.threadId) {
+    return {
+      ok: false,
+      reason:
+        "Not dropped: only the thread that proposed it can drop a duplicate without the user's words. Ask the user, or pass their words in quote.",
+    };
+  }
+  return {
+    ok: true,
+    decidedBy: `${context.recordedBy}, its proposer`,
+    quote: undefined,
+    requireExactDuplicate: true,
+  };
+}

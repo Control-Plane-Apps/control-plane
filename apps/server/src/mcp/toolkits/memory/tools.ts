@@ -9,7 +9,8 @@ import * as MemoryLedger from "../../../memory/MemoryLedger.ts";
 import { MEMORY_TYPES } from "../../../memory/schema.ts";
 
 // Fork-owned. The Memory Ledger tools every agent gets, on every model:
-// recall to search Nick's memories, record and supersede to save them.
+// recall to search Nick's memories, record and supersede to save them, and
+// inbox, accept and drop for proposals waiting on Nick.
 
 const dependencies = [
   McpInvocationContext.McpInvocationContext,
@@ -166,6 +167,73 @@ export const MemoryWriteResult = Schema.Struct({
 });
 export type MemoryWriteResult = typeof MemoryWriteResult.Type;
 
+export const MemoryInboxInput = Schema.Struct({
+  scope: Schema.optional(
+    TrimmedNonEmptyString.annotate({
+      description: "Limit to one scope (and its areas). Defaults to every scope.",
+    }),
+  ),
+});
+export type MemoryInboxInput = typeof MemoryInboxInput.Type;
+
+export const MemoryProposal = Schema.Struct({
+  id: Schema.String,
+  title: Schema.String,
+  type: Schema.String,
+  scope: Schema.String,
+  validFrom: Schema.String,
+  source: Schema.optional(Schema.String),
+  recordedBy: Schema.optional(Schema.String),
+  body: Schema.String,
+});
+
+export const MemoryInboxResult = Schema.Struct({
+  proposals: Schema.Array(MemoryProposal),
+});
+export type MemoryInboxResult = typeof MemoryInboxResult.Type;
+
+const ProposalIdField = TrimmedNonEmptyString.annotate({
+  description: "Id of the proposal in the inbox (from memory_inbox or memory_record's result).",
+});
+
+export const MemoryAcceptInput = Schema.Struct({
+  id: ProposalIdField,
+  quote: TrimmedNonEmptyString.annotate({
+    description:
+      "The user's words telling you to keep it, copied exactly from a message in this thread. Without them nothing is kept.",
+  }),
+});
+export type MemoryAcceptInput = typeof MemoryAcceptInput.Type;
+
+export const MemoryDropInput = Schema.Struct({
+  id: ProposalIdField,
+  reason: TrimmedNonEmptyString.annotate({
+    description: "Why it is dropped, in one line, for the history.",
+  }),
+  quote: Schema.optional(
+    TrimmedNonEmptyString.annotate({
+      description:
+        "The user's words telling you to drop it, copied exactly from a message in this thread.",
+    }),
+  ),
+  duplicate_of: Schema.optional(
+    TrimmedNonEmptyString.annotate({
+      description:
+        "Id of the current memory that already says the same thing. Without the user's words, only the thread that proposed it may drop it, and only as an exact duplicate (same scope, type, title and body).",
+    }),
+  ),
+});
+export type MemoryDropInput = typeof MemoryDropInput.Type;
+
+export const MemoryDecisionResult = Schema.Struct({
+  id: Schema.String,
+  status: Schema.Literals(["current", "dropped"]),
+  path: Schema.String,
+  superseded: Schema.Array(Schema.String),
+  note: Schema.String,
+});
+export type MemoryDecisionResult = typeof MemoryDecisionResult.Type;
+
 const MemoryRecallTool = Tool.make("memory_recall", {
   description:
     "Search the user's Memory Ledger: their decisions, preferences, corrections, facts and approved designs. Returns current memories only, never superseded ones, with the full text and file path. Check it before work where the user may already have said how they want it done.",
@@ -208,4 +276,53 @@ const MemorySupersedeTool = Tool.make("memory_supersede", {
   .annotate(Tool.Idempotent, false)
   .annotate(Tool.OpenWorld, false);
 
-export const MemoryToolkit = Toolkit.make(MemoryRecallTool, MemoryRecordTool, MemorySupersedeTool);
+const MemoryInboxTool = Tool.make("memory_inbox", {
+  description:
+    "List the proposals waiting in the user's Memory Ledger inbox for Keep or Drop, newest first, with their ids. Proposals are never shown to agents as rules.",
+  parameters: MemoryInboxInput,
+  success: MemoryInboxResult,
+  failure: MemoryToolError,
+  dependencies,
+})
+  .annotate(Tool.Title, "List memory proposals")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false);
+
+const MemoryAcceptTool = Tool.make("memory_accept", {
+  description:
+    "Keep a proposal from the inbox: it becomes current with its id, source and recorded_by, plus who accepted it and the user's words. Only when the user told you to keep it: pass their exact words in quote.",
+  parameters: MemoryAcceptInput,
+  success: MemoryDecisionResult,
+  failure: MemoryToolError,
+  dependencies,
+})
+  .annotate(Tool.Title, "Keep memory proposal")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, false)
+  .annotate(Tool.OpenWorld, false);
+
+const MemoryDropTool = Tool.make("memory_drop", {
+  description:
+    "Drop a proposal from the inbox. It moves to dropped/ with the reason, in history but never shown to agents. Needs the user's exact words in quote, unless this thread proposed it and duplicate_of names a current memory it exactly duplicates.",
+  parameters: MemoryDropInput,
+  success: MemoryDecisionResult,
+  failure: MemoryToolError,
+  dependencies,
+})
+  .annotate(Tool.Title, "Drop memory proposal")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, false)
+  .annotate(Tool.OpenWorld, false);
+
+export const MemoryToolkit = Toolkit.make(
+  MemoryRecallTool,
+  MemoryRecordTool,
+  MemorySupersedeTool,
+  MemoryInboxTool,
+  MemoryAcceptTool,
+  MemoryDropTool,
+);

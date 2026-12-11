@@ -6,16 +6,18 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
-import { findById, listArchive, listCurrent, listInbox } from "./ledgerReader.ts";
+import { findById, listArchive, listCurrent, listDropped, listInbox } from "./ledgerReader.ts";
 import { renderIndex } from "./ledgerIndex.ts";
 import {
   ARCHIVE_DIR,
   archivePathOf,
+  droppedPathOf,
   INBOX_DIR,
   INDEX_FILE,
   inboxPathOf,
   indexDirOf,
   indexScopeOf,
+  isExactDuplicate,
   isoDate,
   isValidMemoryId,
   type LedgerMemory,
@@ -33,8 +35,8 @@ import { scrubSecrets } from "./secrets.ts";
 // .git stops a second server process from writing the same folder. Each
 // change is exactly one git commit, and a failed change is rolled back to the
 // last commit so the folder never holds half a supersede. Agents never
-// delete: superseded memories move to archive/, and only dropProposal (a
-// human decision, never an MCP tool) removes a file.
+// delete: superseded memories move to archive/ and dropped proposals move to
+// dropped/, each in one commit, so every file stays readable in the folder.
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 
@@ -85,6 +87,25 @@ export interface WriteResult {
   readonly redacted: ReadonlyArray<string>;
 }
 
+/** Who kept a proposal, and Nick's words when an agent did it for him. */
+export interface KeepDecision {
+  readonly decidedBy: string;
+  /** "thread <id>, Nick, \"...\"". Absent when Nick pressed Keep himself. */
+  readonly quote?: string | undefined;
+}
+
+/** Who dropped a proposal and why. */
+export interface DropDecision {
+  readonly decidedBy: string;
+  readonly reason: string;
+  /** "thread <id>, Nick, \"...\"" when an agent drops on Nick's word. */
+  readonly quote?: string | undefined;
+  /** A current memory that already covers the proposal. Must be live. */
+  readonly duplicateOf?: string | undefined;
+  /** Refuse unless the proposal is an exact duplicate of duplicateOf. */
+  readonly requireExactDuplicate?: boolean | undefined;
+}
+
 export interface LedgerWriterOptions {
   readonly root: string;
   /** Machine label for commit trailers; defaults to the host name. */
@@ -105,6 +126,7 @@ no Control Plane server is running on this machine, and commit your change.
 - global/ and projects/<project>/: current memories, each folder with its generated INDEX.md.
 - archive/: superseded memories, kept for history. Never shown to agents.
 - inbox/: memories a model proposed, waiting for Keep or Drop.
+- dropped/: proposals that were dropped, kept for history. Never shown to agents.
 `;
 
 export class LedgerWriter {
@@ -238,8 +260,13 @@ export class LedgerWriter {
     return this.record({ ...input, status: "current" });
   }
 
-  /** Nick kept a proposal: it goes live and applies its supersedes. */
-  keepProposal(id: string, decidedBy: string): Promise<WriteResult> {
+  /**
+   * A proposal is kept: it goes live and applies its supersedes. It keeps its
+   * id, source and recorded_by, and gains who decided and Nick's words.
+   */
+  keepProposal(id: string, decision: KeepDecision | string): Promise<WriteResult> {
+    const { decidedBy, quote } =
+      typeof decision === "string" ? { decidedBy: decision, quote: undefined } : decision;
     return this.exclusive(async () => {
       const found = await findById(this.root, id);
       if (!found || found.location !== "inbox") {
@@ -253,6 +280,9 @@ export class LedgerWriter {
         ...rest,
         status: "current",
         validFrom: isoDate(now),
+        decidedBy: scrubSecrets(decidedBy.trim()).text,
+        decidedOn: isoDate(now),
+        decisionQuote: quote ? scrubSecrets(quote.trim()).text : undefined,
       };
       try {
         await this.removeFile(inboxPath);
@@ -278,19 +308,56 @@ export class LedgerWriter {
     });
   }
 
-  /** Nick dropped a proposal. History keeps it in git; nothing live changes. */
-  dropProposal(id: string, decidedBy: string): Promise<{ commit: string }> {
+  /**
+   * A proposal is dropped: it moves from inbox/ to dropped/ with who decided
+   * and why, in one commit. Nothing live changes and nothing is deleted.
+   */
+  dropProposal(
+    id: string,
+    decision: DropDecision | string,
+  ): Promise<{ commit: string; memory: LedgerMemory }> {
+    const drop: DropDecision =
+      typeof decision === "string" ? { decidedBy: decision, reason: "Dropped" } : decision;
     return this.exclusive(async () => {
       const found = await findById(this.root, id);
       if (!found || found.location !== "inbox") {
         throw new LedgerConflictError(`No proposal ${id} in the inbox.`);
       }
+      const reason = drop.reason.trim();
+      if (!reason) throw new Error("A drop needs a reason.");
+      if (drop.duplicateOf !== undefined) {
+        const covering = await findById(this.root, drop.duplicateOf);
+        if (!covering || covering.location !== "live") {
+          throw new LedgerConflictError(`${drop.duplicateOf} is not a current memory.`);
+        }
+        if (drop.requireExactDuplicate && !isExactDuplicate(found.memory, covering.memory)) {
+          throw new LedgerConflictError(
+            `${id} is not an exact duplicate of ${drop.duplicateOf} (scope, type, title and body must match).`,
+          );
+        }
+      } else if (drop.requireExactDuplicate) {
+        throw new LedgerConflictError("Name the current memory it duplicates in duplicateOf.");
+      }
+      const now = this.now();
+      const { path: inboxPath, ...rest } = found.memory;
+      const memory: Omit<LedgerMemory, "path"> = {
+        ...rest,
+        status: "dropped",
+        decidedBy: scrubSecrets(drop.decidedBy.trim()).text,
+        decidedOn: isoDate(now),
+        decisionQuote: drop.quote ? scrubSecrets(drop.quote.trim()).text : undefined,
+        dropReason: scrubSecrets(reason).text,
+        duplicateOf: drop.duplicateOf,
+      };
+      const path = droppedPathOf(memory.scope, id);
       try {
-        await this.removeFile(found.memory.path);
-        const commit = await this.commit(`memory: drop proposal ${id}`, [
-          `Decided-by: ${decidedBy}`,
-        ]);
-        return { commit };
+        await this.removeFile(inboxPath);
+        await this.writeFile(path, serializeMemory(memory));
+        const commit = await this.commit(
+          `memory: drop proposal ${id}${drop.duplicateOf ? `, duplicate of ${drop.duplicateOf}` : ""}`,
+          [`Decided-by: ${memory.decidedBy}`, `Reason: ${memory.dropReason!.replace(/\n/g, " ")}`, `Machine: ${this.machine}`],
+        );
+        return { commit, memory: { ...memory, path } };
       } catch (cause) {
         await this.rollback();
         throw cause;
@@ -347,6 +414,7 @@ export class LedgerWriter {
           ...(await listCurrent(this.root)),
           ...(await listInbox(this.root)),
           ...(await listArchive(this.root)),
+          ...(await listDropped(this.root)),
         ].map((memory) => memory.id),
       );
       try {
@@ -542,6 +610,9 @@ export class LedgerWriter {
       if (found.location === "inbox") {
         throw new LedgerConflictError(`${oldId} is a proposal, not a current memory.`);
       }
+      if (found.location === "dropped") {
+        throw new LedgerConflictError(`${oldId} is a dropped proposal, not a current memory.`);
+      }
       out.push(found.memory);
     }
     return out;
@@ -595,14 +666,26 @@ export class LedgerWriter {
     await this.git(["add", "--", path]);
   }
 
-  /** A memory archived on either machine leaves the live folders. */
+  /**
+   * A memory archived on either machine leaves the live folders, and a
+   * proposal decided on either machine leaves the inbox: dropped stays
+   * dropped. If one machine kept a proposal while another dropped it, keep
+   * wins, so nothing Nick kept disappears.
+   */
   private async enforceArchiveWins() {
     const archived = new Set((await listArchive(this.root)).map((memory) => memory.id));
-    for (const memory of await listCurrent(this.root)) {
+    const current = await listCurrent(this.root);
+    for (const memory of current) {
       if (archived.has(memory.id)) await this.removeFile(memory.path);
     }
+    const live = new Set(current.filter((m) => !archived.has(m.id)).map((m) => m.id));
+    const dropped = await listDropped(this.root);
+    for (const memory of dropped) {
+      if (live.has(memory.id) || archived.has(memory.id)) await this.removeFile(memory.path);
+    }
+    const decided = new Set([...archived, ...live, ...dropped.map((memory) => memory.id)]);
     for (const memory of await listInbox(this.root)) {
-      if (archived.has(memory.id)) await this.removeFile(memory.path);
+      if (decided.has(memory.id)) await this.removeFile(memory.path);
     }
   }
 

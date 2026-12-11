@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 
 import {
   ARCHIVE_DIR,
+  DROPPED_DIR,
   INBOX_DIR,
   INDEX_FILE,
   indexDirOf,
@@ -106,7 +107,16 @@ export async function listArchive(
   return all.filter((memory) => scopeMatches(memory.scope, options.scopes));
 }
 
-export type MemoryLocation = "live" | "archive" | "inbox";
+/** Proposals that were dropped, kept for history. Never shown to agents. */
+export async function listDropped(
+  root: string,
+  options: ListOptions = {},
+): Promise<LedgerMemory[]> {
+  const all = await readMemories(root, [DROPPED_DIR], options.issues);
+  return all.filter((memory) => scopeMatches(memory.scope, options.scopes));
+}
+
+export type MemoryLocation = "live" | "archive" | "inbox" | "dropped";
 
 export async function findById(
   root: string,
@@ -116,6 +126,7 @@ export async function findById(
     ["live", LIVE_DIRS],
     ["inbox", [INBOX_DIR]],
     ["archive", [ARCHIVE_DIR]],
+    ["dropped", [DROPPED_DIR]],
   ] as const) {
     const found = (await readMemories(root, dirs)).find((memory) => memory.id === id);
     if (found) return { memory: found, location };
