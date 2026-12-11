@@ -7,7 +7,14 @@ import * as NodePath from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
-import { listArchive, listCurrent, readIndex, recall } from "./ledgerReader.ts";
+import {
+  listArchive,
+  listCurrent,
+  listDropped,
+  listInbox,
+  readIndex,
+  recall,
+} from "./ledgerReader.ts";
 import { LedgerWriter } from "./ledgerWriter.ts";
 
 const gitStatus = (root: string) =>
@@ -51,6 +58,105 @@ afterEach(async () => {
 });
 
 describe("ledger sync", () => {
+  it("a drop on one machine stays dropped on all, even if the other still had it in the inbox", async () => {
+    const proposal = await mac.record({
+      ...base,
+      status: "proposed",
+      scope: "global",
+      title: "Maybe a rule",
+      body: "Proposed by a model.",
+    });
+    const other = await mac.record({
+      ...base,
+      status: "proposed",
+      scope: "global",
+      title: "Another proposal",
+      body: "Still waiting.",
+    });
+    await syncRound();
+    expect((await listInbox(pc.rootDir)).map((m) => m.id).toSorted()).toEqual(
+      [proposal.memory.id, other.memory.id].toSorted(),
+    );
+    await pc.dropProposal(proposal.memory.id, {
+      decidedBy: "Nick (Control Plane app)",
+      reason: "No",
+    });
+    // The MacBook changes something else meanwhile, so the merge is a real one.
+    await mac.record({ ...base, scope: "global", title: "Unrelated", body: "x" });
+    await syncRound();
+    await syncRound();
+    for (const root of [mac.rootDir, pc.rootDir]) {
+      expect((await listInbox(root)).map((m) => m.id)).toEqual([other.memory.id]);
+      expect((await listDropped(root)).map((m) => m.id)).toEqual([proposal.memory.id]);
+      expect(gitStatus(root)).toBe("");
+    }
+  });
+
+  it("a stale inbox copy merged back after a drop does not return to the inbox", async () => {
+    const proposal = await mac.record({
+      ...base,
+      status: "proposed",
+      scope: "global",
+      title: "Stale",
+      body: "Proposed.",
+    });
+    await syncRound();
+    await mac.dropProposal(proposal.memory.id, { decidedBy: "Nick", reason: "No" });
+    // The PC edits its inbox copy before it hears about the drop: a modify/delete conflict.
+    await pc.withExclusiveGit(async (git) => {
+      const path = NodePath.join(pc.rootDir, "inbox", "global", `${proposal.memory.id}.md`);
+      const text = await NodeFSP.readFile(path, "utf8");
+      await NodeFSP.writeFile(path, text.replace("Proposed.", "Proposed, edited."));
+      await git(["commit", "-qam", "edit inbox copy"]);
+      return null;
+    });
+    await syncRound();
+    await syncRound();
+    for (const root of [mac.rootDir, pc.rootDir]) {
+      expect(await listInbox(root)).toEqual([]);
+      expect((await listDropped(root)).map((m) => m.id)).toEqual([proposal.memory.id]);
+    }
+  });
+
+  it("a merge never loses a live memory either machine still has", async () => {
+    const kept = await mac.record({ ...base, scope: "global", title: "Kept", body: "Live." });
+    await syncRound();
+    // Whatever git decides (versions differ on rename handling), simulate the
+    // worst case: the PC's tree loses the live file without archiving it.
+    await pc.withExclusiveGit(async (git) => {
+      await git(["rm", "-q", "--", `global/${kept.memory.id}.md`]);
+      await git(["commit", "-qm", "lossy merge"]);
+      return null;
+    });
+    await mac.record({ ...base, scope: "global", title: "Other", body: "x" });
+    await syncRound();
+    await syncRound();
+    for (const root of [mac.rootDir, pc.rootDir]) {
+      expect((await listCurrent(root)).map((m) => m.id)).toContain(kept.memory.id);
+      expect(gitStatus(root)).toBe("");
+    }
+  });
+
+  it("keep beats drop when two machines decide differently", async () => {
+    const proposal = await mac.record({
+      ...base,
+      status: "proposed",
+      scope: "global",
+      title: "Contested",
+      body: "Proposed.",
+    });
+    await syncRound();
+    await mac.keepProposal(proposal.memory.id, { decidedBy: "Nick" });
+    await pc.dropProposal(proposal.memory.id, { decidedBy: "Nick", reason: "No" });
+    await syncRound();
+    await syncRound();
+    for (const root of [mac.rootDir, pc.rootDir]) {
+      expect((await listCurrent(root)).map((m) => m.id)).toContain(proposal.memory.id);
+      expect(await listDropped(root)).toEqual([]);
+      expect(await listInbox(root)).toEqual([]);
+    }
+  });
+
   it("merges two independent ledgers and converges", async () => {
     await mac.record({
       ...base,

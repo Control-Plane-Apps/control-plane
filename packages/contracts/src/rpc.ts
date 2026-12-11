@@ -1,4 +1,9 @@
-import { ClaudePlanError, ClaudePlanState, SetClaudePlanInput, SetClaudePlanResult } from "./claudePlans.ts";
+import {
+  ClaudePlanError,
+  ClaudePlanState,
+  SetClaudePlanInput,
+  SetClaudePlanResult,
+} from "./claudePlans.ts";
 import {
   AssistantNeedsYouError,
   AssistantNeedsYouResult,
@@ -33,6 +38,7 @@ import {
   GlobalInstructionsInput,
   GlobalInstructionsResult,
 } from "./globalInstructions.ts";
+import { MemoryInboxError, MemoryInboxInput, MemoryInboxResult } from "./memoryInbox.ts";
 import {
   ProviderAuthCancelInput,
   ProviderAuthCompleteInput,
@@ -435,6 +441,7 @@ export const WS_METHODS = {
   serverAgentMachines: "server.agentMachines",
   serverAgentMachinePairing: "server.agentMachinePairing",
   serverGlobalInstructions: "server.globalInstructions",
+  serverMemoryInbox: "server.memoryInbox",
   serverAssistantEnsure: "server.assistantEnsure",
   serverAssistantHome: "server.assistantHome",
   serverAssistantNeedsYou: "server.assistantNeedsYou",
@@ -737,6 +744,12 @@ const WsServerAgentMachinePairingRpc = Rpc.make(WS_METHODS.serverAgentMachinePai
   payload: AgentMachinePairingInput,
   success: AgentMachinePairingResult,
   error: Schema.Union([EnvironmentAuthorizationError, AgentMachinesError]),
+});
+
+const WsServerMemoryInboxRpc = Rpc.make(WS_METHODS.serverMemoryInbox, {
+  payload: MemoryInboxInput,
+  success: MemoryInboxResult,
+  error: Schema.Union([EnvironmentAuthorizationError, MemoryInboxError]),
 });
 
 const WsServerGlobalInstructionsRpc = Rpc.make(WS_METHODS.serverGlobalInstructions, {
@@ -1592,6 +1605,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerAgentMachinesRpc,
   WsServerAgentMachinePairingRpc,
   WsServerGlobalInstructionsRpc,
+  WsServerMemoryInboxRpc,
   WsServerAssistantEnsureRpc,
   WsServerAssistantHomeRpc,
   WsServerAssistantNeedsYouRpc,

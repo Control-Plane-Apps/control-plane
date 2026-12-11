@@ -70,6 +70,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverAssistantStatusAction]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverAssistantNeedsYouReply]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverGlobalInstructions]: AuthOrchestrationOperateScope,
+  [WS_METHODS.serverMemoryInbox]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverAssistantEnsure]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverReportClientActivity]: AuthOrchestrationReadScope,
   [WS_METHODS.serverReportHostPowerState]: AuthOrchestrationOperateScope,

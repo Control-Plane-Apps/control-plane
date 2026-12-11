@@ -9,8 +9,15 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as ProjectionSnapshotQuery from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as MemoryLedger from "../../../memory/MemoryLedger.ts";
 import { projectSlugOf, scopesForProject } from "../../../memory/schema.ts";
-import { planWrite, type WriteRequest } from "../../../memory/writePolicy.ts";
 import {
+  type DecisionContext,
+  planAccept,
+  planDrop,
+  planWrite,
+  type WriteRequest,
+} from "../../../memory/writePolicy.ts";
+import {
+  type MemoryDecisionResult,
   MemoryInvalidInputError,
   MemoryLedgerFailedError,
   MemoryThreadNotFoundError,
@@ -83,6 +90,25 @@ const make = Effect.gen(function* () {
     } satisfies MemoryWriteResult;
   });
 
+  const decisionContext = Effect.fn("MemoryToolkit.decisionContext")(function* () {
+    const thread = yield* requireThread();
+    const userMessages = yield* userMessagesOf(thread);
+    return {
+      threadId: thread.id,
+      userMessages,
+      recordedBy: `${thread.title} (${thread.modelSelection.model})`,
+    } satisfies DecisionContext;
+  });
+
+  const requireProposal = Effect.fn("MemoryToolkit.requireProposal")(function* (id: string) {
+    const found = yield* ledger.find(id).pipe(Effect.mapError(ledgerFailed));
+    if (!found || found.location !== "inbox") {
+      const where = found ? ` It is ${found.location === "live" ? "current" : found.location}.` : "";
+      return yield* new MemoryInvalidInputError({ detail: `No proposal ${id} in the inbox.${where}` });
+    }
+    return found.memory;
+  });
+
   return MemoryToolkit.of({
     memory_recall: (input) =>
       Effect.gen(function* () {
@@ -117,6 +143,70 @@ const make = Effect.gen(function* () {
       input.supersedes.length === 0
         ? Effect.fail(new MemoryInvalidInputError({ detail: "Pass the ids to supersede." }))
         : write(input),
+    memory_inbox: (input) =>
+      Effect.gen(function* () {
+        yield* requireThread();
+        const scope = input.scope?.trim().toLowerCase();
+        const proposals = yield* ledger.listProposals.pipe(Effect.mapError(ledgerFailed));
+        return {
+          proposals: proposals
+            .filter((p) => !scope || p.scope === scope || p.scope.startsWith(`${scope}/`))
+            .map((p) => ({
+              id: p.id,
+              title: p.title,
+              type: p.type,
+              scope: p.scope,
+              validFrom: p.validFrom,
+              ...(p.source ? { source: p.source } : {}),
+              ...(p.recordedBy ? { recordedBy: p.recordedBy } : {}),
+              body: p.body,
+            })),
+        };
+      }),
+    memory_accept: (input) =>
+      Effect.gen(function* () {
+        const context = yield* decisionContext();
+        yield* requireProposal(input.id);
+        const plan = planAccept(input.quote, context);
+        if (!plan.ok) return yield* new MemoryInvalidInputError({ detail: plan.reason });
+        const result = yield* ledger
+          .keepProposal(input.id, { decidedBy: plan.decidedBy, quote: plan.quote })
+          .pipe(Effect.mapError(ledgerFailed));
+        return {
+          id: result.memory.id,
+          status: "current",
+          path: NodePath.join(ledger.root, result.memory.path),
+          superseded: result.superseded,
+          note: "Kept as current. Every agent sees it from its next session.",
+        } satisfies MemoryDecisionResult;
+      }),
+    memory_drop: (input) =>
+      Effect.gen(function* () {
+        const context = yield* decisionContext();
+        const proposal = yield* requireProposal(input.id);
+        const plan = planDrop(
+          { quote: input.quote, duplicateOf: input.duplicate_of },
+          proposal,
+          context,
+        );
+        if (!plan.ok) return yield* new MemoryInvalidInputError({ detail: plan.reason });
+        const result = yield* ledger
+          .dropProposal(input.id, {
+            decidedBy: plan.decidedBy,
+            reason: input.reason,
+            quote: plan.quote,
+            duplicateOf: input.duplicate_of,
+            requireExactDuplicate: plan.requireExactDuplicate,
+          })
+          .pipe(Effect.mapError(ledgerFailed));
+        return {
+          id: input.id,
+          status: "dropped",
+          path: NodePath.join(ledger.root, result.memory.path),
+          superseded: [],
+          note: "Dropped. It stays in dropped/ for history and is never shown to agents.",
+        } satisfies MemoryDecisionResult;
+      }),
   });
 });
 

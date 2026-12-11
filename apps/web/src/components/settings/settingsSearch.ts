@@ -24,6 +24,7 @@ export type SettingsPath =
   | "/settings/storage"
   | "/settings/connections"
   | "/settings/task-sync"
+  | "/settings/memory"
   | "/settings/archived";
 
 /**
@@ -98,6 +99,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/storage": "Storage",
   "/settings/connections": "Connections",
   "/settings/task-sync": "Task Sync",
+  "/settings/memory": "Memory inbox",
   "/settings/archived": "Archive",
 };
 
@@ -817,6 +819,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/storage": "project-defaults",
   "/settings/connections": "connections",
   "/settings/task-sync": null,
+  "/settings/memory": null,
   "/settings/archived": "project-defaults",
 };
 

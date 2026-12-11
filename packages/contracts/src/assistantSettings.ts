@@ -80,7 +80,7 @@ export const ASSISTANT_BRIEF_SCHEDULE_ID = "morning-brief";
 export const ASSISTANT_CHECK_IN_SCHEDULE_ID = "check-in";
 
 export const ASSISTANT_BRIEF_PROMPT =
-  "Write my morning brief. Call cp_assistant_overview, then reply with a greeting and at most four one-line bullets: what needs me, what shipped or moved, today's tasks and anything overdue, and anything on the calendar. Plain text, no headers.";
+  "Write my morning brief. Call cp_assistant_overview, then reply with a greeting and at most four one-line bullets: what needs me, what shipped or moved, today's tasks and anything overdue, and anything on the calendar. If memoryInbox is above zero, add 'N memories waiting in Settings > Memory inbox'. Plain text, no headers.";
 
 export const ASSISTANT_CHECK_IN_PROMPT =
   "Check in: call cp_assistant_overview. Only if something changed that needs me, ask the relevant coordinators with cp_assistant_ask and tell me in one or two lines. Otherwise reply only with 'Nothing new.'";

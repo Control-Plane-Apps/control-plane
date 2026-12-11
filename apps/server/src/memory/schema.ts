@@ -10,7 +10,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 export const MEMORY_TYPES = ["decision", "preference", "correction", "fact", "design"] as const;
 export type MemoryType = (typeof MEMORY_TYPES)[number];
 
-export const MEMORY_STATUSES = ["current", "superseded", "proposed"] as const;
+export const MEMORY_STATUSES = ["current", "superseded", "proposed", "dropped"] as const;
 export type MemoryStatus = (typeof MEMORY_STATUSES)[number];
 
 /** Claude Code auto-memory kinds, kept so an imported file round-trips. */
@@ -20,6 +20,8 @@ export type ClaudeMemoryKind = (typeof CLAUDE_MEMORY_KINDS)[number];
 /** Folders under the ledger root that never hold live memories. */
 export const ARCHIVE_DIR = "archive";
 export const INBOX_DIR = "inbox";
+/** Proposals Nick (or the proposing agent, for an exact duplicate) dropped. Never shown to agents. */
+export const DROPPED_DIR = "dropped";
 export const INDEX_FILE = "INDEX.md";
 
 export interface LedgerMemory {
@@ -48,6 +50,16 @@ export interface LedgerMemory {
   readonly pinned?: boolean | undefined;
   /** Extra match terms for task-matched loading and recall. */
   readonly keywords?: ReadonlyArray<string> | undefined;
+  /** Who kept or dropped a proposal: "Nick (Control Plane app)" or "<thread> (<model>) for Nick". */
+  readonly decidedBy?: string | undefined;
+  /** YYYY-MM-DD of the keep or drop. */
+  readonly decidedOn?: string | undefined;
+  /** Nick's words that decided it: "thread <id>, Nick, \"...\"". */
+  readonly decisionQuote?: string | undefined;
+  /** Why a proposal was dropped. */
+  readonly dropReason?: string | undefined;
+  /** The current memory a dropped proposal duplicated. */
+  readonly duplicateOf?: string | undefined;
   readonly body: string;
   /** Path relative to the ledger root, with forward slashes. */
   readonly path: string;
@@ -262,6 +274,11 @@ export function parseMemoryFile(
     design: asString(data.design),
     pinned: data.pinned === true ? true : undefined,
     keywords: asStringList(data.keywords).length > 0 ? asStringList(data.keywords) : undefined,
+    decidedBy: asString(data.decided_by),
+    decidedOn: asString(data.decided_on),
+    decisionQuote: asString(data.decision_quote),
+    dropReason: asString(data.drop_reason),
+    duplicateOf: asString(data.duplicate_of),
     metadata:
       claudeKind && (CLAUDE_MEMORY_KINDS as readonly string[]).includes(claudeKind)
         ? { type: claudeKind as ClaudeMemoryKind }
@@ -290,6 +307,11 @@ export function serializeMemory(memory: Omit<LedgerMemory, "path">): string {
   if (memory.recordedBy) data.recorded_by = memory.recordedBy;
   if (memory.pinned) data.pinned = true;
   if (memory.keywords && memory.keywords.length > 0) data.keywords = [...memory.keywords];
+  if (memory.decidedBy) data.decided_by = memory.decidedBy;
+  if (memory.decidedOn) data.decided_on = memory.decidedOn;
+  if (memory.decisionQuote) data.decision_quote = memory.decisionQuote;
+  if (memory.dropReason) data.drop_reason = memory.dropReason;
+  if (memory.duplicateOf) data.duplicate_of = memory.duplicateOf;
   const yaml = stringifyYaml(data, { lineWidth: 0 }).trimEnd();
   return `---\n${yaml}\n---\n${memory.body.trim()}\n`;
 }
@@ -305,4 +327,26 @@ export function archivePathOf(scope: string, id: string): string {
 
 export function inboxPathOf(scope: string, id: string): string {
   return `${INBOX_DIR}/${scope}/${id}.md`;
+}
+
+export function droppedPathOf(scope: string, id: string): string {
+  return `${DROPPED_DIR}/${scope}/${id}.md`;
+}
+
+const comparable = (text: string) => text.toLowerCase().replace(/\s+/g, " ").trim();
+
+/**
+ * True when a proposal says exactly what a current memory says: same scope
+ * and type, and the same title and body up to case and whitespace.
+ */
+export function isExactDuplicate(
+  proposal: Pick<LedgerMemory, "scope" | "type" | "title" | "body">,
+  current: Pick<LedgerMemory, "scope" | "type" | "title" | "body">,
+): boolean {
+  return (
+    proposal.scope === current.scope &&
+    proposal.type === current.type &&
+    comparable(proposal.title) === comparable(current.title) &&
+    comparable(proposal.body) === comparable(current.body)
+  );
 }

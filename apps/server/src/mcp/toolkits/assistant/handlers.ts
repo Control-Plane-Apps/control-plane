@@ -50,6 +50,7 @@ import {
   AskResult as ReachAskResult,
   ThreadSendResult as ReachThreadSendResult,
 } from "../../../reach/reachProtocol.ts";
+import * as MemoryLedger from "../../../memory/MemoryLedger.ts";
 import * as OrchestrationEngine from "../../../orchestration/Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
@@ -167,6 +168,17 @@ const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const randomUuid = crypto.randomUUIDv4.pipe(Effect.orDie);
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
+  // Optional so hosts without a ledger (and older tests) still answer the overview.
+  const memoryLedger = yield* Effect.serviceOption(MemoryLedger.MemoryLedger);
+  /** Memory proposals waiting for Keep or Drop; absent when unknown or none. */
+  const memoryInboxCount = Option.match(memoryLedger, {
+    onNone: () => Effect.succeed(0),
+    onSome: (ledger) =>
+      ledger.listProposals.pipe(
+        Effect.map((proposals) => proposals.length),
+        Effect.orElseSucceed(() => 0),
+      ),
+  });
 
   /** The caller, if it is the live global Assistant, with a fresh shell snapshot. */
   const requireAssistant = Effect.fn("AssistantTools.requireAssistant")(function* () {
@@ -270,11 +282,13 @@ const make = Effect.gen(function* () {
             .slice(0, OVERVIEW_WORKSPACE_LIMIT)
             .map((thread) => ({ ...thread, threadId: ThreadId.make(thread.threadId) }))
         : undefined;
+    const memoryWaiting = yield* memoryInboxCount;
     return {
       now: yield* nowIso,
       projects: [...local, ...remoteProjects],
       ...(workspaces !== undefined ? { workspaces } : {}),
       ...(remote.length > 0 ? { machines: remote.map(({ status }) => status) } : {}),
+      ...(memoryWaiting > 0 ? { memoryInbox: memoryWaiting } : {}),
     } satisfies AssistantOverviewResult;
   });
 
