@@ -134,6 +134,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
 
   const installation = Layer.mock(AntigravityInstallation)({
     managedDirectory: root,
+    readCliQuota: () => Effect.succeed([]),
     resolve: () =>
       Effect.gen(function* () {
         if (controls.failResolution) {

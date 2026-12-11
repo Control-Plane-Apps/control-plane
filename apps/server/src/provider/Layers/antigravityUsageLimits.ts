@@ -429,6 +429,9 @@ export function makeAntigravityUsageLimitsReader(input: {
   readonly profileDirectory: string;
   readonly authMethod: AntigravityAuthMethod;
   readonly endpoints?: AntigravityUsageLimitsEndpoints;
+  readonly readCliQuota?: (
+    email: string,
+  ) => Effect.Effect<readonly (typeof AntigravityQuotaSummaryBucket.Type)[]>;
 }) {
   let cachedSession: CachedOAuthSession | undefined;
 
@@ -744,12 +747,9 @@ export function makeAntigravityUsageLimitsReader(input: {
       ),
     );
 
+    const usageLimits = antigravityQuotaToLimits({ checkedAt, ...quotaPayload });
     return {
-      usageLimits: antigravityQuotaToLimits({
-        checkedAt,
-        quota: quotaPayload.quota,
-        summary: quotaPayload.summary,
-      }),
+      usageLimits,
       ...(session.email !== undefined ? { email: session.email } : {}),
       ...(session.plan !== undefined ? { plan: session.plan } : {}),
     };
@@ -776,8 +776,54 @@ export function makeAntigravityUsageLimitsReader(input: {
     ),
   );
 
+  const readWithGroupedQuota = read.pipe(
+    Effect.flatMap((result) => {
+      if (!result?.email || !input.readCliQuota || input.authMethod !== "oauth-personal") {
+        return Effect.succeed(result);
+      }
+      const windows = result.usageLimits.windows;
+      const reported = (kind: "session" | "weekly") =>
+        windows.some((window) => window.kind === kind && /^gemini[-_]/i.test(window.id));
+      if (reported("session") && reported("weekly")) return Effect.succeed(result);
+      return input.readCliQuota(result.email).pipe(
+        Effect.map((buckets) => {
+          // cli usage is a grouped account snapshot. Keep the model probe for a
+          // window the CLI omits, and preserve unrelated windows for other readers.
+          const grouped = antigravityQuotaToLimits({
+            checkedAt: result.usageLimits.checkedAt,
+            summary: { groups: [{ displayName: "Gemini Models", buckets }] },
+          }).windows;
+          if (!grouped.length) return result;
+          const supplemented = grouped.map((group) => {
+            if (group.resetsAt) return group;
+            const native = windows.filter(
+              (window) => /^gemini[-_]/i.test(window.id) && window.kind === group.kind,
+            );
+            const matching =
+              native.length === 1 && native[0]?.usedPercent === group.usedPercent
+                ? native[0]
+                : undefined;
+            return matching?.resetsAt ? { ...group, resetsAt: matching.resetsAt } : group;
+          });
+          const rest = windows.filter(
+            (window) =>
+              !/^gemini[-_]/i.test(window.id) ||
+              !grouped.some((group) => group.kind === window.kind),
+          );
+          return {
+            ...result,
+            usageLimits: makeUsageLimits({
+              checkedAt: result.usageLimits.checkedAt,
+              windows: [...supplemented, ...rest],
+            }),
+          };
+        }),
+      );
+    }),
+  );
+
   return {
-    read,
+    read: readWithGroupedQuota,
     invalidateCache,
   } as const;
 }

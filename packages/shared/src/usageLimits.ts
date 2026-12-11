@@ -136,6 +136,22 @@ export function claudePlanLimitAccounts(
   });
 }
 
+/** Older Antigravity servers can report only the per-model Gemini session. */
+function geminiWindowsOfKind(
+  limits: ServerProviderUsageLimits,
+  kind: "weekly" | "session",
+): ServerProviderUsageWindow[] {
+  return limits.windows
+    .filter((window) => window.kind === kind && /^gemini[-_]/i.test(window.id))
+    .map((window) => ({
+      ...window,
+      // The old per-model fallback uses underscores; the grouped API uses hyphens.
+      id: window.id.replaceAll("-", "_"),
+      label:
+        kind === "weekly" ? "Weekly · Gemini" : window.label.replace(/^Session\b/i, "5h session"),
+    }));
+}
+
 /**
  * Every account with usable windows across the connected environments, one
  * entry per distinct account. The freshest reads supply windows and credits;
@@ -146,6 +162,10 @@ export function collectLimitAccounts(
   planAccounts: readonly LimitAccount[] = [],
 ): readonly LimitAccount[] {
   const accounts = new Map<string, LimitAccount>();
+  const geminiReads = new Map<
+    string,
+    { checkedAt: number; windows: ServerProviderUsageWindow[] }
+  >();
   const creditSources = new Map<string, LimitAccount>();
   const hubRedeems = new Map<string, LimitAccount>();
   const merge = (key: string, next: LimitAccount) => {
@@ -170,9 +190,28 @@ export function collectLimitAccounts(
     ) {
       creditSources.set(key, next);
     }
+    let geminiWindows: ServerProviderUsageWindow[] | undefined;
+    if (next.driver === "antigravity") {
+      // Pick each window's freshest report independently. A partial report from
+      // another linked machine can update the session without erasing the week.
+      geminiWindows = [];
+      for (const kind of ["weekly", "session"] as const) {
+        const readKey = `${key}:${kind}`;
+        const windows = geminiWindowsOfKind(next.limits, kind);
+        const checkedAt = Date.parse(next.limits.checkedAt);
+        const prior = geminiReads.get(readKey);
+        if (windows.length && (!prior || checkedAt > prior.checkedAt)) {
+          geminiReads.set(readKey, { checkedAt, windows });
+        }
+        geminiWindows.push(...(geminiReads.get(readKey)?.windows ?? []));
+      }
+    }
     const previous = accounts.get(key);
     if (!previous) {
-      accounts.set(key, next);
+      accounts.set(
+        key,
+        geminiWindows ? { ...next, limits: { ...next.limits, windows: geminiWindows } } : next,
+      );
       return;
     }
     const fresher = Date.parse(next.limits.checkedAt) > Date.parse(previous.limits.checkedAt);
@@ -204,6 +243,7 @@ export function collectLimitAccounts(
         (creditSource ? creditSource.redeem : (winner.redeem ?? previous.redeem ?? next.redeem)),
       limits: {
         ...winner.limits,
+        ...(geminiWindows ? { windows: geminiWindows } : {}),
         ...(creditSource?.limits.resetCredits
           ? { resetCredits: creditSource.limits.resetCredits }
           : { resetCredits: undefined }),
@@ -348,8 +388,7 @@ export interface LimitPool {
 }
 
 /**
- * Drivers whose card leads the limits view, in this order. Antigravity comes
- * first because one Google plan covers Gemini, Claude and GPT models.
+ * Drivers whose cards lead the limits view, in this order.
  */
 export const LEADING_LIMIT_DRIVERS: readonly string[] = ["antigravity"];
 
@@ -424,20 +463,6 @@ export function collectLimitPools(
   });
 }
 
-/**
- * A line under the card title for what the windows cannot show. Google
- * reports Gemini quota only as a five-hour window (no weekly or daily
- * bucket in retrieveUserQuota or retrieveUserQuotaSummary), so the
- * Antigravity card says so instead of leaving the weekly question open.
- */
-export function limitPoolNote(pool: LimitPool): string | null {
-  if (String(pool.driver) !== "antigravity") return null;
-  const gemini = pool.windows.filter((window) => /^gemini/i.test(window.id));
-  if (gemini.length === 0) return null;
-  if (gemini.some((window) => window.kind === "weekly")) return null;
-  return "Gemini: no weekly limit reported, session limit only.";
-}
-
 function accountSortName(account: LimitAccount): string {
   return (account.displayName ?? account.email ?? account.key).toLowerCase();
 }
@@ -494,6 +519,11 @@ function poolWindows(accounts: readonly LimitAccount[], now: number): readonly L
       resets,
     };
   });
+  if (accounts[0]?.driver === "antigravity") {
+    return pools.sort(
+      (left, right) => Number(right.kind === "weekly") - Number(left.kind === "weekly"),
+    );
+  }
   return pools.sort((left, right) => WINDOW_KIND_ORDER[left.kind] - WINDOW_KIND_ORDER[right.kind]);
 }
 

@@ -5,6 +5,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
+import { readMatchedGeminiQuota } from "../antigravityQuotaCli.ts";
 import { resolveAntigravityTokenPath } from "../antigravityAuthSupport.ts";
 import {
   antigravityQuotaToLimits,
@@ -238,6 +239,79 @@ describe("antigravityQuotaToLimits", () => {
   });
 });
 
+const cliReport = JSON.stringify({
+  status: "SUCCESS",
+  command: {
+    name: "usage",
+    data: {
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [
+            {
+              id: "gemini-weekly",
+              window: "weekly",
+              remaining_fraction: 0.69731205701828,
+              reset_time: "2026-12-17T14:38:24Z",
+            },
+            {
+              id: "gemini-5h",
+              window: "5h",
+              remaining_fraction: 0,
+              reset_time: "2026-12-11T19:27:15Z",
+            },
+          ],
+        },
+        {
+          name: "Claude and GPT models",
+          buckets: [{ id: "3p-weekly", window: "weekly", remaining_fraction: 1 }],
+        },
+      ],
+    },
+  },
+});
+
+describe("account-matched CLI quotas", () => {
+  it.effect("reads both Gemini windows and their resets from the official usage output", () =>
+    Effect.gen(function* () {
+      const buckets = yield* readMatchedGeminiQuota("person@example.com", (args) =>
+        Effect.succeed(
+          args[0] === "login" ? "Signed in as PERSON@example.com (Google OAuth)." : cliReport,
+        ),
+      );
+      const limits = antigravityQuotaToLimits({
+        checkedAt: CHECKED_AT,
+        summary: { groups: [{ displayName: "Gemini Models", buckets }] },
+      });
+      expect(
+        limits.windows.map(({ id, usedPercent, resetsAt }) => [id, usedPercent, resetsAt]),
+      ).toEqual([
+        ["gemini-5h", 100, "2026-12-11T19:27:15.000Z"],
+        ["gemini-weekly", 30.27, "2026-12-17T14:38:24.000Z"],
+      ]);
+    }),
+  );
+
+  it.effect("skips the quota read on a mismatch and discards it after an account switch", () =>
+    Effect.gen(function* () {
+      for (const accounts of [["other"], ["person", "other"]]) {
+        let statusCalls = 0;
+        let quotaCalls = 0;
+        const buckets = yield* readMatchedGeminiQuota("person@example.com", (args) =>
+          Effect.sync(() => {
+            if (args[0] === "login")
+              return `Signed in as ${accounts[statusCalls++]}@example.com (Google OAuth).`;
+            quotaCalls++;
+            return cliReport;
+          }),
+        );
+        expect(buckets).toEqual([]);
+        expect(quotaCalls).toBe(accounts.length - 1);
+      }
+    }),
+  );
+});
+
 it.layer(NodeServices.layer)("makeAntigravityUsageLimitsReader", (it) => {
   it.effect("returns unsupported for API key and Vertex AI modes without HTTP requests", () =>
     Effect.scoped(
@@ -370,9 +444,23 @@ it.layer(NodeServices.layer)("makeAntigravityUsageLimitsReader", (it) => {
           return Effect.die(`unexpected url ${request.url}`);
         });
 
+        let hasCliWeek = false;
+        let hasCliSession = false;
         const reader = makeAntigravityUsageLimitsReader({
           profileDirectory: dir,
           authMethod: "oauth-personal",
+          readCliQuota: (email) =>
+            Effect.sync(() => {
+              expect(email).toBe("nick@example.com");
+              return hasCliWeek
+                ? [
+                    { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0.7 },
+                    ...(hasCliSession
+                      ? [{ bucketId: "gemini-5h", window: "5h", remainingFraction: 0.75 }]
+                      : []),
+                  ]
+                : [];
+            }),
         });
 
         const first = yield* reader.read.pipe(Effect.provideService(HttpClient.HttpClient, client));
@@ -400,6 +488,24 @@ it.layer(NodeServices.layer)("makeAntigravityUsageLimitsReader", (it) => {
         expect(third?.usageLimits.windows[0]?.usedPercent).toBe(25);
         expect(tokenCalls).toBe(2);
         expect(quotaCalls).toBe(4);
+
+        // A partial grouped report supplements the valid per-model session.
+        hasCliWeek = true;
+        const partial = yield* reader.read.pipe(
+          Effect.provideService(HttpClient.HttpClient, client),
+        );
+        expect(partial?.usageLimits.windows.map((entry) => [entry.id, entry.usedPercent])).toEqual([
+          ["gemini_5h", 25],
+          ["gemini-weekly", 30],
+        ]);
+
+        hasCliSession = true;
+        const both = yield* reader.read.pipe(Effect.provideService(HttpClient.HttpClient, client));
+        expect(both?.usageLimits.windows[0]).toMatchObject({
+          id: "gemini-5h",
+          usedPercent: 25,
+          resetsAt: "2026-12-10T19:00:00.000Z",
+        });
       }),
     ),
   );

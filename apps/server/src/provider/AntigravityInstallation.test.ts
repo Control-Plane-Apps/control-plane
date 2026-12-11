@@ -243,6 +243,28 @@ const expectPreviousRelease = Effect.fn("test.expectPreviousAntigravityRelease")
 });
 
 it.layer(NodeServices.layer)("Antigravity installation", (it) => {
+  it.effect("shares a pending quota CLI download and cancels it before removing the runtime", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const stopped = yield* Deferred.make<void>();
+      const { installation, fs, requests } = yield* makeHarness({
+        body: Stream.fromEffect(
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.ensuring(Deferred.succeed(stopped, undefined)),
+          ),
+        ),
+      });
+      expect(yield* installation.readCliQuota("person@example.com")).toEqual([]);
+      yield* Deferred.await(started);
+      expect(yield* installation.readCliQuota("other@example.com")).toEqual([]);
+      expect(requests).toHaveLength(1);
+      yield* installation.remove();
+      yield* Deferred.await(stopped);
+      expect(yield* fs.exists(installation.managedDirectory)).toBe(false);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("reports missing Node before downloading the standalone provider runtime", () =>
     Effect.gen(function* () {
       const { installation, requests, validations } = yield* makeHarness();
