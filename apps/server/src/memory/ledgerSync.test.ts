@@ -118,6 +118,25 @@ describe("ledger sync", () => {
     }
   });
 
+  it("a merge never loses a live memory either machine still has", async () => {
+    const kept = await mac.record({ ...base, scope: "global", title: "Kept", body: "Live." });
+    await syncRound();
+    // Whatever git decides (versions differ on rename handling), simulate the
+    // worst case: the PC's tree loses the live file without archiving it.
+    await pc.withExclusiveGit(async (git) => {
+      await git(["rm", "-q", "--", `global/${kept.memory.id}.md`]);
+      await git(["commit", "-qm", "lossy merge"]);
+      return null;
+    });
+    await mac.record({ ...base, scope: "global", title: "Other", body: "x" });
+    await syncRound();
+    await syncRound();
+    for (const root of [mac.rootDir, pc.rootDir]) {
+      expect((await listCurrent(root)).map((m) => m.id)).toContain(kept.memory.id);
+      expect(gitStatus(root)).toBe("");
+    }
+  });
+
   it("keep beats drop when two machines decide differently", async () => {
     const proposal = await mac.record({
       ...base,

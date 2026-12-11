@@ -155,6 +155,11 @@ export function useAssistantChatChrome(input: {
     [asks, goToThread, pings, projectsById, replyHere],
   );
 
+  // Called on every render, Assistant or not: hooks must run in the same order.
+  const memoryInbox = useMemoryInbox({ poll: true, enabled });
+  const memoryWaiting =
+    memoryInbox.state.phase === "ready" ? memoryInbox.state.proposals.length : 0;
+
   if (!enabled || project === null || environmentId === null || threadId === null) return null;
   const coordinatorId = project.assistant!.coordinatorThreadId;
   const channelThreads = homeThreads
@@ -180,9 +185,6 @@ export function useAssistantChatChrome(input: {
   const tasksReach = assistantSettings?.tasks ?? "edit";
   const openTasks = () => void navigate({ to: "/tasks/$view", params: { view: "today" } });
   const openSettings = () => void navigate({ to: "/settings/assistant" });
-  const memoryInbox = useMemoryInbox({ poll: true });
-  const memoryWaiting =
-    memoryInbox.state.phase === "ready" ? memoryInbox.state.proposals.length : 0;
   const openMemoryInbox = () => void navigate({ to: "/settings/memory" });
 
   const ref = scopeThreadRef(environmentId, threadId);

@@ -566,6 +566,7 @@ export class LedgerWriter {
             resolved.push(path);
           }
         }
+        await this.restoreLiveFromEitherSide(ref);
         await this.enforceArchiveWins();
         const current = await listCurrent(this.root);
         await this.regenerateIndexes(
@@ -672,6 +673,36 @@ export class LedgerWriter {
       return;
     }
     await this.git(["add", "--", path]);
+  }
+
+  /**
+   * A merge never loses a live memory that either machine still has, unless
+   * one of them archived it. git's own result depends on its version and
+   * rename handling (a keep on one machine and a drop on another moved the
+   * same inbox file to two places), so this checks the outcome itself.
+   */
+  private async restoreLiveFromEitherSide(theirs: string) {
+    const archived = new Set<string>();
+    const live = new Map<string, { side: string; path: string }>();
+    for (const side of [theirs, "HEAD"]) {
+      const paths = (await this.git(["ls-tree", "-r", "--name-only", side]))
+        .split("\n")
+        .filter((path) => path.endsWith(".md") && NodePath.posix.basename(path) !== INDEX_FILE);
+      for (const path of paths) {
+        const top = path.split("/")[0];
+        const id = NodePath.posix.basename(path, ".md");
+        if (top === ARCHIVE_DIR) archived.add(id);
+        else if (top === "global" || top === "projects") live.set(path, { side, path });
+      }
+    }
+    for (const { side, path } of live.values()) {
+      if (archived.has(NodePath.posix.basename(path, ".md"))) continue;
+      const present = await NodeFSP.stat(NodePath.join(this.root, path)).then(
+        () => true,
+        () => false,
+      );
+      if (!present) await this.git(["checkout", side, "--", path]);
+    }
   }
 
   /**

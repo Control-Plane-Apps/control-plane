@@ -39,7 +39,13 @@ function isUnsupported(failure: unknown): boolean {
  * The Memory Ledger inbox on this machine's server. The ledger syncs across
  * linked machines, so a Keep or Drop here reaches the others within minutes.
  */
-export function useMemoryInbox(options: { readonly poll?: boolean } = {}) {
+export function useMemoryInbox(
+  options: {
+    readonly poll?: boolean;
+    /** False skips the list request. */ readonly enabled?: boolean;
+  } = {},
+) {
+  const enabled = options.enabled ?? true;
   const environment = usePrimaryEnvironment();
   const connected =
     environment !== null &&
@@ -75,13 +81,13 @@ export function useMemoryInbox(options: { readonly poll?: boolean } = {}) {
   const refresh = useCallback(() => void run({ action: "list" }), [run]);
 
   useEffect(() => {
-    if (!connected) return;
+    if (!connected || !enabled) return;
     // oxlint-disable-next-line react/set-state-in-effect -- The list RPC is the external system; its state lands only after the await.
     refresh();
     if (!options.poll) return;
     const timer = setInterval(refresh, REFRESH_MS);
     return () => clearInterval(timer);
-  }, [connected, options.poll, refresh]);
+  }, [connected, enabled, options.poll, refresh]);
 
   const decide = useCallback(
     async (input: Extract<MemoryInboxInput, { action: "keep" | "drop" }>) => {
