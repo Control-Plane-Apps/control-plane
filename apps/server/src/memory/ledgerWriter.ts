@@ -355,7 +355,11 @@ export class LedgerWriter {
         await this.writeFile(path, serializeMemory(memory));
         const commit = await this.commit(
           `memory: drop proposal ${id}${drop.duplicateOf ? `, duplicate of ${drop.duplicateOf}` : ""}`,
-          [`Decided-by: ${memory.decidedBy}`, `Reason: ${memory.dropReason!.replace(/\n/g, " ")}`, `Machine: ${this.machine}`],
+          [
+            `Decided-by: ${memory.decidedBy}`,
+            `Reason: ${memory.dropReason!.replace(/\n/g, " ")}`,
+            `Machine: ${this.machine}`,
+          ],
         );
         return { commit, memory: { ...memory, path } };
       } catch (cause) {
@@ -546,6 +550,10 @@ export class LedgerWriter {
             "--no-ff",
             "--no-commit",
             "--allow-unrelated-histories",
+            // Moves between inbox/, live, archive/ and dropped/ are adds and
+            // deletes to us; rename detection turns two machines deciding the
+            // same proposal into a rename/rename conflict.
+            "-Xno-renames",
             ref,
           ]);
         } catch {

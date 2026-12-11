@@ -20,7 +20,13 @@ import * as Stream from "effect/Stream";
 import type { Tool } from "effect/unstable/ai";
 
 import * as MemoryLedger from "../../../memory/MemoryLedger.ts";
-import { listArchive, listInbox, readIndex } from "../../../memory/ledgerReader.ts";
+import {
+  findById,
+  listArchive,
+  listDropped,
+  listInbox,
+  readIndex,
+} from "../../../memory/ledgerReader.ts";
 import { ProjectionSnapshotQuery } from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { MemoryToolkitHandlersLive } from "./handlers.ts";
@@ -187,6 +193,165 @@ describe("memory toolkit", () => {
         expect(recall.scopes).toEqual(["global", "projects/hometrace"]);
         const archived = yield* Effect.promise(() => listArchive(root));
         expect(archived.map((memory) => memory.id)).toEqual([old.id]);
+      }),
+    ).pipe(Effect.scoped),
+  );
+
+  it.effect("the proposer drops its own exact duplicate once a current copy exists", () =>
+    withRoot((root) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(root, ["Just keep all the migrated memories please"]);
+        const fields = {
+          type: "preference" as const,
+          title: "No em dashes anywhere",
+          body: "Never use em dashes.",
+          scope: "global",
+        };
+        const proposal = yield* harness.call("memory_record", { ...fields, origin: "agent" });
+        expect(proposal.status).toBe("proposed");
+        const current = yield* harness.call("memory_record", {
+          ...fields,
+          origin: "user",
+          quote: "Just keep all the migrated memories please",
+        });
+        expect(current.status).toBe("current");
+
+        const inbox = yield* harness.call("memory_inbox", {});
+        expect(inbox.proposals.map((p) => p.id)).toEqual([proposal.id]);
+
+        // Supersede still refuses a proposal; drop is the way out.
+        const refused = yield* harness
+          .call("memory_supersede", {
+            ...fields,
+            origin: "user",
+            quote: "Just keep all the migrated memories please",
+            supersedes: [proposal.id],
+          })
+          .pipe(Effect.flip);
+        expect(refused.message).toContain("is a proposal");
+
+        const noDuplicate = yield* harness
+          .call("memory_drop", { id: proposal.id, reason: "duplicate" })
+          .pipe(Effect.flip);
+        expect(noDuplicate.message).toContain("duplicate_of");
+
+        const dropped = yield* harness.call("memory_drop", {
+          id: proposal.id,
+          reason: "Duplicate of the current copy saved after Nick said keep them",
+          duplicate_of: current.id,
+        });
+        expect(dropped).toMatchObject({ id: proposal.id, status: "dropped" });
+        expect(yield* Effect.promise(() => listInbox(root))).toEqual([]);
+        const found = yield* Effect.promise(() => findById(root, proposal.id));
+        expect(found?.location).toBe("dropped");
+        expect(found?.memory.decidedBy).toBe("Inspection nav (gpt-5), its proposer");
+        expect(found?.memory.duplicateOf).toBe(current.id);
+        const recall = yield* harness.call("memory_recall", { query: "em dashes" });
+        expect(recall.hits.map((hit) => hit.id)).toEqual([current.id]);
+      }),
+    ).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "refuses to drop without Nick's words when it is not an exact duplicate or not this thread's",
+    () =>
+      withRoot((root) =>
+        Effect.gen(function* () {
+          const harness = yield* makeHarness(root, ["Remember: sign emails as Nick."]);
+          const current = yield* harness.call("memory_record", {
+            type: "preference",
+            title: "Sign emails as Nick",
+            body: "Sign off as Nick.",
+            scope: "global",
+            origin: "user",
+            quote: "sign emails as Nick",
+          });
+          const near = yield* harness.call("memory_record", {
+            type: "preference",
+            title: "Sign emails as Nick",
+            body: "Sign off as Nick, never N.",
+            scope: "global",
+            origin: "agent",
+          });
+          const notExact = yield* harness
+            .call("memory_drop", { id: near.id, reason: "dup", duplicate_of: current.id })
+            .pipe(Effect.flip);
+          expect(notExact.message).toContain("not an exact duplicate");
+
+          const exact = yield* harness.call("memory_record", {
+            type: "preference",
+            title: "Sign emails as Nick",
+            body: "Sign off as Nick.",
+            scope: "global",
+            origin: "agent",
+          });
+          // Pretend another thread proposed it.
+          const file = NodePath.join(root, "inbox", "global", `${exact.id}.md`);
+          const text = yield* Effect.promise(() => NodeFSP.readFile(file, "utf8"));
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(file, text.replace("thread thread-1,", "thread thread-9,")),
+          );
+          const otherThread = yield* harness
+            .call("memory_drop", { id: exact.id, reason: "dup", duplicate_of: current.id })
+            .pipe(Effect.flip);
+          expect(otherThread.message).toContain("only the thread that proposed it");
+          expect(
+            (yield* Effect.promise(() => listInbox(root))).map((m) => m.id).toSorted(),
+          ).toEqual([near.id, exact.id].toSorted());
+          expect(yield* Effect.promise(() => listDropped(root))).toEqual([]);
+        }),
+      ).pipe(Effect.scoped),
+  );
+
+  it.effect("drops or keeps on Nick's exact words, and refuses words he never wrote", () =>
+    withRoot((root) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(root, [
+          "Drop the tabs one, it's wrong.",
+          "Keep the plain rows memory.",
+        ]);
+        const tabs = yield* harness.call("memory_record", {
+          type: "design",
+          title: "Use tabs",
+          body: "Tabs.",
+          origin: "agent",
+        });
+        const rows = yield* harness.call("memory_record", {
+          type: "design",
+          title: "Use plain rows",
+          body: "Plain rows, no boxes.",
+          origin: "agent",
+        });
+        const fake = yield* harness
+          .call("memory_accept", { id: rows.id, quote: "keep every memory forever" })
+          .pipe(Effect.flip);
+        expect(fake.message).toContain("quote was not found");
+
+        const kept = yield* harness.call("memory_accept", {
+          id: rows.id,
+          quote: "Keep the plain rows memory",
+        });
+        expect(kept).toMatchObject({ id: rows.id, status: "current" });
+        const live = yield* Effect.promise(() => findById(root, rows.id));
+        expect(live?.location).toBe("live");
+        expect(live?.memory.decidedBy).toBe("Inspection nav (gpt-5) for Nick");
+        expect(live?.memory.decisionQuote).toBe(
+          'thread thread-1, Nick, "Keep the plain rows memory"',
+        );
+        expect(live?.memory.source).toContain("proposed by Inspection nav (gpt-5)");
+
+        yield* harness.call("memory_drop", {
+          id: tabs.id,
+          reason: "Nick said it is wrong",
+          quote: "Drop the tabs one, it's wrong",
+        });
+        expect((yield* Effect.promise(() => listDropped(root))).map((m) => m.id)).toEqual([
+          tabs.id,
+        ]);
+        const again = yield* harness
+          .call("memory_accept", { id: tabs.id, quote: "Keep the plain rows memory" })
+          .pipe(Effect.flip);
+        expect(again.message).toContain("It is dropped");
       }),
     ).pipe(Effect.scoped),
   );

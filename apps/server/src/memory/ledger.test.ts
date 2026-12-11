@@ -239,9 +239,103 @@ describe("LedgerWriter", () => {
       body: "x",
       status: "proposed",
     });
-    await writer.dropProposal(proposal.memory.id, "Nick");
-    expect(await findById(root, proposal.memory.id)).toBeNull();
+    const commits = commitCount(root);
+    const dropped = await writer.dropProposal(proposal.memory.id, {
+      decidedBy: "Nick (Control Plane app)",
+      reason: "Not true",
+    });
+    expect(commitCount(root)).toBe(commits + 1);
+    const found = await findById(root, proposal.memory.id);
+    expect(found?.location).toBe("dropped");
+    expect(found?.memory.path).toBe(`dropped/global/${proposal.memory.id}.md`);
+    expect(found?.memory.status).toBe("dropped");
+    expect(found?.memory.dropReason).toBe("Not true");
+    expect(found?.memory.decidedBy).toBe("Nick (Control Plane app)");
+    expect(found?.memory.recordedBy).toBe(proposal.memory.recordedBy);
+    expect(dropped.memory.path).toBe(found?.memory.path);
+    expect(await listInbox(root)).toHaveLength(0);
+    expect(await recall(root, { query: "junk" })).toEqual([]);
     expect(gitLog(root)).toContain(`memory: drop proposal ${proposal.memory.id}`);
+    expect(gitStatus(root)).toBe("");
+    await expect(writer.dropProposal(proposal.memory.id, "Nick")).rejects.toThrow(/No proposal/);
+    await expect(
+      writer.record({
+        ...base,
+        id: proposal.memory.id,
+        scope: "global",
+        title: "t",
+        body: "b",
+        status: "current",
+      }),
+    ).rejects.toThrow(/already exists/);
+  });
+
+  it("keeps a proposal with its id, source and recorder plus the decision", async () => {
+    const proposal = await writer.record({
+      ...base,
+      scope: "global",
+      title: "Use plain rows",
+      body: "Desktop Tasks uses plain rows.",
+      source: "thread t-1, proposed by Agent (model)",
+      status: "proposed",
+    });
+    const kept = await writer.keepProposal(proposal.memory.id, {
+      decidedBy: "Assistant (model) for Nick",
+      quote: 'thread t-2, Nick, "keep the plain rows one"',
+    });
+    expect(kept.memory.id).toBe(proposal.memory.id);
+    expect(kept.memory.status).toBe("current");
+    expect(kept.memory.source).toBe("thread t-1, proposed by Agent (model)");
+    expect(kept.memory.recordedBy).toBe(proposal.memory.recordedBy);
+    const found = await findById(root, proposal.memory.id);
+    expect(found?.location).toBe("live");
+    expect(found?.memory.decidedBy).toBe("Assistant (model) for Nick");
+    expect(found?.memory.decisionQuote).toBe('thread t-2, Nick, "keep the plain rows one"');
+    expect(await readIndex(root, "global")).toContain("Use plain rows");
+  });
+
+  it("drops an exact duplicate only when it matches the current memory", async () => {
+    const current = await writer.record({
+      ...base,
+      scope: "global",
+      title: "No em dashes",
+      body: "Never use em dashes.",
+      status: "current",
+    });
+    const same = await writer.record({
+      ...base,
+      scope: "global",
+      title: "No  em dashes",
+      body: "never use em dashes.",
+      status: "proposed",
+    });
+    const different = await writer.record({
+      ...base,
+      scope: "global",
+      title: "No em dashes",
+      body: "Never use em dashes, also no en dashes.",
+      status: "proposed",
+    });
+    const asDuplicate = {
+      decidedBy: "Agent, its proposer",
+      reason: "duplicate",
+      duplicateOf: current.memory.id,
+      requireExactDuplicate: true,
+    };
+    await expect(writer.dropProposal(different.memory.id, asDuplicate)).rejects.toThrow(
+      /not an exact duplicate/,
+    );
+    await expect(
+      writer.dropProposal(same.memory.id, { ...asDuplicate, duplicateOf: different.memory.id }),
+    ).rejects.toThrow(/not a current memory/);
+    await expect(
+      writer.dropProposal(same.memory.id, { ...asDuplicate, duplicateOf: undefined }),
+    ).rejects.toThrow(/duplicateOf/);
+    await writer.dropProposal(same.memory.id, asDuplicate);
+    const found = await findById(root, same.memory.id);
+    expect(found?.memory.duplicateOf).toBe(current.memory.id);
+    expect((await listInbox(root)).map((m) => m.id)).toEqual([different.memory.id]);
+    expect(gitStatus(root)).toBe("");
   });
 
   it("scrubs secrets before the write", async () => {
