@@ -191,7 +191,17 @@ const carrySavedAntigravityAccount = (
   // keep their own status; only a passed health check reads as ready.
   const status =
     nextProvider.installed && nextProvider.status === "warning" ? "ready" : nextProvider.status;
-  return { auth: previousProvider.auth, status };
+  // A fresh usage read names the account (email, plan) before any session
+  // starts. Keep that over the saved snapshot, which may predate it; without
+  // the email, the same Google account on two machines shows as two rows.
+  return {
+    auth: {
+      ...previousProvider.auth,
+      ...(nextProvider.auth.email !== undefined ? { email: nextProvider.auth.email } : {}),
+      ...(nextProvider.auth.label !== undefined ? { label: nextProvider.auth.label } : {}),
+    },
+    status,
+  };
 };
 
 export const mergeProviderSnapshot = (

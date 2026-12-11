@@ -20,6 +20,7 @@ import {
   elapsedShare,
   formatResetsIn,
   limitsNotice,
+  limitPoolNote,
   paceOf,
   providersWithLimits,
   remainingPercent,
@@ -200,6 +201,68 @@ describe("pools", () => {
     });
     // The fresher native snapshot wins; the hub row is pre-filtered by email.
     expect(accounts[0]?.limits.windows[0]?.usedPercent).toBe(55);
+  });
+
+  it("puts the Antigravity card first and shows one account signed in on two machines once", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const codex = provider({
+      usageLimits: { checkedAt, windows: [window] },
+    });
+    const agy = provider({
+      driver: antigravity,
+      instanceId: ProviderInstanceId.make("antigravity"),
+      displayName: "Antigravity",
+      auth: { status: "authenticated", email: "person@example.com", label: "Google AI Ultra" },
+      usageLimits: {
+        checkedAt,
+        windows: [
+          { ...window, id: "gemini_5h", label: "Session · Gemini" },
+          { ...window, id: "third_party_5h", label: "Session · Claude & GPT" },
+          { ...weekly, id: "third_party_weekly", label: "Weekly · Claude & GPT", usedPercent: 0 },
+        ],
+      },
+    });
+    const input = new Map([
+      [EnvironmentId.make("env-a"), { ...laptop, serverConfig: { providers: [codex, agy] } }],
+      [
+        EnvironmentId.make("env-b"),
+        { entry: { target: { label: "Mini" } }, serverConfig: { providers: [codex, agy] } },
+      ],
+    ]);
+    const pools = collectLimitPools(collectLimitAccounts(input), now);
+    expect(pools.map((pool) => String(pool.driver))).toEqual(["antigravity", "codex"]);
+    expect(pools[0]?.accounts).toHaveLength(1);
+    expect(pools[0]?.accounts[0]?.environments.map((entry) => entry.label)).toEqual([
+      "Laptop",
+      "Mini",
+    ]);
+    // Session windows come before the weekly one.
+    expect(pools[0]?.windows.map((entry) => entry.kind)).toEqual(["session", "session", "weekly"]);
+    // Gemini leads, and the card says Google reports no Gemini weekly limit.
+    expect(pools[0]?.windows[0]?.id).toBe("gemini_5h");
+    expect(limitPoolNote(pools[0]!)).toBe("Gemini: no weekly limit reported, session limit only.");
+    expect(limitPoolNote(pools[1]!)).toBeNull();
+  });
+
+  it("drops the Gemini note once a Gemini weekly window is reported", () => {
+    const agy = provider({
+      driver: ProviderDriverKind.make("antigravity"),
+      instanceId: ProviderInstanceId.make("antigravity"),
+      usageLimits: {
+        checkedAt,
+        windows: [
+          { ...window, id: "gemini_5h" },
+          { ...weekly, id: "gemini_weekly", usedPercent: 10 },
+        ],
+      },
+    });
+    const pools = collectLimitPools(
+      collectLimitAccounts(
+        new Map([[EnvironmentId.make("env-a"), { ...laptop, serverConfig: { providers: [agy] } }]]),
+      ),
+      now,
+    );
+    expect(limitPoolNote(pools[0]!)).toBeNull();
   });
 
   it("takes windows from a fresher hub read but credits and redeem from the native instance", () => {

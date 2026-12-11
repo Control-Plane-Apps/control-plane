@@ -1243,6 +1243,31 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsModule.layerTest(), Te
           assert.deepStrictEqual(mergeProviderSnapshot(merged, restartProbe), merged);
         });
 
+        it("keeps the email and plan a usage read found over the saved account", () => {
+          // The saved snapshot predates the usage read, so it has no email.
+          // Without the email the same Google account on two machines could
+          // not be merged on the limits page.
+          const usageRead = {
+            ...restartProbe,
+            auth: {
+              status: "unknown",
+              type: "oauth-personal",
+              email: "person@example.com",
+              label: "Google AI Ultra",
+            },
+          } as const satisfies ServerProvider;
+          const merged = mergeProviderSnapshot(signedIn, usageRead);
+          assert.deepStrictEqual(merged.auth, {
+            status: "authenticated",
+            type: "oauth-personal",
+            label: "Google AI Ultra",
+            email: "person@example.com",
+          });
+          assert.equal(merged.status, "ready");
+          // A later probe without a usage read keeps what the read found.
+          assert.deepStrictEqual(mergeProviderSnapshot(merged, restartProbe).auth, merged.auth);
+        });
+
         it("carries the account through the boot probe and a failed probe without hiding them", () => {
           const booting = {
             ...restartProbe,
