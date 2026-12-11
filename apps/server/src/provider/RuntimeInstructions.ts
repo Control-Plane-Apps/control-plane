@@ -17,7 +17,11 @@ export const MEMORY_LEDGER_INSTRUCTIONS = `<memory_ledger>
 When the ${MCP_SERVER_NAME} MCP server exposes memory_recall, memory_record and memory_supersede, they hold the user's decisions, preferences, corrections and approved designs for every agent and model. Before work where the user may already have said how they want it done, call memory_recall. When the user says remember, from now on, always, never or don't ever, or corrects you, save it at once with memory_record (or memory_supersede when it replaces a remembered rule), origin user and their exact words in quote: do not ask first. Save your own inferences with origin agent; they wait in the user's inbox. Never put secrets in a memory.
 </memory_ledger>`;
 
-/** Harnesses that resend these instructions with every prompt get the Project pointer, not the inlined files. */
+/**
+ * Harnesses that resend these instructions with every prompt get the Project
+ * pointer by default. Their adapters pass projectForm "inline" on a session's
+ * first prompt, so the memory indexes still arrive once, then the pointer.
+ */
 const POINTER_HARNESSES = new Set(["Cursor", "Grok", "Antigravity"]);
 
 /**

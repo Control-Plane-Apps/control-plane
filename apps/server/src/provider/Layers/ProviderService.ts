@@ -59,6 +59,8 @@ import { appendUserInputAttachmentPaths } from "../userInputAttachments.ts";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import * as ServerConfig from "../../config.ts";
 import * as DeviceService from "../../device/DeviceService.ts";
+import { LEDGER_DIR } from "../../memory/MemoryLedger.ts";
+import { projectSlugOf } from "../../memory/schema.ts";
 import { ensureAgentDeviceShim } from "../../device/AgentDeviceShim.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import {
@@ -86,6 +88,7 @@ import * as ProviderEventLoggers from "./ProviderEventLoggers.ts";
 import * as AnalyticsService from "../../telemetry/AnalyticsService.ts";
 import * as McpProviderSession from "../../mcp/McpProviderSession.ts";
 import * as AssistantRuntime from "../assistantRuntime.ts";
+import { ledgerMemoryDirs } from "../projectMemory.ts";
 import * as GlobalInstructions from "../globalInstructions.ts";
 import * as McpSessionRegistry from "../../mcp/McpSessionRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
@@ -970,6 +973,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             projection: projectionQuery.value,
             readFile: readFileOrEmpty,
             listFiles: listFilesOrEmpty,
+            // The Memory Ledger's pinned indexes: global, then this Project's scope.
+            extraMemoryDirs: (project) =>
+              ledgerMemoryDirs(
+                pathService.join(serverConfig.stateDir, LEDGER_DIR),
+                projectSlugOf(project),
+              ),
             global,
           }),
         )

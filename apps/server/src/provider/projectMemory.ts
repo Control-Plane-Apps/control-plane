@@ -27,8 +27,13 @@ import { capUtf8 } from "../orchestration/agentProtocol.ts";
 
 /** Standing rules: the index file's prose sections plus `pinned: true` memories, per scope. */
 export const MEMORY_PINNED_BUDGET_BYTES = 8_192;
-/** The index's link lines (one per memory), per scope. */
+/** The index's link lines (one per memory), per agent across scopes. */
 export const MEMORY_INDEX_BUDGET_BYTES = 16_384;
+/**
+ * The Ledger's global index takes at most this much of the index budget; the
+ * Project's own scopes (its folder, then its Ledger scope) share the rest.
+ */
+export const MEMORY_GLOBAL_INDEX_BUDGET_BYTES = 6_144;
 /** Task-matched memories inlined in full, per agent across scopes. */
 export const MEMORY_MATCHED_BUDGET_BYTES = 16_384;
 /** One memory or section never takes more than this. */
@@ -59,6 +64,33 @@ export interface MemoryScopeDir {
    * so the same memories are not delivered twice.
    */
   readonly indexOnly?: boolean | undefined;
+  /** A Memory Ledger scope. Its memories win over a Project folder's copies with the same id. */
+  readonly ledger?: boolean | undefined;
+  /** The Ledger's archive folder for this scope: ids filed there are retired everywhere. */
+  readonly archiveDir?: string | undefined;
+  /** At most this much of the shared index budget; defaults to all that is left. */
+  readonly indexBudgetBytes?: number | undefined;
+}
+
+/**
+ * The Memory Ledger's scopes for one Project: global for every agent, then
+ * projects/<slug>. Each is a folder with INDEX.md and its memories; inbox/ and
+ * archive/ sit beside them at the Ledger root, so proposals are never loaded
+ * and archived ids retire any copy of them.
+ */
+export function ledgerMemoryDirs(ledgerRoot: string, projectSlug: string): MemoryScopeDir[] {
+  const dir = (scope: string): MemoryScopeDir => ({
+    scope,
+    root: NodePath.join(ledgerRoot, ...scope.split("/")),
+    indexName: "INDEX.md",
+    topicDir: "",
+    ledger: true,
+    archiveDir: NodePath.join(ledgerRoot, "archive", ...scope.split("/")),
+  });
+  return [
+    { ...dir("global"), indexBudgetBytes: MEMORY_GLOBAL_INDEX_BUDGET_BYTES },
+    ...(projectSlug ? [dir(`projects/${projectSlug}`)] : []),
+  ];
 }
 
 /** The Project folder as a memory scope. */
@@ -90,6 +122,8 @@ export interface LoadedMemoryScope {
   readonly entries: ReadonlyArray<MemoryEntry>;
   /** True when the index is a legacy single file with no topic files. */
   readonly legacy: boolean;
+  /** Ledger only: ids filed in this scope's archive. */
+  readonly archivedIds?: ReadonlyArray<string> | undefined;
 }
 
 export interface MemoryIo {
@@ -245,10 +279,13 @@ export function parseMemoryFile(input: {
 export const loadMemoryScope = Effect.fnUntraced(function* (dir: MemoryScopeDir, io: MemoryIo) {
   const indexPath = NodePath.join(dir.root, dir.indexName);
   const indexText = yield* io.readFile(indexPath);
-  if (dir.indexOnly) {
-    // Not legacy: link lines to the (unloaded) topic files are dropped as missing.
-    return { dir, indexPath, indexText, entries: [], legacy: false } satisfies LoadedMemoryScope;
-  }
+  const archivedIds =
+    dir.archiveDir && io.listFiles
+      ? (yield* io.listFiles(dir.archiveDir))
+          .map((path) => path.replaceAll("\\", "/"))
+          .filter((path) => path.endsWith(".md"))
+          .map((path) => NodePath.posix.basename(path, ".md"))
+      : undefined;
   const topicRoot = dir.topicDir ? NodePath.join(dir.root, dir.topicDir) : dir.root;
   const listed = io.listFiles ? yield* io.listFiles(topicRoot) : [];
   const topicFiles = listed
@@ -258,8 +295,17 @@ export const loadMemoryScope = Effect.fnUntraced(function* (dir: MemoryScopeDir,
     .map((path) => (dir.topicDir ? `${dir.topicDir}/${path}` : path))
     .filter((path) => path !== dir.indexName)
     .toSorted();
-  if (topicFiles.length === 0) {
-    return { dir, indexPath, indexText, entries: [], legacy: true } satisfies LoadedMemoryScope;
+  if (topicFiles.length === 0 || dir.indexOnly) {
+    // A single MEMORY.md stays legacy even when indexOnly, so it keeps its whole budget.
+    // Otherwise indexOnly drops the topic files, and their index lines go as missing.
+    return {
+      dir,
+      indexPath,
+      indexText,
+      entries: [],
+      legacy: topicFiles.length === 0,
+      archivedIds,
+    } satisfies LoadedMemoryScope;
   }
   const entries: MemoryEntry[] = [];
   for (const relativePath of topicFiles) {
@@ -267,7 +313,14 @@ export const loadMemoryScope = Effect.fnUntraced(function* (dir: MemoryScopeDir,
     if (!text.trim()) continue;
     entries.push(parseMemoryFile({ scope: dir.scope, root: dir.root, relativePath, text }));
   }
-  return { dir, indexPath, indexText, entries, legacy: false } satisfies LoadedMemoryScope;
+  return {
+    dir,
+    indexPath,
+    indexText,
+    entries,
+    legacy: false,
+    archivedIds,
+  } satisfies LoadedMemoryScope;
 });
 
 export const loadMemoryScopes = Effect.fnUntraced(function* (
@@ -279,6 +332,48 @@ export const loadMemoryScopes = Effect.fnUntraced(function* (
   return scopes;
 });
 
+/**
+ * The Ledger wins where it and a Project folder both hold a memory: a folder
+ * memory whose id is in a Ledger scope (current there, or archived and so
+ * retired) is dropped, along with its index line. Folder memories the Ledger
+ * lacks stay, so a rule written to the folder after the import still reaches
+ * agents. `diverged` names ids whose folder text differs from the Ledger copy:
+ * the folder was edited after the import and the Ledger copy may be stale.
+ */
+export function shadowLedgerCopies(scopes: ReadonlyArray<LoadedMemoryScope>): {
+  readonly scopes: ReadonlyArray<LoadedMemoryScope>;
+  readonly shadowed: ReadonlyArray<string>;
+  readonly diverged: ReadonlyArray<string>;
+} {
+  const ledgerBodies = new Map<string, string>();
+  const ledgerArchived = new Set<string>();
+  for (const scope of scopes) {
+    if (!scope.dir.ledger) continue;
+    for (const entry of scope.entries) ledgerBodies.set(entry.id, entry.body);
+    for (const id of scope.archivedIds ?? []) ledgerArchived.add(id);
+  }
+  if (ledgerBodies.size === 0 && ledgerArchived.size === 0) {
+    return { scopes, shadowed: [], diverged: [] };
+  }
+  const shadowed: string[] = [];
+  const diverged: string[] = [];
+  const normalize = (text: string) => text.replaceAll(/\s+/g, " ").trim();
+  const result = scopes.map((scope) => {
+    if (scope.dir.ledger) return scope;
+    const entries = scope.entries.filter((entry) => {
+      const ledgerBody = ledgerBodies.get(entry.id);
+      if (ledgerBody === undefined && !ledgerArchived.has(entry.id)) return true;
+      shadowed.push(entry.id);
+      if (ledgerBody !== undefined && normalize(ledgerBody) !== normalize(entry.body)) {
+        diverged.push(entry.id);
+      }
+      return false;
+    });
+    return entries.length === scope.entries.length ? scope : { ...scope, entries };
+  });
+  return { scopes: result, shadowed, diverged };
+}
+
 // ---------------------------------------------------------------------------
 // Selection
 
@@ -286,6 +381,7 @@ export const loadMemoryScopes = Effect.fnUntraced(function* (
 export function retiredIds(scopes: ReadonlyArray<LoadedMemoryScope>): ReadonlySet<string> {
   const retired = new Set<string>();
   for (const scope of scopes) {
+    for (const id of scope.archivedIds ?? []) retired.add(id);
     for (const entry of scope.entries) {
       if (RETIRED_STATUSES.has(entry.status)) retired.add(entry.id);
     }
@@ -494,7 +590,8 @@ function renderScope(
   task: ReadonlySet<string>,
   retired: ReadonlySet<string>,
   matchedLeftIn: number,
-): ScopeRender & { readonly matchedLeft: number } {
+  indexPoolIn: number = MEMORY_INDEX_BUDGET_BYTES,
+): ScopeRender & { readonly matchedLeft: number; readonly indexUsed: number } {
   const live = new Map<string, MemoryEntry>();
   for (const entry of scope.entries) {
     if (!retired.has(entry.id)) live.set(entry.path, entry);
@@ -613,8 +710,12 @@ function renderScope(
       : scoreText(text, "", task);
   };
   // Headings and "N more" lines come out of the same budget.
+  const indexBudget = Math.max(
+    0,
+    Math.min(indexPoolIn, scope.dir.indexBudgetBytes ?? MEMORY_INDEX_BUDGET_BYTES),
+  );
   let indexLeft =
-    MEMORY_INDEX_BUDGET_BYTES -
+    indexBudget -
     linkSections.reduce(
       (sum, section) => sum + bytes(section.heading) + 1 + 96 + bytes(scope.indexPath),
       0,
@@ -696,6 +797,7 @@ function renderScope(
     listed,
     matchedPaths,
     matchedLeft,
+    indexUsed: linkLines.length > 0 ? bytes(indexText) : 0,
   };
 }
 
@@ -714,9 +816,12 @@ export function renderMemory(input: {
   let indexBytes = 0;
   let matchedBytes = 0;
   let matchedLeft = MEMORY_MATCHED_BUDGET_BYTES;
+  // One index budget for the agent: the global scope is capped, the rest share what is left.
+  let indexPool = MEMORY_INDEX_BUDGET_BYTES;
   for (const scope of input.scopes) {
-    const rendered = renderScope(scope, task, retired, matchedLeft);
+    const rendered = renderScope(scope, task, retired, matchedLeft, indexPool);
     matchedLeft = rendered.matchedLeft;
+    indexPool = Math.max(0, indexPool - rendered.indexUsed);
     parts.push(...rendered.parts);
     pinnedBytes += rendered.pinnedBytes;
     indexBytes += rendered.indexBytes;
