@@ -22,6 +22,7 @@ import { type ReactNode, useCallback, useMemo } from "react";
 
 import { useComposerHandleContext } from "~/composerHandleContext";
 import { setComposerReply } from "../chat/composerReplyContext";
+import { useMemoryInbox } from "../settings/useMemoryInbox";
 import type { StatusReplyTag } from "../status/statusReplyStore";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { useAssistantOverviewStore } from "./assistantOverviewStore";
@@ -179,6 +180,10 @@ export function useAssistantChatChrome(input: {
   const tasksReach = assistantSettings?.tasks ?? "edit";
   const openTasks = () => void navigate({ to: "/tasks/$view", params: { view: "today" } });
   const openSettings = () => void navigate({ to: "/settings/assistant" });
+  const memoryInbox = useMemoryInbox({ poll: true });
+  const memoryWaiting =
+    memoryInbox.state.phase === "ready" ? memoryInbox.state.proposals.length : 0;
+  const openMemoryInbox = () => void navigate({ to: "/settings/memory" });
 
   const ref = scopeThreadRef(environmentId, threadId);
   const openBoard = (board: StatusBoard) => {
@@ -223,6 +228,7 @@ export function useAssistantChatChrome(input: {
         needsYou={needsYou}
         needsYouStatus={needsYouState}
         tasksToday={tasksReach === "off" ? null : { count: tasksTodayCount, onOpen: openTasks }}
+        memoryInbox={{ count: memoryWaiting, onOpen: openMemoryInbox }}
       />
     ),
     statusBoard: (

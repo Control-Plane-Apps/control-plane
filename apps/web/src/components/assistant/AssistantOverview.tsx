@@ -51,6 +51,26 @@ export interface AssistantOverviewProps {
   >;
   /** Today's tasks once the Tasks feature is available; null hides the row. */
   readonly tasksToday?: { readonly count: number; readonly onOpen: () => void } | null;
+  /** Memory proposals waiting for Keep or Drop; hidden at zero. */
+  readonly memoryInbox?: { readonly count: number; readonly onOpen: () => void } | null;
+}
+
+/** "3 memories waiting", a quiet link to Settings > Memory inbox. */
+export function MemoryInboxPointer(props: { readonly count: number; readonly onOpen: () => void }) {
+  if (props.count <= 0) return null;
+  return (
+    <button
+      type="button"
+      className="flex cursor-pointer items-center gap-1.5 text-left text-xs text-muted-foreground hover:text-foreground"
+      onClick={props.onOpen}
+      data-testid="assistant-memory-inbox"
+    >
+      <span className="font-medium text-foreground tabular-nums">{props.count}</span>
+      {props.count === 1 ? "memory waiting" : "memories waiting"}
+      <span className="flex-1" />
+      <span className="font-medium">Keep or drop</span>
+    </button>
+  );
 }
 
 export function AssistantOverview(props: AssistantOverviewProps) {
@@ -97,6 +117,9 @@ export function AssistantOverview(props: AssistantOverviewProps) {
       data-testid="assistant-overview"
     >
       {props.tasksToday ? <AssistantTodayTasks onOpenTasks={props.tasksToday.onOpen} /> : null}
+      {props.memoryInbox ? (
+        <MemoryInboxPointer count={props.memoryInbox.count} onOpen={props.memoryInbox.onOpen} />
+      ) : null}
       <h3 className="flex items-center gap-1.5 text-xs font-medium">
         Decide<span className="text-muted-foreground tabular-nums">{needsYou.length}</span>
       </h3>
