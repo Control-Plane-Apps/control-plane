@@ -81,6 +81,10 @@ Grok reports the remaining subscription allowance and reset time for its current
 after signing in with `grok login`. Explicit `XAI_API_KEY` connections and custom authentication
 or endpoint configurations do not report subscription limits.
 
+Antigravity reports remaining Gemini and third-party model quota windows and reset times when
+signed in with a Google account (`oauth-personal` or `oauth-business`). Gemini API key and Vertex
+AI connections do not report subscription limits.
+
 API-key accounts may not report subscription limits. This also applies to Claude connections
 using a proxy through `ANTHROPIC_AUTH_TOKEN`.
 

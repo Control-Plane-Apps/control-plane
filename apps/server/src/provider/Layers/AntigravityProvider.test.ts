@@ -111,7 +111,11 @@ const testLayer = Layer.merge(
 type ProbeError = EffectAcpErrors.AcpError | ProviderSetupError;
 
 const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
-  options: { readonly enabled?: boolean; readonly safe?: boolean } = {},
+  options: {
+    readonly enabled?: boolean;
+    readonly safe?: boolean;
+    readonly readUsageLimits?: Parameters<typeof makeAntigravityProvider>[1]["readUsageLimits"];
+  } = {},
 ) {
   const initialProbe = yield* Deferred.make<EffectAcpSchema.InitializeResponse, ProbeError>();
   const probeCalls = yield* Ref.make(0);
@@ -132,6 +136,9 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
         Effect.andThen(Ref.get(safety)),
         Effect.flatten,
       ),
+      ...(options.readUsageLimits !== undefined
+        ? { readUsageLimits: options.readUsageLimits }
+        : {}),
     },
   );
   const initialUpdate = yield* Stream.toPull(
@@ -640,5 +647,73 @@ it.layer(testLayer)("Antigravity provider snapshots", (it) => {
         expect(yield* Ref.get(harness.probeCalls)).toBe(1);
       }),
     ),
+  );
+
+  it.effect(
+    "publishes probed usage limits with account metadata, preserves last good windows across transient errors, and clears on sign-out",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let readCount = 0;
+          const harness = yield* makeHarness({
+            readUsageLimits: Effect.sync(() => {
+              readCount += 1;
+              if (readCount === 1) {
+                return {
+                  email: "nick@example.com",
+                  plan: "Google AI Ultra",
+                  usageLimits: {
+                    checkedAt: "2026-12-10T15:00:00.000Z",
+                    windows: [
+                      {
+                        id: "gemini_5h",
+                        kind: "session" as const,
+                        label: "Session · Gemini",
+                        usedPercent: 12.5,
+                        windowDurationMins: 300,
+                        resetsAt: "2026-12-10T20:00:00.000Z",
+                      },
+                    ],
+                  },
+                };
+              }
+              return {
+                usageLimits: {
+                  checkedAt: "2026-12-10T15:01:00.000Z",
+                  windows: [],
+                  unavailable: {
+                    reason: "probeFailed" as const,
+                    message: "Antigravity could not read usage limits.",
+                  },
+                },
+              };
+            }),
+          });
+          yield* harness.initialize;
+
+          const afterFirst = yield* harness.provider.snapshot.getSnapshot;
+          expect(afterFirst.usageLimits?.windows).toHaveLength(1);
+          expect(afterFirst.usageLimits?.windows[0]?.id).toBe("gemini_5h");
+          expect(afterFirst.auth.email).toBe("nick@example.com");
+          expect(afterFirst.auth.label).toBe("Google AI Ultra");
+
+          // Starting a session keeps discovered email and plan label.
+          yield* harness.provider.onSessionStarted(started);
+          const afterSession = yield* harness.provider.snapshot.getSnapshot;
+          expect(afterSession.auth.email).toBe("nick@example.com");
+          expect(afterSession.auth.label).toBe("Google AI Ultra");
+
+          // Transient probe failure preserves the last good windows.
+          const afterRetry = yield* harness.provider.snapshot.refresh;
+          expect(afterRetry.usageLimits?.windows).toHaveLength(1);
+          expect(afterRetry.usageLimits?.windows[0]?.usedPercent).toBe(12.5);
+
+          // Signing out drops usage limits and account metadata.
+          yield* harness.provider.onSignedOut;
+          const afterSignOut = yield* harness.provider.snapshot.getSnapshot;
+          expect(afterSignOut.usageLimits).toBeUndefined();
+          expect(afterSignOut.auth.email).toBeUndefined();
+        }),
+      ),
   );
 });

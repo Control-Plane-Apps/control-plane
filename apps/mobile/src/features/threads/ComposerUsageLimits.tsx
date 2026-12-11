@@ -9,6 +9,9 @@ const DRIVER_LABEL: Partial<Record<string, string>> = {
   codex: "Codex",
   claudeAgent: "Claude",
   grok: "Grok",
+  antigravity: "Antigravity",
+  cursor: "Cursor",
+  opencode: "OpenCode",
 };
 
 /**

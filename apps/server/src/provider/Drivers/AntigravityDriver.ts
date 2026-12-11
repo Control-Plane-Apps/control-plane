@@ -14,6 +14,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import { HttpClient } from "effect/unstable/http";
 import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 import type { AcpError } from "effect-acp/errors";
 
@@ -50,6 +51,7 @@ import {
 import { ProviderDriverError } from "../Errors.ts";
 import { makeAntigravityAdapter } from "../Layers/AntigravityAdapter.ts";
 import { makeAntigravityProvider } from "../Layers/AntigravityProvider.ts";
+import { makeAntigravityUsageLimitsReader } from "../Layers/antigravityUsageLimits.ts";
 import { ProviderEventLoggers } from "../Layers/ProviderEventLoggers.ts";
 import * as ModelManifest from "../ModelManifest.ts";
 import {
@@ -71,6 +73,7 @@ export type AntigravityDriverEnv =
   | ChildProcessSpawner.ChildProcessSpawner
   | Crypto.Crypto
   | FileSystem.FileSystem
+  | HttpClient.HttpClient
   | ModelManifest.ModelManifest
   | Path.Path
   | ProviderEventLoggers
@@ -87,6 +90,7 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
     Effect.gen(function* () {
       const crypto = yield* Crypto.Crypto;
       const fileSystem = yield* FileSystem.FileSystem;
+      const httpClient = yield* HttpClient.HttpClient;
       const path = yield* Path.Path;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const serverConfig = yield* ServerConfig;
@@ -299,11 +303,22 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
           yield* runtime.drainEvents;
         }).pipe(Effect.scoped);
 
+      const usageLimitsReader = makeAntigravityUsageLimitsReader({
+        profileDirectory,
+        authMethod: auth.authMethod,
+      });
+
       const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
         instanceId,
         makeRuntime: makeDisposableRuntime,
-        onAuthenticated: publishCatalog,
-        onSignedOut: Effect.suspend(() => provider.onSignedOut),
+        onAuthenticated: (started, runtime) =>
+          usageLimitsReader.invalidateCache.pipe(
+            Effect.andThen(publishCatalog(started, runtime)),
+            Effect.andThen(provider.snapshot.refresh.pipe(Effect.asVoid, Effect.ignore)),
+          ),
+        onSignedOut: Effect.suspend(() =>
+          usageLimitsReader.invalidateCache.pipe(Effect.andThen(provider.onSignedOut)),
+        ),
         usesBrowser: antigravityAuthUsesBrowser(auth.authMethod),
       });
 
@@ -361,6 +376,10 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
           Effect.orElseSucceed(() => false),
+        ),
+        readUsageLimits: usageLimitsReader.read.pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(HttpClient.HttpClient, httpClient),
         ),
       }).pipe(
         Effect.mapError(
