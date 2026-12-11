@@ -424,6 +424,20 @@ export function collectLimitPools(
   });
 }
 
+/**
+ * A line under the card title for what the windows cannot show. Google
+ * reports Gemini quota only as a five-hour window (no weekly or daily
+ * bucket in retrieveUserQuota or retrieveUserQuotaSummary), so the
+ * Antigravity card says so instead of leaving the weekly question open.
+ */
+export function limitPoolNote(pool: LimitPool): string | null {
+  if (String(pool.driver) !== "antigravity") return null;
+  const gemini = pool.windows.filter((window) => /^gemini/i.test(window.id));
+  if (gemini.length === 0) return null;
+  if (gemini.some((window) => window.kind === "weekly")) return null;
+  return "Gemini: no weekly limit reported, session limit only.";
+}
+
 function accountSortName(account: LimitAccount): string {
   return (account.displayName ?? account.email ?? account.key).toLowerCase();
 }

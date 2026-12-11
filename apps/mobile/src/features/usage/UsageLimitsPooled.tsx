@@ -6,6 +6,7 @@ import {
   collectLimitAccounts,
   collectLimitNotices,
   collectLimitPools,
+  limitPoolNote,
   formatDuration,
   formatResetsIn,
   remainingPercent,
@@ -260,6 +261,9 @@ export function UsageLimitsSection({
               </Text>
             ) : null}
           </View>
+          {limitPoolNote(pool) ? (
+            <Text className="px-1 text-xs text-foreground-muted">{limitPoolNote(pool)}</Text>
+          ) : null}
           {pool.windows.map((window) => (
             <PoolWindowCard
               key={`${window.kind}:${window.id}`}
