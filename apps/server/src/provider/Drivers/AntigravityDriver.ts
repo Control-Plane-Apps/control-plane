@@ -306,6 +306,7 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
       const usageLimitsReader = makeAntigravityUsageLimitsReader({
         profileDirectory,
         authMethod: auth.authMethod,
+        readCliQuota: installation.readCliQuota,
       });
 
       const authFlow: AntigravityAuth = yield* makeAntigravityAuth({

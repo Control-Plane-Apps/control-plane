@@ -81,9 +81,10 @@ Grok reports the remaining subscription allowance and reset time for its current
 after signing in with `grok login`. Explicit `XAI_API_KEY` connections and custom authentication
 or endpoint configurations do not report subscription limits.
 
-Antigravity reports remaining Gemini and third-party model quota windows and reset times when
-signed in with a Google account (`oauth-personal` or `oauth-business`). Gemini API key and Vertex
-AI connections do not report subscription limits.
+The Antigravity card shows Gemini’s weekly and five-hour limits when Google reports them.
+For a personal Google account, Control Plane can also read these limits through a private copy
+of Google’s Antigravity CLI when its local Google sign-in matches the provider account.
+Gemini API key and Vertex AI connections do not report subscription limits.
 
 API-key accounts may not report subscription limits. This also applies to Claude connections
 using a proxy through `ANTHROPIC_AUTH_TOKEN`.

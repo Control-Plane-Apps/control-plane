@@ -31,6 +31,7 @@ import type * as NodeStream from "node:stream";
 import * as Yauzl from "yauzl";
 
 import { ServerConfig } from "../config.ts";
+import { makeAntigravityQuotaCli } from "./antigravityQuotaCli.ts";
 import { makeAntigravityAcpRuntime } from "./acp/AntigravityAcpSupport.ts";
 import {
   buildAntigravityAcpSpawnInput,
@@ -84,6 +85,7 @@ export interface AntigravityExecutable {
 
 interface AntigravityInstallationService {
   readonly managedDirectory: string;
+  readonly readCliQuota: Effect.Success<ReturnType<typeof makeAntigravityQuotaCli>>["read"];
   readonly resolve: (
     binaryPath?: string,
     environment?: NodeJS.ProcessEnv,
@@ -286,6 +288,8 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     "antigravity-acp",
     `${platform}-${arch}`,
   );
+  const quotaGate = yield* Semaphore.make(1);
+  const quotaCli = yield* makeAntigravityQuotaCli({ managedDirectory, platform, arch });
   const versionsDirectory = path.join(managedDirectory, "versions");
   const activePath = path.join(managedDirectory, "active.json");
   const gate = yield* Semaphore.make(1);
@@ -897,7 +901,11 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
               }
             }
           }
-          yield* fs.remove(managedDirectory, { recursive: true, force: true });
+          yield* quotaGate.withPermit(
+            quotaCli.cancelDownload.pipe(
+              Effect.andThen(fs.remove(managedDirectory, { recursive: true, force: true })),
+            ),
+          );
           yield* SubscriptionRef.update(
             state,
             (current) =>
@@ -948,6 +956,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
 
   return AntigravityInstallation.of({
     managedDirectory,
+    readCliQuota: (email) => quotaGate.withPermit(quotaCli.read(email)),
     resolve,
     acquire,
     start,

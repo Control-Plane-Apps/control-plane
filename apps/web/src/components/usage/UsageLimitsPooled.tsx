@@ -2,7 +2,6 @@ import {
   collectLimitAccounts,
   collectLimitNotices,
   collectLimitPools,
-  limitPoolNote,
   formatDuration,
   formatResetsIn,
   type LimitAccount,
@@ -506,7 +505,6 @@ function planInUseText(group: LimitPlanGroup): string {
 function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: number }) {
   const color = barColor(pool.driver);
   const label = getDriverOption(pool.driver)?.label ?? String(pool.driver);
-  const note = limitPoolNote(pool);
   return (
     <section className="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4">
       <h2 className="flex items-center gap-2 text-sm font-medium text-foreground">
@@ -524,7 +522,9 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
           </span>
         ) : null}
       </h2>
-      {note ? <p className="-mt-1 text-xs text-muted-foreground">{note}</p> : null}
+      {pool.driver === "antigravity" && pool.windows.length === 0 ? (
+        <p className="text-xs text-muted-foreground">No Gemini limits reported.</p>
+      ) : null}
       {pool.windows.map((window) => (
         <PoolWindowCard key={`${window.kind}:${window.id}`} pool={window} color={color} now={now} />
       ))}
