@@ -940,80 +940,6 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
     }),
   );
 
-  it.effect("refreshes Grok liveness when a turn is steered", () =>
-    Effect.gen(function* () {
-      const threadId = ThreadId.make("grok-watchdog-steer");
-      const wrapperPath = yield* Effect.promise(() =>
-        makeMockGrokWrapper({
-          T3_ACP_EMIT_CONTENT_THEN_HANG: "1",
-        }),
-      );
-      const adapter = yield* makeTestAdapter(wrapperPath, {
-        turnInactivityTimeoutMs: 1_000,
-      });
-      const contentDelta = yield* Deferred.make<void>();
-      const turnCompleted =
-        yield* Deferred.make<Extract<ProviderRuntimeEvent, { type: "turn.completed" }>>();
-      const runtimeEvents: ProviderRuntimeEvent[] = [];
-      const runtimeEventsFiber = yield* Stream.runForEach(adapter.streamEvents, (event) =>
-        Effect.gen(function* () {
-          if (String(event.threadId) !== String(threadId)) {
-            return;
-          }
-          runtimeEvents.push(event);
-          if (event.type === "content.delta") {
-            yield* Deferred.succeed(contentDelta, undefined).pipe(Effect.ignore);
-          }
-          if (event.type === "turn.completed") {
-            yield* Deferred.succeed(turnCompleted, event).pipe(Effect.ignore);
-          }
-        }),
-      ).pipe(Effect.forkChild);
-
-      yield* adapter.startSession({
-        threadId,
-        provider: ProviderDriverKind.make("grok"),
-        cwd: process.cwd(),
-        runtimeMode: "full-access",
-      });
-      const firstSendTurnFiber = yield* adapter
-        .sendTurn({ threadId, input: "start then steer", attachments: [] })
-        .pipe(Effect.forkChild);
-      yield* Deferred.await(contentDelta).pipe(Effect.timeout("2 seconds"), TestClock.withLive);
-
-      yield* TestClock.adjust("999 millis");
-      const steerSendTurnFiber = yield* adapter
-        .sendTurn({ threadId, input: "continue working", attachments: [] })
-        .pipe(Effect.forkChild);
-      for (let yieldAttempt = 0; yieldAttempt < 12; yieldAttempt += 1) {
-        yield* Effect.yieldNow;
-      }
-
-      yield* TestClock.adjust("1 millis");
-      for (let yieldAttempt = 0; yieldAttempt < 4; yieldAttempt += 1) {
-        yield* Effect.yieldNow;
-      }
-      assert.lengthOf(
-        runtimeEvents.filter(
-          (event) => event.type === "turn.completed" && String(event.threadId) === String(threadId),
-        ),
-        0,
-      );
-
-      yield* adapter.interruptTurn(threadId);
-      const completed = yield* Deferred.await(turnCompleted).pipe(
-        Effect.timeout("2 seconds"),
-        TestClock.withLive,
-      );
-      yield* Fiber.join(firstSendTurnFiber);
-      yield* Fiber.interrupt(steerSendTurnFiber);
-      assert.equal(completed.payload.state, "cancelled");
-
-      yield* Fiber.interrupt(runtimeEventsFiber);
-      yield* adapter.stopSession(threadId);
-    }),
-  );
-
   it.effect("refreshes Grok liveness when ACP updates its plan", () =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("grok-watchdog-plan-stall");
@@ -1402,11 +1328,11 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
     }).pipe(TestClock.withLive),
   );
 
-  it.effect("cancels an in-flight prompt when a mid-turn sendTurn steers", () =>
+  it.effect("queues a mid-turn sendTurn behind the running prompt without session/cancel", () =>
     Effect.gen(function* () {
-      const threadId = ThreadId.make("grok-steer-cancels-in-flight");
+      const threadId = ThreadId.make("grok-midturn-queues");
       const tempDir = yield* Effect.promise(() =>
-        NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "grok-acp-steer-")),
+        NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "grok-acp-queue-")),
       );
       const requestLogPath = NodePath.join(tempDir, "requests.ndjson");
       const wrapperPath = yield* Effect.promise(() =>
@@ -1419,7 +1345,6 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
 
       const runtimeEvents: ProviderRuntimeEvent[] = [];
       const firstTurnStarted = yield* Deferred.make<TurnId>();
-      const turnCompleted = yield* Deferred.make<void>();
       const runtimeEventsFiber = yield* Stream.runForEach(adapter.streamEvents, (event) =>
         Effect.gen(function* () {
           runtimeEvents.push(event);
@@ -1428,13 +1353,14 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
           }
           if (event.type === "turn.started" && event.turnId !== undefined) {
             yield* Deferred.succeed(firstTurnStarted, event.turnId).pipe(Effect.ignore);
-            return;
-          }
-          if (event.type === "turn.completed") {
-            yield* Deferred.succeed(turnCompleted, undefined).pipe(Effect.ignore);
           }
         }),
       ).pipe(Effect.forkChild);
+      const methods = Effect.promise(() => readJsonLines(requestLogPath)).pipe(
+        Effect.map((entries) =>
+          entries.flatMap((entry) => (typeof entry.method === "string" ? [entry.method] : [])),
+        ),
+      );
 
       yield* adapter.startSession({
         threadId,
@@ -1444,37 +1370,46 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       });
 
       const firstSendTurnFiber = yield* adapter
-        .sendTurn({ threadId, input: "hang until steered", attachments: [] })
+        .sendTurn({ threadId, input: "long running work", attachments: [] })
         .pipe(Effect.forkChild);
       const firstTurnId = yield* Deferred.await(firstTurnStarted).pipe(Effect.timeout("2 seconds"));
       yield* waitForFileContent(requestLogPath, 80, '"method":"session/prompt"');
 
-      const steered = yield* adapter
-        .sendTurn({ threadId, input: "take this instead", attachments: [] })
-        .pipe(Effect.timeout("3 seconds"));
-      yield* Fiber.join(firstSendTurnFiber).pipe(Effect.timeout("3 seconds"));
-      yield* Deferred.await(turnCompleted).pipe(Effect.timeout("3 seconds"));
+      const queuedSendTurnFiber = yield* adapter
+        .sendTurn({ threadId, input: "message while busy", attachments: [] })
+        .pipe(Effect.forkChild);
+      yield* Effect.sleep("300 millis");
 
-      const requestLog = yield* Effect.promise(() => readJsonLines(requestLogPath));
-      const methods = requestLog.flatMap((entry) =>
-        typeof entry.method === "string" ? [entry.method] : [],
+      const beforeStop = yield* methods;
+      assert.isFalse(beforeStop.includes("session/cancel"));
+      assert.lengthOf(
+        beforeStop.filter((method) => method === "session/prompt"),
+        1,
       );
-      const turnStartedEvents = runtimeEvents.filter(
-        (event) => event.type === "turn.started" && String(event.threadId) === String(threadId),
-      );
+      assert.isUndefined(queuedSendTurnFiber.pollUnsafe());
+      const busy = (yield* adapter.listSessions()).find((session) => session.threadId === threadId);
+      assert.equal(String(busy?.activeTurnId), String(firstTurnId));
+
+      // Only an explicit Stop cancels. The queued message then starts its own turn.
+      yield* adapter.interruptTurn(threadId, firstTurnId).pipe(Effect.timeout("2 seconds"));
+      yield* Fiber.join(firstSendTurnFiber).pipe(Effect.timeout("3 seconds"));
+      const queued = yield* Fiber.join(queuedSendTurnFiber).pipe(Effect.timeout("5 seconds"));
+
       const turnCompletedEvents = runtimeEvents.filter(
         (event): event is Extract<ProviderRuntimeEvent, { type: "turn.completed" }> =>
           event.type === "turn.completed" && String(event.threadId) === String(threadId),
       );
-      const readySessions = yield* adapter.listSessions();
-      const readySession = readySessions.find((session) => session.threadId === threadId);
-
-      assert.equal(String(steered.turnId), String(firstTurnId));
-      assert.isTrue(methods.includes("session/cancel"));
-      assert.isAtLeast(methods.filter((method) => method === "session/prompt").length, 2);
-      assert.lengthOf(turnStartedEvents, 1);
-      assert.lengthOf(turnCompletedEvents, 1);
-      assert.equal(turnCompletedEvents[0]?.payload.state, "completed");
+      assert.notEqual(String(queued.turnId), String(firstTurnId));
+      assert.deepEqual(
+        turnCompletedEvents.map((event) => [String(event.turnId), event.payload.state]),
+        [
+          [String(firstTurnId), "cancelled"],
+          [String(queued.turnId), "completed"],
+        ],
+      );
+      const readySession = (yield* adapter.listSessions()).find(
+        (session) => session.threadId === threadId,
+      );
       assert.equal(readySession?.status, "ready");
       assert.isUndefined(readySession?.activeTurnId);
 
@@ -1483,81 +1418,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
     }).pipe(TestClock.withLive),
   );
 
-  it.effect(
-    "steers a prompt that has not started ACP yet instead of letting it start after cancel",
-    () =>
-      Effect.gen(function* () {
-        const threadId = ThreadId.make("grok-steer-during-prep");
-        const tempDir = yield* Effect.promise(() =>
-          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "grok-acp-steer-prep-")),
-        );
-        const requestLogPath = NodePath.join(tempDir, "requests.ndjson");
-        const wrapperPath = yield* Effect.promise(() =>
-          makeMockGrokWrapper({
-            T3_ACP_HANG_FIRST_PROMPT_FOREVER: "1",
-            T3_ACP_REQUEST_LOG_PATH: requestLogPath,
-          }),
-        );
-        const adapter = yield* makeTestAdapter(wrapperPath);
-
-        const runtimeEvents: ProviderRuntimeEvent[] = [];
-        const firstTurnStarted = yield* Deferred.make<TurnId>();
-        const turnCompleted = yield* Deferred.make<void>();
-        const runtimeEventsFiber = yield* Stream.runForEach(adapter.streamEvents, (event) =>
-          Effect.gen(function* () {
-            runtimeEvents.push(event);
-            if (String(event.threadId) !== String(threadId)) {
-              return;
-            }
-            if (event.type === "turn.started" && event.turnId !== undefined) {
-              yield* Deferred.succeed(firstTurnStarted, event.turnId).pipe(Effect.ignore);
-              return;
-            }
-            if (event.type === "turn.completed") {
-              yield* Deferred.succeed(turnCompleted, undefined).pipe(Effect.ignore);
-            }
-          }),
-        ).pipe(Effect.forkChild);
-
-        yield* adapter.startSession({
-          threadId,
-          provider: ProviderDriverKind.make("grok"),
-          cwd: process.cwd(),
-          runtimeMode: "full-access",
-        });
-
-        const firstSendTurnFiber = yield* adapter
-          .sendTurn({ threadId, input: "still preparing", attachments: [] })
-          .pipe(Effect.forkChild);
-        const firstTurnId = yield* Deferred.await(firstTurnStarted).pipe(
-          Effect.timeout("2 seconds"),
-        );
-
-        const steered = yield* adapter
-          .sendTurn({ threadId, input: "steer before first prompt starts", attachments: [] })
-          .pipe(Effect.timeout("3 seconds"));
-        yield* Fiber.join(firstSendTurnFiber).pipe(Effect.timeout("3 seconds"));
-        yield* Deferred.await(turnCompleted).pipe(Effect.timeout("3 seconds"));
-
-        const turnCompletedEvents = runtimeEvents.filter(
-          (event): event is Extract<ProviderRuntimeEvent, { type: "turn.completed" }> =>
-            event.type === "turn.completed" && String(event.threadId) === String(threadId),
-        );
-        const readySessions = yield* adapter.listSessions();
-        const readySession = readySessions.find((session) => session.threadId === threadId);
-
-        assert.equal(String(steered.turnId), String(firstTurnId));
-        assert.lengthOf(turnCompletedEvents, 1);
-        assert.equal(turnCompletedEvents[0]?.payload.state, "completed");
-        assert.equal(readySession?.status, "ready");
-        assert.isUndefined(readySession?.activeTurnId);
-
-        yield* Fiber.interrupt(runtimeEventsFiber);
-        yield* adapter.stopSession(threadId);
-      }).pipe(TestClock.withLive),
-  );
-
-  it.effect("keeps the original prompt running when a steer fails during preparation", () =>
+  it.effect("keeps the original prompt running when a queued message fails preparation", () =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("grok-failed-steer-keeps-original-prompt");
       const tempDir = yield* Effect.promise(() =>
@@ -1603,13 +1464,13 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
         .pipe(Effect.forkChild);
       const firstTurnId = yield* Deferred.await(firstTurnStarted).pipe(Effect.timeout("2 seconds"));
 
-      const steerError = yield* Effect.flip(
+      const steerErrorFiber = yield* Effect.flip(
         adapter.sendTurn({
           threadId,
           input: "   ",
           attachments: [],
         }),
-      );
+      ).pipe(Effect.forkChild);
       yield* waitForFileContent(requestLogPath, 80, '"method":"session/prompt"');
       for (let yieldAttempt = 0; yieldAttempt < 8; yieldAttempt += 1) {
         yield* Effect.yieldNow;
@@ -1627,6 +1488,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       yield* adapter.interruptTurn(threadId, firstTurnId).pipe(Effect.timeout("2 seconds"));
       yield* Fiber.join(firstSendTurnFiber).pipe(Effect.timeout("3 seconds"));
       yield* Deferred.await(turnCompleted).pipe(Effect.timeout("3 seconds"));
+      const steerError = yield* Fiber.join(steerErrorFiber).pipe(Effect.timeout("3 seconds"));
 
       const turnCompletedEvents = runtimeEvents.filter(
         (event): event is Extract<ProviderRuntimeEvent, { type: "turn.completed" }> =>
