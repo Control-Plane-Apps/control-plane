@@ -1,5 +1,6 @@
 import * as NodeCrypto from "node:crypto";
 import * as Clock from "effect/Clock";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -72,9 +73,16 @@ const CliUsage = Schema.Struct({
 
 const decodeCliUsage = Schema.decodeEffect(Schema.fromJsonString(CliUsage));
 
+class AntigravityQuotaCliError extends Data.TaggedError("AntigravityQuotaCliError")<{
+  readonly message: string;
+}> {}
+
+const quotaUnavailable = () =>
+  new AntigravityQuotaCliError({ message: "Antigravity CLI quota unavailable." });
+
 export const readMatchedGeminiQuota = Effect.fn("antigravity.readMatchedGeminiQuota")(function* (
   email: string,
-  run: (args: readonly string[]) => Effect.Effect<string, Error>,
+  run: (args: readonly string[]) => Effect.Effect<string, AntigravityQuotaCliError>,
 ) {
   const matches = Effect.map(run(["login", "--status"]), (status) => {
     const account = /^Signed in as (\S+) \(Google OAuth\)\.$/u.exec(status.trim());
@@ -144,14 +152,18 @@ export const makeAntigravityQuotaCli = Effect.fn("antigravity.makeQuotaCli")(fun
       Stream.tap((chunk) => {
         bytes += chunk.byteLength;
         if (bytes > asset[1])
-          return Effect.fail(new Error("Unexpected Antigravity CLI download size."));
+          return Effect.fail(
+            new AntigravityQuotaCliError({ message: "Unexpected Antigravity CLI download size." }),
+          );
         hash.update(chunk);
         return Effect.void;
       }),
       Stream.run(fs.sink(downloaded, { flag: "wx", mode: 0o600 })),
     );
     if (bytes !== asset[1] || hash.digest("hex") !== asset[2]) {
-      return yield* Effect.fail(new Error("Antigravity CLI checksum mismatch."));
+      return yield* Effect.fail(
+        new AntigravityQuotaCliError({ message: "Antigravity CLI checksum mismatch." }),
+      );
     }
     let binary = downloaded;
     if (input.platform !== "win32") {
@@ -163,7 +175,9 @@ export const makeAntigravityQuotaCli = Effect.fn("antigravity.makeQuotaCli")(fun
         }),
       );
       if (Number(yield* tar.exitCode) !== 0)
-        return yield* Effect.fail(new Error("Antigravity CLI extraction failed."));
+        return yield* Effect.fail(
+          new AntigravityQuotaCliError({ message: "Antigravity CLI extraction failed." }),
+        );
       binary = path.join(stage, bin);
       yield* fs.chmod(binary, 0o700);
     }
@@ -198,13 +212,10 @@ export const makeAntigravityQuotaCli = Effect.fn("antigravity.makeQuotaCli")(fun
           { concurrency: 2 },
         );
         if (Number(code) !== 0 || output.truncated || output.invalidUtf8) {
-          return yield* Effect.fail(new Error("Antigravity CLI quota unavailable."));
+          return yield* Effect.fail(quotaUnavailable());
         }
         return output.text;
-      }).pipe(
-        Effect.scoped,
-        Effect.mapError(() => new Error("Antigravity CLI quota unavailable.")),
-      );
+      }).pipe(Effect.scoped, Effect.mapError(quotaUnavailable));
     return yield* readMatchedGeminiQuota(email, run);
   });
   return {
