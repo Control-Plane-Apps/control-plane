@@ -947,6 +947,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   const readFileOrEmpty = (absolutePath: string) =>
     fileSystem.readFileString(absolutePath).pipe(Effect.orElseSucceed(() => ""));
 
+  /** Relative paths under a memory folder; a missing folder lists nothing. */
+  const listFilesOrEmpty = (absoluteDir: string) =>
+    fileSystem
+      .readDirectory(absoluteDir, { recursive: true })
+      .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+
   /** The user's global instructions; undefined when settings are unreadable, which injects nothing. */
   const globalInstructionsSource = Effect.gen(function* () {
     const settings = yield* serverSettings.getSettings;
@@ -963,6 +969,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             threadId,
             projection: projectionQuery.value,
             readFile: readFileOrEmpty,
+            listFiles: listFilesOrEmpty,
             global,
           }),
         )

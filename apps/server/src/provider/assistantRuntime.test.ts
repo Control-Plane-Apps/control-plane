@@ -8,7 +8,6 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { AGENT_RUNNING_CAP } from "../orchestration/agentProtocol.ts";
 import {
-  ASSISTANT_INLINE_CAP_BYTES,
   assistantRoleKey,
   AGENT_PEER_RULE,
   buildAssistantRuntimeBlock,
@@ -56,7 +55,9 @@ describe("buildAssistantRuntimeBlock", () => {
       `<control_plane_project role="coordinator" name="Acme Ops" folder="${project.workspaceRoot}">`,
     );
     expect(block?.inline).toContain(`Your memory is ${memoryPath}.`);
-    expect(block?.inline).toContain("<memory>\n- Route billing to Sales\n</memory>");
+    expect(block?.inline).toContain(
+      `<memory path="${memoryPath}">\n- Route billing to Sales\n</memory>`,
+    );
     expect(block?.pointer).toContain(`Read \`${memoryPath}\` before acting and keep it current.`);
     expect(block?.pointer).toContain("Do not reply to acknowledgements.");
     expect(block?.pointer).not.toContain("Route billing");
@@ -261,23 +262,49 @@ describe("buildAssistantRuntimeBlock", () => {
     expect(agentsOf(makeThread("agent"))).toBe(false);
   });
 
-  it("caps Memory on a UTF-8 boundary and points to the file for the rest", () => {
-    // One ASCII byte shifts every two-byte "é" so the cap lands mid-character.
-    const memory = `a${"é".repeat(ASSISTANT_INLINE_CAP_BYTES)}`;
+  it("keeps whole Memory sections within budget, task-matched first, and lists the rest", () => {
+    const filler = (word: string) => `- ${word} ${"x".repeat(5_000)}`;
+    const memory = [
+      "# Memory",
+      "Intro line.",
+      ...Array.from({ length: 8 }, (_, index) => `## Topic ${index}\n${filler(`topic${index}`)}`),
+      "## Billing routes\n- Route billing to Sales",
+    ].join("\n");
     const project = makeProject();
     const block = buildAssistantRuntimeBlock({
       project,
-      thread: makeThread("coordinator"),
+      thread: makeThread("agent", { title: "Fix billing routes" }),
       memory,
       roleFile: "",
+      task: "Fix billing routes",
     });
-    const kept = `a${"é".repeat((ASSISTANT_INLINE_CAP_BYTES - 2) / 2)}`;
+    const memoryPath = NodePath.join(project.workspaceRoot, "MEMORY.md");
 
-    expect(Buffer.byteLength(kept)).toBe(ASSISTANT_INLINE_CAP_BYTES - 1);
-    expect(block?.inline).toContain(
-      `<memory>\n${kept}\n[truncated: read ${NodePath.join(project.workspaceRoot, "MEMORY.md")} for the rest]\n</memory>`,
-    );
+    // The matched section is in even though it sits past the old 16 KB cut.
+    expect(block?.inline).toContain("## Billing routes\n- Route billing to Sales");
+    expect(block?.inline).toContain("Intro line.");
+    expect(block?.inline).toContain(`read ${memoryPath} at these sections when relevant`);
+    expect(block?.inline).toMatch(/- Topic 7 \(line \d+\)/);
     expect(block?.inline).not.toContain("�");
+    expect(block?.pointer).toContain(memoryPath);
+  });
+
+  it("gives one-off and standing agents the Project memory", () => {
+    const project = makeProject();
+    for (const thread of [
+      makeThread("agent"),
+      makeThread("agent", { title: "Research", pinnedAt: PINNED_AT }),
+    ]) {
+      const block = buildAssistantRuntimeBlock({
+        project,
+        thread,
+        memory: "- Never use em dashes\n",
+        roleFile: "",
+      });
+      expect(block?.inline).toContain("- Never use em dashes");
+      expect(block?.inline).toContain("Do not edit it");
+      expect(block?.pointer).toContain(NodePath.join(project.workspaceRoot, "MEMORY.md"));
+    }
   });
 
   it("tells a one-off agent to end its turn with its result or a question for the user", () => {
@@ -472,7 +499,7 @@ describe("loadAssistantRuntimeBlock", () => {
     }),
   );
 
-  effectIt.effect("reads only the files the role uses", () =>
+  effectIt.effect("reads memory for every role and role files only for standing agents", () =>
     Effect.gen(function* () {
       const project = makeProject();
       const read: Array<string> = [];
@@ -486,7 +513,10 @@ describe("loadAssistantRuntimeBlock", () => {
       });
       yield* loadAssistantRuntimeBlock({ project, thread: makeThread("coordinator"), readFile });
 
+      // Every role reads MEMORY.md; only the standing agent reads a role file.
       expect(read).toEqual([
+        NodePath.join(project.workspaceRoot, "MEMORY.md"),
+        NodePath.join(project.workspaceRoot, "MEMORY.md"),
         NodePath.join(project.workspaceRoot, "sales", "AGENTS.md"),
         NodePath.join(project.workspaceRoot, "MEMORY.md"),
       ]);
