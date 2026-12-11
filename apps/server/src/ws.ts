@@ -4103,6 +4103,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
         ),
     });
     const pullRequests = yield* PullRequestService.PullRequestService;
+    const memoryLedger = yield* MemoryLedger.MemoryLedger;
     const sql = yield* SqlClient.SqlClient;
     return HttpRouter.add(
       "GET",
@@ -4151,6 +4152,8 @@ export const websocketRpcRouteLayer = Layer.unwrap(
               // One server-lifetime service means clients share the same PR caches, and a WS
               // mutation invalidates the HTTP diff cache that every client reads from.
               Layer.provide(Layer.succeed(PullRequestService.PullRequestService, pullRequests)),
+              // The machine's one ledger writer, shared with MCP and sync.
+              Layer.provide(Layer.succeed(MemoryLedger.MemoryLedger, memoryLedger)),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(
