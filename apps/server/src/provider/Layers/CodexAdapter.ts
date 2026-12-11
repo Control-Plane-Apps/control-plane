@@ -71,7 +71,7 @@ import {
   type CodexSessionRuntimeShape,
 } from "./CodexSessionRuntime.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
-import { resolveCodexLaunchArgs } from "./codexLaunchArgs.ts";
+import { codexDirectMcpToolArgs, resolveCodexLaunchArgs } from "./codexLaunchArgs.ts";
 import {
   type CodexRateLimitSnapshot,
   codexRateLimitsToUpdate,
@@ -94,6 +94,8 @@ export interface CodexAdapterLiveOptions {
   readonly environment?: NodeJS.ProcessEnv;
   /** The provider's model list; supplies model display names for runtime info. */
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
+  /** The installed Codex version from the provider snapshot; gates newer `-c` keys. */
+  readonly version?: Effect.Effect<string | null | undefined>;
   readonly makeRuntime?: (
     options: CodexSessionRuntimeOptions,
   ) => Effect.Effect<
@@ -2270,6 +2272,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             ? getCodexServiceTierOptionValue(input.modelSelection)
             : undefined;
         const mcpSession = McpProviderSession.readMcpProviderSession(input.threadId);
+        const codexVersion = options?.version
+          ? yield* options.version.pipe(Effect.orElseSucceed(() => undefined))
+          : undefined;
         const runtimeInput: CodexSessionRuntimeOptions = {
           threadId: input.threadId,
           providerInstanceId: boundInstanceId,
@@ -2304,6 +2309,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   `mcp_servers.${McpProviderSession.MCP_SERVER_NAME}.url=${mcpSession.endpoint}`,
                   "-c",
                   `mcp_servers.${McpProviderSession.MCP_SERVER_NAME}.bearer_token_env_var="${CODEX_MCP_BEARER_TOKEN_ENV}"`,
+                  ...codexDirectMcpToolArgs(McpProviderSession.MCP_SERVER_NAME, codexVersion),
                 ],
                 mcpCapabilities: mcpSession.capabilities,
               }

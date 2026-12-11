@@ -46,6 +46,7 @@ import {
   type CodexSessionRuntimeShape,
   type CodexThreadSnapshot,
 } from "./CodexSessionRuntime.ts";
+import * as McpProviderSession from "../../mcp/McpProviderSession.ts";
 import { makeCodexAdapter } from "./CodexAdapter.ts";
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
@@ -299,6 +300,68 @@ validationLayer("CodexAdapterLive validation", (it) => {
     }),
   );
 });
+
+/** Agents' Control Plane tools must be in a code-mode Codex's top-level tool list, not deferred. */
+const mcpToolsLayerFor = (
+  version: string | undefined,
+  factory: ReturnType<typeof makeRuntimeFactory>,
+) =>
+  it.layer(
+    Layer.effect(
+      CodexAdapter,
+      Effect.gen(function* () {
+        return yield* makeCodexAdapter(decodeCodexSettings({}), {
+          makeRuntime: factory.factory,
+          version: Effect.succeed(version),
+        });
+      }),
+    ).pipe(
+      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+      Layer.provideMerge(ServerSettingsService.layerTest()),
+      Layer.provideMerge(providerSessionDirectoryTestLayer),
+      Layer.provideMerge(NodeServices.layer),
+    ),
+  );
+
+const OMIT_ARG = 'mcp_servers.cplane.omit_tools_from=["code_mode","deferred"]';
+
+for (const [version, expected] of [
+  ["0.177.1", true],
+  ["0.173.0", true],
+  ["0.172.9", false],
+  [undefined, false],
+] as const) {
+  const factory = makeRuntimeFactory();
+  mcpToolsLayerFor(version, factory)(`CodexAdapterLive cplane tools on Codex ${version}`, (it) => {
+    it.effect(expected ? "lists them directly" : "leaves the key out", () =>
+      Effect.gen(function* () {
+        const threadId = asThreadId(`mcp-tools-${version ?? "unknown"}`);
+        McpProviderSession.setMcpProviderSession({
+          environmentId: "env" as never,
+          threadId,
+          providerSessionId: "session",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorizationHeader: "Bearer test",
+          capabilities: new Set(["memory"]),
+        });
+        try {
+          const adapter = yield* CodexAdapter;
+          yield* adapter.startSession({
+            provider: ProviderDriverKind.make("codex"),
+            threadId,
+            runtimeMode: "full-access",
+          });
+          const args = factory.factory.mock.calls.at(-1)?.[0].appServerArgs ?? [];
+          NodeAssert.ok(args.some((arg) => arg.startsWith("mcp_servers.cplane.url=")));
+          NodeAssert.equal(args.includes(OMIT_ARG), expected);
+        } finally {
+          McpProviderSession.clearMcpProviderSession(threadId);
+        }
+      }),
+    );
+  });
+}
 
 const sessionRuntimeFactory = makeRuntimeFactory();
 const sessionErrorLayer = it.layer(
