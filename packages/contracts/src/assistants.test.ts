@@ -25,6 +25,7 @@ import { ClientOrchestrationCommand } from "./orchestration.ts";
 const decodeClientCommand = Schema.decodeUnknownEffect(ClientOrchestrationCommand);
 const decodeAgentChange = Schema.decodeUnknownEffect(ProjectScheduleAgentChange);
 const decodeAssistant = Schema.decodeUnknownEffect(ProjectAssistant);
+const encodeAssistant = Schema.encodeEffect(ProjectAssistant);
 // The M2 marker, as older clients decode it.
 const decodeOlderAssistant = Schema.decodeUnknownEffect(
   Schema.Struct({
@@ -74,7 +75,7 @@ describe("ProjectAssistantPatch", () => {
         yield* Effect.flip(command(invalid));
       }
       const marker = { coordinatorThreadId: COORDINATOR, maxConcurrentAgents: 20 };
-      const wire = yield* Schema.encodeEffect(ProjectAssistant)(marker);
+      const wire = yield* encodeAssistant(marker);
       assert.deepStrictEqual(yield* decodeAssistant(wire), marker);
       assert.deepStrictEqual(yield* decodeOlderAssistant(marker), project.assistant);
     }),
