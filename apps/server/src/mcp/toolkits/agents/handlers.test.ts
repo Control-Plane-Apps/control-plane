@@ -1,7 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
-
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
   EnvironmentId,
@@ -490,13 +486,16 @@ describe("cp_agent_create", () => {
     "counts a delegating standing agent but excludes the running coordinator at both limits",
     () =>
       Effect.gen(function* () {
-        for (const [workspaceRoot, limit] of [
-          [NodePath.join(NodeOS.homedir(), "Projects", "hometrace"), 20],
-          [NodePath.join(NodeOS.homedir(), "Code", "hometrace"), 10],
-        ] as const) {
+        for (const limit of [10, 20]) {
           const h = yield* makeHarness({
             caller: RESEARCH_ID,
-            project: { ...project, title: "Hometrace", workspaceRoot },
+            project:
+              limit === 10
+                ? project
+                : {
+                    ...project,
+                    assistant: { coordinatorThreadId: COORDINATOR_ID, maxConcurrentAgents: limit },
+                  },
             threads: [
               running("coordinator"),
               running("research", { pinnedAt: LONG_AGO }),
@@ -509,6 +508,22 @@ describe("cp_agent_create", () => {
           expect(error.message).toContain(`(limit ${limit})`);
         }
       }),
+  );
+
+  it.effect("blocks starts above a reduced limit without stopping existing agents", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        project: {
+          ...project,
+          assistant: { coordinatorThreadId: COORDINATOR_ID, maxConcurrentAgents: 1 },
+        },
+        threads: [coordinator, ...runningAgents(3)],
+      });
+      const error = yield* Effect.flip(h.create({ title: "Wait", message: "Go." }));
+      expect(error).toMatchObject({ _tag: "ConcurrencyLimitError", limit: 1, running: 3 });
+      expect(h.commands).toEqual([]);
+    }),
   );
 
   it.effect("fails at the running cap, counting a first message no turn adopted yet", () =>

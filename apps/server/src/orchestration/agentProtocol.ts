@@ -1,4 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off
 /**
  * Ids, limits and text helpers for agents a Project's coordinator or standing
  * agents start. Fork-owned.
@@ -10,34 +9,21 @@
  *
  * @module agentProtocol
  */
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
-
-import { AGENT_PUSH_MESSAGE_PREFIX } from "@t3tools/contracts";
+import {
+  AGENT_PUSH_MESSAGE_PREFIX,
+  DEFAULT_MAX_CONCURRENT_AGENTS,
+  type ProjectAssistant,
+} from "@t3tools/contracts";
 
 export { AGENT_PUSH_MESSAGE_PREFIX, isAgentPushMessageId } from "@t3tools/contracts";
 
 /** Running agents per Project, shared by every creator. The coordinator is not counted. */
-export const AGENT_RUNNING_CAP = 10;
-
-// Match the home Project folder, not the same-named repository or a linked checkout.
-const projectCapOverrides = [
-  {
-    title: "Hometrace",
-    workspaceRoot: NodePath.join(NodeOS.homedir(), "Projects", "hometrace"),
-    limit: 20,
-  },
-] as const;
+export const AGENT_RUNNING_CAP = DEFAULT_MAX_CONCURRENT_AGENTS;
 
 export function agentRunningCap(project: {
-  readonly title: string;
-  readonly workspaceRoot: string;
+  readonly assistant?: ProjectAssistant | null | undefined;
 }): number {
-  const override = projectCapOverrides.find(
-    ({ title, workspaceRoot }) =>
-      project.title === title && project.workspaceRoot === workspaceRoot,
-  );
-  return override?.limit ?? AGENT_RUNNING_CAP;
+  return project.assistant?.maxConcurrentAgents ?? AGENT_RUNNING_CAP;
 }
 
 /** Pushed turns a recipient runs in a row before results pause until a release. */

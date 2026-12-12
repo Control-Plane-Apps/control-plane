@@ -1,7 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
-
 import { SqlitePersistenceMemory } from "../../../persistence/Layers/Sqlite.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
@@ -466,8 +462,7 @@ describe("cp_agent_create placement", () => {
         [
           {
             ...defaultProject,
-            title: "Hometrace",
-            workspaceRoot: NodePath.join(NodeOS.homedir(), "Projects", "hometrace"),
+            assistant: { coordinatorThreadId: COORDINATOR_ID, maxConcurrentAgents: 20 },
           },
           20,
         ],

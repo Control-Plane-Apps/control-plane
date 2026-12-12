@@ -169,8 +169,9 @@ compared against the peer's own `snapshot` time, never the home clock, so skew d
 Shell snapshots are cached 5 seconds per machine.
 
 **Project cap.** The home server resolves `agentRunningCap` from the source Project before dispatch.
-The default is 10. The only override in `agentProtocol.ts` is 20 for the exact title `Hometrace`
-and folder `~/Projects/hometrace`. Linked checkout names and paths do not select the limit.
+The default is 10. Project settings store an optional positive safe integer in
+`assistant.maxConcurrentAgents`. A null patch resets it. Omitted fields keep the current value.
+Reducing the limit only affects new starts. Linked machines use the source Project's limit.
 The count includes local agents and busy or newly reserved linked agents, excluding the coordinator.
 Machine capacity still applies independently.
 

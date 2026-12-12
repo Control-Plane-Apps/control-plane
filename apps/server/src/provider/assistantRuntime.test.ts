@@ -1,5 +1,4 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { ThreadId } from "@t3tools/contracts";
@@ -43,25 +42,21 @@ const PINNED_AT = "2026-09-28T10:00:00.000Z";
 
 describe("buildAssistantRuntimeBlock", () => {
   it("matches both prompt forms to the home Project and refreshes roles when the cap changes", () => {
-    const home = {
-      ...makeProject({ title: "Hometrace" }),
-      workspaceRoot: NodePath.join(NodeOS.homedir(), "Projects", "hometrace"),
-    };
-    const checkout = {
-      ...home,
-      workspaceRoot: NodePath.join(NodeOS.homedir(), "Code", "hometrace"),
+    const original = makeProject();
+    const configured = {
+      ...original,
+      assistant: { ...original.assistant, maxConcurrentAgents: 20 },
     };
     for (const thread of [
       makeThread("coordinator"),
       makeThread("agent", { pinnedAt: PINNED_AT }),
     ]) {
-      expect(assistantRoleKey({ project: home, thread })).not.toBe(
-        assistantRoleKey({ project: checkout, thread }),
+      expect(assistantRoleKey({ project: configured, thread })).not.toBe(
+        assistantRoleKey({ project: original, thread }),
       );
       for (const [project, limit] of [
-        [home, 20],
-        [checkout, 10],
-        [{ ...home, title: "Hometrace Labs" }, 10],
+        [configured, 20],
+        [original, 10],
       ] as const) {
         const block = buildAssistantRuntimeBlock({ project, thread, memory: "", roleFile: "" });
         for (const text of [block?.inline, block?.pointer]) {

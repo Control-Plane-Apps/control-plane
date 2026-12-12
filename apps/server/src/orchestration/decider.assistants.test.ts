@@ -185,6 +185,25 @@ const summarize = (events: ReadonlyArray<PlannedEvent>) =>
   events.map((event) => `${event.type}:${event.aggregateId}`);
 
 it.layer(NodeServices.layer)("assistant decider", (it) => {
+  it.effect("changes only the limit, keeps it through legacy patches and removes it on reset", () =>
+    Effect.gen(function* () {
+      let model = makeReadModel(coordinatorProject);
+      for (const [index, patch] of [
+        { maxConcurrentAgents: 20 },
+        { schedules: [] },
+        { maxConcurrentAgents: 1 },
+        { maxConcurrentAgents: null },
+      ].entries()) {
+        const events = yield* decide(model, setAssistant(`cmd-limit-${index}`, patch));
+        expect(events.map((event) => event.type)).toEqual(["project.meta-updated"]);
+        model = yield* apply(model, events);
+        const marker = model.projects.find((p) => p.id === PROJECT_ID)?.assistant;
+        expect(marker?.maxConcurrentAgents).toBe([20, 20, 1, undefined][index]);
+        if (index === 3) expect(marker).not.toHaveProperty("maxConcurrentAgents");
+      }
+    }),
+  );
+
   describe("coordinator validation", () => {
     const cases: ReadonlyArray<readonly [string, OrchestrationThread | undefined]> = [
       ["another project", makeThread(COORDINATOR, { projectId: OTHER_PROJECT_ID })],
