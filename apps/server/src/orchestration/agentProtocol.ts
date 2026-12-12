@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off
 /**
  * Ids, limits and text helpers for agents a Project's coordinator or standing
  * agents start. Fork-owned.
@@ -9,12 +10,36 @@
  *
  * @module agentProtocol
  */
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import { AGENT_PUSH_MESSAGE_PREFIX } from "@t3tools/contracts";
 
 export { AGENT_PUSH_MESSAGE_PREFIX, isAgentPushMessageId } from "@t3tools/contracts";
 
 /** Running agents per Project, shared by every creator. The coordinator is not counted. */
 export const AGENT_RUNNING_CAP = 10;
+
+// Match the home Project folder, not the same-named repository or a linked checkout.
+const projectCapOverrides = [
+  {
+    title: "Hometrace",
+    workspaceRoot: NodePath.join(NodeOS.homedir(), "Projects", "hometrace"),
+    limit: 20,
+  },
+] as const;
+
+export function agentRunningCap(project: {
+  readonly title: string;
+  readonly workspaceRoot: string;
+}): number {
+  const override = projectCapOverrides.find(
+    ({ title, workspaceRoot }) =>
+      project.title === title && project.workspaceRoot === workspaceRoot,
+  );
+  return override?.limit ?? AGENT_RUNNING_CAP;
+}
+
 /** Pushed turns a recipient runs in a row before results pause until a release. */
 export const AGENT_PUSH_BUDGET = 6;
 /** Peer messages a thread takes between instructions from the user or a manager. */

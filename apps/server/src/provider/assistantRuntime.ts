@@ -10,7 +10,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
-import { AGENT_RUNNING_CAP, capUtf8 } from "../orchestration/agentProtocol.ts";
+import { AGENT_RUNNING_CAP, agentRunningCap, capUtf8 } from "../orchestration/agentProtocol.ts";
 import type { ProjectionSnapshotQueryShape } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import {
   buildGlobalInstructionsBlock,
@@ -295,12 +295,14 @@ export function assistantRoleKey(input: AssistantRuntimeTarget): string {
   const role = resolveAssistantRole(input);
   const project = input.project;
   if (!role || !project) return "none";
-  const base = `${project.id}:${project.title}`;
+  if (role.kind === "agent" && !role.standing)
+    return `agent:${project.id}:${project.title}:one-off`;
+  const cap = agentRunningCap(project);
+  const base = `${project.id}:${project.title}${cap === AGENT_RUNNING_CAP ? "" : `:cap-${cap}`}`;
   if (role.kind === "coordinator") {
     const kind = project.assistant?.scope === "global" ? "assistant" : "coordinator";
     return `${kind}:${base}:${fileEpoch(project.workspaceRoot, MEMORY_FILE)}`;
   }
-  if (!role.standing) return `agent:${base}:one-off`;
   if (project.assistant?.scope === "global") {
     return `assistant:${base}:${fileEpoch(project.workspaceRoot, MEMORY_FILE)}:channel`;
   }
@@ -327,6 +329,9 @@ export function buildAssistantRuntimeBlock(
   const project = input.project;
   if (!role || !project) return null;
   const roleKey = input.roleKey ?? assistantRoleKey(input);
+  const limit = agentRunningCap(project);
+  const sharedCap = "Local and linked agents share this limit. The coordinator does not count.";
+  const coordinatorCap = `At most ${limit} agents run at once in this Project. ${sharedCap}`;
   const name = toSingleLine(project.title);
   const folder = project.workspaceRoot;
   const open = `<control_plane_project role="${role.kind}" name="${escapeAttribute(name)}" folder="${escapeAttribute(folder)}">`;
@@ -352,7 +357,7 @@ export function buildAssistantRuntimeBlock(
       "Do not reply to acknowledgements.",
       `Delegate work to agents with cp_agent_create. An agent is one-off by default and stays available for follow-ups after it reports. Pass standing: true only for a role you will reuse, and first write its role to \`${roleFilePattern}\` (slug: its title in lowercase with dashes).`,
       "When an agent you started or messaged finishes, its final message arrives here as a message from it, including any question it has for the user. Nothing polls: after delegating, end your turn. Relay an agent's question to the user, then send the answer with cp_thread_send and the agent's threadId.",
-      `At most ${AGENT_RUNNING_CAP} agents run at once in this Project. Use cp_agent_list, cp_agent_read and cp_agent_stop to check on them or stop them. A message to a busy agent waits until its turn ends; stop it first to redirect it. Pass threadId to cp_thread_send, since titles can match threads outside this Project.`,
+      `${coordinatorCap} Use cp_agent_list, cp_agent_read and cp_agent_stop to check on them or stop them. A message to a busy agent waits until its turn ends; stop it first to redirect it. Pass threadId to cp_thread_send, since titles can match threads outside this Project.`,
       COORDINATOR_PEER_RULE,
       COORDINATOR_SETTLE_RULE,
       AGENT_BROWSER_RULE,
@@ -369,6 +374,7 @@ export function buildAssistantRuntimeBlock(
       `Read \`${memoryPath}\` before acting and keep it current.`,
       ...(ledgerRule ? [ledgerRule] : []),
       ...(memory.matchedPointer ? [memory.matchedPointer] : []),
+      coordinatorCap,
       "Delegate with cp_agent_create; results arrive as messages, so end your turn after delegating.",
       `Before passing standing: true, write the agent's role to \`${roleFilePattern}\` (slug: its title in lowercase with dashes).`,
       "Do not reply to acknowledgements. When you message an agent with cp_thread_send, pass the threadId its result returns on later sends.",
@@ -393,7 +399,7 @@ export function buildAssistantRuntimeBlock(
   // By id: an agent can share the coordinator's title (the Project's name).
   const sendCombined = `send the combined result to the coordinator (threadId ${role.coordinatorThreadId}) with cp_thread_send.`;
   const guidance = role.standing
-    ? `You may start one-off agents with cp_agent_create (never standing ones); their final messages come back to you, and you count toward the Project's limit of ${AGENT_RUNNING_CAP} running agents. Your final message reaches the coordinator automatically only for turns it asked for. After your agents report back, ${sendCombined}`
+    ? `You may start one-off agents with cp_agent_create (never standing ones); their final messages come back to you, and you count toward the Project's limit of ${limit} running agents. ${sharedCap} Your final message reaches the coordinator automatically only for turns it asked for. After your agents report back, ${sendCombined}`
     : oneOffGuidance;
   // A missing or empty role file is left out; saving it later restarts the agent.
   const rolePath =
@@ -430,7 +436,7 @@ export function buildAssistantRuntimeBlock(
     // Each role keeps its delivery rule: a one-off agent's own send would arrive
     // twice, and a standing agent's combined result would never arrive.
     role.standing
-      ? `You may start one-off agents with cp_agent_create; you count toward the Project's ${AGENT_RUNNING_CAP} running agents. Only turns the coordinator asked for report back automatically; after your agents report, ${sendCombined}`
+      ? `You may start one-off agents with cp_agent_create; you count toward the Project's ${limit} running agents. ${sharedCap} Only turns the coordinator asked for report back automatically; after your agents report, ${sendCombined}`
       : oneOffGuidance,
     AGENT_PEER_RULE,
     AGENT_TURN_RULE,

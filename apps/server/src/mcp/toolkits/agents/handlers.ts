@@ -29,7 +29,7 @@ import { type RemoteAgentRecord } from "../../../agentMachines/RemoteAgentStore.
 import { RemoteAgentError, RemoteAgents } from "../../../agentMachines/RemoteAgents.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
 import {
-  AGENT_RUNNING_CAP,
+  agentRunningCap,
   agentCreateIds,
   agentDeliveryStartId,
   agentStopId,
@@ -170,8 +170,9 @@ const make = Effect.gen(function* () {
     ).length;
     // Agents on linked machines share the Project's cap.
     const total = running + (yield* remote.openCount(manager.project.id));
-    if (total >= AGENT_RUNNING_CAP) {
-      return yield* new ConcurrencyLimitError({ limit: AGENT_RUNNING_CAP, running: total });
+    const limit = agentRunningCap(manager.project);
+    if (total >= limit) {
+      return yield* new ConcurrencyLimitError({ limit, running: total });
     }
   });
 

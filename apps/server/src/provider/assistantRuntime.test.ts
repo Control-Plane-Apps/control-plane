@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { ThreadId } from "@t3tools/contracts";
@@ -41,6 +42,40 @@ function makeThread(id: string, overrides?: { title?: string; pinnedAt?: string 
 const PINNED_AT = "2026-09-28T10:00:00.000Z";
 
 describe("buildAssistantRuntimeBlock", () => {
+  it("matches both prompt forms to the home Project and refreshes roles when the cap changes", () => {
+    const home = {
+      ...makeProject({ title: "Hometrace" }),
+      workspaceRoot: NodePath.join(NodeOS.homedir(), "Projects", "hometrace"),
+    };
+    const checkout = {
+      ...home,
+      workspaceRoot: NodePath.join(NodeOS.homedir(), "Code", "hometrace"),
+    };
+    for (const thread of [
+      makeThread("coordinator"),
+      makeThread("agent", { pinnedAt: PINNED_AT }),
+    ]) {
+      expect(assistantRoleKey({ project: home, thread })).not.toBe(
+        assistantRoleKey({ project: checkout, thread }),
+      );
+      for (const [project, limit] of [
+        [home, 20],
+        [checkout, 10],
+        [{ ...home, title: "Hometrace Labs" }, 10],
+      ] as const) {
+        const block = buildAssistantRuntimeBlock({ project, thread, memory: "", roleFile: "" });
+        for (const text of [block?.inline, block?.pointer]) {
+          expect(text).toContain(
+            thread.id === coordinatorId ? `At most ${limit} agents` : `${limit} running agents`,
+          );
+          expect(text).toContain(
+            "Local and linked agents share this limit. The coordinator does not count.",
+          );
+        }
+      }
+    }
+  });
+
   it("inlines the coordinator's rules and Memory with the absolute MEMORY.md path", () => {
     const project = makeProject();
     const block = buildAssistantRuntimeBlock({

@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
   EnvironmentId,
@@ -480,6 +484,31 @@ describe("cp_agent_create", () => {
       expect(error._tag).toBe("StandingAgentNotAllowedError");
       expect(harness.commands).toEqual([]);
     }),
+  );
+
+  it.effect(
+    "counts a delegating standing agent but excludes the running coordinator at both limits",
+    () =>
+      Effect.gen(function* () {
+        for (const [workspaceRoot, limit] of [
+          [NodePath.join(NodeOS.homedir(), "Projects", "hometrace"), 20],
+          [NodePath.join(NodeOS.homedir(), "Code", "hometrace"), 10],
+        ] as const) {
+          const h = yield* makeHarness({
+            caller: RESEARCH_ID,
+            project: { ...project, title: "Hometrace", workspaceRoot },
+            threads: [
+              running("coordinator"),
+              running("research", { pinnedAt: LONG_AGO }),
+              ...runningAgents(limit - 2),
+            ],
+          });
+          yield* h.create({ title: "Last", message: "Go." });
+          const error = yield* Effect.flip(h.create({ title: "Extra", message: "Go." }));
+          expect(error).toMatchObject({ _tag: "ConcurrencyLimitError", limit, running: limit });
+          expect(error.message).toContain(`(limit ${limit})`);
+        }
+      }),
   );
 
   it.effect("fails at the running cap, counting a first message no turn adopted yet", () =>

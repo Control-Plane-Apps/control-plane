@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import { SqlitePersistenceMemory } from "../../../persistence/Layers/Sqlite.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
@@ -79,7 +83,7 @@ const running = (id: string) =>
     },
   });
 
-const project: OrchestrationProjectShell = {
+const defaultProject: OrchestrationProjectShell = {
   id: PROJECT_ID,
   title: "Acme",
   workspaceRoot: "/work/acme",
@@ -121,6 +125,7 @@ const mini = {
 } as const;
 
 interface HarnessInput {
+  readonly project?: OrchestrationProjectShell;
   readonly caller: ThreadId;
   readonly threads?: ReadonlyArray<OrchestrationThreadShell>;
   readonly placement: PlacementInputs;
@@ -128,6 +133,7 @@ interface HarnessInput {
 }
 
 const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: HarnessInput) {
+  const project = input.project ?? defaultProject;
   const threads = new Map(
     (input.threads ?? [homeThread("coordinator", { title: "Acme" })]).map(
       (thread) => [thread.id, thread] as const,
@@ -455,22 +461,39 @@ describe("cp_agent_create placement", () => {
 
   it.effect("counts remote agents toward the Project's cap", () =>
     Effect.gen(function* () {
-      const h = yield* makeHarness({
-        caller: COORDINATOR_ID,
-        threads: [
-          homeThread("coordinator", { title: "Acme" }),
-          ...Array.from({ length: AGENT_RUNNING_CAP - 1 }, (_, index) => running(`agent-${index}`)),
+      for (const [project, limit] of [
+        [defaultProject, AGENT_RUNNING_CAP],
+        [
+          {
+            ...defaultProject,
+            title: "Hometrace",
+            workspaceRoot: NodePath.join(NodeOS.homedir(), "Projects", "hometrace"),
+          },
+          20,
         ],
-        placement: placement({ mode: "single", singleMachineId: "mini", machines: { mini } }, [
-          localCandidate(),
-          miniCandidate(),
-        ]),
-      });
-      // The last free slot goes to a remote agent...
-      yield* h.create({ title: "One", message: "go" });
-      // ...so the next one, anywhere, is over the cap.
-      const error = yield* Effect.flip(h.create({ title: "Two", message: "go" }));
-      expect(error._tag).toBe("ConcurrencyLimitError");
+      ] as const) {
+        const h = yield* makeHarness({
+          project,
+          caller: COORDINATOR_ID,
+          threads: [
+            homeThread("coordinator", { title: "Acme" }),
+            ...Array.from({ length: limit - 1 }, (_, index) => running(`agent-${index}`)),
+          ],
+          placement: placement({ mode: "single", singleMachineId: "mini", machines: { mini } }, [
+            localCandidate(),
+            miniCandidate(),
+          ]),
+        });
+        // The last free slot goes to a remote agent...
+        yield* h.create({ title: "One", message: "go" });
+        // ...so the next one, anywhere, is over the cap.
+        const error = yield* Effect.flip(h.create({ title: "Two", message: "go" }));
+        expect(error).toMatchObject({ _tag: "ConcurrencyLimitError", limit, running: limit });
+        const localError = yield* Effect.flip(
+          h.create({ title: "Local", message: "go", standing: true }),
+        );
+        expect(localError).toMatchObject({ _tag: "ConcurrencyLimitError", limit, running: limit });
+      }
     }),
   );
 
