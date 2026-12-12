@@ -90,8 +90,8 @@ export function selectPrefetchTargets(input: {
 }
 
 /** Live or deleted means the thread has caught up as far as it can. */
-export function isWarm(state: EnvironmentThreadState): boolean {
-  return state.status === "live" || state.status === "deleted";
+export function isWarm(state: Pick<EnvironmentThreadState, "status" | "resumePending">): boolean {
+  return (state.status === "live" && !state.resumePending) || state.status === "deleted";
 }
 
 export interface ThreadWarmer {
@@ -129,7 +129,17 @@ export function createPrefetchQueue(warmer: ThreadWarmer, concurrency = PREFETCH
     enqueue(targets: ReadonlyArray<PrefetchTarget>, options?: { readonly front?: boolean }) {
       const fresh = targets.filter((target) => {
         const key = scopedThreadKey(target.environmentId, target.threadId);
-        if (inFlight.has(key)) return false;
+        if (inFlight.has(key)) {
+          if (!options?.front) return false;
+          // Promote a waiting notification target without restarting an active one.
+          const index = queue.findIndex(
+            (item) =>
+              item.environmentId === target.environmentId && item.threadId === target.threadId,
+          );
+          if (index < 0) return false;
+          queue.splice(index, 1);
+          return true;
+        }
         inFlight.add(key);
         return true;
       });
@@ -152,19 +162,24 @@ export function createPrefetchQueue(warmer: ThreadWarmer, concurrency = PREFETCH
 export function createForegroundPrefetch(warm: (connected: string, limit: number) => void) {
   let connected = "";
   let active = false;
-  let pending = true;
+  const warmed = new Set<string>();
   let lastFull: number | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   function schedule() {
     clearTimeout(timer);
-    if (!active || !connected || !pending) return;
+    if (!active || !connected) return;
+    const ready = connected.split(",").filter((id) => !warmed.has(id));
+    if (ready.length === 0) return;
     const run = () => {
-      pending = false;
+      // A late host gets a small catch-up pass, never another full batch.
+      const first = warmed.size === 0;
+      for (const id of ready) warmed.add(id);
       const now = Date.now();
-      const full = lastFull === null || now - lastFull >= PREFETCH_FOREGROUND_COOLDOWN_MS;
+      const full =
+        first && (lastFull === null || now - lastFull >= PREFETCH_FOREGROUND_COOLDOWN_MS);
       if (full) lastFull = now;
-      warm(connected, full ? PREFETCH_THREAD_LIMIT : PREFETCH_CONCURRENCY);
+      warm(ready.join(","), full ? PREFETCH_THREAD_LIMIT : PREFETCH_CONCURRENCY);
     };
     if (lastFull === null) timer = setTimeout(run, 1500);
     else run();
@@ -174,10 +189,14 @@ export function createForegroundPrefetch(warm: (connected: string, limit: number
     setActive(next: boolean) {
       if (active === next) return;
       active = next;
-      pending = true;
+      warmed.clear();
       schedule();
     },
     setReady(key: string) {
+      const hosts = new Set(key.split(","));
+      for (const id of warmed) {
+        if (!hosts.has(id)) warmed.delete(id);
+      }
       connected = key;
       schedule();
     },

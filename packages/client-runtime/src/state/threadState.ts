@@ -20,6 +20,8 @@ export interface EnvironmentThreadPageState {
 export interface EnvironmentThreadState {
   readonly data: Option.Option<OrchestrationThread>;
   readonly status: EnvironmentThreadStatus;
+  /** A retained live label can precede confirmation of the new cursor subscription. */
+  readonly resumePending?: boolean;
   readonly error: Option.Option<string>;
   readonly page: Option.Option<EnvironmentThreadPageState>;
 }

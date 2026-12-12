@@ -35,3 +35,15 @@ export function resolveAssistantHeaderActions(input: {
     openProject: input.role === "agent",
   };
 }
+
+// Decide before subscribing to status. Repository detection only matters for
+// roles that could actually display the result.
+export function threadGitHeaderMode(
+  role: AssistantThreadRole | null,
+  worktreePath: string | null,
+): "header" | "hidden" {
+  return resolveAssistantThreadChrome({ role, worktreePath, isStanding: false, isGitRepo: true })
+    .showGitControls
+    ? "header"
+    : "hidden";
+}

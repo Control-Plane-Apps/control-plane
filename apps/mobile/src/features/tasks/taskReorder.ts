@@ -93,15 +93,17 @@ export function dayDropTarget(
   x: number,
   y: number,
   lifted: Pick<Task, "home" | "status">,
-  area?: { readonly top: number; readonly bottom: number },
+  area?: { readonly top: number; readonly bottom: number; readonly offset?: number },
 ): string | null {
   if (lifted.status !== "todo") return null;
   const own = lifted.home.kind === "date" ? lifted.home.date : null;
+  // Only translate the pointer. Both auto-scroll and native scroll callbacks set
+  // the absolute offset, so a native echo cannot move the targets twice.
+  const contentY = y + (area?.offset ?? 0);
   let nearest: { date: string; distance: number } | null = null;
   for (const [date, frame] of frames) {
     if (x < frame.x || x > frame.x + frame.width) continue;
-    const distance =
-      y < frame.y ? frame.y - y : y > frame.y + frame.height ? y - (frame.y + frame.height) : 0;
+    const distance = Math.max(frame.y - contentY, contentY - (frame.y + frame.height), 0);
     if (distance === 0) return date === own ? null : date;
     if (nearest === null || distance < nearest.distance) nearest = { date, distance };
   }

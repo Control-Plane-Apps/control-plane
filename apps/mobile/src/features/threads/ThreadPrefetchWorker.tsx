@@ -73,14 +73,20 @@ function pushTarget(request: Notifications.NotificationRequest): PrefetchTarget 
 export function ThreadPrefetchWorker() {
   const threads = useThreadShells();
   const { environments } = useWorkspaceState();
+  const loadedHosts = useMemo(() => {
+    const hosts = new Set<EnvironmentId>();
+    for (const thread of threads) hosts.add(thread.environmentId);
+    return hosts;
+  }, [threads]);
   const connectedKey = environments
-    .filter((environment) => environment.connectionState === "connected")
+    .filter(
+      (environment) =>
+        environment.connectionState === "connected" && loadedHosts.has(environment.environmentId),
+    )
     .map((environment) => environment.environmentId)
     .sort()
     .join(",");
   const queue = useMemo(() => createPrefetchQueue(atomWarmer), []);
-  // Re-arms the pass when the shell first lands after connect.
-  const threadsLoaded = threads.length > 0;
 
   const warm = useEffectEvent((connected: string, limit: number) => {
     queue.enqueue(
@@ -109,8 +115,8 @@ export function ThreadPrefetchWorker() {
   }, []);
 
   useEffect(() => {
-    foreground.current?.setReady(threadsLoaded ? connectedKey : "");
-  }, [connectedKey, threadsLoaded]);
+    foreground.current?.setReady(connectedKey);
+  }, [connectedKey]);
 
   // A notification about a thread: warm that thread first.
   useEffect(() => {

@@ -6,6 +6,7 @@ import { scopedThreadKey } from "../../lib/scopedEntities";
 import {
   createForegroundPrefetch,
   createPrefetchQueue,
+  isWarm,
   type PrefetchTarget,
   selectPrefetchTargets,
 } from "./threadPrefetch";
@@ -89,10 +90,36 @@ describe("selectPrefetchTargets", () => {
   });
 });
 
+describe("isWarm", () => {
+  it("holds a retained live label until cursor confirmation", () => {
+    expect(isWarm({ status: "live", resumePending: true })).toBe(false);
+    expect(isWarm({ status: "synchronizing" })).toBe(false);
+    expect(isWarm({ status: "live", resumePending: false })).toBe(true);
+    expect(isWarm({ status: "deleted" })).toBe(true);
+  });
+});
+
 describe("createPrefetchQueue", () => {
   const target = (id: string): PrefetchTarget => ({
     environmentId: MACBOOK,
     threadId: ThreadId.make(id),
+  });
+
+  it("promotes an already queued notification without duplicating active work", async () => {
+    const started: string[] = [];
+    const queue = createPrefetchQueue(
+      {
+        warm: async (next) => {
+          started.push(next.threadId);
+        },
+      },
+      1,
+    );
+    queue.enqueue([target("a"), target("b"), target("c")]);
+    queue.enqueue([target("c"), target("a"), target("c")], { front: true });
+    expect(queue.pending).toBe(3);
+    await vi.waitFor(() => expect(queue.pending).toBe(0));
+    expect(started).toEqual(["a", "c", "b"]);
   });
 
   it("runs at most `concurrency` warms, puts pushes first and skips threads already warming", async () => {
@@ -150,6 +177,24 @@ describe("foreground prefetch", () => {
     vi.advanceTimersByTime(60000);
     pass.setActive(true);
     expect(warm.mock.calls[2]).toEqual(["macbook", 8]);
+  });
+
+  it("warms a late shell once, then again after that host reconnects", () => {
+    vi.useFakeTimers();
+    const warm = vi.fn();
+    const pass = createForegroundPrefetch(warm);
+    pass.setActive(true);
+    pass.setReady("macbook");
+    vi.advanceTimersByTime(1500);
+    pass.setReady("macbook,mini");
+    pass.setReady("macbook,mini");
+    pass.setReady("macbook");
+    pass.setReady("macbook,mini");
+    expect(warm.mock.calls).toEqual([
+      ["macbook", 8],
+      ["mini", 2],
+      ["mini", 2],
+    ]);
   });
 
   it("cancels a pending launch batch and waits for a connected shell", () => {
