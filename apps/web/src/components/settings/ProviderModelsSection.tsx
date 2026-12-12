@@ -7,13 +7,18 @@ import {
   type ProviderInstanceId,
   type ServerProviderModel,
 } from "@t3tools/contracts";
-import { type CustomModelDefinition, normalizeCustomModelSlug } from "@t3tools/shared/model";
+import {
+  type CustomModelDefinition,
+  getModelReasoningEffortDescriptor,
+  normalizeCustomModelSlug,
+} from "@t3tools/shared/model";
 
 import { cn } from "../../lib/utils";
 import { sortModelsForProviderInstance } from "../../modelOrdering";
 import { MAX_CUSTOM_MODEL_LENGTH } from "../../modelSelection";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { CustomModelEditor } from "./CustomModelEditor";
@@ -134,6 +139,8 @@ interface ProviderModelsSectionProps {
   readonly hiddenModels: ReadonlyArray<string>;
   /** Model slugs favorited for this provider instance. */
   readonly favoriteModels: ReadonlyArray<string>;
+  readonly getReasoningEffort: (slug: string) => string | undefined;
+  readonly onReasoningEffortChange: (slug: string, effort: string) => void;
   /** Explicit user-authored model ordering for this provider instance. */
   readonly modelOrder: ReadonlyArray<string>;
   /**
@@ -165,6 +172,8 @@ export function ProviderModelsSection({
   customModels,
   hiddenModels,
   favoriteModels,
+  getReasoningEffort,
+  onReasoningEffortChange,
   modelOrder,
   onChange,
   onHiddenModelsChange,
@@ -451,6 +460,10 @@ export function ProviderModelsSection({
     // hidden, and its switch must say so even though it sits in the favorites group.
     const isHidden = !model.isCustom && hiddenModelSet.has(model.slug);
     const isFavorite = group === "favorite";
+    const reasoning = isFavorite ? getModelReasoningEffortDescriptor(model) : undefined;
+    const savedEffort = reasoning ? getReasoningEffort(model.slug) : undefined;
+    const currentEffort = reasoning?.options.find((option) => option.id === savedEffort);
+    const effortInputId = `provider-${instanceId}-${model.slug}-reasoning`;
     const index = displayModels.indexOf(model);
     const previousModel = displayModels[index - 1];
     const nextModel = displayModels[index + 1];
@@ -468,7 +481,7 @@ export function ProviderModelsSection({
         className={cn(
           // Actions column is at least wide enough for the four custom-row
           // buttons so capability labels line up across built-in and custom rows.
-          "grid h-7 grid-cols-[1.5rem_minmax(0,1fr)_auto_minmax(5.5rem,auto)_auto] items-center gap-2 rounded-md px-2 transition-colors hover:bg-muted/30",
+          "grid min-h-7 grid-cols-[1.5rem_minmax(0,1fr)_auto_minmax(5.5rem,auto)_auto] items-center gap-2 rounded-md px-2 transition-colors hover:bg-muted/30",
           isHidden && "opacity-50",
         )}
       >
@@ -495,6 +508,34 @@ export function ProviderModelsSection({
         </span>
         {rowActions(model, { isHidden, canMoveUp, canMoveDown })}
         {pickerSwitch(model, isHidden)}
+        {reasoning ? (
+          <div className="col-start-2 col-end-[-1] flex flex-wrap items-center gap-2 pb-2 text-[11px] text-muted-foreground">
+            <label htmlFor={effortInputId}>Default reasoning</label>
+            <Select
+              value={currentEffort?.id ?? ""}
+              onValueChange={(next) => {
+                if (typeof next === "string") onReasoningEffortChange(model.slug, next);
+              }}
+            >
+              <SelectTrigger
+                id={effortInputId}
+                size="xs"
+                className="w-auto min-w-24"
+                aria-label={`Default reasoning for ${model.name}`}
+              >
+                <SelectValue>{currentEffort?.label ?? "Automatic"}</SelectValue>
+              </SelectTrigger>
+              <SelectPopup align="start" alignItemWithTrigger={false}>
+                <SelectItem value="">Automatic</SelectItem>
+                {reasoning.options.map((option) => (
+                  <SelectItem key={option.id} value={option.id}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          </div>
+        ) : null}
       </div>
     );
   };

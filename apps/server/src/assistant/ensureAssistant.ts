@@ -37,7 +37,7 @@ const lock = Semaphore.makeUnsafe(1);
 export const ensureAssistant = Effect.fnUntraced(function* (input: {
   readonly stateDir: string;
   readonly request: AssistantEnsureInput;
-  readonly engine: OrchestrationEngineShape;
+  readonly dispatch: OrchestrationEngineShape["dispatch"];
   readonly snapshots: ProjectionSnapshotQueryShape;
 }) {
   const fail = (detail: string) => (cause: unknown) =>
@@ -76,9 +76,7 @@ export const ensureAssistant = Effect.fnUntraced(function* (input: {
       const threadId = ThreadId.make(yield* uuid);
       const createdAt = DateTime.formatIso(yield* DateTime.now);
       const dispatch = (command: Parameters<OrchestrationEngineShape["dispatch"]>[0]) =>
-        input.engine
-          .dispatch(command)
-          .pipe(Effect.mapError(fail("Could not create the Assistant")));
+        input.dispatch(command).pipe(Effect.mapError(fail("Could not create the Assistant")));
       yield* dispatch({
         type: "project.create",
         commandId: CommandId.make(`assistant-ensure:project:${projectId}`),

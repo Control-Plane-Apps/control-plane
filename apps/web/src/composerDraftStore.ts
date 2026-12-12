@@ -34,7 +34,13 @@ import * as Schema from "effect/Schema";
 import * as Equal from "effect/Equal";
 import * as Effect from "effect/Effect";
 import { DeepMutable } from "effect/Types";
-import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
+import { readModelReasoningEffort } from "@t3tools/shared/serverSettings";
+import {
+  applyModelReasoningEffortDefault,
+  createModelSelection,
+  getModelReasoningEffortDescriptor,
+  normalizeModelSlug,
+} from "@t3tools/shared/model";
 import { useMemo } from "react";
 import { getLocalStorageItem } from "./hooks/useLocalStorage";
 import { resolveAppModelSelection, resolveAppModelSelectionForInstance } from "./modelSelection";
@@ -699,6 +705,7 @@ export interface EffectiveComposerModelState {
 }
 
 interface ComposerDraftModelState {
+  modelSelectionExplicit?: boolean | undefined;
   activeProvider: ProviderInstanceId | null;
   modelSelectionByProvider: Partial<Record<ProviderInstanceId, ModelSelection>>;
 }
@@ -1168,10 +1175,8 @@ function legacyToModelSelectionByProvider(
 }
 
 export function deriveEffectiveComposerModelState(input: {
-  draft:
-    | Pick<ComposerThreadDraftState, "modelSelectionByProvider" | "activeProvider">
-    | null
-    | undefined;
+  isNewDraft?: boolean;
+  draft: ComposerDraftModelState | null | undefined;
   providers: ReadonlyArray<ServerProvider>;
   selectedProvider: ProviderDriverKind;
   /**
@@ -1250,6 +1255,27 @@ export function deriveEffectiveComposerModelState(input: {
     providerSelectionsFromModelSelection(input.threadModelSelection) ??
     providerSelectionsFromModelSelection(input.projectModelSelection) ??
     null;
+
+  if (input.isNewDraft && input.selectedInstanceId) {
+    const id = input.selectedInstanceId;
+    const effort = readModelReasoningEffort(input.settings, id, selectedModel);
+    if (!effort) return { selectedModel, modelOptions };
+    const provider = input.providers.find((item) => item.instanceId === id);
+    const model = provider?.models.find((item) => item.slug === selectedModel);
+    const descriptor = model && getModelReasoningEffortDescriptor(model);
+    const projectSelection = input.projectModelSelection;
+    const hasProjectEffort =
+      projectSelection?.instanceId === id &&
+      projectSelection.model === selectedModel &&
+      projectSelection.options?.some((option) => option.id === descriptor?.id);
+    const selection = createModelSelection(id, selectedModel, modelOptions?.[id]);
+    const resolved = applyModelReasoningEffortDefault(selection, provider, effort, {
+      replaceInheritedEffort: !input.draft?.modelSelectionExplicit && !hasProjectEffort,
+    });
+    if (resolved !== selection && resolved.options) {
+      return { selectedModel, modelOptions: { ...modelOptions, [id]: resolved.options } };
+    }
+  }
 
   return {
     selectedModel,
@@ -4208,6 +4234,7 @@ function useComposerDraftModelState(threadRef: ComposerThreadTarget): ComposerDr
       return draft
         ? {
             activeProvider: draft.activeProvider,
+            modelSelectionExplicit: draft.modelSelectionExplicit,
             modelSelectionByProvider: draft.modelSelectionByProvider,
           }
         : EMPTY_COMPOSER_DRAFT_MODEL_STATE;
@@ -4230,11 +4257,14 @@ export function useEffectiveComposerModelState(input: {
   projectModelSelection: ModelSelection | null | undefined;
   settings: UnifiedSettings;
 }): EffectiveComposerModelState {
-  const draft = useComposerDraftModelState(input.threadRef ?? input.draftId ?? DraftId.make(""));
+  const target = input.threadRef ?? input.draftId;
+  const isNewDraft = typeof target === "string";
+  const draft = useComposerDraftModelState(target ?? DraftId.make(""));
 
   return useMemo(
     () =>
       deriveEffectiveComposerModelState({
+        isNewDraft,
         draft,
         providers: input.providers,
         selectedProvider: input.selectedProvider,
@@ -4245,6 +4275,7 @@ export function useEffectiveComposerModelState(input: {
       }),
     [
       draft,
+      isNewDraft,
       input.providers,
       input.settings,
       input.projectModelSelection,

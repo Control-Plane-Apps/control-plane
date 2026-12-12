@@ -1,3 +1,4 @@
+import { makeApplyNewChatModelDefaults } from "../../../orchestration/newChatModelDefaults.ts";
 import {
   agentManagerRole,
   canManageAgent,
@@ -118,6 +119,7 @@ const dispatchFailed =
 const make = Effect.gen(function* () {
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
+  const applyNewChatModelDefaults = yield* makeApplyNewChatModelDefaults;
   const registry = yield* ProviderRegistry.ProviderRegistry;
   const lineage = yield* AgentLineage;
   const turnRows = yield* ProjectionTurnRepository;
@@ -142,7 +144,8 @@ const make = Effect.gen(function* () {
    * the engine rejected once is rejected on every retry: the caller needs a new id.
    */
   const dispatchCreateStep = (command: OrchestrationCommand) =>
-    engine.dispatch(command).pipe(
+    applyNewChatModelDefaults(command).pipe(
+      Effect.flatMap((resolved) => engine.dispatch(resolved)),
       Effect.catchCause((cause) => {
         const error = Cause.findErrorOption(cause);
         return Option.isSome(error) && isPreviouslyRejected(error.value)
