@@ -1,9 +1,14 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi, afterEach } from "vite-plus/test";
 
 import { scopedThreadKey } from "../../lib/scopedEntities";
-import { createPrefetchQueue, type PrefetchTarget, selectPrefetchTargets } from "./threadPrefetch";
+import {
+  createForegroundPrefetch,
+  createPrefetchQueue,
+  type PrefetchTarget,
+  selectPrefetchTargets,
+} from "./threadPrefetch";
 
 const MACBOOK = EnvironmentId.make("macbook");
 const MINI = EnvironmentId.make("mini");
@@ -115,5 +120,52 @@ describe("createPrefetchQueue", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(started).toEqual(["a", "b", "push"]);
+  });
+});
+
+describe("foreground prefetch", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("warms immediately after suspension even if the socket never disconnected", () => {
+    vi.useFakeTimers();
+    const warm = vi.fn();
+    const pass = createForegroundPrefetch(warm);
+    pass.setActive(true);
+    pass.setReady("macbook");
+    vi.advanceTimersByTime(1499);
+    expect(warm).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(warm).toHaveBeenCalledWith("macbook", 8);
+    pass.setActive(false);
+    vi.advanceTimersByTime(5000);
+    pass.setActive(true);
+    pass.setActive(true);
+    expect(warm.mock.calls).toEqual([
+      ["macbook", 8],
+      ["macbook", 2],
+    ]);
+    pass.setActive(false);
+    vi.advanceTimersByTime(60000);
+    pass.setActive(true);
+    expect(warm.mock.calls[2]).toEqual(["macbook", 8]);
+  });
+
+  it("cancels a pending launch batch and waits for a connected shell", () => {
+    vi.useFakeTimers();
+    const warm = vi.fn();
+    const pass = createForegroundPrefetch(warm);
+    pass.setReady("macbook");
+    pass.setActive(true);
+    pass.setActive(false);
+    vi.advanceTimersByTime(2000);
+    pass.setReady("");
+    pass.setActive(true);
+    vi.advanceTimersByTime(2000);
+    expect(warm).not.toHaveBeenCalled();
+    pass.setReady("mini");
+    vi.advanceTimersByTime(1500);
+    expect(warm.mock.calls).toEqual([["mini", 8]]);
   });
 });

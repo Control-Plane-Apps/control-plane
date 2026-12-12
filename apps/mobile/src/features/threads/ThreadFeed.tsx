@@ -4,10 +4,7 @@ import {
   WorktreeSetupCard,
   type WorktreeSetupCardProps,
 } from "./worktree-setup-card";
-import {
-  THREAD_FEED_HEADER_REVEAL_CAP_MS,
-  threadFeedHeaderVisible,
-} from "./thread-feed-header-reveal";
+import { nativeEndVisible, threadFeedHeaderVisible } from "./thread-feed-header-reveal";
 import * as Haptics from "expo-haptics";
 import { KeyboardAwareLegendList } from "@legendapp/list/keyboard";
 import { useViewabilityAmount, type LegendListRef } from "@legendapp/list/react-native";
@@ -325,6 +322,7 @@ export interface ThreadFeedProps {
    * empty conversation shows it at the top instead of the empty placeholder.
    */
   readonly listHeader?: ReactNode;
+  readonly awaitingEmptyFeedSync?: boolean;
   /** Extra content drawn under an entry (the Assistant's ask cards). */
   readonly renderEntryAccessory?: (
     entry: { readonly id: string },
@@ -2777,26 +2775,53 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // current overlay height before the scroll integration's next reaction;
   // on Android the declarative contentInset floor covers this same window.
   const listMountKey = `${feedThreadKey}:${presentedFeed.length === 0 ? "empty" : "filled"}`;
-  // The list header (the iPhone Assistant's overview) stays invisible until
-  // this list instance reveals its rows; see thread-feed-header-reveal.ts.
-  const [loadedListKey, setLoadedListKey] = useState<string | null>(null);
-  const [expiredListKey, setExpiredListKey] = useState<string | null>(null);
-  const hasListHeader = props.listHeader != null;
-  useEffect(() => {
-    if (!hasListHeader) return;
-    const timer = setTimeout(
-      () => setExpiredListKey(listMountKey),
-      THREAD_FEED_HEADER_REVEAL_CAP_MS,
-    );
-    return () => clearTimeout(timer);
-  }, [hasListHeader, listMountKey]);
-  const handleListLoad = useCallback(() => setLoadedListKey(listMountKey), [listMountKey]);
-  const listHeaderVisible = threadFeedHeaderVisible({
-    listMountKey,
-    loadedListKey,
-    expiredListKey,
-    feedLength: presentedFeed.length,
+  const [header, setHeader] = useState({
+    key: listMountKey,
+    loaded: false,
+    fits: false,
+    landed: false,
+    userScroll: false,
   });
+  if (props.listHeader != null && header.key !== listMountKey) {
+    setHeader({ key: listMountKey, loaded: false, fits: false, landed: false, userScroll: false });
+  }
+  const hasListHeader = props.listHeader != null;
+  const listHeaderVisible = threadFeedHeaderVisible({
+    ...header,
+    empty: presentedFeed.length === 0,
+    awaitingSync: props.awaitingEmptyFeedSync === true,
+  });
+  const handleListLoad = useCallback(() => {
+    if (!hasListHeader) return;
+    const state = props.listRef.current?.getState();
+    const fits = !!state && state.contentLength > 0 && state.contentLength <= state.scrollLength;
+    setHeader((current) =>
+      current.key === listMountKey ? { ...current, loaded: true, fits } : current,
+    );
+  }, [hasListHeader, listMountKey, props.listRef]);
+  const handlePositioningScroll = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      handleScroll(event);
+      if (nativeEndVisible(event.nativeEvent) && props.listRef.current?.getState().isAtEnd) {
+        setHeader((current) =>
+          current.key === listMountKey && !current.landed ? { ...current, landed: true } : current,
+        );
+      }
+    },
+    [handleScroll, listMountKey, props.listRef],
+  );
+  const revealHeader = useCallback(() => {
+    setHeader((current) =>
+      current.key === listMountKey && !current.userScroll
+        ? { ...current, userScroll: true }
+        : current,
+    );
+  }, [listMountKey]);
+  const handleHeaderDrag = useCallback(() => {
+    revealHeader();
+    handleScrollBeginDrag();
+  }, [handleScrollBeginDrag, revealHeader]);
+  const waitingForHeader = hasListHeader && !listHeaderVisible;
   useLayoutEffect(() => {
     const bottom = props.contentInsetEndAdjustment.value;
     if (bottom > 0) {
@@ -3476,8 +3501,9 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                 }
                 initialScrollAtEnd
                 onLoad={handleListLoad}
-                onScroll={handleScroll}
-                onScrollBeginDrag={handleScrollBeginDrag}
+                onScroll={waitingForHeader ? handlePositioningScroll : handleScroll}
+                onScrollBeginDrag={waitingForHeader ? handleHeaderDrag : handleScrollBeginDrag}
+                onScrollToTop={waitingForHeader ? revealHeader : undefined}
                 onScrollEndDrag={handleScrollEndDrag}
                 onMomentumScrollBegin={handleMomentumScrollBegin}
                 onMomentumScrollEnd={handleMomentumScrollEnd}
@@ -3507,6 +3533,10 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                       <View
                         style={{ opacity: listHeaderVisible ? 1 : 0 }}
                         pointerEvents={listHeaderVisible ? "auto" : "none"}
+                        accessibilityElementsHidden={!listHeaderVisible}
+                        importantForAccessibility={
+                          listHeaderVisible ? "auto" : "no-hide-descendants"
+                        }
                       >
                         {props.listHeader}
                       </View>

@@ -1,23 +1,34 @@
 /**
- * LegendList hides its rows (opacity 0) until its first scroll to the end
- * settles, but always draws ListHeaderComponent. The iPhone Assistant puts
- * its overview (brief, Today with the Tasks link, Decide) in that header, so
- * on launch the overview showed alone at the top of the list, then the
- * conversation appeared and the header scrolled away. The header keeps its
- * layout (the list needs its size) but stays invisible until the rows show.
+ * LegendList can report onLoad before UIKit displays its end offset. Keep
+ * measuring the overview, but never reveal it on a clock. An overflowing
+ * conversation needs a native end landing as well as rows. A deliberate
+ * scroll must always let the reader reach the overview.
  */
-export const THREAD_FEED_HEADER_REVEAL_CAP_MS = 1500;
-
 export function threadFeedHeaderVisible(input: {
-  /** The list instance currently mounted (its React key). */
-  readonly listMountKey: string;
-  /** Key of the instance that reported onLoad (rows revealed). */
-  readonly loadedListKey: string | null;
-  /** Key of the instance whose reveal cap expired. */
-  readonly expiredListKey: string | null;
-  readonly feedLength: number;
+  readonly empty: boolean;
+  readonly awaitingSync: boolean;
+  readonly loaded: boolean;
+  readonly fits: boolean;
+  readonly landed: boolean;
+  readonly userScroll: boolean;
 }): boolean {
-  // Nothing to scroll to: the header is the whole screen, nothing can jump.
-  if (input.feedLength === 0) return true;
-  return input.loadedListKey === input.listMountKey || input.expiredListKey === input.listMountKey;
+  if (input.userScroll) return true;
+  if (input.empty) return !input.awaitingSync;
+  return input.loaded && (input.fits || input.landed);
+}
+
+export function nativeEndVisible(event: {
+  readonly contentSize: { readonly height: number };
+  readonly layoutMeasurement: { readonly height: number };
+  readonly contentOffset: { readonly y: number };
+}): boolean {
+  const height = event.layoutMeasurement.height;
+  // Ignore initial zero-size and origin events. A composer inset can make
+  // the list scroll even when the raw content is shorter than the viewport.
+  return (
+    height > 0 &&
+    event.contentSize.height > 0 &&
+    event.contentOffset.y > 0 &&
+    event.contentOffset.y + height >= event.contentSize.height - 1
+  );
 }
