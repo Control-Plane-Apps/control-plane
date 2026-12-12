@@ -63,6 +63,23 @@ describe("buildAssistantRuntimeBlock", () => {
     expect(block?.pointer).not.toContain("Route billing");
   });
 
+  it("teaches proactive manager delegation only to Project coordinators in both prompt formats", () => {
+    const project = makeProject();
+    const build = (thread: ReturnType<typeof makeThread>) =>
+      buildAssistantRuntimeBlock({ project, thread, memory: "", roleFile: "" });
+    const coordinator = build(makeThread("coordinator"));
+    const standing = build(makeThread("lead", { title: "manager: Reports", pinnedAt: PINNED_AT }));
+    const worker = build(makeThread("worker"));
+
+    for (const format of ["inline", "pointer"] as const) {
+      expect(coordinator?.[format]).toContain("use managers as soon as");
+      expect(coordinator?.[format]).toContain('Title new manager threads "manager: "');
+      expect(coordinator?.[format]).toContain("within the shared Project limit");
+      expect(standing?.[format]).not.toContain("use managers as soon as");
+      expect(worker?.[format]).not.toContain("use managers as soon as");
+    }
+  });
+
   it("teaches each role the agent tools it may use", () => {
     const project = makeProject();
     const build = (thread: ReturnType<typeof makeThread>) =>
