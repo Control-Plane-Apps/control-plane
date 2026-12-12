@@ -177,6 +177,12 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       items,
       ...(position === undefined ? {} : { position }),
     }),
+  ...(clientPlatform === "darwin"
+    ? {
+        openClaudeArtifact: (url: string) =>
+          ipcRenderer.invoke(IpcChannels.OPEN_CLAUDE_ARTIFACT_CHANNEL, url),
+      }
+    : {}),
   openExternal: (url: string) => ipcRenderer.invoke(IpcChannels.OPEN_EXTERNAL_CHANNEL, url),
   checkSystemPermission: (pane: string) =>
     ipcRenderer.invoke(IpcChannels.CHECK_SYSTEM_PERMISSION_CHANNEL, pane),

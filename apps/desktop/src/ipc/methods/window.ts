@@ -296,6 +296,16 @@ export const showContextMenu = DesktopIpc.makeIpcMethod({
   }),
 });
 
+export const openClaudeArtifact = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.OPEN_CLAUDE_ARTIFACT_CHANNEL,
+  payload: Schema.String,
+  result: Schema.Boolean,
+  handler: Effect.fn("desktop.ipc.window.openClaudeArtifact")(function* (url) {
+    const platform = yield* HostProcess.HostProcessPlatform;
+    return yield* Effect.promise(() => ElectronShell.openClaudeArtifact(url, platform));
+  }),
+});
+
 export const openExternal = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.OPEN_EXTERNAL_CHANNEL,
   payload: Schema.String,
