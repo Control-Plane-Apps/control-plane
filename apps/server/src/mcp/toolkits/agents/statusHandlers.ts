@@ -46,6 +46,10 @@ import {
   statusStaleReason,
   STATUS_BOARD_SOFT_CAP,
 } from "../../../orchestration/statusFreshness.ts";
+import {
+  requestsStatusDecision,
+  STATUS_DECISION_OWNER_ONLY,
+} from "../../../orchestration/statusDecider.ts";
 import { agentSendId } from "../../../orchestration/agentProtocol.ts";
 import { OrchestrationCommandInvariantError } from "../../../orchestration/Errors.ts";
 import * as OrchestrationEngine from "../../../orchestration/Services/OrchestrationEngine.ts";
@@ -369,7 +373,8 @@ export const makeStatusHandlers = Effect.gen(function* () {
     const caller = yield* snapshots
       .getThreadShellById(invocation.threadId)
       .pipe(Effect.mapError(readFailed));
-    if (Option.isNone(caller)) return yield* new StatusCoordinatorOnlyError();
+    if (Option.isNone(caller) || caller.value.archivedAt != null || caller.value.settledAt != null)
+      return yield* new StatusCoordinatorOnlyError();
     const home = yield* snapshots
       .getProjectShellById(caller.value.projectId)
       .pipe(Effect.mapError(readFailed));
@@ -436,16 +441,31 @@ export const makeStatusHandlers = Effect.gen(function* () {
       Effect.gen(function* () {
         const board = yield* requireBoard(input.projectId);
         if (board.kind === "remote") {
+          const change = statusChangeOf(input);
+          if (typeof change === "string")
+            return yield* new AgentToolFailedError({ detail: change });
+          if (input.kind === "decide" || requestsStatusDecision(change)) {
+            return yield* new AgentToolFailedError({ detail: STATUS_DECISION_OWNER_ONLY });
+          }
+          // Older hosts accept unrestricted status.set. Never retry with that op.
           const { assistant } = yield* settings.getSettings.pipe(Effect.mapError(readFailed));
           return yield* reach
             .call(
               board.machine,
-              "status.set",
+              "status.setNonDecision",
               { projectId: input.projectId, input, note: assistant.messageCoordinators },
               board.callerRef,
               StatusSetResult,
             )
-            .pipe(Effect.mapError(reachFailed));
+            .pipe(
+              Effect.mapError((error) =>
+                error.kind === "refused" && error.detail.includes("(400: Bad Request)")
+                  ? new AgentToolFailedError({
+                      detail: `Update Control Plane on ${board.machine.label} before editing its Status board, or ask the owning coordinator to update it.`,
+                    })
+                  : reachFailed(error),
+              ),
+            );
         }
         return yield* core.set(board.writer, input);
       }),

@@ -204,7 +204,7 @@ const SendThreadMessageTool = Tool.make("cp_thread_send", {
 
 const AgentMessageTool = Tool.make("cp_agent_message", {
   description:
-    "Message another agent in your Control Plane Project directly, including the coordinator. Not a request: no result comes back automatically, the recipient replies with its own cp_agent_message. A busy recipient gets it when its turn ends. By default the coordinator gets a heads-up.",
+    "Message another agent in your Control Plane Project directly, including the coordinator. Not a request: no result comes back automatically, the recipient replies with its own cp_agent_message. A busy recipient gets it when its turn ends. By default the coordinator gets a heads-up. Send decisions to your assigned manager or otherwise to the Project coordinator. Managers escalate to the coordinator.",
   parameters: AgentMessageInput,
   success: AgentMessageResult,
   failure: AgentMessageToolError,

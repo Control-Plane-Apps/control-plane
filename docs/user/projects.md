@@ -118,6 +118,8 @@ in the coordinator's header, the Project's menu, **Project settings** or the com
 
 Open **Status** from the coordinator’s header, the Project menu or the command palette. The board
 has one row per workstream. Expand a row to see its details and linked agents.
+Only the Project’s coordinator can post or change a decision. Agents bring questions to their
+manager, who passes them to the coordinator. Agents without a manager go straight to the coordinator.
 
 - **Decide** asks a question only you can answer. Choose the recommended answer or use **Reply**
   to answer in your own words. The coordinator receives your answer with the workstream reference.

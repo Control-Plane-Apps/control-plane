@@ -33,6 +33,8 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { TestClock } from "effect/testing";
 
+import { Reach } from "../../../reach/Reach.ts";
+import { makeScriptedReach } from "../../../reach/testReach.ts";
 import { ServerConfig } from "../../../config.ts";
 import { makeAgentPushQueries } from "../../../orchestration/agentPushes.ts";
 import { OrchestrationEngineLive } from "../../../orchestration/Layers/OrchestrationEngine.ts";
@@ -490,55 +492,141 @@ describe("cp_status_set", () => {
 });
 
 describe("the Assistant's access to every Project's board", () => {
-  it.effect("lists and edits any Project's board, every field", () =>
+  it.effect("allows ordinary edits but protects whole decision rows even without notes", () =>
     assistantTest(
       Effect.gen(function* () {
         const tools = yield* statusTools;
-        yield* tools.set(COORDINATOR, { ...PAYOUTS, agents: [SALES, PDF] });
-        const listed = yield* tools.list(ASSISTANT, ["agents"], { projectId: PROJECT_ID });
-        expect(listed.statuses.map((status) => status.id)).toEqual(["payouts"]);
-
-        const moved = yield* tools.set(ASSISTANT, {
-          kind: "queued",
-          projectId: PROJECT_ID,
-          id: "payouts",
-          state: "queued",
-          summary: "Parked until the pilot ends.",
-          detail: "Nothing is running.",
-          agents: [],
-          clearDecision: true,
-        });
-        expect(moved.status).toMatchObject({
-          state: "queued",
-          summary: "Parked until the pilot ends.",
-          detail: "Nothing is running.",
-        });
-        expect(moved.status?.agents).toBeUndefined();
-        expect(moved.status?.decision).toBeUndefined();
-
-        for (const state of ["working", "done", "needs-you"] as const) {
-          const extra =
-            state === "needs-you"
-              ? { question: "Ship it?", recommendation: "Ship it.", answer: "Ship" }
-              : {};
-          const saved = yield* tools.set(ASSISTANT, {
-            kind: state === "working" ? "in-progress" : state === "needs-you" ? "decide" : state,
-            projectId: PROJECT_ID,
-            id: "payouts",
-            state,
-            ...extra,
-          });
-          expect(saved.status?.state).toBe(state);
+        yield* setAssistantSettings({ messageCoordinators: false });
+        yield* tools.set(COORDINATOR, PAYOUTS);
+        const before = yield* readMarker(PROJECT_ID);
+        expect(
+          (yield* tools.list(ASSISTANT, ["agents"], { projectId: PROJECT_ID })).statuses,
+        ).toHaveLength(1);
+        for (const caller of [ASSISTANT, ASSISTANT_CHANNEL]) {
+          for (const change of [
+            { ...PAYOUTS, id: "other", title: "Other" },
+            { kind: "decide", summary: "Edited" },
+            { ...PAYOUTS, question: "Replace?" },
+            { kind: "queued", clearDecision: true },
+            { kind: "done" },
+            { kind: "in-progress", agents: [] },
+            { kind: "your-move", action: "Ship" },
+            { kind: "queued", remove: true },
+          ] as const) {
+            const error = yield* tools
+              .set(caller, {
+                projectId: PROJECT_ID,
+                ...change,
+                id: "id" in change ? change.id : PAYOUTS.id,
+              })
+              .pipe(Effect.flip);
+            expect(error.message).toContain("owning Project");
+          }
         }
-
-        const removed = yield* tools.set(ASSISTANT, {
-          kind: "decide",
+        expect(yield* readMarker(PROJECT_ID)).toEqual(before);
+        yield* tools.set(COORDINATOR, { id: PAYOUTS.id, kind: "queued" });
+        const moved = yield* tools.set(ASSISTANT, {
           projectId: PROJECT_ID,
-          id: "payouts",
+          id: PAYOUTS.id,
+          kind: "your-move",
+          action: "Sign in",
+          agents: [PDF],
+        });
+        expect(moved.status).toMatchObject({ kind: "your-move", agents: [PDF] });
+        yield* tools.set(ASSISTANT_CHANNEL, {
+          projectId: PROJECT_ID,
+          id: PAYOUTS.id,
+          kind: "done",
           remove: true,
         });
-        expect(removed).toMatchObject({ id: "payouts", status: null });
         expect((yield* readMarker(PROJECT_ID)).statuses).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect("never falls back to an unrestricted linked write on an older host", () => {
+    const remote = makeScriptedReach([
+      {
+        id: "old",
+        label: "Older host",
+        online: true,
+        answer(op) {
+          if (op === "overview") return { projects: [{ projectId: "remote" }] };
+          throw new Error("The linked machine refused the request (400: Bad Request).");
+        },
+      },
+    ]);
+    return assistantTest(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        yield* setAssistantSettings({ messageCoordinators: false });
+        const decision = yield* tools
+          .set(ASSISTANT_CHANNEL, { ...PAYOUTS, projectId: "remote" })
+          .pipe(Effect.flip);
+        expect(decision.message).toContain("owning Project");
+        expect(remote.calls).toHaveLength(0);
+        const update = yield* tools
+          .set(ASSISTANT, { kind: "done", id: PAYOUTS.id, projectId: "remote" })
+          .pipe(Effect.flip);
+        expect(update.message).toContain("Update Control Plane on Older host");
+        expect(remote.calls.map((call) => call.op)).toEqual(["status.setNonDecision"]);
+      }),
+    ).pipe(Effect.provideService(Reach, remote.service));
+  });
+
+  it.effect("reserves the global board's decisions for its own coordinator", () =>
+    assistantTest(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const denied = yield* tools.set(ASSISTANT_CHANNEL, PAYOUTS).pipe(Effect.flip);
+        expect(denied.message).toContain("owning Project");
+        yield* tools.set(ASSISTANT, PAYOUTS);
+        const remove = yield* tools
+          .set(ASSISTANT_CHANNEL, { id: PAYOUTS.id, kind: "done", remove: true })
+          .pipe(Effect.flip);
+        expect(remove.message).toContain("owning Project");
+        yield* tools.set(ASSISTANT, { id: PAYOUTS.id, kind: "done", remove: true });
+      }),
+    ),
+  );
+
+  it.effect("checks legacy commands and coordinator replacement at dispatch", () =>
+    assistantTest(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const legacy = (actorThreadId: ThreadId) =>
+          dispatch({
+            type: "project.status.set",
+            commandId: nextCommandId(),
+            projectId: PROJECT_ID,
+            actorThreadId,
+            createdAt: NOW,
+            change: {
+              kind: "upsert",
+              id: "legacy",
+              title: "Legacy",
+              summary: "Ready",
+              question: "Ship?",
+              recommendation: "Ship now",
+              answer: "Ship",
+            },
+          });
+        for (const actor of [SALES, PDF, ASSISTANT, ASSISTANT_CHANNEL, OTHER_COORDINATOR]) {
+          expect(String(yield* legacy(actor).pipe(Effect.flip))).toContain("owning Project");
+        }
+        yield* legacy(COORDINATOR);
+        yield* dispatch({
+          type: "project.meta.update",
+          commandId: nextCommandId(),
+          projectId: PROJECT_ID,
+          assistant: { coordinatorThreadId: PDF },
+        });
+        expect(String(yield* legacy(COORDINATOR).pipe(Effect.flip))).toContain("owning Project");
+        expect((yield* tools.set(COORDINATOR, PAYOUTS).pipe(Effect.flip))._tag).toBe(
+          "StatusCoordinatorOnlyError",
+        );
+        yield* tools.set(PDF, { kind: "done", id: "legacy" });
+        expect(statusOf(yield* readMarker(PROJECT_ID), "legacy").decision).toBeUndefined();
       }),
     ),
   );
@@ -565,7 +653,7 @@ describe("the Assistant's access to every Project's board", () => {
     ),
   );
 
-  it.effect("keeps every coordinator rule: limits, titles, labels, deadline, unknown rows", () =>
+  it.effect("checks limits, decision ownership, deadlines and unknown rows", () =>
     assistantTest(
       Effect.gen(function* () {
         const tools = yield* statusTools;
@@ -584,7 +672,7 @@ describe("the Assistant's access to every Project's board", () => {
             question: "Q?",
             recommendation: "Do it.",
           })).message,
-        ).toContain("button label");
+        ).toContain("owning Project");
         expect(
           (yield* refuse({ kind: "in-progress", id: "ghost", remove: true })).message,
         ).toContain("no workstream");
@@ -613,26 +701,14 @@ describe("the Assistant's access to every Project's board", () => {
     assistantTest(
       Effect.gen(function* () {
         const tools = yield* statusTools;
-        yield* tools.set(COORDINATOR, { ...PAYOUTS });
         const saved = yield* tools.set(ASSISTANT, {
           kind: "done",
           projectId: PROJECT_ID,
-          id: "payouts",
-          state: "done",
-          clearDecision: true,
+          id: "ordinary",
+          title: "Ordinary",
+          summary: "Done",
         });
         expect(saved.status?.dismissedAt).toBeUndefined();
-        const fresh = yield* tools.set(ASSISTANT, {
-          kind: "decide",
-          projectId: PROJECT_ID,
-          id: "payouts",
-          state: "needs-you",
-          question: "Pilot or all?",
-          recommendation: "Pilot.",
-          answer: "Pilot",
-          deadline: THURSDAY,
-        });
-        expect(fresh.status?.decision?.autoAccept).toBeUndefined();
         // Only the user's own client sends these commands, which the tool cannot reach.
         const input = Object.keys(StatusSetInput.fields);
         expect(input).not.toContain("dismissed");

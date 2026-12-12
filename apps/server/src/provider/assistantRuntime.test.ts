@@ -245,7 +245,7 @@ describe("buildAssistantRuntimeBlock", () => {
     const build = (thread: ReturnType<typeof makeThread>) =>
       buildAssistantRuntimeBlock({ project, thread, memory: "", roleFile: "" });
     const rule =
-      "Never end your turn just to wait for a command, test run, or sub-agent. Run it in the foreground or keep polling until it finishes. Your turn ending is what reports back to the coordinator, so end only with your final report or a question for the user.";
+      "Never end your turn just to wait for a command, test run, or sub-agent. Run it in the foreground or keep polling until it finishes. End only with your final report or a question for your manager or Project coordinator.";
     const exception =
       "The exception is agents you start with cp_agent_create: end your turn after starting them, and their results arrive as messages.";
 
@@ -277,6 +277,10 @@ describe("buildAssistantRuntimeBlock", () => {
     for (const agent of [standing, oneOff]) {
       expect(agent?.inline).toContain(AGENT_PEER_RULE);
       expect(agent?.pointer).toContain(AGENT_PEER_RULE);
+      for (const prompt of [agent?.inline, agent?.pointer]) {
+        expect(prompt).toContain("your assigned manager");
+        expect(prompt).toContain("Managers review and escalate to the Project coordinator");
+      }
       expect(agent?.inline).not.toContain(COORDINATOR_PEER_RULE);
     }
     expect(AGENT_PEER_RULE).toContain("cp_agent_peers");
@@ -354,7 +358,7 @@ describe("buildAssistantRuntimeBlock", () => {
     }
   });
 
-  it("tells a one-off agent to end its turn with its result or a question for the user", () => {
+  it("routes a one-off agent’s questions through its manager or coordinator", () => {
     const block = buildAssistantRuntimeBlock({
       project: makeProject(),
       thread: makeThread("agent"),
@@ -363,7 +367,7 @@ describe("buildAssistantRuntimeBlock", () => {
     });
 
     expect(block?.inline).toContain(
-      "You are an agent in the Control Plane Project Acme Ops. End your turn with your result, or with your question when you need the user.",
+      "You are an agent in the Control Plane Project Acme Ops. End your turn with your result or a question for your manager or Project coordinator.",
     );
     expect(block?.inline).not.toContain("<role");
     expect(block?.inline).not.toContain("MEMORY.md");
@@ -625,6 +629,8 @@ describe("the global Assistant", () => {
       roleFile: "",
     });
     expect(block?.inline).toContain("cp_status_set take a projectId");
+    expect(block?.inline).toContain("Pinned channels cannot do this");
+    expect(block?.inline).toContain("owning Project's current top-level coordinator");
     expect(block?.inline).toContain("stale");
     expect(block?.inline).toContain("remove: true");
     expect(block?.inline).toContain("Never check a row off");
