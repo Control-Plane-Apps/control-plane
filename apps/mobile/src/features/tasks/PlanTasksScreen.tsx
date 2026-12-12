@@ -174,15 +174,20 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   const chipFrames = useRef(
     new Map<string, { x: number; y: number; width: number; height: number }>(),
   );
-  // Upcoming's day cards, in window coordinates, as long-press drop targets.
+  // Store window frames at scroll offset zero. Ordinary scrolling only updates the offset.
   const dayRefs = useRef(new Map<string, View | null>());
   const dayFrames = useRef(
     new Map<string, { x: number; y: number; width: number; height: number }>(),
   );
+  const scrollMetrics = useRef({ offset: 0, content: 0, viewport: 0, top: 0 });
+  const dayMeasurement = useRef(0);
   const measureDays = useCallback(() => {
+    const generation = ++dayMeasurement.current;
+    const { offset } = scrollMetrics.current;
     for (const [date, node] of dayRefs.current) {
       node?.measureInWindow((x, y, width, height) => {
-        dayFrames.current.set(date, { x, y, width, height });
+        if (generation !== dayMeasurement.current || dayRefs.current.get(date) !== node) return;
+        dayFrames.current.set(date, { x, y: y + offset, width, height });
       });
     }
   }, []);
@@ -357,7 +362,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   // row stays visible as it travels over them.
   const [liftedDate, setLiftedDate] = useState<string | null>(null);
   const scrollRef = useRef<ScrollView>(null);
-  const scrollMetrics = useRef({ offset: 0, content: 0, viewport: 0, top: 0 });
   const measureScroll = useCallback(() => {
     (scrollRef.current as unknown as View | null)?.measureInWindow((_x, y, _w, height) => {
       scrollMetrics.current.top = y;
@@ -383,10 +387,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
     if (delta === 0) return 0;
     metrics.offset += delta;
     scrollRef.current?.scrollTo({ y: metrics.offset, animated: false });
-    // The day cards moved with the content; keep their frames in step.
-    for (const [date, frame] of dayFrames.current) {
-      dayFrames.current.set(date, { ...frame, y: frame.y - delta });
-    }
     return delta;
   }, []);
   const reorder = useCallback(
@@ -403,10 +403,11 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   const dropTargets: TaskDropTargets = {
     hitTest: (x, y, lifted) => {
       if (view === "upcoming") {
-        const { top, viewport } = scrollMetrics.current;
+        const { top, viewport, offset } = scrollMetrics.current;
         const date = dayDropTarget(dayFrames.current, x, y, lifted, {
           top,
           bottom: top + viewport,
+          offset,
         });
         if (date !== null) return `${DAY_TARGET_PREFIX}${date}`;
       }
@@ -906,7 +907,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         scrollEnabled={!reordering}
         onScroll={(event) => {
           scrollMetrics.current.offset = event.nativeEvent.contentOffset.y;
-          if (view === "upcoming") measureDays();
         }}
         onContentSizeChange={(_width, height) => {
           scrollMetrics.current.content = height;

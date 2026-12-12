@@ -26,7 +26,9 @@ import { showGitActionResult } from "./use-vcs-action-state";
 import { useThreadSelection } from "./use-thread-selection";
 import { useSelectedThreadWorktree } from "./use-selected-thread-worktree";
 
-export function useSelectedThreadGitActions() {
+// The chat header can pull and run quick actions without listing branches.
+// Explicit Git and Review sheets keep their branch data and refresh behavior.
+export function useSelectedThreadGitActions(mode: "hidden" | "header" | "sheet" = "sheet") {
   const updateThreadMetadata = useAtomCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
   });
@@ -45,7 +47,8 @@ export function useSelectedThreadGitActions() {
     { reportFailure: false },
   );
 
-  const selectedThreadGitRootCwd = selectedThreadProject?.workspaceRoot ?? null;
+  const selectedThreadGitRootCwd =
+    mode === "sheet" ? (selectedThreadProject?.workspaceRoot ?? null) : null;
   const branchTarget = useMemo(
     () => ({
       environmentId: selectedThread?.environmentId ?? null,
@@ -116,11 +119,11 @@ export function useSelectedThreadGitActions() {
   );
 
   useEffect(() => {
-    if (!selectedThread || !selectedThreadProject) {
+    if (mode === "hidden" || !selectedThread || !selectedThreadProject) {
       return;
     }
     void refreshSelectedThreadGitStatus({ quiet: true });
-  }, [refreshSelectedThreadGitStatus, selectedThread, selectedThreadProject]);
+  }, [mode, refreshSelectedThreadGitStatus, selectedThread, selectedThreadProject]);
 
   const runSelectedThreadGitMutation = useCallback(
     async <T, E>(

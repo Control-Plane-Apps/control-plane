@@ -83,6 +83,19 @@ describe("dayDropTarget", () => {
   ]);
   const gym = { status: "todo", home: { kind: "date", date: "2026-11-18" } } as const;
 
+  it("tracks a stationary finger through scroll, native echo and reverse scroll", () => {
+    const hit = (offset: number) =>
+      dayDropTarget(days, 200, 150, gym, { top: 50, bottom: 350, offset });
+    expect(hit(0)).toBeNull();
+    expect(hit(150)).toBe("2026-11-19");
+    expect(hit(260)).toBe("2026-11-20");
+    expect(hit(260)).toBe("2026-11-20");
+    expect(hit(150)).toBe("2026-11-19");
+    // The visible band stays in window coordinates even at the bottom.
+    expect(hit(370)).toBe("2026-11-20");
+    expect(hit(450)).toBeNull();
+  });
+
   it("finds the other day's card under the finger", () => {
     expect(dayDropTarget(days, 200, 300, gym)).toBe("2026-11-19");
     expect(dayDropTarget(days, 200, 420, gym)).toBe("2026-11-20");

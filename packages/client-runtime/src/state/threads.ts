@@ -166,6 +166,7 @@ function matchesThreadSnapshot(
 function cachedThreadState(value: EnvironmentThreadState): EnvironmentThreadState {
   return {
     ...value,
+    resumePending: value.status === "live" && Option.isSome(value.data),
     status:
       value.status === "deleted" || (value.status === "live" && Option.isSome(value.data))
         ? value.status
@@ -437,7 +438,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       yield* Ref.set(awaitingCompletion, false);
       yield* SubscriptionRef.update(state, (current) =>
         Option.isSome(current.data) && current.status !== "deleted" && Option.isNone(current.error)
-          ? { ...current, status: "live" as const, error: Option.none() }
+          ? { ...current, status: "live" as const, resumePending: false, error: Option.none() }
           : current,
       );
       return;
@@ -824,6 +825,9 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         if (!supportsCompletionMarker && canResume) {
           yield* SubscriptionRef.update(state, (value) => ({
             ...value,
+            // Legacy hosts send no marker. Keep the existing best-effort live
+            // fallback, but only after preparing this subscription.
+            resumePending: false,
             status: value.status === "deleted" ? value.status : ("live" as const),
             error: Option.none(),
           }));

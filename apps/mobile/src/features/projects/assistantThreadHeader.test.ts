@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveAssistantHeaderActions } from "./assistantThreadHeader";
+import { resolveAssistantHeaderActions, threadGitHeaderMode } from "./assistantThreadHeader";
 
 describe("resolveAssistantHeaderActions", () => {
   const base = { isStanding: false, worktreePath: null, isGitRepo: true, canSchedule: true };
@@ -68,5 +68,15 @@ describe("resolveAssistantHeaderActions", () => {
       projectMenu: false,
       openProject: false,
     });
+  });
+});
+
+describe("threadGitHeaderMode", () => {
+  it("skips repository discovery for coordinator and Local chats only", () => {
+    expect(threadGitHeaderMode("coordinator", null)).toBe("hidden");
+    expect(threadGitHeaderMode("coordinator", "/repo")).toBe("hidden");
+    expect(threadGitHeaderMode("agent", null)).toBe("hidden");
+    expect(threadGitHeaderMode("agent", "/repo/.worktrees/agent")).toBe("header");
+    expect(threadGitHeaderMode(null, null)).toBe("header");
   });
 });

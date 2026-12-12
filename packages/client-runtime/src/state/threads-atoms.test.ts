@@ -94,6 +94,7 @@ const CONNECTED_STATE: SupervisorConnectionState = {
 const makeHarness = Effect.fn("TestThreadAtoms.makeHarness")(function* (options?: {
   readonly snapshot?: OrchestrationThreadDetailSnapshot;
   readonly connected?: boolean;
+  readonly completionMarker?: boolean;
   readonly httpNone?: boolean;
   readonly initialLoad?: Effect.Effect<Option.Option<OrchestrationThreadDetailSnapshot>>;
   readonly stream?: Stream.Stream<OrchestrationThreadStreamItem, Error>;
@@ -139,7 +140,7 @@ const makeHarness = Effect.fn("TestThreadAtoms.makeHarness")(function* (options?
   const session: RpcSession = {
     client,
     initialConfig: Effect.succeed({
-      threadResumeCompletionMarker: true,
+      threadResumeCompletionMarker: options?.completionMarker ?? true,
       threadSnapshotPagination: true,
     } as never),
     subscribeServerConfig: (input) => client.subscribeServerConfig(input),
@@ -755,6 +756,7 @@ describe("createEnvironmentThreadStateAtoms", () => {
         const remount = h.registry.mount(h.stateAtom);
         const next = yield* Queue.take(h.subscriptions);
         expect(next.afterSequence).toBe(7);
+        expect(h.registry.get(h.stateAtom)).toMatchObject({ status: "live", resumePending: true });
         if (replayed) {
           yield* Queue.offer(next.events, {
             kind: "snapshot",
@@ -763,7 +765,11 @@ describe("createEnvironmentThreadStateAtoms", () => {
           yield* observeState(h.registry, h.stateAtom, (state) => state.status === "synchronizing");
         }
         yield* Queue.offer(next.events, { kind: "synchronized" });
-        yield* observeState(h.registry, h.stateAtom, (state) => state.status === "live");
+        yield* observeState(
+          h.registry,
+          h.stateAtom,
+          (state) => state.status === "live" && !state.resumePending,
+        );
         expect(observed.filter((status, index) => observed[index - 1] !== status)).toEqual(
           statuses,
         );
@@ -771,6 +777,28 @@ describe("createEnvironmentThreadStateAtoms", () => {
         remount();
         yield* Deferred.await(next.closed);
       }),
+  );
+
+  it.effect("does not wait for an unsupported completion marker on a legacy host", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ connected: true, completionMarker: false });
+      const unmount = h.registry.mount(h.stateAtom);
+      const first = yield* Queue.take(h.subscriptions);
+      yield* observeState(h.registry, h.stateAtom, (state) => state.status === "live");
+      unmount();
+      yield* Deferred.await(first.closed);
+
+      const remount = h.registry.mount(h.stateAtom);
+      const next = yield* Queue.take(h.subscriptions);
+      expect(next.afterSequence).toBe(7);
+      yield* observeState(
+        h.registry,
+        h.stateAtom,
+        (state) => state.status === "live" && !state.resumePending,
+      );
+      remount();
+      yield* Deferred.await(next.closed);
+    }),
   );
 
   it.effect("downgrades a warm resume when the connection dropped while away", () =>
