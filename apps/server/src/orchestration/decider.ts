@@ -95,6 +95,7 @@ import {
 import { threadHasQueuedTurnStart } from "./ThreadSettlementPolicy.ts";
 
 function rejectUnavailablePeerDelivery(
+  readModel: OrchestrationReadModel,
   command: Extract<
     OrchestrationCommand,
     { type: "thread.turn.start" | "thread.message.user.append" }
@@ -128,6 +129,11 @@ function rejectUnavailablePeerDelivery(
     thread.settledAt === null &&
     thread.archivedAt === null &&
     decidePeerBudget({
+      limits:
+        command.type === "thread.turn.start" &&
+        command.message.messageId.startsWith(`cp-remote-send:${thread.id}:peer:`)
+          ? command.remotePeerLimits
+          : readModel.projects.find((p) => p.id === thread.projectId)?.assistant?.peerMessageLimits,
       senderThreadId,
       text: command.message.text,
       window: peerWindow(
@@ -1864,7 +1870,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
-      yield* rejectUnavailablePeerDelivery(command, targetThread);
+      yield* rejectUnavailablePeerDelivery(readModel, command, targetThread);
       const sourceProposedPlan = command.sourceProposedPlan;
       const sourceThread = sourceProposedPlan
         ? yield* requireThread({
@@ -2023,7 +2029,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
-      yield* rejectUnavailablePeerDelivery(command, thread);
+      yield* rejectUnavailablePeerDelivery(readModel, command, thread);
       yield* requireOpenStatusQuestion(readModel, command, thread);
       yield* requireReplyTo(readModel, command.threadId, command.message, command.type);
       if (thread.messages.some((message) => message.id === command.message.messageId)) {

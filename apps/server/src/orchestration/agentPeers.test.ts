@@ -48,6 +48,22 @@ describe("peerWindow", () => {
 });
 
 describe("decidePeerBudget", () => {
+  it("counts mixed deliveries, preserves duplicates at capacity and resets on instructions", () => {
+    const limits = { total: 40, perSender: 12 };
+    const entries = Array.from({ length: 40 }, (_, i) => ({
+      ...peer(i < 12 ? "a" : String(i), String(i), i),
+      ...(i % 2 ? { messageId: `cp-remote-send:b:peer:${i}` } : {}),
+    }));
+    const decide = (messages: PeerWindowMessage[], senderThreadId = "a", text = "next") =>
+      decidePeerBudget({ limits, window: peerWindow(messages), senderThreadId, text });
+    expect(decide(entries.slice(0, 11)).kind).toBe("send");
+    expect(decide(entries.slice(0, 12))).toEqual({ kind: "pair-exhausted", limit: 12 });
+    expect(decide(entries.slice(0, 39), "b").kind).toBe("send");
+    expect(decide(entries, "b")).toEqual({ kind: "recipient-exhausted", limit: 40 });
+    expect(decide(entries, "a", "1").kind).toBe("duplicate");
+    expect(decide([...entries, plain("cp-push:b:req")], "b").kind).toBe("recipient-exhausted");
+    expect(decide([...entries, plain("cp-send:b:instruction")]).kind).toBe("send");
+  });
   it("sends, dedupes, and caps per sender and per recipient", () => {
     expect(decidePeerBudget({ window: [], senderThreadId: "a", text: "hi" })).toEqual({
       kind: "send",

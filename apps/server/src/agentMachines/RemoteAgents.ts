@@ -13,6 +13,8 @@ import {
   MessageId,
   ProjectId,
   ThreadId,
+  type PeerMessageLimits,
+  DEFAULT_PEER_MESSAGE_LIMITS,
   type ModelSelection,
   type RuntimeMode,
 } from "@t3tools/contracts";
@@ -175,6 +177,7 @@ export interface RemoteAgentsShape {
       readonly runtimeMode: RuntimeMode;
       /** From an agent that does not manage this one (`cp_agent_message`); its result still goes back to it. */
       readonly peer?: boolean;
+      readonly peerMessageLimits?: PeerMessageLimits | undefined;
       readonly receiptId?: string;
     },
   ) => Effect.Effect<
@@ -228,6 +231,7 @@ const make = Effect.gen(function* () {
     input: {
       readonly origin: "create" | "follow-up" | "peer" | "queue";
       readonly answering?: string;
+      readonly peerMessageLimits?: PeerMessageLimits | undefined;
       readonly messageId: string;
       readonly text: string;
       readonly replyTo: string;
@@ -305,6 +309,7 @@ const make = Effect.gen(function* () {
       yield* send(
         {
           type: "thread.turn.start",
+          ...(input.peerMessageLimits ? { remotePeerLimits: input.peerMessageLimits } : {}),
           commandId: CommandId.make(input.messageId),
           threadId: ThreadId.make(record.threadId),
           message: {
@@ -825,6 +830,14 @@ const make = Effect.gen(function* () {
       if (input.peer) {
         if (view.settledAt != null)
           return yield* new RemoteAgentError({ detail: "The peer is no longer active." });
+        // Older workers enforce their original ceilings. Never queue beyond them.
+        const requested = input.peerMessageLimits ?? DEFAULT_PEER_MESSAGE_LIMITS;
+        const limits = shell.projectPeerMessageLimits
+          ? requested
+          : {
+              total: Math.min(requested.total, DEFAULT_PEER_MESSAGE_LIMITS.total),
+              perSender: Math.min(requested.perSender, DEFAULT_PEER_MESSAGE_LIMITS.perSender),
+            };
         const receipt = { messageId, senderThreadId: input.sender.id, text: input.text };
         let decision: PeerBudgetDecision | undefined;
         const saved = yield* store
@@ -832,6 +845,7 @@ const make = Effect.gen(function* () {
             if (current.state !== "open" || current.stoppingAt || current.waitId) return current;
             const previous = current.peerReceipts ?? [];
             decision = decidePeerBudget({
+              limits,
               window: previous
                 .filter((entry) => entry.refusal === undefined)
                 .map((entry) => ({ ...entry, role: "user" })),
@@ -846,6 +860,7 @@ const make = Effect.gen(function* () {
                 ...current.queuedSends,
                 {
                   messageId,
+                  ...(input.peerMessageLimits ? { peerMessageLimits: limits } : {}),
                   text: input.text,
                   replyTo: input.replyTo ?? input.sender.id,
                   sender: input.sender,
@@ -866,7 +881,7 @@ const make = Effect.gen(function* () {
           messageId = duplicateId;
         } else if (decision.kind !== "send")
           return yield* new RemoteAgentError({
-            detail: "Peer message budget exhausted. Ask the coordinator.",
+            detail: `Peer message budget exhausted (${decision.limit} ${decision.kind === "pair-exhausted" ? "per sender" : "total"}). Wait for a user or manager instruction.${limits.total < requested.total || limits.perSender < requested.perSender ? " Update Control Plane on " + latest.machineLabel + " for the configured limits." : ""}`,
           });
         if (!answering) {
           if (busy || saved.value.queuedSends[0]?.messageId !== messageId)
@@ -896,6 +911,7 @@ const make = Effect.gen(function* () {
       }
       yield* startRequest(latest, {
         origin: input.peer ? "peer" : "follow-up",
+        peerMessageLimits: input.peerMessageLimits,
         ...(answering ? { answering } : {}),
         messageId,
         text: input.text,
@@ -916,6 +932,7 @@ const make = Effect.gen(function* () {
       const createdAt = yield* nowIso;
       yield* startRequest(record, {
         origin: "queue",
+        peerMessageLimits: next.peerMessageLimits,
         messageId: next.messageId,
         text: next.text,
         replyTo: next.replyTo,

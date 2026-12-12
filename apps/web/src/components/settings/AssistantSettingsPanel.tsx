@@ -6,6 +6,7 @@ import {
 import { summarizeSchedules } from "@t3tools/client-runtime/state/schedules";
 import {
   DEFAULT_MAX_CONCURRENT_AGENTS,
+  DEFAULT_PEER_MESSAGE_LIMITS,
   isArchivedAssistant,
   isGlobalAssistant,
   resolveProjectMark,
@@ -52,6 +53,7 @@ import {
   SettingsRow,
   SettingsSection,
 } from "./settingsLayout";
+import { ProjectPeerLimits } from "./ProjectPeerLimits";
 import { ProjectAgentLimit } from "./ProjectAgentLimit";
 import { CoordinatorPlacementRow } from "./CoordinatorPlacementRow";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
@@ -241,6 +243,38 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
                         });
                         return result._tag === "Success";
                       }}
+                    />
+                  )
+                }
+              />
+              <SettingsRow
+                title="Incoming peer messages"
+                description={`Each thread can receive this many messages from other agents between user or manager instructions. Queued messages count. Defaults are ${DEFAULT_PEER_MESSAGE_LIMITS.total} total and ${DEFAULT_PEER_MESSAGE_LIMITS.perSender} per sender.`}
+                control={
+                  environment?.connection.phase !== "connected" ? (
+                    <span className="text-sm text-muted-foreground">
+                      Connect to change these limits.
+                    </span>
+                  ) : !environment.serverConfig?.projectPeerMessageLimits ? (
+                    <span className="text-sm text-muted-foreground">
+                      Update Control Plane on {environment.label} to change these limits.
+                    </span>
+                  ) : (
+                    <ProjectPeerLimits
+                      key={JSON.stringify([
+                        project.environmentId,
+                        project.id,
+                        project.assistant?.peerMessageLimits,
+                      ])}
+                      value={project.assistant?.peerMessageLimits}
+                      save={async (peerMessageLimits) =>
+                        (
+                          await updateProject({
+                            environmentId: project.environmentId,
+                            input: { projectId: project.id, assistant: { peerMessageLimits } },
+                          })
+                        )._tag === "Success"
+                      }
                     />
                   )
                 }
