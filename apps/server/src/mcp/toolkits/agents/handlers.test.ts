@@ -482,6 +482,50 @@ describe("cp_agent_create", () => {
     }),
   );
 
+  it.effect(
+    "counts a delegating standing agent but excludes the running coordinator at both limits",
+    () =>
+      Effect.gen(function* () {
+        for (const limit of [10, 20]) {
+          const h = yield* makeHarness({
+            caller: RESEARCH_ID,
+            project:
+              limit === 10
+                ? project
+                : {
+                    ...project,
+                    assistant: { coordinatorThreadId: COORDINATOR_ID, maxConcurrentAgents: limit },
+                  },
+            threads: [
+              running("coordinator"),
+              running("research", { pinnedAt: LONG_AGO }),
+              ...runningAgents(limit - 2),
+            ],
+          });
+          yield* h.create({ title: "Last", message: "Go." });
+          const error = yield* Effect.flip(h.create({ title: "Extra", message: "Go." }));
+          expect(error).toMatchObject({ _tag: "ConcurrencyLimitError", limit, running: limit });
+          expect(error.message).toContain(`(limit ${limit})`);
+        }
+      }),
+  );
+
+  it.effect("blocks starts above a reduced limit without stopping existing agents", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        project: {
+          ...project,
+          assistant: { coordinatorThreadId: COORDINATOR_ID, maxConcurrentAgents: 1 },
+        },
+        threads: [coordinator, ...runningAgents(3)],
+      });
+      const error = yield* Effect.flip(h.create({ title: "Wait", message: "Go." }));
+      expect(error).toMatchObject({ _tag: "ConcurrencyLimitError", limit: 1, running: 3 });
+      expect(h.commands).toEqual([]);
+    }),
+  );
+
   it.effect("fails at the running cap, counting a first message no turn adopted yet", () =>
     Effect.gen(function* () {
       const busy = runningAgents(AGENT_RUNNING_CAP - 1);

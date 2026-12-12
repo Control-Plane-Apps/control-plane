@@ -21,7 +21,7 @@ setting. Code: `apps/server/src/agentMachines/` and `apps/server/src/mcp/toolkit
 project` CLI already drives a server this way.
 - **Results are a local ledger.** `AgentCompletionReactor` reads finished requests from the local
   projection, appends `cp-push:<agent>:<request>` into the recipient, and starts it when idle. The
-  per-Project cap (`AGENT_RUNNING_CAP`, 10) counts local threads only.
+  home server checks the Project cap before creating a local or linked agent.
 - **T3 Connect is off** (`forkFeatures.ts`); machines reach each other over Tailscale and pairing
   links.
 
@@ -166,9 +166,16 @@ selection through an authenticated endpoint. External service access needs separ
 thread in the peer's shell snapshot) plus this home's placements from the last 2 minutes that the
 snapshot does not yet show running, which spreads a burst of creates. Peer timestamps are
 compared against the peer's own `snapshot` time, never the home clock, so skew does not matter.
-Shell snapshots are cached 5 seconds per machine. **Cap:** one Project cap across machines: local
-running agents in the Project plus remote agents whose polled phase is busy (or in the 2-minute
-start window) stay under `AGENT_RUNNING_CAP`. **Offline:** probes time out at 3 seconds; a failed
+Shell snapshots are cached 5 seconds per machine.
+
+**Project cap.** The home server resolves `agentRunningCap` from the source Project before dispatch.
+The default is 10. Project settings store an optional positive safe integer in
+`assistant.maxConcurrentAgents`. A null patch resets it. Omitted fields keep the current value.
+Reducing the limit only affects new starts. Linked machines use the source Project's limit.
+The count includes local agents and busy or newly reserved linked agents, excluding the coordinator.
+Machine capacity still applies independently.
+
+**Offline.** Probes time out at 3 seconds. A failed
 probe makes the machine ineligible for 30 seconds and shows offline in settings.
 
 Probing and placement run **outside** `createLock`, so a slow peer never blocks local creates.
@@ -337,7 +344,7 @@ holds its full history. The agent's first destination request includes recent co
 
 1. **This machine is a candidate in Balance** with its own preference. Manual only makes it
    coordination-only.
-2. **One shared cap** of 10 per Project across machines, not per machine.
+2. **One shared cap** per Project across local and linked machines.
 3. **Fallback to this machine** is on by default when the chosen machine is unavailable, but never
    for an explicit `machine`. Turn it off to fail instead.
 4. **Projects are not auto-created on the peer.** A machine without a matching Project is skipped.

@@ -41,6 +41,36 @@ function makeThread(id: string, overrides?: { title?: string; pinnedAt?: string 
 const PINNED_AT = "2026-09-28T10:00:00.000Z";
 
 describe("buildAssistantRuntimeBlock", () => {
+  it("matches both prompt forms to the home Project and refreshes roles when the cap changes", () => {
+    const original = makeProject();
+    const configured = {
+      ...original,
+      assistant: { ...original.assistant, maxConcurrentAgents: 20 },
+    };
+    for (const thread of [
+      makeThread("coordinator"),
+      makeThread("agent", { pinnedAt: PINNED_AT }),
+    ]) {
+      expect(assistantRoleKey({ project: configured, thread })).not.toBe(
+        assistantRoleKey({ project: original, thread }),
+      );
+      for (const [project, limit] of [
+        [configured, 20],
+        [original, 10],
+      ] as const) {
+        const block = buildAssistantRuntimeBlock({ project, thread, memory: "", roleFile: "" });
+        for (const text of [block?.inline, block?.pointer]) {
+          expect(text).toContain(
+            thread.id === coordinatorId ? `At most ${limit} agents` : `${limit} running agents`,
+          );
+          expect(text).toContain(
+            "Local and linked agents share this limit. The coordinator does not count.",
+          );
+        }
+      }
+    }
+  });
+
   it("inlines the coordinator's rules and Memory with the absolute MEMORY.md path", () => {
     const project = makeProject();
     const block = buildAssistantRuntimeBlock({

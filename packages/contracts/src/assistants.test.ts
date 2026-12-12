@@ -25,6 +25,7 @@ import { ClientOrchestrationCommand } from "./orchestration.ts";
 const decodeClientCommand = Schema.decodeUnknownEffect(ClientOrchestrationCommand);
 const decodeAgentChange = Schema.decodeUnknownEffect(ProjectScheduleAgentChange);
 const decodeAssistant = Schema.decodeUnknownEffect(ProjectAssistant);
+const encodeAssistant = Schema.encodeEffect(ProjectAssistant);
 // The M2 marker, as older clients decode it.
 const decodeOlderAssistant = Schema.decodeUnknownEffect(
   Schema.Struct({
@@ -56,6 +57,30 @@ describe("projectSourceLabel", () => {
 });
 
 describe("ProjectAssistantPatch", () => {
+  it.effect("round trips limits, accepts reset and rejects invalid values", () =>
+    Effect.gen(function* () {
+      const command = (maxConcurrentAgents: unknown) =>
+        decodeClientCommand({
+          type: "project.meta.update",
+          commandId: "cmd",
+          projectId: "project",
+          assistant: { maxConcurrentAgents },
+        });
+      for (const value of [1, 20, Number.MAX_SAFE_INTEGER, null]) {
+        const result = yield* command(value);
+        if (result.type !== "project.meta.update") throw new Error("Unexpected command");
+        assert.deepStrictEqual(result.assistant, { maxConcurrentAgents: value });
+      }
+      for (const invalid of [0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, "20"]) {
+        yield* Effect.flip(command(invalid));
+      }
+      const marker = { coordinatorThreadId: COORDINATOR, maxConcurrentAgents: 20 };
+      const wire = yield* encodeAssistant(marker);
+      assert.deepStrictEqual(yield* decodeAssistant(wire), marker);
+      assert.deepStrictEqual(yield* decodeOlderAssistant(marker), project.assistant);
+    }),
+  );
+
   it.effect("keeps absent (unchanged) distinct from null (clear)", () =>
     Effect.gen(function* () {
       const base = { type: "project.meta.update", commandId: "cmd", projectId: "project" };

@@ -78,7 +78,7 @@ it.effect(
           type: "project.meta.update",
           projectId: original,
           commandId: CommandId.make("marker"),
-          assistant: { coordinatorThreadId: coordinator },
+          assistant: { coordinatorThreadId: coordinator, maxConcurrentAgents: 20 },
         });
         yield* src.fixture.dispatch({
           type: "thread.create",
@@ -155,6 +155,7 @@ it.effect(
         yield* Effect.provide(acquireProjectMoveFence(original, moveId), source);
         yield* Effect.provide(acquireProjectMoveFence(destination, "aborted-staging"), target);
         const bundle = yield* src.data.capture(original);
+        expect(bundle.project.assistant?.maxConcurrentAgents).toBe(20);
         expect(bundle.project.assistant?.scheduleRuns?.daily?.slot).toBe(stamp);
         expect(src.config.attachmentsDir).not.toBe(dst.config.attachmentsDir);
         const targetFile = dst.config.attachmentsDir + "/" + attachment.id + ".txt";
@@ -181,6 +182,9 @@ it.effect(
         yield* Effect.provide(acquireProjectMoveFence(destination, moveId), target);
         yield* dst.data.install(destination, moveId, bundle, undefined, true);
         yield* dst.data.install(destination, moveId, bundle, undefined, true);
+        expect((yield* dst.data.capture(destination)).project.assistant?.maxConcurrentAgents).toBe(
+          20,
+        );
         expect(dst.data.digest(yield* dst.data.capture(destination))).toBe(src.data.digest(bundle));
         expect(yield* dst.lineage.creatorOf(agent)).toBe(coordinator);
         expect(

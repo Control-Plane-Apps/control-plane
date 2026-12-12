@@ -29,7 +29,7 @@ import { type RemoteAgentRecord } from "../../../agentMachines/RemoteAgentStore.
 import { RemoteAgentError, RemoteAgents } from "../../../agentMachines/RemoteAgents.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
 import {
-  AGENT_RUNNING_CAP,
+  agentRunningCap,
   agentCreateIds,
   agentDeliveryStartId,
   agentStopId,
@@ -162,16 +162,20 @@ const make = Effect.gen(function* () {
     now: string,
   ) {
     const snapshot = yield* snapshots.getShellSnapshot().pipe(Effect.mapError(readFailed));
+    // Placement can wait on a peer. Read the limit and running count together under the create lock.
+    const project = snapshot.projects.find((entry) => entry.id === manager.project.id);
+    if (!project?.assistant) return yield* new AgentsUnavailableError();
     const running = snapshot.threads.filter(
       (thread) =>
         thread.projectId === manager.project.id &&
-        thread.id !== manager.project.assistant?.coordinatorThreadId &&
+        thread.id !== project.assistant?.coordinatorThreadId &&
         isAgentCountedRunning(thread, now),
     ).length;
     // Agents on linked machines share the Project's cap.
     const total = running + (yield* remote.openCount(manager.project.id));
-    if (total >= AGENT_RUNNING_CAP) {
-      return yield* new ConcurrencyLimitError({ limit: AGENT_RUNNING_CAP, running: total });
+    const limit = agentRunningCap(project);
+    if (total >= limit) {
+      return yield* new ConcurrencyLimitError({ limit, running: total });
     }
   });
 

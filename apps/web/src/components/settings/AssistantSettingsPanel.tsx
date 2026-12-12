@@ -5,6 +5,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { summarizeSchedules } from "@t3tools/client-runtime/state/schedules";
 import {
+  DEFAULT_MAX_CONCURRENT_AGENTS,
   isArchivedAssistant,
   isGlobalAssistant,
   resolveProjectMark,
@@ -51,6 +52,7 @@ import {
   SettingsRow,
   SettingsSection,
 } from "./settingsLayout";
+import { ProjectAgentLimit } from "./ProjectAgentLimit";
 import { CoordinatorPlacementRow } from "./CoordinatorPlacementRow";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
 
@@ -79,9 +81,8 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
   const savingArtwork = useRef(false);
   const [iconPickerOpen, setIconPickerOpen] = useState(false);
 
-  const providers =
-    environments.find((environment) => environment.environmentId === project.environmentId)
-      ?.serverConfig?.providers ?? EMPTY_SERVER_PROVIDERS;
+  const environment = environments.find((entry) => entry.environmentId === project.environmentId);
+  const providers = environment?.serverConfig?.providers ?? EMPTY_SERVER_PROVIDERS;
   const selection = resolveDefaultProviderModelSelection(providers, settings.defaultModelSelection);
   const entries = sortProviderInstanceEntries(
     applyProviderInstanceSettings(deriveProviderInstanceEntries(providers), settings),
@@ -208,7 +209,43 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
             }
           />
           {!isGlobalAssistant(project) && coordinatorThreadId !== null && (
-            <CoordinatorPlacementRow environmentId={project.environmentId} projectId={project.id} />
+            <>
+              <CoordinatorPlacementRow
+                environmentId={project.environmentId}
+                projectId={project.id}
+              />
+              <SettingsRow
+                title="Max concurrent agents"
+                description={`Local and linked agents share this limit. The coordinator doesn’t count. Lowering it lets running agents finish. Default is ${DEFAULT_MAX_CONCURRENT_AGENTS}.`}
+                control={
+                  environment?.connection.phase !== "connected" ? (
+                    <span className="text-sm text-muted-foreground">
+                      Connect to change this limit.
+                    </span>
+                  ) : !environment.serverConfig?.projectAgentLimit ? (
+                    <span className="text-sm text-muted-foreground">
+                      Update Control Plane on {environment.label} to change this limit.
+                    </span>
+                  ) : (
+                    <ProjectAgentLimit
+                      key={JSON.stringify([
+                        project.environmentId,
+                        project.id,
+                        project.assistant?.maxConcurrentAgents,
+                      ])}
+                      value={project.assistant?.maxConcurrentAgents}
+                      save={async (maxConcurrentAgents) => {
+                        const result = await updateProject({
+                          environmentId: project.environmentId,
+                          input: { projectId: project.id, assistant: { maxConcurrentAgents } },
+                        });
+                        return result._tag === "Success";
+                      }}
+                    />
+                  )
+                }
+              />
+            </>
           )}
           <SettingsRow
             title="Default model for new agents"

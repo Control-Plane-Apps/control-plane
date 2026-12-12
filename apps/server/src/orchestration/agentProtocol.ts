@@ -9,12 +9,23 @@
  *
  * @module agentProtocol
  */
-import { AGENT_PUSH_MESSAGE_PREFIX } from "@t3tools/contracts";
+import {
+  AGENT_PUSH_MESSAGE_PREFIX,
+  DEFAULT_MAX_CONCURRENT_AGENTS,
+  type ProjectAssistant,
+} from "@t3tools/contracts";
 
 export { AGENT_PUSH_MESSAGE_PREFIX, isAgentPushMessageId } from "@t3tools/contracts";
 
 /** Running agents per Project, shared by every creator. The coordinator is not counted. */
-export const AGENT_RUNNING_CAP = 10;
+export const AGENT_RUNNING_CAP = DEFAULT_MAX_CONCURRENT_AGENTS;
+
+export function agentRunningCap(project: {
+  readonly assistant?: ProjectAssistant | null | undefined;
+}): number {
+  return project.assistant?.maxConcurrentAgents ?? AGENT_RUNNING_CAP;
+}
+
 /** Pushed turns a recipient runs in a row before results pause until a release. */
 export const AGENT_PUSH_BUDGET = 6;
 /** Peer messages a thread takes between instructions from the user or a manager. */

@@ -303,8 +303,22 @@ export const decideAssistantMetaUpdate = Effect.fn("decideAssistantMetaUpdate")(
           : current?.retiredAt;
     // The global marker is set when the Assistant's Project is created and never moves.
     const scope = current?.scope ?? (current === null ? patch.scope : undefined);
+    const maxConcurrentAgents =
+      patch.maxConcurrentAgents === undefined
+        ? current?.maxConcurrentAgents
+        : patch.maxConcurrentAgents;
+    if (
+      maxConcurrentAgents != null &&
+      (!Number.isSafeInteger(maxConcurrentAgents) || maxConcurrentAgents < 1)
+    ) {
+      return yield* invariant(
+        command.type,
+        "Max concurrent agents must be a positive safe whole number.",
+      );
+    }
     next = {
       coordinatorThreadId,
+      ...(maxConcurrentAgents != null ? { maxConcurrentAgents } : {}),
       ...(scope !== undefined ? { scope } : {}),
       ...(current?.scheduleProjectId ? { scheduleProjectId: current.scheduleProjectId } : {}),
       ...(formerTitle !== undefined ? { formerTitle } : {}),

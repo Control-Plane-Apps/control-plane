@@ -41,6 +41,12 @@ checkouts stay under Tasks.
 
 ## Agents
 
+On desktop or web, open **Project settings** and set **Max concurrent agents** to a positive
+whole number. Choose **Save** to apply it or **Reset** to restore the default of 10.
+The coordinator and standing agents share one allowance for starts across local and linked
+machines. Standing agents count while running. The coordinator is excluded. Lowering the
+limit lets current work finish and blocks new starts until there is room.
+
 Every thread in a Project other than the coordinator is an agent. Start one yourself, or ask the
 coordinator to start it for you (see [Delegate to agents](#delegate-to-agents)). New agents start
 Local in the Project folder and use the Project's default model, unless you ask the coordinator

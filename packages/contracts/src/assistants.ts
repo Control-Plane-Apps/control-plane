@@ -92,7 +92,14 @@ export type ProjectScheduleRun = typeof ProjectScheduleRun.Type;
 export const ProjectAssistantScope = Schema.Literal("global");
 export type ProjectAssistantScope = typeof ProjectAssistantScope.Type;
 
+export const DEFAULT_MAX_CONCURRENT_AGENTS = 10;
+export const MaxConcurrentAgents = Schema.Int.check(
+  Schema.isGreaterThan(0),
+  Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
+);
+
 export const ProjectAssistant = Schema.Struct({
+  maxConcurrentAgents: Schema.optional(MaxConcurrentAgents),
   coordinatorThreadId: ThreadId,
   /** Stable namespace of scheduled prompt and execution receipt IDs after coordinator migration. */
   scheduleProjectId: Schema.optional(TrimmedNonEmptyString),
@@ -137,6 +144,8 @@ export type ProjectScheduleInput = typeof ProjectScheduleInput.Type;
 
 /** `project.meta.update` input. The server resolves it into a full `ProjectAssistant`. */
 export const ProjectAssistantPatch = Schema.Struct({
+  /** Omit to preserve the override, or send null to restore the default. */
+  maxConcurrentAgents: Schema.optional(Schema.NullOr(MaxConcurrentAgents)),
   coordinatorThreadId: Schema.optional(ThreadId),
   /** Set once, when the Assistant's Project is created; it never changes after. */
   scope: Schema.optional(ProjectAssistantScope),
