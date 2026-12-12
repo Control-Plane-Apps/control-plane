@@ -194,7 +194,7 @@ import {
   BrowserPreviewUnavailableError,
   BrowserSettingsReadError,
 } from "../browser/openFileInPreview";
-import { resolveLinkTarget } from "../browser/browserLinkTarget";
+import { handleReplyLinkClick } from "../browser/browserLinkTarget";
 import { PullRequestLinkPreview } from "./pullRequest/PullRequestLinkPreview";
 
 interface ChatMarkdownProps {
@@ -2960,32 +2960,25 @@ const CHAT_MARKDOWN_COMPONENTS = {
             ) {
               return;
             }
-            // Anything else follows the "Open links in" setting. The system browser
-            // keeps the `_blank` the shell already handles; the in-app browser needs
-            // the click intercepted here. A modifier click is the way out of the
-            // in-app default, so it is left to the shell too.
-            if (
-              event.defaultPrevented ||
-              resolveLinkTarget({
-                url: href,
-                event,
-                preference: linkTargetPreference,
-                canOpenInApp: canOpenInPreview,
-              }) !== "app"
-            ) {
-              return;
-            }
-            event.preventDefault();
-            event.stopPropagation();
-            // Keep the link here if saved settings could not be read.
-            void openExternalLinkInPreview(href).then((result) => {
-              if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
-              reportMarkdownActionFailure(
-                { operation: "open-link-in-preview", target: href },
-                result.cause,
-              );
-              if (squashAtomCommandFailure(result) instanceof BrowserSettingsReadError) return;
-              void readLocalApi()?.shell.openExternal(href);
+            handleReplyLinkClick({
+              url: href,
+              event,
+              preference: linkTargetPreference,
+              canOpenInApp: canOpenInPreview,
+              openClaudeArtifact: window.desktopBridge?.openClaudeArtifact,
+              openSystem: () => readLocalApi()?.shell.openExternal(href),
+              openPreview: () => {
+                // Keep the link here if saved settings could not be read.
+                void openExternalLinkInPreview(href).then((result) => {
+                  if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
+                  reportMarkdownActionFailure(
+                    { operation: "open-link-in-preview", target: href },
+                    result.cause,
+                  );
+                  if (squashAtomCommandFailure(result) instanceof BrowserSettingsReadError) return;
+                  void readLocalApi()?.shell.openExternal(href);
+                });
+              },
             });
           }}
           onContextMenu={(event) => {

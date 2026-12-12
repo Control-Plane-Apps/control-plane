@@ -4,6 +4,7 @@ import {
   remoteSchemeForEditor,
   type SystemSettingsPane,
 } from "@t3tools/contracts";
+import { claudeArtifactDeepLink } from "@t3tools/shared/claudeArtifact";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -47,6 +48,21 @@ export function parseSafeExternalUrl(rawUrl: unknown): Option.Option<string> {
       : Option.none();
   } catch {
     return Option.none();
+  }
+}
+
+// Keep custom schemes out of the generic external URL allowlist. Revalidate
+// the original HTTPS link here even though the renderer checks it first.
+export async function openClaudeArtifact(url: string, platform: NodeJS.Platform): Promise<boolean> {
+  const link = claudeArtifactDeepLink(url);
+  if (platform !== "darwin" || !link) return false;
+  try {
+    const handler = await Electron.app.getApplicationInfoForProtocol(link);
+    if (!handler.path.endsWith("/Claude.app")) return false;
+    await Electron.shell.openExternal(link);
+    return true;
+  } catch {
+    return false;
   }
 }
 
