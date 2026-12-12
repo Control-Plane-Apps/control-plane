@@ -9,6 +9,7 @@
  * @module browserLinkTarget
  */
 import type { BrowserLinkTarget } from "@t3tools/contracts";
+import { claudeArtifactDeepLink } from "@t3tools/shared/claudeArtifact";
 
 import { ensureClientSettingsHydrated, getClientSettings } from "~/hooks/useSettings";
 import { isPreviewSupportedInRuntime } from "~/previewStateStore";
@@ -65,4 +66,40 @@ export async function resolveBrowserLinkTargetPreference(): Promise<BrowserLinkT
 /** Whether the in-app target is available at all in this client. */
 export function canOpenLinksInApp(hasThread: boolean): boolean {
   return hasThread && isPreviewSupportedInRuntime();
+}
+
+export function handleReplyLinkClick(
+  input: ResolveLinkTargetInput & {
+    readonly event: Pick<
+      MouseEvent,
+      "defaultPrevented" | "button" | "shiftKey" | "altKey" | "preventDefault" | "stopPropagation"
+    >;
+    readonly openClaudeArtifact: ((url: string) => Promise<boolean>) | undefined;
+    readonly openSystem: () => void;
+    readonly openPreview: () => void;
+  },
+): void {
+  const { event, url, openClaudeArtifact, openSystem, openPreview } = input;
+  if (event.defaultPrevented) return;
+  const inApp = resolveLinkTarget(input) === "app";
+  const tryNative =
+    openClaudeArtifact !== undefined &&
+    event.button === 0 &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !event.shiftKey &&
+    claudeArtifactDeepLink(url) !== undefined;
+  // Leave the original anchor in charge of ordinary system-browser clicks.
+  if (!tryNative && !inApp) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (!tryNative) {
+    openPreview();
+    return;
+  }
+  const fallback = inApp ? openPreview : openSystem;
+  void openClaudeArtifact(url).then((opened) => {
+    if (!opened) fallback();
+  }, fallback);
 }

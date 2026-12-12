@@ -2,12 +2,14 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { beforeEach, vi } from "vite-plus/test";
 
-const { openExternalMock, writeTextMock } = vi.hoisted(() => ({
+const { protocolHandler, openExternalMock, writeTextMock } = vi.hoisted(() => ({
+  protocolHandler: vi.fn(),
   openExternalMock: vi.fn(),
   writeTextMock: vi.fn(),
 }));
 
 vi.mock("electron", () => ({
+  app: { getApplicationInfoForProtocol: protocolHandler },
   shell: {
     openExternal: openExternalMock,
   },
@@ -175,4 +177,51 @@ describe("ElectronShell", () => {
       assert.equal(result, false);
     }).pipe(Effect.provide(ElectronShell.layer)),
   );
+});
+
+describe("Claude artifact dispatch", () => {
+  const url = "https://claude.ai/artifact/123456789ABCDEFGHJKLMN";
+  beforeEach(() => {
+    protocolHandler.mockReset().mockResolvedValue({ path: "/Applications/Claude.app" });
+    openExternalMock.mockReset();
+  });
+  it("dispatches only the derived artifact scheme to Claude", async () => {
+    assert.isTrue(await ElectronShell.openClaudeArtifact(url, "darwin"));
+    assert.deepEqual(openExternalMock.mock.calls, [
+      ["claude://claude.ai/artifact/123456789ABCDEFGHJKLMN"],
+    ]);
+  });
+  it.effect("keeps the generic shell closed to Claude URLs", () =>
+    Effect.gen(function* () {
+      assert.isFalse(yield* ElectronShell.make.openExternal("claude://claude.ai/new"));
+    }),
+  );
+  it("declines unrelated links and invalid identifiers before OS lookup", async () => {
+    for (const other of [
+      url.replace("https:", "claude:"),
+      url.replace("ai/", "ai.example/"),
+      url.replace("artifact", "chat"),
+      url + "?query",
+      url + "#fragment",
+      url + "/more",
+      url.slice(0, -1),
+      url.replace("123", "0O1"),
+      url.replace("123", "zzz"),
+    ]) {
+      assert.isFalse(await ElectronShell.openClaudeArtifact(other, "darwin"));
+    }
+    assert.isFalse(await ElectronShell.openClaudeArtifact(url, "linux"));
+    assert.equal(protocolHandler.mock.calls.length, 0);
+    assert.equal(openExternalMock.mock.calls.length, 0);
+  });
+  it("returns control to the browser for absent or different handlers and failed launches", async () => {
+    protocolHandler
+      .mockRejectedValueOnce(new Error("missing"))
+      .mockResolvedValueOnce({ path: "/Applications/Other.app" });
+    assert.isFalse(await ElectronShell.openClaudeArtifact(url, "darwin"));
+    assert.isFalse(await ElectronShell.openClaudeArtifact(url, "darwin"));
+    assert.equal(openExternalMock.mock.calls.length, 0);
+    openExternalMock.mockRejectedValueOnce(new Error("failed"));
+    assert.isFalse(await ElectronShell.openClaudeArtifact(url, "darwin"));
+  });
 });
