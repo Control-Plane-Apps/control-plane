@@ -74,7 +74,8 @@ describe("ProjectAssistantPatch", () => {
         yield* Effect.flip(command(invalid));
       }
       const marker = { coordinatorThreadId: COORDINATOR, maxConcurrentAgents: 20 };
-      assert.deepStrictEqual(yield* decodeAssistant(JSON.parse(JSON.stringify(marker))), marker);
+      const wire = yield* Schema.encodeEffect(ProjectAssistant)(marker);
+      assert.deepStrictEqual(yield* decodeAssistant(wire), marker);
       assert.deepStrictEqual(yield* decodeOlderAssistant(marker), project.assistant);
     }),
   );
