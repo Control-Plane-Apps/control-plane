@@ -10,7 +10,9 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { vi } from "vite-plus/test";
 
+import { projectFaviconCache } from "../lib/projectFaviconCache";
 import { type ClientCacheKind, MobileDatabase } from "../persistence/mobile-database";
 import { make } from "./environment-cache-store";
 
@@ -77,6 +79,29 @@ function makeDatabase() {
 }
 
 describe("mobile SQLite environment cache store", () => {
+  it.effect("publishes the cached shell while icon hydration is still pending", () =>
+    Effect.gen(function* () {
+      const memory = makeDatabase();
+      const store = yield* make().pipe(Effect.provideService(MobileDatabase, memory.database));
+      const shell = {
+        snapshotSequence: 42,
+        projects: [],
+        threads: [],
+        updatedAt: "2026-09-04T00:00:00.000Z",
+      };
+      yield* store.saveShell(ENVIRONMENT_ID, shell);
+      const icons = Promise.withResolvers<void>();
+      const hydrate = vi.spyOn(projectFaviconCache, "hydrate").mockReturnValue(icons.promise);
+      try {
+        expect(yield* store.loadShell(ENVIRONMENT_ID)).toEqual(Option.some(shell));
+        expect(hydrate).toHaveBeenCalledOnce();
+      } finally {
+        icons.resolve();
+        hydrate.mockRestore();
+      }
+    }),
+  );
+
   it.effect(
     "invalidates pre-thinking thread caches while preserving current snapshots and other caches",
     () =>

@@ -26,6 +26,7 @@ import { RootStack } from "./Stack";
 import { appAtomRegistry } from "./state/atom-registry";
 import { OverlayPortalHost } from "./components/OverlayPortal";
 import { useAssistantDestination } from "./features/assistant/useAssistantEntry";
+import { AssistantMessageSync } from "./features/assistant/AssistantMessageSync";
 import { useWorkspaceState } from "./state/workspace";
 import {
   decideInitialLaunch,
@@ -128,6 +129,7 @@ export default function App() {
     <RegistryContext.Provider value={appAtomRegistry}>
       <CloudAuthProvider>
         <AppearancePreferencesProvider>
+          {isIPhone ? <AssistantMessageSync /> : null}
           <AppContent />
         </AppearancePreferencesProvider>
       </CloudAuthProvider>

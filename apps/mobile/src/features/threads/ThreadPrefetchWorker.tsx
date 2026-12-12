@@ -3,7 +3,7 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Notifications from "expo-notifications";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/unstable/reactivity";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef } from "react";
 import { AppState } from "react-native";
 
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -14,9 +14,9 @@ import { useWorkspaceState } from "../../state/workspace";
 import { controlPlanePushData } from "../push/notificationRouting";
 import { notificationRequestData } from "../push/notificationRequestData";
 import {
+  createForegroundPrefetch,
   createPrefetchQueue,
   isWarm,
-  PREFETCH_FOREGROUND_COOLDOWN_MS,
   PREFETCH_PERSIST_GRACE_MS,
   PREFETCH_TIMEOUT_MS,
   type PrefetchTarget,
@@ -26,9 +26,6 @@ import {
 
 // Fork-owned. Warms likely threads when the app comes to the foreground and
 // when a notification for a thread arrives or is tapped. See threadPrefetch.ts.
-
-/** Let launch settle (Home paint, connections) before warming threads. */
-const FOREGROUND_SETTLE_MS = 1_500;
 
 const atomWarmer: ThreadWarmer = {
   warm: (target) =>
@@ -85,43 +82,35 @@ export function ThreadPrefetchWorker() {
   // Re-arms the pass when the shell first lands after connect.
   const threadsLoaded = threads.length > 0;
 
-  const threadsRef = useRef(threads);
+  const warm = useEffectEvent((connected: string, limit: number) => {
+    queue.enqueue(
+      selectPrefetchTargets({
+        threads,
+        lastVisitedAtByKey: getThreadVisitMap(),
+        connectedEnvironmentIds: new Set(connected.split(",") as EnvironmentId[]),
+        nowMs: Date.now(),
+        limit,
+      }),
+    );
+  });
+  const foreground = useRef<ReturnType<typeof createForegroundPrefetch> | null>(null);
   useEffect(() => {
-    threadsRef.current = threads;
-  }, [threads]);
-  const lastPassAt = useRef(0);
-  const passPending = useRef(true);
-
-  // Foreground pass: on launch and on every return to the app, once at least
-  // one environment is connected, after a short settle.
-  useEffect(() => {
+    const pass = createForegroundPrefetch((connected, limit) => warm(connected, limit));
+    foreground.current = pass;
+    pass.setActive(AppState.currentState === "active");
     const subscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") passPending.current = true;
+      pass.setActive(state === "active");
     });
-    return () => subscription.remove();
+    return () => {
+      subscription.remove();
+      pass.setActive(false);
+      foreground.current = null;
+    };
   }, []);
 
   useEffect(() => {
-    if (connectedKey.length === 0 || !threadsLoaded) return;
-    const id = setTimeout(() => {
-      if (!passPending.current || AppState.currentState !== "active") return;
-      if (Date.now() - lastPassAt.current < PREFETCH_FOREGROUND_COOLDOWN_MS) {
-        passPending.current = false;
-        return;
-      }
-      passPending.current = false;
-      lastPassAt.current = Date.now();
-      queue.enqueue(
-        selectPrefetchTargets({
-          threads: threadsRef.current,
-          lastVisitedAtByKey: getThreadVisitMap(),
-          connectedEnvironmentIds: new Set(connectedKey.split(",") as EnvironmentId[]),
-          nowMs: Date.now(),
-        }),
-      );
-    }, FOREGROUND_SETTLE_MS);
-    return () => clearTimeout(id);
-  }, [connectedKey, queue, threadsLoaded]);
+    foreground.current?.setReady(threadsLoaded ? connectedKey : "");
+  }, [connectedKey, threadsLoaded]);
 
   // A notification about a thread: warm that thread first.
   useEffect(() => {

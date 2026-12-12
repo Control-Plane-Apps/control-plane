@@ -130,7 +130,15 @@ export const make = Effect.fn("MobileEnvironmentCacheStore.make")(function* () {
         decode: decodeStoredShellSnapshot,
         select: (stored) =>
           stored.environmentId === environmentId ? Option.some(stored.snapshot) : Option.none(),
-      }).pipe(Effect.tap(() => Effect.promise(() => projectFaviconCache.hydrate()))),
+      }).pipe(
+        // Icon resolution joins this shared promise itself. The shell and
+        // cached chat can render without waiting for every project's icon.
+        Effect.tap(() =>
+          Effect.sync(() => {
+            void projectFaviconCache.hydrate();
+          }),
+        ),
+      ),
     ),
     saveShell: Effect.fn("MobileEnvironmentCache.saveShell")(function* (environmentId, snapshot) {
       const encodedSnapshot = yield* encodeShellSnapshotForCache(snapshot).pipe(

@@ -142,3 +142,44 @@ export function createPrefetchQueue(warmer: ThreadWarmer, concurrency = PREFETCH
     },
   };
 }
+
+/**
+ * Both an active transition and a newly available shell can start a pass.
+ * A surviving socket never changes the connected key. Leave the first paint
+ * to the selected thread, then on resume start immediately, limiting frequent
+ * returns to one pair of likely threads instead of another full batch.
+ */
+export function createForegroundPrefetch(warm: (connected: string, limit: number) => void) {
+  let connected = "";
+  let active = false;
+  let pending = true;
+  let lastFull: number | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  function schedule() {
+    clearTimeout(timer);
+    if (!active || !connected || !pending) return;
+    const run = () => {
+      pending = false;
+      const now = Date.now();
+      const full = lastFull === null || now - lastFull >= PREFETCH_FOREGROUND_COOLDOWN_MS;
+      if (full) lastFull = now;
+      warm(connected, full ? PREFETCH_THREAD_LIMIT : PREFETCH_CONCURRENCY);
+    };
+    if (lastFull === null) timer = setTimeout(run, 1500);
+    else run();
+  }
+
+  return {
+    setActive(next: boolean) {
+      if (active === next) return;
+      active = next;
+      pending = true;
+      schedule();
+    },
+    setReady(key: string) {
+      connected = key;
+      schedule();
+    },
+  };
+}

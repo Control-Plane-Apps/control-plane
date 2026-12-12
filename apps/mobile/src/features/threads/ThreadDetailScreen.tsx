@@ -957,6 +957,12 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
             loadEarlier={props.loadEarlier ?? null}
             assistantTimeline={props.assistantTimeline ?? null}
             listHeader={props.feedListHeader}
+            awaitingEmptyFeedSync={
+              props.threadSyncStatus === "synchronizing" &&
+              (props.connectionStateLabel === "connected" ||
+                props.connectionStateLabel === "connecting" ||
+                props.connectionStateLabel === "reconnecting")
+            }
             renderEntryAccessory={props.renderFeedEntryAccessory}
             footer={props.feedFooter}
           />
