@@ -62,6 +62,15 @@ layer("ProjectionThreadMessageRepository", (it) => {
         yield* repository.getLatestUserMessageAt({ threadId }),
         "2026-02-28T19:05:02.000Z",
       );
+      const users = yield* repository.listByThreadId({ threadId, users: "all" });
+      assert.deepEqual(
+        users.map((m) => m.text),
+        ["Message body", "Message body", "Imported prompt"],
+      );
+      assert.deepEqual(
+        yield* repository.listByThreadId({ threadId, users: "first" }),
+        users.slice(0, 1),
+      );
       yield* repository.deleteByThreadId({ threadId });
       assert.isNull(yield* repository.getLatestUserMessageAt({ threadId }));
     }),

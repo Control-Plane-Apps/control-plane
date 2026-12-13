@@ -257,23 +257,15 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     Request: Schema.Struct({ projectId: Schema.String }),
     Result: OwedResultRow,
     execute: ({ projectId }) => sql`
-      WITH continuation AS (
-        SELECT c.thread_id AS thread_id, c.turn_id AS turn_id, c.row_id AS row_id,
-               (
-                 SELECT MAX(e.rowid) FROM projection_thread_messages e
-                 WHERE e.thread_id = c.thread_id AND e.role = 'assistant'
-                   AND e.turn_id = c.turn_id
-                   AND e.is_streaming = 0 AND length(trim(e.text)) > 0
-               ) AS text_row
-        FROM projection_turns c
-        WHERE c.turn_id IS NOT NULL AND c.pending_message_id IS NULL AND c.state = 'completed'
-      )
+      -- Drive this sweep from live threads in this Project. Check for a
+      -- reply only after finding a pushed request, without reading every
+      -- continuation body on every Project pass.
       SELECT c.thread_id AS "agentThreadId",
              ${AGENT_CONTINUATION_PREFIX} || c.turn_id AS "requestId",
              json_extract(rm.source_json, '$.replyTo') AS "replyTo"
-      FROM continuation c
-      JOIN projection_threads a ON a.thread_id = c.thread_id
+      FROM projection_threads a
       LEFT JOIN projection_thread_sessions s ON s.thread_id = a.thread_id
+      CROSS JOIN projection_turns c INDEXED BY idx_projection_turns_thread_row ON c.thread_id = a.thread_id
       JOIN projection_turns r ON r.row_id = (
         SELECT p.row_id FROM projection_turns p
         WHERE p.thread_id = c.thread_id AND p.row_id < c.row_id
@@ -284,7 +276,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       JOIN projection_thread_messages rm
         ON rm.message_id = r.pending_message_id AND rm.thread_id = c.thread_id
       WHERE a.project_id = ${projectId} AND a.deleted_at IS NULL AND a.archived_at IS NULL
-        AND c.text_row IS NOT NULL
+        AND c.turn_id IS NOT NULL AND c.pending_message_id IS NULL AND c.state = 'completed'
         AND (s.status IS NULL OR s.status NOT IN ('starting', 'running'))
         AND rm.role = 'user' AND json_extract(rm.source_json, '$.replyTo') IS NOT NULL
         AND NOT EXISTS (
@@ -295,7 +287,11 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         AND EXISTS (
           SELECT 1 FROM projection_thread_messages pm
           WHERE pm.message_id = ${AGENT_PUSH_MESSAGE_PREFIX} || c.thread_id || ':' || rm.message_id
-            AND pm.rowid < c.text_row
+            AND EXISTS (
+              SELECT 1 FROM projection_thread_messages e INDEXED BY idx_projection_thread_messages_thread_turn
+              WHERE e.thread_id = c.thread_id AND e.turn_id = c.turn_id AND e.rowid > pm.rowid
+                AND e.role = 'assistant' AND e.is_streaming = 0 AND length(trim(e.text)) > 0
+            )
         )
         AND NOT EXISTS (
           SELECT 1 FROM orchestration_command_receipts x

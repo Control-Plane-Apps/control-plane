@@ -1607,16 +1607,36 @@ const make = Effect.gen(function* () {
         yield* projectionSnapshotQuery.getProjectShellById(input.projectId),
       );
       if (project?.assistant?.coordinatorThreadId !== input.threadId) return undefined;
-      const detail = Option.getOrUndefined(
-        yield* projectionSnapshotQuery.getThreadDetailById(input.threadId, {
-          activityKinds: [AGENT_PEER_FYI_KIND],
-        }),
-      );
-      if (detail === undefined || detail.activities.length === 0) return undefined;
+      // The digest only needs the two prompt boundaries. Loading a coordinator's
+      // entire history here can stall every socket on the SQLite event loop.
+      const messages = yield* sql<{ id: string; role: string; createdAt: string }>`
+        SELECT message_id AS id, role, created_at AS "createdAt"
+        FROM projection_thread_messages INDEXED BY idx_projection_thread_messages_thread_created_id
+        WHERE thread_id = ${input.threadId} AND role = 'user'
+          AND (created_at, message_id) <= (
+            SELECT created_at, message_id FROM projection_thread_messages
+            WHERE thread_id = ${input.threadId} AND message_id = ${input.messageId} AND role = 'user'
+          )
+        ORDER BY created_at DESC, message_id DESC LIMIT 2
+      `;
+      const current = messages[0];
+      if (current?.id !== input.messageId) return undefined;
+      const activities = yield* sql<{
+        kind: string;
+        summary: string;
+        detail: string | null;
+        createdAt: string;
+      }>`
+        SELECT kind, summary, json_extract(payload_json, '$.detail') AS detail, created_at AS "createdAt"
+        FROM projection_thread_activities INDEXED BY idx_projection_thread_activities_thread_kind
+        WHERE thread_id = ${input.threadId} AND kind = ${AGENT_PEER_FYI_KIND}
+          AND created_at > ${messages[1]?.createdAt ?? ""} AND created_at <= ${current.createdAt}
+        ORDER BY sequence, created_at, activity_id
+      `;
       return peerFyiDigest({
         messageId: input.messageId,
-        messages: detail.messages,
-        activities: detail.activities,
+        messages: messages.toReversed(),
+        activities: activities.map((row) => ({ ...row, payload: { detail: row.detail } })),
       });
     }).pipe(
       Effect.catchCause((cause) =>

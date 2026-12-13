@@ -288,7 +288,7 @@ const make = Effect.gen(function* () {
       const markers = yield* snapshots.getHandoffActivities(sender.id);
       const held = markers.find((marker) => marker.kind === "agent.handoff.held");
       if (held) return held.payload as { machineId: string; projectId: ProjectId };
-      const messages = yield* messageRows.listByThreadId({ threadId: sender.id });
+      const messages = yield* messageRows.listByThreadId({ threadId: sender.id, users: "first" });
       const first = messages.find((message) => message.role === "user");
       if (first?.source?.kind !== "agent") return null;
       if (first.source.placementHome) return first.source.placementHome;
@@ -528,7 +528,7 @@ const make = Effect.gen(function* () {
     const recipient = target.thread;
     const text = formatPeerMessage({ ...header, resultReturns: false });
     const history = yield* messageRows
-      .listByThreadId({ threadId: recipient.id })
+      .listByThreadId({ threadId: recipient.id, users: "all" })
       .pipe(Effect.mapError((cause) => new ThreadSendFailedError({ cause })));
     const decision = decidePeerBudget({
       limits: scope.project.assistant?.peerMessageLimits,

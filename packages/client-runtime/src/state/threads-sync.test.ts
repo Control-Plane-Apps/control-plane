@@ -1,5 +1,6 @@
 import {
   EnvironmentId,
+  MessageId,
   EventId,
   ORCHESTRATION_WS_METHODS,
   ProjectId,
@@ -950,6 +951,81 @@ describe("EnvironmentThreads", () => {
         (value) => value.status === "live" && Option.isSome(value.data),
       );
       expect(Option.getOrThrow(live.data).title).toBe("Caught-up title");
+    }),
+  );
+
+  it.effect("catches up a long cached chat exactly once after losing the send acknowledgment", () =>
+    Effect.gen(function* () {
+      const cached = {
+        ...BASE_THREAD,
+        messages: Array.from({ length: 4_000 }, (_, index) => ({
+          id: MessageId.make("history-" + index),
+          role: "assistant" as const,
+          text: "history",
+          turnId: null,
+          streaming: false,
+          createdAt: BASE_THREAD.createdAt,
+          updatedAt: BASE_THREAD.updatedAt,
+        })),
+      };
+      const harness = yield* makeHarness({ cached, completionMarker: true });
+      yield* Queue.offer(harness.inputs, synchronized());
+      yield* awaitThreadState(harness.observed, (value) => value.status === "live");
+      yield* harness.replaceSession;
+      yield* awaitThreadState(
+        harness.observed,
+        (value) => value.status === "synchronizing" && Option.isSome(value.data),
+      );
+      expect(Option.getOrThrow((yield* Ref.get(harness.latest)).data).messages).toHaveLength(4_000);
+      const send = (
+        sequence: number,
+        role: "user" | "assistant",
+        at: string,
+      ): OrchestrationThreadStreamItem => ({
+        kind: "event",
+        event: {
+          eventId: EventId.make("echo-" + sequence),
+          sequence,
+          occurredAt: at,
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          aggregateKind: "thread",
+          aggregateId: THREAD_ID,
+          type: "thread.message-sent",
+          payload: {
+            threadId: THREAD_ID,
+            messageId: MessageId.make(role + "-latest"),
+            role,
+            text: role,
+            turnId: null,
+            streaming: false,
+            createdAt: at,
+            updatedAt: at,
+          },
+        },
+      });
+      const echo = send(CACHED_SNAPSHOT_SEQUENCE + 1, "user", "2026-12-13T11:19:40.515Z");
+      yield* Queue.offer(harness.inputs, echo);
+      yield* Queue.offer(harness.inputs, echo);
+      yield* Queue.offer(
+        harness.inputs,
+        send(CACHED_SNAPSHOT_SEQUENCE + 2, "assistant", "2026-12-13T11:20:12.119Z"),
+      );
+      yield* Queue.offer(harness.inputs, synchronized());
+      const caughtUp = yield* awaitThreadState(
+        harness.observed,
+        (value) => value.status === "live",
+      );
+      const messages = Option.getOrThrow(caughtUp.data).messages;
+      expect(messages).toHaveLength(4_002);
+      expect(messages.slice(-2).map((message) => message.id)).toEqual([
+        "user-latest",
+        "assistant-latest",
+      ]);
+      expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBe(CACHED_SNAPSHOT_SEQUENCE);
+      expect(yield* Ref.get(harness.loaderCalls)).toBe(0);
     }),
   );
 

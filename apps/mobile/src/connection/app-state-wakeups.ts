@@ -24,3 +24,20 @@ export function mobileApplicationActiveWakeup(
     ? "application-active-reconnect"
     : "application-active-probe";
 }
+
+/** An online-to-online handoff can leave a half-open socket on the previous path. */
+export function trackMobilePath() {
+  let path: string | undefined;
+  let interrupted = false;
+  return (state: { isConnected?: boolean; type?: string }) => {
+    if (state.isConnected === false) {
+      interrupted = path !== undefined;
+      return false;
+    }
+    if (state.isConnected !== true || !state.type) return false;
+    const changed = interrupted || (path !== undefined && path !== state.type);
+    path = state.type;
+    interrupted = false;
+    return changed;
+  };
+}

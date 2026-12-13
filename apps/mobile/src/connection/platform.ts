@@ -31,7 +31,7 @@ import * as MobileStorage from "../persistence/mobile-storage";
 import { appAtomRegistry } from "../state/atom-registry";
 import { clearThreadOutboxEnvironment } from "../state/thread-outbox-removal";
 import { clearComposerDraftsEnvironment } from "../state/use-composer-drafts";
-import { mobileApplicationActiveWakeup } from "./app-state-wakeups";
+import { mobileApplicationActiveWakeup, trackMobilePath } from "./app-state-wakeups";
 import { connectionStorageLayer } from "./storage";
 
 function networkStatus(state: Network.NetworkState): "unknown" | "offline" | "online" {
@@ -63,16 +63,19 @@ const connectivityLayer = Connectivity.layer({
       Effect.acquireRelease(
         Effect.sync(() => {
           let active = true;
+          let revision = 0;
           const networkSubscription = Network.addNetworkStateListener((state) => {
+            revision += 1;
             Queue.offerUnsafe(queue, networkStatus(state));
           });
           const appStateSubscription = AppState.addEventListener("change", (state) => {
             if (state !== "active") {
               return;
             }
+            const request = ++revision;
             void Network.getNetworkStateAsync()
               .then((current) => {
-                if (active) {
+                if (active && request === revision) {
                   Queue.offerUnsafe(queue, networkStatus(current));
                 }
               })
@@ -93,31 +96,64 @@ const connectivityLayer = Connectivity.layer({
   ),
 });
 
-const wakeupsLayer = Wakeups.layer({
-  changes: Stream.merge(
-    Stream.callback<"application-active-probe" | "application-active-reconnect">((queue) =>
+// Share one native path observer across every environment and subscription.
+const wakeupsLayer = Layer.effect(
+  Wakeups.ConnectionWakeups,
+  Effect.gen(function* () {
+    const pathChanges = yield* Stream.callback<"network-path-changed">((queue) =>
       Effect.acquireRelease(
         Effect.sync(() => {
-          let backgroundedAtMs = AppState.currentState === "background" ? Date.now() : null;
-          return AppState.addEventListener("change", (state) => {
-            if (state === "background") {
-              backgroundedAtMs = Date.now();
-              return;
-            }
-            if (state === "active") {
-              Queue.offerUnsafe(queue, mobileApplicationActiveWakeup(backgroundedAtMs, Date.now()));
-              backgroundedAtMs = null;
+          const changed = trackMobilePath();
+          let received = false;
+          const subscription = Network.addNetworkStateListener((state) => {
+            received = true;
+            if (changed(state) && AppState.currentState === "active") {
+              Queue.offerUnsafe(queue, "network-path-changed");
             }
           });
+          void Network.getNetworkStateAsync()
+            .then((state) => {
+              if (!received) changed(state);
+            })
+            .catch(() => undefined);
+          return subscription;
         }),
         (subscription) => Effect.sync(() => subscription.remove()),
       ).pipe(Effect.asVoid),
-    ),
-    managedRelayAccountChanges(appAtomRegistry).pipe(
-      Stream.map(() => "credentials-changed" as const),
-    ),
-  ),
-});
+    ).pipe(Stream.share({ capacity: 1, strategy: "sliding" }));
+    return Wakeups.ConnectionWakeups.of({
+      changes: Stream.merge(
+        pathChanges,
+        Stream.merge(
+          Stream.callback<"application-active-probe" | "application-active-reconnect">((queue) =>
+            Effect.acquireRelease(
+              Effect.sync(() => {
+                let backgroundedAtMs = AppState.currentState === "background" ? Date.now() : null;
+                return AppState.addEventListener("change", (state) => {
+                  if (state === "background") {
+                    backgroundedAtMs = Date.now();
+                    return;
+                  }
+                  if (state === "active") {
+                    Queue.offerUnsafe(
+                      queue,
+                      mobileApplicationActiveWakeup(backgroundedAtMs, Date.now()),
+                    );
+                    backgroundedAtMs = null;
+                  }
+                });
+              }),
+              (subscription) => Effect.sync(() => subscription.remove()),
+            ).pipe(Effect.asVoid),
+          ),
+          managedRelayAccountChanges(appAtomRegistry).pipe(
+            Stream.map(() => "credentials-changed" as const),
+          ),
+        ),
+      ),
+    });
+  }),
+);
 
 const capabilitiesLayer = Layer.effectContext(
   Effect.gen(function* () {

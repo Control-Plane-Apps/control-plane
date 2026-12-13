@@ -133,7 +133,14 @@ it.effect("bounds coordinator notice payloads across 50 Projects without N+1 she
     yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,turn_id,role,text,is_streaming,created_at,updated_at)
       SELECT assistant_message_id,thread_id,turn_id,'assistant','**Ready for '||thread_id||'.** '||${"The report passed review. ".repeat(400)},0,${now},${now}
       FROM projection_turns`;
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,turn_id,role,text,is_streaming,created_at,updated_at,source_json)
+      VALUES ('request-1','agent-1','agent-turn-1','user','hi',0,${now},${now},json_object('replyTo','manager-1'))`;
+    yield* sql`UPDATE projection_turns SET pending_message_id='request-1' WHERE thread_id='agent-1'`;
     const populated = yield* snapshot;
+    assert.strictEqual(
+      populated.threads.find((t) => t.id === "agent-1")?.latestTurn?.replyTo,
+      "manager-1",
+    );
     assert.strictEqual(counter.count() - baselineStatements, baselineStatements);
     const previews = populated.threads.flatMap((t) => (t.noticePreview ? [t.noticePreview] : []));
     assert.strictEqual(populated.projects.length, 50);
@@ -765,6 +772,22 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           detailWithoutActivities.value.checkpoints,
           snapshot.threads[0]?.checkpoints,
         );
+      }
+
+      for (const messageTurnId of [null, TurnId.make("turn-1"), TurnId.make("other-turn")]) {
+        const checkpoint = Option.getOrThrow(
+          yield* snapshotQuery.getThreadDetailById(ThreadId.make("thread-1"), {
+            activityKinds: [],
+            messageTurnId,
+          }),
+        );
+        assert.deepEqual(
+          checkpoint.messages,
+          messageTurnId === null
+            ? []
+            : snapshot.threads[0]?.messages.filter((m) => m.turnId === messageTurnId),
+        );
+        assert.deepEqual(checkpoint.checkpoints, snapshot.threads[0]?.checkpoints);
       }
 
       const detailWithTaskActivities = yield* snapshotQuery.getThreadDetailById(

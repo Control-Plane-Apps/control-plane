@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   MOBILE_BACKGROUND_RECONNECT_AFTER_MS,
   mobileApplicationActiveWakeup,
+  trackMobilePath,
 } from "./app-state-wakeups";
 
 describe("mobileApplicationActiveWakeup", () => {
@@ -22,4 +23,16 @@ describe("mobileApplicationActiveWakeup", () => {
       mobileApplicationActiveWakeup(20_000, 20_000 + MOBILE_BACKGROUND_RECONNECT_AFTER_MS),
     ).toBe("application-active-reconnect");
   });
+});
+
+it("probes an online handoff or interrupted route once, ignoring duplicate reports", () => {
+  const changed = trackMobilePath();
+  const wifi = { isConnected: true, type: "WIFI" };
+  expect(changed({ isConnected: false })).toBe(false);
+  expect(changed(wifi)).toBe(false);
+  expect(changed(wifi)).toBe(false);
+  expect(changed({ isConnected: true, type: "CELLULAR" })).toBe(true);
+  expect(changed({ isConnected: false })).toBe(false);
+  expect(changed({ isConnected: true, type: "CELLULAR" })).toBe(true);
+  expect(changed({ isConnected: true, type: "CELLULAR" })).toBe(false);
 });
