@@ -819,6 +819,12 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 selection={composerMenu.selection}
                 onChangeText={props.onChangeDraftMessage}
                 onSelectionChange={composerMenu.onSelectionChange}
+                maxFilePasteBytes={
+                  props.serverConfig?.environment.capabilities.attachmentUploads
+                    ? props.serverConfig.environment.capabilities.fileAttachments?.maxUploadBytes
+                    : undefined
+                }
+                onPasteFiles={(documents) => void props.onPickDraftMedia({ documents })}
                 onPasteImages={(uris) => void props.onPickDraftMedia({ uris })}
                 onPasteText={(paste) => {
                   const insertPaste = () => {

@@ -1,5 +1,6 @@
 import ExpoModulesCore
 import UIKit
+import UniformTypeIdentifiers
 
 private struct ComposerTokenPayload: Decodable {
   let type: String
@@ -89,6 +90,7 @@ private final class ComposerTextView: UITextView {
     "undo:",
   ])
 
+  var onPasteFiles: (([NSItemProvider]) -> Void)?
   var onPasteImages: (([String]) -> Void)?
   var onPasteContext: (([String: String]) -> Void)?
   var onPasteText: ((String, NSRange) -> Void)?
@@ -172,10 +174,8 @@ private final class ComposerTextView: UITextView {
     }
     if action == #selector(paste(_:)) {
       let pasteboard = UIPasteboard.general
-      if pasteboard.hasImages ||
-        pasteboard.itemProviders.contains(where: {
-          $0.canLoadObject(ofClass: UIImage.self)
-        }) {
+      // Query availability only. Do not load a provider until Paste is chosen.
+      if pasteboard.hasImages || pasteboard.contains(pasteboardTypes: ComposerDocumentPaste.pasteTypes) {
         return true
       }
     }
@@ -192,7 +192,13 @@ private final class ComposerTextView: UITextView {
       onPasteContext?(context)
       return
     }
-    let imageProviders = pasteboard.itemProviders.filter {
+    let providers = pasteboard.itemProviders
+    if providers.contains(where: { ComposerDocumentPaste.documentType($0) != nil }) ||
+       (providers.isEmpty && pasteboard.contains(pasteboardTypes: [UTType.fileURL.identifier])) {
+      onPasteFiles?(providers)
+      return
+    }
+    let imageProviders = providers.filter {
       $0.canLoadObject(ofClass: UIImage.self)
     }
     if !imageProviders.isEmpty {
@@ -207,6 +213,12 @@ private final class ComposerTextView: UITextView {
         onPasteImages?(urls)
         return
       }
+    }
+    // A clipboard containing just a serialized file URL grants no read access.
+    if let value = pasteboard.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+       value.lowercased().hasPrefix("file://") {
+      onPasteFiles?([])
+      return
     }
     if !bypassTextPasteInterception,
        let text = pasteboard.string, shouldInterceptTextPaste(text) {
@@ -443,6 +455,8 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
   let onComposerBlur = EventDispatcher()
   let onComposerSubmit = EventDispatcher()
   let onComposerPasteImages = EventDispatcher()
+  let onComposerPasteFiles = EventDispatcher()
+  var maxFilePasteBytes = 0
   let onComposerContextPress = EventDispatcher()
   let onComposerPasteContext = EventDispatcher()
   let onComposerPasteText = EventDispatcher()
@@ -461,6 +475,19 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
     textView.alwaysBounceVertical = false
     textView.showsVerticalScrollIndicator = true
     textView.adjustsFontForContentSizeCategory = true
+    textView.onPasteFiles = { [weak self] providers in
+      guard let self else { return }
+      let limit = self.maxFilePasteBytes
+      let caret = self.sourceSelection().end
+      let text = self.textView.serializedText()
+      Task { @MainActor [weak self] in
+        var payload = await ComposerDocumentPaste.read(providers, limit: limit)
+        guard let self, self.window != nil else { return }
+        payload["text"] = text
+        payload["caret"] = caret
+        self.onComposerPasteFiles(payload)
+      }
+    }
     textView.onPasteImages = { [weak self] urls in
       self?.onComposerPasteImages(["uris": urls])
     }

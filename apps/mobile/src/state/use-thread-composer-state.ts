@@ -525,7 +525,7 @@ export function useThreadComposerState() {
           ? capabilities.fileAttachments?.maxUploadBytes
           : undefined,
       );
-      if (error) Alert.alert("Could not attach photo or video", error);
+      if (error) Alert.alert("Could not attach all items", error);
     },
     [selectedEnvironmentRuntime?.serverConfig, selectedThreadShell],
   );

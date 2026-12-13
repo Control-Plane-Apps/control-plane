@@ -75,6 +75,7 @@ vi.mock("expo-file-system", () => {
     File,
     FileMode: { ReadOnly: "r", WriteOnly: "w" },
     Paths: {
+      cache: "file:///cache",
       get document() {
         return { uri: mocks.documentUri };
       },
@@ -117,6 +118,35 @@ describe("composer file attachments", () => {
     mocks.size.mockReset();
     mocks.readBase64.mockReset();
     mocks.size.mockImplementation((uri: string) => (uri.startsWith("content:") ? null : 42));
+  });
+
+  it("keeps readable documents in order, rejects paths and cleans skipped or oversized staged files", async () => {
+    const files = ["a", "b", "c", "d"].map((id) => ({
+      token: id.repeat(8) + "-1234-4321-8111-000000000000",
+      name: id + ".pdf",
+      mimeType: "application/pdf",
+    }));
+    mocks.size.mockImplementation((uri: string) => (uri.includes("aaaaaaaa-") ? 1025 : 42));
+    const result = await pickComposerMedia({
+      source: {
+        documents: {
+          files: [{ token: "../../outside", name: "bad", mimeType: "text/plain" }, ...files],
+          errors: ["Download first"],
+          text: "",
+          caret: 0,
+        },
+      },
+      existingCount: 6,
+      maxFileBytes: 1024,
+    });
+    expect(result.attachments.map((file) => file.name)).toEqual(["b.pdf", "c.pdf"]);
+    expect(result.error).toContain("Download first");
+    expect(result.error).toContain("a.pdf");
+    expect(result.error).toContain("up to");
+    expect(mocks.delete.mock.calls.map((call) => call[0])).toEqual(
+      files.map((file) => "file:///cache/t3-composer-documents/" + file.token),
+    );
+    expect(mocks.copy).toHaveBeenCalledTimes(2);
   });
 
   describe("photo library image conversion", () => {
@@ -220,7 +250,7 @@ describe("composer file attachments", () => {
         attachments: [],
         error: null,
       });
-      const result = await pickComposerMedia({ source, existingCount: 0, maxVideoBytes: 100 });
+      const result = await pickComposerMedia({ source, existingCount: 0, maxFileBytes: 100 });
       expect(mocks.camera).toHaveBeenCalledWith(
         expect.objectContaining({ mediaTypes: ["images"], base64: false }),
       );
@@ -426,7 +456,7 @@ describe("composer file attachments", () => {
         uri.endsWith("clip.mov") ? video.fileSize : 3,
       );
 
-      const result = await pickComposerMedia({ existingCount: 0, maxVideoBytes: 50 * 1024 * 1024 });
+      const result = await pickComposerMedia({ existingCount: 0, maxFileBytes: 50 * 1024 * 1024 });
 
       expect(mocks.pickMedia).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -486,7 +516,7 @@ describe("composer file attachments", () => {
         assets: [{ ...video, fileName: null, mimeType: undefined, fileSize: undefined }],
       });
 
-      const result = await pickComposerMedia({ existingCount: 0, maxVideoBytes: 1024 });
+      const result = await pickComposerMedia({ existingCount: 0, maxFileBytes: 1024 });
 
       expect(result.error).toBeNull();
       expect(result.attachments).toEqual([
@@ -537,7 +567,7 @@ describe("composer file attachments", () => {
         });
         mocks.size.mockImplementation((uri: string) => (uri.endsWith("clip.mov") ? stored : 3));
 
-        const result = await pickComposerMedia({ existingCount: 0, maxVideoBytes: limit });
+        const result = await pickComposerMedia({ existingCount: 0, maxFileBytes: limit });
 
         expect(result).toEqual({
           attachments: [expect.objectContaining({ type: "image" })],
@@ -554,7 +584,7 @@ describe("composer file attachments", () => {
     it("applies the remaining attachment slots to photos and videos together", async () => {
       mocks.pickMedia.mockResolvedValue({ canceled: false, assets: [image, video] });
 
-      const result = await pickComposerMedia({ existingCount: 7, maxVideoBytes: 50 * 1024 * 1024 });
+      const result = await pickComposerMedia({ existingCount: 7, maxFileBytes: 50 * 1024 * 1024 });
 
       expect(result.attachments).toEqual([expect.objectContaining({ type: "image" })]);
       expect(result.error).toBe("You can attach up to 8 attachments per message.");
@@ -565,7 +595,7 @@ describe("composer file attachments", () => {
     it("reports a native video retrieval error and ends the foreground handoff", async () => {
       mocks.pickMedia.mockRejectedValue(new Error("Could not download video from iCloud."));
 
-      await expect(pickComposerMedia({ existingCount: 0, maxVideoBytes: 1024 })).resolves.toEqual({
+      await expect(pickComposerMedia({ existingCount: 0, maxFileBytes: 1024 })).resolves.toEqual({
         attachments: [],
         error: "Could not download video from iCloud.",
       });

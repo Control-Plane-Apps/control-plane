@@ -13,9 +13,14 @@ import {
 export async function attachComposerMedia(
   draftKey: string,
   source: ComposerMediaSource,
-  maxVideoBytes?: number,
+  maxFileBytes?: number,
 ): Promise<string | null> {
-  const insertion = captureComposerDraftInsertion(draftKey);
+  // The provider can spend seconds downloading a file. Preserve editing
+  // during that interval and never replace text selected after Paste.
+  const documents = typeof source === "object" && "documents" in source ? source.documents : null;
+  const insertion = documents
+    ? { text: documents.text, start: documents.caret, end: documents.caret }
+    : captureComposerDraftInsertion(draftKey);
   // Keep this draft's generation alive even if the picker outlives its screen.
   // A clear consumes the selection, including when the next text is identical.
   const generation = composerEditorGeneration(draftKey);
@@ -25,7 +30,7 @@ export async function attachComposerMedia(
     const result = await pickComposerMedia({
       source,
       existingCount: countComposerDraftAttachmentsAfterSelection(draftKey, insertion),
-      maxVideoBytes,
+      maxFileBytes,
     });
     if (appAtomRegistry.get(generation) !== started) {
       scheduleUnusedComposerAttachmentCleanup(result.attachments);

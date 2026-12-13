@@ -1052,7 +1052,7 @@ export function NewTaskDraftScreen(props: {
         ? capabilities.fileAttachments?.maxUploadBytes
         : undefined,
     );
-    if (error) Alert.alert("Could not attach photo or video", error);
+    if (error) Alert.alert("Could not attach all items", error);
   }
 
   async function handlePickFiles(): Promise<void> {
@@ -1451,6 +1451,13 @@ export function NewTaskDraftScreen(props: {
         onSelectionChange={composerMenu.onSelectionChange}
         onFocus={() => setIsComposerFocused(true)}
         onBlur={() => setIsComposerFocused(false)}
+        maxFilePasteBytes={
+          selectedEnvironmentServerConfig?.environment.capabilities.attachmentUploads
+            ? selectedEnvironmentServerConfig.environment.capabilities.fileAttachments
+                ?.maxUploadBytes
+            : undefined
+        }
+        onPasteFiles={(documents) => void handlePickMedia({ documents })}
         onPasteImages={(uris) => void handlePickMedia({ uris })}
         onPasteText={(paste) => void handleNativePasteText(paste)}
         placeholder="Ask anything"

@@ -2804,6 +2804,53 @@ it("previews image-only paste and keeps a pending camera photo on its originatin
   expect(getComposerDraftSnapshot(other)).toMatchObject({ text: "other draft", attachments: [] });
 });
 
+it("inserts a delayed document chip alongside later typing, retains the photo and removes only the PDF", async () => {
+  await waitForComposerDraftsLoaded();
+  const key = "env:pdf";
+  const photo = {
+    id: "photo",
+    type: "image" as const,
+    name: "photo.png",
+    mimeType: "image/png",
+    sizeBytes: 3,
+    previewUri: "data:image/png;base64,YWJj",
+    dataUrl: "data:image/png;base64,YWJj",
+  };
+  const file = {
+    id: "pdf",
+    type: "file" as const,
+    name: "Inspection.pdf",
+    mimeType: "application/pdf",
+    sizeBytes: 24,
+    fileUri: "file:///documents/t3-composer-attachments/abc-Inspection.pdf",
+  };
+  appendComposerDraftAttachments(key, [photo]);
+  setComposerDraftText(key, "Inspect this later");
+  vi.mocked(pickComposerMedia).mockResolvedValueOnce({ attachments: [file], error: null });
+  await attachComposerMedia(
+    key,
+    {
+      documents: {
+        text: "Inspect",
+        caret: 7,
+        errors: [],
+        files: [{ token: "token", name: file.name, mimeType: file.mimeType }],
+      },
+    },
+    1024,
+  );
+  const draft = getComposerDraftSnapshot(key);
+  expect(draft.text).toContain("Inspect this later");
+  expect(draft.text).not.toContain("file://");
+  expect(draft.context?.records).toContainEqual(expect.objectContaining({ attachmentId: "pdf" }));
+  expect(draft.attachments.map((item) => item.id)).toEqual(["photo", "pdf"]);
+  await flushComposerDrafts();
+  expect(composerDraftFileMocks.getDocument()).toContain(file.name);
+  removeComposerDraftAttachment(key, file.id);
+  expect(getComposerDraftSnapshot(key).attachments).toEqual([photo]);
+  expect(getComposerDraftSnapshot(key).text.trim()).toBe("Inspect this later");
+});
+
 it("discards late media after Send even when the next draft repeats the selected text", async () => {
   await waitForComposerDraftsLoaded();
   const key = "env:late-media";
