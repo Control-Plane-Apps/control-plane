@@ -2803,3 +2803,32 @@ it("previews image-only paste and keeps a pending camera photo on its originatin
   expect(getComposerDraftSnapshot(key).attachments).toEqual([paste]);
   expect(getComposerDraftSnapshot(other)).toMatchObject({ text: "other draft", attachments: [] });
 });
+
+it("discards late media after Send even when the next draft repeats the selected text", async () => {
+  await waitForComposerDraftsLoaded();
+  const key = "env:late-media";
+  const text = "Please check this";
+  setComposerDraftText(key, text);
+  rememberComposerDraftSelection(key, text, { start: 0, end: text.length });
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof pickComposerMedia>>>();
+  vi.mocked(pickComposerMedia).mockReturnValueOnce(pending.promise);
+  const paste = attachComposerMedia(key, { uris: ["file:///tmp/photo.png"] });
+  clearComposerDraftContent(key, { deferAttachmentCleanup: true });
+  setComposerDraftText(key, text);
+  pending.resolve({
+    attachments: [
+      {
+        id: "late",
+        type: "image",
+        name: "late.png",
+        mimeType: "image/png",
+        sizeBytes: 3,
+        dataUrl: "data:image/png;base64,YWJj",
+        previewUri: "data:image/png;base64,YWJj",
+      },
+    ],
+    error: null,
+  });
+  await paste;
+  expect(getComposerDraftSnapshot(key)).toMatchObject({ text, attachments: [] });
+});
