@@ -109,6 +109,82 @@ const create = (taskId: string, extra: Record<string, unknown> = {}) =>
   } as never);
 
 it.layer(NodeServices.layer)("tasks", (it) => {
+  it.effect("guards newer local tasks, deletions and edits racing a full mirror replay", () =>
+    Effect.gen(function* () {
+      const model = yield* run(baseModel, create("done"));
+      const seed = model.tasks![0]!;
+      const row = (id: string, updatedAt = NOW): Task => ({
+        ...seed,
+        id: TaskId.make(id),
+        updatedAt,
+      });
+      const done = { ...row("done", LATER), status: "completed" as const, completedAt: LATER };
+      const tasks = [done, row("moved", LATER), row("racing", LATER), row("membership")];
+      const next = yield* run(
+        { ...model, tasks },
+        cmd({
+          type: "task.sync.apply",
+          tasks: [
+            row("done"),
+            row("deleted"),
+            { ...row("racing", LATER), title: "stale" },
+            row("restored", LATER),
+            { ...row("membership"), home: { kind: "backlog", horizon: null } },
+          ],
+          removedTaskIds: [TaskId.make("moved")],
+          removedTaskVersions: { moved: NOW },
+          localVersions: {
+            done: { updated: LATER, deleted: null },
+            moved: { updated: LATER, deleted: null },
+            deleted: { updated: null, deleted: LATER },
+            restored: { updated: null, deleted: NOW },
+            racing: { updated: NOW, deleted: null },
+            membership: { updated: NOW, deleted: null },
+          },
+          intents: [],
+          removedIntents: [],
+        } as never),
+      );
+      expect(next.tasks?.find((t) => t.id === "done")).toEqual(done);
+      expect(next.tasks?.find((t) => t.id === "moved")).toEqual(tasks[1]);
+      expect(next.tasks?.some((t) => t.id === "deleted")).toBe(false);
+      expect(next.tasks?.some((t) => t.id === "restored")).toBe(true);
+      expect(next.tasks?.find((t) => t.id === "membership")?.home.kind).toBe("backlog");
+      expect(next.snapshotSequence - model.snapshotSequence).toBe(2);
+    }),
+  );
+
+  it.effect("does not reattach a template to a closed occurrence or create a successor", () =>
+    Effect.gen(function* () {
+      const model = yield* run(baseModel, create("old"));
+      const open = {
+        ...model.tasks![0]!,
+        seriesId: "series",
+        recurrence: { frequency: "daily" as const, interval: 1 },
+      };
+      const successor = { ...open, id: TaskId.make("next") };
+      const remote = {
+        ...open,
+        status: "completed" as const,
+        completedAt: LATER,
+        updatedAt: LATER,
+      };
+      const replay = cmd({
+        type: "task.sync.apply",
+        tasks: [remote],
+        removedTaskIds: [],
+        intents: [],
+        removedIntents: [],
+      } as never);
+      const next = yield* run({ ...model, tasks: [open, successor] }, replay);
+      expect(next.tasks).toHaveLength(2);
+      expect(next.tasks?.[0]?.recurrence).toBeUndefined();
+      expect(next.tasks?.[1]).toEqual(successor);
+      const again = yield* run(next, replay).pipe(Effect.flip);
+      expect(again.message).toContain("Nothing changed");
+    }),
+  );
+
   it.effect("creates a task and fills a thread link's Project", () =>
     Effect.gen(function* () {
       const model = yield* run(baseModel, create("t1", { links: { threadId: AGENT_ID } }));

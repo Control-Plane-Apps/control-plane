@@ -41,6 +41,7 @@ import {
 } from "@t3tools/contracts";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import type * as PlatformError from "effect/PlatformError";
 
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
@@ -837,9 +838,18 @@ export function withTask(
 
 /** Fields only Control Plane knows; a pulled record never carries them. */
 function withLocalFields(remote: Task, stored: Task | undefined): Task {
-  if (stored === undefined) return remote;
+  // Completing a series member hands its rule to the next occurrence.
+  // A template in the mirror must not reactivate it on the closed row.
+  // Leave previously imported closed history alone.
+  const { recurrence, ...fields } = remote;
+  const closed =
+    remote.status === "completed" &&
+    remote.seriesId !== undefined &&
+    (stored?.status !== "completed" || stored.recurrence === undefined);
+  const record = closed && recurrence !== undefined ? fields : remote;
+  if (stored === undefined) return record;
   return {
-    ...remote,
+    ...record,
     ...(stored.links !== undefined ? { links: stored.links } : {}),
     ...(stored.proposal !== undefined ? { proposal: stored.proposal } : {}),
     ...(stored.handoff !== undefined ? { handoff: stored.handoff } : {}),
@@ -847,10 +857,6 @@ function withLocalFields(remote: Task, stored: Task | undefined): Task {
       ? { completionPromptDismissedAt: stored.completionPromptDismissedAt }
       : {}),
   };
-}
-
-function sameRecord(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
 }
 
 /**
@@ -862,14 +868,26 @@ export const decideTaskSyncApply = Effect.fn("decideTaskSyncApply")(function* (
   command: TaskSyncApplyCommand,
 ): Decided {
   const events: PlannedOrchestrationEvent[] = [];
+  // Recheck at dispatch, after any local edits queued during the pull.
+  // Equal task versions can still carry membership or repeat-rule changes.
+  const canApply = (id: string, stored: Task | undefined, incoming: string | undefined) => {
+    const head = command.localVersions?.[id];
+    if (command.localVersions && (head?.updated ?? null) !== (stored?.updatedAt ?? null))
+      return false;
+    if (incoming === undefined) return command.localVersions === undefined;
+    if (head?.deleted) return Date.parse(incoming) > Date.parse(head.deleted);
+    return stored === undefined || Date.parse(incoming) >= Date.parse(stored.updatedAt);
+  };
   for (const remote of command.tasks) {
     const stored = findTask(readModel, remote.id);
+    if (!canApply(remote.id, stored, remote.updatedAt)) continue;
     const next = withLocalFields(remote, stored);
-    if (stored !== undefined && sameRecord(stored, next)) continue;
+    if (stored !== undefined && Equal.equals(stored, next)) continue;
     events.push(yield* taskEvent(command, next.id, next));
   }
   for (const taskId of command.removedTaskIds) {
-    if (findTask(readModel, taskId) === undefined) continue;
+    const stored = findTask(readModel, taskId);
+    if (!stored || !canApply(taskId, stored, command.removedTaskVersions?.[taskId])) continue;
     events.push(yield* taskEvent(command, taskId, null));
   }
   for (const intent of command.intents) {

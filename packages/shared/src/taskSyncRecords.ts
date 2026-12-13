@@ -206,7 +206,7 @@ export function controlPlaneTasksFromLucive(state: LucivePlanningState, today: s
     const notes = t.notes?.trim();
     return {
       id: t.id as Task["id"],
-      title: t.title.trim().length > 0 ? t.title : "Untitled task",
+      title: t.title.trim() || "Untitled task",
       ...(notes !== undefined && notes.length > 0 ? { notes } : {}),
       status,
       home,

@@ -160,7 +160,7 @@ class FakeCloud implements TaskSyncCloudClient {
 }
 
 function setup(
-  cloud: FakeCloud,
+  cloud: FakeCloud | null,
   localTasks: Task[] = [],
   localIntents: TaskIntent[] = [],
   weekStarts: number[] = [],
@@ -656,6 +656,38 @@ describe("TaskSyncEngine", () => {
     await engine.onLocalTask("t1", moved);
     await engine.sync();
     expect(cloud.tasks.get("t1")).toMatchObject({ scheduledDate: null, reminderTime: null });
+  });
+
+  it("retains edits and tombstones for a merged account when a build lacks transport", async () => {
+    const { engine, state } = setup(null);
+    state().account = { email: "n@example.com" };
+    state().initialMergeDone = true;
+    const cloud = new FakeCloud();
+    cloud.seedTask({ id: "gone" });
+    state().mirror.tasks.gone = cloud.tasks.get("gone")!;
+    await engine.onLocalTask("gone", null);
+    await engine.onLocalTask("done", localTask("done", { status: "completed" }));
+    expect(state().outbox.tasks.gone?.deletedAt).toBeTruthy();
+    expect(state().outbox.tasks.done?.status).toBe("completed");
+    expect((await engine.status()).state).toBe("unavailable");
+    expect(await setup(null).engine.onLocalTask("private", localTask("private"))).toBe(false);
+  });
+
+  it("keeps a newer deletion of the same task through an in-flight push echo", async () => {
+    const cloud = new FakeCloud();
+    cloud.seedTask({ id: "t1" });
+    const { engine, local, state, applied } = setup(cloud);
+    await engine.verify("n@example.com", "123456");
+    await engine.onLocalTask("t1", local.tasks[0]!);
+    cloud.duringPush = async () => {
+      cloud.duringPush = null;
+      await engine.onLocalTask("t1", null);
+    };
+    await engine.sync();
+    expect(local.tasks).toEqual([]);
+    expect(applied.at(-1)?.removedTaskVersions.t1).toBe(state().outbox.tasks.t1?.updatedAt);
+    await engine.sync();
+    expect(cloud.tasks.get("t1")?.deletedAt).toBeTruthy();
   });
 
   it("keeps a record queued during a push for the next one", async () => {

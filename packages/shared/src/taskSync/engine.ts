@@ -82,6 +82,8 @@ export function emptyTaskSyncState(): TaskSyncPersistedState {
 export interface TaskSyncApply {
   readonly tasks: ReadonlyArray<Task>;
   readonly removedTaskIds: ReadonlyArray<string>;
+  /** Cloud record versions, including tombstones, for the event-store writer. */
+  readonly removedTaskVersions: Readonly<Record<string, string>>;
   readonly intents: ReadonlyArray<TaskIntent>;
   readonly removedIntents: ReadonlyArray<{ horizon: TaskHorizon; startsOn: string }>;
 }
@@ -486,7 +488,17 @@ export class TaskSyncEngine {
     const pulledPeriodIds = new Set<string>();
     for (let page = 0; page < PULL_PAGE_GUARD; page += 1) {
       const result = await this.requireClient().changes(token, state.cursor);
-      for (const task of result.tasks) state.mirror.tasks[task.id] = task;
+      for (const task of result.tasks) {
+        // A local edit can arrive while either network request is outstanding.
+        // Do not replace that edit with the echo of a previous push.
+        const queued = state.outbox.tasks[task.id];
+        if (
+          typeof queued?.updatedAt === "string" &&
+          Date.parse(queued.updatedAt) > Date.parse(task.updatedAt)
+        )
+          continue;
+        state.mirror.tasks[task.id] = task;
+      }
       for (const period of result.periods) {
         state.mirror.periods[period.id] = period;
         pulledPeriodIds.add(period.id);
@@ -570,7 +582,11 @@ export class TaskSyncEngine {
     const today = this.localDate();
     const tasks = controlPlaneTasksFromLucive(mirror, today);
     const live = new Set(tasks.map((task) => task.id as string));
-    const removedTaskIds = mirror.tasks.filter((task) => !live.has(task.id)).map((task) => task.id);
+    const removed = mirror.tasks.filter((task) => !live.has(task.id));
+    const removedTaskIds = removed.map((task) => task.id);
+    const removedTaskVersions = Object.fromEntries(
+      removed.map((task) => [task.id, task.updatedAt]),
+    );
     const intents = controlPlaneIntentsFromLucive(mirror);
     const removedIntents = mirror.periods
       .filter(
@@ -579,7 +595,7 @@ export class TaskSyncEngine {
           (period.deletedAt !== null || (period.focus ?? "").trim().length === 0),
       )
       .map((period) => ({ horizon: period.horizon as TaskHorizon, startsOn: period.startsOn }));
-    await this.deps.apply({ tasks, removedTaskIds, intents, removedIntents });
+    await this.deps.apply({ tasks, removedTaskIds, removedTaskVersions, intents, removedIntents });
   }
 
   private localDate(): string {
@@ -664,7 +680,8 @@ export class TaskSyncEngine {
 
   /** Is the engine signed in and past its first merge, so edits should queue? */
   private async queuing(): Promise<boolean> {
-    if (this.deps.client === null) return false;
+    // A missing build key disables transport. An already merged account
+    // still needs its edits recorded at edit time, including deletions.
     const state = await this.load();
     return state.account !== undefined && state.initialMergeDone === true;
   }
