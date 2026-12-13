@@ -56,6 +56,7 @@ import {
   composerDraftsAtom,
   composerContextImportsAtom,
   ensureComposerDraftsLoaded,
+  flushComposerDrafts,
   getComposerDraftSnapshot,
   mergeComposerDraftContent,
   removeComposerDraftAttachment,
@@ -461,6 +462,11 @@ export function useThreadComposerState() {
     clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
     enqueuePromise.then(
       () => {
+        // Once the outbox owns the message, land the current draft without
+        // waiting for the typing debounce. Never clear newer edits here.
+        void flushComposerDrafts().catch((error) => {
+          console.warn("[composer-drafts] failed to persist after enqueue", error);
+        });
         if (reply && readReplyContext(threadKey) === reply) clearReplyContext(threadKey);
         // The queued message owns the files now; the sweep sees that and
         // spares them. Deferred to here so a failed write cannot roll the

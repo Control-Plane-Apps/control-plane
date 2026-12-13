@@ -1,8 +1,8 @@
 import { ComposerContextId } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/unstable/reactivity";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Alert } from "react-native";
+import { useEffect, useLayoutEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { Alert, Platform } from "react-native";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
@@ -10,6 +10,7 @@ import { ComposerEditor as NativeComposerEditor } from "../native/T3ComposerEdit
 import type { ComposerEditorProps as NativeComposerEditorProps } from "../native/T3ComposerEditor";
 import {
   appendComposerDraftAttachments,
+  composerEditorGeneration,
   createComposerDraftContextHistory,
   getComposerDraftAfterSelection,
   getComposerDraftSnapshot,
@@ -21,6 +22,7 @@ import {
   useComposerDraft,
 } from "../state/use-composer-drafts";
 import { importComposerContextClipboard } from "../lib/composerContextClipboard";
+import { appAtomRegistry } from "../state/atom-registry";
 import { mobilePreferencesAtom } from "../state/preferences";
 import { ComposerContextSheet } from "./ComposerContextSheet";
 import { AppText as Text } from "./AppText";
@@ -46,7 +48,16 @@ export type ComposerEditorProps = NativeComposerEditorProps & {
   readonly onInertChipPress?: () => void;
 };
 
-export function ComposerEditor({
+export function ComposerEditor(props: ComposerEditorProps) {
+  const owner = Platform.OS === "ios" ? props.draftKey : null;
+  const generation = useAtomValue(composerEditorGeneration(owner ?? ""));
+  return (
+    <EditorSession key={JSON.stringify([owner, generation])} {...props} generation={generation} />
+  );
+}
+
+function EditorSession({
+  generation,
   draftKey,
   environmentId,
   onOpenMention,
@@ -54,7 +65,24 @@ export function ComposerEditor({
   chipsInert,
   onInertChipPress,
   ...props
-}: ComposerEditorProps) {
+}: ComposerEditorProps & { readonly generation: number }) {
+  // Remounting resets the native document, revision counter and undo history.
+  // Also reject events already queued before React commits the new view.
+  const mounted = useRef(true);
+  const focused = useRef(false);
+  const notifyBlur = useEffectEvent(() => props.onBlur?.());
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (focused.current) notifyBlur();
+    };
+  }, []);
+  const isCurrentEditor = () =>
+    mounted.current &&
+    (Platform.OS !== "ios" ||
+      !draftKey ||
+      appAtomRegistry.get(composerEditorGeneration(draftKey)) === generation);
   const draft = useComposerDraft(draftKey ?? null);
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
   const preferredEnterBehavior = AsyncResult.isSuccess(preferencesResult)
@@ -63,6 +91,7 @@ export function ComposerEditor({
   const contextHistory = useMemo(() => createComposerDraftContextHistory(), [draftKey]);
   useEffect(() => () => contextHistory.dispose(), [contextHistory]);
   const changeText = (text: string) => {
+    if (!isCurrentEditor()) return;
     const restored = contextHistory.restore(
       text,
       draftKey ? getComposerDraftSnapshot(draftKey) : draft,
@@ -166,14 +195,48 @@ export function ComposerEditor({
     <>
       <NativeComposerEditor
         {...props}
+        // A queued reply can still own its quote while the outbox saves.
+        // Its replacement editor must not reopen the keyboard on mount.
+        autoFocus={generation === 0 && props.autoFocus}
         enterBehavior={props.enterBehavior ?? preferredEnterBehavior}
         onChangeText={changeText}
         readOnly={props.readOnly || importing}
-        onSubmit={importing ? undefined : props.onSubmit}
+        onFocus={() => {
+          if (!isCurrentEditor()) return;
+          focused.current = true;
+          props.onFocus?.();
+        }}
+        onBlur={() => {
+          if (!mounted.current) return;
+          focused.current = false;
+          props.onBlur?.();
+        }}
+        onSubmit={
+          importing || !props.onSubmit
+            ? undefined
+            : () => {
+                if (isCurrentEditor()) props.onSubmit?.();
+              }
+        }
         clipboardFragment={clipboardFragment ?? undefined}
-        onPasteContext={(clipboard) => void pasteContext(clipboard)}
+        onPasteImages={
+          props.onPasteImages &&
+          ((uris) => {
+            if (isCurrentEditor()) props.onPasteImages?.(uris);
+          })
+        }
+        onPasteText={
+          props.onPasteText &&
+          ((paste) => {
+            if (isCurrentEditor()) props.onPasteText?.(paste);
+          })
+        }
+        onPasteContext={(clipboard) => {
+          if (isCurrentEditor()) void pasteContext(clipboard);
+        }}
         context={draft.context}
         onContextPress={(selection) => {
+          if (!isCurrentEditor()) return;
           if (chipsInert) {
             onInertChipPress?.();
             return;
@@ -191,6 +254,7 @@ export function ComposerEditor({
           setSelected(selection);
         }}
         onSelectionChange={(selection) => {
+          if (!isCurrentEditor()) return;
           if (draftKey)
             rememberComposerDraftSelection(
               draftKey,

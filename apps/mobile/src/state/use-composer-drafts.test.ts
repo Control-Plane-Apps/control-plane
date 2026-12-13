@@ -174,6 +174,7 @@ import {
   flushComposerDrafts,
   getComposerDraftSnapshot,
   mergeComposerDraftContentState,
+  mergeComposerDraftContent,
   moveSharedImages,
   migrateLegacyNewTaskDraft,
   releaseUnusedComposerAttachmentFiles,
@@ -2712,4 +2713,49 @@ describe("mobile composer drafts", () => {
     });
     expect(composerAttachmentCleanupMocks.remove).not.toHaveBeenCalled();
   });
+});
+
+it("does not hydrate a sent draft back over its clear", async () => {
+  const key = "environment-1:thread-1";
+  composerDraftFileMocks.setDocument({
+    schemaVersion: 1,
+    drafts: { [key]: { ...DRAFT, text: "Keep goinf" }, "environment-1:other": DRAFT },
+  });
+  composerDraftFileMocks.blockRead();
+  ensureComposerDraftsLoaded();
+  setComposerDraftText(key, "Keep goinf");
+  clearComposerDraftContent(key, { deferAttachmentCleanup: true });
+  composerDraftFileMocks.releaseRead();
+  await flushComposerDrafts();
+  expect(getComposerDraftSnapshot(key).text).toBe("");
+  expect(getComposerDraftSnapshot("environment-1:other").text).toBe("hello");
+  expect(JSON.parse(composerDraftFileMocks.getDocument()).drafts[key]).toBeUndefined();
+});
+
+it("restores a failed send alongside subsequent typing and attachments", async () => {
+  const key = "env:retry";
+  const photo = (id: string) => ({
+    id,
+    type: "image" as const,
+    name: id + ".png",
+    mimeType: "image/png",
+    sizeBytes: 3,
+    fileUri: "file:///documents/" + id + ".png",
+    previewUri: "file:///documents/" + id + ".png",
+  });
+  await waitForComposerDraftsLoaded();
+  setComposerDraftText(key, "First prompt");
+  appendComposerDraftAttachments(key, [photo("first")]);
+  const sent = getComposerDraftSnapshot(key);
+  clearComposerDraftContent(key, { deferAttachmentCleanup: true });
+  expect(getComposerDraftSnapshot(key).attachments).toHaveLength(0);
+  setComposerDraftText(key, "Second prompt");
+  appendComposerDraftAttachments(key, [photo("second")]);
+  await mergeComposerDraftContent(key, { text: sent.text, attachments: [] });
+  appendComposerDraftAttachments(key, sent.attachments, { allowOverflow: true });
+  await flushComposerDrafts();
+  const restored = getComposerDraftSnapshot(key);
+  expect(restored.text).toContain("First prompt");
+  expect(restored.text).toContain("Second prompt");
+  expect(restored.attachments.map((file) => file.id).sort()).toEqual(["first", "second"]);
 });
