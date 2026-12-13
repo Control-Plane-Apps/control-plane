@@ -2,7 +2,12 @@ import { describe, expect, it } from "@effect/vitest";
 
 import { UsageAggregator } from "./usageAggregation.ts";
 import type { RateTable } from "./usagePricing.ts";
-import type { UsageRecord } from "./usageTranscripts.ts";
+import {
+  initialCodexScanState,
+  parseCodexLine,
+  totalTokens,
+  type UsageRecord,
+} from "./usageTranscripts.ts";
 
 const rates: RateTable = new Map([
   [
@@ -201,4 +206,36 @@ describe("UsageAggregator", () => {
 
     expect(result.buckets).toHaveLength(3);
   });
+});
+
+it("counts a repeated Astra event once and preserves activity without a rate", () => {
+  const state = initialCodexScanState();
+  const model = "gpt-6.3-astra";
+  parseCodexLine(JSON.stringify({ type: "turn_context", payload: { model } }), state);
+  const event = JSON.stringify({
+    type: "event_msg",
+    timestamp: "2026-08-07T04:05:13.944Z",
+    payload: {
+      type: "token_count",
+      info: {
+        last_token_usage: {
+          input_tokens: 450,
+          cached_input_tokens: 300,
+          output_tokens: 50,
+          reasoning_output_tokens: 20,
+        },
+      },
+    },
+  });
+  const records = [event, event].flatMap((line) => parseCodexLine(line, state) ?? []);
+  const { buckets } = aggregate(records);
+  expect(buckets).toHaveLength(1);
+  expect(buckets[0]).toMatchObject({
+    provider: "codex",
+    model,
+    records: 1,
+    unpricedRecords: 1,
+    costSource: "unpriced",
+  });
+  expect(totalTokens(buckets[0]!.totals)).toBe(500);
 });

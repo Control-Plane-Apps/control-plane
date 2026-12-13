@@ -109,7 +109,7 @@ const modelTotals = Object.freeze([
     costShare: 1 / 16,
   },
   {
-    model: "unpriced-model",
+    model: "gpt-6.3-astra",
     provider: "codex" as const,
     costUsd: 0,
     totalTokens: 500,
@@ -207,9 +207,12 @@ describe("UsagePage model breakdown", () => {
 
     const markup = renderToStaticMarkup(<UsagePage />);
     const body = markup.match(/<tbody>(.*?)<\/tbody>/)?.[1] ?? "";
-    const unpricedRow = body.split("<tr").find((row) => row.includes("unpriced-model")) ?? "";
+    const unpricedRow = body.split("<tr").find((row) => row.includes("gpt-6.3-astra")) ?? "";
 
     expect(unpricedRow).toContain("Unpriced");
+    expect(unpricedRow).toContain("Codex");
+    expect(unpricedRow).toContain("500");
+    expect(body.match(/gpt-6\.3-astra/g)).toHaveLength(1);
     expect(unpricedRow).not.toContain("$0.00");
   });
 
@@ -225,7 +228,33 @@ describe("UsagePage model breakdown", () => {
       "expensive-model",
       "token-heavy-model",
       "token-heavy-cheaper-model",
-      "unpriced-model",
+      "gpt-6.3-astra",
     ]);
   });
 });
+
+it.each(["cost", "tokens"] as const)(
+  "shows both measures for a saved %s selection with no rates",
+  (metric) => {
+    testState.metric = metric;
+    testState.breakdown = "model";
+    const current = testState.useUsage();
+    testState.useUsage.mockReturnValue({
+      ...current,
+      merged: {
+        ...current.merged,
+        models: [modelTotals[3]],
+        providers: [{ provider: "codex", costUsd: 0, totalTokens: 500 }],
+        totalTokens: 500,
+        costQuality: { ...current.merged.costQuality, unpricedShare: 1 },
+      },
+    });
+    const markup = renderToStaticMarkup(<UsagePage />);
+    expect(markup).toContain("estimated cost (USD)");
+    expect(markup).toContain("No rates available");
+    expect(markup).toContain("processed tokens");
+    expect(markup).toContain("gpt-6.3-astra");
+    expect(markup).toContain("500");
+    expect(markup).not.toContain("$0.00");
+  },
+);

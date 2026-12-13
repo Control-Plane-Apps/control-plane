@@ -5,6 +5,7 @@ import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({
+  refreshStale: vi.fn(),
   presentations: new Map(),
   refreshProviders: vi.fn(async () => undefined),
   metric: "limits",
@@ -46,6 +47,7 @@ vi.mock("../../state/usage", () => ({
     ],
     isPending: false,
     isPartial: false,
+    refreshStale: state.refreshStale,
     refresh: async () => undefined,
   }),
 }));
@@ -97,6 +99,7 @@ beforeEach(() => {
   environmentNumber += 1;
   state.metric = "limits";
   state.refreshProviders.mockClear();
+  state.refreshStale.mockClear();
   state.presentations = new Map([
     [
       EnvironmentId.make(`test-${environmentNumber}`),
@@ -173,7 +176,7 @@ it.each([0, 1])(
   },
 );
 
-it("uses the current time when returning to limits from tokens", async () => {
+it("replaces limits with both charts and updates the countdown when returning", async () => {
   await act(() => {
     renderer = create(<UsagePage />);
   });
@@ -182,7 +185,14 @@ it("uses the current time when returning to limits from tokens", async () => {
       .findAll((node) => node.type === "div" && node.props["aria-label"] === "Usage metric")[0]!
       .props.onValueChange([metric]);
   };
-  await act(() => selectMetric("tokens"));
+  const visible = () =>
+    JSON.stringify(renderer.toJSON(), (key, value) => (key === "props" ? undefined : value));
+  expect(visible()).not.toContain("estimated cost (USD)");
+  await act(() => selectMetric("activity"));
+  expect(visible()).toContain("estimated cost (USD)");
+  expect(visible()).toContain("processed tokens");
+  expect(visible()).not.toContain("in 2h 0m");
+  expect(state.refreshStale).toHaveBeenCalledTimes(1);
   vi.mocked(Date.now).mockReturnValue(Date.parse("2026-09-11T13:00:00Z"));
   await act(() => selectMetric("limits"));
   expect(
@@ -200,14 +210,14 @@ it("refreshes visible limits on opening Usage and suppresses rapid returns and r
       </StrictMode>,
     );
   });
-  expect(state.refreshProviders).toHaveBeenCalledTimes(1);
+  expect(state.refreshProviders).not.toHaveBeenCalled();
   const selectMetric = (metric: string) =>
     renderer.root
       .findAll((node) => node.type === "div" && node.props["aria-label"] === "Usage metric")[0]!
       .props.onValueChange([metric]);
   await act(() => selectMetric("limits"));
   expect(state.refreshProviders).toHaveBeenCalledTimes(1);
-  await act(() => selectMetric("tokens"));
+  await act(() => selectMetric("activity"));
   await act(() => selectMetric("limits"));
   await act(() => renderer.unmount());
   state.metric = "limits";
@@ -219,7 +229,7 @@ it("refreshes visible limits on opening Usage and suppresses rapid returns and r
     );
   });
   expect(state.refreshProviders).toHaveBeenCalledTimes(1);
-  await act(() => selectMetric("tokens"));
+  await act(() => selectMetric("activity"));
   vi.mocked(Date.now).mockReturnValue(Date.parse("2026-09-11T12:05:00Z"));
   await act(() => selectMetric("limits"));
   expect(state.refreshProviders).toHaveBeenCalledTimes(2);

@@ -11,6 +11,12 @@ import {
 } from "@t3tools/shared/usageFormat";
 import { PROVIDER_ORDER, PROVIDER_PRESENTATION } from "./usageProviders";
 
+const CHART_COLORS = {
+  codex: "var(--agent)",
+  claude: "var(--tile-clay-fg)",
+  grok: "var(--contrast-foreground)",
+} satisfies Record<UsageProviderKind, string>;
+
 const VIEW_WIDTH = 960;
 const VIEW_HEIGHT = 260;
 const TICK_COUNT = 4;
@@ -110,12 +116,16 @@ export function UsageProviderChart({
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const hoverPositionRef = useRef<{ x: number; y: number } | null>(null);
 
-  const { stepX, toY, series } = useMemo(() => {
+  const { stepX, toY, series, ticks } = useMemo(() => {
     const columns = buildPeriodColumns(periods, byPeriod, metric);
     const peak = columns.reduce((maximum, column) => Math.max(maximum, column.total), 0);
-    const { max } = niceScale(peak, TICK_COUNT);
+    const { max, ticks } = niceScale(
+      peak,
+      metric === "tokens" ? Math.min(peak, TICK_COUNT) : TICK_COUNT,
+    );
     return {
       series: columns,
+      ticks,
       stepX: periods.length === 0 ? 0 : VIEW_WIDTH / periods.length,
       toY: (value: number) =>
         max === 0 ? VIEW_HEIGHT : VIEW_HEIGHT - (value / max) * (VIEW_HEIGHT - PLOT_TOP),
@@ -123,6 +133,11 @@ export function UsageProviderChart({
   }, [byPeriod, metric, periods]);
 
   const format = metric === "tokens" ? formatTokens : formatUsd;
+  const formatTick =
+    metric === "cost" && (ticks[1] ?? 1) < 0.01
+      ? (value: number) => `$${Number(value.toPrecision(3))}`
+      : format;
+  const dateCount = Math.min(5, periods.length);
 
   const positionTooltip = useCallback(() => {
     const plot = plotRef.current;
@@ -196,16 +211,27 @@ export function UsageProviderChart({
           <span key={provider} className="inline-flex items-center gap-1.5">
             <span
               className="size-2 rounded-sm"
-              style={{ backgroundColor: PROVIDER_PRESENTATION[provider].color }}
+              style={{ backgroundColor: CHART_COLORS[provider] }}
             />
             {PROVIDER_PRESENTATION[provider].label}
           </span>
         ))}
       </div>
-      <div className="flex gap-2">
+      <div className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-3 pt-2 text-xs text-muted-foreground">
+        <div className="grid h-44 text-right tabular-nums">
+          {ticks.map((tick) => (
+            <span
+              key={tick}
+              className="relative col-start-1 row-start-1 h-fit -translate-y-1/2"
+              style={{ top: `${(toY(tick) / VIEW_HEIGHT) * 100}%` }}
+            >
+              {formatTick(tick)}
+            </span>
+          ))}
+        </div>
         <div
           ref={plotRef}
-          className="relative h-44 flex-1"
+          className="relative h-44 min-w-0"
           onMouseMove={handleMove}
           onMouseLeave={() => {
             hoverPositionRef.current = null;
@@ -219,6 +245,17 @@ export function UsageProviderChart({
             role="img"
             aria-label={`${resolution === "hour" ? "Hourly" : "Daily"} ${metric === "tokens" ? "processed tokens" : "cost"} by provider`}
           >
+            {ticks.map((tick) => (
+              <line
+                key={tick}
+                x1={0}
+                x2={VIEW_WIDTH}
+                y1={toY(tick)}
+                y2={toY(tick)}
+                stroke="var(--border)"
+                vectorEffect="non-scaling-stroke"
+              />
+            ))}
             {series.map((column, periodIndex) => {
               const width = Math.min(56, stepX * 0.6);
               let cumulative = 0;
@@ -241,7 +278,7 @@ export function UsageProviderChart({
                           width={width}
                           height={Math.max(0, bottom - top - 1)}
                           rx={2}
-                          fill={PROVIDER_PRESENTATION[band.provider].color}
+                          fill={CHART_COLORS[band.provider]}
                         />
                       );
                     })}
@@ -259,7 +296,9 @@ export function UsageProviderChart({
                 top: "var(--usage-tooltip-top, 0px)",
               }}
             >
-              <div className="mb-1 text-muted-foreground">{formatTooltipPeriod(hoveredPeriod)}</div>
+              <div className="mb-1 text-muted-foreground">
+                {formatTooltipPeriod(hoveredPeriod)} · {metric === "cost" ? "USD" : "Tokens"}
+              </div>
               {providers.map((provider) => {
                 const { label, mark: Mark } = PROVIDER_PRESENTATION[provider];
                 return (
@@ -285,19 +324,24 @@ export function UsageProviderChart({
             </div>
           )}
         </div>
-      </div>
-
-      <div
-        className="grid text-center text-[10px] text-muted-foreground"
-        style={{ gridTemplateColumns: `repeat(${Math.max(1, periods.length)}, minmax(0, 1fr))` }}
-      >
-        {periods.map((period, index) => (
-          <span key={period} className="truncate">
-            {periods.length <= 7 || index % Math.ceil(periods.length / 7) === 0
-              ? formatPeriod(period)
-              : ""}
-          </span>
-        ))}
+        <div className="@container col-start-2">
+          <div className="flex justify-between whitespace-nowrap">
+            {Array.from({ length: dateCount }, (_, i) => {
+              const index = Math.round((i * (periods.length - 1)) / Math.max(1, dateCount - 1));
+              const period = periods[index]!;
+              return (
+                <span
+                  key={period}
+                  className={
+                    i % 2 === 1 && i !== dateCount - 1 ? "hidden @min-[19rem]:inline" : undefined
+                  }
+                >
+                  {formatPeriod(period)}
+                </span>
+              );
+            })}
+          </div>
+        </div>
       </div>
     </div>
   );
