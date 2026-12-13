@@ -496,6 +496,7 @@ const make = Effect.gen(function* () {
           replyTo: sender.id,
           runtimeMode: record.runtimeMode,
           peer: true,
+          peerMessageLimits: scope.project.assistant?.peerMessageLimits,
           receiptId,
         })
         .pipe(
@@ -530,6 +531,7 @@ const make = Effect.gen(function* () {
       .listByThreadId({ threadId: recipient.id })
       .pipe(Effect.mapError((cause) => new ThreadSendFailedError({ cause })));
     const decision = decidePeerBudget({
+      limits: scope.project.assistant?.peerMessageLimits,
       window: peerWindow(
         history.map((row) => ({
           messageId: row.messageId,

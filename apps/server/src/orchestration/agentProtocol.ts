@@ -12,6 +12,7 @@
 import {
   AGENT_PUSH_MESSAGE_PREFIX,
   DEFAULT_MAX_CONCURRENT_AGENTS,
+  DEFAULT_PEER_MESSAGE_LIMITS,
   type ProjectAssistant,
 } from "@t3tools/contracts";
 
@@ -29,9 +30,9 @@ export function agentRunningCap(project: {
 /** Pushed turns a recipient runs in a row before results pause until a release. */
 export const AGENT_PUSH_BUDGET = 6;
 /** Peer messages a thread takes between instructions from the user or a manager. */
-export const AGENT_PEER_MESSAGE_BUDGET = 6;
+export const AGENT_PEER_MESSAGE_BUDGET = DEFAULT_PEER_MESSAGE_LIMITS.total;
 /** Of those, how many may come from one sender. Stops two agents ping-ponging. */
-export const AGENT_PEER_PAIR_BUDGET = 4;
+export const AGENT_PEER_PAIR_BUDGET = DEFAULT_PEER_MESSAGE_LIMITS.perSender;
 /** Largest result text appended into a recipient. */
 export const AGENT_RESULT_CAP_BYTES = 16_384;
 /** How long a sent message counts as a queued start. Mirrors ThreadSettlementPolicy. */

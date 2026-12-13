@@ -1,0 +1,103 @@
+import {
+  DEFAULT_PEER_MESSAGE_LIMITS,
+  MAX_PEER_MESSAGES,
+  type PeerMessageLimits,
+} from "@t3tools/contracts";
+import { useId, useState } from "react";
+import { Button } from "../ui/button";
+import { Input } from "../ui/input";
+
+function fields(value: PeerMessageLimits = DEFAULT_PEER_MESSAGE_LIMITS) {
+  return { total: String(value.total), perSender: String(value.perSender) };
+}
+
+export function ProjectPeerLimits({
+  value,
+  save,
+}: {
+  value: PeerMessageLimits | undefined;
+  save: (next: PeerMessageLimits | null) => Promise<boolean>;
+}) {
+  const errorId = useId();
+  const [draft, setDraft] = useState(() => fields(value));
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const current = fields(value);
+  const changed = draft.total !== current.total || draft.perSender !== current.perSender;
+  const total = Number(draft.total);
+  const perSender = Number(draft.perSender);
+  const invalid = Object.values(draft).some(
+    (text) => !/^\d+$/.test(text) || Number(text) < 1 || Number(text) > MAX_PEER_MESSAGES,
+  )
+    ? `Enter whole numbers from 1 to ${MAX_PEER_MESSAGES}.`
+    : perSender > total
+      ? "Per sender cannot exceed the total."
+      : null;
+  const error = invalid ?? (failed ? "Could not save the limits. Try again." : null);
+  async function commit(next: PeerMessageLimits | null) {
+    if (saving) return;
+    setSaving(true);
+    setFailed(false);
+    try {
+      if ((!next && !value) || (await save(next))) setDraft(fields(next ?? undefined));
+      else setFailed(true);
+    } catch {
+      setFailed(true);
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <form
+      className="flex flex-col gap-1.5"
+      noValidate
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!invalid && changed) void commit({ total, perSender });
+      }}
+    >
+      <div className="flex flex-wrap items-end gap-2">
+        {(["total", "perSender"] as const).map((key) => (
+          <label key={key} className="flex flex-col gap-1 text-xs">
+            {key === "total" ? "Total" : "Per sender"}
+            <Input
+              nativeInput
+              type="number"
+              inputMode="numeric"
+              min={1}
+              max={MAX_PEER_MESSAGES}
+              step={1}
+              size="sm"
+              className="w-20"
+              disabled={saving}
+              value={draft[key]}
+              aria-invalid={!!invalid}
+              aria-describedby={error ? errorId : undefined}
+              onChange={(event) => {
+                setDraft({ ...draft, [key]: event.currentTarget.value });
+                setFailed(false);
+              }}
+            />
+          </label>
+        ))}
+        <Button size="sm" type="submit" disabled={saving || !!invalid || !changed}>
+          Save
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          type="button"
+          disabled={saving || (!value && !changed)}
+          onClick={() => void commit(null)}
+        >
+          Reset
+        </Button>
+      </div>
+      {error && (
+        <p id={errorId} role="alert" className="text-xs text-destructive">
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}

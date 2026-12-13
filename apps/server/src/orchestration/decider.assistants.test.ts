@@ -189,15 +189,18 @@ it.layer(NodeServices.layer)("assistant decider", (it) => {
     Effect.gen(function* () {
       let model = makeReadModel(coordinatorProject);
       for (const [index, patch] of [
-        { maxConcurrentAgents: 20 },
+        { maxConcurrentAgents: 20, peerMessageLimits: { total: 40, perSender: 12 } },
         { schedules: [] },
         { maxConcurrentAgents: 1 },
-        { maxConcurrentAgents: null },
+        { maxConcurrentAgents: null, peerMessageLimits: null },
       ].entries()) {
         const events = yield* decide(model, setAssistant(`cmd-limit-${index}`, patch));
         expect(events.map((event) => event.type)).toEqual(["project.meta-updated"]);
         model = yield* apply(model, events);
         const marker = model.projects.find((p) => p.id === PROJECT_ID)?.assistant;
+        expect(marker?.peerMessageLimits).toEqual(
+          index === 3 ? undefined : { total: 40, perSender: 12 },
+        );
         expect(marker?.maxConcurrentAgents).toBe([20, 20, 1, undefined][index]);
         if (index === 3) expect(marker).not.toHaveProperty("maxConcurrentAgents");
       }

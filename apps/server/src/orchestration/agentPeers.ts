@@ -9,9 +9,12 @@
  *
  * @module agentPeers
  */
-import { isAgentPeerMessageId, isAgentPushMessageId } from "@t3tools/contracts";
-
-import { AGENT_PEER_MESSAGE_BUDGET, AGENT_PEER_PAIR_BUDGET } from "./agentProtocol.ts";
+import {
+  DEFAULT_PEER_MESSAGE_LIMITS,
+  type PeerMessageLimits,
+  isAgentPeerMessageId,
+  isAgentPushMessageId,
+} from "@t3tools/contracts";
 
 /** Activity kind of the coordinator's heads-up about a peer message. */
 export const AGENT_PEER_FYI_KIND = "agent-peer.fyi";
@@ -66,20 +69,22 @@ export type PeerBudgetDecision =
  * new message.
  */
 export function decidePeerBudget(input: {
+  readonly limits?: PeerMessageLimits | undefined;
   readonly window: ReadonlyArray<PeerWindowMessage>;
   readonly senderThreadId: string;
   readonly text: string;
 }): PeerBudgetDecision {
+  const { total, perSender } = input.limits ?? DEFAULT_PEER_MESSAGE_LIMITS;
   const fromSender = input.window.filter(
     (message) => message.senderThreadId === input.senderThreadId,
   );
   const duplicate = fromSender.find((message) => message.text === input.text);
   if (duplicate !== undefined) return { kind: "duplicate", messageId: duplicate.messageId };
-  if (fromSender.length >= AGENT_PEER_PAIR_BUDGET) {
-    return { kind: "pair-exhausted", limit: AGENT_PEER_PAIR_BUDGET };
+  if (fromSender.length >= perSender) {
+    return { kind: "pair-exhausted", limit: perSender };
   }
-  if (input.window.length >= AGENT_PEER_MESSAGE_BUDGET) {
-    return { kind: "recipient-exhausted", limit: AGENT_PEER_MESSAGE_BUDGET };
+  if (input.window.length >= total) {
+    return { kind: "recipient-exhausted", limit: total };
   }
   return { kind: "send" };
 }

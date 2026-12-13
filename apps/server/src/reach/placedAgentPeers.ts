@@ -186,6 +186,7 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
           replyTo: null,
           runtimeMode: record.runtimeMode,
           peer: true,
+          peerMessageLimits: project.assistant?.peerMessageLimits,
           receiptId: messageId,
         });
         queued = receipt.queued;
@@ -194,6 +195,7 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
       } else {
         const history = yield* rows.listByThreadId({ threadId });
         const budget = decidePeerBudget({
+          limits: project.assistant?.peerMessageLimits,
           window: peerWindow(
             history.map((m) => ({ ...m, senderThreadId: m.source?.threadId ?? null })),
           ),
@@ -210,7 +212,9 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
             machine,
           };
         if (budget.kind !== "send")
-          return yield* opFailed("Peer message budget exhausted. Ask the coordinator.");
+          return yield* opFailed(
+            `Peer message budget exhausted (${budget.limit} ${budget.kind === "pair-exhausted" ? "per sender" : "total"}). Wait for a user or manager instruction.`,
+          );
         yield* engine.dispatch({
           type: "thread.message.user.append",
           commandId: CommandId.make(messageId),

@@ -2,6 +2,7 @@
 import * as NodePath from "node:path";
 
 import {
+  DEFAULT_PEER_MESSAGE_LIMITS,
   assistantSlug,
   isStandingAgent,
   type ProjectAssistant,
@@ -298,10 +299,12 @@ export function assistantRoleKey(input: AssistantRuntimeTarget): string {
   const role = resolveAssistantRole(input);
   const project = input.project;
   if (!role || !project) return "none";
+  const peers = project.assistant?.peerMessageLimits;
+  const peerKey = peers ? `:peers-${peers.total}-${peers.perSender}` : "";
   if (role.kind === "agent" && !role.standing)
-    return `agent:${project.id}:${project.title}:one-off`;
+    return `agent:${project.id}:${project.title}:one-off${peerKey}`;
   const cap = agentRunningCap(project);
-  const base = `${project.id}:${project.title}${cap === AGENT_RUNNING_CAP ? "" : `:cap-${cap}`}`;
+  const base = `${project.id}:${project.title}${peerKey}${cap === AGENT_RUNNING_CAP ? "" : `:cap-${cap}`}`;
   if (role.kind === "coordinator") {
     const kind = project.assistant?.scope === "global" ? "assistant" : "coordinator";
     return `${kind}:${base}:${fileEpoch(project.workspaceRoot, MEMORY_FILE)}`;
@@ -333,6 +336,8 @@ export function buildAssistantRuntimeBlock(
   if (!role || !project) return null;
   const roleKey = input.roleKey ?? assistantRoleKey(input);
   const limit = agentRunningCap(project);
+  const peers = project.assistant?.peerMessageLimits ?? DEFAULT_PEER_MESSAGE_LIMITS;
+  const peerRule = `Between user or manager instructions each thread can receive ${peers.total} peer messages total, up to ${peers.perSender} per sender. Queued messages count. Older linked machines may enforce lower limits.`;
   const sharedCap = "Local and linked agents share this limit. The coordinator does not count.";
   const coordinatorCap = `At most ${limit} agents run at once in this Project. ${sharedCap}`;
   const name = toSingleLine(project.title);
@@ -362,6 +367,7 @@ export function buildAssistantRuntimeBlock(
       "When an agent you started or messaged finishes, its final message arrives here as a message from it, including any question it has for the user. Nothing polls: after delegating, end your turn. Relay an agent's question to the user, then send the answer with cp_thread_send and the agent's threadId.",
       `${coordinatorCap} Use cp_agent_list, cp_agent_read and cp_agent_stop to check on them or stop them. A message to a busy agent waits until its turn ends; stop it first to redirect it. Pass threadId to cp_thread_send, since titles can match threads outside this Project.`,
       COORDINATOR_PEER_RULE,
+      peerRule,
       COORDINATOR_MANAGER_RULE,
       COORDINATOR_SETTLE_RULE,
       AGENT_BROWSER_RULE,
@@ -383,6 +389,7 @@ export function buildAssistantRuntimeBlock(
       `Before passing standing: true, write the agent's role to \`${roleFilePattern}\` (slug: its title in lowercase with dashes).`,
       "Do not reply to acknowledgements. When you message an agent with cp_thread_send, pass the threadId its result returns on later sends.",
       COORDINATOR_PEER_RULE,
+      peerRule,
       COORDINATOR_MANAGER_RULE,
       COORDINATOR_SETTLE_RULE,
       AGENT_BROWSER_RULE,
@@ -424,6 +431,7 @@ export function buildAssistantRuntimeBlock(
     opening,
     guidance,
     AGENT_PEER_RULE,
+    peerRule,
     AGENT_TURN_RULE,
     ...(role.standing ? [STANDING_DELEGATION_EXCEPTION] : []),
     AGENT_BROWSER_RULE,
@@ -444,6 +452,7 @@ export function buildAssistantRuntimeBlock(
       ? `You may start one-off agents with cp_agent_create; you count toward the Project's ${limit} running agents. ${sharedCap} Only turns the coordinator asked for report back automatically; after your agents report, ${sendCombined}`
       : oneOffGuidance,
     AGENT_PEER_RULE,
+    peerRule,
     AGENT_TURN_RULE,
     ...(role.standing ? [STANDING_DELEGATION_EXCEPTION] : []),
     AGENT_BROWSER_RULE,
