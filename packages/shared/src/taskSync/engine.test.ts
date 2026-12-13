@@ -690,6 +690,30 @@ describe("TaskSyncEngine", () => {
     expect(cloud.tasks.get("t1")?.deletedAt).toBeTruthy();
   });
 
+  it("keeps a move from a week to a date while the week membership is being pushed", async () => {
+    const cloud = new FakeCloud();
+    cloud.seedTask({ id: "t1" });
+    const { engine, local, state } = setup(cloud);
+    await engine.verify("n@example.com", "123456");
+    const weekly = localTask("t1", {
+      home: { kind: "period", horizon: "week", startsOn: "2026-11-09", endsOn: "2026-11-15" },
+    });
+    await engine.onLocalTask("t1", weekly);
+    const dated = localTask("t1");
+    cloud.duringPush = async () => {
+      cloud.duringPush = null;
+      local.tasks = [dated];
+      await engine.onLocalTask("t1", dated);
+    };
+    await engine.sync();
+    expect(local.tasks[0]?.home).toEqual(dated.home);
+    expect(Object.values(state().mirror.memberships)[0]?.deletedAt).toBeTruthy();
+    await engine.sync();
+    expect(local.tasks[0]?.home).toEqual(dated.home);
+    expect([...cloud.memberships.values()][0]?.deletedAt).toBeTruthy();
+    expect((await engine.status()).pendingChanges).toBe(0);
+  });
+
   it("keeps a record queued during a push for the next one", async () => {
     const cloud = new FakeCloud();
     cloud.seedTask({ id: "t1" });

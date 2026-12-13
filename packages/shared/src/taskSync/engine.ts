@@ -129,6 +129,15 @@ export interface TaskSyncEngineDeps {
   readonly log?: (message: string, detail?: unknown) => void;
 }
 
+// A local change can arrive while either request is outstanding. A task's
+// home is assembled from all three record types, so protect each one.
+function newerQueued(queued: Wire | undefined, incoming: { readonly updatedAt: string }): boolean {
+  return (
+    typeof queued?.updatedAt === "string" &&
+    Date.parse(queued.updatedAt) > Date.parse(incoming.updatedAt)
+  );
+}
+
 const PULL_PAGE_GUARD = 200;
 
 const OFFLINE_MESSAGE =
@@ -489,21 +498,16 @@ export class TaskSyncEngine {
     for (let page = 0; page < PULL_PAGE_GUARD; page += 1) {
       const result = await this.requireClient().changes(token, state.cursor);
       for (const task of result.tasks) {
-        // A local edit can arrive while either network request is outstanding.
-        // Do not replace that edit with the echo of a previous push.
-        const queued = state.outbox.tasks[task.id];
-        if (
-          typeof queued?.updatedAt === "string" &&
-          Date.parse(queued.updatedAt) > Date.parse(task.updatedAt)
-        )
-          continue;
+        if (newerQueued(state.outbox.tasks[task.id], task)) continue;
         state.mirror.tasks[task.id] = task;
       }
       for (const period of result.periods) {
+        if (newerQueued(state.outbox.periods[period.id], period)) continue;
         state.mirror.periods[period.id] = period;
         pulledPeriodIds.add(period.id);
       }
       for (const membership of result.memberships) {
+        if (newerQueued(state.outbox.memberships[membership.id], membership)) continue;
         state.mirror.memberships[membership.id] = membership;
       }
       if (result.tasks.length + result.periods.length + result.memberships.length > 0) {
