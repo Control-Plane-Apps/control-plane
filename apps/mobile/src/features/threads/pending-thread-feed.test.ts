@@ -20,6 +20,26 @@ const pending = (id: string): QueuedThreadMessage => ({
 });
 
 describe("pending timeline messages", () => {
+  it("replaces Pending once when a long chat catches up before outbox cleanup", () => {
+    const queued = pending("sent");
+    const next = { ...pending("next"), text: queued.text };
+    const history = Array.from({ length: 4_000 }, (_, index) => ({
+      type: "thinking" as const,
+      turnId: null,
+      id: "old-" + index,
+      createdAt: queued.createdAt,
+    }));
+    const waiting = appendPendingThreadMessages(history, history, [queued, next]);
+    expect(waiting.at(-2)?.pendingMessage).toBe(queued);
+    const delivered = { ...waiting.at(-2)!, pendingMessage: undefined };
+    const caughtUp = [...history, delivered];
+    for (const outbox of [[queued, next], [next]]) {
+      const visible = appendPendingThreadMessages(caughtUp.slice(-50), caughtUp, outbox);
+      expect(visible.filter((entry) => entry.id === queued.messageId)).toEqual([delivered]);
+      expect(visible.at(-1)?.pendingMessage).toBe(next);
+    }
+  });
+
   it("retains context records while a message is waiting for delivery", () => {
     const record = {
       version: 1 as const,
