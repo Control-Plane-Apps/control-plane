@@ -139,6 +139,7 @@ export const peerProject: OrchestrationProjectShell = {
 };
 
 export interface FakePeerOptions {
+  readonly projectPeerMessageLimits?: boolean;
   /** Fails these command types with an unreachable error. */
   readonly resolveModel?: AgentMachinesShape["resolveModel"];
   readonly refuseTurn?: (messageId: string) => boolean;
@@ -171,6 +172,7 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
           );
 
   const snapshot = (): OrchestrationShellSnapshot => ({
+    ...(options.projectPeerMessageLimits ? { projectPeerMessageLimits: true } : {}),
     snapshotSequence: 1,
     projects: [peerProject],
     threads: [...threads.values()],

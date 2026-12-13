@@ -98,7 +98,18 @@ export const MaxConcurrentAgents = Schema.Int.check(
   Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
 );
 
+export const DEFAULT_PEER_MESSAGE_LIMITS = { total: 6, perSender: 4 } as const;
+export const MAX_PEER_MESSAGES = 100;
+const PeerCount = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: MAX_PEER_MESSAGES }));
+export const PeerMessageLimits = Schema.Struct({ total: PeerCount, perSender: PeerCount }).check(
+  Schema.makeFilter(
+    ({ total, perSender }) => perSender <= total || "Per sender cannot exceed the total.",
+  ),
+);
+export type PeerMessageLimits = typeof PeerMessageLimits.Type;
+
 export const ProjectAssistant = Schema.Struct({
+  peerMessageLimits: Schema.optional(PeerMessageLimits),
   maxConcurrentAgents: Schema.optional(MaxConcurrentAgents),
   coordinatorThreadId: ThreadId,
   /** Stable namespace of scheduled prompt and execution receipt IDs after coordinator migration. */
@@ -144,6 +155,8 @@ export type ProjectScheduleInput = typeof ProjectScheduleInput.Type;
 
 /** `project.meta.update` input. The server resolves it into a full `ProjectAssistant`. */
 export const ProjectAssistantPatch = Schema.Struct({
+  /** Replace both counts together. Null restores both defaults. */
+  peerMessageLimits: Schema.optional(Schema.NullOr(PeerMessageLimits)),
   /** Omit to preserve the override, or send null to restore the default. */
   maxConcurrentAgents: Schema.optional(Schema.NullOr(MaxConcurrentAgents)),
   coordinatorThreadId: Schema.optional(ThreadId),

@@ -546,6 +546,45 @@ describe("RemoteAgents.send and startQueued", () => {
       }),
   );
 
+  it.effect(
+    "keeps the home limits across in-flight and queued sends and respects legacy workers",
+    () =>
+      Effect.gen(function* () {
+        for (const supported of [true, false]) {
+          const { peer, run } = harness({ projectPeerMessageLimits: supported });
+          peer.threads.set("remote-1", makePeerThread("remote-1"));
+          yield* run(
+            Effect.gen(function* () {
+              const store = yield* RemoteAgentStore;
+              const remote = yield* RemoteAgents;
+              const record = makeRecord();
+              yield* store.put(record);
+              const peerMessageLimits = { total: 40, perSender: 12 };
+              const send = (text: string) =>
+                remote.send(record, {
+                  text,
+                  sender,
+                  peer: true,
+                  peerMessageLimits,
+                  replyTo: null,
+                  runtimeMode: "approval-required",
+                });
+              for (let i = 0; i < (supported ? 12 : 4); i++) yield* send(String(i));
+              expect((yield* send("1")).duplicate).toBe(true);
+              expect((yield* Effect.flip(send("next"))).detail).toContain(
+                supported ? "12 per sender" : "Update Control Plane",
+              );
+              const stored = Option.getOrThrow(yield* store.get(record.threadId));
+              expect(stored.queuedSends).toHaveLength(supported ? 11 : 3);
+              if (supported) {
+                expect(peer.commands[0]).toMatchObject({ remotePeerLimits: peerMessageLimits });
+                expect(stored.queuedSends[0]?.peerMessageLimits).toEqual(peerMessageLimits);
+              }
+            }),
+          );
+        }
+      }),
+  );
   it.effect("deduplicates linked deliveries across a retry and enforces the sender budget", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();

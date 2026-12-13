@@ -1905,6 +1905,7 @@ const makeWsRpcLayer = (
             settings,
             shellResumeCompletionMarker: true,
             projectAgentLimit: true,
+            projectPeerMessageLimits: true,
             ...(fileManagerRevealKind === undefined
               ? {}
               : {

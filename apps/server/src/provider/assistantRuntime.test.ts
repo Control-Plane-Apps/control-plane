@@ -41,6 +41,25 @@ function makeThread(id: string, overrides?: { title?: string; pinnedAt?: string 
 const PINNED_AT = "2026-09-28T10:00:00.000Z";
 
 describe("buildAssistantRuntimeBlock", () => {
+  it("refreshes peer guidance for all roles", () => {
+    const original = makeProject();
+    const project = {
+      ...original,
+      assistant: { ...original.assistant, peerMessageLimits: { total: 40, perSender: 12 } },
+    };
+    for (const thread of [
+      makeThread("coordinator"),
+      makeThread("helper"),
+      makeThread("standing", { pinnedAt: PINNED_AT }),
+    ]) {
+      expect(assistantRoleKey({ project, thread })).not.toBe(
+        assistantRoleKey({ project: original, thread }),
+      );
+      const block = buildAssistantRuntimeBlock({ project, thread, memory: "", roleFile: "" });
+      for (const text of [block?.inline, block?.pointer])
+        expect(text).toContain("40 peer messages total, up to 12 per sender");
+    }
+  });
   it("matches both prompt forms to the home Project and refreshes roles when the cap changes", () => {
     const original = makeProject();
     const configured = {

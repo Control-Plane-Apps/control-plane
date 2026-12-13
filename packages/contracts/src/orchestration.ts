@@ -24,6 +24,7 @@ import {
   TurnId,
 } from "./baseSchemas.ts";
 import {
+  PeerMessageLimits,
   ProjectAssistant,
   ProjectAssistantPatch,
   ProjectScheduleAgentChange,
@@ -1108,6 +1109,7 @@ export const OrchestrationThreadShell = Schema.Struct({
 export type OrchestrationThreadShell = typeof OrchestrationThreadShell.Type;
 
 export const OrchestrationShellSnapshot = Schema.Struct({
+  projectPeerMessageLimits: Schema.optionalKey(Schema.Boolean),
   snapshotSequence: NonNegativeInt,
   projects: Schema.Array(OrchestrationProjectShell),
   threads: Schema.Array(OrchestrationThreadShell),
@@ -1550,6 +1552,7 @@ export type ThreadTurnStartBootstrap = typeof ThreadTurnStartBootstrap.Type;
 
 export const ThreadTurnStartCommand = Schema.Struct({
   type: Schema.Literal("thread.turn.start"),
+  remotePeerLimits: Schema.optionalKey(PeerMessageLimits),
   commandId: CommandId,
   threadId: ThreadId,
   message: Schema.Struct({
@@ -1573,6 +1576,7 @@ export const ThreadTurnStartCommand = Schema.Struct({
 
 const ClientThreadTurnStartCommand = Schema.Struct({
   type: Schema.Literal("thread.turn.start"),
+  remotePeerLimits: Schema.optionalKey(PeerMessageLimits),
   commandId: CommandId,
   threadId: ThreadId,
   message: Schema.Struct({

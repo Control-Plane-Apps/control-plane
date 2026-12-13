@@ -3,6 +3,7 @@
  * so each decider.ts hunk stays a single call.
  */
 import {
+  PeerMessageLimits,
   assistantThreadRole,
   isAgentPushMessageId,
   isReachRequestId,
@@ -16,6 +17,7 @@ import {
   type ProjectAssistant,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import type * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import type * as PlatformError from "effect/PlatformError";
@@ -28,6 +30,8 @@ import { withoutLapsedOptIns } from "./statusDecider.ts";
 type ThreadCreateCommand = Extract<OrchestrationCommand, { type: "thread.create" }>;
 type ProjectMetaUpdateCommand = Extract<OrchestrationCommand, { type: "project.meta.update" }>;
 type ThreadMetaUpdateCommand = Extract<OrchestrationCommand, { type: "thread.meta.update" }>;
+
+const isPeerMessageLimits = Schema.is(PeerMessageLimits);
 
 function invariant(commandType: string, detail: string) {
   return new OrchestrationCommandInvariantError({ commandType, detail });
@@ -303,6 +307,14 @@ export const decideAssistantMetaUpdate = Effect.fn("decideAssistantMetaUpdate")(
           : current?.retiredAt;
     // The global marker is set when the Assistant's Project is created and never moves.
     const scope = current?.scope ?? (current === null ? patch.scope : undefined);
+    const peerMessageLimits =
+      patch.peerMessageLimits === undefined ? current?.peerMessageLimits : patch.peerMessageLimits;
+    if (peerMessageLimits != null && !isPeerMessageLimits(peerMessageLimits)) {
+      return yield* invariant(
+        command.type,
+        "Invalid peer message limits. Per sender cannot exceed the total.",
+      );
+    }
     const maxConcurrentAgents =
       patch.maxConcurrentAgents === undefined
         ? current?.maxConcurrentAgents
@@ -318,6 +330,7 @@ export const decideAssistantMetaUpdate = Effect.fn("decideAssistantMetaUpdate")(
     }
     next = {
       coordinatorThreadId,
+      ...(peerMessageLimits != null ? { peerMessageLimits } : {}),
       ...(maxConcurrentAgents != null ? { maxConcurrentAgents } : {}),
       ...(scope !== undefined ? { scope } : {}),
       ...(current?.scheduleProjectId ? { scheduleProjectId: current.scheduleProjectId } : {}),

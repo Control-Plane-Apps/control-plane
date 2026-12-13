@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 import { AgentHandoffPhase, AgentWorkspaceCheckpoint } from "./agentPlacement.ts";
+import { PeerMessageLimits } from "./assistants.ts";
 import { RuntimeMode } from "./orchestration.ts";
 
 import { AgentPhase } from "./agentPhase.ts";
@@ -22,6 +23,7 @@ export const RemoteAgentRequest = Schema.Struct({
 export type RemoteAgentRequest = typeof RemoteAgentRequest.Type;
 
 export const RemoteAgentQueuedSend = Schema.Struct({
+  peerMessageLimits: Schema.optionalKey(PeerMessageLimits),
   messageId: Schema.String,
   text: Schema.String,
   replyTo: Schema.String,

@@ -57,6 +57,34 @@ describe("projectSourceLabel", () => {
 });
 
 describe("ProjectAssistantPatch", () => {
+  it.effect("validates and round trips peer limits as one pair", () =>
+    Effect.gen(function* () {
+      const patch = (peerMessageLimits: unknown) =>
+        decodeClientCommand({
+          type: "project.meta.update",
+          commandId: "cmd",
+          projectId: "project",
+          assistant: { peerMessageLimits },
+        });
+      for (const value of [null, { total: 1, perSender: 1 }, { total: 100, perSender: 100 }])
+        yield* patch(value);
+      for (const value of [
+        { total: 3, perSender: 4 },
+        { total: 1, perSender: 0 },
+        { total: 1.2, perSender: 1 },
+        { total: 101, perSender: 1 },
+        { total: 3 },
+        { total: "6", perSender: 2 },
+      ])
+        yield* Effect.flip(patch(value));
+      const marker = {
+        coordinatorThreadId: COORDINATOR,
+        peerMessageLimits: { total: 40, perSender: 12 },
+      };
+      assert.deepStrictEqual(yield* decodeAssistant(yield* encodeAssistant(marker)), marker);
+      assert.deepStrictEqual(yield* decodeOlderAssistant(marker), project.assistant);
+    }),
+  );
   it.effect("round trips limits, accepts reset and rejects invalid values", () =>
     Effect.gen(function* () {
       const command = (maxConcurrentAgents: unknown) =>

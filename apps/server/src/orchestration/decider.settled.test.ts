@@ -632,6 +632,50 @@ it.layer(NodeServices.layer)("settled thread decider", (it) => {
     }),
   );
 
+  it.effect("checks linked turns against the home limits and defaults for legacy senders", () =>
+    Effect.gen(function* () {
+      const source = { kind: "agent", threadId: ThreadId.make("peer") } as const;
+      const attempt = (count: number, configured: boolean) =>
+        decideOrchestrationCommand({
+          command: {
+            type: "thread.turn.start",
+            commandId: CommandId.make("linked-attempt"),
+            threadId: ThreadId.make("thread-1"),
+            ...(configured ? { remotePeerLimits: { total: 40, perSender: 12 } } : {}),
+            message: {
+              messageId: MessageId.make("cp-remote-send:thread-1:peer:delivery"),
+              role: "user",
+              text: "next",
+              attachments: [],
+              source,
+            },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            createdAt: NOW,
+          },
+          readModel: makeReadModel(
+            "active",
+            null,
+            null,
+            [],
+            Array.from({ length: count }, (_, i) => ({
+              id: MessageId.make(`cp-remote-send:thread-1:peer:${i}`),
+              role: "user",
+              text: String(i),
+              source,
+              turnId: null,
+              streaming: false,
+              createdAt: NOW,
+              updatedAt: NOW,
+            })),
+          ),
+        });
+      yield* Effect.flip(attempt(4, false));
+      yield* attempt(11, true);
+      yield* Effect.flip(attempt(12, true));
+    }),
+  );
+
   it.effect("rejects a linked peer delivery after its recipient settles", () =>
     Effect.gen(function* () {
       const error = yield* decideOrchestrationCommand({
