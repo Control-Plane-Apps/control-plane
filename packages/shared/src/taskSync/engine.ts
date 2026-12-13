@@ -129,13 +129,14 @@ export interface TaskSyncEngineDeps {
   readonly log?: (message: string, detail?: unknown) => void;
 }
 
-// A local change can arrive while either request is outstanding. A task's
-// home is assembled from all three record types, so protect each one.
-function newerQueued(queued: Wire | undefined, incoming: { readonly updatedAt: string }): boolean {
-  return (
-    typeof queued?.updatedAt === "string" &&
-    Date.parse(queued.updatedAt) > Date.parse(incoming.updatedAt)
-  );
+// The mirror includes pending edits, even ones queued during a push.
+// Once a deletion has synced, its version must still guard later pages.
+// Never use local receipt time: a real restore can predate receipt.
+type VersionedRecord = Pick<WireTaskWithSeq, "updatedAt" | "deletedAt">;
+function staleReplay(stored: VersionedRecord | undefined, incoming: VersionedRecord): boolean {
+  if (stored === undefined) return false;
+  const order = Date.parse(stored.updatedAt) - Date.parse(incoming.updatedAt);
+  return order > 0 || (order === 0 && stored.deletedAt !== null && incoming.deletedAt === null);
 }
 
 const PULL_PAGE_GUARD = 200;
@@ -498,16 +499,22 @@ export class TaskSyncEngine {
     for (let page = 0; page < PULL_PAGE_GUARD; page += 1) {
       const result = await this.requireClient().changes(token, state.cursor);
       for (const task of result.tasks) {
-        if (newerQueued(state.outbox.tasks[task.id], task)) continue;
+        if (staleReplay(state.mirror.tasks[task.id], task)) continue;
         state.mirror.tasks[task.id] = task;
       }
       for (const period of result.periods) {
-        if (newerQueued(state.outbox.periods[period.id], period)) continue;
+        // A period remap adopts another device's row, even when its
+        // focus predates our temporary copy. Protect pending edits only.
+        if (
+          state.outbox.periods[period.id] !== undefined &&
+          staleReplay(state.mirror.periods[period.id], period)
+        )
+          continue;
         state.mirror.periods[period.id] = period;
         pulledPeriodIds.add(period.id);
       }
       for (const membership of result.memberships) {
-        if (newerQueued(state.outbox.memberships[membership.id], membership)) continue;
+        if (staleReplay(state.mirror.memberships[membership.id], membership)) continue;
         state.mirror.memberships[membership.id] = membership;
       }
       if (result.tasks.length + result.periods.length + result.memberships.length > 0) {
