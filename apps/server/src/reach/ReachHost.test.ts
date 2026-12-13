@@ -408,7 +408,7 @@ describe("ReachHost", () => {
     run(
       Effect.gen(function* () {
         const result = yield* call(
-          "status.set",
+          "status.setNonDecision",
           {
             projectId: ACME,
             note: true,
@@ -424,6 +424,63 @@ describe("ReachHost", () => {
           threadId: ACME_COORD,
         });
         expect(messages.some((message) => message.messageId.includes("status-note:"))).toBe(true);
+      }),
+    ),
+  );
+
+  it.effect("protects decisions on both linked write operations, even with notes disabled", () =>
+    run(
+      Effect.gen(function* () {
+        const question = {
+          id: "ship",
+          title: "Ship",
+          summary: "Ready",
+          question: "Ship?",
+          recommendation: "Yes",
+          answer: "Yes",
+        };
+        for (const op of ["status.set", "status.setNonDecision"] as const) {
+          const create = yield* call(
+            op,
+            { projectId: ACME, note: false, input: { ...question, kind: "decide" } },
+            Schema.Unknown,
+          );
+          expect(create).toMatchObject({
+            ok: false,
+            error: expect.stringContaining("owning Project"),
+          });
+        }
+        yield* dispatch({
+          type: "project.status.set",
+          commandId: cid(),
+          projectId: ACME,
+          actorThreadId: ACME_COORD,
+          createdAt: AT,
+          change: { kind: "upsert", ...question },
+        });
+        for (const op of ["status.set", "status.setNonDecision"] as const) {
+          for (const remove of [false, true]) {
+            const result = yield* call(
+              op,
+              { projectId: ACME, note: false, input: { id: "ship", kind: "done", remove } },
+              Schema.Unknown,
+            );
+            expect(result).toMatchObject({
+              ok: false,
+              error: expect.stringContaining("owning Project"),
+            });
+          }
+        }
+        const collision = yield* dispatch({
+          type: "project.status.set",
+          commandId: cid(),
+          projectId: ACME,
+          actorThreadId: ACME_COORD,
+          remoteActor: { ...MINI, threadId: ACME_COORD },
+          createdAt: AT,
+          change: { kind: "remove", id: "ship" },
+        }).pipe(Effect.flip);
+        expect(String(collision)).toContain("owning Project");
       }),
     ),
   );

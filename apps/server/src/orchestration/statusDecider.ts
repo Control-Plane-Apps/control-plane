@@ -2,7 +2,7 @@
  * Project Status board invariants for the decider. Fork-owned and pure, so
  * each decider.ts hunk stays a single call.
  *
- * Only the coordinator writes, one record per command, so a write built from
+ * Agents write one record per command, so a write built from
  * a stale read never touches another workstream. Every write stamps
  * `updatedAt`, which is what the UI ages and marks stale. A decision's
  * `openedAt` restamps when its question, recommendation or deadline changes,
@@ -71,6 +71,16 @@ function optionalText(value: string | undefined, stored: string | undefined): st
   if (value === undefined) return stored;
   const trimmed = value.trim();
   return trimmed.length === 0 ? undefined : trimmed;
+}
+
+function hasDecisionFields(change: UpsertChange): boolean {
+  return (
+    change.question !== undefined ||
+    change.recommendation !== undefined ||
+    change.answer !== undefined ||
+    change.deadline !== undefined ||
+    change.why !== undefined
+  );
 }
 
 function nextDecision(
@@ -235,15 +245,7 @@ export function applyStatusUpsert(input: {
 
   const explicit = change.statusKind;
   const priorKind = stored && statusKindOf(stored);
-  if (
-    explicit &&
-    explicit !== "decide" &&
-    (change.question !== undefined ||
-      change.recommendation !== undefined ||
-      change.answer !== undefined ||
-      change.deadline !== undefined ||
-      change.why !== undefined)
-  ) {
+  if (explicit && explicit !== "decide" && hasDecisionFields(change)) {
     return "Questions, recommendations and deadlines belong on a decide row.";
   }
   if (explicit !== "your-move" && (change.action !== undefined || change.url !== undefined))
@@ -385,7 +387,18 @@ function decisionAt(
   return { status, decision };
 }
 
-/** `project.status.set`: one coordinator write. */
+export const STATUS_DECISION_OWNER_ONLY =
+  "Only the owning Project's current coordinator can create, edit, clear or remove a Status decision. Send the question and recommendation to your assigned manager or, if none, the owning coordinator. Managers and the Assistant must pass it to that coordinator.";
+
+/** Legacy commands can open a question without specifying a kind. */
+export function requestsStatusDecision(change: StatusSetCommand["change"]): boolean {
+  return (
+    change.kind === "upsert" &&
+    (change.statusKind === "decide" || hasDecisionFields(change) || change.clearDecision === true)
+  );
+}
+
+/** `project.status.set`: one agent write. */
 export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
   readModel: OrchestrationReadModel,
   command: StatusSetCommand,
@@ -396,47 +409,53 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
   Crypto.Crypto
 > {
   const project = readModel.projects.find((entry) => entry.id === command.projectId);
-  if (project === undefined || project.deletedAt !== null || project.assistant == null) {
+  if (
+    project === undefined ||
+    project.deletedAt !== null ||
+    project.assistant == null ||
+    project.assistant.archivedAt != null
+  ) {
     return yield* invariant(command.type, `Project '${command.projectId}' has no Status board.`);
   }
   const actor = readModel.threads.find((thread) => thread.id === command.actorThreadId);
-  // The status tool checks this too; the decider keeps it true for any caller.
-  // The user's Assistant (the global Assistant Project's coordinator or a
-  // pinned channel) also writes any Project's board; the tool holds it to the
-  // Projects in its reach. Only commands the user's own client sends (dismiss,
-  // automate) can check a row off or opt in to a recommendation.
-  const actorProject =
-    actor === undefined
-      ? undefined
-      : readModel.projects.find((entry) => entry.id === actor.projectId);
-  // The user's Assistant on a linked server: the reach route checked the
-  // caller's token, and the Assistant's own server checked its reach.
-  const remoteAssistant =
-    command.remoteActor !== undefined &&
-    command.remoteActor.threadId === command.actorThreadId &&
-    actor === undefined &&
-    project.assistant.scope !== "global";
-  if (
-    !remoteAssistant &&
-    (actor === undefined ||
-      actor.deletedAt !== null ||
-      actor.archivedAt !== null ||
-      (agentManagerRole(project, actor) !== "coordinator" &&
-        !(
-          actorProject !== undefined &&
-          actorProject.deletedAt === null &&
-          isAssistantChannel(actorProject, actor)
-        )))
-  ) {
-    return yield* invariant(
-      command.type,
-      "Only the Project's coordinator or the user's Assistant can write Status.",
-    );
-  }
+  // A linked caller never inherits a local role, even on an id collision.
+  const local =
+    command.remoteActor === undefined &&
+    actor !== undefined &&
+    actor.deletedAt === null &&
+    actor.archivedAt === null &&
+    actor.settledAt == null;
+  const owner = local && agentManagerRole(project, actor) === "coordinator";
   const statuses = project.assistant.statuses ?? [];
   const { change } = command;
+  const stored = statuses.find((status) => status.id === change.id);
+  if (!owner) {
+    // Check the current row before removal or a change of kind can discard it.
+    if (
+      stored?.decision !== undefined ||
+      stored?.kind === "decide" ||
+      requestsStatusDecision(change)
+    ) {
+      return yield* invariant(command.type, STATUS_DECISION_OWNER_ONLY);
+    }
+    const actorProject = local
+      ? readModel.projects.find((entry) => entry.id === actor.projectId)
+      : undefined;
+    const assistant =
+      local && actorProject?.deletedAt === null && isAssistantChannel(actorProject, actor);
+    const remoteAssistant =
+      command.remoteActor?.threadId === command.actorThreadId &&
+      actor === undefined &&
+      project.assistant.scope !== "global";
+    if (!assistant && !remoteAssistant) {
+      return yield* invariant(
+        command.type,
+        "Only the Project's coordinator or the user's Assistant can write Status.",
+      );
+    }
+  }
   if (change.kind === "remove") {
-    if (!statuses.some((status) => status.id === change.id)) {
+    if (!stored) {
       return yield* invariant(command.type, `There is no workstream '${change.id}'.`);
     }
     return yield* statusEvent(command, change.id, null);

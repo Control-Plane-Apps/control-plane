@@ -492,7 +492,8 @@ export const make = Effect.gen(function* () {
         return results(request);
       case "status.list":
         return statusList(request);
-      case "status.set":
+      case "status.set": // Older callers get the same ownership check.
+      case "status.setNonDecision":
         return statusSet(request);
       case "thread.find":
         return threadFind(request);

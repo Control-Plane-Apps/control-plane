@@ -209,7 +209,7 @@ export class StatusCoordinatorOnlyError extends Schema.TaggedError<StatusCoordin
   {},
 ) {
   override get message(): string {
-    return "Only the Project's coordinator can read or write Status.";
+    return "Only the Project's coordinator and authorized Assistant channels can access Status. Send decisions to your assigned manager or, if none, the Project coordinator. Managers escalate to the coordinator.";
   }
 }
 
@@ -219,7 +219,7 @@ export class StatusOtherProjectError extends Schema.TaggedError<StatusOtherProje
   {},
 ) {
   override get message(): string {
-    return "Only the user's Assistant can read or write another Project's Status. Omit projectId to use this Project's board.";
+    return "Only the user's Assistant can read or write another Project's Status. Omit projectId to use this Project's board. Send decisions to the owning Project's coordinator.";
   }
 }
 
@@ -601,7 +601,8 @@ export const StatusSetInput = Schema.Struct({
   ),
   clearDecision: Schema.optional(
     Schema.Boolean.annotate({
-      description: "true once the user has answered: removes the question.",
+      description:
+        "Owning coordinator only. Set true to remove the question once the user has answered.",
     }),
   ),
   remove: Schema.optional(
@@ -1189,7 +1190,7 @@ const StatusListTool = Tool.make("cp_status_list", {
 
 const StatusSetTool = Tool.make("cp_status_set", {
   description:
-    "Create, update or remove one workstream on the Project's Status board, which the user reads to see where everything stands and what needs them. Always supply kind. Decide requires question, recommendation and answer; your-move requires action, waiting requires waitingOn. Omitted fields for the same kind keep their value. Updating a summary preserves the age of an open question or action. Use queued for one-off work. For work backed by an existing Project schedule, set scheduleId to its ID. Schedules shows that work and the board and Overview exclude it from all counts. Use in-progress while work is underway and link the running agent. Act on each stale entry returned after every write: update it, mark it done, or remove it. Put a decision only the user can make on the workstream it blocks, with your recommendation; clear it once they answer. Set kind to done to hide finished work immediately and preserve it for cp_status_list with includeHidden. Use remove: true to explicitly remove an obsolete row. The Assistant can pass projectId to edit any Project in its reach (change kind, rewrite summary or detail, relink agents, clear a decision, remove a row); that Project's coordinator is told. It cannot check rows off or opt in to a recommendation for the user.",
+    "Create, update or remove one workstream on the Project's Status board, which the user reads to see where everything stands and what needs them. Always supply kind. Decide requires question, recommendation and answer; your-move requires action, waiting requires waitingOn. Omitted fields for the same kind keep their value. Updating a summary preserves the age of an open question or action. Use queued for one-off work. For work backed by an existing Project schedule, set scheduleId to its ID. Schedules shows that work and the board and Overview exclude it from all counts. Use in-progress while work is underway and link the running agent. Review stale entries after every write. Put a decision only the user can make on the workstream it blocks, with your recommendation; clear it once they answer. Set kind to done to hide finished work immediately and preserve it for cp_status_list with includeHidden. Use remove: true to explicitly remove an obsolete row. Only the owning Project's current top-level coordinator may create, edit, clear, replace or remove a decision row. Workers escalate to their assigned manager or otherwise to the coordinator. Managers escalate to the coordinator. The Assistant can pass projectId to edit other rows in reach. Pinned channels have no decision rights. It cannot check rows off or opt in to a recommendation for the user.",
   parameters: StatusSetInput,
   success: StatusSetResult,
   failure: StatusToolError,
