@@ -153,6 +153,7 @@ import {
   composerStripAttachments,
   type DraftComposerAttachment,
 } from "../lib/composerImages";
+import { createComposerAttachmentUploadQueue } from "../lib/composerAttachmentUploadQueue";
 import { attachComposerMedia } from "./attach-composer-media";
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 import { appAtomRegistry } from "./atom-registry";
@@ -2802,6 +2803,37 @@ it("previews image-only paste and keeps a pending camera photo on its originatin
   expect(getComposerDraftSnapshot(key).text).toContain("keep typing");
   expect(getComposerDraftSnapshot(key).attachments).toEqual([paste]);
   expect(getComposerDraftSnapshot(other)).toMatchObject({ text: "other draft", attachments: [] });
+});
+
+it("keeps rejected document paste out of the draft and preupload queue", async () => {
+  await waitForComposerDraftsLoaded();
+  const key = "env:denied-document";
+  const text = "Keep this text";
+  setComposerDraftText(key, text);
+  const actual =
+    await vi.importActual<typeof import("../lib/composerImages")>("../lib/composerImages");
+  vi.mocked(pickComposerMedia).mockImplementationOnce(actual.pickComposerMedia);
+  const error = await attachComposerMedia(
+    key,
+    { documents: { files: [], errors: ["Use Choose Files."], text, caret: 0 } },
+    1024,
+  );
+  expect(error).toContain("Choose Files");
+  const draft = getComposerDraftSnapshot(key);
+  expect(draft).toMatchObject({ text, attachments: [] });
+  const upload = vi.fn(async () => true);
+  const queue = createComposerAttachmentUploadQueue({ upload, onChange: () => {} });
+  try {
+    queue.sync(
+      draft.attachments.map((attachment) => ({
+        environmentId: EnvironmentId.make("env"),
+        attachment,
+      })),
+    );
+    expect(upload).not.toHaveBeenCalled();
+  } finally {
+    queue.dispose();
+  }
 });
 
 it("inserts a delayed document chip alongside later typing, retains the photo and removes only the PDF", async () => {

@@ -216,7 +216,7 @@ private final class ComposerTextView: UITextView {
     }
     // A clipboard containing just a serialized file URL grants no read access.
     if let value = pasteboard.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-       value.lowercased().hasPrefix("file://") {
+       value.lowercased().hasPrefix("file:/") {
       onPasteFiles?([])
       return
     }
@@ -457,6 +457,7 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
   let onComposerPasteImages = EventDispatcher()
   let onComposerPasteFiles = EventDispatcher()
   var maxFilePasteBytes = 0
+  private var documentPastes: [UUID: Task<Void, Never>] = [:]
   let onComposerContextPress = EventDispatcher()
   let onComposerPasteContext = EventDispatcher()
   let onComposerPasteText = EventDispatcher()
@@ -480,9 +481,14 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
       let limit = self.maxFilePasteBytes
       let caret = self.sourceSelection().end
       let text = self.textView.serializedText()
-      Task { @MainActor [weak self] in
+      let id = UUID()
+      self.documentPastes[id] = Task { @MainActor [weak self] in
+        defer { self?.documentPastes[id] = nil }
         var payload = await ComposerDocumentPaste.read(providers, limit: limit)
-        guard let self, self.window != nil else { return }
+        guard !Task.isCancelled, let self, self.window != nil else {
+          ComposerDocumentPaste.discard(payload)
+          return
+        }
         payload["text"] = text
         payload["caret"] = caret
         self.onComposerPasteFiles(payload)
@@ -620,6 +626,10 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
 
   public override func didMoveToWindow() {
     super.didMoveToWindow()
+    if window == nil {
+      for paste in documentPastes.values { paste.cancel() }
+      documentPastes.removeAll()
+    }
     guard window != nil, shouldAutoFocus, !didAutoFocus else {
       return
     }

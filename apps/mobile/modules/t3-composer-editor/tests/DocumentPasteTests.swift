@@ -42,6 +42,47 @@ enum DocumentPasteTests {
       UUID().uuidString + ".pdf")
     try bytes.write(to: local)
     defer { try? FileManager.default.removeItem(at: local) }
+    // A clipboard URL must never authorize a read, even when our process can
+    // already open the target. Exercise direct, relative and symlink aliases.
+    let folder = local.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    let alias = folder.appendingPathComponent("alias")
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: local)
+    defer {
+      try? FileManager.default.removeItem(at: alias)
+      try? FileManager.default.removeItem(at: folder)
+    }
+    let variants = [local, folder.appendingPathComponent("../" + local.lastPathComponent), alias]
+    let paths = variants.map { provider(.fileURL, "Private.pdf", $0.dataRepresentation) }
+    let ambiguous = provider(.data, "Private.pdf", local.dataRepresentation)
+    ambiguous.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) {
+      _ in fatalError("Ambiguous data must not request a URL")
+    }
+    let denied = await ComposerDocumentPaste.read(paths + [ambiguous], limit: 1024)
+    let unexpected = denied["files"] as! [[String: String]]
+    for item in unexpected {
+      try FileManager.default.removeItem(
+        at: ComposerDocumentPaste.directory.appendingPathComponent(item["token"]!))
+    }
+    precondition(unexpected.isEmpty, "A serialized URL staged private bytes")
+    precondition((denied["errors"] as! [String]).contains { $0.contains("Choose Files") })
+    // Only request the registered PDF, never its URL, including on failure.
+    let offline = NSItemProvider()
+    offline.registerFileRepresentation(
+      forTypeIdentifier: UTType.pdf.identifier, fileOptions: [], visibility: .all
+    ) { done in
+      done(nil, false, CocoaError(.fileReadNoSuchFile))
+      return nil
+    }
+    for item in [pdf, offline] {
+      item.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) {
+        _ in fatalError("Paste requested clipboard URL bytes")
+      }
+    }
+    let failed = await ComposerDocumentPaste.read([offline], limit: 1024)
+    precondition((failed["files"] as! [[String: String]]).isEmpty)
+    precondition((failed["errors"] as! [String]).contains { $0.contains("Choose Files") })
+
     let file = NSItemProvider()
     file.suggestedName = "From Files.pdf"
     file.registerFileRepresentation(
@@ -50,7 +91,7 @@ enum DocumentPasteTests {
       done(local, false, nil)
       return nil
     }
-    let result = await ComposerDocumentPaste.read([pdf, doc, text, fileURL, file], limit: 1024)
+    let result = await ComposerDocumentPaste.read([pdf, paths[0], doc, text, fileURL, file, offline], limit: 1024)
     let files = result["files"] as! [[String: String]]
     let urls = files.map { ComposerDocumentPaste.directory.appendingPathComponent($0["token"]!) }
     defer { urls.forEach { try? FileManager.default.removeItem(at: $0) } }
@@ -67,6 +108,16 @@ enum DocumentPasteTests {
     precondition(copy == bytes)
     let fileCopy = try Data(contentsOf: urls[3])
     precondition(fileCopy == bytes)
+    ComposerDocumentPaste.discard(result)
+    precondition(urls.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+    let original = try Data(contentsOf: local)
+    precondition(original == bytes)
+    let cancelled = await Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      let result = await ComposerDocumentPaste.read([file], limit: 1024)
+      return (result["files"] as! [[String: String]]).isEmpty
+    }.value
+    precondition(cancelled)
     let unsupported = await ComposerDocumentPaste.read([file], limit: 0)
     precondition((unsupported["files"] as! [[String: String]]).isEmpty)
     let oversized = await ComposerDocumentPaste.read([pdf], limit: 3)

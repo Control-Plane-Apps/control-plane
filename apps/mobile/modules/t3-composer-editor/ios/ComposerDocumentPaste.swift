@@ -60,7 +60,7 @@ enum ComposerDocumentPaste {
     }
     if let document { return document }
     if let namedType, !namedType.conforms(to: .image), types.contains(.data),
-      !types.contains(.fileURL)
+      !types.contains(where: { $0.conforms(to: .url) })
     {
       return .data
     }
@@ -68,12 +68,14 @@ enum ComposerDocumentPaste {
       && (namedType?.conforms(to: .image) == false
         || !types.contains(where: { $0.conforms(to: .image) }))
     {
+      // Intercept URL-only items so UIKit cannot insert a path as text.
       return .fileURL
     }
     return nil
   }
 
-  static func stage(_ url: URL, suggestedName: String?, type: UTType, limit: Int) throws -> Document
+  private static func stage(_ url: URL, suggestedName: String?, type: UTType, limit: Int) throws
+    -> Document
   {
     guard url.isFileURL, url.host?.isEmpty != false else { throw Failure.unreadable }
     let values = try url.resourceValues(forKeys: [
@@ -91,7 +93,7 @@ enum ComposerDocumentPaste {
     guard !name.isEmpty, name.utf16.count <= 255 else { throw Failure.unreadable }
     let inferred = UTType(filenameExtension: (name as NSString).pathExtension)
     let mime =
-      type == .data || type == .fileURL || type.conforms(to: .text)
+      type == .data || type.conforms(to: .text)
       ? inferred?.preferredMIMEType ?? type.preferredMIMEType : type.preferredMIMEType
     let reportedMime = mime.flatMap { $0.count <= 100 ? $0 : nil } ?? "application/octet-stream"
     let token = UUID().uuidString
@@ -123,43 +125,27 @@ enum ComposerDocumentPaste {
   private static func load(_ provider: NSItemProvider, type: UTType, limit: Int) async throws
     -> Document
   {
-    let name = provider.suggestedName
-    if type != .fileURL {
-      return try await withCheckedThrowingContinuation { continuation in
-        provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, _ in
-          continuation.resume(
-            with: Result {
-              guard let url else { throw Failure.unreadable }
-              return try stage(url, suggestedName: name, type: type, limit: limit)
-            })
-        }
-      }
+    // Never resolve a clipboard URL, even after a failed cloud download.
+    // Only consume the system copy of a registered content representation.
+    guard type != .fileURL, type.conforms(to: .data), !type.conforms(to: .url) else {
+      throw Failure.unreadable
     }
+    let name = provider.suggestedName
     return try await withCheckedThrowingContinuation { continuation in
-      provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+      provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, _ in
         continuation.resume(
           with: Result {
-            let url =
-              (item as? URL)
-              ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
-            // Never treat a pasted string as a path or use our own sandbox
-            // access to read a path supplied by another application.
-            guard let url, url.isFileURL, url.startAccessingSecurityScopedResource() else {
-              throw Failure.unreadable
-            }
-            defer { url.stopAccessingSecurityScopedResource() }
-            var result: Result<Document, Error>?
-            var error: NSError?
-            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &error) {
-              local in
-              result = Result {
-                try stage(local, suggestedName: url.lastPathComponent, type: type, limit: limit)
-              }
-            }
-            guard let result else { throw Failure.unreadable }
-            return try result.get()
+            guard let url else { throw Failure.unreadable }
+            return try stage(url, suggestedName: name, type: type, limit: limit)
           })
       }
+    }
+  }
+
+  static func discard(_ payload: [String: Any]) {
+    for file in payload["files"] as? [[String: String]] ?? [] {
+      guard let token = file["token"], let id = UUID(uuidString: token) else { continue }
+      try? FileManager.default.removeItem(at: directory.appendingPathComponent(id.uuidString))
     }
   }
 
@@ -187,29 +173,26 @@ enum ComposerDocumentPaste {
     }
     if providers.count > itemLimit { errors.insert("Paste up to eight files at a time.") }
     for provider in providers.prefix(itemLimit) {
+      if Task.isCancelled { break }
       let image = provider.registeredTypeIdentifiers.compactMap { UTType($0) }.first {
         $0.conforms(to: .image)
       }
       guard let type = documentType(provider) ?? image else {
-        errors.insert("Some items were not files.")
+        errors.insert("Some items were not files. Use Choose Files for documents.")
         continue
       }
       do {
-        let file: Document
-        do {
-          file = try await load(provider, type: type, limit: min(limit, byteLimit))
-        } catch Failure.unreadable
-          where type != .fileURL
-          && provider.registeredTypeIdentifiers.contains(UTType.fileURL.identifier)
-        {
-          file = try await load(provider, type: .fileURL, limit: min(limit, byteLimit))
-        }
+        let file = try await load(provider, type: type, limit: min(limit, byteLimit))
         files.append(file.payload)
       } catch Failure.tooLarge {
         errors.insert("A file exceeds the attachment size limit.")
       } catch {
         errors.insert("Could not read a file. Download it in Files or use Choose Files.")
       }
+    }
+    if Task.isCancelled {
+      discard(["files": files])
+      return ["files": [], "errors": []]
     }
     return ["files": files, "errors": errors.sorted()]
   }
