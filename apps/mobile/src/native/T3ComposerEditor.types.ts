@@ -1,3 +1,4 @@
+import type { ComposerDocumentPaste } from "../lib/composerImages";
 import type { OrchestrationMessageContext, ServerProviderSkill } from "@t3tools/contracts";
 import type { Ref } from "react";
 import type { StyleProp, TextStyle, ViewStyle } from "react-native";
@@ -57,6 +58,8 @@ export interface ComposerEditorProps {
   readonly textStyle?: StyleProp<TextStyle>;
   readonly onChangeText: (value: string) => void;
   readonly onSelectionChange?: (selection: ComposerEditorSelection) => void;
+  readonly maxFilePasteBytes?: number;
+  readonly onPasteFiles?: (paste: ComposerDocumentPaste) => void;
   readonly onPasteImages?: (uris: ReadonlyArray<string>) => void;
   readonly onContextPress?: (reference: {
     readonly source: string;

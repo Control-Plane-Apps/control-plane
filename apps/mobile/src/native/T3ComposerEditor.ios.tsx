@@ -1,3 +1,4 @@
+import type { ComposerDocumentPaste } from "../lib/composerImages";
 import { PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES } from "@t3tools/client-runtime/text-paste";
 import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts";
 import { collectComposerInlineTokens } from "@t3tools/shared/composerInlineTokens";
@@ -87,6 +88,8 @@ interface NativeComposerEditorProps extends ViewProps {
   readonly spellCheck: boolean;
   readonly onComposerChange: (event: NativeEditorEvent) => void;
   readonly onComposerSelectionChange?: (event: NativeSelectionEvent) => void;
+  readonly maxFilePasteBytes: number;
+  readonly onComposerPasteFiles?: (event: NativeSyntheticEvent<ComposerDocumentPaste>) => void;
   readonly onComposerPasteImages?: (event: NativePasteImagesEvent) => void;
   readonly onComposerContextPress?: (
     event: NativeSyntheticEvent<{ source: string; start: number; end: number }>,
@@ -337,6 +340,8 @@ export function ComposerEditor({
         setMostRecentEventCount(acknowledgedEventCount);
         forceNativeEventRender((sequence) => sequence + 1);
       }}
+      maxFilePasteBytes={props.maxFilePasteBytes ?? 0}
+      onComposerPasteFiles={(event) => props.onPasteFiles?.(event.nativeEvent)}
       onComposerPasteImages={(event) => onPasteImages?.(event.nativeEvent.uris)}
       onComposerContextPress={(event) => props.onContextPress?.(event.nativeEvent)}
       onComposerPasteContext={(event) => {

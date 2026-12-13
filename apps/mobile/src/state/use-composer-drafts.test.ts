@@ -153,6 +153,7 @@ import {
   composerStripAttachments,
   type DraftComposerAttachment,
 } from "../lib/composerImages";
+import { createComposerAttachmentUploadQueue } from "../lib/composerAttachmentUploadQueue";
 import { attachComposerMedia } from "./attach-composer-media";
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 import { appAtomRegistry } from "./atom-registry";
@@ -2802,6 +2803,84 @@ it("previews image-only paste and keeps a pending camera photo on its originatin
   expect(getComposerDraftSnapshot(key).text).toContain("keep typing");
   expect(getComposerDraftSnapshot(key).attachments).toEqual([paste]);
   expect(getComposerDraftSnapshot(other)).toMatchObject({ text: "other draft", attachments: [] });
+});
+
+it("keeps rejected document paste out of the draft and preupload queue", async () => {
+  await waitForComposerDraftsLoaded();
+  const key = "env:denied-document";
+  const text = "Keep this text";
+  setComposerDraftText(key, text);
+  const actual =
+    await vi.importActual<typeof import("../lib/composerImages")>("../lib/composerImages");
+  vi.mocked(pickComposerMedia).mockImplementationOnce(actual.pickComposerMedia);
+  const error = await attachComposerMedia(
+    key,
+    { documents: { files: [], errors: ["Use Choose Files."], text, caret: 0 } },
+    1024,
+  );
+  expect(error).toContain("Choose Files");
+  const draft = getComposerDraftSnapshot(key);
+  expect(draft).toMatchObject({ text, attachments: [] });
+  const upload = vi.fn(async () => true);
+  const queue = createComposerAttachmentUploadQueue({ upload, onChange: () => {} });
+  try {
+    queue.sync(
+      draft.attachments.map((attachment) => ({
+        environmentId: EnvironmentId.make("env"),
+        attachment,
+      })),
+    );
+    expect(upload).not.toHaveBeenCalled();
+  } finally {
+    queue.dispose();
+  }
+});
+
+it("inserts a delayed document chip alongside later typing, retains the photo and removes only the PDF", async () => {
+  await waitForComposerDraftsLoaded();
+  const key = "env:pdf";
+  const photo = {
+    id: "photo",
+    type: "image" as const,
+    name: "photo.png",
+    mimeType: "image/png",
+    sizeBytes: 3,
+    previewUri: "data:image/png;base64,YWJj",
+    dataUrl: "data:image/png;base64,YWJj",
+  };
+  const file = {
+    id: "pdf",
+    type: "file" as const,
+    name: "Inspection.pdf",
+    mimeType: "application/pdf",
+    sizeBytes: 24,
+    fileUri: "file:///documents/t3-composer-attachments/abc-Inspection.pdf",
+  };
+  appendComposerDraftAttachments(key, [photo]);
+  setComposerDraftText(key, "Inspect this later");
+  vi.mocked(pickComposerMedia).mockResolvedValueOnce({ attachments: [file], error: null });
+  await attachComposerMedia(
+    key,
+    {
+      documents: {
+        text: "Inspect",
+        caret: 7,
+        errors: [],
+        files: [{ token: "token", name: file.name, mimeType: file.mimeType }],
+      },
+    },
+    1024,
+  );
+  const draft = getComposerDraftSnapshot(key);
+  expect(draft.text).toContain("Inspect this later");
+  expect(draft.text).not.toContain("file://");
+  expect(draft.context?.records).toContainEqual(expect.objectContaining({ attachmentId: "pdf" }));
+  expect(draft.attachments.map((item) => item.id)).toEqual(["photo", "pdf"]);
+  await flushComposerDrafts();
+  expect(composerDraftFileMocks.getDocument()).toContain(file.name);
+  removeComposerDraftAttachment(key, file.id);
+  expect(getComposerDraftSnapshot(key).attachments).toEqual([photo]);
+  expect(getComposerDraftSnapshot(key).text.trim()).toBe("Inspect this later");
 });
 
 it("discards late media after Send even when the next draft repeats the selected text", async () => {

@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
   documentUri: "file:///documents",
+  staged: new Map<string, Uint8Array>(),
   createAssetUrl: vi.fn(),
   createUploadUrl: Symbol("create-upload-url"),
   executeAtomQuery: vi.fn(),
@@ -91,19 +92,36 @@ beforeEach(() => {
 });
 
 vi.mock("expo-file-system", () => ({
+  Directory: class {
+    readonly uri: string;
+    constructor(parent: string | { uri: string }, name: string) {
+      this.uri = (typeof parent === "string" ? parent : parent.uri) + "/" + name;
+    }
+    create() {}
+  },
   File: class {
     readonly uri: string;
     get exists() {
       return !mocks.missingFileUris.has(this.uri);
     }
-    constructor(uri: string, name?: string) {
+    constructor(parent: string | { uri: string }, name?: string) {
+      const uri = typeof parent === "string" ? parent : parent.uri;
       this.uri = name ? `${uri}/${name}` : uri;
+    }
+    get size() {
+      return mocks.staged.get(this.uri)?.byteLength ?? null;
+    }
+    async copy(to: { uri: string }) {
+      const bytes = mocks.staged.get(this.uri);
+      if (!bytes) throw new Error("missing staged bytes");
+      mocks.staged.set(to.uri, bytes.slice());
     }
     create() {}
     write(bytes: string, options: unknown) {
       mocks.writeFile(this.uri, bytes, options);
     }
     delete() {
+      mocks.staged.delete(this.uri);
       mocks.deleteFile(this.uri);
     }
 
@@ -121,6 +139,7 @@ vi.mock("expo-file-system", () => ({
       return { uri: mocks.documentUri };
     },
   },
+  FileMode: { ReadOnly: "r", WriteOnly: "w" },
   UploadType: { BINARY_CONTENT: 0 },
 }));
 
@@ -130,7 +149,7 @@ import {
   withUploadedMobileAttachmentReferences,
   validateDraftFileAttachments,
 } from "./attachmentUpload";
-import type { DraftComposerAttachment } from "./composerImages";
+import { pickComposerMedia, type DraftComposerAttachment } from "./composerImages";
 
 const environmentId = EnvironmentId.make("environment-1");
 const MINTED_ID = "pending-00000000-0000-4000-8000-000000000001-pdf";
@@ -466,6 +485,34 @@ describe("prepareTurnAttachments", () => {
       mimeType: "image/png",
       sizeBytes: 3,
     });
+  });
+
+  it("copies a pasted PDF into the draft and uploads original bytes without a phone path on the wire", async () => {
+    const token = "01234567-89ab-4cde-8012-3456789abcde";
+    const staged = "file:///cache/t3-composer-documents/" + token;
+    const bytes = new TextEncoder().encode("%PDF-1.4\nsynthetic\n%%EOF");
+    mocks.staged.set(staged, bytes);
+    const name = "Inspection #1.pdf";
+    const mimeType = "application/pdf";
+    const result = await pickComposerMedia({
+      source: { documents: { files: [{ token, name, mimeType }], text: "", caret: 0, errors: [] } },
+      existingCount: 0,
+      maxFileBytes: 1024,
+    });
+    expect(result.error).toBeNull();
+    expect(mocks.staged.has(staged)).toBe(false);
+    const prepared = await prepareTurnAttachments({
+      environmentId,
+      attachments: result.attachments,
+    });
+    expect(prepared.status).toBe("ready");
+    if (prepared.status !== "ready") return;
+    expect(mocks.upload).toHaveBeenCalledOnce();
+    expect(mocks.staged.get(mocks.upload.mock.calls[0]![0])).toEqual(bytes);
+    expect(prepared.attachments).toEqual([
+      { type: "file", name, mimeType, sizeBytes: bytes.byteLength, id: MINTED_ID },
+    ]);
+    mocks.staged.clear();
   });
 
   it("uploads generic file bytes directly and keeps mixed attachment order", async () => {

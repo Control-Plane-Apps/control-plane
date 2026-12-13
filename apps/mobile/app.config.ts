@@ -185,7 +185,7 @@ const config: ExpoConfig = {
   slug: "control-plane",
   platforms: ["ios", "android"],
   scheme: variant.scheme,
-  version: "2.0.0",
+  version: "2.0.1",
   runtimeVersion: {
     // Development manifests resolve on every launch, so avoid fingerprint's
     // expensive native-project calculation there. Preview and production stay
@@ -344,7 +344,7 @@ const config: ExpoConfig = {
       "expo-camera",
       {
         cameraPermission:
-          "Allow Control Plane to access your camera so you can scan pairing QR codes.",
+          "Allow Control Plane to take photos for messages and scan pairing QR codes.",
         microphonePermission: false,
         barcodeScannerEnabled: true,
         recordAudioAndroid: false,

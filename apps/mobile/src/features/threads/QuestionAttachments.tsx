@@ -136,7 +136,7 @@ export function QuestionAttachments(props: {
             })
           : await pickComposerMedia({
               existingCount,
-              maxVideoBytes: capabilities?.fileAttachments?.maxUploadBytes,
+              maxFileBytes: capabilities?.fileAttachments?.maxUploadBytes,
             });
       const picked = "files" in result ? result.files : result.attachments;
       // Resolution on another client clears the reservation while the picker is open.

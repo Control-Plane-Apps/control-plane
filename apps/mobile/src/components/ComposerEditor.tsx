@@ -219,6 +219,9 @@ function EditorSession({
               }
         }
         clipboardFragment={clipboardFragment ?? undefined}
+        onPasteFiles={(paste) => {
+          if (isCurrentEditor()) props.onPasteFiles?.(paste);
+        }}
         onPasteImages={
           props.onPasteImages &&
           ((uris) => {
