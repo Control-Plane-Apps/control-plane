@@ -5,7 +5,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import { useUsage, type EnvironmentUsageStatus, type UsageView } from "./usage";
 
-const testState = vi.hoisted(() => ({ environments: [] as EnvironmentUsageStatus[] }));
+const testState = vi.hoisted(() => ({
+  environments: [] as EnvironmentUsageStatus[],
+  refresh: vi.fn(),
+}));
+vi.mock("../rpc/atomRegistry", () => ({ appAtomRegistry: { refresh: testState.refresh } }));
+vi.mock("./server", () => ({
+  serverEnvironment: {
+    usageSummary: ({ environmentId }: { environmentId: string }) => environmentId,
+  },
+}));
 vi.mock("@effect/atom-react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@effect/atom-react")>()),
   useAtomValue: () => testState.environments,
@@ -151,6 +160,50 @@ describe("usage environment selection", () => {
     await select("b");
     expect(latest.merged.costUsd).toBe(20);
     expect(latest.merged.duplicateSources).toEqual([]);
+  });
+
+  it("rechecks only stale, selected summaries when returning from Limits", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-09-04T12:00:30Z"));
+    try {
+      await select("b", "slow");
+      latest.refreshStale();
+      expect(testState.refresh).not.toHaveBeenCalled();
+      now.mockReturnValue(Date.parse("2026-09-04T12:01:01Z"));
+      latest.refreshStale();
+      expect(testState.refresh.mock.calls).toEqual([["b"]]);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("keeps one unpriced Astra row across duplicate linked sources", async () => {
+    testState.environments = ["a", "b"].map((id) => {
+      const entry = environment(id, 0, "shared");
+      const summary = entry.summary!;
+      return {
+        ...entry,
+        summary: {
+          ...summary,
+          buckets: summary.buckets.map((bucket) => ({
+            ...bucket,
+            model: "gpt-6.3-astra",
+            costSource: "unpriced" as const,
+            unpricedRecords: 1,
+          })),
+        },
+      };
+    });
+    await select("a", "b");
+    expect(latest.merged.models).toEqual([
+      expect.objectContaining({
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        records: 1,
+        totalTokens: 150,
+        unpricedRecords: 1,
+      }),
+    ]);
+    expect(latest.merged.duplicateSources).toHaveLength(1);
   });
 
   it("keeps selected cached results visible during a refresh", async () => {

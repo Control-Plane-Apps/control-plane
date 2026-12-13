@@ -70,6 +70,7 @@ export interface UsageView {
    * improve by waiting on them, so they must not read as "still reporting".
    */
   readonly isPartial: boolean;
+  readonly refreshStale: () => void;
   readonly refresh: (input?: UsageSummaryInput) => Promise<void>;
 }
 
@@ -148,6 +149,15 @@ export function useUsage(
     selectedEnvironments,
     isPending: answeredCount === 0 && stillReporting > 0,
     isPartial: answeredCount > 0 && stillReporting > 0,
+    // A mounted window can outlive the query freshness interval while
+    // Limits is visible. Recheck it without forcing a pricing download.
+    refreshStale: () => {
+      for (const { environmentId, summary, isPending } of selectedEnvironments) {
+        if (!isPending && (summary === null || Date.now() - Date.parse(summary.readAt) >= 60_000)) {
+          appAtomRegistry.refresh(serverEnvironment.usageSummary({ environmentId, input }));
+        }
+      }
+    },
     refresh,
   };
 }

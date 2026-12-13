@@ -112,10 +112,15 @@ export function UsagePage() {
     useState<ReadonlySet<EnvironmentId> | null>(null);
   const { days: windowDays, window } = windowSelection;
   const isPast24Hours = windowDays === 1;
-  const { merged, environments, selectedEnvironments, isPending, isPartial, refresh } = useUsage(
-    window,
-    selectedEnvironmentIds,
-  );
+  const {
+    merged,
+    environments,
+    selectedEnvironments,
+    isPending,
+    isPartial,
+    refresh,
+    refreshStale,
+  } = useUsage(window, selectedEnvironmentIds);
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
     reportFailure: false,
@@ -162,6 +167,19 @@ export function UsagePage() {
   };
   const selectMetric = (nextMetric: UsageMetric) => {
     if (nextMetric === "limits") setLimitsNow(Date.now());
+    else if (showingLimits) {
+      // Limits can stay open across a day boundary or a rolling window change.
+      const current = makeWindow(windowDays, undefined, isPast24Hours ? "hour" : "day");
+      if (
+        current.untilDay !== window.untilDay ||
+        current.untilTime !== window.untilTime ||
+        current.timeZone !== window.timeZone
+      ) {
+        setWindowSelection({ days: windowDays, window: current });
+      } else {
+        refreshStale();
+      }
+    }
     const nextPreferences = { metric: nextMetric, windowDays };
     setPreferences(nextPreferences);
     saveUsagePagePreferences(nextPreferences);
@@ -450,7 +468,8 @@ export function UsagePage() {
                     </p>
                     {merged.costQuality.unpricedShare > 0 ? (
                       <p className="text-xs text-muted-foreground">
-                        Excludes {formatPercent(merged.costQuality.unpricedShare)} unpriced records
+                        Costs exclude {formatPercent(merged.costQuality.unpricedShare)} unpriced
+                        records. Token totals include them.
                       </p>
                     ) : null}
                   </section>
@@ -481,60 +500,66 @@ export function UsagePage() {
                     </div>
 
                     {breakdown === "model" ? (
-                      <table className="w-full table-fixed text-sm">
-                        <colgroup>
-                          <col className="w-2/5" />
-                          <col className="w-1/5" />
-                          <col className="w-1/5" />
-                          <col className="w-1/5" />
-                        </colgroup>
-                        <thead>
-                          <tr className="border-b border-border text-left text-xs text-muted-foreground">
-                            <th className="py-2 font-normal">Model</th>
-                            <th className="py-2 text-right font-normal">Cost</th>
-                            <th className="py-2 text-right font-normal">Share</th>
-                            <th className="py-2 text-right font-normal">Tokens</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {breakdownModels.length === 0 ? (
-                            <tr>
-                              <td colSpan={4} className="py-6 text-center text-muted-foreground">
-                                No activity in this window.
-                              </td>
+                      <div className="overflow-x-auto">
+                        <table className="w-full min-w-[21rem] text-sm [&_td+td]:pl-2 [&_th+th]:pl-2">
+                          <thead>
+                            <tr className="border-b border-border text-left text-xs text-muted-foreground">
+                              <th className="py-2 font-normal">Model</th>
+                              <th className="py-2 text-right font-normal">Cost</th>
+                              <th className="py-2 text-right font-normal">Cost share</th>
+                              <th className="py-2 text-right font-normal">Tokens</th>
                             </tr>
-                          ) : (
-                            breakdownModels.map((model) => (
-                              <tr
-                                key={`${model.provider}:${model.model}`}
-                                className="border-b border-border/50 transition-colors hover:bg-muted/50"
-                              >
-                                <td className="py-2 text-foreground">
-                                  <span className="flex items-center gap-2">
-                                    <ProviderMark provider={model.provider} className="size-3.5" />
-                                    {model.model}
-                                  </span>
-                                </td>
-                                <td className="py-2 text-right text-foreground tabular-nums">
-                                  {isModelCostUnknown(model) ? (
-                                    <span className="text-muted-foreground">Unpriced</span>
-                                  ) : (
-                                    formatUsd(model.costUsd)
-                                  )}
-                                </td>
-                                <td className="py-2 text-right text-muted-foreground tabular-nums">
-                                  {isModelCostUnknown(model)
-                                    ? "Unpriced"
-                                    : formatPercent(model.costShare)}
-                                </td>
-                                <td className="py-2 text-right text-muted-foreground tabular-nums">
-                                  {formatTokens(model.totalTokens)}
+                          </thead>
+                          <tbody>
+                            {breakdownModels.length === 0 ? (
+                              <tr>
+                                <td colSpan={4} className="py-6 text-center text-muted-foreground">
+                                  No activity in this window.
                                 </td>
                               </tr>
-                            ))
-                          )}
-                        </tbody>
-                      </table>
+                            ) : (
+                              breakdownModels.map((model) => (
+                                <tr
+                                  key={`${model.provider}:${model.model}`}
+                                  className="border-b border-border/50 transition-colors hover:bg-muted/50"
+                                >
+                                  <td className="py-2 text-foreground">
+                                    <span className="flex items-center gap-2">
+                                      <ProviderMark
+                                        provider={model.provider}
+                                        className="size-3.5"
+                                      />
+                                      <span className="wrap-anywhere">
+                                        {model.model}
+                                        <span className="block text-xs text-muted-foreground">
+                                          {PROVIDER_PRESENTATION[model.provider].label} ·{" "}
+                                          {formatCount(model.records)}{" "}
+                                          {model.records === 1 ? "record" : "records"}
+                                        </span>
+                                      </span>
+                                    </span>
+                                  </td>
+                                  <td className="py-2 text-right text-foreground tabular-nums">
+                                    {isModelCostUnknown(model) ? (
+                                      <span className="text-muted-foreground">Unpriced</span>
+                                    ) : (
+                                      formatUsd(model.costUsd)
+                                    )}
+                                  </td>
+                                  <td className="py-2 text-right text-muted-foreground tabular-nums">
+                                    {isModelCostUnknown(model)
+                                      ? "N/A"
+                                      : formatPercent(model.costShare)}
+                                  </td>
+                                  <td className="py-2 text-right text-muted-foreground tabular-nums">
+                                    {formatTokens(model.totalTokens)}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
                     ) : (
                       <table className="w-full table-fixed text-sm">
                         <colgroup>

@@ -5,6 +5,7 @@ import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({
+  refreshStale: vi.fn(),
   presentations: new Map(),
   refreshProviders: vi.fn(async () => undefined),
   metric: "limits",
@@ -46,6 +47,7 @@ vi.mock("../../state/usage", () => ({
     ],
     isPending: false,
     isPartial: false,
+    refreshStale: state.refreshStale,
     refresh: async () => undefined,
   }),
 }));
@@ -97,6 +99,7 @@ beforeEach(() => {
   environmentNumber += 1;
   state.metric = "limits";
   state.refreshProviders.mockClear();
+  state.refreshStale.mockClear();
   state.presentations = new Map([
     [
       EnvironmentId.make(`test-${environmentNumber}`),
@@ -183,6 +186,7 @@ it("uses the current time when returning to limits from tokens", async () => {
       .props.onValueChange([metric]);
   };
   await act(() => selectMetric("tokens"));
+  expect(state.refreshStale).toHaveBeenCalledTimes(1);
   vi.mocked(Date.now).mockReturnValue(Date.parse("2026-09-11T13:00:00Z"));
   await act(() => selectMetric("limits"));
   expect(
