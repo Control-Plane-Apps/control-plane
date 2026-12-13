@@ -43,7 +43,7 @@ describe("Lucive mapping", () => {
   const state = {
     tasks: [
       wire("day", { scheduledDate: "2026-11-13", reminderTime: "09:30", sortOrder: 2 }),
-      wire("committed", { sortOrder: 1 }),
+      wire("committed", { title: " Review  ", sortOrder: 1 }),
       wire("month-backlog", { backlogHorizon: "month", sortOrder: 3 }),
       wire("template", {
         isTemplate: true,
@@ -79,6 +79,7 @@ describe("Lucive mapping", () => {
   it("gives each live task one home and its series' rule, in Lucive's order", () => {
     const tasks = controlPlaneTasksFromLucive(state, "2026-11-13");
     expect(tasks.map((t) => t.id)).toEqual(["committed", "day", "month-backlog", "instance"]);
+    expect(tasks[0]!.title).toBe("Review");
     expect(tasks[0]!.home).toEqual({
       kind: "period",
       horizon: "week",

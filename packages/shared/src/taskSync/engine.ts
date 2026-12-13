@@ -82,6 +82,8 @@ export function emptyTaskSyncState(): TaskSyncPersistedState {
 export interface TaskSyncApply {
   readonly tasks: ReadonlyArray<Task>;
   readonly removedTaskIds: ReadonlyArray<string>;
+  /** Cloud record versions, including tombstones, for the event-store writer. */
+  readonly removedTaskVersions: Readonly<Record<string, string>>;
   readonly intents: ReadonlyArray<TaskIntent>;
   readonly removedIntents: ReadonlyArray<{ horizon: TaskHorizon; startsOn: string }>;
 }
@@ -125,6 +127,16 @@ export interface TaskSyncEngineDeps {
   readonly now: () => Date;
   readonly newId: () => string;
   readonly log?: (message: string, detail?: unknown) => void;
+}
+
+// The mirror includes pending edits, even ones queued during a push.
+// Once a deletion has synced, its version must still guard later pages.
+// Never use local receipt time: a real restore can predate receipt.
+type VersionedRecord = Pick<WireTaskWithSeq, "updatedAt" | "deletedAt">;
+function staleReplay(stored: VersionedRecord | undefined, incoming: VersionedRecord): boolean {
+  if (stored === undefined) return false;
+  const order = Date.parse(stored.updatedAt) - Date.parse(incoming.updatedAt);
+  return order > 0 || (order === 0 && stored.deletedAt !== null && incoming.deletedAt === null);
 }
 
 const PULL_PAGE_GUARD = 200;
@@ -486,12 +498,23 @@ export class TaskSyncEngine {
     const pulledPeriodIds = new Set<string>();
     for (let page = 0; page < PULL_PAGE_GUARD; page += 1) {
       const result = await this.requireClient().changes(token, state.cursor);
-      for (const task of result.tasks) state.mirror.tasks[task.id] = task;
+      for (const task of result.tasks) {
+        if (staleReplay(state.mirror.tasks[task.id], task)) continue;
+        state.mirror.tasks[task.id] = task;
+      }
       for (const period of result.periods) {
+        // A period remap adopts another device's row, even when its
+        // focus predates our temporary copy. Protect pending edits only.
+        if (
+          state.outbox.periods[period.id] !== undefined &&
+          staleReplay(state.mirror.periods[period.id], period)
+        )
+          continue;
         state.mirror.periods[period.id] = period;
         pulledPeriodIds.add(period.id);
       }
       for (const membership of result.memberships) {
+        if (staleReplay(state.mirror.memberships[membership.id], membership)) continue;
         state.mirror.memberships[membership.id] = membership;
       }
       if (result.tasks.length + result.periods.length + result.memberships.length > 0) {
@@ -570,7 +593,11 @@ export class TaskSyncEngine {
     const today = this.localDate();
     const tasks = controlPlaneTasksFromLucive(mirror, today);
     const live = new Set(tasks.map((task) => task.id as string));
-    const removedTaskIds = mirror.tasks.filter((task) => !live.has(task.id)).map((task) => task.id);
+    const removed = mirror.tasks.filter((task) => !live.has(task.id));
+    const removedTaskIds = removed.map((task) => task.id);
+    const removedTaskVersions = Object.fromEntries(
+      removed.map((task) => [task.id, task.updatedAt]),
+    );
     const intents = controlPlaneIntentsFromLucive(mirror);
     const removedIntents = mirror.periods
       .filter(
@@ -579,7 +606,7 @@ export class TaskSyncEngine {
           (period.deletedAt !== null || (period.focus ?? "").trim().length === 0),
       )
       .map((period) => ({ horizon: period.horizon as TaskHorizon, startsOn: period.startsOn }));
-    await this.deps.apply({ tasks, removedTaskIds, intents, removedIntents });
+    await this.deps.apply({ tasks, removedTaskIds, removedTaskVersions, intents, removedIntents });
   }
 
   private localDate(): string {
@@ -664,7 +691,8 @@ export class TaskSyncEngine {
 
   /** Is the engine signed in and past its first merge, so edits should queue? */
   private async queuing(): Promise<boolean> {
-    if (this.deps.client === null) return false;
+    // A missing build key disables transport. An already merged account
+    // still needs its edits recorded at edit time, including deletions.
     const state = await this.load();
     return state.account !== undefined && state.initialMergeDone === true;
   }

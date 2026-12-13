@@ -25,6 +25,7 @@ import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { ServerConfig } from "../config.ts";
@@ -101,6 +102,7 @@ function toTaskSyncError(error: unknown): TaskSyncError {
 
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig;
+  const sql = yield* SqlClient.SqlClient;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const orchestration = yield* OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery;
@@ -170,13 +172,36 @@ const make = Effect.gen(function* () {
           Effect.orDie,
         ),
       ),
-    apply: (changes) =>
-      runPromise(
+    apply: async (changes) => {
+      // The projection drops deleted tasks. Recover their version from
+      // the event stream, including edits made by older offline builds.
+      const heads = await runPromise(sql<{
+        id: string;
+        updated: string | null;
+        occurred: string | null;
+      }>`
+        SELECT e.stream_id AS id, json_extract(e.payload_json, '$.task.updatedAt') AS updated,
+               CASE WHEN e.command_id LIKE 'task-sync:%' THEN NULL ELSE e.occurred_at END AS occurred
+        FROM orchestration_events e
+        JOIN (
+          SELECT MAX(sequence) AS head FROM orchestration_events
+          WHERE aggregate_kind = 'task' AND event_type = 'task.updated' GROUP BY stream_id
+        ) latest ON e.sequence = latest.head
+      `);
+      const localVersions = Object.fromEntries(
+        heads.map(({ id, updated, occurred }) => [
+          id,
+          { updated, deleted: updated === null ? occurred : null },
+        ]),
+      );
+      await runPromise(
         orchestration
           .dispatch({
             type: "task.sync.apply",
             commandId: CommandId.make(`${SYNC_COMMAND_PREFIX}${NodeCrypto.randomUUID()}`),
             tasks: changes.tasks,
+            localVersions,
+            removedTaskVersions: changes.removedTaskVersions,
             removedTaskIds: changes.removedTaskIds.map((id) => TaskId.make(id)),
             intents: changes.intents,
             removedIntents: changes.removedIntents,
@@ -184,7 +209,8 @@ const make = Effect.gen(function* () {
           })
           // "Nothing changed" is the quiet case.
           .pipe(Effect.ignore),
-      ),
+      );
+    },
   });
 
   // Pre-launch preview, for buying the first subscription before Task Sync is
@@ -205,6 +231,7 @@ const make = Effect.gen(function* () {
 
   let debounce: ReturnType<typeof setTimeout> | null = null;
   const scheduleSync = () => {
+    if (client === null) return;
     if (debounce !== null) clearTimeout(debounce);
     debounce = setTimeout(() => {
       debounce = null;
@@ -234,9 +261,9 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const events = yield* orchestration.subscribeDomainEvents;
+  yield* forkParked(Stream.runForEach(events, onEvent));
   if (client !== null) {
-    const events = yield* orchestration.subscribeDomainEvents;
-    yield* forkParked(Stream.runForEach(events, onEvent));
     yield* forkParked(
       Effect.promise(() => engine.sync()).pipe(
         Effect.repeat(Schedule.spaced(SYNC_INTERVAL)),

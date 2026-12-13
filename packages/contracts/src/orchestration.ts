@@ -2249,6 +2249,16 @@ const TaskSyncApplyCommand = Schema.Struct({
   commandId: CommandId,
   tasks: Schema.Array(Task),
   removedTaskIds: Schema.Array(TaskId),
+  removedTaskVersions: Schema.optional(Schema.Record(Schema.String, IsoDateTime)),
+  localVersions: Schema.optional(
+    Schema.Record(
+      Schema.String,
+      Schema.Struct({
+        updated: Schema.NullOr(IsoDateTime),
+        deleted: Schema.NullOr(IsoDateTime),
+      }),
+    ),
+  ),
   intents: Schema.Array(TaskIntent),
   removedIntents: Schema.Array(Schema.Struct({ horizon: TaskHorizon, startsOn: TaskLocalDate })),
   createdAt: IsoDateTime,
