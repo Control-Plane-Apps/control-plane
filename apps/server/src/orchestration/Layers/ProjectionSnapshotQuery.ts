@@ -1373,6 +1373,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     session: Schema.NullOr(ProjectionThreadSessionDbRowSchema),
     hasLinks: Schema.Number,
   });
+  // The partial user index already stores replyTo. Avoid fetching a potentially
+  // large prompt from the message table for every latest turn on reconnect.
   const readShellCoreRows = (filter: Fragment, single: boolean) =>
     sql`${
       single
@@ -1386,7 +1388,10 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         turns.turn_id AS "turnId", turns.state, turns.requested_at AS "requestedAt", turns.started_at AS "startedAt",
         turns.completed_at AS "completedAt", turns.assistant_message_id AS "assistantMessageId",
         turns.source_proposed_plan_thread_id AS "sourceProposedPlanThreadId", turns.source_proposed_plan_id AS "sourceProposedPlanId",
-        json_extract(pm.source_json, '$.replyTo') AS "replyTo", ${noticeSourceColumn()} AS "noticeSource",
+        (SELECT json_extract(pm.source_json, '$.replyTo')
+           FROM projection_thread_messages pm INDEXED BY idx_projection_thread_messages_user_requests
+          WHERE pm.thread_id=threads.thread_id AND pm.message_id=turns.pending_message_id AND pm.role='user'
+        ) AS "replyTo", ${noticeSourceColumn()} AS "noticeSource",
         sessions.status, sessions.provider_name AS "providerName", sessions.provider_instance_id AS "providerInstanceId",
         sessions.provider_session_id AS "providerSessionId", sessions.provider_thread_id AS "providerThreadId",
         sessions.runtime_mode AS "sessionRuntimeMode", sessions.active_turn_id AS "activeTurnId",
@@ -1401,7 +1406,6 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         AND json_extract(coordinator.assistant_json,'$.coordinatorThreadId')=threads.thread_id`
           : sql`LEFT JOIN coordinators coordinator ON coordinator.project_id=threads.project_id AND coordinator.thread_id=threads.thread_id`
       }
-      LEFT JOIN projection_thread_messages pm ON pm.message_id=turns.pending_message_id
       ${filter}
     `.pipe(
       Effect.map((rows) =>
@@ -1528,9 +1532,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   });
 
   const listThreadMessageRowsByThread = SqlSchema.findAll({
-    Request: ThreadIdLookupInput,
+    Request: Schema.Struct({ threadId: ThreadId, turnId: Schema.optional(TurnId) }),
     Result: ProjectionThreadMessageDbRowSchema,
-    execute: ({ threadId }) =>
+    execute: ({ threadId, turnId }) =>
       sql`
         SELECT
           message_id AS "messageId",
@@ -1545,7 +1549,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           created_at AS "createdAt",
           updated_at AS "updatedAt"
         FROM projection_thread_messages
+        ${turnId !== undefined ? sql`INDEXED BY idx_projection_thread_messages_thread_turn` : sql``}
         WHERE thread_id = ${threadId}
+        ${turnId === undefined ? sql`` : sql`AND turn_id = ${turnId}`}
         ORDER BY created_at ASC, message_id ASC
       `,
   });
@@ -3687,6 +3693,8 @@ pending_approval_requests AS (
     handoff?: HandoffReadScope,
   ) =>
     Effect.gen(function* () {
+      const messageTurnId =
+        activityRead.mode === "raw" ? activityRead.query?.messageTurnId : undefined;
       const activitiesEffect =
         activityRead.mode === "client"
           ? listProjectedThreadActivities(threadId, bounds)
@@ -3762,7 +3770,12 @@ pending_approval_requests AS (
           ),
         ),
         (bounds === undefined
-          ? listThreadMessageRowsByThread({ threadId })
+          ? messageTurnId === null
+            ? Effect.succeed([])
+            : listThreadMessageRowsByThread({
+                threadId,
+                ...(messageTurnId === undefined ? {} : { turnId: messageTurnId }),
+              })
           : listThreadMessageRowsByThreadWindow({ threadId, ...bounds })
         ).pipe(
           Effect.mapError(

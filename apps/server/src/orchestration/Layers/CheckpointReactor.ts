@@ -195,9 +195,12 @@ const make = Effect.gen(function* () {
       : Option.none();
   });
 
-  const resolveThreadDetail = Effect.fn("resolveThreadDetail")(function* (threadId: ThreadId) {
+  const resolveThreadDetail = Effect.fn("resolveThreadDetail")(function* (
+    threadId: ThreadId,
+    messageTurnId: TurnId | null = null,
+  ) {
     return yield* projectionSnapshotQuery
-      .getThreadDetailById(threadId, { activityKinds: [] })
+      .getThreadDetailById(threadId, { activityKinds: [], messageTurnId })
       .pipe(Effect.map(Option.getOrUndefined));
   });
 
@@ -404,7 +407,7 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      const thread = yield* resolveThreadDetail(event.threadId);
+      const thread = yield* resolveThreadDetail(event.threadId, turnId);
       if (!thread) {
         return;
       }
@@ -1017,7 +1020,9 @@ const make = Effect.gen(function* () {
 
     if (event.type === "turn.completed" || event.type === "turn.aborted") {
       const turnId = toTurnId(event.turnId);
-      const thread = yield* resolveThreadDetail(event.threadId);
+      const thread = yield* projectionSnapshotQuery
+        .getThreadShellById(event.threadId)
+        .pipe(Effect.map(Option.getOrUndefined));
       const startedTurnId = startedTurns.get(event.threadId);
       const isTrackedTurn = sameId(startedTurnId, turnId);
       if (isTrackedTurn) startedTurns.delete(event.threadId);

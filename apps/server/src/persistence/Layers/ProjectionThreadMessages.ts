@@ -235,7 +235,7 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
   const listProjectionThreadMessageRows = SqlSchema.findAll({
     Request: ListProjectionThreadMessagesInput,
     Result: ProjectionThreadMessageDbRowSchema,
-    execute: ({ threadId }) =>
+    execute: ({ threadId, users }) =>
       sql`
         SELECT
           message_id AS "messageId",
@@ -250,8 +250,11 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
           created_at AS "createdAt",
           updated_at AS "updatedAt"
         FROM projection_thread_messages
+        ${users === "all" ? sql`INDEXED BY idx_projection_thread_messages_user_requests` : sql``}
         WHERE thread_id = ${threadId}
+        ${users ? sql`AND role = 'user'` : sql``}
         ORDER BY created_at ASC, message_id ASC
+        ${users === "first" ? sql`LIMIT 1` : sql``}
       `,
   });
 

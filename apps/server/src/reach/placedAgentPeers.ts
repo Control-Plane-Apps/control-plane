@@ -193,7 +193,7 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
         if (receipt.duplicate)
           return { threadId, title, queued, duplicate: true, coordinatorNotified: false, machine };
       } else {
-        const history = yield* rows.listByThreadId({ threadId });
+        const history = yield* rows.listByThreadId({ threadId, users: "all" });
         const budget = decidePeerBudget({
           limits: project.assistant?.peerMessageLimits,
           window: peerWindow(

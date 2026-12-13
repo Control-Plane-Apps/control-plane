@@ -46,6 +46,7 @@ export type AppendStreamingProjectionThreadMessage =
   typeof AppendStreamingProjectionThreadMessage.Type;
 
 export const ListProjectionThreadMessagesInput = Schema.Struct({
+  users: Schema.optional(Schema.Literals(["first", "all"])),
   threadId: ThreadId,
 });
 export type ListProjectionThreadMessagesInput = typeof ListProjectionThreadMessagesInput.Type;

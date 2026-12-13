@@ -380,8 +380,19 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   });
 
   const waitForEstablishmentInterrupt = Effect.fnUntraced(function* () {
+    const retryAt = (yield* Clock.currentTimeMillis) + 3_000;
+    let mobileWake = false;
     for (;;) {
-      const next = yield* Queue.take(signals);
+      const remaining = mobileWake ? retryAt - (yield* Clock.currentTimeMillis) : undefined;
+      if (remaining !== undefined && remaining <= 0) return true;
+      const next =
+        remaining === undefined
+          ? yield* Queue.take(signals)
+          : yield* Queue.take(signals).pipe(
+              Effect.timeoutOption(remaining),
+              Effect.map(Option.getOrUndefined),
+            );
+      if (next === undefined) return true;
       switch (next._tag) {
         case "DisconnectRequested":
         case "RetryRequested":
@@ -394,8 +405,14 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         case "ConnectRequested":
           break;
         case "Wakeup":
-          if (next.reason === "application-active-reconnect") {
-            return true;
+          // Resume can arrive while an old handshake is stuck. Give fresh
+          // attempts a chance, but do not wait out the entire 15 s timeout.
+          if (next.reason === "application-active-reconnect") return true;
+          if (
+            next.reason === "application-active-probe" ||
+            next.reason === "network-path-changed"
+          ) {
+            mobileWake = true;
           }
           if (next.reason === "credentials-changed" && target._tag === "RelayConnectionTarget") {
             yield* logManagedRelayAccountChange;
@@ -431,11 +448,15 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
             // replaces that lease and starts a fresh attempt without backoff.
             return true;
           }
-          if (next.reason === "application-active" || next.reason === "application-active-probe") {
+          if (
+            next.reason === "application-active" ||
+            next.reason === "application-active-probe" ||
+            next.reason === "network-path-changed"
+          ) {
             const probe = yield* lease.session.probe.pipe(
               Effect.timeoutOrElse({
                 duration:
-                  next.reason === "application-active-probe"
+                  next.reason !== "application-active"
                     ? MOBILE_CONNECTION_PROBE_TIMEOUT
                     : CONNECTION_PROBE_TIMEOUT,
                 orElse: () =>
@@ -629,7 +650,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           const next = yield* Queue.take(signals);
           switch (next._tag) {
             case "Wakeup":
-              return ConnectionWakeups.isApplicationActiveWakeup(next.reason);
+              return (
+                next.reason === "network-path-changed" ||
+                ConnectionWakeups.isApplicationActiveWakeup(next.reason)
+              );
             case "ConnectRequested":
             case "DisconnectRequested":
             case "RetryRequested":
