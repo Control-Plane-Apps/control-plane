@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   documentUri: "file:///documents",
   pickFile: vi.fn(),
   pickMedia: vi.fn(),
+  camera: vi.fn(),
+  permission: vi.fn(),
   copy: vi.fn(),
   delete: vi.fn(),
   open: vi.fn(),
@@ -80,7 +82,11 @@ vi.mock("expo-file-system", () => {
   };
 });
 
-vi.mock("expo-image-picker", () => ({ launchImageLibraryAsync: mocks.pickMedia }));
+vi.mock("expo-image-picker", () => ({
+  launchImageLibraryAsync: mocks.pickMedia,
+  launchCameraAsync: mocks.camera,
+  requestCameraPermissionsAsync: mocks.permission,
+}));
 vi.mock("expo-document-picker", () => ({ getDocumentAsync: mocks.pickFile }));
 vi.mock("expo-image-manipulator", () => ({
   SaveFormat: { JPEG: "jpeg", PNG: "png", WEBP: "webp" },
@@ -103,6 +109,8 @@ describe("composer file attachments", () => {
     mocks.documentUri = "file:///documents";
     mocks.pickFile.mockReset();
     mocks.pickMedia.mockReset();
+    mocks.camera.mockReset();
+    mocks.permission.mockReset();
     mocks.copy.mockReset();
     mocks.delete.mockReset();
     mocks.open.mockReset();
@@ -152,6 +160,75 @@ describe("composer file attachments", () => {
         };
         return context;
       });
+    });
+
+    it("resizes a large camera roll PNG from native Paste before reading bytes and removes the temporary file", async () => {
+      const uri = "file:///tmp/t3-composer-paste/photo.png";
+      mocks.size.mockReturnValue(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES + 1);
+      native.size = { width: 4032, height: 3024 };
+      const result = await pickComposerMedia({ source: { uris: [uri] }, existingCount: 0 });
+      expect(result.error).toBeNull();
+      expect(result.attachments).toMatchObject([
+        { type: "image", mimeType: "image/jpeg", previewUri: "data:image/jpeg;base64,/9j/2Q==" },
+      ]);
+      expect(native.resizes).toHaveLength(1);
+      expect(mocks.readBase64).not.toHaveBeenCalled();
+      expect(mocks.delete).toHaveBeenCalledWith(uri);
+      expect(mocks.pickMedia).not.toHaveBeenCalled();
+    });
+
+    it("only reads local images, retains a good paste after a bad one and reports the failure", async () => {
+      mocks.readBase64.mockResolvedValue("aGVsbG8=");
+      const result = await pickComposerMedia({
+        source: { uris: ["https://example.com/photo.jpg", "file:///tmp/ok.webp"] },
+        existingCount: 7,
+      });
+      expect(mocks.readBase64).toHaveBeenCalledExactlyOnceWith("file:///tmp/ok.webp");
+      expect(mocks.manipulate).not.toHaveBeenCalled();
+      expect(result.attachments).toMatchObject([{ mimeType: "image/webp" }]);
+      expect(result.error).toBeTruthy();
+    });
+
+    it("keeps PNG, JPEG and GIF originals and converts HEIC when pasted together", async () => {
+      mocks.readBase64.mockResolvedValue("aGVsbG8=");
+      const result = await pickComposerMedia({
+        source: { uris: ["png", "jpeg", "gif", "heic"].map((ext) => "file:///tmp/photo." + ext) },
+        existingCount: 0,
+      });
+      expect(result.error).toBeNull();
+      expect(result.attachments.map((item) => item.mimeType)).toEqual([
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/jpeg",
+      ]);
+      expect(mocks.manipulate).toHaveBeenCalledExactlyOnceWith("file:///tmp/photo.heic");
+    });
+
+    it("asks for permission only when there is room and opens an image-only camera", async () => {
+      const source = "camera";
+      await pickComposerMedia({ source, existingCount: 8 });
+      expect(mocks.permission).not.toHaveBeenCalled();
+      mocks.permission.mockResolvedValue({ granted: false });
+      expect((await pickComposerMedia({ source, existingCount: 0 })).error).toMatch(/Settings/);
+      expect(mocks.camera).not.toHaveBeenCalled();
+      mocks.permission.mockResolvedValue({ granted: true });
+      mocks.camera
+        .mockResolvedValueOnce({ canceled: true })
+        .mockResolvedValueOnce({ canceled: false, assets: [photo] });
+      expect(await pickComposerMedia({ source, existingCount: 0 })).toEqual({
+        attachments: [],
+        error: null,
+      });
+      const result = await pickComposerMedia({ source, existingCount: 0, maxVideoBytes: 100 });
+      expect(mocks.camera).toHaveBeenCalledWith(
+        expect.objectContaining({ mediaTypes: ["images"], base64: false }),
+      );
+      expect(mocks.pickMedia).not.toHaveBeenCalled();
+      expect(result.attachments).toMatchObject([
+        { type: "image", mimeType: "image/jpeg", previewUri: rendered.uri },
+      ]);
+      expect(isForegroundHandoffActive()).toBe(false);
     });
 
     it.each(["image/heic", "image/heif", undefined])(

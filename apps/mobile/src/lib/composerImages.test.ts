@@ -25,6 +25,10 @@ vi.mock("expo-file-system", () => ({
       this.parentDirectory = { uri: this.uri.slice(0, -(this.name.length + 1)) };
     }
 
+    get size(): number {
+      return files.get(this.uri)?.base64.length ?? 0;
+    }
+
     get exists(): boolean {
       return files.has(this.uri) && files.get(this.uri)?.deleted === false;
     }
@@ -80,6 +84,7 @@ import {
   createPastedTextComposerAttachment,
   isOwnedPastedImageUri,
   pasteComposerClipboard,
+  pickComposerMedia,
 } from "./composerImages";
 
 describe("composer clipboard paste", () => {
@@ -89,6 +94,17 @@ describe("composer clipboard paste", () => {
     clipboard.hasStringAsync.mockResolvedValue(true);
     clipboard.getStringAsync.mockResolvedValue("clipboard text");
     clipboard.getImageAsync.mockResolvedValue({ data: "data:image/png;base64,aGVsbG8=" });
+  });
+
+  it("reads only image bytes on explicit Paste Image and leaves alternate text alone", async () => {
+    expect(clipboard.getImageAsync).not.toHaveBeenCalled();
+    const result = await pickComposerMedia({ source: "clipboard", existingCount: 0 });
+    expect(result.attachments).toMatchObject([
+      { previewUri: "data:image/png;base64,aGVsbG8=", type: "image" },
+    ]);
+    clipboard.getImageAsync.mockResolvedValueOnce(null);
+    expect((await pickComposerMedia({ source: "clipboard", existingCount: 0 })).error).toBeTruthy();
+    expect(clipboard.getStringAsync).not.toHaveBeenCalled();
   });
 
   it("returns only the image when the clipboard contains both image and text", async () => {

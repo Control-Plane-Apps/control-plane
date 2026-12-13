@@ -121,6 +121,7 @@ vi.mock("expo-file-system", () => ({
 
 vi.mock("../lib/composerImages", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/composerImages")>()),
+  pickComposerMedia: vi.fn(),
   removePersistedComposerAttachmentFile: composerAttachmentCleanupMocks.remove,
 }));
 
@@ -147,12 +148,18 @@ vi.mock("../features/sharing/incoming-share-storage", () => ({
   loadIncomingShareDrafts: incomingShareStorageMocks.load,
 }));
 
-import type { DraftComposerAttachment } from "../lib/composerImages";
+import {
+  pickComposerMedia,
+  composerStripAttachments,
+  type DraftComposerAttachment,
+} from "../lib/composerImages";
+import { attachComposerMedia } from "./attach-composer-media";
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 import { appAtomRegistry } from "./atom-registry";
 import { threadOutboxManager } from "./thread-outbox";
 import {
   appendComposerDraftAttachments,
+  removeComposerDraftAttachment,
   captureComposerDraftInsertion,
   countComposerDraftAttachmentsAfterSelection,
   getComposerDraftAfterSelection,
@@ -2758,4 +2765,41 @@ it("restores a failed send alongside subsequent typing and attachments", async (
   expect(restored.text).toContain("First prompt");
   expect(restored.text).toContain("Second prompt");
   expect(restored.attachments.map((file) => file.id).sort()).toEqual(["first", "second"]);
+});
+
+it("previews image-only paste and keeps a pending camera photo on its originating draft through edits and removal", async () => {
+  await waitForComposerDraftsLoaded();
+  const key = "env:coordinator";
+  const other = "env:assistant";
+  const photo = (id: string) => ({
+    id,
+    type: "image" as const,
+    name: id + ".png",
+    mimeType: "image/png",
+    sizeBytes: 3,
+    dataUrl: "data:image/png;base64,YWJj",
+    previewUri: "data:image/png;base64,YWJj",
+  });
+  const paste = photo("paste");
+  const camera = photo("camera");
+  const picker = vi.mocked(pickComposerMedia);
+  picker.mockResolvedValueOnce({ attachments: [paste], error: null });
+  expect(await attachComposerMedia(key, { uris: ["file:///tmp/image.png"] })).toBeNull();
+  expect(composerStripAttachments(getComposerDraftSnapshot(key).attachments)).toEqual([paste]);
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof pickComposerMedia>>>();
+  picker.mockReturnValueOnce(pending.promise);
+  const capture = attachComposerMedia(key, "camera");
+  expect(picker).toHaveBeenLastCalledWith(
+    expect.objectContaining({ source: "camera", existingCount: 1 }),
+  );
+  setComposerDraftText(key, getComposerDraftSnapshot(key).text + "keep typing");
+  setComposerDraftText(other, "other draft");
+  pending.resolve({ attachments: [camera], error: null });
+  expect(await capture).toBeNull();
+  expect(getComposerDraftSnapshot(key).attachments).toEqual([paste, camera]);
+  removeComposerDraftAttachment(key, camera.id);
+  await flushComposerDrafts();
+  expect(getComposerDraftSnapshot(key).text).toContain("keep typing");
+  expect(getComposerDraftSnapshot(key).attachments).toEqual([paste]);
+  expect(getComposerDraftSnapshot(other)).toMatchObject({ text: "other draft", attachments: [] });
 });

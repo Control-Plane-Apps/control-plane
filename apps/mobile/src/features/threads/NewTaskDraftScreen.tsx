@@ -1,3 +1,4 @@
+import { attachComposerMedia } from "../../state/attach-composer-media";
 import { isPhoneTaskDestination } from "../../lib/phoneTaskDestination";
 import { useOpenAssistant } from "../assistant/useAssistantEntry";
 import { isIPhone } from "../../lib/isIPhone";
@@ -86,10 +87,9 @@ import {
 } from "./use-thread-settings-sheet-presentation";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 import {
-  convertPastedImagesToAttachments,
+  type ComposerMediaSource,
   createPastedTextComposerAttachment,
   pickComposerFiles,
-  pickComposerMedia,
   removePersistedComposerAttachmentFile,
   type DraftComposerFileAttachment,
 } from "../../lib/composerImages";
@@ -1039,33 +1039,20 @@ export function NewTaskDraftScreen(props: {
   const showBranchLoading = flow.branchesLoading && flow.availableBranches.length === 0;
   const isProjectDraft = flow.selectedProject?.assistant != null;
 
-  async function handlePickMedia(): Promise<void> {
+  async function handlePickMedia(source: ComposerMediaSource): Promise<void> {
     if (isComposerInteractionLocked || voiceInput.isBusy) {
       return;
     }
     const capabilities = selectedEnvironmentServerConfig?.environment.capabilities;
-    const insertion = flow.draftKey ? captureComposerDraftInsertion(flow.draftKey) : undefined;
-    const result = await pickComposerMedia({
-      existingCount:
-        flow.draftKey && insertion
-          ? countComposerDraftAttachmentsAfterSelection(flow.draftKey, insertion)
-          : flow.attachments.length,
-      maxVideoBytes:
-        capabilities?.attachmentUploads === true
-          ? capabilities.fileAttachments?.maxUploadBytes
-          : undefined,
-    });
-    const rejectedCount =
-      result.attachments.length > 0 ? flow.appendAttachments(result.attachments, insertion) : 0;
-    const problems = [
-      ...(result.error ? [result.error] : []),
-      ...(rejectedCount > 0
-        ? [`You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} attachments per message.`]
-        : []),
-    ];
-    if (problems.length > 0) {
-      Alert.alert("Could not attach photo or video", problems.join("\n\n"));
-    }
+    if (!flow.draftKey) return;
+    const error = await attachComposerMedia(
+      flow.draftKey,
+      source,
+      capabilities?.attachmentUploads === true
+        ? capabilities.fileAttachments?.maxUploadBytes
+        : undefined,
+    );
+    if (error) Alert.alert("Could not attach photo or video", error);
   }
 
   async function handlePickFiles(): Promise<void> {
@@ -1100,27 +1087,6 @@ export function NewTaskDraftScreen(props: {
       Alert.alert("Could not attach file", problems.join("\n\n"));
     }
   }
-
-  const handleNativePasteImages = useCallback(
-    async (uris: ReadonlyArray<string>) => {
-      try {
-        const insertion = flow.draftKey ? captureComposerDraftInsertion(flow.draftKey) : undefined;
-        const images = await convertPastedImagesToAttachments({
-          uris,
-          existingCount:
-            flow.draftKey && insertion
-              ? countComposerDraftAttachmentsAfterSelection(flow.draftKey, insertion)
-              : flow.attachments.length,
-        });
-        if (images.length > 0) {
-          flow.appendAttachments(images, insertion);
-        }
-      } catch (error) {
-        console.error("[native paste] error converting images", error);
-      }
-    },
-    [flow],
-  );
 
   const handleNativePasteText = useCallback(
     async (paste: ComposerTextPaste) => {
@@ -1485,7 +1451,7 @@ export function NewTaskDraftScreen(props: {
         onSelectionChange={composerMenu.onSelectionChange}
         onFocus={() => setIsComposerFocused(true)}
         onBlur={() => setIsComposerFocused(false)}
-        onPasteImages={(uris) => void handleNativePasteImages(uris)}
+        onPasteImages={(uris) => void handlePickMedia({ uris })}
         onPasteText={(paste) => void handleNativePasteText(paste)}
         placeholder="Ask anything"
         singleLineCentered={false}
@@ -1734,6 +1700,7 @@ export function NewTaskDraftScreen(props: {
               ) : (
                 <>
                   <ComposerAttachmentButton
+                    chat
                     disabled={isComposerInteractionLocked}
                     supportsFiles={Boolean(
                       selectedEnvironmentServerConfig?.environment.capabilities.fileAttachments,
