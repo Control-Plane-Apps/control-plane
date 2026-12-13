@@ -6,6 +6,7 @@ import {
   type UsageProviderKind,
 } from "@t3tools/contracts";
 import {
+  ArrowDownIcon,
   CircleAlertIcon,
   ChevronDownIcon,
   CircleDashedIcon,
@@ -71,15 +72,10 @@ import {
 } from "./usagePagePreferences";
 
 type UsageMetric = UsageChartMetric | "limits";
-const METRIC_OPTIONS = [
-  { value: "cost", label: "Cost" },
-  { value: "tokens", label: "Tokens" },
+const VIEW_OPTIONS = [
+  { value: "activity", label: "Cost & tokens" },
   { value: "limits", label: "Limits" },
-] as const satisfies readonly { value: UsageMetric; label: string }[];
-
-function isUsageMetric(value: string | null | undefined): value is UsageMetric {
-  return METRIC_OPTIONS.some((option) => option.value === value);
-}
+] as const;
 
 const WINDOW_OPTIONS = [
   { days: 1, label: "Past 24h" },
@@ -104,6 +100,9 @@ export function UsagePage() {
   }));
   const metric = preferences.metric;
   const showingLimits = metric === "limits";
+  // Older saved metrics still choose the model sort within the combined view.
+  const view = showingLimits ? "limits" : "activity";
+  const lastSort = useRef<UsageChartMetric>(metric === "cost" ? "cost" : "tokens");
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [limitsNow, setLimitsNow] = useState(() => Date.now());
   const refreshingRef = useRef(false);
@@ -152,8 +151,16 @@ export function UsagePage() {
         : merged.models,
     [breakdown, merged.models, metric],
   );
+  const allUnpriced = merged.costQuality.unpricedShare === 1;
+  const unpricedProviders = useMemo(() => {
+    const priced = new Set(
+      merged.models.filter((model) => !isModelCostUnknown(model)).map((model) => model.provider),
+    );
+    return new Set(
+      merged.models.filter((model) => !priced.has(model.provider)).map((model) => model.provider),
+    );
+  }, [merged.models]);
   const activeProviders = useMemo(() => providersWithUsage(merged.providers), [merged.providers]);
-  const timeValueColumnWidth = `${60 / (activeProviders.length + 2)}%`;
 
   const selectWindow = (days: number) => {
     if (!isUsageWindowDays(days)) return;
@@ -180,9 +187,14 @@ export function UsagePage() {
         refreshStale();
       }
     }
+    if (nextMetric !== "limits") lastSort.current = nextMetric;
     const nextPreferences = { metric: nextMetric, windowDays };
     setPreferences(nextPreferences);
     saveUsagePagePreferences(nextPreferences);
+  };
+  const selectView = (value: string | null | undefined) => {
+    if (value === "activity") selectMetric(lastSort.current);
+    else if (value === "limits") selectMetric("limits");
   };
   const refreshLimits = async (automatic = false) => {
     try {
@@ -244,7 +256,7 @@ export function UsagePage() {
     void refreshLimits(true);
   });
   useEffect(() => {
-    if (connectedLimitsEnvironments) autoRefreshLimits();
+    if (showingLimits && connectedLimitsEnvironments) autoRefreshLimits();
   }, [showingLimits, connectedLimitsEnvironments]);
 
   const windowLabel =
@@ -280,13 +292,10 @@ export function UsagePage() {
         <ToggleGroup
           aria-label="Usage metric"
           variant="segmented"
-          value={[metric]}
-          onValueChange={(next) => {
-            const value = next[0];
-            if (isUsageMetric(value)) selectMetric(value);
-          }}
+          value={[view]}
+          onValueChange={(next) => selectView(next[0])}
         >
-          {METRIC_OPTIONS.map((option) => (
+          {VIEW_OPTIONS.map((option) => (
             <Toggle key={option.value} value={option.value}>
               {option.label}
             </Toggle>
@@ -322,24 +331,17 @@ export function UsagePage() {
         </Button>
       </div>
       <div className="col-span-2 ms-auto flex min-w-0 items-center justify-end gap-1 xl:hidden">
-        <Select
-          value={metric}
-          onValueChange={(value) => {
-            if (isUsageMetric(value)) selectMetric(value);
-          }}
-        >
+        <Select value={view} onValueChange={selectView}>
           <SelectTrigger
             aria-label="Usage metric"
             size="compact"
             variant="ghost"
             className="w-auto min-w-0"
           >
-            <SelectValue>
-              {METRIC_OPTIONS.find((option) => option.value === metric)?.label}
-            </SelectValue>
+            <SelectValue>{VIEW_OPTIONS.find((option) => option.value === view)?.label}</SelectValue>
           </SelectTrigger>
           <SelectPopup align="end" alignItemWithTrigger={false}>
-            {METRIC_OPTIONS.map((option) => (
+            {VIEW_OPTIONS.map((option) => (
               <SelectItem key={option.value} value={option.value}>
                 {option.label}
               </SelectItem>
@@ -404,33 +406,53 @@ export function UsagePage() {
               <UsageSkeleton />
             ) : (
               <>
-                <UsageLimitsSection
-                  selectedEnvironmentIds={selectedEnvironmentIds}
-                  now={limitsNow}
-                />
-                <section className="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-5">
-                  <h2 className="text-sm font-medium text-foreground">
-                    {isPast24Hours ? "Hourly" : "Daily"}{" "}
-                    {metric === "tokens" ? "processed tokens" : "cost"}
-                  </h2>
-                  <UsageProviderChart
-                    providers={activeProviders}
-                    days={days}
-                    daily={merged.daily}
-                    hours={hours}
-                    hourly={merged.hourly}
-                    metric={metric}
-                    referenceTime={window.untilTime}
-                    resolution={isPast24Hours ? "hour" : "day"}
-                    timeZone={window.timeZone}
-                  />
-                </section>
+                <div className="@container">
+                  <div className="grid gap-4 @min-[52rem]:grid-cols-2">
+                    {(["cost", "tokens"] as const).map((measure) => (
+                      <section
+                        key={measure}
+                        className="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-5"
+                      >
+                        <h2 className="text-sm font-medium text-foreground">
+                          {isPast24Hours ? "Hourly" : "Daily"}{" "}
+                          {measure === "cost" ? "estimated cost (USD)" : "processed tokens"}
+                        </h2>
+                        {measure === "cost" && allUnpriced ? (
+                          <p className="text-sm text-muted-foreground">
+                            No rates available for these models. Processed tokens are still counted.
+                          </p>
+                        ) : (
+                          <UsageProviderChart
+                            providers={
+                              measure === "cost"
+                                ? activeProviders.filter(
+                                    (provider) => !unpricedProviders.has(provider),
+                                  )
+                                : activeProviders
+                            }
+                            days={days}
+                            daily={merged.daily}
+                            hours={hours}
+                            hourly={merged.hourly}
+                            metric={measure}
+                            referenceTime={window.untilTime}
+                            resolution={isPast24Hours ? "hour" : "day"}
+                            timeZone={window.timeZone}
+                          />
+                        )}
+                      </section>
+                    ))}
+                  </div>
+                </div>
 
                 <div className="grid items-start gap-4 xl:grid-cols-2">
                   <section className="@container flex h-full min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-5">
                     <h2 className="text-sm font-medium text-foreground">Totals</h2>
                     <div className="grid grid-cols-1 gap-4 py-1 @min-[25rem]:grid-cols-2 @min-[51rem]:grid-cols-4">
-                      <Metric label="Cost" value={formatUsd(merged.costUsd)} />
+                      <Metric
+                        label="Cost"
+                        value={allUnpriced ? "Unpriced" : formatUsd(merged.costUsd)}
+                      />
                       <Metric label="Processed tokens" value={formatTokens(merged.totalTokens)} />
                       <Metric
                         label="Cached input"
@@ -442,7 +464,9 @@ export function UsagePage() {
                       />
                       <Metric
                         label="Cache savings"
-                        value={formatUsd(merged.costQuality.cacheSavingsUsd)}
+                        value={
+                          allUnpriced ? "Unpriced" : formatUsd(merged.costQuality.cacheSavingsUsd)
+                        }
                       />
                     </div>
                     <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
@@ -453,7 +477,9 @@ export function UsagePage() {
                         return (
                           <span key={provider}>
                             {PROVIDER_PRESENTATION[provider].label}{" "}
-                            {formatUsd(totals?.costUsd ?? 0)}
+                            {unpricedProviders.has(provider)
+                              ? "Unpriced"
+                              : formatUsd(totals?.costUsd ?? 0)}
                           </span>
                         );
                       })}
@@ -500,14 +526,44 @@ export function UsagePage() {
                     </div>
 
                     {breakdown === "model" ? (
-                      <div className="overflow-x-auto">
-                        <table className="w-full min-w-[21rem] text-sm [&_td+td]:pl-2 [&_th+th]:pl-2">
+                      <div className="@container overflow-x-auto">
+                        <table className="w-full text-sm [&_td+td]:pl-2 [&_th+th]:pl-2">
                           <thead>
                             <tr className="border-b border-border text-left text-xs text-muted-foreground">
                               <th className="py-2 font-normal">Model</th>
-                              <th className="py-2 text-right font-normal">Cost</th>
-                              <th className="py-2 text-right font-normal">Cost share</th>
-                              <th className="py-2 text-right font-normal">Tokens</th>
+                              <th
+                                className="py-2 text-right font-normal"
+                                aria-sort={metric === "cost" ? "descending" : "none"}
+                              >
+                                <button
+                                  type="button"
+                                  className="inline-flex cursor-pointer items-center gap-1 hover:text-foreground"
+                                  onClick={() => selectMetric("cost")}
+                                >
+                                  {metric === "cost" ? (
+                                    <ArrowDownIcon className="size-3" aria-hidden />
+                                  ) : null}
+                                  Cost
+                                </button>
+                              </th>
+                              <th className="hidden py-2 text-right font-normal @min-[24rem]:table-cell">
+                                Cost share
+                              </th>
+                              <th
+                                className="py-2 text-right font-normal"
+                                aria-sort={metric === "tokens" ? "descending" : "none"}
+                              >
+                                <button
+                                  type="button"
+                                  className="inline-flex cursor-pointer items-center gap-1 hover:text-foreground"
+                                  onClick={() => selectMetric("tokens")}
+                                >
+                                  {metric === "tokens" ? (
+                                    <ArrowDownIcon className="size-3" aria-hidden />
+                                  ) : null}
+                                  Tokens
+                                </button>
+                              </th>
                             </tr>
                           </thead>
                           <tbody>
@@ -543,10 +599,15 @@ export function UsagePage() {
                                     {isModelCostUnknown(model) ? (
                                       <span className="text-muted-foreground">Unpriced</span>
                                     ) : (
-                                      formatUsd(model.costUsd)
+                                      <>
+                                        {formatUsd(model.costUsd)}
+                                        <span className="block text-xs text-muted-foreground @min-[24rem]:hidden">
+                                          {formatPercent(model.costShare)} of cost
+                                        </span>
+                                      </>
                                     )}
                                   </td>
-                                  <td className="py-2 text-right text-muted-foreground tabular-nums">
+                                  <td className="hidden py-2 text-right text-muted-foreground tabular-nums @min-[24rem]:table-cell">
                                     {isModelCostUnknown(model)
                                       ? "N/A"
                                       : formatPercent(model.costShare)}
@@ -561,67 +622,63 @@ export function UsagePage() {
                         </table>
                       </div>
                     ) : (
-                      <table className="w-full table-fixed text-sm">
-                        <colgroup>
-                          <col className="w-2/5" />
-                          {activeProviders.map((provider) => (
-                            <col key={provider} style={{ width: timeValueColumnWidth }} />
-                          ))}
-                          <col style={{ width: timeValueColumnWidth }} />
-                          <col style={{ width: timeValueColumnWidth }} />
-                        </colgroup>
-                        <thead>
-                          <tr className="border-b border-border text-left text-xs text-muted-foreground">
-                            <th className="py-2 font-normal">{isPast24Hours ? "Hour" : "Day"}</th>
-                            {activeProviders.map((provider) => (
-                              <th key={provider} className="py-2 text-right font-normal">
-                                {PROVIDER_PRESENTATION[provider].label}
-                              </th>
-                            ))}
-                            <th className="py-2 text-right font-normal">Total</th>
-                            <th className="py-2 text-right font-normal">Tokens</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {breakdownPeriods.length === 0 ? (
-                            <tr>
-                              <td
-                                colSpan={activeProviders.length + 3}
-                                className="py-6 text-center text-muted-foreground"
-                              >
-                                No activity in this window.
-                              </td>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-sm whitespace-nowrap [&_td+td]:pl-3 [&_th+th]:pl-3">
+                          <thead>
+                            <tr className="border-b border-border text-left text-xs text-muted-foreground">
+                              <th className="py-2 font-normal">{isPast24Hours ? "Hour" : "Day"}</th>
+                              {activeProviders.map((provider) => (
+                                <th key={provider} className="py-2 text-right font-normal">
+                                  {PROVIDER_PRESENTATION[provider].label}
+                                </th>
+                              ))}
+                              <th className="py-2 text-right font-normal">Cost (USD)</th>
+                              <th className="py-2 text-right font-normal">Tokens</th>
                             </tr>
-                          ) : (
-                            breakdownPeriods.map((period) => (
-                              <tr
-                                key={"hourStart" in period ? period.hourStart : period.day}
-                                className="border-b border-border/50 transition-colors hover:bg-muted/50"
-                              >
-                                <td className="py-2 text-foreground">
-                                  {"hourStart" in period
-                                    ? formatHourShort(period.hourStart, window.timeZone)
-                                    : formatDayShort(period.day)}
-                                </td>
-                                {activeProviders.map((provider) => (
-                                  <td
-                                    key={provider}
-                                    className="py-2 text-right text-muted-foreground tabular-nums"
-                                  >
-                                    {formatUsd(period.byProvider.get(provider)?.costUsd ?? 0)}
-                                  </td>
-                                ))}
-                                <td className="py-2 text-right text-foreground tabular-nums">
-                                  {formatUsd(period.costUsd)}
-                                </td>
-                                <td className="py-2 text-right text-muted-foreground tabular-nums">
-                                  {formatTokens(period.totalTokens)}
+                          </thead>
+                          <tbody>
+                            {breakdownPeriods.length === 0 ? (
+                              <tr>
+                                <td
+                                  colSpan={activeProviders.length + 3}
+                                  className="py-6 text-center text-muted-foreground"
+                                >
+                                  No activity in this window.
                                 </td>
                               </tr>
-                            ))
-                          )}
-                        </tbody>
-                      </table>
+                            ) : (
+                              breakdownPeriods.map((period) => (
+                                <tr
+                                  key={"hourStart" in period ? period.hourStart : period.day}
+                                  className="border-b border-border/50 transition-colors hover:bg-muted/50"
+                                >
+                                  <td className="py-2 text-foreground">
+                                    {"hourStart" in period
+                                      ? formatHourShort(period.hourStart, window.timeZone)
+                                      : formatDayShort(period.day)}
+                                  </td>
+                                  {activeProviders.map((provider) => (
+                                    <td
+                                      key={provider}
+                                      className="py-2 text-right text-muted-foreground tabular-nums"
+                                    >
+                                      {unpricedProviders.has(provider)
+                                        ? "Unpriced"
+                                        : formatUsd(period.byProvider.get(provider)?.costUsd ?? 0)}
+                                    </td>
+                                  ))}
+                                  <td className="py-2 text-right text-foreground tabular-nums">
+                                    {allUnpriced ? "Unpriced" : formatUsd(period.costUsd)}
+                                  </td>
+                                  <td className="py-2 text-right text-muted-foreground tabular-nums">
+                                    {formatTokens(period.totalTokens)}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
                     )}
                   </section>
                 </div>

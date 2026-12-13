@@ -232,3 +232,29 @@ describe("UsagePage model breakdown", () => {
     ]);
   });
 });
+
+it.each(["cost", "tokens"] as const)(
+  "shows both measures for a saved %s selection with no rates",
+  (metric) => {
+    testState.metric = metric;
+    testState.breakdown = "model";
+    const current = testState.useUsage();
+    testState.useUsage.mockReturnValue({
+      ...current,
+      merged: {
+        ...current.merged,
+        models: [modelTotals[3]],
+        providers: [{ provider: "codex", costUsd: 0, totalTokens: 500 }],
+        totalTokens: 500,
+        costQuality: { ...current.merged.costQuality, unpricedShare: 1 },
+      },
+    });
+    const markup = renderToStaticMarkup(<UsagePage />);
+    expect(markup).toContain("estimated cost (USD)");
+    expect(markup).toContain("No rates available");
+    expect(markup).toContain("processed tokens");
+    expect(markup).toContain("gpt-6.3-astra");
+    expect(markup).toContain("500");
+    expect(markup).not.toContain("$0.00");
+  },
+);
