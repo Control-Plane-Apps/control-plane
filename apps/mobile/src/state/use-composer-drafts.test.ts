@@ -121,6 +121,7 @@ vi.mock("expo-file-system", () => ({
 
 vi.mock("../lib/composerImages", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/composerImages")>()),
+  pickComposerMedia: vi.fn(),
   removePersistedComposerAttachmentFile: composerAttachmentCleanupMocks.remove,
 }));
 
@@ -147,12 +148,18 @@ vi.mock("../features/sharing/incoming-share-storage", () => ({
   loadIncomingShareDrafts: incomingShareStorageMocks.load,
 }));
 
-import type { DraftComposerAttachment } from "../lib/composerImages";
+import {
+  pickComposerMedia,
+  composerStripAttachments,
+  type DraftComposerAttachment,
+} from "../lib/composerImages";
+import { attachComposerMedia } from "./attach-composer-media";
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 import { appAtomRegistry } from "./atom-registry";
 import { threadOutboxManager } from "./thread-outbox";
 import {
   appendComposerDraftAttachments,
+  removeComposerDraftAttachment,
   captureComposerDraftInsertion,
   countComposerDraftAttachmentsAfterSelection,
   getComposerDraftAfterSelection,
@@ -174,6 +181,7 @@ import {
   flushComposerDrafts,
   getComposerDraftSnapshot,
   mergeComposerDraftContentState,
+  mergeComposerDraftContent,
   moveSharedImages,
   migrateLegacyNewTaskDraft,
   releaseUnusedComposerAttachmentFiles,
@@ -2712,4 +2720,115 @@ describe("mobile composer drafts", () => {
     });
     expect(composerAttachmentCleanupMocks.remove).not.toHaveBeenCalled();
   });
+});
+
+it("does not hydrate a sent draft back over its clear", async () => {
+  const key = "environment-1:thread-1";
+  composerDraftFileMocks.setDocument({
+    schemaVersion: 1,
+    drafts: { [key]: { ...DRAFT, text: "Keep goinf" }, "environment-1:other": DRAFT },
+  });
+  composerDraftFileMocks.blockRead();
+  ensureComposerDraftsLoaded();
+  setComposerDraftText(key, "Keep goinf");
+  clearComposerDraftContent(key, { deferAttachmentCleanup: true });
+  composerDraftFileMocks.releaseRead();
+  await flushComposerDrafts();
+  expect(getComposerDraftSnapshot(key).text).toBe("");
+  expect(getComposerDraftSnapshot("environment-1:other").text).toBe("hello");
+  expect(JSON.parse(composerDraftFileMocks.getDocument()).drafts[key]).toBeUndefined();
+});
+
+it("restores a failed send alongside subsequent typing and attachments", async () => {
+  const key = "env:retry";
+  const photo = (id: string) => ({
+    id,
+    type: "image" as const,
+    name: id + ".png",
+    mimeType: "image/png",
+    sizeBytes: 3,
+    fileUri: "file:///documents/" + id + ".png",
+    previewUri: "file:///documents/" + id + ".png",
+  });
+  await waitForComposerDraftsLoaded();
+  setComposerDraftText(key, "First prompt");
+  appendComposerDraftAttachments(key, [photo("first")]);
+  const sent = getComposerDraftSnapshot(key);
+  clearComposerDraftContent(key, { deferAttachmentCleanup: true });
+  expect(getComposerDraftSnapshot(key).attachments).toHaveLength(0);
+  setComposerDraftText(key, "Second prompt");
+  appendComposerDraftAttachments(key, [photo("second")]);
+  await mergeComposerDraftContent(key, { text: sent.text, attachments: [] });
+  appendComposerDraftAttachments(key, sent.attachments, { allowOverflow: true });
+  await flushComposerDrafts();
+  const restored = getComposerDraftSnapshot(key);
+  expect(restored.text).toContain("First prompt");
+  expect(restored.text).toContain("Second prompt");
+  expect(restored.attachments.map((file) => file.id).sort()).toEqual(["first", "second"]);
+});
+
+it("previews image-only paste and keeps a pending camera photo on its originating draft through edits and removal", async () => {
+  await waitForComposerDraftsLoaded();
+  const key = "env:coordinator";
+  const other = "env:assistant";
+  const photo = (id: string) => ({
+    id,
+    type: "image" as const,
+    name: id + ".png",
+    mimeType: "image/png",
+    sizeBytes: 3,
+    dataUrl: "data:image/png;base64,YWJj",
+    previewUri: "data:image/png;base64,YWJj",
+  });
+  const paste = photo("paste");
+  const camera = photo("camera");
+  const picker = vi.mocked(pickComposerMedia);
+  picker.mockResolvedValueOnce({ attachments: [paste], error: null });
+  expect(await attachComposerMedia(key, { uris: ["file:///tmp/image.png"] })).toBeNull();
+  expect(composerStripAttachments(getComposerDraftSnapshot(key).attachments)).toEqual([paste]);
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof pickComposerMedia>>>();
+  picker.mockReturnValueOnce(pending.promise);
+  const capture = attachComposerMedia(key, "camera");
+  expect(picker).toHaveBeenLastCalledWith(
+    expect.objectContaining({ source: "camera", existingCount: 1 }),
+  );
+  setComposerDraftText(key, getComposerDraftSnapshot(key).text + "keep typing");
+  setComposerDraftText(other, "other draft");
+  pending.resolve({ attachments: [camera], error: null });
+  expect(await capture).toBeNull();
+  expect(getComposerDraftSnapshot(key).attachments).toEqual([paste, camera]);
+  removeComposerDraftAttachment(key, camera.id);
+  await flushComposerDrafts();
+  expect(getComposerDraftSnapshot(key).text).toContain("keep typing");
+  expect(getComposerDraftSnapshot(key).attachments).toEqual([paste]);
+  expect(getComposerDraftSnapshot(other)).toMatchObject({ text: "other draft", attachments: [] });
+});
+
+it("discards late media after Send even when the next draft repeats the selected text", async () => {
+  await waitForComposerDraftsLoaded();
+  const key = "env:late-media";
+  const text = "Please check this";
+  setComposerDraftText(key, text);
+  rememberComposerDraftSelection(key, text, { start: 0, end: text.length });
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof pickComposerMedia>>>();
+  vi.mocked(pickComposerMedia).mockReturnValueOnce(pending.promise);
+  const paste = attachComposerMedia(key, { uris: ["file:///tmp/photo.png"] });
+  clearComposerDraftContent(key, { deferAttachmentCleanup: true });
+  setComposerDraftText(key, text);
+  pending.resolve({
+    attachments: [
+      {
+        id: "late",
+        type: "image",
+        name: "late.png",
+        mimeType: "image/png",
+        sizeBytes: 3,
+        dataUrl: "data:image/png;base64,YWJj",
+        previewUri: "data:image/png;base64,YWJj",
+      },
+    ],
+    error: null,
+  });
+  await paste;
+  expect(getComposerDraftSnapshot(key)).toMatchObject({ text, attachments: [] });
 });

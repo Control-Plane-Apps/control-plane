@@ -413,20 +413,75 @@ export async function pickComposerImages(input: { readonly existingCount: number
   };
 }
 
+export type ComposerMediaSource =
+  | "library"
+  | "camera"
+  | "clipboard"
+  | { readonly uris: ReadonlyArray<string> };
+
 /** Videos use file uploads; omit maxVideoBytes for image-only destinations. */
 export async function pickComposerMedia(input: {
+  readonly source?: ComposerMediaSource;
   readonly existingCount: number;
   readonly maxVideoBytes?: number;
 }): Promise<{
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
   readonly error: string | null;
 }> {
+  const source = input.source ?? "library";
+  if (typeof source === "object") {
+    // Process even at the cap to release the native pasteboard's temporary files.
+    try {
+      const attachments = await convertPastedImagesToAttachments({
+        uris: source.uris,
+        existingCount: input.existingCount,
+      });
+      const overflow =
+        input.existingCount + attachments.length >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS;
+      return {
+        attachments,
+        error:
+          attachments.length === source.uris.length
+            ? null
+            : overflow
+              ? `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} attachments per message.`
+              : "Some images could not be read. Try copying the image again or use Photo Library.",
+      };
+    } catch {
+      return { attachments: [], error: "Could not read the pasted images." };
+    }
+  }
   const remainingSlots = PROVIDER_SEND_TURN_MAX_ATTACHMENTS - input.existingCount;
   if (remainingSlots <= 0) {
     return {
       attachments: [],
       error: `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} attachments per message.`,
     };
+  }
+
+  if (source === "clipboard") {
+    // Explicit + action only. Some providers never deliver a native Paste event.
+    try {
+      const clipboard = await loadClipboard();
+      const image = await clipboard.getImageAsync({ format: "png" });
+      if (!image?.data.startsWith("data:image/png;base64,")) {
+        return {
+          attachments: [],
+          error: "Copy an image first. A link alone cannot be attached as a photo.",
+        };
+      }
+      const original = image.data.slice("data:image/png;base64,".length);
+      const attachment =
+        estimateBase64ByteSize(original) > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES
+          ? await renderPastedImage(image.data)
+          : pastedImage(original, "image/png");
+      return { attachments: [attachment], error: null };
+    } catch {
+      return {
+        attachments: [],
+        error: "Could not paste the image. Allow Paste or choose a photo from Photo Library.",
+      };
+    }
   }
 
   let imagePicker: Awaited<ReturnType<typeof loadImagePicker>>;
@@ -444,21 +499,42 @@ export async function pickComposerMedia(input: {
   const endHandoff = beginForegroundHandoff();
   let result: Awaited<ReturnType<typeof imagePicker.launchImageLibraryAsync>>;
   try {
-    result = await imagePicker.launchImageLibraryAsync({
-      mediaTypes: input.maxVideoBytes === undefined ? ["images"] : ["images", "videos"],
-      allowsMultipleSelection: true,
-      selectionLimit: remainingSlots,
-      // Bytes stay in the picker's file until we know how much of them we need. Asking for
-      // base64 here made iOS decode and re-encode every camera photo at full resolution and
-      // hand JS a 10 MB+ string, which stalled the composer for seconds.
-      base64: false,
-      quality: 1,
-      shouldDownloadFromNetwork: true,
-    });
+    if (source === "camera") {
+      const permission = await imagePicker.requestCameraPermissionsAsync();
+      if (!permission.granted) {
+        return {
+          attachments: [],
+          error:
+            "Allow camera access in Settings to take a photo, or choose one from Photo Library.",
+        };
+      }
+      result = await imagePicker.launchCameraAsync({
+        mediaTypes: ["images"],
+        base64: false,
+        quality: 1,
+      });
+    } else {
+      result = await imagePicker.launchImageLibraryAsync({
+        mediaTypes: input.maxVideoBytes === undefined ? ["images"] : ["images", "videos"],
+        allowsMultipleSelection: true,
+        selectionLimit: remainingSlots,
+        // Bytes stay in the picker's file until we know how much of them we need. Asking for
+        // base64 here made iOS decode and re-encode every camera photo at full resolution and
+        // hand JS a 10 MB+ string, which stalled the composer for seconds.
+        base64: false,
+        quality: 1,
+        shouldDownloadFromNetwork: true,
+      });
+    }
   } catch (error) {
     return {
       attachments: [],
-      error: error instanceof Error ? error.message : "Could not open the photo library.",
+      error:
+        source === "camera"
+          ? "Could not open the camera. Try again or choose a photo from Photo Library."
+          : error instanceof Error
+            ? error.message
+            : "Could not open the photo library.",
     };
   } finally {
     endHandoff();
@@ -679,14 +755,14 @@ function mimeTypeFromUri(uri: string): string {
     case "heic":
       return "image/heic";
     default:
-      return "image/png";
+      return "application/octet-stream";
   }
 }
 
 export function isOwnedPastedImageUri(uri: string): boolean {
   try {
     const url = new URL(uri);
-    if (url.protocol !== "file:") {
+    if (url.protocol !== "file:" || url.hostname) {
       return false;
     }
     const segments = url.pathname.split("/").filter(Boolean);
@@ -698,6 +774,38 @@ export function isOwnedPastedImageUri(uri: string): boolean {
   }
 }
 
+async function renderPastedImage(uri: string) {
+  const { File } = await import("expo-file-system");
+  const rendered = await renderImageForProvider(uri);
+  if (!rendered) throw new Error("Could not resize pasted image.");
+  try {
+    return pastedImage(rendered.base64, "image/jpeg");
+  } finally {
+    try {
+      const temporary = new File(rendered.uri);
+      if (temporary.exists) temporary.delete();
+    } catch {
+      // A cache cleanup failure must not discard a successfully decoded photo.
+    }
+  }
+}
+
+function pastedImage(base64: string, mimeType: string): DraftComposerImageAttachment {
+  const sizeBytes = estimateBase64ByteSize(base64);
+  if (sizeBytes <= 0 || sizeBytes > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES)
+    throw new Error("Invalid pasted image size.");
+  const dataUrl = `data:${mimeType};base64,${base64}`;
+  return {
+    id: uuidv4(),
+    type: "image",
+    name: `pasted-image.${mimeType.split("/")[1]}`,
+    mimeType,
+    sizeBytes,
+    dataUrl,
+    previewUri: dataUrl,
+  };
+}
+
 export async function convertPastedImagesToAttachments(input: {
   readonly uris: ReadonlyArray<string>;
   readonly existingCount: number;
@@ -706,30 +814,25 @@ export async function convertPastedImagesToAttachments(input: {
   const remainingSlots = PROVIDER_SEND_TURN_MAX_ATTACHMENTS - input.existingCount;
   const results: DraftComposerImageAttachment[] = [];
 
-  for (const [index, uri] of input.uris.entries()) {
+  for (const uri of input.uris) {
     const ownedTemporaryFile = isOwnedPastedImageUri(uri);
     try {
-      if (index >= Math.max(0, remainingSlots)) {
-        continue;
-      }
+      if (results.length >= remainingSlots || !/^(file:\/\/\/|content:\/\/)/i.test(uri)) continue;
       const file = new File(uri);
-      const base64 = await file.base64();
-      const sizeBytes = estimateBase64ByteSize(base64);
-      if (sizeBytes <= 0 || sizeBytes > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
-        continue;
-      }
       const mimeType = mimeTypeFromUri(uri);
-      results.push({
-        id: uuidv4(),
-        type: "image",
-        name: `pasted-image.${mimeType.split("/")[1] ?? "png"}`,
-        mimeType,
-        sizeBytes,
-        dataUrl: `data:${mimeType};base64,${base64}`,
-        previewUri: ownedTemporaryFile ? `data:${mimeType};base64,${base64}` : uri,
-      });
-    } catch (error) {
-      console.warn("Failed to read pasted image", uri, error);
+      const size = file.size;
+      // Native Paste converts compressed photos to PNG. Resize oversized
+      // files before reading bytes into JS. Upload also checks dimensions.
+      const preserve =
+        isProviderSendTurnSupportedImageMimeType(mimeType) &&
+        size > 0 &&
+        size <= PROVIDER_SEND_TURN_MAX_IMAGE_BYTES;
+      results.push(
+        preserve ? pastedImage(await file.base64(), mimeType) : await renderPastedImage(uri),
+      );
+    } catch {
+      // Keep processing other items. The chat reports partial failures.
+      continue;
     } finally {
       if (ownedTemporaryFile) {
         try {

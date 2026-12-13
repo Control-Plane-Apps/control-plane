@@ -1,3 +1,4 @@
+import { attachComposerMedia } from "./attach-composer-media";
 import type { ComposerTextPaste } from "../native/T3ComposerEditor.types";
 import { useAtomValue } from "@effect/atom-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -15,7 +16,6 @@ import {
   type RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
-import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
 import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
 import { nextPastedTextFileName, pastedTextDisposition } from "@t3tools/client-runtime/text-paste";
 import {
@@ -32,11 +32,10 @@ import { makeQueuedMessageMetadata } from "../lib/commandMetadata";
 import { isModelSelectionUnavailable } from "../lib/modelOptions";
 import { resolveProviderInteractionMode } from "../features/threads/legacy-plan-mode";
 import {
-  convertPastedImagesToAttachments,
+  type ComposerMediaSource,
   createPastedTextComposerAttachment,
   pasteComposerClipboard,
   pickComposerFiles,
-  pickComposerMedia,
   removePersistedComposerAttachmentFile,
 } from "../lib/composerImages";
 import type { DraftComposerImageAttachment } from "../lib/composerImages";
@@ -56,6 +55,7 @@ import {
   composerDraftsAtom,
   composerContextImportsAtom,
   ensureComposerDraftsLoaded,
+  flushComposerDrafts,
   getComposerDraftSnapshot,
   mergeComposerDraftContent,
   removeComposerDraftAttachment,
@@ -461,6 +461,11 @@ export function useThreadComposerState() {
     clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
     enqueuePromise.then(
       () => {
+        // Once the outbox owns the message, land the current draft without
+        // waiting for the typing debounce. Never clear newer edits here.
+        void flushComposerDrafts().catch((error) => {
+          console.warn("[composer-drafts] failed to persist after enqueue", error);
+        });
         if (reply && readReplyContext(threadKey) === reply) clearReplyContext(threadKey);
         // The queued message owns the files now; the sweep sees that and
         // spares them. Deferred to here so a failed write cannot roll the
@@ -505,35 +510,25 @@ export function useThreadComposerState() {
     [selectedThreadShell],
   );
 
-  const onPickDraftMedia = useCallback(async () => {
-    if (!selectedThreadShell) {
-      return;
-    }
+  const onPickDraftMedia = useCallback(
+    async (source: ComposerMediaSource) => {
+      if (!selectedThreadShell) {
+        return;
+      }
 
-    const threadKey = scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id);
-    const insertion = captureComposerDraftInsertion(threadKey);
-    const capabilities = selectedEnvironmentRuntime?.serverConfig?.environment.capabilities;
-    const result = await pickComposerMedia({
-      existingCount: countComposerDraftAttachmentsAfterSelection(threadKey, insertion),
-      maxVideoBytes:
+      const threadKey = scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id);
+      const capabilities = selectedEnvironmentRuntime?.serverConfig?.environment.capabilities;
+      const error = await attachComposerMedia(
+        threadKey,
+        source,
         capabilities?.attachmentUploads === true
           ? capabilities.fileAttachments?.maxUploadBytes
           : undefined,
-    });
-    const rejectedCount = appendComposerDraftAttachments(threadKey, result.attachments, {
-      appendReference: true,
-      insertion,
-    });
-    const problems = [
-      ...(result.error ? [result.error] : []),
-      ...(rejectedCount > 0
-        ? [`You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} attachments per message.`]
-        : []),
-    ];
-    if (problems.length > 0) {
-      Alert.alert("Could not attach photo or video", problems.join("\n\n"));
-    }
-  }, [composerDrafts, selectedEnvironmentRuntime?.serverConfig, selectedThreadShell]);
+      );
+      if (error) Alert.alert("Could not attach photo or video", error);
+    },
+    [selectedEnvironmentRuntime?.serverConfig, selectedThreadShell],
+  );
 
   const onPickDraftFiles = useCallback(async () => {
     if (!selectedThreadShell) {
@@ -667,34 +662,6 @@ export function useThreadComposerState() {
     selectedThreadShell,
   ]);
 
-  const onNativePasteImages = useCallback(
-    async (uris: ReadonlyArray<string>) => {
-      if (!selectedThreadShell || uris.length === 0) {
-        return;
-      }
-
-      const threadKey = scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id);
-      const insertion = captureComposerDraftInsertion(threadKey);
-      try {
-        const images = await convertPastedImagesToAttachments({
-          uris,
-          existingCount: countComposerDraftAttachmentsAfterSelection(threadKey, insertion),
-        });
-        if (images.length > 0) {
-          appendComposerDraftAttachments(threadKey, images, { appendReference: true, insertion });
-        }
-      } catch (error) {
-        console.error("[native paste] error converting images", {
-          environmentId: selectedThreadShell.environmentId,
-          threadId: selectedThreadShell.id,
-          uriCount: uris.length,
-          ...safeErrorLogAttributes(error),
-        });
-      }
-    },
-    [composerDrafts, selectedThreadShell],
-  );
-
   const onNativePasteText = useCallback(
     async (paste: ComposerTextPaste) => {
       if (!selectedThreadShell) return;
@@ -820,7 +787,6 @@ export function useThreadComposerState() {
     onPickDraftMedia,
     onPickDraftFiles,
     onPasteIntoDraft,
-    onNativePasteImages,
     onNativePasteText,
     onRemoveDraftImage,
     onSendMessage,

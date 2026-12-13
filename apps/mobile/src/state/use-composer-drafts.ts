@@ -442,6 +442,21 @@ export const composerCloudDraftsAtom = Atom.make<ComposerCloudDraftState>({
   signedOut: {},
 }).pipe(Atom.keepAlive);
 
+// The editor's own event counter cannot distinguish a late correction from
+// new typing. Rotate its identity synchronously when a draft is consumed.
+export const composerEditorGeneration = Atom.family((_key: string) => Atom.make(0));
+
+// Clearing the last field removes the key, so a normal object spread would
+// let an older disk snapshot win. Retain clears only until hydration succeeds.
+let clearedBeforeHydration: Set<string> | null = new Set();
+
+function retireComposerEditor(draftKey: string) {
+  clearedBeforeHydration?.add(draftKey);
+  if (lastComposerSelection?.draftKey === draftKey) lastComposerSelection = null;
+  const generation = composerEditorGeneration(draftKey);
+  appAtomRegistry.set(generation, appAtomRegistry.get(generation) + 1);
+}
+
 let loadPromise: Promise<void> | null = null;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let persistRetryNeeded = false;
@@ -450,6 +465,7 @@ const persistenceQueue = new SerializedAsyncQueue();
 /** Resets module-level state between test runs. */
 export function resetComposerDraftsLoadState(): void {
   loadPromise = null;
+  clearedBeforeHydration = new Set();
   persistRetryNeeded = false;
 }
 
@@ -1005,6 +1021,8 @@ export function ensureComposerDraftsLoaded(): void {
   }
   const loading = loadPersistedComposerState().then((persisted) => {
     appAtomRegistry.set(composerCloudDraftsAtom, persisted.cloudDrafts);
+    for (const key of clearedBeforeHydration ?? []) delete persisted.drafts[key];
+    clearedBeforeHydration = null;
     if (Object.keys(persisted.drafts).length > 0) {
       const current = appAtomRegistry.get(composerDraftsAtom);
       appAtomRegistry.set(composerDraftsAtom, {
@@ -1828,6 +1846,7 @@ export function clearComposerDraftContent(
     readonly deferAttachmentCleanup?: boolean;
   },
 ): void {
+  retireComposerEditor(draftKey);
   const previousAttachments = getComposerDraftSnapshot(draftKey).attachments;
   updateComposerDrafts((current) => clearComposerDraftContentState(current, draftKey, options));
   if (!options?.deferAttachmentCleanup) {
@@ -1839,6 +1858,7 @@ export function clearComposerDraft(
   draftKey: string,
   options?: { readonly deferAttachmentCleanup?: boolean },
 ): void {
+  retireComposerEditor(draftKey);
   const previousAttachments = getComposerDraftSnapshot(draftKey).attachments;
   updateComposerDrafts((current) => {
     if (!current[draftKey]) {

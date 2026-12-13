@@ -1,9 +1,14 @@
 import type { MenuAction } from "@react-native-menu/menu";
-import { Pressable } from "react-native";
+import { Platform, Pressable } from "react-native";
 
+import type { ComposerMediaSource } from "../lib/composerImages";
 import { SymbolView } from "./AppSymbol";
 import { ControlPillMenu } from "./ControlPill";
 
+const PHOTO_ACTIONS: MenuAction[] = [
+  { id: "camera", title: "Take Photo", image: "camera" },
+  { id: "clipboard", title: "Paste Image", image: "doc.on.clipboard" },
+];
 const ATTACHMENT_MENU_ACTIONS: MenuAction[] = [
   { id: "photos", title: "Photo Library", image: "photo" },
   { id: "files", title: "Choose Files", image: "folder" },
@@ -12,9 +17,12 @@ const ATTACHMENT_MENU_ACTIONS: MenuAction[] = [
 export function ComposerAttachmentButton(props: {
   readonly disabled?: boolean;
   readonly supportsFiles: boolean;
-  readonly onPickMedia: () => Promise<void>;
+  readonly chat?: boolean;
+  readonly onPickMedia: (source: ComposerMediaSource) => Promise<void>;
   readonly onPickFiles: () => Promise<void>;
 }) {
+  const showPhotoActions = Platform.OS === "ios" && props.chat;
+  const showMenu = showPhotoActions || props.supportsFiles;
   const button = (
     <Pressable
       accessibilityLabel="Add attachment"
@@ -22,7 +30,7 @@ export function ComposerAttachmentButton(props: {
       accessibilityState={{ disabled: props.disabled }}
       className="size-11 shrink-0 items-center justify-center rounded-full bg-subtle active:opacity-70 disabled:opacity-50"
       disabled={props.disabled}
-      onPress={props.supportsFiles ? undefined : () => void props.onPickMedia()}
+      onPress={showMenu ? undefined : () => void props.onPickMedia("library")}
     >
       <SymbolView
         name="plus"
@@ -34,7 +42,7 @@ export function ComposerAttachmentButton(props: {
     </Pressable>
   );
 
-  if (props.disabled || !props.supportsFiles) {
+  if (props.disabled || !showMenu) {
     return button;
   }
 
@@ -43,10 +51,24 @@ export function ComposerAttachmentButton(props: {
       accessible
       accessibilityLabel="Add attachment"
       accessibilityRole="button"
-      actions={ATTACHMENT_MENU_ACTIONS}
+      actions={
+        showPhotoActions
+          ? [
+              ...PHOTO_ACTIONS,
+              ...ATTACHMENT_MENU_ACTIONS.filter(
+                (action) => props.supportsFiles || action.id !== "files",
+              ),
+            ]
+          : ATTACHMENT_MENU_ACTIONS
+      }
       onPressAction={({ nativeEvent }) => {
         if (nativeEvent.event === "photos") {
-          void props.onPickMedia();
+          void props.onPickMedia("library");
+        } else if (
+          showPhotoActions &&
+          (nativeEvent.event === "camera" || nativeEvent.event === "clipboard")
+        ) {
+          void props.onPickMedia(nativeEvent.event);
         } else if (nativeEvent.event === "files") {
           void props.onPickFiles();
         }
