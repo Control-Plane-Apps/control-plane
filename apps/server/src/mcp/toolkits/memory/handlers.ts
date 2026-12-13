@@ -103,8 +103,12 @@ const make = Effect.gen(function* () {
   const requireProposal = Effect.fn("MemoryToolkit.requireProposal")(function* (id: string) {
     const found = yield* ledger.find(id).pipe(Effect.mapError(ledgerFailed));
     if (!found || found.location !== "inbox") {
-      const where = found ? ` It is ${found.location === "live" ? "current" : found.location}.` : "";
-      return yield* new MemoryInvalidInputError({ detail: `No proposal ${id} in the inbox.${where}` });
+      const where = found
+        ? ` It is ${found.location === "live" ? "current" : found.location}.`
+        : "";
+      return yield* new MemoryInvalidInputError({
+        detail: `No proposal ${id} in the inbox.${where}`,
+      });
     }
     return found.memory;
   });
@@ -117,6 +121,17 @@ const make = Effect.gen(function* () {
         const scopes = input.scope
           ? [input.scope.trim().toLowerCase()]
           : scopesForProject(projectSlug);
+        if (
+          !scopes.every((scope) =>
+            scopesForProject(projectSlug).some(
+              (base) => scope === base || scope.startsWith(base + "/"),
+            ),
+          )
+        ) {
+          return yield* new MemoryInvalidInputError({
+            detail: "Recall is limited to global and this thread's Project.",
+          });
+        }
         const hits = yield* ledger
           .recall({
             query: input.query,
@@ -128,6 +143,7 @@ const make = Effect.gen(function* () {
         return {
           scopes,
           hits: hits.map((hit) => ({
+            notes: hit.notes,
             id: hit.id,
             title: hit.title,
             type: hit.type,

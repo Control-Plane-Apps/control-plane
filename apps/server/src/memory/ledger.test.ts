@@ -480,3 +480,123 @@ describe("renderIndex", () => {
     expect(index).toMatch(/- \d+ more not listed/);
   });
 });
+
+describe("writer leases", () => {
+  const marker = () => NodePath.join(root, ".git", "ledger-writer.lock");
+  const input = {
+    ...base,
+    title: "Lease",
+    body: "Test",
+    scope: "global",
+    status: "current" as const,
+  };
+  const child = (code: string) =>
+    new Promise<void>((resolve, reject) => {
+      NodeChildProcess.execFile(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import {LedgerWriter} from ${JSON.stringify(new URL("./ledgerWriter.ts", import.meta.url).href)};
+       const writer=new LedgerWriter({root:${JSON.stringify(root)}});
+       const input=${JSON.stringify(input)};
+       ${code}`,
+        ],
+        { env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1" } },
+        (error) => (error ? reject(error) : resolve()),
+      );
+    });
+
+  it("recovers a crashed child after a hostname change and serializes process races", async () => {
+    await writer.close();
+    await child("await writer.open(); process.exit(0)");
+    const dead = JSON.parse(await NodeFSP.readFile(marker(), "utf8"));
+    expect(dead.session).toBeTruthy();
+    await NodeFSP.writeFile(marker(), JSON.stringify({ ...dead, host: "previous.local" }));
+    await Promise.all(
+      ["first", "second"].map((id) => child(`await writer.record({...input,id:"${id}"});`)),
+    );
+    expect((await listCurrent(root)).map((m) => m.id)).toEqual(["first", "second"]);
+    expect(commitCount(root)).toBe(3);
+    expect(gitStatus(root)).toBe("");
+  }, 15000);
+
+  it("preserves replacements, malformed, live, legacy and foreign owners", async () => {
+    const owner = JSON.parse(await NodeFSP.readFile(marker(), "utf8"));
+    await NodeFSP.rename(marker(), marker() + ".old");
+    await NodeFSP.writeFile(marker(), JSON.stringify(owner));
+    await expect(writer.record(input)).rejects.toBeInstanceOf(LedgerLockedError);
+    await writer.close();
+    expect(await NodeFSP.readFile(marker(), "utf8")).toBe(JSON.stringify(owner));
+    for (const holder of [
+      "{",
+      JSON.stringify(owner),
+      JSON.stringify({ ...owner, pid: 0 }),
+      JSON.stringify({ pid: 2147483647, host: NodeOS.hostname() }),
+      JSON.stringify({ ...owner, pid: 2147483647, session: "foreign" }),
+    ]) {
+      await NodeFSP.writeFile(marker(), holder);
+      await expect(writer.open()).rejects.toBeInstanceOf(LedgerLockedError);
+      expect(await NodeFSP.readFile(marker(), "utf8")).toBe(holder);
+    }
+  });
+
+  it("drains queued writes and never replays a conflicting supersede", async () => {
+    await writer.record({ ...input, id: "before" });
+    await writer.close();
+    const next = new LedgerWriter({ root });
+    const changes = Promise.allSettled([
+      next.supersede({ ...input, id: "after", supersedes: ["before"] }),
+      next.supersede({ ...input, id: "rival", supersedes: ["before"] }),
+      next.record({ ...input, id: "other" }),
+    ]);
+    await next.close();
+    expect((await changes).map((r) => r.status)).toEqual(["fulfilled", "rejected", "fulfilled"]);
+    expect(commitCount(root)).toBe(4);
+    expect((await listCurrent(root)).map((m) => m.id)).toEqual(["after", "other"]);
+    await expect(NodeFSP.stat(marker())).rejects.toMatchObject({ code: "ENOENT" });
+  }, 10000);
+});
+
+it("groups visible copies before limiting, retaining dated competing sources", async () => {
+  const rule = {
+    ...base,
+    status: "current" as const,
+    scope: "global",
+    title: "Nightly report format",
+    body: "Use CSV",
+  };
+  await writer.record({ ...rule, id: "first" });
+  await writer.record({ ...rule, id: "second", scope: "projects/demo", source: "copy source" });
+  await writer.record({
+    ...rule,
+    id: "updated",
+    type: "correction",
+    body: "Use JSON",
+    source: "new source",
+  });
+  await writer.record({ ...rule, id: "foreign", scope: "projects/other", source: "private" });
+  await writer.record({ ...rule, id: "future", status: "proposed", source: "pending" });
+  const scopes = ["global", "projects/demo"];
+  const hits = await recall(root, { query: "nightly", scopes });
+  expect(hits.map((h) => h.id)).toEqual(["updated", "second"]);
+  expect(hits[1]?.notes.join(" ")).toContain("Same text: first");
+  const one = await recall(root, { query: "CSV", scopes, limit: 1 });
+  expect(one[0]?.notes.join(" ")).toMatch(/Possible conflict.*updated.*2026-12-10.*new source/);
+  expect(JSON.stringify(hits)).not.toMatch(/private|pending/);
+  expect(await listCurrent(root)).toHaveLength(4);
+});
+
+it("releases on failed initialization so the same instance can recover", async () => {
+  await writer.close();
+  const head = NodePath.join(root, ".git", "HEAD");
+  const original = await NodeFSP.readFile(head);
+  await NodeFSP.writeFile(head, "corrupt");
+  await expect(writer.open()).rejects.toThrow();
+  await expect(
+    NodeFSP.stat(NodePath.join(root, ".git", "ledger-writer.lock")),
+  ).rejects.toMatchObject({ code: "ENOENT" });
+  await NodeFSP.writeFile(head, original);
+  await writer.open();
+  expect(commitCount(root)).toBe(1);
+});
