@@ -76,12 +76,19 @@ to do.
 - Reporting a result leaves an agent available for follow-ups. The coordinator settles a
   one-off agent once its work is complete (for example, merged) and no follow-ups remain.
   Message a settled agent to bring it back.
-- A standing agent can start its own one-off agents. Their results go to the standing agent,
-  which passes on the combined answer.
+- A standing agent can manage one-off agents in the Project, including agents on linked
+  machines. When the coordinator sends a follow-up to one of those workers, the manager
+  receives it and coordinates the next step. If the manager is busy, the follow-up waits.
+  If the manager is unavailable, the coordinator sees which handoff is blocked.
+- You can still message or stop a worker directly. Agents can also exchange information
+  with peers. Worker results go to the manager, who reports the combined answer.
 - The coordinator and standing agents can't start another agent while 4 are running in the
   Project.
-- After 6 results in a row reach one thread, the rest wait until you message that thread. A
-  notice in the coordinator says which thread.
+- Results reach the coordinator or standing agent that requested the work. If it is busy,
+  the results wait and start in order as it finishes each turn.
+- If an automatic exchange circles back and repeats the same send, the sender sees
+  **Circular agent reply stopped**. Other results keep arriving. To continue that
+  exchange, start a new request in the sender's thread.
 - A message the coordinator sends to a busy agent waits until that agent's turn ends.
 - To stop an agent, choose **Stop agent** from its menu or ask the coordinator. If you stop an
   agent that was working for the coordinator, the coordinator hears that it stopped before

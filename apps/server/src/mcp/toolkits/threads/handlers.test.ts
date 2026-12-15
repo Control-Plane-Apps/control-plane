@@ -456,6 +456,63 @@ describe("threads toolkit handlers", () => {
     }),
   );
 
+  it.effect("queues a coordinator follow-up once at the busy creator, regardless of titles", () =>
+    Effect.gen(function* () {
+      const harness = yield* projectHarness({
+        threads: projectThreads.map((thread) =>
+          thread.id === STANDING
+            ? { ...thread, title: "Reports", session: running(thread.id) }
+            : thread.id === PEER_STANDING
+              ? { ...thread, title: "manager: Research" }
+              : thread,
+        ),
+      });
+      const sent = yield* harness.send(
+        { threadTitle: "Research helper", message: "Revise" },
+        COORDINATOR,
+      );
+      expect(sent).toEqual({ threadId: STANDING, threadTitle: "Reports", queued: true });
+      const command = yield* onlyCommand(harness.commands);
+      expect(command).toMatchObject({
+        type: "thread.message.user.append",
+        threadId: STANDING,
+        message: { source: { threadId: COORDINATOR, replyTo: COORDINATOR } },
+      });
+      if (command.type !== "thread.message.user.append") return;
+      expect(command.message.text).toContain(OWN_HELPER);
+      expect(command.message.text).toContain("Revise");
+    }),
+  );
+
+  it.effect("blocks missing, archived or unpinned owners without redirecting peer messages", () =>
+    Effect.gen(function* () {
+      for (const threads of [
+        projectThreads.filter((thread) => thread.id !== STANDING),
+        projectThreads.map((thread) =>
+          thread.id === STANDING ? { ...thread, archivedAt: NOW } : thread,
+        ),
+        projectThreads.map((thread) =>
+          thread.id === STANDING ? { ...thread, pinnedAt: null } : thread,
+        ),
+      ]) {
+        const harness = yield* projectHarness({ threads });
+        const error = yield* harness
+          .send({ threadId: OWN_HELPER, message: "Retry" }, COORDINATOR)
+          .pipe(Effect.flip);
+        expect(error).toMatchObject({
+          _tag: "ThreadSendFailedError",
+          detail: expect.stringContaining(STANDING),
+        });
+        expect(yield* Ref.get(harness.commands)).toEqual([]);
+        const peer = yield* harness.message(
+          { to: OWN_HELPER, message: "Safety hold" },
+          COORDINATOR,
+        );
+        expect(peer.threadId).toBe(OWN_HELPER);
+      }
+    }),
+  );
+
   it.effect("holds a send to a busy thread in the same Project until its turn ends", () =>
     Effect.gen(function* () {
       const busy = projectThreads.map((thread) =>
@@ -546,6 +603,35 @@ describe("cp_thread_send to an agent on a linked machine", () => {
       expect(result).toEqual({ threadId: "remote-agent-1", threadTitle: "Pricing", queued: true });
       expect(sent).toEqual([{ text: "Also annual.", replyTo: COORDINATOR }]);
       expect(yield* Ref.get(harness.commands)).toEqual([]);
+    }),
+  );
+
+  it.effect("hands linked work to its local manager once, and blocks an unavailable owner", () =>
+    Effect.gen(function* () {
+      const remote = {
+        ...found([{ ...remoteRecord, creatorThreadId: STANDING }]),
+        send: () => Effect.die(new Error("must not dispatch directly to the linked worker")),
+      };
+      const harness = yield* projectHarness({ remote });
+      const input = { message: "Review", threadId: ThreadId.make(remoteRecord.threadId) };
+      const sent = yield* harness.send(input, COORDINATOR);
+      expect(sent).toMatchObject({ threadId: STANDING, queued: false });
+      expect(yield* onlyCommand(harness.commands)).toMatchObject({
+        type: "thread.turn.start",
+        threadId: STANDING,
+        message: {
+          text: expect.stringContaining(remoteRecord.threadId),
+          source: { handoffWorkerId: remoteRecord.threadId },
+        },
+      });
+      const missing = yield* projectHarness({
+        remote,
+        threads: projectThreads.filter((thread) => thread.id !== STANDING),
+      });
+      expect(yield* missing.send(input, COORDINATOR).pipe(Effect.flip)).toMatchObject({
+        _tag: "ThreadSendFailedError",
+      });
+      expect(yield* Ref.get(missing.commands)).toEqual([]);
     }),
   );
 

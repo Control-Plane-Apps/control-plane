@@ -1,6 +1,9 @@
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import {
   ProjectId,
+  MessageId,
+  TurnId,
+  type OrchestrationThreadDetailPage,
   ThreadId,
   type OrchestrationCommand,
   type OrchestrationProjectShell,
@@ -16,6 +19,8 @@ import * as TestClock from "effect/testing/TestClock";
 import { AgentCompletionReactor } from "../orchestration/AgentCompletionReactor.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { PeerError } from "./AgentMachineClient.ts";
+import { AgentMachines, type AgentMachinesShape } from "./AgentMachines.ts";
 import { recoverOutageHold } from "./recoverOutageHold.ts";
 import { RemoteAgentBridge, makeRemoteAgentBridge } from "./RemoteAgentBridge.ts";
 import { RemoteAgentsLive } from "./RemoteAgents.ts";
@@ -73,6 +78,77 @@ interface HarnessOptions {
 
 const harness = (options: HarnessOptions = {}) => {
   const peer = makeFakePeer();
+  const detail = {
+    failing: false,
+    missing: false,
+    reads: 0,
+    truncated: false,
+    paged: false,
+    cursors: [] as Array<string | undefined>,
+    agentTurns: undefined as OrchestrationThreadDetailPage["agentTurns"],
+  };
+  const thread: AgentMachinesShape["thread"] = (...args) => {
+    detail.reads++;
+    if (detail.paged) {
+      const [, , limit, cursor] = args;
+      detail.cursors.push(cursor);
+      return peer.service.thread(...args).pipe(
+        Effect.map(
+          Option.map((snapshot) => {
+            const messages = snapshot.thread.messages;
+            const end = cursor ? Number(cursor) : messages.length;
+            const start = Math.max(0, end - 2 * limit);
+            return {
+              ...snapshot,
+              page: {
+                hasMore: start > 0,
+                beforeCursor: start > 0 ? String(start) : null,
+                snapshotSequence: snapshot.snapshotSequence,
+                ...(detail.agentTurns ? { agentTurns: start === 0 ? detail.agentTurns : [] } : {}),
+              },
+              thread: { ...snapshot.thread, messages: messages.slice(start, end) },
+            };
+          }),
+        ),
+      );
+    }
+    if (detail.missing) return Effect.succeed(Option.none());
+    if (detail.truncated && args[2] === 2) {
+      return peer.service.thread(...args).pipe(
+        Effect.map(
+          Option.map((snapshot) => ({
+            ...snapshot,
+            page: {
+              hasMore: true,
+              beforeCursor: "older",
+              snapshotSequence: snapshot.snapshotSequence,
+            },
+            thread: { ...snapshot.thread, messages: snapshot.thread.messages.slice(-4) },
+          })),
+        ),
+      );
+    }
+    if (detail.failing)
+      return Effect.fail(new PeerError({ kind: "timeout", detail: "Thread read timed out." }));
+    return peer.service.thread(...args).pipe(
+      Effect.map(
+        Option.map((snapshot) =>
+          detail.agentTurns
+            ? {
+                ...snapshot,
+                page: {
+                  beforeCursor: null,
+                  hasMore: false,
+                  snapshotSequence: snapshot.snapshotSequence,
+                  agentTurns: detail.agentTurns,
+                },
+              }
+            : snapshot,
+        ),
+      ),
+    );
+  };
+  const machines = Layer.succeed(AgentMachines, { ...peer.service, thread });
   const appended: Array<OrchestrationCommand> = [];
   const enqueued: Array<string> = [];
   const threads = new Map(
@@ -100,7 +176,7 @@ const harness = (options: HarnessOptions = {}) => {
   );
   const services = RemoteAgentsLive.pipe(
     Layer.provide(SqlitePersistenceMemory),
-    Layer.provideMerge(peer.layer),
+    Layer.provideMerge(machines),
     Layer.provideMerge(MemoryRemoteAgentStore),
     Layer.provideMerge(bridgeDependencies),
   );
@@ -110,7 +186,7 @@ const harness = (options: HarnessOptions = {}) => {
   const run = <A, E>(effect: Effect.Effect<A, E, RemoteAgentBridge | RemoteAgentStore>) =>
     effect.pipe(Effect.provide(layer));
   const pushes = () => appended.filter((command) => command.type === "thread.message.user.append");
-  return { peer, run, appended, enqueued, pushes, threads };
+  return { peer, detail, run, appended, enqueued, pushes, threads };
 };
 
 /** Seeds one open agent with a request in flight and the peer thread it reads. */
@@ -215,6 +291,432 @@ describe("RemoteAgentBridge delivery", () => {
         expect(record.state).toBe("open");
         expect(record.inFlight).toBeNull();
       }),
+  );
+
+  it.effect("returns the causal reply path on the linked result without creating a request", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const replyPath = [ThreadId.make("prior"), COORDINATOR];
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          yield* seed(
+            h,
+            { inFlight: request({ replyPath }) },
+            { latestTurn: completedTurn() },
+            finishedMessages,
+          );
+          yield* bridge.pollOnce;
+        }),
+      );
+      const [push] = h.pushes();
+      expect(push?.message.source).toMatchObject({ replyPath: [...replyPath, "remote-1"] });
+      expect(push?.message.source).not.toHaveProperty("replyTo");
+    }),
+  );
+
+  it.effect("keeps a completed request until its detail can be read", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          yield* seed(h, {}, { latestTurn: completedTurn() }, finishedMessages);
+          h.detail.failing = true;
+          yield* bridge.pollOnce;
+          expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toEqual(request());
+          expect(h.pushes()).toEqual([]);
+          expect(h.enqueued).toEqual([]);
+          h.detail.failing = false;
+          yield* bridge.pollOnce;
+          yield* bridge.pollOnce;
+          expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+        }),
+      );
+      expect(h.detail.reads).toBe(2);
+      expect(h.pushes()).toMatchObject([
+        {
+          threadId: COORDINATOR,
+          message: {
+            text: 'Result from agent "Pricing (on Mac Mini)" (threadId remote-1): finished\n\nPlan B wins.',
+          },
+        },
+      ]);
+      expect(h.enqueued).toEqual([HOME_PROJECT]);
+    }),
+  );
+
+  it.effect("warns once for persistent missing detail and preserves the queue until recovery", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const queued = {
+        messageId: "cp-remote-send:remote-1:q1",
+        text: "Then annual.",
+        replyTo: "coordinator",
+        queuedAt: TEST_NOW,
+      };
+      const notices = () => h.appended.filter((c) => c.type === "thread.activity.append");
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          const current = store.get("remote-1").pipe(Effect.map(Option.getOrThrow));
+          yield* seed(
+            h,
+            { queuedSends: [queued] },
+            { latestTurn: completedTurn() },
+            finishedMessages,
+          );
+          h.detail.missing = true;
+          yield* bridge.pollOnce;
+          yield* TestClock.adjust(Duration.seconds(59));
+          yield* bridge.pollOnce;
+          expect(notices()).toEqual([]);
+          yield* TestClock.adjust(Duration.seconds(1));
+          yield* bridge.pollOnce;
+          expect(notices()).toHaveLength(1);
+          yield* TestClock.adjust(Duration.hours(1));
+          yield* bridge.pollOnce;
+          expect(notices()).toMatchObject([
+            {
+              threadId: COORDINATOR,
+              activity: {
+                kind: "agent.result.unavailable",
+                payload: { agentThreadId: "remote-1" },
+              },
+            },
+          ]);
+          expect(yield* current).toMatchObject({
+            lastPhase: "stale",
+            inFlight: request(),
+            queuedSends: [queued],
+          });
+          expect(h.pushes()).toEqual([]);
+          expect(h.enqueued).toEqual([]);
+          expect(h.peer.commands).toEqual([]);
+          h.detail.missing = false;
+          yield* bridge.pollOnce;
+          expect(yield* current).toMatchObject({
+            lastPhase: "completed",
+            inFlight: null,
+            queuedSends: [queued],
+          });
+          yield* bridge.pollOnce;
+          yield* bridge.pollOnce;
+          expect((yield* current).inFlight?.messageId).toBe(queued.messageId);
+        }),
+      );
+      expect(notices()).toHaveLength(1);
+      expect(h.peer.commands.map((command) => command.type)).toEqual(["thread.turn.start"]);
+      expect(h.pushes()).toMatchObject([
+        { threadId: COORDINATOR, message: { text: expect.stringContaining("Plan B wins.") } },
+      ]);
+      expect(h.enqueued).toEqual([HOME_PROJECT]);
+    }),
+  );
+
+  it.effect(
+    "rejects stale successful detail and delivers the requested reply once after recovery",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        const queued = {
+          messageId: "cp-remote-send:remote-1:later",
+          text: "Next task.",
+          replyTo: "coordinator",
+          queuedAt: TEST_NOW,
+        };
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const store = yield* RemoteAgentStore;
+            const current = store.get("remote-1").pipe(Effect.map(Option.getOrThrow));
+            yield* seed(h, { queuedSends: [queued] }, { latestTurn: completedTurn() }, [
+              { id: "previous", role: "user", text: "Earlier request." },
+              { id: "old", role: "assistant", text: "Earlier reply." },
+            ]);
+            yield* bridge.pollOnce;
+            expect(h.pushes()).toEqual([]);
+            yield* TestClock.adjust(Duration.minutes(2));
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            expect(h.appended.filter((c) => c.type === "thread.activity.append")).toHaveLength(1);
+            expect(yield* current).toMatchObject({
+              inFlight: request(),
+              queuedSends: [queued],
+              lastPhase: "stale",
+            });
+            expect(h.pushes()).toEqual([]);
+            expect(h.enqueued).toEqual([]);
+            expect(h.peer.commands).toEqual([]);
+            h.peer.details.set("remote-1", {
+              messages: finishedMessages.map((m) => ({ ...m, streaming: false })) as never,
+            });
+            yield* bridge.pollOnce;
+            expect((yield* current).inFlight).toBeNull();
+            yield* bridge.pollOnce;
+            expect((yield* current).inFlight?.messageId).toBe(queued.messageId);
+          }),
+        );
+        expect(h.peer.commands.map((c) => c.type)).toEqual(["thread.turn.start"]);
+        expect(h.pushes()).toMatchObject([
+          {
+            threadId: COORDINATOR,
+            message: {
+              text: 'Result from agent "Pricing (on Mac Mini)" (threadId remote-1): finished\n\nPlan B wins.',
+            },
+          },
+        ]);
+        expect(h.enqueued).toEqual([HOME_PROJECT]);
+      }),
+  );
+
+  it.effect(
+    "recovers a linked reply behind 35 turns without using a later answer on a legacy peer",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        h.detail.paged = true;
+        const queued = {
+          messageId: "cp-remote-send:remote-1:q",
+          text: "Next",
+          replyTo: "coordinator",
+          queuedAt: TEST_NOW,
+        };
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const store = yield* RemoteAgentStore;
+            const current = store.get("remote-1").pipe(Effect.map(Option.getOrThrow));
+            yield* seed(
+              h,
+              { queuedSends: [queued] },
+              { latestTurn: { ...completedTurn("later"), state: "interrupted" } },
+              [
+                ...finishedMessages,
+                ...Array.from({ length: 35 }, (_, i) => [
+                  { id: "u" + i, role: "user", text: "Newer question" },
+                  { id: "a" + i, role: "assistant", text: "Unrelated answer" },
+                ]).flat(),
+              ],
+            );
+            for (let i = 0; i < 3; i++) yield* bridge.pollOnce;
+            expect(h.detail.cursors).toEqual([undefined, undefined, "40", "8"]);
+            expect(h.pushes()).toEqual([]);
+            expect(yield* current).toMatchObject({ inFlight: request(), queuedSends: [queued] });
+            yield* TestClock.adjust(Duration.minutes(2));
+            h.detail.agentTurns = [
+              {
+                requestId: MessageId.make(request().messageId),
+                turnId: TurnId.make("earlier"),
+                state: "completed",
+              },
+            ];
+            yield* bridge.pollOnce;
+            expect(h.appended.filter((c) => c.type === "thread.activity.append")).toMatchObject([
+              { activity: { payload: { detail: expect.stringContaining("older version") } } },
+            ]);
+            yield* bridge.pollOnce;
+            expect(h.peer.commands).toEqual([]);
+            yield* bridge.pollOnce;
+            expect(yield* current).toMatchObject({ inFlight: null, queuedSends: [queued] });
+            yield* bridge.pollOnce;
+            expect((yield* current).inFlight?.messageId).toBe(queued.messageId);
+          }),
+        );
+        expect(h.peer.commands.map((c) => c.type)).toEqual(["thread.turn.start"]);
+        expect(h.pushes()).toMatchObject([
+          { message: { text: expect.stringMatching(/finished\n\nPlan B wins\.$/) } },
+        ]);
+      }),
+  );
+
+  it.effect("preserves sender ancestry on a linked recipient change", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const replyPath = [COORDINATOR, ThreadId.make("remote-1"), STANDING];
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          yield* seed(
+            h,
+            {
+              creatorThreadId: "someone-else",
+              inFlight: request({ replyTo: "standing", replyPath }),
+            },
+            { latestTurn: completedTurn() },
+            finishedMessages,
+          );
+          yield* bridge.pollOnce;
+        }),
+      );
+      expect(h.pushes()).toMatchObject([
+        { threadId: COORDINATOR, message: { source: { replyPath: [...replyPath, "remote-1"] } } },
+      ]);
+    }),
+  );
+
+  it.effect("widens a truncated read and stops at the next unrelated request", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      h.detail.truncated = true;
+      h.detail.agentTurns = [
+        {
+          requestId: MessageId.make(request().messageId),
+          turnId: TurnId.make("earlier"),
+          state: "completed",
+        },
+      ];
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          yield* seed(h, {}, { latestTurn: completedTurn("later") }, [
+            ...finishedMessages,
+            { id: "next", role: "user", text: "Something else." },
+            { id: "next-answer", role: "assistant", text: "Unrelated reply." },
+            { id: "latest", role: "user", text: "And again." },
+            { id: "latest-answer", role: "assistant", text: "Another reply." },
+          ]);
+          yield* bridge.pollOnce;
+          yield* bridge.pollOnce;
+        }),
+      );
+      expect(h.detail.reads).toBe(2);
+      expect(h.pushes()).toMatchObject([
+        { message: { text: expect.stringMatching(/finished\n\nPlan B wins\.$/) } },
+      ]);
+      expect(h.enqueued).toEqual([HOME_PROJECT]);
+    }),
+  );
+
+  for (const [earlier, later, label] of [
+    ["completed", "interrupted", "finished"],
+    ["completed", "error", "finished"],
+    ["error", "completed", "failed"],
+    ["interrupted", "completed", "stopped before finishing"],
+  ] as const) {
+    it.effect(`anchors a linked ${earlier} result before a later ${later} turn`, () =>
+      Effect.gen(function* () {
+        const h = harness();
+        const queued = {
+          messageId: "cp-remote-send:remote-1:later",
+          text: "Waiting",
+          replyTo: "coordinator",
+          queuedAt: TEST_NOW,
+        };
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const store = yield* RemoteAgentStore;
+            yield* seed(
+              h,
+              { queuedSends: [queued] },
+              { latestTurn: { ...completedTurn("later"), state: later } },
+              [
+                ...finishedMessages,
+                { id: "different", role: "user", text: "Other request." },
+                { id: "different-reply", role: "assistant", text: "Unrelated." },
+              ],
+            );
+            // Old peer: the newer turn cannot supply the result's state.
+            yield* bridge.pollOnce;
+            yield* TestClock.adjust(Duration.minutes(2));
+            yield* bridge.pollOnce;
+            expect(h.pushes()).toEqual([]);
+            expect(h.appended.filter((c) => c.type === "thread.activity.append")).toHaveLength(1);
+            expect(Option.getOrThrow(yield* store.get("remote-1"))).toMatchObject({
+              inFlight: request(),
+              queuedSends: [queued],
+            });
+            expect(h.peer.commands).toEqual([]);
+            h.detail.agentTurns = [];
+            yield* bridge.pollOnce;
+            expect(h.pushes()).toEqual([]);
+            h.detail.agentTurns = [
+              {
+                requestId: MessageId.make(request().messageId),
+                turnId: TurnId.make("earlier"),
+                state: earlier,
+              },
+            ];
+            yield* bridge.pollOnce;
+            expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+          }),
+        );
+        expect(h.pushes()).toHaveLength(1);
+        expect(h.pushes()[0]?.message.text).toBe(
+          `Result from agent "Pricing (on Mac Mini)" (threadId remote-1): ${label}\n\nPlan B wins.`,
+        );
+      }),
+    );
+  }
+
+  it.effect("waits for the detail turn and advertised assistant message to catch up", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const latestTurn = { ...completedTurn(), assistantMessageId: "a1" as never };
+          yield* seed(h, {}, { latestTurn }, finishedMessages);
+          const full = h.peer.details.get("remote-1");
+          h.peer.details.set("remote-1", { ...full, latestTurn: completedTurn("previous") });
+          yield* bridge.pollOnce;
+          h.peer.details.set("remote-1", { messages: full?.messages?.slice(0, 1) ?? [] });
+          yield* bridge.pollOnce;
+          expect(h.pushes()).toEqual([]);
+          expect(h.enqueued).toEqual([]);
+          h.peer.details.set("remote-1", { ...full });
+          yield* bridge.pollOnce;
+        }),
+      );
+      expect(h.pushes()).toMatchObject([
+        { message: { text: expect.stringContaining("Plan B wins.") } },
+      ]);
+      expect(h.enqueued).toEqual([HOME_PROJECT]);
+    }),
+  );
+
+  it.effect("delivers a genuine empty reply when the detail read succeeds", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          yield* seed(h, {}, { latestTurn: completedTurn() }, finishedMessages.slice(0, 1));
+          yield* bridge.pollOnce;
+          expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+        }),
+      );
+      expect(h.pushes()).toMatchObject([
+        { message: { text: expect.stringContaining("(no final message)") } },
+      ]);
+      expect(h.enqueued).toEqual([HOME_PROJECT]);
+    }),
+  );
+
+  it.effect("clears noResult requests without reading detail or waking a recipient", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          yield* seed(
+            h,
+            { inFlight: request({ noResult: true }) },
+            { latestTurn: completedTurn() },
+          );
+          yield* bridge.pollOnce;
+          expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+        }),
+      );
+      expect(h.detail.reads).toBe(0);
+      expect(h.pushes()).toEqual([]);
+      expect(h.enqueued).toEqual([]);
+    }),
   );
 
   it.effect("does not deliver the same request twice", () =>
@@ -323,54 +825,64 @@ describe("RemoteAgentBridge delivery", () => {
           return Option.getOrThrow(yield* store.get("remote-1"));
         }),
       );
+      expect(h.detail.reads).toBe(0);
+      expect(h.enqueued).toEqual([]);
       expect(h.pushes()).toEqual([]);
       expect(record.inFlight).toBeNull();
     }),
   );
 
-  it.effect("reports a request whose start failed, with the peer's detail", () =>
-    Effect.gen(function* () {
-      const h = harness();
-      yield* h.run(
-        Effect.gen(function* () {
-          const bridge = yield* RemoteAgentBridge;
-          yield* seed(
-            h,
-            {},
-            {
-              session: {
-                threadId: "remote-1" as never,
-                status: "error",
-                providerName: "codex",
-                runtimeMode: "approval-required",
-                activeTurnId: null,
-                lastError: "provider missing" as never,
-                updatedAt: TEST_NOW,
-              },
-            },
-            finishedMessages.slice(0, 1),
-          );
-          h.peer.details.set("remote-1", {
-            messages: [] as never,
-            activities: [
+  for (const failing of [false, true]) {
+    it.effect(`reports a failed start using ${failing ? "the shell error" : "peer detail"}`, () =>
+      Effect.gen(function* () {
+        const h = harness();
+        h.detail.failing = failing;
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            yield* seed(
+              h,
+              {},
               {
-                kind: "provider.turn.start.failed",
-                payload: {
-                  requestId: "cp-agent-message:coordinator:r1",
-                  detail: "Model gpt-9 is not installed on this machine.",
+                session: {
+                  threadId: "remote-1" as never,
+                  status: "error",
+                  providerName: "codex",
+                  runtimeMode: "approval-required",
+                  activeTurnId: null,
+                  lastError: "provider missing" as never,
+                  updatedAt: TEST_NOW,
                 },
               },
-            ] as never,
-          });
-          yield* bridge.pollOnce;
-        }),
-      );
-      const [push] = h.pushes();
-      expect(push?.type === "thread.message.user.append" && push.message.text).toContain(
-        "Model gpt-9 is not installed on this machine.",
-      );
-    }),
-  );
+              finishedMessages.slice(0, 1),
+            );
+            h.peer.details.set("remote-1", {
+              messages: [] as never,
+              activities: [
+                {
+                  kind: "provider.turn.start.failed",
+                  payload: {
+                    requestId: "cp-agent-message:coordinator:r1",
+                    detail: "Model gpt-9 is not installed on this machine.",
+                  },
+                },
+              ] as never,
+            });
+            yield* bridge.pollOnce;
+            const store = yield* RemoteAgentStore;
+            expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+          }),
+        );
+        expect(h.enqueued).toEqual([HOME_PROJECT]);
+        const [push] = h.pushes();
+        expect(push?.type === "thread.message.user.append" && push.message.text).toContain(
+          failing
+            ? "failed to start: provider missing"
+            : "Model gpt-9 is not installed on this machine.",
+        );
+      }),
+    );
+  }
 
   it.effect("keeps a queued send going: the agent is not settled and the next request starts", () =>
     Effect.gen(function* () {
@@ -409,6 +921,46 @@ describe("RemoteAgentBridge delivery", () => {
 });
 
 describe("RemoteAgentBridge routing", () => {
+  it.effect("blocks legacy direct queued assignments to a linked manager's worker", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          yield* seed(
+            h,
+            {
+              creatorThreadId: STANDING,
+              inFlight: null,
+              queuedSends: [
+                {
+                  messageId: "cp-remote-send:remote-1:legacy",
+                  text: "Revise",
+                  replyTo: COORDINATOR,
+                  queuedAt: TEST_NOW,
+                },
+              ],
+            },
+            { latestTurn: completedTurn() },
+            finishedMessages,
+          );
+          yield* bridge.pollOnce;
+          yield* bridge.pollOnce;
+          expect(Option.getOrThrow(yield* store.get("remote-1")).queuedSends).toEqual([]);
+        }),
+      );
+      expect(h.peer.commands).toEqual([]);
+      expect(
+        h.appended.filter(
+          (command) =>
+            command.type === "thread.activity.append" &&
+            command.activity.kind === "agent-send.dropped",
+        ),
+      ).toHaveLength(1);
+    }),
+  );
+
   it.effect("delivers to the standing agent that asked, when it may manage the agent", () =>
     Effect.gen(function* () {
       const h = harness();
@@ -425,6 +977,27 @@ describe("RemoteAgentBridge routing", () => {
         }),
       );
       expect(h.pushes()[0]).toMatchObject({ threadId: "standing" });
+    }),
+  );
+
+  it.effect("routes a legacy coordinator request to the linked worker's creator once", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          yield* seed(
+            h,
+            { creatorThreadId: STANDING, inFlight: request() },
+            { latestTurn: completedTurn() },
+            finishedMessages,
+          );
+          yield* bridge.pollOnce;
+          yield* bridge.pollOnce;
+        }),
+      );
+      expect(h.pushes()).toHaveLength(1);
+      expect(h.pushes()[0]).toMatchObject({ threadId: STANDING });
     }),
   );
 
@@ -454,17 +1027,18 @@ describe("RemoteAgentBridge routing", () => {
       yield* h.run(
         Effect.gen(function* () {
           const bridge = yield* RemoteAgentBridge;
+          const messageId = "cp-remote-send:remote-1:peer:2026-01-01T00:00:00.000Z:0";
           yield* seed(
             h,
             {
               creatorThreadId: "someone-else",
               inFlight: request({
-                messageId: "cp-remote-send:remote-1:peer:2026-01-01T00:00:00.000Z:0",
+                messageId,
                 replyTo: "standing",
               }),
             },
             { latestTurn: completedTurn() },
-            finishedMessages,
+            [{ id: messageId, role: "user", text: "Compare plans." }, ...finishedMessages.slice(1)],
           );
           yield* bridge.pollOnce;
         }),

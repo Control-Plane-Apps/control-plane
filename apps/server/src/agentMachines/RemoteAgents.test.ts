@@ -1,3 +1,5 @@
+import { RemoteAgentRecord, ThreadId } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -614,6 +616,53 @@ describe("RemoteAgents.send and startQueued", () => {
     }),
   );
 
+  it.effect("persists a causal reply path across a busy linked queue and later start", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      const replyPath = [ThreadId.make("prior"), ThreadId.make(sender.id)];
+      peer.threads.set("remote-1", makePeerThread("remote-1"));
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const record = makeRecord({
+            inFlight: {
+              messageId: "working",
+              replyTo: sender.id,
+              sentAt: TEST_NOW,
+              baselineTurnId: null,
+              suppressed: false,
+            },
+          });
+          yield* store.put(record);
+          const sent = yield* remote.send(record, {
+            text: "Follow up",
+            sender,
+            replyTo: sender.id,
+            replyPath,
+            runtimeMode: "approval-required",
+          });
+          expect(sent.queued).toBe(true);
+          const saved = Option.getOrThrow(yield* store.get(record.threadId));
+          const codec = Schema.fromJsonString(RemoteAgentRecord);
+          const restored = yield* Schema.decodeUnknownEffect(codec)(
+            yield* Schema.encodeEffect(codec)(saved),
+          );
+          expect(restored.queuedSends[0]?.replyPath).toEqual(replyPath);
+          const idle = { ...restored, inFlight: null };
+          yield* store.put(idle);
+          yield* remote.startQueued(idle, makePeerThread(record.threadId));
+          const current = Option.getOrThrow(yield* store.get(record.threadId));
+          expect(current.inFlight?.replyPath).toEqual(replyPath);
+          expect(peer.commands[0]).toMatchObject({
+            type: "thread.turn.start",
+            message: { source: { replyPath } },
+          });
+        }),
+      );
+    }),
+  );
+
   it.effect("recovers the pre-dispatch baseline when an acknowledgement was lost", () =>
     Effect.gen(function* () {
       const queued = makeRecord({
@@ -889,6 +938,45 @@ describe("RemoteAgents.send and startQueued", () => {
       }),
     );
   }
+
+  it.effect(
+    "queues a manager follow-up behind an idle peer's older send between bridge polls",
+    () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness();
+        const view = makePeerThread("remote-1");
+        peer.threads.set("remote-1", view);
+        const old = {
+          messageId: "cp-remote-send:remote-1:old",
+          text: "Old.",
+          replyTo: "coordinator",
+          queuedAt: TEST_NOW,
+        };
+        const record = makeRecord({ queuedSends: [old] });
+        yield* run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            yield* store.put(record);
+            const sent = yield* remote.send(record, {
+              text: "New.",
+              sender,
+              replyTo: "coordinator",
+              runtimeMode: "approval-required",
+            });
+            expect(sent).toEqual({ queued: true });
+            expect(peer.commands).toHaveLength(0);
+            const waiting = Option.getOrThrow(yield* store.get("remote-1"));
+            expect(waiting.queuedSends.map((m) => m.text)).toEqual(["Old.", "New."]);
+            yield* remote.startQueued(waiting, view);
+            const active = Option.getOrThrow(yield* store.get("remote-1"));
+            expect(active.inFlight?.messageId).toBe(old.messageId);
+            expect(active.queuedSends.map((m) => m.text)).toEqual(["New."]);
+          }),
+        );
+        expect(peer.commands).toHaveLength(1);
+      }),
+  );
 
   it.effect("queues a send while a request is in flight, and sends nothing", () =>
     Effect.gen(function* () {

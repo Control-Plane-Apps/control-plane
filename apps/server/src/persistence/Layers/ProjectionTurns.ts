@@ -155,6 +155,13 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
         SELECT
           thread_id AS "threadId",
           pending_message_id AS "messageId",
+          EXISTS (
+            SELECT 1 FROM projection_thread_messages m
+            WHERE m.message_id = projection_turns.pending_message_id
+              AND m.thread_id = projection_turns.thread_id AND m.role = 'user'
+              AND json_extract(m.source_json, '$.kind') = 'agent'
+              AND json_extract(m.source_json, '$.replyTo') IS NOT NULL
+          ) AS "owesResult",
           source_proposed_plan_thread_id AS "sourceProposedPlanThreadId",
           source_proposed_plan_id AS "sourceProposedPlanId",
           requested_at AS "requestedAt"

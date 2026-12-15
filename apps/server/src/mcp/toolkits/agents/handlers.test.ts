@@ -1065,6 +1065,45 @@ describe("cp_agent_stop", () => {
       },
     });
 
+  it.effect("lets the coordinator stop a manager's worker directly", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        threads: [coordinator, research, withActiveTurn("turn-1")],
+        creators: { worker: RESEARCH_ID },
+        messages: {
+          worker: [
+            makeMessage("request-1", "user", "Check", {
+              kind: "agent",
+              threadId: RESEARCH_ID,
+              threadTitle: "Research",
+              replyTo: RESEARCH_ID,
+            }),
+          ],
+        },
+        turns: {
+          worker: [
+            {
+              turnId: "turn-1",
+              request: "request-1",
+              state: "running",
+              requestedAt: "2026-09-01T00:00:00.000Z",
+            },
+          ],
+        },
+      });
+      expect(yield* harness.stop({ agent: "worker" })).toMatchObject({
+        threadId: "worker",
+        stopped: true,
+      });
+      expect(commandTypes(harness.commands)).toEqual([
+        "thread.turn.interrupt",
+        "thread.session.stop",
+      ]);
+      expect(harness.commands[0]).toMatchObject({ threadId: "worker" });
+    }),
+  );
+
   it.effect("names the request the running turn started, not a follow-up held behind it", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({

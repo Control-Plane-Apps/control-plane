@@ -1498,9 +1498,17 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               event.payload.session.status === "stopped" ||
               event.payload.session.status === "interrupted"
             ) {
-              yield* projectionTurnRepository.deletePendingTurnStartByThreadId({
-                threadId: event.payload.threadId,
-              });
+              // Ready may precede provider adoption. Keep only a request
+              // awaiting a result, and still settle earlier running turns.
+              const pending =
+                event.payload.session.status === "ready"
+                  ? yield* projectionTurnRepository.getPendingTurnStartByThreadId(event.payload)
+                  : Option.none();
+              if (Option.isNone(pending) || !pending.value.owesResult) {
+                yield* projectionTurnRepository.deletePendingTurnStartByThreadId({
+                  threadId: event.payload.threadId,
+                });
+              }
             }
             // Leaving the "running" session status is the turn-end signal:
             // settle still-running turns so their duration reflects the whole

@@ -27,8 +27,6 @@ export function agentRunningCap(project: {
   return project.assistant?.maxConcurrentAgents ?? AGENT_RUNNING_CAP;
 }
 
-/** Pushed turns a recipient runs in a row before results pause until a release. */
-export const AGENT_PUSH_BUDGET = 6;
 /** Peer messages a thread takes between instructions from the user or a manager. */
 export const AGENT_PEER_MESSAGE_BUDGET = DEFAULT_PEER_MESSAGE_LIMITS.total;
 /** Of those, how many may come from one sender. Stops two agents ping-ponging. */
@@ -96,18 +94,6 @@ export function agentDeliveryStartId(deliveryMessageId: string): string {
 /** Command id of the single retry of a `cp-push:*` start that failed. */
 export function agentDeliveryRetryId(deliveryMessageId: string): string {
   return `${AGENT_DELIVERY_RETRY_PREFIX}${deliveryMessageId}`;
-}
-
-/**
- * Id of the "results paused" notice in `threadId` for `recipientThreadId`:
- * one per release, so a paused recipient is told once until it is released.
- */
-export function agentPushPausedId(
-  threadId: string,
-  recipientThreadId: string,
-  releaseMessageId: string | null,
-): string {
-  return `cp-push-paused:${threadId}:${recipientThreadId}:${releaseMessageId ?? "start"}`;
 }
 
 /** Id of the activity on the agent when its result's append was rejected. */

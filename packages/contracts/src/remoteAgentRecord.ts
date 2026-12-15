@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import { AgentHandoffPhase, AgentWorkspaceCheckpoint } from "./agentPlacement.ts";
 import { PeerMessageLimits } from "./assistants.ts";
+import { ThreadId } from "./baseSchemas.ts";
 import { RuntimeMode } from "./orchestration.ts";
 
 import { AgentPhase } from "./agentPhase.ts";
@@ -11,6 +12,7 @@ export const RemoteAgentRequest = Schema.Struct({
   messageId: Schema.String,
   /** The home thread the result goes to (the manager that asked). */
   replyTo: Schema.String,
+  replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
   noResult: Schema.optionalKey(Schema.Literal(true)),
   sentAt: Schema.String,
   /** Latest message from this worker that its manager answered during this request. */
@@ -27,6 +29,7 @@ export const RemoteAgentQueuedSend = Schema.Struct({
   messageId: Schema.String,
   text: Schema.String,
   replyTo: Schema.String,
+  replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
   noResult: Schema.optionalKey(Schema.Literal(true)),
   queuedAt: Schema.String,
   baselineTurnId: Schema.optionalKey(Schema.NullOr(Schema.String)),

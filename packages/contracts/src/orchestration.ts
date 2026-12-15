@@ -637,6 +637,10 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
   kind: Schema.Literal("agent"),
   threadId: Schema.optional(ThreadId),
   threadTitle: Schema.optional(TrimmedNonEmptyString),
+  /** Original worker of a coordinator request delegated to its manager. */
+  handoffWorkerId: Schema.optionalKey(ThreadId),
+  /** Senders in this causal reply chain, ending with threadId. Absent on independent work. */
+  replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
   /** The thread this request's result goes to. Absent: nothing is sent back. */
   replyTo: Schema.optional(ThreadId),
   placementHome: Schema.optionalKey(
@@ -1233,6 +1237,7 @@ export type OrchestrationSubscribeThreadInput = typeof OrchestrationSubscribeThr
  * WebSocket fallback snapshot.
  */
 export const OrchestrationThreadDetailWindow = Schema.Struct({
+  agentTurns: Schema.optionalKey(Schema.Boolean),
   turnLimit: Schema.optionalKey(PositiveInt),
   beforeCursor: Schema.optionalKey(TrimmedNonEmptyString),
 });
@@ -1246,6 +1251,16 @@ export type OrchestrationThreadDetailWindow = typeof OrchestrationThreadDetailWi
  * can be sequence-checked against live state before merging.
  */
 export const OrchestrationThreadDetailPage = Schema.Struct({
+  /** Opt-in linked delivery evidence for agent requests visible on this page. */
+  agentTurns: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        requestId: MessageId,
+        turnId: TurnId,
+        state: OrchestrationLatestTurnState,
+      }),
+    ),
+  ),
   beforeCursor: Schema.NullOr(TrimmedNonEmptyString),
   hasMore: Schema.Boolean,
   snapshotSequence: NonNegativeInt,

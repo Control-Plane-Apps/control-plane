@@ -121,7 +121,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     // Archive holds everything; Unarchive delivers.
     if (project === undefined || assistant == null || assistant.archivedAt != null) return null;
     const coordinatorId = assistant.coordinatorThreadId;
-    const recipient = Option.getOrNull(yield* snapshots.getThreadShellById(ThreadId.make(replyTo)));
+    const owner =
+      !peer && assistant.scope !== "global" && record.creatorThreadId !== coordinatorId
+        ? record.creatorThreadId
+        : undefined;
+    const requested = replyTo === coordinatorId && owner !== undefined ? owner : replyTo;
+    const recipient = Option.getOrNull(
+      yield* snapshots.getThreadShellById(ThreadId.make(requested)),
+    );
     const usable =
       recipient !== null &&
       recipient.archivedAt === null &&
@@ -135,7 +142,11 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           pinnedAt: null,
           createdByThreadId: ThreadId.make(record.creatorThreadId),
         }));
-    return { project, target: usable ? recipient.id : coordinatorId };
+    return {
+      project,
+      target: usable ? recipient.id : coordinatorId,
+      blockedManagerId: usable ? undefined : owner,
+    };
   });
 
   const notifyWait = Effect.fn("RemoteAgentBridge.notifyWait")(function* (
@@ -214,6 +225,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             outcome,
             text,
             questions: [],
+            blockedManagerId: resolved.blockedManagerId,
             statusNote:
               resolved.target === resolved.project.assistant?.coordinatorThreadId
                 ? agentStatusReminder(
@@ -230,6 +242,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           source: {
             kind: "agent",
             threadId: ThreadId.make(record.threadId),
+            ...(request.replyPath || resolved.target !== request.replyTo
+              ? {
+                  replyPath: [
+                    ...(request.replyPath ?? [ThreadId.make(request.replyTo)]),
+                    ThreadId.make(record.threadId),
+                  ],
+                }
+              : {}),
             threadTitle: `${record.title} (on ${record.machineLabel})`,
           },
         },
@@ -249,6 +269,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     return appended;
   });
 
+  // Start the grace period at the first missed read, even for a long-running turn.
+  const detailWaits = new Map<string, { since: number; notified: boolean; cursor?: string }>();
+
   const finishRequest = Effect.fn("RemoteAgentBridge.finishRequest")(function* (
     record: RemoteAgentRecord,
     view: PeerThreadView,
@@ -258,24 +281,120 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     if (request === null) return;
     if (!request.suppressed && !request.noResult) {
       let outcome = verdict.outcome;
-      let text: string | null = null;
-      const detail = yield* machines
-        .thread(record.machineId, record.threadId, 2)
-        .pipe(Effect.catch(() => Effect.succeed(Option.none())));
-      if (Option.isSome(detail)) {
-        text = remoteResultText({
-          messages: detail.value.thread.messages,
+      const key = agentPushId(record.threadId, request.messageId);
+      const wait = detailWaits.get(key);
+      // Resume one bounded older page per poll. Keep only the opaque cursor,
+      // never a transcript. A restart simply begins again at the newest page.
+      const cursor = verdict.startFailure ? undefined : wait?.cursor;
+      const read = (limit: number) =>
+        machines
+          .thread(record.machineId, record.threadId, limit, cursor)
+          .pipe(Effect.orElseSucceed(() => Option.none()));
+      let detail = yield* read(cursor ? 16 : 2);
+      // A busy peer may have moved beyond the two-turn window. Widen once
+      // only when the peer actually advertises older history.
+      if (
+        !cursor &&
+        !verdict.startFailure &&
+        Option.isSome(detail) &&
+        detail.value.page?.hasMore &&
+        !detail.value.thread.messages.some((m) => m.id === request.messageId)
+      ) {
+        detail = yield* read(16);
+      }
+      const thread = Option.getOrNull(detail)?.thread;
+      let text: string | null | undefined;
+      let nextCursor: string | undefined;
+      if (verdict.startFailure) {
+        const failure = remoteStartFailureDetail({
+          activities: thread?.activities ?? [],
           requestMessageId: request.messageId,
         });
-        if (verdict.startFailure) {
-          const failure = remoteStartFailureDetail({
-            activities: detail.value.thread.activities,
-            requestMessageId: request.messageId,
-          });
-          outcome = { kind: "failed-to-start", detail: failure ?? view.session?.lastError ?? null };
+        outcome = { kind: "failed-to-start", detail: failure ?? view.session?.lastError ?? null };
+        text = null;
+      } else if (
+        thread &&
+        thread.id === record.threadId &&
+        thread.projectId === record.peerProjectId &&
+        thread.latestTurn?.turnId === view.latestTurn?.turnId &&
+        thread.latestTurn?.state === view.latestTurn?.state
+      ) {
+        const page = Option.getOrNull(detail)?.page;
+        if (
+          page?.hasMore &&
+          page.beforeCursor &&
+          page.beforeCursor !== cursor &&
+          !thread.messages.some((m) => m.id === request.messageId)
+        ) {
+          nextCursor = page.beforeCursor;
         }
-      } else if (verdict.startFailure) {
-        outcome = { kind: "failed-to-start", detail: view.session?.lastError ?? null };
+        const evidence = page?.agentTurns;
+        const own = evidence?.find((turn) => turn.requestId === request.messageId);
+        // Older peers supply no map. Only an unambiguous latest request
+        // can use their shell outcome. An empty map explicitly proves less.
+        if ((!cursor && evidence === undefined) || (own && own.state !== "running")) {
+          text = remoteResultText({
+            messages: thread.messages,
+            requestMessageId: request.messageId,
+            latestTurn: view.latestTurn,
+            requestTurnId: own?.turnId,
+            ...(request.answeredPeerMessageId ? { continuationThreadId: record.threadId } : {}),
+          });
+          if (own && own.turnId !== view.latestTurn?.turnId) {
+            switch (own.state) {
+              case "completed":
+                outcome = { kind: "finished" };
+                break;
+              case "interrupted":
+                outcome = { kind: "stopped" };
+                break;
+              case "error":
+                outcome = { kind: "failed", lastError: null };
+                break;
+            }
+          } else if (own && own.state !== view.latestTurn?.state) {
+            text = undefined;
+          }
+        }
+      }
+      if (text === undefined) {
+        // Warn without consuming the result receipt or starting queued work.
+        const now = yield* nowMs;
+        const pending = wait ?? { since: now, notified: false };
+        detailWaits.set(key, pending);
+        if (nextCursor) pending.cursor = nextCursor;
+        else if (thread) delete pending.cursor;
+        if (!wait) return;
+        if (wait.notified || now - wait.since < REMOTE_AGENT_OUTAGE_GRACE_MS) return;
+        const recipient = yield* resolveRecipient(
+          record,
+          request.replyTo,
+          isRemotePeerRequestId(request.messageId),
+        );
+        if (!recipient) return;
+        const id = `cp-detail-wait:${key}`;
+        const createdAt = yield* nowIso;
+        yield* engine.dispatch({
+          type: "thread.activity.append",
+          commandId: CommandId.make(id),
+          threadId: recipient.target,
+          activity: {
+            id: EventId.make(id),
+            tone: "error",
+            kind: "agent.result.unavailable",
+            summary: `Waiting for ${record.title}'s reply from ${record.machineLabel}`,
+            payload: {
+              agentThreadId: record.threadId,
+              detail:
+                "The reply could not be verified. Control Plane will retry automatically. Queued messages will wait. If the linked machine is on an older version, update it to verify earlier replies.",
+            },
+            turnId: null,
+            createdAt,
+          },
+          createdAt,
+        });
+        wait.notified = true;
+        return;
       }
       const delivered = yield* deliver(record, request, outcome, text);
       if (!delivered) return;
@@ -454,11 +573,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
               thread,
               sentAgeMs: now - toMs(request.sentAt),
             });
+      const wait = request && detailWaits.get(agentPushId(record.threadId, request.messageId));
+      const detailOverdue =
+        wait && verdict?.kind === "done" && now - wait.since >= REMOTE_AGENT_OUTAGE_GRACE_MS;
       yield* setPhase(
         record,
         remotePhase({
           thread,
-          reachable: true,
+          reachable: !detailOverdue,
           requestPending: verdict !== null && verdict.kind === "waiting",
         }),
         thread.updatedAt,
@@ -479,6 +601,47 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         continue;
       }
       if (!record.waitId && request === null && record.queuedSends.length > 0) {
+        const next = record.queuedSends[0]!;
+        if (!next.noResult && !isRemotePeerRequestId(next.messageId)) {
+          const route = yield* resolveRecipient(record, next.replyTo);
+          if (!route) continue;
+          if (
+            route.project.assistant?.scope !== "global" &&
+            (next.replyTo !== record.creatorThreadId ||
+              route.target !== next.replyTo ||
+              route.blockedManagerId !== undefined)
+          ) {
+            const id = "cp-queued-handoff-blocked:" + next.messageId;
+            const createdAt = yield* nowIso;
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make(id),
+              threadId: route.project.assistant!.coordinatorThreadId,
+              activity: {
+                id: EventId.make(id),
+                tone: "error",
+                kind: "agent-send.dropped",
+                summary: "Queued request blocked because management changed",
+                payload: {
+                  detail: "Check the current owner before assigning this work again.",
+                  agentThreadId: record.threadId,
+                  messageId: next.messageId,
+                },
+                turnId: null,
+                createdAt,
+              },
+              createdAt,
+            });
+            yield* update(record, (current) =>
+              current.queuedSends[0]?.messageId === next.messageId &&
+              current.creatorThreadId === record.creatorThreadId &&
+              !current.inFlight
+                ? { ...current, queuedSends: current.queuedSends.slice(1) }
+                : current,
+            );
+            continue;
+          }
+        }
         yield* remote.startQueued(record, thread).pipe(
           Effect.catch((error) =>
             Effect.logWarning("queued send to a remote agent was not started", {
@@ -551,6 +714,12 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     const records = yield* store.list;
     yield* refreshProjectShells(records);
     const open = records.filter(isBusyRecord);
+    if (detailWaits.size > 0) {
+      const pending = new Set(
+        open.flatMap((r) => (r.inFlight ? [agentPushId(r.threadId, r.inFlight.messageId)] : [])),
+      );
+      for (const key of detailWaits.keys()) if (!pending.has(key)) detailWaits.delete(key);
+    }
     const byMachine = Map.groupBy(open, (record) => record.machineId);
     yield* Effect.forEach(
       [...byMachine],

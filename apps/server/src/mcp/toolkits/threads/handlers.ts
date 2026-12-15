@@ -43,6 +43,7 @@ import {
 } from "../../../orchestration/agentPeers.ts";
 import {
   agentDeliveryStartId,
+  isAgentPushMessageId,
   agentPeerFyiId,
   agentPeerMessageId,
   agentSendId,
@@ -110,6 +111,79 @@ const make = Effect.gen(function* () {
   const mintId = (tag: string, threadId: ThreadId) =>
     randomUuid.pipe(Effect.map((uuid) => `${tag}:${threadId}:${uuid}`));
 
+  // Follow the adopted message, never the newest queued message or a transcript
+  // match. A user turn and an independent task have no inherited reply path.
+  const replyRoute = Effect.fn("ThreadsToolkit.replyRoute")(function* (
+    sender: OrchestrationThreadShell,
+    target: ThreadId,
+    title: string,
+    managedRequest = false,
+  ) {
+    const turnId = sender.session?.activeTurnId;
+    if (!turnId) return {};
+    const turn = Option.getOrUndefined(
+      yield* toSendFailure(turns.getByTurnId({ threadId: sender.id, turnId })),
+    );
+    const messageId = turn?.pendingMessageId;
+    if (!messageId) return {};
+    const trigger = Option.getOrUndefined(
+      yield* toSendFailure(messageRows.getByMessageId({ messageId })),
+    );
+    const source = trigger?.source;
+    if (
+      trigger?.threadId !== sender.id ||
+      source?.kind !== "agent" ||
+      !source.threadId ||
+      source.scheduleId
+    )
+      return {};
+    // A terminal result closes an assignment. Its manager can request a
+    // revision from that worker without counting the automatic result as a
+    // conversational reply. Peer messages never get this exception.
+    if (
+      managedRequest &&
+      source.threadId === target &&
+      isAgentPushMessageId(messageId) &&
+      (!source.replyPath || source.replyPath.at(-2) === sender.id)
+    )
+      return {};
+    // A clarification about a fresh assignment starts a conversation.
+    // Subsequent explicit replies inherit the path, even between managers
+    // and workers, so changing tool call ids cannot keep a circle alive.
+    if (!source.replyPath && source.replyTo === target && source.threadId === target) {
+      return { replyPath: [sender.id] };
+    }
+    const path =
+      source.replyPath?.at(-1) === source.threadId ? source.replyPath : [source.threadId];
+    const replyPath = [...path, sender.id];
+    if (!path.some((from, index) => from === sender.id && replyPath[index + 1] === target)) {
+      return { replyPath };
+    }
+    // One durable, non-waking explanation per offending edge and triggering
+    // turn. Retrying with a new tool-call id cannot extend that same cycle.
+    const id = `cp-reply-cycle:${messageId}:${target}`;
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    const detail = `A reply to "${title.trim() || target}" would repeat a send in this conversation. The message wasn't sent. To continue, start a new request in this thread.`;
+    yield* toSendFailure(
+      engine.dispatch({
+        type: "thread.activity.append",
+        threadId: sender.id,
+        commandId: CommandId.make(id),
+        activity: {
+          id: EventId.make(id),
+          kind: "agent-reply.cycle",
+          tone: "error",
+          summary: "Circular agent reply stopped",
+          payload: { detail, messageId, target, replyPath },
+          turnId,
+          createdAt,
+        },
+        createdAt,
+      }),
+    );
+    return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+  });
+
   const resolveTarget = Effect.fn("ThreadsToolkit.resolveTarget")(function* (
     input: ThreadSendInput,
     sender: OrchestrationThreadShell,
@@ -143,6 +217,39 @@ const make = Effect.gen(function* () {
     return yield* new ThreadSendTargetAmbiguousError({ title });
   });
 
+  // Only coordinator requests are delegated. Peer messages and human controls
+  // have separate paths. A missing creator record means no known assignment.
+  const managerForRequest = Effect.fn("ThreadsToolkit.managerForRequest")(function* (
+    sender: OrchestrationThreadShell,
+    project: OrchestrationProjectShell,
+    workerId: ThreadId,
+    remoteCreator?: ThreadId,
+  ) {
+    if (
+      agentManagerRole(project, sender) !== "coordinator" ||
+      isAssistantChannel(project, sender)
+    ) {
+      return null;
+    }
+    const failed = (cause: unknown) => new ThreadSendFailedError({ cause });
+    const creator =
+      remoteCreator ?? (yield* lineage.creatorOf(workerId).pipe(Effect.mapError(failed)));
+    if (creator === null || creator === sender.id) return null;
+    const owner = Option.getOrUndefined(
+      yield* snapshots.getThreadShellById(creator).pipe(Effect.mapError(failed)),
+    );
+    if (
+      !owner ||
+      owner.archivedAt !== null ||
+      owner.settledAt !== null ||
+      agentManagerRole(project, owner) !== "standing"
+    ) {
+      const detail = `Handoff blocked for ${workerId}. Recover manager ${creator} or escalate. No message sent.`;
+      return yield* new ThreadSendFailedError({ cause: new Error(detail), detail });
+    }
+    return { thread: owner, workerId };
+  });
+
   /**
    * Inside one active Project a manager's send is a request (its result comes
    * back), and a send to a busy thread waits for its turn to end instead of
@@ -151,10 +258,9 @@ const make = Effect.gen(function* () {
   const routeInProject = Effect.fn("ThreadsToolkit.routeInProject")(function* (
     sender: OrchestrationThreadShell,
     target: OrchestrationThreadShell,
+    project: OrchestrationProjectShell | undefined,
     now: string,
   ) {
-    if (sender.projectId !== target.projectId) return null;
-    const project = Option.getOrUndefined(yield* snapshots.getProjectShellById(sender.projectId));
     if (project?.assistant == null || project.assistant.archivedAt != null) return null;
     const role = agentManagerRole(project, sender);
     // Only a standing manager's scope depends on who created the target.
@@ -222,8 +328,18 @@ const make = Effect.gen(function* () {
     }
     if (managed.length > 1) return yield* new ThreadSendTargetAmbiguousError({ title: ref });
     const record = managed[0]!;
+    if (project !== undefined) {
+      const handoff = yield* managerForRequest(
+        sender,
+        project,
+        ThreadId.make(record.threadId),
+        ThreadId.make(record.creatorThreadId),
+      );
+      if (handoff) return handoff;
+    }
     const { queued } = yield* remote
       .send(record, {
+        ...(yield* replyRoute(sender, ThreadId.make(record.threadId), record.title, true)),
         text: input.message,
         sender: { id: sender.id, title: sender.title },
         replyTo: sender.id,
@@ -466,7 +582,13 @@ const make = Effect.gen(function* () {
       const result = yield* homeCall(
         target.machine,
         sender,
-        { action: "message", thread: target.peer.threadId, message, notify },
+        {
+          action: "message",
+          thread: target.peer.threadId,
+          message,
+          notify,
+          ...(yield* replyRoute(sender, target.peer.threadId, target.peer.title)),
+        },
         AgentMessageResult,
       ).pipe(
         Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
@@ -491,6 +613,7 @@ const make = Effect.gen(function* () {
       const receiptId = yield* randomUuid;
       const { queued, duplicate, messageId } = yield* remote
         .send(record, {
+          ...(yield* replyRoute(sender, toId, record.title)),
           text,
           sender: { id: sender.id, title: sender.title },
           replyTo: sender.id,
@@ -573,6 +696,7 @@ const make = Effect.gen(function* () {
     const source: OrchestrationAgentMessageSource = {
       kind: "agent",
       threadId: sender.id,
+      ...(yield* replyRoute(sender, toId, recipient.title)),
       ...(sender.title.trim().length > 0 ? { threadTitle: sender.title } : {}),
     };
     yield* toSendFailure(
@@ -662,24 +786,31 @@ const make = Effect.gen(function* () {
         });
       });
     const send = (machine: ReachMachine, threadId: string) =>
-      reach
-        .call(
-          machine,
-          "thread.send",
-          { threadId, message: input.message },
-          callerRef,
-          ReachSendResult,
-        )
-        .pipe(
-          Effect.mapError(failed),
-          Effect.map((sent) =>
-            Option.some<ThreadSendResultShape>({
-              threadId: ThreadId.make(sent.threadId),
-              threadTitle: `${sent.threadTitle} (on ${machine.label})`,
-              queued: sent.queued,
-            }),
-          ),
+      Effect.gen(function* () {
+        const path = yield* replyRoute(
+          sender,
+          ThreadId.make(threadId),
+          input.threadTitle ?? threadId,
         );
+        return yield* reach
+          .call(
+            machine,
+            "thread.send",
+            { threadId, message: input.message, ...path },
+            callerRef,
+            ReachSendResult,
+          )
+          .pipe(
+            Effect.mapError(failed),
+            Effect.map((sent) =>
+              Option.some<ThreadSendResultShape>({
+                threadId: ThreadId.make(sent.threadId),
+                threadTitle: `${sent.threadTitle} (on ${machine.label})`,
+                queued: sent.queued,
+              }),
+            ),
+          );
+      });
     if (home !== undefined && isAssistantChannel(home, sender)) {
       const known = input.threadId === undefined ? Option.none() : yield* reach.locateThread(ref);
       if (Option.isSome(known)) return yield* send(known.value, ref);
@@ -771,26 +902,44 @@ const make = Effect.gen(function* () {
               )
             : false;
         const remoteSent = yield* sendToRemoteAgent(input, sender.value, localTitleMatch);
-        if (remoteSent !== null) return remoteSent;
-        const resolved = yield* resolveTarget(input, sender.value).pipe(
-          Effect.map((thread) => ({ kind: "local" as const, thread })),
-          Effect.catchTag("ThreadSendTargetNotFoundError", (notFound) =>
-            sendAcrossMachines(input, sender.value).pipe(
-              Effect.flatMap((sent) =>
-                Option.isSome(sent)
-                  ? Effect.succeed({ kind: "remote" as const, result: sent.value })
-                  : Effect.fail(notFound),
+        if (remoteSent !== null && !("workerId" in remoteSent)) return remoteSent;
+        const resolved =
+          remoteSent ??
+          (yield* resolveTarget(input, sender.value).pipe(
+            Effect.map((thread) => ({ thread, workerId: null })),
+            Effect.catchTag("ThreadSendTargetNotFoundError", (notFound) =>
+              sendAcrossMachines(input, sender.value).pipe(
+                Effect.flatMap((sent) =>
+                  Option.isSome(sent)
+                    ? Effect.succeed({ kind: "remote" as const, result: sent.value })
+                    : Effect.fail(notFound),
+                ),
               ),
             ),
-          ),
-        );
-        if (resolved.kind === "remote") return resolved.result;
-        const target: OrchestrationThreadShell = resolved.thread;
-        if (target.id === sender.value.id) {
+          ));
+        if ("result" in resolved) return resolved.result;
+        if (resolved.thread.id === sender.value.id) {
           return yield* new ThreadSendSelfError({});
         }
         const createdAt = DateTime.formatIso(yield* DateTime.now);
-        const route = yield* toSendFailure(routeInProject(sender.value, target, createdAt));
+        const project =
+          sender.value.projectId === resolved.thread.projectId
+            ? Option.getOrUndefined(
+                yield* toSendFailure(snapshots.getProjectShellById(sender.value.projectId)),
+              )
+            : undefined;
+        const handoff =
+          project && resolved.workerId === null && resolved.thread.pinnedAt == null
+            ? yield* managerForRequest(sender.value, project, resolved.thread.id)
+            : null;
+        const { thread: target, workerId } = handoff ?? resolved;
+        const text =
+          workerId === null
+            ? input.message
+            : `Manage this follow-up for worker ${workerId}. Check pending work before dispatch.\n\n${input.message}`;
+        const route = yield* toSendFailure(
+          routeInProject(sender.value, target, project, createdAt),
+        );
         // An agent messaging an agent it does not manage: a peer message, so the
         // recipient knows who sent it and how to answer. The coordinator keeps
         // the plain path: standing agents send it their combined results.
@@ -813,6 +962,13 @@ const make = Effect.gen(function* () {
           kind: "agent",
           threadId: sender.value.id,
           threadTitle: sender.value.title,
+          ...(yield* replyRoute(
+            sender.value,
+            target.id,
+            target.title,
+            route?.replyTo === sender.value.id,
+          )),
+          ...(workerId !== null ? { handoffWorkerId: workerId } : {}),
           ...(route?.replyTo !== undefined ? { replyTo: route.replyTo } : {}),
         };
         if (route !== null && !route.idle) {
@@ -825,7 +981,7 @@ const make = Effect.gen(function* () {
               threadId: target.id,
               message: {
                 messageId: MessageId.make(id),
-                text: input.message,
+                text,
                 attachments: [],
                 source,
               },
@@ -842,7 +998,7 @@ const make = Effect.gen(function* () {
             message: {
               messageId: MessageId.make(yield* mintId("agent-message", target.id)),
               role: "user",
-              text: input.message,
+              text,
               attachments: [],
               source,
             },
