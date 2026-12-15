@@ -70,6 +70,8 @@ export const ProjectionTurnById = Schema.Struct({
 export type ProjectionTurnById = typeof ProjectionTurnById.Type;
 
 export const ProjectionPendingTurnStart = Schema.Struct({
+  /** Derived at read time from the request. A ready session has not adopted it. */
+  owesResult: Schema.optionalKey(Schema.BooleanFromBit),
   threadId: ThreadId,
   messageId: MessageId,
   sourceProposedPlanThreadId: Schema.NullOr(ThreadId),

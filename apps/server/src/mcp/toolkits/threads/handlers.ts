@@ -140,7 +140,13 @@ const make = Effect.gen(function* () {
     // A terminal result closes an assignment. Its manager can request a
     // revision from that worker without counting the automatic result as a
     // conversational reply. Peer messages never get this exception.
-    if (managedRequest && source.threadId === target && isAgentPushMessageId(messageId)) return {};
+    if (
+      managedRequest &&
+      source.threadId === target &&
+      isAgentPushMessageId(messageId) &&
+      (!source.replyPath || source.replyPath.at(-2) === sender.id)
+    )
+      return {};
     // A clarification about a fresh assignment starts a conversation.
     // Subsequent explicit replies inherit the path, even between managers
     // and workers, so changing tool call ids cannot keep a circle alive.

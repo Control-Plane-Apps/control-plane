@@ -63,7 +63,7 @@ import { forkParked } from "../serverActivation.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import {
   AGENT_SEND_MESSAGE_PREFIX,
-  AGENT_DELIVERY_START_PREFIX,
+  AGENT_STOP_PREFIX,
   AGENT_PUSH_MESSAGE_PREFIX,
   agentDeliveryRetryId,
   agentDeliveryStartId,
@@ -95,17 +95,22 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
   const asks = yield* sql<{ threadId: string; requestId: string }>`
     SELECT m.thread_id AS threadId, m.message_id AS requestId
     FROM projection_thread_messages m
-    JOIN orchestration_command_receipts c
-      ON c.command_id = ${AGENT_DELIVERY_START_PREFIX} || m.message_id AND c.status = 'accepted'
     JOIN projection_threads t ON t.thread_id = m.thread_id
     LEFT JOIN projection_thread_sessions s ON s.thread_id = m.thread_id
-    WHERE m.message_id GLOB ${AGENT_SEND_MESSAGE_PREFIX + "*:ask:*"}
-      AND m.role = 'user' AND json_extract(m.source_json, '$.replyTo') IS NOT NULL
+    WHERE m.role = 'user' AND json_extract(m.source_json, '$.replyTo') IS NOT NULL
+      AND json_extract(m.source_json, '$.kind') = 'agent'
+      AND m.message_id NOT GLOB ${AGENT_PUSH_MESSAGE_PREFIX + "*"}
       AND t.deleted_at IS NULL AND t.archived_at IS NULL
       AND (s.status IS NULL OR s.status = 'ready') AND s.active_turn_id IS NULL
       AND NOT EXISTS (
         SELECT 1 FROM orchestration_command_receipts done
         WHERE done.command_id = ${AGENT_PUSH_MESSAGE_PREFIX} || m.thread_id || ':' || m.message_id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_command_receipts stop
+        WHERE stop.status = 'accepted'
+          AND stop.command_id = ${AGENT_STOP_PREFIX} || json_extract(m.source_json, '$.replyTo')
+                                || ':' || m.thread_id || ':' || m.message_id
       )
       AND NOT EXISTS (
         SELECT 1 FROM projection_turns adopted
@@ -118,10 +123,25 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
           OR (a.kind = 'agent-send.dropped' AND json_extract(a.payload_json, '$.messageId') = m.message_id)
         )
       )
+      -- Direct sends, creates and held messages use different command ids.
+      -- Only a committed start for this exact message proves acceptance.
+      AND EXISTS (
+        SELECT 1 FROM orchestration_events e
+        JOIN orchestration_command_receipts c ON c.command_id = e.command_id
+        WHERE e.aggregate_kind = 'thread' AND e.stream_id = m.thread_id
+          AND e.event_type = 'thread.turn-start-requested' AND c.status = 'accepted'
+          AND json_extract(e.payload_json, '$.messageId') = m.message_id
+      )
   `;
   for (const ask of asks) {
     const threadId = ThreadId.make(ask.threadId);
-    if (protectedThreads.has(threadId) || assistantAskIdOf(ask.requestId) === null) continue;
+    if (
+      protectedThreads.has(threadId) ||
+      isScheduleMessageId(ask.requestId) ||
+      isStatusMessageId(ask.requestId)
+    )
+      continue;
+    const assistant = assistantAskIdOf(ask.requestId) !== null;
     const id = `cp-ask-orphan:${ask.requestId}`;
     const createdAt = DateTime.formatIso(yield* DateTime.now);
     yield* engine.dispatch({
@@ -135,7 +155,9 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
         createdAt,
         tone: "error",
         kind: "provider.turn.start.failed",
-        summary: "Assistant request interrupted by restart",
+        summary: assistant
+          ? "Assistant request interrupted by restart"
+          : "Agent request interrupted by restart",
         payload: {
           requestId: ask.requestId,
           detail: "The server restarted before the request started. Ask again.",
@@ -389,8 +411,8 @@ export const make = Effect.gen(function* () {
           source: {
             kind: "agent",
             threadId: agentThreadId,
-            ...(owed.replyPath && target === owed.replyTo
-              ? { replyPath: [...owed.replyPath, agentThreadId] }
+            ...(owed.replyPath || target !== owed.replyTo
+              ? { replyPath: [...(owed.replyPath ?? [owed.replyTo]), agentThreadId] }
               : {}),
             ...(agent.title.trim().length > 0 ? { threadTitle: agent.title } : {}),
           },

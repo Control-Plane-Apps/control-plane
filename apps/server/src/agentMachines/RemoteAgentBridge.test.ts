@@ -83,10 +83,35 @@ const harness = (options: HarnessOptions = {}) => {
     missing: false,
     reads: 0,
     truncated: false,
+    paged: false,
+    cursors: [] as Array<string | undefined>,
     agentTurns: undefined as OrchestrationThreadDetailPage["agentTurns"],
   };
   const thread: AgentMachinesShape["thread"] = (...args) => {
     detail.reads++;
+    if (detail.paged) {
+      const [, , limit, cursor] = args;
+      detail.cursors.push(cursor);
+      return peer.service.thread(...args).pipe(
+        Effect.map(
+          Option.map((snapshot) => {
+            const messages = snapshot.thread.messages;
+            const end = cursor ? Number(cursor) : messages.length;
+            const start = Math.max(0, end - 2 * limit);
+            return {
+              ...snapshot,
+              page: {
+                hasMore: start > 0,
+                beforeCursor: start > 0 ? String(start) : null,
+                snapshotSequence: snapshot.snapshotSequence,
+                ...(detail.agentTurns ? { agentTurns: start === 0 ? detail.agentTurns : [] } : {}),
+              },
+              thread: { ...snapshot.thread, messages: messages.slice(start, end) },
+            };
+          }),
+        ),
+      );
+    }
     if (detail.missing) return Effect.succeed(Option.none());
     if (detail.truncated && args[2] === 2) {
       return peer.service.thread(...args).pipe(
@@ -105,25 +130,23 @@ const harness = (options: HarnessOptions = {}) => {
     }
     if (detail.failing)
       return Effect.fail(new PeerError({ kind: "timeout", detail: "Thread read timed out." }));
-    return peer.service
-      .thread(...args)
-      .pipe(
-        Effect.map(
-          Option.map((snapshot) =>
-            detail.agentTurns
-              ? {
-                  ...snapshot,
-                  page: {
-                    beforeCursor: null,
-                    hasMore: false,
-                    snapshotSequence: snapshot.snapshotSequence,
-                    agentTurns: detail.agentTurns,
-                  },
-                }
-              : snapshot,
-          ),
+    return peer.service.thread(...args).pipe(
+      Effect.map(
+        Option.map((snapshot) =>
+          detail.agentTurns
+            ? {
+                ...snapshot,
+                page: {
+                  beforeCursor: null,
+                  hasMore: false,
+                  snapshotSequence: snapshot.snapshotSequence,
+                  agentTurns: detail.agentTurns,
+                },
+              }
+            : snapshot,
         ),
-      );
+      ),
+    );
   };
   const machines = Layer.succeed(AgentMachines, { ...peer.service, thread });
   const appended: Array<OrchestrationCommand> = [];
@@ -447,6 +470,91 @@ describe("RemoteAgentBridge delivery", () => {
         ]);
         expect(h.enqueued).toEqual([HOME_PROJECT]);
       }),
+  );
+
+  it.effect(
+    "recovers a linked reply behind 35 turns without using a later answer on a legacy peer",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        h.detail.paged = true;
+        const queued = {
+          messageId: "cp-remote-send:remote-1:q",
+          text: "Next",
+          replyTo: "coordinator",
+          queuedAt: TEST_NOW,
+        };
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const store = yield* RemoteAgentStore;
+            const current = store.get("remote-1").pipe(Effect.map(Option.getOrThrow));
+            yield* seed(
+              h,
+              { queuedSends: [queued] },
+              { latestTurn: { ...completedTurn("later"), state: "interrupted" } },
+              [
+                ...finishedMessages,
+                ...Array.from({ length: 35 }, (_, i) => [
+                  { id: "u" + i, role: "user", text: "Newer question" },
+                  { id: "a" + i, role: "assistant", text: "Unrelated answer" },
+                ]).flat(),
+              ],
+            );
+            for (let i = 0; i < 3; i++) yield* bridge.pollOnce;
+            expect(h.detail.cursors).toEqual([undefined, undefined, "40", "8"]);
+            expect(h.pushes()).toEqual([]);
+            expect(yield* current).toMatchObject({ inFlight: request(), queuedSends: [queued] });
+            yield* TestClock.adjust(Duration.minutes(2));
+            h.detail.agentTurns = [
+              {
+                requestId: MessageId.make(request().messageId),
+                turnId: TurnId.make("earlier"),
+                state: "completed",
+              },
+            ];
+            yield* bridge.pollOnce;
+            expect(h.appended.filter((c) => c.type === "thread.activity.append")).toMatchObject([
+              { activity: { payload: { detail: expect.stringContaining("older version") } } },
+            ]);
+            yield* bridge.pollOnce;
+            expect(h.peer.commands).toEqual([]);
+            yield* bridge.pollOnce;
+            expect(yield* current).toMatchObject({ inFlight: null, queuedSends: [queued] });
+            yield* bridge.pollOnce;
+            expect((yield* current).inFlight?.messageId).toBe(queued.messageId);
+          }),
+        );
+        expect(h.peer.commands.map((c) => c.type)).toEqual(["thread.turn.start"]);
+        expect(h.pushes()).toMatchObject([
+          { message: { text: expect.stringMatching(/finished\n\nPlan B wins\.$/) } },
+        ]);
+      }),
+  );
+
+  it.effect("preserves sender ancestry on a linked recipient change", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const replyPath = [COORDINATOR, ThreadId.make("remote-1"), STANDING];
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          yield* seed(
+            h,
+            {
+              creatorThreadId: "someone-else",
+              inFlight: request({ replyTo: "standing", replyPath }),
+            },
+            { latestTurn: completedTurn() },
+            finishedMessages,
+          );
+          yield* bridge.pollOnce;
+        }),
+      );
+      expect(h.pushes()).toMatchObject([
+        { threadId: COORDINATOR, message: { source: { replyPath: [...replyPath, "remote-1"] } } },
+      ]);
+    }),
   );
 
   it.effect("widens a truncated read and stops at the next unrelated request", () =>

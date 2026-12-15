@@ -1,6 +1,5 @@
 import {
   projectionEvent,
-  assistantAskIdOf,
   ApprovalRequestId,
   isImportedAgentSessionMessageId,
   UserInputAttachmentAnswerPayload,
@@ -31,7 +30,6 @@ import {
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { ProjectionPendingApprovalRepository } from "../../persistence/Services/ProjectionPendingApprovals.ts";
 import { ProjectionProjectRepository } from "../../persistence/Services/ProjectionProjects.ts";
-import { AGENT_SEND_MESSAGE_PREFIX } from "../agentProtocol.ts";
 import { withStatus } from "../statusDecider.ts";
 import { ProjectionStateRepository } from "../../persistence/Services/ProjectionState.ts";
 import { ProjectionThreadActivityRepository } from "../../persistence/Services/ProjectionThreadActivities.ts";
@@ -1500,22 +1498,17 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               event.payload.session.status === "stopped" ||
               event.payload.session.status === "interrupted"
             ) {
-              // Session setup may announce ready before the provider adopts
-              // the ask. Only a terminal event may discard that pending slot.
-              if (event.payload.session.status === "ready") {
-                const pending = yield* projectionTurnRepository.getPendingTurnStartByThreadId(
-                  event.payload,
-                );
-                if (
-                  Option.isSome(pending) &&
-                  pending.value.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) &&
-                  assistantAskIdOf(pending.value.messageId) !== null
-                )
-                  return;
+              // Ready may precede provider adoption. Keep only a request
+              // awaiting a result, and still settle earlier running turns.
+              const pending =
+                event.payload.session.status === "ready"
+                  ? yield* projectionTurnRepository.getPendingTurnStartByThreadId(event.payload)
+                  : Option.none();
+              if (Option.isNone(pending) || !pending.value.owesResult) {
+                yield* projectionTurnRepository.deletePendingTurnStartByThreadId({
+                  threadId: event.payload.threadId,
+                });
               }
-              yield* projectionTurnRepository.deletePendingTurnStartByThreadId({
-                threadId: event.payload.threadId,
-              });
             }
             // Leaving the "running" session status is the turn-end signal:
             // settle still-running turns so their duration reflects the whole

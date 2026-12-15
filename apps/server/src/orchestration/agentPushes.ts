@@ -719,16 +719,21 @@ export function openMessageQuestions(
  */
 export function isDeliveryIdle(
   session: { readonly status: string } | null,
-  pendingStart: { readonly requestedAt: string; readonly messageId?: string } | null,
+  pendingStart: {
+    readonly requestedAt: string;
+    readonly messageId?: string;
+    readonly owesResult?: boolean;
+  } | null,
   now: string,
 ): boolean {
   if (session?.status === "starting" || session?.status === "running") return false;
   if (pendingStart === null) return true;
-  // An accepted Assistant ask owns the pending slot until adoption, Stop or
+  // An accepted managed request owns the pending slot until adoption, Stop or
   // start failure. Replacing it on age alone misattributes the next reply.
   if (
-    pendingStart.messageId?.startsWith(AGENT_SEND_MESSAGE_PREFIX) &&
-    assistantAskIdOf(pendingStart.messageId) !== null
+    pendingStart.owesResult ||
+    (pendingStart.messageId?.startsWith(AGENT_SEND_MESSAGE_PREFIX) &&
+      assistantAskIdOf(pendingStart.messageId) !== null)
   )
     return false;
   const age = Date.parse(now) - Date.parse(pendingStart.requestedAt);
