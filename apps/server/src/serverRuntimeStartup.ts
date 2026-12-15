@@ -985,7 +985,10 @@ export const make = (options?: StartupOptions) =>
           }
           yield* recoverUnadoptedAsks(protectedThreads);
         }).pipe(
-          Effect.ignore({ log: true, message: "Could not reconcile pending Assistant asks" }),
+          Effect.ignore({
+            log: true,
+            message: "Could not reconcile pending Assistant and agent requests",
+          }),
         ),
       );
 

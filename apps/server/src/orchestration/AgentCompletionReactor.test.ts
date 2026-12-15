@@ -1663,6 +1663,100 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
     );
   }
 
+  for (const mode of ["create", "direct", "queued", "legacy-cleared"] as const) {
+    test(
+      `recovers only the accepted managed ${mode} request at cold startup`,
+      Effect.gen(function* () {
+        const f = yield* makeFixture;
+        const sql = yield* SqlClient.SqlClient;
+        yield* f.createProject;
+        const manager = A("manager");
+        const agent = A("managed-worker");
+        yield* f.createThread(manager, "Manager", { pinned: true });
+        yield* f.createThread(agent, "Worker", { createdBy: manager });
+        const first = M(
+          mode === "queued"
+            ? agentSendId(agent, "first")
+            : mode === "create"
+              ? "cp-agent-message:manager:r1"
+              : "agent-message:managed-worker:r1",
+        );
+        const next = M(agentSendId(agent, "next"));
+        if (mode === "queued") {
+          yield* f.holdSend(agent, first, manager, "First.");
+          yield* f.withReactor(() => Effect.void);
+        } else yield* f.request(agent, first, manager);
+        yield* f.holdSend(agent, next, manager, "Next.");
+        if (mode !== "create") {
+          yield* f.dispatch({
+            type: "thread.session.set",
+            threadId: agent,
+            createdAt: NOW,
+            commandId: CommandId.make("server:provider-session-set:early"),
+            session: {
+              threadId: agent,
+              status: "ready",
+              activeTurnId: null,
+              providerName: "codex",
+              providerInstanceId: CODEX,
+              runtimeMode: "full-access",
+              lastError: null,
+              updatedAt: NOW,
+            },
+          });
+        }
+        yield* TestClock.setTime(Date.parse(NOW) + 180_000);
+        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set([agent]));
+        yield* f.withReactor(() => Effect.void);
+        assert.strictEqual(yield* f.turnStartsOf(next), 0);
+        assert.isEmpty(yield* f.activities(agent, "provider.turn.start.failed"));
+        if (mode === "legacy-cleared") {
+          yield* sql`DELETE FROM projection_turns WHERE pending_message_id = ${first} AND turn_id IS NULL`;
+        }
+        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+        yield* f.withReactor(() => Effect.void);
+        assert.lengthOf(yield* f.activities(agent, "provider.turn.start.failed"), 1);
+        assert.strictEqual(yield* f.turnStartsOf(first), 1);
+        assert.strictEqual(yield* f.turnStartsOf(next), 1);
+        const messages = yield* f.userMessages(manager);
+        assert.lengthOf(messages, 1);
+        assert.strictEqual(messages[0]?.id, pushIdOf(agent, first));
+        assert.include(messages[0]?.text ?? "", "Ask again.");
+        yield* f.finishTurn(agent, T("next"), "Second answer.");
+        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+        yield* f.withReactor(() => Effect.void);
+        assert.lengthOf(yield* f.activities(agent, "provider.turn.start.failed"), 1);
+        const replies = yield* f.userMessages(manager);
+        assert.lengthOf(replies, 2);
+        assert.strictEqual(replies[1]?.id, pushIdOf(agent, next));
+        assert.include(replies[1]?.text ?? "", "Second answer.");
+      }),
+    );
+  }
+
+  test(
+    "does not recover a stopped managed request or an unstarted held send",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.createProject;
+      const agent = A("stopped-worker");
+      yield* f.createThread(agent, "Worker", { createdBy: COORDINATOR });
+      const first = M("agent-message:stopped-worker:r1");
+      yield* f.request(agent, first, COORDINATOR);
+      yield* f.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.make(agentStopId(COORDINATOR, agent, first)),
+        threadId: agent,
+        createdAt: NOW,
+      });
+      yield* f.holdSend(agent, M(agentSendId(agent, "held")), COORDINATOR, "Waiting.");
+      yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+      assert.isEmpty(yield* f.activities(agent, "provider.turn.start.failed"));
+      assert.isEmpty(yield* f.userMessages(COORDINATOR));
+    }),
+  );
+
   test(
     "Stop drop receipts suppress both queued sends through restart and a later user answer",
     Effect.gen(function* () {
