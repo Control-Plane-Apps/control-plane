@@ -26,6 +26,8 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { TestClock } from "effect/testing";
 
+import { AgentMachines } from "../agentMachines/AgentMachines.ts";
+import * as Option from "effect/Option";
 import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
 import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
 import { makeScriptedReach } from "../reach/testReach.ts";
@@ -2893,7 +2895,16 @@ describe("Causal agent replies", () => {
     },
   );
 
-  for (const mode of ["initial", "revision", "ended"] as const) {
+  for (const mode of [
+    "initial",
+    "revision",
+    "ended",
+    "human-t2",
+    "missing",
+    "legacy",
+    "wrong-turn",
+    "wrong-request",
+  ] as const) {
     it.effect(
       `answers only the exact linked clarification without queue fallback (${mode})`,
       () => {
@@ -2909,7 +2920,7 @@ describe("Causal agent replies", () => {
           linked,
           makePeerThread(linked, {
             latestTurn: {
-              turnId: T("linked-active"),
+              turnId: T(mode === "human-t2" ? "human-t2" : "linked-active"),
               state: mode === "ended" ? "completed" : "running",
               requestedAt: NOW,
               startedAt: NOW,
@@ -2918,6 +2929,36 @@ describe("Causal agent replies", () => {
             },
           }),
         );
+        const allowed = mode === "initial" || mode === "revision";
+        const machine = Layer.succeed(AgentMachines, {
+          ...peer.service,
+          thread: (...args) =>
+            peer.service.thread(...args).pipe(
+              Effect.map(
+                Option.map((detail) =>
+                  mode === "missing"
+                    ? detail
+                    : {
+                        ...detail,
+                        page: {
+                          hasMore: false,
+                          beforeCursor: null,
+                          snapshotSequence: detail.snapshotSequence,
+                          agentTurns: [
+                            {
+                              requestId: mode === "wrong-request" ? M("unrelated") : assignment,
+                              turnId: T(mode === "wrong-turn" ? "other" : "linked-active"),
+                              state:
+                                mode === "human-t2" ? ("completed" as const) : ("running" as const),
+                              ...(mode === "legacy" ? {} : { guardedAnswer: true as const }),
+                            },
+                          ],
+                        },
+                      },
+                ),
+              ),
+            ),
+        });
         return Effect.gen(function* () {
           const store = yield* RemoteAgentStore;
           yield* store.put(
@@ -2963,7 +3004,7 @@ describe("Causal agent replies", () => {
           yield* f.beginTurn(COORDINATOR, T("question"));
           yield* f.send(COORDINATOR, linked, "Start another assignment").pipe(Effect.flip);
           const answer = f.peer(COORDINATOR, linked, "The annual plan");
-          if (mode === "ended") yield* answer.pipe(Effect.flip);
+          if (!allowed) yield* answer.pipe(Effect.flip);
           else yield* answer;
           yield* f.peer(COORDINATOR, linked, "Another answer").pipe(Effect.flip);
           const stored = yield* store.get(linked);
@@ -2971,8 +3012,9 @@ describe("Causal agent replies", () => {
           if (stored._tag === "None") return;
           assert.isEmpty(stored.value.queuedSends);
           assert.strictEqual(stored.value.inFlight?.messageId, assignment);
-          assert.lengthOf(peer.commands, mode === "ended" ? 0 : 1);
-          if (mode !== "ended") {
+          assert.lengthOf(peer.commands, allowed ? 1 : 0);
+          if (!allowed) assert.isUndefined(stored.value.inFlight?.answeredPeerMessageId);
+          if (allowed) {
             assert.strictEqual(
               stored.value.inFlight?.answeredPeerMessageId,
               agentPeerMessageId(COORDINATOR, linked, "question1"),
@@ -2981,6 +3023,7 @@ describe("Causal agent replies", () => {
             assert.isTrue(command?.type === "thread.turn.start");
             if (command?.type === "thread.turn.start") {
               assert.include(command.message.text, "The annual plan");
+              assert.strictEqual(command.message.source?.answerTurnId, T("linked-active"));
               assert.deepStrictEqual(command.message.source?.replyPath, [
                 ...path,
                 linked,
@@ -2991,7 +3034,7 @@ describe("Causal agent replies", () => {
         }).pipe(
           Effect.provide(
             RemoteAgentsLive.pipe(
-              Layer.provide(peer.layer),
+              Layer.provide(machine),
               Layer.provideMerge(MemoryRemoteAgentStore),
             ),
           ),

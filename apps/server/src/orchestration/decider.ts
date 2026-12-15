@@ -1870,6 +1870,18 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      const answerTurnId =
+        command.message.source?.kind === "agent" ? command.message.source.answerTurnId : undefined;
+      if (
+        answerTurnId &&
+        (targetThread.session?.status !== "running" ||
+          targetThread.session.activeTurnId !== answerTurnId)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "The worker turn changed before the clarification could be delivered.",
+        });
+      }
       yield* rejectUnavailablePeerDelivery(readModel, command, targetThread);
       const sourceProposedPlan = command.sourceProposedPlan;
       const sourceThread = sourceProposedPlan

@@ -4109,6 +4109,7 @@ pending_approval_requests AS (
                 turnId,
                 state,
                 ...(verifiedEdit ? { verifiedEdit: true } : {}),
+                ...(state === "running" ? { guardedAnswer: true as const } : {}),
               });
             }
           return Option.some({

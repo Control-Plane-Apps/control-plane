@@ -655,6 +655,8 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
   revisionOf: Schema.optionalKey(TurnId),
   /** A peer question about this specific live assignment, never a new assignment. */
   clarificationOf: Schema.optionalKey(MessageId),
+  /** A linked clarification may only steer the exact turn that asked it. */
+  answerTurnId: Schema.optionalKey(TurnId),
   /** The thread this request's result goes to. Absent: nothing is sent back. */
   replyTo: Schema.optional(ThreadId),
   placementHome: Schema.optionalKey(
@@ -1273,6 +1275,8 @@ export const OrchestrationThreadDetailPage = Schema.Struct({
         turnId: TurnId,
         state: OrchestrationLatestTurnState,
         verifiedEdit: Schema.optionalKey(Schema.Literal(true)),
+        /** Older peers strip unknown command fields, so require explicit support. */
+        guardedAnswer: Schema.optionalKey(Schema.Literal(true)),
       }),
     ),
   ),

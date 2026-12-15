@@ -212,6 +212,7 @@ describe("ProviderCommandReactor", () => {
     readonly beforeReadySessionDispatch?: () => Effect.Effect<void>;
     readonly beforeTurnStartDispatch?: () => Effect.Effect<void>;
     readonly afterTurnStartDispatch?: () => Effect.Effect<void>;
+    readonly afterStartFailure?: () => Effect.Effect<void>;
     readonly compactThreadEffect?: () => Effect.Effect<void, ProviderAdapterRequestError>;
     readonly interruptTurnEffect?: () => Effect.Effect<void, ProviderAdapterRequestError>;
     readonly stopSessionEffect?: () => Effect.Effect<void, ProviderAdapterRequestError>;
@@ -483,7 +484,12 @@ describe("ProviderCommandReactor", () => {
             return (before?.() ?? Effect.void).pipe(
               Effect.andThen(engine.dispatch(command)),
               Effect.tap(() =>
-                isReplay ? (input?.afterTurnStartDispatch?.() ?? Effect.void) : Effect.void,
+                command.type === "thread.activity.append" &&
+                command.activity.kind === "provider.turn.start.failed"
+                  ? (input?.afterStartFailure?.() ?? Effect.void)
+                  : isReplay
+                    ? (input?.afterTurnStartDispatch?.() ?? Effect.void)
+                    : Effect.void,
               ),
             );
           },
@@ -3903,6 +3909,117 @@ describe("ProviderCommandReactor", () => {
         createdAt: "2026-01-01T00:00:00.000Z",
       }),
     );
+  for (const timing of ["same", "before dispatch", "during preparation"] as const) {
+    effectIt.effect(`guards a linked answer against a changed worker turn (${timing})`, () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread-1");
+        const t1 = asTurnId("worker-t1");
+        const t2 = asTurnId("human-t2");
+        const createdAt = "2026-01-01T00:00:00.000Z";
+        const first = yield* Deferred.make<void>();
+        const outcome = yield* Deferred.make<void>();
+        const harness = yield* Effect.promise(() =>
+          createHarness({
+            afterStartFailure: () => Deferred.succeed(outcome, undefined).pipe(Effect.asVoid),
+          }),
+        );
+        harness.sendTurn.mockImplementation(() =>
+          Effect.succeed({ threadId, turnId: t1 }).pipe(
+            Effect.tap(() =>
+              Deferred.succeed(
+                harness.sendTurn.mock.calls.length === 1 ? first : outcome,
+                undefined,
+              ),
+            ),
+          ),
+        );
+        const assignment = asMessageId("cp-agent-message:manager:assignment");
+        const source = { kind: "agent" as const, threadId: ThreadId.make("manager") };
+        const start = (id: MessageId, turnId?: TurnId) =>
+          harness.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make(id),
+            threadId,
+            message: {
+              messageId: id,
+              role: "user",
+              text: turnId ? "The annual plan" : "Work",
+              attachments: [],
+              source: { ...source, ...(turnId ? { answerTurnId: turnId } : {}) },
+            },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            createdAt,
+          });
+        yield* start(assignment);
+        yield* Deferred.await(first);
+        yield* Effect.promise(harness.drain);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        const running = (turnId: TurnId) =>
+          harness.engine
+            .dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("running-" + turnId),
+              threadId,
+              createdAt,
+              session: {
+                threadId,
+                status: "running",
+                providerName: "codex",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                runtimeMode: "approval-required",
+                activeTurnId: turnId,
+                lastError: null,
+                updatedAt: createdAt,
+              },
+            })
+            .pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  harness.runtimeSessions[0] = {
+                    ...harness.runtimeSessions[0]!,
+                    activeTurnId: turnId,
+                    status: "running",
+                  };
+                }),
+              ),
+            );
+        yield* running(t1);
+        const detail = Option.getOrThrow(
+          yield* harness.snapshotQuery.getThreadDetailSnapshot(threadId, {
+            turnLimit: 2,
+            agentTurns: true,
+          }),
+        );
+        expect(detail.page?.agentTurns).toEqual([
+          { requestId: assignment, turnId: t1, state: "running", guardedAnswer: true },
+        ]);
+        if (timing === "before dispatch") yield* running(t2);
+        if (timing === "during preparation")
+          harness.tryHandlePromptCommand.mockImplementationOnce(() =>
+            running(t2).pipe(Effect.as(false), Effect.orDie),
+          );
+        const answer = start(asMessageId("cp-remote-send:thread-1:peer:reply:guard"), t1);
+        if (timing === "before dispatch")
+          expect((yield* Effect.flip(answer)).message).toMatch(/worker turn changed/);
+        else {
+          yield* answer;
+          yield* Deferred.await(outcome);
+        }
+        yield* Effect.promise(harness.drain);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(timing === "same" ? 2 : 1);
+        const current = (yield* Effect.promise(harness.readModel)).threads.find(
+          (t) => t.id === threadId,
+        );
+        expect(current?.session?.activeTurnId).toBe(timing === "same" ? t1 : t2);
+        if (timing === "during preparation")
+          expect(
+            current?.activities.some((a) => a.summary === "Worker clarification was not sent"),
+          ).toBe(true);
+      }),
+    );
+  }
+
   const readThread = async (harness: Awaited<ReturnType<typeof createHarness>>) =>
     (await harness.readModel()).threads.find((entry) => entry.id === ThreadId.make("thread-1"));
   const readBindingPayload = async (harness: Awaited<ReturnType<typeof createHarness>>) =>

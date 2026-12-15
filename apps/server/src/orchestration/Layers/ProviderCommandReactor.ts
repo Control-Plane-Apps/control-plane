@@ -2066,6 +2066,25 @@ const make = Effect.gen(function* () {
         createdAt: event.payload.createdAt,
         requestId: event.payload.messageId,
       });
+    const answerTurnId = message.source?.kind === "agent" ? message.source.answerTurnId : undefined;
+    const staleAnswer = () =>
+      appendTurnStartFailure(
+        "Worker clarification was not sent",
+        "The original worker turn is no longer running. Start a fresh request to continue.",
+      );
+    const stillAnswering = Effect.gen(function* () {
+      const current = yield* resolveThreadShell(thread.id);
+      if (
+        current?.session?.status !== "running" ||
+        current.session.activeTurnId !== answerTurnId ||
+        stoppingThreadIds.has(thread.id)
+      )
+        return false;
+      return (yield* providerService.listSessions()).some(
+        (session) => session.threadId === thread.id && session.activeTurnId === answerTurnId,
+      );
+    });
+    if (answerTurnId && !(yield* stillAnswering)) return yield* staleAnswer();
     if (resumed && turnsAfterCompaction.get(event.payload.threadId) !== resumed.queued) {
       return yield* appendTurnStartFailure(
         "Queued message was not sent",
@@ -2383,6 +2402,12 @@ const make = Effect.gen(function* () {
             // Skip success hooks and failure retries. Stop owns the transition.
             if (canceled.length) return yield* Effect.interrupt;
           }
+        }
+        // Dispatch and provider delivery are asynchronous. Never move an old
+        // answer to the next human turn, or mark that turn as failed.
+        if (answerTurnId && !(yield* stillAnswering)) {
+          yield* staleAnswer();
+          return yield* Effect.interrupt;
         }
         // Keep the correction last, outside the optional digest and snapshot.
         // The provider's length check must reject an oversized whole request

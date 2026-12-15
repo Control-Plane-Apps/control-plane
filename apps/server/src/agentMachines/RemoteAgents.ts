@@ -242,6 +242,7 @@ const make = Effect.gen(function* () {
     input: {
       readonly origin: "create" | "follow-up" | "peer" | "queue";
       readonly answering?: string;
+      readonly answerTurnId?: TurnId;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
       readonly replyPath?: ReadonlyArray<ThreadId> | undefined;
       readonly revisionOf?: TurnId | undefined;
@@ -334,6 +335,7 @@ const make = Effect.gen(function* () {
             attachments: [],
             source: {
               kind: "agent",
+              ...(input.answerTurnId ? { answerTurnId: input.answerTurnId } : {}),
               ...(input.replyPath ? { replyPath: input.replyPath } : {}),
               ...(input.revisionOf ? { revisionOf: input.revisionOf } : {}),
               ...(current.handoffHomeMachine
@@ -843,14 +845,42 @@ const make = Effect.gen(function* () {
           }
         }
       }
-      if (
-        input.requiredAnswer &&
-        (request?.messageId !== input.requiredAnswer.assignment ||
-          answering !== input.requiredAnswer.question)
-      )
-        return yield* new RemoteAgentError({
-          detail: "The worker question is no longer outstanding. Nothing was queued.",
+      let answerTurnId: TurnId | undefined;
+      if (input.requiredAnswer) {
+        const { assignment, question } = input.requiredAnswer;
+        const stale = new RemoteAgentError({
+          detail:
+            "Could not verify the original worker turn. Nothing was sent or queued. Start a fresh request to continue.",
         });
+        if (
+          request?.messageId !== assignment ||
+          answering !== question ||
+          view.latestTurn?.state !== "running"
+        )
+          return yield* stale;
+        // The bridge may still owe T1's result while a human is already running
+        // T2. A newer running turn alone never establishes request ownership.
+        const detail = Option.getOrUndefined(yield* readView(latest, 2));
+        const current = view.latestTurn.turnId;
+        if (
+          !detail ||
+          detail.thread.id !== latest.threadId ||
+          detail.thread.projectId !== latest.peerProjectId ||
+          detail.thread.archivedAt !== null ||
+          detail.thread.deletedAt !== null ||
+          detail.thread.latestTurn?.turnId !== current ||
+          detail.thread.latestTurn.state !== "running" ||
+          !detail.page?.agentTurns?.some(
+            (turn) =>
+              turn.requestId === assignment &&
+              turn.turnId === current &&
+              turn.state === "running" &&
+              turn.guardedAnswer === true,
+          )
+        )
+          return yield* stale;
+        answerTurnId = current;
+      }
       if (input.peer) {
         if (view.settledAt != null)
           return yield* new RemoteAgentError({ detail: "The peer is no longer active." });
@@ -945,6 +975,7 @@ const make = Effect.gen(function* () {
         replyPath: input.replyPath,
         revisionOf: input.revisionOf,
         ...(answering ? { answering } : {}),
+        ...(answerTurnId ? { answerTurnId } : {}),
         messageId,
         text: input.text,
         replyTo: input.replyTo ?? input.sender.id,
