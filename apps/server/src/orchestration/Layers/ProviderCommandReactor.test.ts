@@ -137,6 +137,7 @@ describe("ProviderCommandReactor", () => {
     | OrchestrationEngineService
     | ProviderCommandReactor
     | ProviderRuntimeIngestionService
+    | ServerSettingsService
     | ProjectionSnapshotQuery
     | ProviderSessionDirectory
     | SqlClient.SqlClient,
@@ -548,6 +549,7 @@ describe("ProviderCommandReactor", () => {
     const engine = await runtime.runPromise(Effect.service(OrchestrationEngineService));
     const snapshotQuery = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
     const reactor = await runtime.runPromise(Effect.service(ProviderCommandReactor));
+    const settings = await runtime.runPromise(Effect.service(ServerSettingsService));
     const sessionDirectory = await runtime.runPromise(Effect.service(ProviderSessionDirectory));
     const runEffect = <A, E>(effect: Effect.Effect<A, E, SqlClient.SqlClient>) =>
       runtime!.runPromise(effect);
@@ -656,6 +658,7 @@ describe("ProviderCommandReactor", () => {
 
     return {
       engine,
+      settings,
       snapshotQuery,
       readModel: () => Effect.runPromise(snapshotQuery.getSnapshot()),
       readPendingTurnStarts: () =>
@@ -3813,6 +3816,9 @@ describe("ProviderCommandReactor", () => {
 
   it.each([
     "rotate",
+    "spawn-stop",
+    "spawn-hold",
+    "spawn-revoke",
     "registry-failed",
     "event-registry-failed",
     "recovery-registry-failed",
@@ -3850,6 +3856,7 @@ describe("ProviderCommandReactor", () => {
         WHERE t.thread_id=${threadId} AND t.pending_message_id=${pendingId}`;
     });
     const duringStop: unknown[] = [];
+    let preparedTask = false;
     let stopAttempts = 0;
     const old: ProviderSession = {
       threadId,
@@ -3904,6 +3911,41 @@ describe("ProviderCommandReactor", () => {
       startSessionEffect: (session) =>
         Effect.gen(function* () {
           const resumed = (session.resumeCursor as { threadId?: string }).threadId === "old";
+          if (scenario === "spawn-stop")
+            yield* harness.engine
+              .dispatch({
+                type: "thread.session.stop",
+                commandId: CommandId.make("stop-in-spawn"),
+                threadId,
+                createdAt: now,
+              })
+              .pipe(Effect.orDie);
+          if (scenario === "spawn-hold")
+            yield* Effect.promise(() =>
+              harness.runEffect(
+                Effect.gen(function* () {
+                  const sql = yield* SqlClient.SqlClient;
+                  yield* sql`INSERT INTO projection_pending_approvals(request_id,thread_id,status,created_at)
+                    VALUES ('hold',${threadId},'pending',${now})`;
+                }),
+              ),
+            );
+          if (scenario === "spawn-revoke") {
+            preparedTask = yield* Effect.promise(() =>
+              harness.runEffect(
+                Effect.gen(function* () {
+                  const sql = yield* SqlClient.SqlClient;
+                  const [row] = yield* sql<{
+                    handoff: string;
+                  }>`SELECT handoff FROM provider_session_rotation WHERE thread_id=${threadId}`;
+                  return row?.handoff.includes("Private task sentinel") === true;
+                }),
+              ),
+            );
+            yield* harness.settings
+              .updateSettings({ assistant: { tasks: "off" } })
+              .pipe(Effect.orDie);
+          }
           if (!resumed && (scenario === "rollback" || scenario === "rollback-invalid-resume")) {
             return yield* new ProviderAdapterRequestError({
               provider: old.provider,
@@ -3945,7 +3987,9 @@ describe("ProviderCommandReactor", () => {
             projectId: asProjectId("project-1"),
             assistant: {
               coordinatorThreadId: scenario === "standing" ? ThreadId.make("thread-2") : threadId,
-              ...(scenario === "global" ? { scope: "global" as const } : {}),
+              ...(scenario === "global" || scenario === "spawn-revoke"
+                ? { scope: "global" as const }
+                : {}),
             },
           }),
         );
@@ -3996,6 +4040,10 @@ describe("ProviderCommandReactor", () => {
       await harness.runEffect(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
+          if (scenario === "spawn-revoke") {
+            yield* harness.settings.updateSettings({ assistant: { tasks: "read" } });
+            yield* sql`INSERT INTO projection_tasks VALUES ('a',json_object('id','a','title','Private task sentinel','status','todo','home',json_object('kind','backlog','horizon',NULL),'createdAt',${now},'updatedAt',${now},'links',json_object('projectId','project-1','threadId',${threadId})),${now})`;
+          }
           if (scenario === "unverified")
             yield* sql`CREATE TRIGGER corrupt_brief
             AFTER INSERT ON provider_session_rotation BEGIN
@@ -4065,6 +4113,14 @@ describe("ProviderCommandReactor", () => {
             : {}),
       });
       await harness.drain();
+      if (scenario === "spawn-stop" || scenario === "spawn-hold") {
+        expect(harness.startSession).toHaveBeenCalledTimes(1);
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        expect((await readThread(harness))?.session?.status).toBe(
+          scenario === "spawn-stop" ? "stopped" : "error",
+        );
+        return;
+      }
       if (scenario.startsWith("rollback-")) {
         expect(harness.sendTurn).not.toHaveBeenCalled();
         expect((await readThread(harness))?.session?.status).toBe("error");
@@ -4162,7 +4218,13 @@ describe("ProviderCommandReactor", () => {
       expect((await readThread(harness))?.messages.map((m) => m.text)).toContain(
         "old summary sentinel",
       );
-      if (scenario === "rotate" || scenario === "global" || scenario === "standing") {
+      if (scenario === "spawn-revoke") expect(preparedTask).toBe(true);
+      if (
+        scenario === "rotate" ||
+        scenario === "global" ||
+        scenario === "standing" ||
+        scenario === "spawn-revoke"
+      ) {
         expect(harness.stopSession).toHaveBeenCalledTimes(1);
         expect(harness.startSession).toHaveBeenCalledTimes(1);
         expect(harness.startSession.mock.calls[0]?.[1]).toMatchObject({

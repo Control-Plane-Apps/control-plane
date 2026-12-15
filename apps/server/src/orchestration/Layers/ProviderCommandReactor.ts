@@ -708,11 +708,12 @@ const make = Effect.gen(function* () {
   const recoveryBrief = Effect.fnUntraced(function* (threadId: ThreadId, projectId: ProjectId) {
     const linkedWorkers = yield* linkedWorkersFor(threadId, projectId);
     const settings = yield* serverSettingsService.getSettings;
-    return yield* buildRotationContext({
+    const text = yield* buildRotationContext({
       threadId,
       linkedWorkers,
       assistantTasksEnabled: settings.assistant.tasks !== "off",
     }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+    return { text, tasksEnabled: settings.assistant.tasks !== "off" };
   });
 
   const ensureSessionForThread = Effect.fn("ensureSessionForThread")(function* (
@@ -1178,7 +1179,7 @@ const make = Effect.gen(function* () {
           }))
         )
           return false;
-        const brief = yield* recoveryBrief(threadId, thread.projectId);
+        const { text: brief } = yield* recoveryBrief(threadId, thread.projectId);
         if (brief.length + 2 + rotationInput.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS)
           return false;
         return yield* rotation.prepare(
@@ -1547,13 +1548,42 @@ const make = Effect.gen(function* () {
     const base = [brief ? undefined : input.peerDigest, normalizedInput]
       .filter(Boolean)
       .join("\n\n");
-    // A restart or failed send can leave a brief pending. Reconstruct it
-    // against current permissions and work instead of replaying stale data.
-    const extra = brief
-      ? "rotated" in ensured
-        ? brief.text
-        : yield* recoveryBrief(input.threadId, thread.projectId)
-      : ready;
+    // Startup can outlive a permission change. The saved handoff proves
+    // recoverability, but only a new snapshot may enter a provider prompt.
+    const snapshot = brief ? yield* recoveryBrief(input.threadId, thread.projectId) : undefined;
+    const extra = snapshot?.text ?? ready;
+    const guard =
+      brief || "rotated" in ensured
+        ? Effect.gen(function* () {
+            const current = yield* resolveThreadShell(input.threadId);
+            const live = (yield* providerService.listSessions()).find(
+              (s) => s.threadId === input.threadId,
+            );
+            if (
+              !current ||
+              current.projectId !== thread.projectId ||
+              current.settledAt ||
+              !live ||
+              !rotationIdle(current, live, true) ||
+              stoppingThreadIds.has(input.threadId) ||
+              !key ||
+              live.providerInstanceId !== activeSession?.providerInstanceId ||
+              sessionKey(live.provider, String(live.providerInstanceId), live.resumeCursor) !==
+                key ||
+              !(yield* rotation.reserved(input.threadId, input.messageId, input.turnSequence)) ||
+              (snapshot?.tasksEnabled &&
+                (yield* serverSettingsService.getSettings).assistant.tasks === "off")
+            ) {
+              return yield* new ProviderAdapterRequestError({
+                provider: providerErrorLabel(activeSession?.provider),
+                method: "thread.turn.start",
+                detail:
+                  "The manager turn was stopped or its permissions or pending work changed during rotation.",
+              });
+            }
+          })
+        : undefined;
+    if (guard) yield* guard;
     // Drop the optional digest first. Never silently omit a hold instruction
     // when an event is near the provider input limit.
     const body =
@@ -1562,6 +1592,7 @@ const make = Effect.gen(function* () {
         : base;
     const providerInput = [extra, body].filter(Boolean).join("\n\n");
     return {
+      guard,
       acknowledgeRotation: brief?.acknowledge,
       request: {
         threadId: input.threadId,
@@ -2285,7 +2316,11 @@ const make = Effect.gen(function* () {
     const send = withProjectWriter(
       sql,
       thread.projectId,
-      providerService.sendTurn(sendTurnRequest.value.request),
+      sendTurnRequest.value.guard
+        ? sendTurnRequest.value.guard.pipe(
+            Effect.andThen(() => providerService.sendTurn(sendTurnRequest.value.request)),
+          )
+        : providerService.sendTurn(sendTurnRequest.value.request),
       "provider",
     ).pipe(
       Effect.tap(
