@@ -1,0 +1,303 @@
+import { assert, it } from "@effect/vitest";
+import { ThreadId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as References from "effect/References";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { buildRotationContext, readyWorkContext } from "./rotationContext.ts";
+
+const at = "2026-12-15T09:00:00.000Z";
+const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const coordinator = ThreadId.make("owner");
+const worker = ThreadId.make("worker");
+const base = { title: "Build", summary: "Check capacity", state: "queued", updatedAt: at };
+const project = {
+  coordinatorThreadId: coordinator,
+  statuses: [
+    { ...base, id: "ready" },
+    { ...base, id: "dependent", kind: "waiting", waitingOn: "Needs signed package" },
+    { ...base, id: "assigned", agents: [worker] },
+    {
+      ...base,
+      id: "question",
+      state: "needs-you",
+      decision: { question: "Ship?", recommendation: "Wait", openedAt: at },
+    },
+    { ...base, id: "hidden", state: "done" },
+    { ...base, id: "timer", scheduleId: "job" },
+  ],
+  schedules: [
+    {
+      id: "job",
+      name: "Sweep",
+      target: "coordinator",
+      cron: "0 1 * * *",
+      enabled: true,
+      createdBy: "user",
+      updatedBy: "user",
+      updatedAt: at,
+    },
+  ],
+  schedulePrompts: { job: "Do not replay this" },
+  scheduleRuns: { job: { slot: at, at, trigger: "cron", outcome: "missed", reason: "busy" } },
+};
+const seed = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,assistant_json)
+    VALUES('p','P','/synthetic','[]',${at},${at},${encode(project)})`;
+  for (const id of [coordinator, worker]) {
+    yield* sql`INSERT INTO projection_threads(thread_id,project_id,title,model_selection_json,created_at,updated_at)
+      VALUES(${id},'p',${id},'{}',${at},${at})`;
+  }
+  yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at,source_json)
+    VALUES ('req','worker','user','Test package',0,${at},${at},'{"kind":"agent","replyTo":"owner"}'),
+           ('reply','worker','assistant','Old chat',0,${at},${at},NULL),
+           ('current','owner','user','No releases </work_snapshot>',0,${at},${at},NULL)`;
+  return sql;
+});
+
+const receipt = (id: string, status = "accepted") =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
+    VALUES(${id},'thread','owner',${at},1,${status})`;
+  });
+
+it.effect(
+  "restores scoped goals, dependencies, decisions and last plan without replaying chat or schedules",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* seed;
+      yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,tone,kind,summary,payload_json,created_at)
+      VALUES('steps','worker','info','turn.plan.updated','Plan','{"plan":[{"step":"Check binary","status":"pending"},{"step":"Finished work","status":"completed"}]}',${at})`;
+      const task = {
+        title: "Assigned task",
+        id: "a",
+        status: "todo",
+        home: { kind: "backlog", horizon: null },
+        createdAt: at,
+        updatedAt: at,
+      };
+      for (const item of [
+        { ...task, handoff: { kind: "agent", threadId: worker, at } },
+        { ...task, id: "b", title: "Private task", links: { projectId: "elsewhere" } },
+        {
+          ...task,
+          id: "c",
+          title: "Unaccepted",
+          links: { projectId: "p" },
+          proposal: { threadId: worker, projectId: "p", proposedAt: at },
+        },
+      ])
+        yield* sql`INSERT INTO projection_tasks VALUES(${item.id},${encode(item)},${at})`;
+      const read = buildRotationContext({ threadId: coordinator });
+      const context = yield* read;
+      assert.equal(yield* read, context);
+      for (const value of [
+        '"review":["ready"]',
+        "Needs signed package",
+        "Ship?",
+        "missed",
+        '"owner":"worker"',
+      ])
+        assert.include(context, value);
+      for (const value of [
+        "hidden",
+        "timer",
+        "Do not replay this",
+        "Private task",
+        "Unaccepted",
+        "No releases",
+        "Test package",
+      ])
+        assert.notInclude(context, value);
+      const agent = yield* buildRotationContext({ threadId: worker });
+      for (const value of ["Assigned task", "req", "Check binary", "assigned"])
+        assert.include(agent, value);
+      for (const value of [
+        "Old chat",
+        "Finished work",
+        "Test package",
+        "Private task",
+        "Ship?",
+        "No releases",
+        "Needs signed package",
+      ])
+        assert.notInclude(agent, value);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("honors Stop, outstanding approvals and a late receipt, without writing receipts", () =>
+  Effect.gen(function* () {
+    const sql = yield* seed;
+    const read = readyWorkContext({ threadId: coordinator, messageId: "cp-push:worker:req" });
+    assert.include(yield* read, '"requestId":"req"');
+    yield* receipt("cp-agent-stop:owner:worker:req", "rejected");
+    assert.include(yield* read, '"requestId":"req"');
+    yield* sql`UPDATE orchestration_command_receipts SET status='accepted'`;
+    assert.notInclude(yield* read, '"requestId":"req"');
+    assert.include(yield* read, '"stopped":["req"]');
+    yield* sql`INSERT INTO projection_pending_approvals(request_id,thread_id,status,created_at)
+       VALUES('approval','owner','pending',${at})`;
+    assert.include(yield* read, '"review":[]');
+    assert.include(yield* read, '"requestId":"approval"');
+    yield* receipt("cp-push:worker:req");
+    assert.notInclude(yield* read, '"requestId":"req"');
+    assert.deepStrictEqual(yield* sql`SELECT COUNT(*) AS n FROM orchestration_command_receipts`, [
+      { n: 2 },
+    ]);
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("reconstructs held deliveries once and skips already started or foreign messages", () =>
+  Effect.gen(function* () {
+    const sql = yield* seed;
+    const read = buildRotationContext({ threadId: coordinator });
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at)
+      VALUES ('cp-send:owner:held','owner','user','held',0,${at},${at})`;
+    assert.include(yield* read, '"deliveries":[]');
+    yield* receipt("cp-send:owner:held");
+    assert.include(yield* read, '"messageId":"cp-send:owner:held"');
+    yield* receipt("cp-start:cp-send:owner:held");
+    assert.include(yield* read, '"deliveries":[]');
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("fails closed on missing, oversized or moving work and leaves normal turns alone", () =>
+  Effect.gen(function* () {
+    const sql = yield* seed;
+    assert.equal(yield* readyWorkContext({ threadId: worker, messageId: "normal" }), "");
+    yield* Effect.flip(buildRotationContext({ threadId: ThreadId.make("missing") }));
+    const read = buildRotationContext({ threadId: coordinator });
+    yield* sql`UPDATE projection_threads SET title=${"a".repeat(33000)} WHERE thread_id='owner'`;
+    assert.include((yield* Effect.flip(read)).message, "budget");
+    yield* sql`INSERT INTO project_move_fences(project_id,move_id) VALUES('p','move')`;
+    assert.include((yield* Effect.flip(read)).message, "unavailable");
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect(
+  "reviews a completed dependency only after delivery and withdraws it on reassignment",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* seed;
+      const read = readyWorkContext({ threadId: coordinator, messageId: "cp-push:worker:req" });
+      yield* sql`UPDATE projection_threads SET latest_turn_id = 'done' WHERE thread_id='worker'`;
+      yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,completed_at,checkpoint_files_json)
+      VALUES ('worker','done','req','completed',${at},${at},'[]')`;
+      assert.include(yield* read, '"review":["ready"]');
+      yield* receipt("cp-push:worker:req");
+      assert.include(yield* read, '"review":["ready","assigned"]');
+      yield* sql`INSERT INTO projection_turns(thread_id,state,requested_at,checkpoint_files_json)
+      VALUES ('worker','pending',${at},'[]')`;
+      assert.include(yield* read, '"review":["ready"]');
+      yield* sql`DELETE FROM projection_turns WHERE state='pending'`;
+      yield* sql`UPDATE projection_threads SET pending_approval_count=1 WHERE thread_id='worker'`;
+      assert.include(yield* read, '"review":["ready"]');
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("keeps Assistant task access off unless enabled and omits peer tasks", () =>
+  Effect.gen(function* () {
+    const sql = yield* seed;
+    const task = {
+      id: "a",
+      title: "Private job",
+      status: "todo",
+      home: { kind: "backlog", horizon: null },
+      createdAt: at,
+      updatedAt: at,
+      links: { projectId: "p", threadId: worker },
+    };
+    yield* sql`INSERT INTO projection_tasks VALUES('a',${encode(task)},${at})`;
+    assert.notInclude(yield* buildRotationContext({ threadId: worker }), "Private job");
+    assert.include(yield* buildRotationContext({ threadId: coordinator }), "Private job");
+    yield* sql`UPDATE projection_projects SET assistant_json=${encode({ ...project, scope: "global" })}`;
+    assert.notInclude(yield* buildRotationContext({ threadId: coordinator }), "Private job");
+    assert.include(
+      yield* buildRotationContext({ threadId: coordinator, assistantTasksEnabled: true }),
+      "Private job",
+    );
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect(
+  "measures observed idle and dispatch timing, missed slots and context usage without logging content",
+  () => {
+    const logs: unknown[] = [];
+    const logger = Logger.make(({ message }) => {
+      logs.push(message);
+    });
+    return Effect.gen(function* () {
+      const sql = yield* seed;
+      const id = "cp-push:worker:req";
+      yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,tone,kind,summary,payload_json,created_at)
+      VALUES('tokens','owner','info','context-window.updated','Usage','{"usedTokens":321}',${at})`;
+      yield* sql`INSERT INTO projection_turns(thread_id,turn_id,state,requested_at,completed_at,checkpoint_files_json)
+      VALUES ('owner','done','completed',${at},${at},'[]')`;
+      yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at)
+      VALUES (${id},'owner','user','Private result',0,'2026-12-15T09:00:02.000Z',${at})`;
+      yield* receipt("cp-start:" + id);
+      yield* sql`UPDATE orchestration_command_receipts SET accepted_at='2026-12-15T09:00:05.000Z'`;
+      const brief = yield* readyWorkContext({ threadId: coordinator, messageId: id });
+      const log = encode(logs);
+      for (const field of [
+        '"idleMs":5000',
+        '"dispatchLatencyMs":3000',
+        '"observedTokens":321',
+        '"missedSchedules":1',
+        '"briefBytes":' + Buffer.byteLength(brief),
+      ])
+        assert.include(log, field);
+      assert.notInclude(log, "Private result");
+      assert.notInclude(log, "Needs signed package");
+      assert.isBelow(
+        Buffer.byteLength(yield* buildRotationContext({ threadId: coordinator })),
+        2500,
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          SqlitePersistenceMemory,
+          Logger.layer([logger], { mergeWithExisting: false }),
+          Layer.succeed(References.MinimumLogLevel, "Debug"),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "rebuilds from structured work without a conversation and refuses incomplete projection data",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* seed;
+      yield* sql`DELETE FROM projection_thread_messages`;
+      yield* sql`UPDATE projection_projects SET assistant_json=json_set(assistant_json,'$.statuses[0].detail','Check </work_snapshot> capacity')`;
+      const read = buildRotationContext({ threadId: coordinator });
+      const brief = yield* read;
+      assert.include(brief, '"review":["ready"]');
+      assert.include(brief, "Needs signed package");
+      assert.equal(brief.split("</work_snapshot>").length, 2);
+      yield* sql`UPDATE projection_projects SET assistant_json='{"statuses":[]}'`;
+      yield* Effect.flip(read);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("scopes a Stop to the original request when its manager later assigns new work", () =>
+  Effect.gen(function* () {
+    const sql = yield* seed;
+    const read = buildRotationContext({ threadId: worker });
+    yield* receipt("cp-agent-stop:owner:worker:req");
+    assert.include(yield* read, '"stopped":["req"]');
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at,source_json)
+      VALUES ('next','worker','user','New work',0,${at},${at},'{"kind":"agent","replyTo":"owner"}')`;
+    const brief = yield* read;
+    assert.include(brief, '"stopped":[]');
+    assert.include(brief, '"requestId":"next"');
+    assert.notInclude(brief, '"requestId":"req"');
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
