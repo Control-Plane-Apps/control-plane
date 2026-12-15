@@ -98,7 +98,7 @@ import {
   type ThreadTitleMessage,
 } from "../../textGeneration/ThreadTitleContext.ts";
 import { canReplaceThreadTitle, DEFAULT_THREAD_TITLE } from "../threadTitles.ts";
-import { agentPushId } from "../agentProtocol.ts";
+import { agentPushId, agentStopId } from "../agentProtocol.ts";
 import { openStatusesForAgent } from "../statusFreshness.ts";
 import { AGENT_PEER_FYI_KIND, peerFyiDigest } from "../agentPeers.ts";
 import {
@@ -2365,6 +2365,25 @@ const make = Effect.gen(function* () {
           message.source?.kind === "agent" ? message.source.threadId : undefined,
         );
         if (guard) yield* guard;
+        else {
+          // Stop may have committed while an ordinary session was spawning,
+          // before its queued shutdown runs. Match only this managed request
+          // or a shutdown after this start. Human steers need no pending slot.
+          const owner = message.source?.kind === "agent" ? message.source.replyTo : undefined;
+          if (owner || isAgentPushMessageId(event.payload.messageId)) {
+            const stopId = owner ? agentStopId(owner, thread.id, event.payload.messageId) : null;
+            const canceled = yield* sql`
+              SELECT 1 FROM orchestration_command_receipts
+              WHERE command_id = ${stopId} AND status = 'accepted'
+              UNION ALL
+              SELECT 1 FROM orchestration_events
+              WHERE aggregate_kind = 'thread' AND stream_id = ${thread.id}
+                AND sequence > ${event.sequence} AND event_type = 'thread.session-stop-requested'
+              LIMIT 1`;
+            // Skip success hooks and failure retries. Stop owns the transition.
+            if (canceled.length) return yield* Effect.interrupt;
+          }
+        }
         // Keep the correction last, outside the optional digest and snapshot.
         // The provider's length check must reject an oversized whole request
         // rather than drop this instruction or trim any worker text.
