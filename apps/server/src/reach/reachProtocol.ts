@@ -7,7 +7,7 @@
  */
 import { AssistantNeedsYouReplyInput, ProjectStatus, StatusAgentTitles } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
-import { NonNegativeInt } from "@t3tools/contracts";
+import { NonNegativeInt, ThreadId } from "@t3tools/contracts";
 
 export { REACH_ROUTE_PATH } from "../agentMachines/AgentMachineClient.ts";
 
@@ -197,6 +197,7 @@ export const ThreadFindResult = Schema.Struct({
 });
 
 export const ThreadSendInput = Schema.Struct({
+  replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
   threadId: Schema.String,
   message: Schema.String,
 });

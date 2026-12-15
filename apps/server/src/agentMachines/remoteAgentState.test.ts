@@ -335,13 +335,46 @@ describe("remoteResultText", () => {
     ).toBeNull();
   });
 
-  it("falls back to the last complete reply when the request is outside the window", () => {
-    expect(remoteResultText({ messages: messages.slice(3), requestMessageId: "req" })).toBe(
-      "final",
-    );
-    expect(remoteResultText({ messages: messages.slice(0, 2), requestMessageId: "req" })).toBe(
-      "old reply",
-    );
+  it("distinguishes a missing request from a confirmed empty reply", () => {
+    for (const page of [messages.slice(3), messages.slice(0, 2), []]) {
+      expect(remoteResultText({ messages: page, requestMessageId: "req" })).toBeUndefined();
+    }
+  });
+
+  it("keeps a manager's mid-turn answer inside the original request", () => {
+    for (const prefix of ["reply:", "peer:reply:"]) {
+      const answer = { id: "cp-remote-send:worker:" + prefix + "digest", ...user("Continue.") };
+      expect(
+        remoteResultText({
+          messages: [...messages.slice(0, 3), answer, ...messages.slice(3)],
+          requestMessageId: "req",
+          continuationThreadId: "worker",
+        }),
+      ).toBe("final");
+    }
+  });
+
+  it("does not infer ownership across distinct assistant turns without a user boundary", () => {
+    expect(
+      remoteResultText({
+        messages: [
+          { id: "req", ...user("the request") },
+          { id: "draft", turnId: "original", ...assistant("first reply") },
+          { id: "a2", turnId: "another", ...assistant("unrelated reply") },
+        ],
+        requestMessageId: "req",
+        latestTurn: turn("another", "completed"),
+      }),
+    ).toBeUndefined();
+  });
+
+  it("never borrows a later turn's reply for an empty request", () => {
+    expect(
+      remoteResultText({
+        messages: messages.slice(0, 1).concat(messages.slice(2)),
+        requestMessageId: "u1",
+      }),
+    ).toBeNull();
   });
 });
 

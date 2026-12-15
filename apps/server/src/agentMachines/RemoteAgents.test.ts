@@ -939,6 +939,45 @@ describe("RemoteAgents.send and startQueued", () => {
     );
   }
 
+  it.effect(
+    "queues a manager follow-up behind an idle peer's older send between bridge polls",
+    () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness();
+        const view = makePeerThread("remote-1");
+        peer.threads.set("remote-1", view);
+        const old = {
+          messageId: "cp-remote-send:remote-1:old",
+          text: "Old.",
+          replyTo: "coordinator",
+          queuedAt: TEST_NOW,
+        };
+        const record = makeRecord({ queuedSends: [old] });
+        yield* run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            yield* store.put(record);
+            const sent = yield* remote.send(record, {
+              text: "New.",
+              sender,
+              replyTo: "coordinator",
+              runtimeMode: "approval-required",
+            });
+            expect(sent).toEqual({ queued: true });
+            expect(peer.commands).toHaveLength(0);
+            const waiting = Option.getOrThrow(yield* store.get("remote-1"));
+            expect(waiting.queuedSends.map((m) => m.text)).toEqual(["Old.", "New."]);
+            yield* remote.startQueued(waiting, view);
+            const active = Option.getOrThrow(yield* store.get("remote-1"));
+            expect(active.inFlight?.messageId).toBe(old.messageId);
+            expect(active.queuedSends.map((m) => m.text)).toEqual(["New."]);
+          }),
+        );
+        expect(peer.commands).toHaveLength(1);
+      }),
+  );
+
   it.effect("queues a send while a request is in flight, and sends nothing", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();

@@ -895,7 +895,9 @@ const make = Effect.gen(function* () {
           return { queued: false, messageId };
         }
       }
-      if (busy && !answering) {
+      // Completion clears inFlight before the next poll starts the queue.
+      // During that gap a new manager request still joins behind the head.
+      if ((busy || latest.queuedSends.length > 0) && !answering) {
         yield* store
           .update(record.threadId, (current) => ({
             ...current,

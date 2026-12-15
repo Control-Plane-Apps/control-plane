@@ -845,6 +845,35 @@ describe("ReachHost", () => {
     ),
   );
 
+  it.effect(
+    "preserves the Reach caller's causal path on a held send and refuses a mismatched sender",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const input = {
+            threadId: ACME_COORD,
+            message: "Reply",
+            replyPath: [ACME_COORD, "mini-assistant"],
+          };
+          expect((yield* call("thread.send", input, ThreadSendResult)).ok).toBe(true);
+          const invalid = yield* call(
+            "thread.send",
+            { ...input, replyPath: ["different"] },
+            ThreadSendResult,
+          );
+          expect(invalid.ok).toBe(false);
+          const rows = yield* (yield* ProjectionThreadMessageRepository).listByThreadId({
+            threadId: ACME_COORD,
+          });
+          expect(rows).toHaveLength(1);
+          expect(rows[0]?.source).toMatchObject({
+            threadId: "mini-assistant",
+            replyPath: input.replyPath,
+          });
+        }),
+      ),
+  );
+
   it.effect("sends a thread message and a task handoff as held sends", () =>
     run(
       Effect.gen(function* () {

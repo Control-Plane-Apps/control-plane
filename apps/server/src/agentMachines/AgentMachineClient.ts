@@ -329,7 +329,7 @@ export const fetchPeerThread = (
         .threadSnapshot({
           headers: bearer(token),
           params: { threadId },
-          payload: { turnLimit },
+          payload: { turnLimit, agentTurns: "true" },
         } as Parameters<typeof client.orchestration.threadSnapshot>[0])
         .pipe(
           Effect.map(Option.some),

@@ -175,6 +175,7 @@ export const make = Effect.gen(function* () {
     readonly text: string;
     readonly caller: ReachCaller;
     readonly replyTo?: string;
+    readonly replyPath?: ReadonlyArray<ThreadId>;
   }) =>
     Effect.gen(function* () {
       const createdAt = yield* nowIso;
@@ -203,6 +204,7 @@ export const make = Effect.gen(function* () {
               kind: "agent",
               threadId: ThreadId.make(input.caller.threadId),
               threadTitle: remoteSenderTitle(input.caller),
+              ...(input.replyPath ? { replyPath: input.replyPath } : {}),
               ...(input.replyTo !== undefined ? { replyTo: ThreadId.make(input.replyTo) } : {}),
             },
           },
@@ -373,10 +375,14 @@ export const make = Effect.gen(function* () {
   const threadSend = (request: ReachRequest) =>
     Effect.gen(function* () {
       const input = yield* decode(ThreadSendInput)(request.input);
+      if (input.replyPath && input.replyPath.at(-1) !== request.caller.threadId) {
+        return yield* opFailed("The reply path does not match its sender.");
+      }
       const threadId = ThreadId.make(input.threadId);
       return yield* hold({
         threadId,
         messageId: agentSendId(threadId, `remote:${request.requestId}`),
+        ...(input.replyPath ? { replyPath: input.replyPath } : {}),
         text: input.message,
         caller: request.caller,
       });

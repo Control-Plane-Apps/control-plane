@@ -1675,6 +1675,74 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
       );
     }),
   );
+  for (const status of ["error", "interrupted"] as const) {
+    test(
+      `anchors continuation and earlier result before a later ${status} turn`,
+      Effect.gen(function* () {
+        const f = yield* makeFixture;
+        yield* f.createProject;
+        const agent = A("continuing");
+        yield* f.createThread(agent, "Continuing", { createdBy: COORDINATOR });
+        yield* f.request(agent, M("initial"), COORDINATOR);
+        yield* f.finishTurn(agent, T("empty"), "");
+        yield* f.withReactor(() => Effect.void);
+        yield* f.finishTurn(agent, T("reply"), "Recovered.");
+        yield* f.request(agent, M("new"), COORDINATOR);
+        yield* f.finishTurn(agent, T("success"), "Success.");
+        yield* f.startTurn(agent, M("unrelated"));
+        yield* f.finishTurn(agent, T("later"), "Other text.", status, "Other error");
+        yield* f.withReactor(() => Effect.void);
+        const replies = new Map((yield* f.userMessages(COORDINATOR)).map((m) => [m.id, m.text]));
+        assert.strictEqual(
+          replies.get(pushIdOf(agent, M(agentContinuationId("reply")))),
+          resultText("Continuing", agent, "finished", "Recovered."),
+        );
+        assert.strictEqual(
+          replies.get(pushIdOf(agent, M("new"))),
+          resultText("Continuing", agent, "finished", "Success."),
+        );
+      }),
+    );
+  }
+
+  test(
+    "Stop drop receipts suppress both queued sends through restart and a later user answer",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.createProject;
+      const agent = A("stopped-queue");
+      yield* f.createThread(agent, "Stopped", { createdBy: COORDINATOR });
+      yield* f.beginTurn(agent, T("busy"));
+      const ids = [M(agentSendId(agent, "one")), M(agentSendId(agent, "two"))];
+      for (const messageId of ids) {
+        yield* f.holdSend(agent, messageId, COORDINATOR, "More work.");
+        yield* f.dispatch({
+          type: "thread.activity.append",
+          commandId: CommandId.make(agentDeliveryStartId(messageId)),
+          threadId: agent,
+          createdAt: NOW,
+          activity: {
+            id: EventId.make(f.nextId("drop")),
+            kind: "agent-send.dropped",
+            tone: "info",
+            summary: "Dropped",
+            turnId: null,
+            createdAt: NOW,
+            payload: { messageId, stoppedBy: COORDINATOR },
+          },
+        });
+      }
+      yield* f.endTurn(agent, T("busy"), "", "stopped");
+      yield* f.withReactor(() => Effect.void);
+      assert.isEmpty(yield* f.userMessages(COORDINATOR));
+      yield* f.startTurn(agent, M("later"));
+      yield* f.finishTurn(agent, T("later"), "Private answer.");
+      yield* f.withReactor(() => Effect.void);
+      assert.isEmpty(yield* f.userMessages(COORDINATOR));
+      for (const id of ids) assert.strictEqual(yield* f.turnStartsOf(id), 0);
+    }),
+  );
+
   test(
     "delivers the reply of a turn no message started when the request's own turn ended empty",
     Effect.gen(function* () {
@@ -1933,6 +2001,73 @@ describe("Assistant ask delivery", () => {
     return { ...f, append, turns };
   });
 
+  for (const scenario of ["null", "ready", "legacy-cleared"] as const) {
+    test(
+      `cold startup reports a ${scenario} orphan once without waiting for a later event`,
+      Effect.gen(function* () {
+        const f = yield* setup;
+        yield* f.append(first);
+        yield* f.append(push(1));
+        yield* f.withReactor(() => Effect.void);
+        if (scenario !== "null") {
+          yield* f.dispatch({
+            type: "thread.session.set",
+            threadId: COORDINATOR,
+            createdAt: NOW,
+            commandId: CommandId.make("server:provider-session-set:early"),
+            session: {
+              threadId: COORDINATOR,
+              status: "ready",
+              activeTurnId: null,
+              providerName: "codex",
+              providerInstanceId: CODEX,
+              runtimeMode: "full-access",
+              lastError: null,
+              updatedAt: NOW,
+            },
+          });
+          assert.deepStrictEqual(yield* f.turns, [{ id: first, turn: null }]);
+          if (scenario === "legacy-cleared") {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`DELETE FROM projection_turns WHERE pending_message_id = ${first} AND turn_id IS NULL`;
+          }
+        }
+        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set([COORDINATOR]));
+        assert.isEmpty(yield* f.activities(COORDINATOR, "provider.turn.start.failed"));
+        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+        assert.lengthOf(yield* f.activities(COORDINATOR, "provider.turn.start.failed"), 1);
+        yield* f.withReactor(() => Effect.void);
+        yield* f.withReactor(() => Effect.void);
+        assert.deepStrictEqual(yield* f.turns, [{ id: push(1), turn: null }]);
+        assert.strictEqual(yield* f.turnStartsOf(first), 1);
+        const replies = yield* f.userMessages(assistant);
+        assert.lengthOf(replies, 1);
+        assert.include(replies[0]?.text ?? "", "Ask again.");
+      }),
+    );
+  }
+
+  test(
+    "preserves explicit start failure before a later user reply",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.append(first);
+      yield* f.withReactor(() => Effect.void);
+      yield* f.appendActivity(COORDINATOR, "provider.turn.start.failed", {
+        requestId: first,
+        detail: "Unavailable",
+      });
+      yield* f.startTurn(COORDINATOR, M("user"));
+      yield* f.finishTurn(COORDINATOR, T("user"), "Private user answer.");
+      yield* f.withReactor(() => Effect.void);
+      const replies = yield* f.userMessages(assistant);
+      assert.lengthOf(replies, 1);
+      assert.include(replies[0]?.text ?? "", "failed to start: Unavailable");
+      assert.notInclude(replies[0]?.text ?? "", "Private user answer.");
+    }),
+  );
+
   test(
     "keeps a completed ask's answer and outcome when a later worker turn stops before reconciliation",
     Effect.gen(function* () {
@@ -2183,48 +2318,71 @@ describe("Causal agent replies", () => {
   });
 
   it.effect(
-    "stops a circular reply with new ids, keeps the unrelated queue moving and allows a new user request",
+    "allows repeated managed revisions after each terminal result, including a worker clarification",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* helpers;
+        const { worker } = f;
+        yield* f.withReactor((drain) =>
+          Effect.gen(function* () {
+            yield* f.send(COORDINATOR, worker, "Review");
+            for (let i = 0; i < 10; i++) {
+              yield* f.finishTurn(worker, T(`revision-${i}`), "Same answer");
+              yield* drain;
+              const turn = T(`review-${i}`);
+              yield* f.beginTurn(COORDINATOR, turn);
+              yield* f.send(COORDINATOR, worker, "Revise");
+              yield* f.endTurn(COORDINATOR, turn, "Checking");
+              yield* drain;
+            }
+            yield* f.beginTurn(worker, T("clarification"));
+            yield* f.send(worker, COORDINATOR, "Which part?");
+            yield* f.beginTurn(COORDINATOR, T("answer"));
+            yield* f.send(COORDINATOR, worker, "The second part");
+            assert.isEmpty(yield* f.activities(COORDINATOR, "agent-reply.cycle"));
+            assert.isEmpty(yield* f.activities(worker, "agent-reply.cycle"));
+            assert.lengthOf(yield* f.userMessages(worker), 12);
+            assert.lengthOf(yield* f.receipts("cp-push:"), 10);
+          }),
+        );
+      }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  );
+
+  it.effect(
+    "blocks a fresh-id reply circle across restart, keeps a queued peer send and allows user recovery",
     () =>
       Effect.gen(function* () {
         const f = yield* helpers;
         const { worker, other } = f;
+        yield* f.send(worker, COORDINATOR, "Please reply");
+        yield* f.beginTurn(COORDINATOR, T("reply"));
+        yield* f.send(COORDINATOR, worker, "Your turn");
+        yield* f.endTurn(COORDINATOR, T("reply"), "Sent.");
+        yield* f.withReactor(() => Effect.void);
         yield* f.withReactor((drain) =>
           Effect.gen(function* () {
-            yield* f.send(COORDINATOR, worker, "Review");
-            yield* f.finishTurn(worker, T("original"), "Initial response");
+            yield* f.beginTurn(worker, T("again"));
+            yield* f.send(other, worker, "Independent");
             yield* drain;
-            yield* f.beginTurn(COORDINATOR, T("reply"));
-            yield* f.send(COORDINATOR, worker, "Follow up");
-            yield* f.endTurn(COORDINATOR, T("reply"), "Waiting");
-            yield* f.finishTurn(worker, T("follow-up"), "A different answer");
-            yield* drain;
-          }),
-        );
-        const requests = yield* f.userMessages(worker);
-        assert.strictEqual(new Set(requests.map((m) => m.id)).size, 2);
-        yield* f.withReactor((drain) =>
-          Effect.gen(function* () {
-            yield* f.beginTurn(COORDINATOR, T("again"));
-            // A new incoming result is queued behind the turn, not its cause.
-            yield* f.request(other, M("independent"), COORDINATOR);
-            yield* f.finishTurn(other, T("independent"), "Initial response");
-            yield* drain;
-            for (const text of ["Send back again", "Different text"]) {
-              const error = yield* f.send(COORDINATOR, worker, text).pipe(Effect.flip);
+            const queued = (yield* f.userMessages(worker)).at(-1)!;
+            for (const text of ["Return again", "Different text"]) {
+              const error = yield* f.send(worker, COORDINATOR, text).pipe(Effect.flip);
               assert.strictEqual(error._tag, "ThreadSendFailedError");
             }
-            const notices = yield* f.activities(COORDINATOR, "agent-reply.cycle");
+            const notices = yield* f.activities(worker, "agent-reply.cycle");
             assert.lengthOf(notices, 1);
             assert.include(notices[0]?.detail ?? "", "new request");
-            assert.lengthOf(yield* f.userMessages(worker), 2);
-            yield* f.endTurn(COORDINATOR, T("again"), "Stopped");
+            assert.lengthOf(yield* f.userMessages(COORDINATOR), 1);
+            yield* f.endTurn(worker, T("again"), "Stopped");
             yield* drain;
-            assert.strictEqual(yield* f.turnStartsOf(pushIdOf(other, M("independent"))), 1);
-            yield* f.finishTurn(COORDINATOR, T("next"), "Noted");
-            yield* f.startTurn(COORDINATOR, M("user"));
-            yield* f.beginTurn(COORDINATOR, T("user"));
-            yield* f.send(COORDINATOR, worker, "Send back again");
-            assert.lengthOf(yield* f.userMessages(worker), 3);
+            assert.strictEqual(yield* f.turnStartsOf(M(queued.id)), 1);
+            yield* f.finishTurn(worker, T("independent"), "Noted");
+            yield* f.finishTurn(COORDINATOR, T("result"), "Noted");
+            yield* drain;
+            yield* f.startTurn(worker, M("user"));
+            yield* f.beginTurn(worker, T("user"));
+            yield* f.send(worker, COORDINATOR, "Return again");
+            assert.strictEqual((yield* f.userMessages(COORDINATOR)).at(-1)?.text, "Return again");
           }),
         );
       }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),

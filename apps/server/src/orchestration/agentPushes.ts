@@ -148,6 +148,13 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         AND json_extract(m.source_json, '$.replyTo') IS NOT NULL
         -- Results are terminal even if replayed history carries a stale replyTo.
         AND m.message_id NOT GLOB ${pushPattern}
+        -- Stop consumes the start receipt with an activity to prevent replay.
+        -- That is a cancellation, never a request awaiting an answer.
+        AND NOT EXISTS (
+          SELECT 1 FROM projection_thread_activities dropped
+          WHERE dropped.thread_id = m.thread_id AND dropped.kind = 'agent-send.dropped'
+            AND json_extract(dropped.payload_json, '$.messageId') = m.message_id
+        )
         AND (s.status IS NULL OR s.status NOT IN ('starting', 'running'))
         AND NOT EXISTS (
           SELECT 1 FROM orchestration_command_receipts c
@@ -290,8 +297,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     `,
   });
 
-  // The continuation's reply is read by its turn, and the agent's latest turn
-  // and session decide how it ended, as for a request.
+  // Only a completed continuation is owed. Read its own state even if a
+  // later, unrelated turn failed before the next reconciliation.
   const findContinuationResult = SqlSchema.findOne({
     Request: Schema.Struct({ agentThreadId: Schema.String, turnId: Schema.String }),
     Result: AgentResultRow,
@@ -307,18 +314,13 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       )
       SELECT
         (
-          SELECT t.state FROM projection_threads a
-          JOIN projection_turns t ON t.thread_id = a.thread_id AND t.turn_id = a.latest_turn_id
-          WHERE a.thread_id = ${agentThreadId}
+          SELECT state FROM projection_turns
+          WHERE thread_id = ${agentThreadId} AND turn_id = ${turnId}
         ) AS "latestTurnState",
         1 AS "requestStarted",
         0 AS "displaced",
-        (
-          SELECT s.status FROM projection_thread_sessions s WHERE s.thread_id = ${agentThreadId}
-        ) AS "sessionStatus",
-        (
-          SELECT s.last_error FROM projection_thread_sessions s WHERE s.thread_id = ${agentThreadId}
-        ) AS "lastError",
+        NULL AS "sessionStatus",
+        NULL AS "lastError",
         0 AS "startFailed",
         NULL AS "startFailureDetail",
         (SELECT text FROM reply) AS "text"
@@ -356,6 +358,11 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
                  JOIN projection_thread_messages lm ON lm.message_id = t.pending_message_id
                  WHERE own.own_row IS NULL AND t.thread_id = ${agentThreadId}
                    AND t.turn_id IS NOT NULL AND lm.rowid > own.message_row
+                   AND NOT EXISTS (
+                     SELECT 1 FROM projection_thread_activities failure
+                     WHERE failure.thread_id = t.thread_id AND failure.kind = 'provider.turn.start.failed'
+                       AND json_extract(failure.payload_json, '$.requestId') = ${requestId}
+                   )
                  ORDER BY lm.rowid ASC
                  LIMIT 1
                ) AS folded_turn
@@ -399,7 +406,9 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         ) AS "sessionStatus",
         (
           SELECT s.last_error FROM projection_thread_sessions s
+          JOIN projection_threads a ON a.thread_id = s.thread_id
           WHERE s.thread_id = ${agentThreadId}
+            AND (request.turn_row IS NULL OR a.latest_turn_id IN (SELECT turn_id FROM answers))
         ) AS "lastError",
         EXISTS (
           SELECT 1 FROM projection_thread_activities f
