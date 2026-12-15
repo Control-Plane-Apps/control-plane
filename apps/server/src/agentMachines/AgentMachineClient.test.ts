@@ -581,6 +581,7 @@ describe("fetchPeerThread", () => {
       const url = new URL(peer.requests[0]!.url);
       expect(url.pathname).toBe("/api/orchestration/threads/thread-9");
       expect(url.searchParams.get("turnLimit")).toBe("3");
+      expect(url.searchParams.get("agentTurns")).toBe("true");
       expect(peer.requests[0]!.headers["authorization"]).toBe("Bearer session-token");
     }).pipe(Effect.provide(peer.layer));
   });

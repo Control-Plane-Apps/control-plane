@@ -43,6 +43,7 @@ import {
 } from "../../../orchestration/agentPeers.ts";
 import {
   agentDeliveryStartId,
+  isAgentPushMessageId,
   agentPeerFyiId,
   agentPeerMessageId,
   agentSendId,
@@ -116,6 +117,7 @@ const make = Effect.gen(function* () {
     sender: OrchestrationThreadShell,
     target: ThreadId,
     title: string,
+    managedRequest = false,
   ) {
     const turnId = sender.session?.activeTurnId;
     if (!turnId) return {};
@@ -135,6 +137,16 @@ const make = Effect.gen(function* () {
       source.scheduleId
     )
       return {};
+    // A terminal result closes an assignment. Its manager can request a
+    // revision from that worker without counting the automatic result as a
+    // conversational reply. Peer messages never get this exception.
+    if (managedRequest && source.threadId === target && isAgentPushMessageId(messageId)) return {};
+    // A clarification about a fresh assignment starts a conversation.
+    // Subsequent explicit replies inherit the path, even between managers
+    // and workers, so changing tool call ids cannot keep a circle alive.
+    if (!source.replyPath && source.replyTo === target && source.threadId === target) {
+      return { replyPath: [sender.id] };
+    }
     const path =
       source.replyPath?.at(-1) === source.threadId ? source.replyPath : [source.threadId];
     const replyPath = [...path, sender.id];
@@ -280,7 +292,7 @@ const make = Effect.gen(function* () {
     const record = managed[0]!;
     const { queued } = yield* remote
       .send(record, {
-        ...(yield* replyRoute(sender, ThreadId.make(record.threadId), record.title)),
+        ...(yield* replyRoute(sender, ThreadId.make(record.threadId), record.title, true)),
         text: input.message,
         sender: { id: sender.id, title: sender.title },
         replyTo: sender.id,
@@ -727,24 +739,31 @@ const make = Effect.gen(function* () {
         });
       });
     const send = (machine: ReachMachine, threadId: string) =>
-      reach
-        .call(
-          machine,
-          "thread.send",
-          { threadId, message: input.message },
-          callerRef,
-          ReachSendResult,
-        )
-        .pipe(
-          Effect.mapError(failed),
-          Effect.map((sent) =>
-            Option.some<ThreadSendResultShape>({
-              threadId: ThreadId.make(sent.threadId),
-              threadTitle: `${sent.threadTitle} (on ${machine.label})`,
-              queued: sent.queued,
-            }),
-          ),
+      Effect.gen(function* () {
+        const path = yield* replyRoute(
+          sender,
+          ThreadId.make(threadId),
+          input.threadTitle ?? threadId,
         );
+        return yield* reach
+          .call(
+            machine,
+            "thread.send",
+            { threadId, message: input.message, ...path },
+            callerRef,
+            ReachSendResult,
+          )
+          .pipe(
+            Effect.mapError(failed),
+            Effect.map((sent) =>
+              Option.some<ThreadSendResultShape>({
+                threadId: ThreadId.make(sent.threadId),
+                threadTitle: `${sent.threadTitle} (on ${machine.label})`,
+                queued: sent.queued,
+              }),
+            ),
+          );
+      });
     if (home !== undefined && isAssistantChannel(home, sender)) {
       const known = input.threadId === undefined ? Option.none() : yield* reach.locateThread(ref);
       if (Option.isSome(known)) return yield* send(known.value, ref);
@@ -878,7 +897,12 @@ const make = Effect.gen(function* () {
           kind: "agent",
           threadId: sender.value.id,
           threadTitle: sender.value.title,
-          ...(route ? yield* replyRoute(sender.value, target.id, target.title) : {}),
+          ...(yield* replyRoute(
+            sender.value,
+            target.id,
+            target.title,
+            route?.replyTo === sender.value.id,
+          )),
           ...(route?.replyTo !== undefined ? { replyTo: route.replyTo } : {}),
         };
         if (route !== null && !route.idle) {

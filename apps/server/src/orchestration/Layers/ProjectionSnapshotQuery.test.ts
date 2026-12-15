@@ -2762,6 +2762,31 @@ projectionSnapshotLayer("ProjectionSnapshotQuery windowed thread detail", (it) =
     }),
   );
 
+  it.effect(
+    "returns linked agent turn evidence only for visible requests on an opted-in page",
+    () =>
+      Effect.gen(function* () {
+        yield* seedFanOutThread();
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE projection_thread_messages SET source_json='{"kind":"agent","threadId":"caller"}'
+        WHERE message_id IN ('user-msg-1','user-msg-4','user-msg-straggler')`;
+        yield* sql`UPDATE projection_turns SET state='interrupted' WHERE turn_id='turn-5'`;
+        const query = yield* ProjectionSnapshotQuery;
+        const ordinary = yield* query.getThreadDetailSnapshot(threadW, { turnLimit: 2 });
+        assert.isTrue(Option.isSome(ordinary));
+        if (Option.isSome(ordinary)) assert.isFalse("agentTurns" in (ordinary.value.page ?? {}));
+        const linked = yield* query.getThreadDetailSnapshot(threadW, {
+          turnLimit: 2,
+          agentTurns: true,
+        });
+        assert.isTrue(Option.isSome(linked));
+        if (Option.isSome(linked))
+          assert.deepEqual(projectThreadDetailSnapshot(linked.value).page?.agentTurns, [
+            { requestId: "user-msg-4", turnId: "turn-4", state: "completed" },
+          ]);
+      }),
+  );
+
   it.effect("windows to the last N user-anchored turns with subagent turns riding along", () =>
     Effect.gen(function* () {
       yield* seedFanOutThread();

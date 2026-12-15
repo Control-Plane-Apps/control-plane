@@ -1,5 +1,6 @@
 import {
   projectionEvent,
+  assistantAskIdOf,
   ApprovalRequestId,
   isImportedAgentSessionMessageId,
   UserInputAttachmentAnswerPayload,
@@ -30,6 +31,7 @@ import {
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { ProjectionPendingApprovalRepository } from "../../persistence/Services/ProjectionPendingApprovals.ts";
 import { ProjectionProjectRepository } from "../../persistence/Services/ProjectionProjects.ts";
+import { AGENT_SEND_MESSAGE_PREFIX } from "../agentProtocol.ts";
 import { withStatus } from "../statusDecider.ts";
 import { ProjectionStateRepository } from "../../persistence/Services/ProjectionState.ts";
 import { ProjectionThreadActivityRepository } from "../../persistence/Services/ProjectionThreadActivities.ts";
@@ -1498,6 +1500,19 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               event.payload.session.status === "stopped" ||
               event.payload.session.status === "interrupted"
             ) {
+              // Session setup may announce ready before the provider adopts
+              // the ask. Only a terminal event may discard that pending slot.
+              if (event.payload.session.status === "ready") {
+                const pending = yield* projectionTurnRepository.getPendingTurnStartByThreadId(
+                  event.payload,
+                );
+                if (
+                  Option.isSome(pending) &&
+                  pending.value.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) &&
+                  assistantAskIdOf(pending.value.messageId) !== null
+                )
+                  return;
+              }
               yield* projectionTurnRepository.deletePendingTurnStartByThreadId({
                 threadId: event.payload.threadId,
               });

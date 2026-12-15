@@ -21,6 +21,7 @@ import {
   EventId,
   MessageId,
   canManageAgent,
+  assistantAskIdOf,
   isReachRequestId,
   isScheduleMessageId,
   REACH_RESULT_ACTIVITY_KIND,
@@ -30,7 +31,7 @@ import {
   type OrchestrationThreadActivityTone,
   type ProjectAssistant,
   type ProjectId,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
@@ -61,6 +62,8 @@ import { forkParked } from "../serverActivation.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import {
   AGENT_SEND_MESSAGE_PREFIX,
+  AGENT_DELIVERY_START_PREFIX,
+  AGENT_PUSH_MESSAGE_PREFIX,
   agentDeliveryRetryId,
   agentDeliveryStartId,
   agentPushFailedId,
@@ -77,6 +80,69 @@ import {
 import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { agentStatusReminder } from "./statusFreshness.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
+
+/**
+ * Cold process startup only, before any new starts can be dispatched. A
+ * provider command accepted by the old process is not replayed. Fail that
+ * request once instead of resending it or stealing a delayed live start.
+ */
+export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* (
+  protectedThreads: ReadonlySet<ThreadId>,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const engine = yield* OrchestrationEngineService;
+  const asks = yield* sql<{ threadId: string; requestId: string }>`
+    SELECT m.thread_id AS threadId, m.message_id AS requestId
+    FROM projection_thread_messages m
+    JOIN orchestration_command_receipts c
+      ON c.command_id = ${AGENT_DELIVERY_START_PREFIX} || m.message_id AND c.status = 'accepted'
+    JOIN projection_threads t ON t.thread_id = m.thread_id
+    LEFT JOIN projection_thread_sessions s ON s.thread_id = m.thread_id
+    WHERE m.message_id GLOB ${AGENT_SEND_MESSAGE_PREFIX + "*:ask:*"}
+      AND m.role = 'user' AND json_extract(m.source_json, '$.replyTo') IS NOT NULL
+      AND t.deleted_at IS NULL AND t.archived_at IS NULL
+      AND (s.status IS NULL OR s.status = 'ready') AND s.active_turn_id IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_command_receipts done
+        WHERE done.command_id = ${AGENT_PUSH_MESSAGE_PREFIX} || m.thread_id || ':' || m.message_id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM projection_turns adopted
+        JOIN projection_thread_messages u ON u.message_id = adopted.pending_message_id
+        WHERE adopted.thread_id = m.thread_id AND adopted.turn_id IS NOT NULL AND u.rowid >= m.rowid
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM projection_thread_activities a WHERE a.thread_id = m.thread_id AND (
+          (a.kind = 'provider.turn.start.failed' AND json_extract(a.payload_json, '$.requestId') = m.message_id)
+          OR (a.kind = 'agent-send.dropped' AND json_extract(a.payload_json, '$.messageId') = m.message_id)
+        )
+      )
+  `;
+  for (const ask of asks) {
+    const threadId = ThreadId.make(ask.threadId);
+    if (protectedThreads.has(threadId) || assistantAskIdOf(ask.requestId) === null) continue;
+    const id = `cp-ask-orphan:${ask.requestId}`;
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    yield* engine.dispatch({
+      type: "thread.activity.append",
+      threadId,
+      commandId: CommandId.make(id),
+      createdAt,
+      activity: {
+        id: EventId.make(id),
+        turnId: null,
+        createdAt,
+        tone: "error",
+        kind: "provider.turn.start.failed",
+        summary: "Assistant request interrupted by restart",
+        payload: {
+          requestId: ask.requestId,
+          detail: "The server restarted before the request started. Ask again.",
+        },
+      },
+    });
+  }
+});
 
 export class AgentCompletionReactor extends Context.Service<
   AgentCompletionReactor,

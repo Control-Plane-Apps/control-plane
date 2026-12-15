@@ -35,6 +35,7 @@ import * as Scope from "effect/Scope";
 import * as ServerConfig from "./config.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
+import { recoverUnadoptedAsks } from "./orchestration/AgentCompletionReactor.ts";
 import * as OrchestrationEngine from "./orchestration/Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "./orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as OrchestrationReactor from "./orchestration/Services/OrchestrationReactor.ts";
@@ -967,6 +968,24 @@ export const make = (options?: StartupOptions) =>
               cause: error.cause,
             }),
           ),
+        ),
+      );
+
+      // Only the cold-start boundary proves a pending command belongs to
+      // an exited process. Rebuilding a reactor alone must never fail it.
+      yield* runStartupPhase(
+        "assistant-asks.reconcile",
+        Effect.gen(function* () {
+          const provider = yield* ProviderService.ProviderService;
+          const protectedThreads = new Set((yield* provider.listSessions()).map((s) => s.threadId));
+          for (const binding of yield* providerSessionDirectory.listBindings()) {
+            if (readServerUpdateContinuationTurnId(binding.runtimePayload) !== null) {
+              protectedThreads.add(binding.threadId);
+            }
+          }
+          yield* recoverUnadoptedAsks(protectedThreads);
+        }).pipe(
+          Effect.ignore({ log: true, message: "Could not reconcile pending Assistant asks" }),
         ),
       );
 
