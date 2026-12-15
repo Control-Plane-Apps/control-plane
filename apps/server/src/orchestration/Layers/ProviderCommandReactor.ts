@@ -4,8 +4,11 @@ import {
   EnvironmentId,
   isAssistantChannel,
   agentManagerRole,
+  isStatusMessageId,
+  isAgentPushMessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
 } from "@t3tools/contracts";
+import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
 import { buildRotationContext, readyWorkContext } from "../rotationContext.ts";
 import { rotationIdle, rotationPolicy, sessionKey, sessionRotation } from "../sessionRotation.ts";
 import { ServerConfig } from "../../config.ts";
@@ -249,6 +252,7 @@ const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const sql = yield* SqlClient.SqlClient;
   const rotation = sessionRotation(sql);
+  const placements = Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore));
   const orchestrationEngine = yield* OrchestrationEngineService;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const providerAuthService = yield* ProviderAuthService;
@@ -672,10 +676,41 @@ const make = Effect.gen(function* () {
     });
   });
 
-  const recoveryBrief = Effect.fnUntraced(function* (threadId: ThreadId) {
+  const linkedWorkersFor = Effect.fnUntraced(function* (threadId: ThreadId, projectId: ProjectId) {
+    if (!placements)
+      return yield* new RemoteAgentStoreError({ detail: "Linked agent registry unavailable." });
+    const records = yield* placements.listForStatus;
+    const current = yield* resolveThreadShell(threadId);
+    const project = yield* resolveProject(projectId);
+    if (
+      !current ||
+      current.archivedAt ||
+      current.settledAt ||
+      !project ||
+      project.assistant?.retiredAt ||
+      agentManagerRole(project, current) === null
+    )
+      return yield* new RemoteAgentStoreError({
+        detail: "Manager unavailable for reconstruction.",
+      });
+    return records
+      .filter((w) => w.homeProjectId === projectId)
+      .map(({ homeProjectId, threadId, creatorThreadId, state, unreachableSince, lastPhase }) => ({
+        homeProjectId,
+        threadId,
+        creatorThreadId,
+        state,
+        lastPhase,
+        ...(unreachableSince ? { unreachableSince } : {}),
+      }));
+  });
+
+  const recoveryBrief = Effect.fnUntraced(function* (threadId: ThreadId, projectId: ProjectId) {
+    const linkedWorkers = yield* linkedWorkersFor(threadId, projectId);
     const settings = yield* serverSettingsService.getSettings;
     return yield* buildRotationContext({
       threadId,
+      linkedWorkers,
       assistantTasksEnabled: settings.assistant.tasks !== "off",
     }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
   });
@@ -1116,7 +1151,7 @@ const make = Effect.gen(function* () {
           }))
         )
           return false;
-        const brief = yield* recoveryBrief(threadId);
+        const brief = yield* recoveryBrief(threadId, thread.projectId);
         if (brief.length + 2 + rotationInput.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS)
           return false;
         return yield* rotation.prepare(
@@ -1147,7 +1182,7 @@ const make = Effect.gen(function* () {
             : !activeSession)
         ) {
           yield* Effect.gen(function* () {
-            if (live) yield* providerService.stopSession({ threadId });
+            if (live) yield* providerService.stopSession({ threadId }, "rotation");
             const fresh = yield* spawnProviderSession({ fresh: true });
             const key = sessionKey(fresh.provider, desiredInstanceId, fresh.resumeCursor);
             const persisted = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
@@ -1183,7 +1218,7 @@ const make = Effect.gen(function* () {
                 ) {
                   return yield* rotation.cancel(threadId, sourceKey);
                 }
-                if (remaining) yield* providerService.stopSession({ threadId });
+                if (remaining) yield* providerService.stopSession({ threadId }, "rotation");
                 yield* sessionDirectory.upsert({
                   ...binding,
                   resumeCursor: cursor,
@@ -1438,13 +1473,27 @@ const make = Effect.gen(function* () {
     const ordinary = !normalizedInput?.startsWith("/") && !handoffDelivered && !input.moved;
     const brief = ordinary && !sendingRotation.has(input.threadId) ? pending : undefined;
     const ready =
-      ordinary && manager && !brief
-        ? yield* readyWorkContext({ threadId: input.threadId, messageId: input.messageId }).pipe(
+      ordinary &&
+      manager &&
+      !brief &&
+      (isAgentPushMessageId(input.messageId) || isStatusMessageId(input.messageId))
+        ? yield* linkedWorkersFor(input.threadId, thread.projectId).pipe(
+            Effect.flatMap((linkedWorkers) =>
+              readyWorkContext({
+                threadId: input.threadId,
+                messageId: input.messageId,
+                linkedWorkers,
+              }),
+            ),
             Effect.provideService(SqlClient.SqlClient, sql),
             Effect.catch(() =>
               Effect.logWarning("Ready work context unavailable", {
                 threadId: input.threadId,
-              }).pipe(Effect.as("")),
+              }).pipe(
+                Effect.as(
+                  "Hold follow-through. Work state could not be verified. Check current Status and owner before acting. Do not replay actions.",
+                ),
+              ),
             ),
           )
         : "";
@@ -1456,12 +1505,15 @@ const make = Effect.gen(function* () {
     const extra = brief
       ? "rotated" in ensured
         ? brief.text
-        : yield* recoveryBrief(input.threadId)
+        : yield* recoveryBrief(input.threadId, thread.projectId)
       : ready;
-    const providerInput =
-      extra && (brief || extra.length + 2 + base.length <= PROVIDER_SEND_TURN_MAX_INPUT_CHARS)
-        ? [extra, base].filter(Boolean).join("\n\n")
+    // Drop the optional digest first. Never silently omit a hold instruction
+    // when an event is near the provider input limit.
+    const body =
+      extra && extra.length + 2 + base.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS
+        ? normalizedInput
         : base;
+    const providerInput = [extra, body].filter(Boolean).join("\n\n");
     return {
       acknowledgeRotation: brief?.acknowledge,
       request: {

@@ -999,6 +999,7 @@ const make = Effect.gen(function* () {
     event: ProviderRuntimeEvent,
   ) {
     if (event.type === "session.exited") {
+      if (event.payload?.exitKind === "graceful" && event.payload.forRotation) return;
       startedTurns.delete(event.threadId);
       pending.delete(event.threadId);
       return;

@@ -2775,6 +2775,23 @@ routing.layer("ProviderServiceLive routing", (it) => {
     }),
   );
 
+  it.effect("routes a rotation stop only to the outgoing adapter", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService.ProviderService;
+      const threadId = asThreadId("thread-rotation-stop");
+      yield* provider.startSession(threadId, {
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: codexInstanceId,
+        threadId,
+        cwd: fixtureCwd("project-rotation-stop"),
+        runtimeMode: "approval-required",
+      });
+      routing.codex.stopSession.mockClear();
+      yield* provider.stopSession({ threadId }, "rotation");
+      assert.deepEqual(routing.codex.stopSession.mock.calls, [[threadId, "rotation"]]);
+    }),
+  );
+
   it.effect("stops stale sessions in other providers after a successful replacement start", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService.ProviderService;

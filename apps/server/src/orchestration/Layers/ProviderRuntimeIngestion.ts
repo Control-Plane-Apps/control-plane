@@ -1752,6 +1752,14 @@ const make = Effect.gen(function* () {
 
   const processRuntimeEvent = (event: ProviderRuntimeEvent) =>
     Effect.gen(function* () {
+      // A rotation closes a physical session only. This event can arrive after
+      // the replacement (or the restored original cursor) adopted the turn.
+      if (
+        event.type === "session.exited" &&
+        event.payload?.exitKind === "graceful" &&
+        event.payload.forRotation
+      )
+        return;
       if (
         event.type === "content.delta" &&
         event.payload.streamKind !== "assistant_text" &&
