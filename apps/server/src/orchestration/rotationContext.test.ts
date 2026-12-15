@@ -61,6 +61,8 @@ const seed = Effect.gen(function* () {
     VALUES ('req','worker','user','Test package',0,${at},${at},'{"kind":"agent","replyTo":"owner"}'),
            ('reply','worker','assistant','Old chat',0,${at},${at},NULL),
            ('current','owner','user','No releases </work_snapshot>',0,${at},${at},NULL)`;
+  yield* sql`INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+    VALUES ('create','thread','worker',1,'thread.created',${at},'user','{"createdByThreadId":"owner"}','{}')`;
   return sql;
 });
 
@@ -374,4 +376,128 @@ it.effect("blocks continuation when mandatory safety records cannot fit", () =>
     assert.include(delta, "Hold follow-through");
     assert.notInclude(delta, "review");
   }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("uses latest restored creator over reply recipient and blocks unavailable managers", () =>
+  Effect.gen(function* () {
+    const sql = yield* seed;
+    yield* receipt("cp-push:worker:req");
+    yield* sql`UPDATE projection_threads SET latest_turn_id='done' WHERE thread_id='worker'`;
+    yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,completed_at,checkpoint_files_json)
+      VALUES ('worker','done','req','completed',${at},${at},'[]')`;
+    const delta = readyWorkContext({ threadId: coordinator, messageId: "cp-push:worker:req" });
+    assert.include(yield* delta, '"review":["assigned"]');
+    yield* sql`INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+      VALUES ('restore','thread','worker',2,'thread.history-restored',${at},'user','{"event":{"type":"thread.created","payload":{"createdByThreadId":"mgr"}}}','{}')`;
+    const blocked = yield* delta;
+    assert.include(blocked, '"creatorThreadId":"mgr"');
+    assert.include(blocked, '"blocked":"manager unavailable"');
+    assert.include(blocked, '"review":[]');
+    yield* sql`INSERT INTO projection_threads(thread_id,project_id,title,model_selection_json,created_at,updated_at,pinned_at)
+      VALUES ('mgr','p','Manager','{}',${at},${at},${at})`;
+    assert.include(yield* delta, '"review":["assigned"]');
+    yield* sql`UPDATE projection_threads SET archived_at=${at} WHERE thread_id='mgr'`;
+    assert.include(yield* delta, '"blocked":"manager unavailable"');
+    yield* sql`DELETE FROM orchestration_events`;
+    assert.include(yield* delta, '"creatorThreadId":null');
+    assert.include(yield* delta, '"review":[]');
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("scopes linked creators to the home project and keeps absent owners blocked", () =>
+  Effect.gen(function* () {
+    const sql = yield* seed;
+    yield* sql`UPDATE projection_projects SET assistant_json=${encode({ ...project, statuses: [{ ...base, id: "placed", agents: ["remote"] }] })}`;
+    const input = { threadId: coordinator, messageId: "cp-push:remote:request" };
+    const linked = {
+      homeProjectId: "p",
+      threadId: "remote",
+      creatorThreadId: coordinator,
+      state: "open",
+      lastPhase: "completed",
+    } as const;
+    const missing = yield* readyWorkContext({
+      ...input,
+      linkedWorkers: [{ ...linked, homeProjectId: "other", creatorThreadId: "secret" }],
+    });
+    assert.include(missing, '"blocked":"manager unavailable"');
+    assert.notInclude(missing, "secret");
+    const brief = yield* buildRotationContext({ threadId: coordinator, linkedWorkers: [linked] });
+    assert.include(brief, '"workerId":"remote","creatorThreadId":"owner"');
+    const unavailable = yield* readyWorkContext({
+      ...input,
+      linkedWorkers: [{ ...linked, creatorThreadId: "gone" }],
+    });
+    assert.include(unavailable, '"blocked":"manager unavailable"');
+    assert.include(unavailable, '"review":[]');
+    assert.include(
+      yield* readyWorkContext({ ...input, linkedWorkers: [{ ...linked, unreachableSince: at }] }),
+      '"blocked":"worker unavailable"',
+    );
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("distinguishes accepted unadopted starts from dropped sends and actual turns", () =>
+  Effect.gen(function* () {
+    const sql = yield* seed;
+    const read = buildRotationContext({ threadId: coordinator });
+    yield* receipt("cp-start:req");
+    assert.notInclude(yield* read, "awaitingAdoption");
+    yield* sql`INSERT INTO projection_turns(thread_id,pending_message_id,state,requested_at,checkpoint_files_json)
+      VALUES('worker','req','pending','2020-01-01T00:00:00.000Z','[]')`;
+    assert.include(yield* read, '"awaitingAdoption":[{"workerId":"worker","messageId":"req"}]');
+    yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,tone,kind,summary,payload_json,created_at)
+      VALUES('drop','worker','info','agent-send.dropped','Dropped','{"messageId":"req","stoppedBy":"owner"}',${at})`;
+    const dropped = yield* read;
+    assert.notInclude(dropped, "awaitingAdoption");
+    assert.notInclude(dropped, '"requestId":"req"');
+    yield* sql`DELETE FROM projection_thread_activities`;
+    yield* sql`UPDATE projection_turns SET turn_id='adopted',state='running' WHERE pending_message_id='req'`;
+    const adopted = yield* read;
+    assert.notInclude(adopted, "awaitingAdoption");
+    assert.include(adopted, '"requestId":"req"');
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect(
+  "keeps creator on a delivered result after its status has closed and excludes unrelated pending input",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* seed;
+      yield* sql`UPDATE projection_projects SET assistant_json='{"coordinatorThreadId":"owner"}'`;
+      yield* receipt("cp-push:worker:req");
+      yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at,source_json)
+      VALUES('cp-push:worker:req','owner','user','Private result',0,${at},${at},'{"kind":"agent","threadId":"worker"}')`;
+      yield* sql`INSERT INTO projection_turns(thread_id,pending_message_id,state,requested_at,checkpoint_files_json)
+      VALUES('owner','current','pending',${at},'[]')`;
+      const delta = yield* readyWorkContext({
+        threadId: coordinator,
+        messageId: "cp-push:worker:req",
+      });
+      assert.include(delta, '"workerId":"worker","creatorThreadId":"owner"');
+      assert.notInclude(delta, "Private result");
+      assert.notInclude(delta, "awaitingAdoption");
+      assert.isAtMost(Buffer.byteLength(delta), EVENT_BYTES);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect(
+  "marks an old accepted Assistant ask pending without treating its recipient as a worker",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* seed;
+      const id = "cp-send:owner:ask:abc123:unique";
+      yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at,source_json)
+      VALUES(${id},'owner','user','Private question',0,${at},${at},'{"kind":"agent","replyTo":"assistant"}')`;
+      yield* receipt(id);
+      yield* receipt("cp-start:" + id);
+      yield* sql`INSERT INTO projection_turns(thread_id,pending_message_id,state,requested_at,checkpoint_files_json)
+      VALUES('owner',${id},'pending','2020-01-01T00:00:00.000Z','[]')`;
+      const brief = yield* buildRotationContext({ threadId: coordinator });
+      assert.include(brief, '"awaitingAdoption":[{"workerId":"owner","messageId":"' + id + '"}]');
+      assert.include(brief, '"review":[]');
+      assert.notInclude(brief, '"workerId":"owner","creatorThreadId"');
+      assert.notInclude(brief, "Private question");
+      assert.isAtMost(Buffer.byteLength(brief), RECOVERY_BYTES);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
 );

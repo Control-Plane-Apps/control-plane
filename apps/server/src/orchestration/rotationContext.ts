@@ -2,6 +2,7 @@
 import {
   ProjectAssistant,
   type ProjectId,
+  type RemoteAgentRecord,
   Task,
   STATUS_MESSAGE_PREFIX,
   type ThreadId,
@@ -64,10 +65,16 @@ function elapsed(start?: string | null, end?: string | null) {
   return Number.isFinite(ms) && ms >= 0 ? ms : undefined;
 }
 
+type LinkedWorkers = readonly Pick<
+  RemoteAgentRecord,
+  "homeProjectId" | "threadId" | "creatorThreadId" | "state" | "unreachableSince" | "lastPhase"
+>[];
+
 const snapshot = Effect.fnUntraced(function* (
   threadId: ThreadId,
   messageId?: string,
   assistantTasksEnabled = false,
+  linkedWorkers: LinkedWorkers = [],
 ) {
   const sql = yield* SqlClient.SqlClient;
   const [thread] = yield* sql<{
@@ -116,6 +123,32 @@ const snapshot = Effect.fnUntraced(function* (
     WHERE thread_id = ${threadId} AND turn_id IS NOT NULL AND completed_at IS NOT NULL
     ORDER BY row_id DESC LIMIT 1
   `;
+  // An accepted start can be a drop receipt. Only the pending projection
+  // identifies work awaiting adoption, and it never expires by age here.
+  const dropped = sql`EXISTS (
+    SELECT 1 FROM projection_thread_activities d WHERE d.thread_id = m.thread_id
+      AND d.kind = 'agent-send.dropped' AND json_extract(d.payload_json,'$.messageId') = m.message_id
+  )`;
+  const pending = yield* sql<{ workerId: string; messageId: string }>`
+    SELECT p.thread_id AS workerId, p.pending_message_id AS messageId
+    FROM projection_threads t JOIN projection_turns p ON p.thread_id = t.thread_id
+    JOIN projection_thread_messages m ON m.message_id = p.pending_message_id AND m.thread_id = p.thread_id
+    WHERE t.project_id = ${thread.projectId} AND t.archived_at IS NULL AND t.deleted_at IS NULL
+      AND json_extract(m.source_json,'$.replyTo') IS NOT NULL
+      AND (p.thread_id = ${threadId} OR json_extract(m.source_json,'$.replyTo') = ${threadId})
+      AND p.turn_id IS NULL AND p.state = 'pending' AND p.checkpoint_turn_count IS NULL
+      AND NOT ${dropped}
+      AND NOT EXISTS (SELECT 1 FROM projection_turns adopted WHERE adopted.thread_id = p.thread_id
+        AND adopted.pending_message_id = p.pending_message_id AND adopted.turn_id IS NOT NULL)
+    ORDER BY p.row_id
+  `;
+  const awaiting = pending.filter(
+    (p) =>
+      !event ||
+      p.workerId === threadId ||
+      messageId.startsWith(agentPushId(p.workerId, "")) ||
+      statuses.some((s) => s.agents?.some((id) => id === p.workerId)),
+  );
   // A queued request does not lift a Stop. Only a later request from the same
   // manager adopted by its own turn supersedes the old hold.
   const requests = yield* sql<{
@@ -135,6 +168,7 @@ const snapshot = Effect.fnUntraced(function* (
       AND (m.thread_id = ${threadId} OR json_extract(m.source_json, '$.replyTo') = ${threadId})
       AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts c
         WHERE c.command_id = ${AGENT_PUSH_MESSAGE_PREFIX} || m.thread_id || ':' || m.message_id)
+      AND NOT ${dropped}
       AND (NOT stopped OR NOT EXISTS (
         SELECT 1 FROM projection_turns adopted
         JOIN projection_thread_messages newer ON newer.message_id = adopted.pending_message_id
@@ -158,6 +192,8 @@ const snapshot = Effect.fnUntraced(function* (
     interrupted: last?.state === "interrupted",
     stopped: stopped.slice(0, 3),
     verifyOtherStops: overflow(stopped, 3, (id) => id),
+    awaitingAdoption: awaiting.length ? awaiting.slice(0, 3) : undefined,
+    morePending: overflow(awaiting, 3, (p) => p.messageId),
   };
   if (holds.approvals.length > 3) {
     return yield* Effect.fail(
@@ -166,7 +202,76 @@ const snapshot = Effect.fnUntraced(function* (
   }
   // A completion is a reason to verify the next step, never proof of success.
   // Unknown, remote and newly reassigned owners stay out of the candidate set.
-  const linked = [...new Set(statuses.flatMap((row) => row.agents ?? []))];
+  const placements = linkedWorkers.filter(
+    (w) => w.homeProjectId === thread.projectId && (coordinator || w.creatorThreadId === threadId),
+  );
+  const [sender] =
+    event && isAgentPushMessageId(messageId)
+      ? yield* sql<{ workerId: string | null }>`
+      SELECT json_extract(source_json, '$.threadId') AS workerId
+      FROM projection_thread_messages WHERE message_id=${messageId} AND thread_id=${threadId}
+    `
+      : [];
+  const linked = [
+    ...new Set([
+      ...(sender?.workerId ? [sender.workerId] : []),
+      ...statuses.flatMap((row) => row.agents ?? []),
+      ...relevant.map((r) => r.owner),
+      ...awaiting.map((p) => p.workerId),
+      ...placements
+        .filter((w) =>
+          event
+            ? messageId.startsWith(agentPushId(w.threadId, ""))
+            : w.state === "open" || w.state === "pending",
+        )
+        .map((w) => w.threadId),
+      ...(!coordinator && !event ? [threadId] : []),
+    ]),
+  ].filter((id) => id !== assistant?.coordinatorThreadId);
+  // Resolve the latest creation, including a restored stream, as in AgentLineage.
+  // The reply address may be a different thread and never conveys ownership.
+  const local = linked.length
+    ? yield* sql<{ id: string; creator: string | null }>`
+    SELECT t.thread_id AS id, (
+      SELECT CASE WHEN event_type='thread.history-restored'
+        THEN json_extract(payload_json,'$.event.payload.createdByThreadId')
+        ELSE json_extract(payload_json,'$.createdByThreadId') END
+      FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=t.thread_id
+        AND (event_type='thread.created' OR (event_type='thread.history-restored'
+          AND json_extract(payload_json,'$.event.type')='thread.created'))
+      ORDER BY sequence DESC LIMIT 1
+    ) AS creator FROM projection_threads t
+    WHERE t.project_id=${thread.projectId} AND t.thread_id IN (SELECT value FROM json_each(${yield* encode(linked)}))
+      AND t.deleted_at IS NULL AND t.archived_at IS NULL
+  `
+    : [];
+  const managers = linked.length
+    ? yield* sql<{ id: string }>`
+    SELECT thread_id AS id FROM projection_threads
+    WHERE project_id=${thread.projectId} AND deleted_at IS NULL AND archived_at IS NULL
+      AND (thread_id=${assistant?.coordinatorThreadId ?? null} OR pinned_at IS NOT NULL)
+  `
+    : [];
+  const available = new Set(managers.map((m) => m.id));
+  const creators = new Map(local.map((w) => [w.id, w.creator]));
+  const remote = new Map(placements.map((w) => [w.threadId, w]));
+  const ownership = linked.map((workerId) => {
+    const placement = remote.get(workerId);
+    const creatorThreadId = placement?.creatorThreadId ?? creators.get(workerId) ?? null;
+    const reason =
+      !creatorThreadId || !available.has(creatorThreadId) || creatorThreadId === workerId
+        ? "manager unavailable"
+        : placement &&
+            (creators.has(workerId) ||
+              placement.state === "lost" ||
+              placement.unreachableSince ||
+              placement.lastPhase === "stale")
+          ? "worker unavailable"
+          : undefined;
+    return { workerId, creatorThreadId, blocked: reason };
+  });
+  ownership.sort((a, b) => Number(Boolean(b.blocked)) - Number(Boolean(a.blocked)));
+  const unavailableOwners = new Set(ownership.filter((w) => w.blocked).map((w) => w.workerId));
   const completed =
     linked.length === 0
       ? []
@@ -185,6 +290,8 @@ const snapshot = Effect.fnUntraced(function* (
   const blocked =
     holds.approvals.length ||
     holds.pendingInput ||
+    awaiting.some((p) => p.workerId === threadId) ||
+    unavailableOwners.has(threadId) ||
     holds.verifyOtherStops ||
     holds.settled ||
     holds.interrupted ||
@@ -205,7 +312,11 @@ const snapshot = Effect.fnUntraced(function* (
             return false;
           if (!row.agents?.length) return kind === "queued";
           return row.agents.every(
-            (id) => finished.has(id) && !requests.some((r) => r.owner === id),
+            (id) =>
+              !unavailableOwners.has(id) &&
+              !remote.has(id) &&
+              finished.has(id) &&
+              !requests.some((r) => r.owner === id),
           );
         })
         .map((row) => row.id);
@@ -264,6 +375,11 @@ const snapshot = Effect.fnUntraced(function* (
       ? { holdUntilVerified: { count: heldStatuses.length, first: heldStatuses[0]?.id } }
       : {}),
     review: hiddenHolds(limit, referencesOnly) ? [] : review.slice(0, limit),
+    owners: ownership.slice(0, limit),
+    blockedOwners:
+      unavailableOwners.size > limit
+        ? { count: unavailableOwners.size - limit, from: ownership[limit]?.workerId }
+        : undefined,
     statuses: statuses.slice(0, limit).map((s) => ({
       id: s.id,
       kind: statusKindOf(s),
@@ -284,6 +400,7 @@ const snapshot = Effect.fnUntraced(function* (
   });
   const omitted = (limit: number, refs: boolean) => ({
     statuses: overflow(statuses, limit, (s) => s.id),
+    owners: overflow(ownership, limit, (w) => w.workerId),
     review: overflow(review, hiddenHolds(limit, refs) ? 0 : limit, (id) => id),
     requests: overflow(outstanding, limit, (r) => r.requestId),
   });
@@ -355,11 +472,16 @@ const snapshot = Effect.fnUntraced(function* (
   };
 });
 
-function readContext(threadId: ThreadId, messageId?: string, assistantTasksEnabled = false) {
+function readContext(
+  threadId: ThreadId,
+  messageId?: string,
+  assistantTasksEnabled = false,
+  linkedWorkers?: LinkedWorkers,
+) {
   return Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const { render, metrics } = yield* sql.withTransaction(
-      snapshot(threadId, messageId, assistantTasksEnabled),
+      snapshot(threadId, messageId, assistantTasksEnabled, linkedWorkers),
     );
     const event = messageId !== undefined;
     const cap = event ? EVENT_BYTES : RECOVERY_BYTES;
@@ -401,13 +523,18 @@ function readContext(threadId: ThreadId, messageId?: string, assistantTasksEnabl
 export function buildRotationContext(input: {
   threadId: ThreadId;
   assistantTasksEnabled?: boolean;
+  linkedWorkers?: LinkedWorkers | undefined;
 }) {
-  return readContext(input.threadId, undefined, input.assistantTasksEnabled);
+  return readContext(input.threadId, undefined, input.assistantTasksEnabled, input.linkedWorkers);
 }
 
-export function readyWorkContext(input: { threadId: ThreadId; messageId: string }) {
+export function readyWorkContext(input: {
+  threadId: ThreadId;
+  messageId: string;
+  linkedWorkers?: LinkedWorkers | undefined;
+}) {
   return isAgentPushMessageId(input.messageId) || isStatusMessageId(input.messageId)
-    ? readContext(input.threadId, input.messageId).pipe(
+    ? readContext(input.threadId, input.messageId, false, input.linkedWorkers).pipe(
         Effect.catch(() => Effect.succeed(unavailable)),
       )
     : Effect.succeed("");
