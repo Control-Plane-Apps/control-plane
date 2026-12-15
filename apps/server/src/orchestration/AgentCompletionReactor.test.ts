@@ -1862,6 +1862,10 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
       yield* f.createThread(agent, "Worker", { createdBy: COORDINATOR });
       const first = M("agent-message:stopped-worker:r1");
       yield* f.request(agent, first, COORDINATOR);
+      const sql = yield* SqlClient.SqlClient;
+      // Preserve the pending row left on disk by versions before live Stop cleanup.
+      yield* sql`CREATE TEMP TABLE legacy_pending AS
+        SELECT * FROM projection_turns WHERE thread_id = ${agent} AND pending_message_id = ${first}`;
       yield* f.dispatch({
         type: "thread.turn.interrupt",
         commandId: CommandId.make(agentStopId(COORDINATOR, agent, first)),
@@ -1870,11 +1874,12 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
       });
       const next = M(agentSendId(agent, "held"));
       yield* f.holdSend(agent, next, COORDINATOR, "Waiting.");
-      const sql = yield* SqlClient.SqlClient;
       const pending = sql<{ id: string }>`
         SELECT pending_message_id AS id FROM projection_turns
         WHERE thread_id = ${agent} AND state = 'pending' AND turn_id IS NULL
       `;
+      assert.isEmpty(yield* pending);
+      yield* sql`INSERT INTO projection_turns SELECT * FROM legacy_pending`;
       yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set([agent]));
       assert.deepStrictEqual(yield* pending, [{ id: first }]);
       yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
