@@ -82,6 +82,9 @@ to do.
   Project.
 - Results reach the coordinator or standing agent that requested the work. If it is busy,
   the results wait and start in order as it finishes each turn.
+- If an automatic exchange circles back and repeats the same send, the sender sees
+  **Circular agent reply stopped**. Other results keep arriving. To continue that
+  exchange, start a new request in the sender's thread.
 - A message the coordinator sends to a busy agent waits until that agent's turn ends.
 - To stop an agent, choose **Stop agent** from its menu or ask the coordinator. If you stop an
   agent that was working for the coordinator, the coordinator hears that it stopped before

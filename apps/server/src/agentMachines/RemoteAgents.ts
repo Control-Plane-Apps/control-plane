@@ -178,6 +178,7 @@ export interface RemoteAgentsShape {
       /** From an agent that does not manage this one (`cp_agent_message`); its result still goes back to it. */
       readonly peer?: boolean;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
+      readonly replyPath?: ReadonlyArray<ThreadId> | undefined;
       readonly receiptId?: string;
     },
   ) => Effect.Effect<
@@ -232,6 +233,7 @@ const make = Effect.gen(function* () {
       readonly origin: "create" | "follow-up" | "peer" | "queue";
       readonly answering?: string;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
+      readonly replyPath?: ReadonlyArray<ThreadId> | undefined;
       readonly messageId: string;
       readonly text: string;
       readonly replyTo: string;
@@ -321,6 +323,7 @@ const make = Effect.gen(function* () {
             attachments: [],
             source: {
               kind: "agent",
+              ...(input.replyPath ? { replyPath: input.replyPath } : {}),
               ...(current.handoffHomeMachine
                 ? {
                     placementHome: {
@@ -401,6 +404,7 @@ const make = Effect.gen(function* () {
       const request: RemoteAgentRequest = {
         messageId: input.messageId,
         replyTo: input.replyTo,
+        ...(input.replyPath ? { replyPath: input.replyPath } : {}),
         ...(input.noResult ? { noResult: true as const } : {}),
         sentAt: input.createdAt,
         baselineTurnId,
@@ -863,6 +867,7 @@ const make = Effect.gen(function* () {
                   ...(input.peerMessageLimits ? { peerMessageLimits: limits } : {}),
                   text: input.text,
                   replyTo: input.replyTo ?? input.sender.id,
+                  ...(input.replyPath ? { replyPath: input.replyPath } : {}),
                   sender: input.sender,
                   queuedAt: createdAt,
                   ...(input.replyTo === null ? { noResult: true as const } : {}),
@@ -900,6 +905,7 @@ const make = Effect.gen(function* () {
                 messageId,
                 text: input.text,
                 replyTo: input.replyTo ?? input.sender.id,
+                ...(input.replyPath ? { replyPath: input.replyPath } : {}),
                 queuedAt: createdAt,
                 sender: input.sender,
                 ...(input.peer && input.replyTo === null ? { noResult: true as const } : {}),
@@ -912,6 +918,7 @@ const make = Effect.gen(function* () {
       yield* startRequest(latest, {
         origin: input.peer ? "peer" : "follow-up",
         peerMessageLimits: input.peerMessageLimits,
+        replyPath: input.replyPath,
         ...(answering ? { answering } : {}),
         messageId,
         text: input.text,
@@ -933,6 +940,7 @@ const make = Effect.gen(function* () {
       yield* startRequest(record, {
         origin: "queue",
         peerMessageLimits: next.peerMessageLimits,
+        replyPath: next.replyPath,
         messageId: next.messageId,
         text: next.text,
         replyTo: next.replyTo,

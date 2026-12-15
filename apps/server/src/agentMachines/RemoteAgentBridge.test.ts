@@ -217,6 +217,28 @@ describe("RemoteAgentBridge delivery", () => {
       }),
   );
 
+  it.effect("returns the causal reply path on the linked result without creating a request", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const replyPath = [ThreadId.make("prior"), COORDINATOR];
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          yield* seed(
+            h,
+            { inFlight: request({ replyPath }) },
+            { latestTurn: completedTurn() },
+            finishedMessages,
+          );
+          yield* bridge.pollOnce;
+        }),
+      );
+      const [push] = h.pushes();
+      expect(push?.message.source).toMatchObject({ replyPath: [...replyPath, "remote-1"] });
+      expect(push?.message.source).not.toHaveProperty("replyTo");
+    }),
+  );
+
   it.effect("does not deliver the same request twice", () =>
     Effect.gen(function* () {
       const h = harness();

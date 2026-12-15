@@ -10,6 +10,7 @@
  * @module agentPushes
  */
 import {
+  assistantAskIdOf,
   MessageId,
   OrchestrationMessageSource,
   ProjectId,
@@ -50,6 +51,7 @@ export interface OwedResult {
   readonly agentThreadId: ThreadId;
   readonly requestId: MessageId;
   readonly replyTo: ThreadId;
+  readonly replyPath: ReadonlyArray<ThreadId> | null;
 }
 
 export type AgentResultOutcome =
@@ -84,11 +86,13 @@ const OwedResultRow = Schema.Struct({
   agentThreadId: ThreadId,
   requestId: MessageId,
   replyTo: ThreadId,
+  replyPath: Schema.NullOr(Schema.fromJsonString(Schema.Array(ThreadId))),
 });
 
 const AgentResultRow = Schema.Struct({
   latestTurnState: Schema.NullOr(Schema.String),
   requestStarted: Schema.BooleanFromBit,
+  displaced: Schema.BooleanFromBit,
   sessionStatus: Schema.NullOr(Schema.String),
   lastError: Schema.NullOr(Schema.String),
   startFailed: Schema.BooleanFromBit,
@@ -131,7 +135,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     Result: OwedResultRow,
     execute: ({ projectId, foldedSince }) => sql`
       SELECT m.thread_id AS "agentThreadId", m.message_id AS "requestId",
-             json_extract(m.source_json, '$.replyTo') AS "replyTo"
+             json_extract(m.source_json, '$.replyTo') AS "replyTo",
+             json_extract(m.source_json, '$.replyPath') AS "replyPath"
       FROM projection_thread_messages m
       JOIN projection_threads a ON a.thread_id = m.thread_id
       LEFT JOIN projection_thread_sessions s ON s.thread_id = a.thread_id
@@ -166,10 +171,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
               AND json_extract(f.payload_json, '$.requestId') = m.message_id
           )
           OR (
-            -- Folded: the request's start was accepted, but another message
-            -- (often the user's, a few ms later) took the pending turn, so
-            -- the agent answered the request inside that turn. Its first
-            -- later turn has ended, so that turn's reply is the result.
+            -- Another message displaced an accepted start. A user turn can
+            -- answer both. A later automated delivery cannot (see findAgentResult).
             -- Recent requests only, so an upgrade never replays old ones.
             m.created_at >= ${foldedSince}
             AND EXISTS (
@@ -238,7 +241,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       -- continuation body on every Project pass.
       SELECT c.thread_id AS "agentThreadId",
              ${AGENT_CONTINUATION_PREFIX} || c.turn_id AS "requestId",
-             json_extract(rm.source_json, '$.replyTo') AS "replyTo"
+             json_extract(rm.source_json, '$.replyTo') AS "replyTo",
+             json_extract(rm.source_json, '$.replyPath') AS "replyPath"
       FROM projection_threads a
       LEFT JOIN projection_thread_sessions s ON s.thread_id = a.thread_id
       CROSS JOIN projection_turns c INDEXED BY idx_projection_turns_thread_row ON c.thread_id = a.thread_id
@@ -308,6 +312,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
           WHERE a.thread_id = ${agentThreadId}
         ) AS "latestTurnState",
         1 AS "requestStarted",
+        0 AS "displaced",
         (
           SELECT s.status FROM projection_thread_sessions s WHERE s.thread_id = ${agentThreadId}
         ) AS "sessionStatus",
@@ -340,10 +345,14 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         WHERE message_id = ${requestId} AND thread_id = ${agentThreadId}
       ),
       folded AS (
-        -- No turn of its own: the first later turn took it in (see findOwedResults).
+        -- Inspect the first replacement only. Never skip a worker result
+        -- and then attribute some later user's answer to this request.
         SELECT own.message_row, own.own_row,
                (
-                 SELECT t.turn_id FROM projection_turns t
+                 SELECT CASE WHEN json_extract(lm.source_json, '$.kind') = 'agent'
+                                  OR lm.message_id GLOB ${pushPattern}
+                             THEN NULL ELSE t.turn_id END
+                 FROM projection_turns t
                  JOIN projection_thread_messages lm ON lm.message_id = t.pending_message_id
                  WHERE own.own_row IS NULL AND t.thread_id = ${agentThreadId}
                    AND t.turn_id IS NOT NULL AND lm.rowid > own.message_row
@@ -362,14 +371,28 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
                  )
                ) AS turn_row
         FROM folded
+      ),
+      -- Bound both the text and outcome to the same request. An unprompted
+      -- restart continuation can finish it, a separately prompted turn cannot.
+      answers AS (
+        SELECT t.turn_id, t.row_id, t.state FROM projection_turns t
+        JOIN request ON t.row_id >= request.turn_row
+        WHERE t.thread_id = ${agentThreadId} AND t.turn_id IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM projection_turns boundary
+            WHERE boundary.thread_id = t.thread_id AND boundary.pending_message_id IS NOT NULL
+              AND boundary.row_id > request.turn_row AND boundary.row_id <= t.row_id
+          )
       )
       SELECT
-        (
-          SELECT t.state FROM projection_threads a
-          JOIN projection_turns t ON t.thread_id = a.thread_id AND t.turn_id = a.latest_turn_id
-          WHERE a.thread_id = ${agentThreadId}
-        ) AS "latestTurnState",
+        (SELECT state FROM answers ORDER BY row_id DESC LIMIT 1) AS "latestTurnState",
         request.turn_row IS NOT NULL AS "requestStarted",
+        request.turn_row IS NULL AND EXISTS (
+          SELECT 1 FROM projection_turns t
+          JOIN projection_thread_messages lm ON lm.message_id = t.pending_message_id
+          WHERE t.thread_id = ${agentThreadId} AND t.turn_id IS NOT NULL
+            AND lm.rowid > request.message_row
+        ) AS "displaced",
         (
           SELECT s.status FROM projection_thread_sessions s
           WHERE s.thread_id = ${agentThreadId}
@@ -397,11 +420,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
             AND am.is_streaming = 0 AND length(trim(am.text)) > 0
             AND am.rowid > request.message_row
             AND (request.folded_turn IS NULL OR am.turn_id = request.folded_turn)
-            AND NOT EXISTS (
-              SELECT 1 FROM projection_turns earlier
-              WHERE earlier.thread_id = am.thread_id AND earlier.turn_id = am.turn_id
-                AND earlier.row_id < request.turn_row
-            )
+            AND am.turn_id IN (SELECT turn_id FROM answers)
           ORDER BY am.rowid DESC
           LIMIT 1
         ) AS "text"
@@ -578,8 +597,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
 export type AgentPushQueries = ReturnType<typeof makeAgentPushQueries>;
 
 /**
- * The request's state comes from the agent's latest turn, so a restart
- * continuation that superseded the request's turn reports how it ended.
+ * Include the request's restart continuations when choosing its outcome.
  */
 function resultOutcome(row: typeof AgentResultRow.Type): AgentResultOutcome {
   if (row.requestStarted) {
@@ -593,6 +611,12 @@ function resultOutcome(row: typeof AgentResultRow.Type): AgentResultOutcome {
     }
   }
   if (row.startFailed) return { kind: "failed-to-start", detail: row.startFailureDetail };
+  if (row.displaced) {
+    return {
+      kind: "failed-to-start",
+      detail: "Another delivery replaced this request before it started. Ask again.",
+    };
+  }
   // No turn took the request: a restart failed its session, or it was stopped.
   if (row.sessionStatus === "error") return { kind: "failed-to-start", detail: row.lastError };
   return { kind: "stopped" };
@@ -680,11 +704,18 @@ export function openMessageQuestions(
  */
 export function isDeliveryIdle(
   session: { readonly status: string } | null,
-  pendingStart: { readonly requestedAt: string } | null,
+  pendingStart: { readonly requestedAt: string; readonly messageId?: string } | null,
   now: string,
 ): boolean {
   if (session?.status === "starting" || session?.status === "running") return false;
   if (pendingStart === null) return true;
+  // An accepted Assistant ask owns the pending slot until adoption, Stop or
+  // start failure. Replacing it on age alone misattributes the next reply.
+  if (
+    pendingStart.messageId?.startsWith(AGENT_SEND_MESSAGE_PREFIX) &&
+    assistantAskIdOf(pendingStart.messageId) !== null
+  )
+    return false;
   const age = Date.parse(now) - Date.parse(pendingStart.requestedAt);
   return Number.isNaN(age) || Math.abs(age) > AGENT_QUEUED_START_GRACE_MS;
 }

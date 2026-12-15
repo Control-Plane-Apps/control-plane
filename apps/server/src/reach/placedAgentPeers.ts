@@ -32,6 +32,7 @@ const Input = Schema.Union([
   Schema.Struct({
     ...Caller,
     action: Schema.Literal("message"),
+    replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
     thread: Schema.String,
     message: Schema.String,
     notify: Schema.Boolean,
@@ -169,6 +170,8 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
         message: input.message,
         resultReturns: false,
       });
+      const route =
+        input.replyPath?.at(-1) === caller.threadId ? { replyPath: input.replyPath } : {};
       const threadId = ThreadId.make(id);
       const title = thread?.title ?? record!.title;
       const machine = record?.machineLabel ?? null;
@@ -181,6 +184,7 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
       let queued = false;
       if (record) {
         const receipt = yield* remote.send(record, {
+          ...route,
           text,
           sender: { id: caller.threadId, title: caller.title },
           replyTo: null,
@@ -225,6 +229,7 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
             attachments: [],
             source: {
               kind: "agent",
+              ...route,
               threadId: ThreadId.make(caller.threadId),
               threadTitle: caller.title,
             },

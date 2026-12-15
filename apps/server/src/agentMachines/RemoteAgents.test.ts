@@ -1,3 +1,5 @@
+import { RemoteAgentRecord, ThreadId } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -609,6 +611,53 @@ describe("RemoteAgents.send and startQueued", () => {
           for (const text of ["two", "three", "four"]) yield* send(text);
           expect((yield* Effect.flip(send("five"))).detail).toContain("budget exhausted");
           expect(peer.commands).toHaveLength(1);
+        }),
+      );
+    }),
+  );
+
+  it.effect("persists a causal reply path across a busy linked queue and later start", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      const replyPath = [ThreadId.make("prior"), ThreadId.make(sender.id)];
+      peer.threads.set("remote-1", makePeerThread("remote-1"));
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const record = makeRecord({
+            inFlight: {
+              messageId: "working",
+              replyTo: sender.id,
+              sentAt: TEST_NOW,
+              baselineTurnId: null,
+              suppressed: false,
+            },
+          });
+          yield* store.put(record);
+          const sent = yield* remote.send(record, {
+            text: "Follow up",
+            sender,
+            replyTo: sender.id,
+            replyPath,
+            runtimeMode: "approval-required",
+          });
+          expect(sent.queued).toBe(true);
+          const saved = Option.getOrThrow(yield* store.get(record.threadId));
+          const codec = Schema.fromJsonString(RemoteAgentRecord);
+          const restored = yield* Schema.decodeUnknownEffect(codec)(
+            yield* Schema.encodeEffect(codec)(saved),
+          );
+          expect(restored.queuedSends[0]?.replyPath).toEqual(replyPath);
+          const idle = { ...restored, inFlight: null };
+          yield* store.put(idle);
+          yield* remote.startQueued(idle, makePeerThread(record.threadId));
+          const current = Option.getOrThrow(yield* store.get(record.threadId));
+          expect(current.inFlight?.replyPath).toEqual(replyPath);
+          expect(peer.commands[0]).toMatchObject({
+            type: "thread.turn.start",
+            message: { source: { replyPath } },
+          });
         }),
       );
     }),

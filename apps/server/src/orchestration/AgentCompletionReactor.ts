@@ -311,6 +311,9 @@ export const make = Effect.gen(function* () {
           source: {
             kind: "agent",
             threadId: agentThreadId,
+            ...(owed.replyPath && target === owed.replyTo
+              ? { replyPath: [...owed.replyPath, agentThreadId] }
+              : {}),
             ...(agent.title.trim().length > 0 ? { threadTitle: agent.title } : {}),
           },
         },
@@ -371,13 +374,11 @@ export const make = Effect.gen(function* () {
     if (!isDeliveryIdle(Option.getOrNull(session), Option.getOrNull(pendingStart), createdAt)) {
       return;
     }
-    const retry = deliveries.find((delivery) => delivery.started);
-    if (retry !== undefined) {
-      return yield* startDelivery(retry, agentDeliveryRetryId(retry.messageId), createdAt);
-    }
+    // The query orders both first attempts and retries by append order.
     const head = deliveries[0];
     if (head === undefined) return;
-    yield* startDelivery(head, agentDeliveryStartId(head.messageId), createdAt);
+    const commandId = head.started ? agentDeliveryRetryId : agentDeliveryStartId;
+    yield* startDelivery(head, commandId(head.messageId), createdAt);
   });
 
   const processProject = Effect.fn("AgentCompletionReactor.processProject")(function* (

@@ -110,6 +110,62 @@ const make = Effect.gen(function* () {
   const mintId = (tag: string, threadId: ThreadId) =>
     randomUuid.pipe(Effect.map((uuid) => `${tag}:${threadId}:${uuid}`));
 
+  // Follow the adopted message, never the newest queued message or a transcript
+  // match. A user turn and an independent task have no inherited reply path.
+  const replyRoute = Effect.fn("ThreadsToolkit.replyRoute")(function* (
+    sender: OrchestrationThreadShell,
+    target: ThreadId,
+    title: string,
+  ) {
+    const turnId = sender.session?.activeTurnId;
+    if (!turnId) return {};
+    const turn = Option.getOrUndefined(
+      yield* toSendFailure(turns.getByTurnId({ threadId: sender.id, turnId })),
+    );
+    const messageId = turn?.pendingMessageId;
+    if (!messageId) return {};
+    const trigger = Option.getOrUndefined(
+      yield* toSendFailure(messageRows.getByMessageId({ messageId })),
+    );
+    const source = trigger?.source;
+    if (
+      trigger?.threadId !== sender.id ||
+      source?.kind !== "agent" ||
+      !source.threadId ||
+      source.scheduleId
+    )
+      return {};
+    const path =
+      source.replyPath?.at(-1) === source.threadId ? source.replyPath : [source.threadId];
+    const replyPath = [...path, sender.id];
+    if (!path.some((from, index) => from === sender.id && replyPath[index + 1] === target)) {
+      return { replyPath };
+    }
+    // One durable, non-waking explanation per offending edge and triggering
+    // turn. Retrying with a new tool-call id cannot extend that same cycle.
+    const id = `cp-reply-cycle:${messageId}:${target}`;
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    const detail = `A reply to "${title.trim() || target}" would repeat a send in this conversation. The message wasn't sent. To continue, start a new request in this thread.`;
+    yield* toSendFailure(
+      engine.dispatch({
+        type: "thread.activity.append",
+        threadId: sender.id,
+        commandId: CommandId.make(id),
+        activity: {
+          id: EventId.make(id),
+          kind: "agent-reply.cycle",
+          tone: "error",
+          summary: "Circular agent reply stopped",
+          payload: { detail, messageId, target, replyPath },
+          turnId,
+          createdAt,
+        },
+        createdAt,
+      }),
+    );
+    return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+  });
+
   const resolveTarget = Effect.fn("ThreadsToolkit.resolveTarget")(function* (
     input: ThreadSendInput,
     sender: OrchestrationThreadShell,
@@ -224,6 +280,7 @@ const make = Effect.gen(function* () {
     const record = managed[0]!;
     const { queued } = yield* remote
       .send(record, {
+        ...(yield* replyRoute(sender, ThreadId.make(record.threadId), record.title)),
         text: input.message,
         sender: { id: sender.id, title: sender.title },
         replyTo: sender.id,
@@ -466,7 +523,13 @@ const make = Effect.gen(function* () {
       const result = yield* homeCall(
         target.machine,
         sender,
-        { action: "message", thread: target.peer.threadId, message, notify },
+        {
+          action: "message",
+          thread: target.peer.threadId,
+          message,
+          notify,
+          ...(yield* replyRoute(sender, target.peer.threadId, target.peer.title)),
+        },
         AgentMessageResult,
       ).pipe(
         Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
@@ -491,6 +554,7 @@ const make = Effect.gen(function* () {
       const receiptId = yield* randomUuid;
       const { queued, duplicate, messageId } = yield* remote
         .send(record, {
+          ...(yield* replyRoute(sender, toId, record.title)),
           text,
           sender: { id: sender.id, title: sender.title },
           replyTo: sender.id,
@@ -573,6 +637,7 @@ const make = Effect.gen(function* () {
     const source: OrchestrationAgentMessageSource = {
       kind: "agent",
       threadId: sender.id,
+      ...(yield* replyRoute(sender, toId, recipient.title)),
       ...(sender.title.trim().length > 0 ? { threadTitle: sender.title } : {}),
     };
     yield* toSendFailure(
@@ -813,6 +878,7 @@ const make = Effect.gen(function* () {
           kind: "agent",
           threadId: sender.value.id,
           threadTitle: sender.value.title,
+          ...(route ? yield* replyRoute(sender.value, target.id, target.title) : {}),
           ...(route?.replyTo !== undefined ? { replyTo: route.replyTo } : {}),
         };
         if (route !== null && !route.idle) {
