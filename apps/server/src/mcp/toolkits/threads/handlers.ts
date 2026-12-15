@@ -11,6 +11,7 @@ import {
   type OrchestrationProjectShell,
   type OrchestrationThreadShell,
   ThreadId,
+  TurnId,
 } from "@t3tools/contracts";
 import { projectThreadAwareness } from "@t3tools/shared/agentAwareness";
 import * as Cause from "effect/Cause";
@@ -42,6 +43,7 @@ import {
   peerWindow,
 } from "../../../orchestration/agentPeers.ts";
 import {
+  AGENT_CONTINUATION_PREFIX,
   agentDeliveryStartId,
   agentPushId,
   agentPeerFyiId,
@@ -144,11 +146,19 @@ const make = Effect.gen(function* () {
       const prefix = agentPushId(target, "");
       const requestId = messageId.startsWith(prefix) ? messageId.slice(prefix.length) : "";
       if (requestId && managedRequest === "local") {
-        const request = Option.getOrUndefined(
-          yield* toSendFailure(
-            messageRows.getByMessageId({ messageId: MessageId.make(requestId) }),
-          ),
-        );
+        const original = requestId.startsWith(AGENT_CONTINUATION_PREFIX)
+          ? Option.getOrUndefined(
+              yield* toSendFailure(
+                turns.getContinuationRequest({
+                  threadId: target,
+                  turnId: TurnId.make(requestId.slice(AGENT_CONTINUATION_PREFIX.length)),
+                }),
+              ),
+            )
+          : { messageId: MessageId.make(requestId) };
+        const request =
+          original &&
+          Option.getOrUndefined(yield* toSendFailure(messageRows.getByMessageId(original)));
         if (
           request?.threadId === target &&
           request.source?.kind === "agent" &&

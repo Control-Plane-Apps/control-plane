@@ -2508,6 +2508,65 @@ describe("Causal agent replies", () => {
       }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
   );
 
+  it.effect("allows the original manager to revise after an unprompted continuation result", () =>
+    Effect.gen(function* () {
+      const f = yield* helpers;
+      const { worker } = f;
+      yield* f.withReactor((drain) =>
+        Effect.gen(function* () {
+          yield* f.peer(worker, COORDINATOR, "Clarify");
+          yield* f.beginTurn(COORDINATOR, T("clarify"));
+          yield* f.send(COORDINATOR, worker, "Check pricing");
+          yield* f.endTurn(COORDINATOR, T("clarify"), "Sent");
+          yield* f.finishTurn(worker, T("empty"), "");
+          yield* drain;
+          yield* f.finishTurn(COORDINATOR, T("initial-report"), "Waiting");
+          yield* drain;
+          yield* f.finishTurn(worker, T("continuation"), "Recovered result");
+          yield* drain;
+          const push = pushIdOf(worker, M(agentContinuationId("continuation")));
+          assert.strictEqual((yield* f.userMessages(COORDINATOR)).at(-1)?.id, push);
+          yield* f.beginTurn(COORDINATOR, T("recovered"));
+          yield* f.send(COORDINATOR, worker, "Revise pricing");
+          assert.isEmpty(yield* f.activities(COORDINATOR, "agent-reply.cycle"));
+          assert.strictEqual((yield* f.userMessages(worker)).at(-1)?.text, "Revise pricing");
+        }),
+      );
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  );
+
+  it.effect("rejects an inherited cycle on a rerouted continuation after a later assignment", () =>
+    Effect.gen(function* () {
+      const f = yield* helpers;
+      const { worker, other } = f;
+      yield* f.startTurn(worker, M("original"), {
+        kind: "agent",
+        threadId: other,
+        replyTo: other,
+        replyPath: [COORDINATOR, worker, other],
+      });
+      yield* f.finishTurn(worker, T("empty"), "");
+      yield* f.withReactor(() => Effect.void);
+      yield* f.finishTurn(COORDINATOR, T("first-report"), "Waiting");
+      yield* f.finishTurn(worker, T("continuation"), "Recovered");
+      yield* f.request(worker, M("new"), COORDINATOR);
+      yield* f.finishTurn(worker, T("new-turn"), "New answer.");
+      yield* f.withReactor(() => Effect.void);
+      const push = pushIdOf(worker, M(agentContinuationId("continuation")));
+      assert.include(
+        (yield* f.userMessages(COORDINATOR)).map((m) => m.id),
+        push,
+      );
+      // The continuation is held behind the new request's ordinary report.
+      yield* f.finishTurn(COORDINATOR, T("new-report"), "Noted.");
+      yield* f.withReactor(() => Effect.void);
+      yield* f.beginTurn(COORDINATOR, T("fallback"));
+      const error = yield* f.send(COORDINATOR, worker, "Again").pipe(Effect.flip);
+      assert.strictEqual(error._tag, "ThreadSendFailedError");
+      assert.lengthOf(yield* f.activities(COORDINATOR, "agent-reply.cycle"), 1);
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  );
+
   it.effect(
     "allows a post-result revision after an earlier clarification and a fresh worker question",
     () =>
