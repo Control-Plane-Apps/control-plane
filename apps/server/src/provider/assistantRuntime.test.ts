@@ -124,6 +124,11 @@ describe("buildAssistantRuntimeBlock", () => {
       expect(coordinator?.[format]).toContain("use managers as soon as");
       expect(coordinator?.[format]).toContain('Title new manager threads "manager: "');
       expect(coordinator?.[format]).toContain("within the shared Project limit");
+      expect(coordinator?.[format]).toContain("only to the owning manager");
+      expect(coordinator?.[format]).toContain("after compaction, rotation or restart");
+      expect(coordinator?.[format]).toContain("recover that manager or escalate");
+      expect(standing?.[format]).toContain("Own worker assignments, reviews, retries");
+      expect(standing?.[format]).toContain("respect Stop and holds");
       expect(standing?.[format]).not.toContain("use managers as soon as");
       expect(worker?.[format]).not.toContain("use managers as soon as");
     }

@@ -183,8 +183,15 @@ export const make = Effect.gen(function* () {
     replyTo: ThreadId,
   ) {
     const coordinatorId = project.assistant.coordinatorThreadId;
-    const recipient = yield* getThread(replyTo);
+    // Requests persisted before manager routing can still name the coordinator.
+    const worker = agent.pinnedAt === null && agent.threadId !== coordinatorId;
+    const creator = worker ? yield* lineage.creatorOf(agent.threadId) : null;
+    const owner =
+      project.assistant.scope !== "global" && creator !== coordinatorId ? creator : null;
+    const requested = replyTo === coordinatorId && owner !== null ? owner : replyTo;
+    const recipient = yield* getThread(requested);
     if (
+      requested === replyTo &&
       recipient !== null &&
       recipient.deletedAt === null &&
       recipient.archivedAt === null &&
@@ -193,24 +200,22 @@ export const make = Effect.gen(function* () {
     ) {
       // Its pass starts the delivery; nothing in this Project's pass would.
       yield* enqueueOther(recipient.projectId);
-      return replyTo;
+      return { target: replyTo, blockedManagerId: undefined };
     }
-    if (
-      recipient === null ||
-      recipient.deletedAt !== null ||
-      recipient.archivedAt !== null ||
-      recipient.projectId !== project.id
-    ) {
-      return coordinatorId;
-    }
-    if (replyTo === coordinatorId) return replyTo;
-    const createdByThreadId = yield* lineage.creatorOf(agent.threadId);
-    return canManageAgent(project, managedThread(recipient), {
-      ...managedThread(agent),
-      createdByThreadId,
-    })
-      ? replyTo
-      : coordinatorId;
+    const usable =
+      recipient !== null &&
+      recipient.deletedAt === null &&
+      recipient.archivedAt === null &&
+      recipient.projectId === project.id &&
+      (requested === coordinatorId ||
+        canManageAgent(project, managedThread(recipient), {
+          ...managedThread(agent),
+          createdByThreadId: creator,
+        }));
+    return {
+      target: usable ? requested : coordinatorId,
+      blockedManagerId: !usable && owner !== null ? owner : undefined,
+    };
   });
 
   const deliverResult = Effect.fn("AgentCompletionReactor.deliverResult")(function* (
@@ -260,7 +265,7 @@ export const make = Effect.gen(function* () {
       });
       return;
     }
-    const target = yield* resolveTarget(project, agent, owed.replyTo);
+    const { target, blockedManagerId } = yield* resolveTarget(project, agent, owed.replyTo);
     if (target === agentThreadId) {
       // Set as coordinator promoted the agent, so the result has nowhere to go.
       // The activity takes the push id, which marks the request handled.
@@ -292,6 +297,7 @@ export const make = Effect.gen(function* () {
             outcome: result.outcome,
             text: result.text,
             questions,
+            blockedManagerId,
             // Only the coordinator keeps Status, so only its copy asks for an update.
             statusNote:
               target === project.assistant.coordinatorThreadId

@@ -121,7 +121,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     // Archive holds everything; Unarchive delivers.
     if (project === undefined || assistant == null || assistant.archivedAt != null) return null;
     const coordinatorId = assistant.coordinatorThreadId;
-    const recipient = Option.getOrNull(yield* snapshots.getThreadShellById(ThreadId.make(replyTo)));
+    const owner =
+      !peer && assistant.scope !== "global" && record.creatorThreadId !== coordinatorId
+        ? record.creatorThreadId
+        : undefined;
+    const requested = replyTo === coordinatorId && owner !== undefined ? owner : replyTo;
+    const recipient = Option.getOrNull(
+      yield* snapshots.getThreadShellById(ThreadId.make(requested)),
+    );
     const usable =
       recipient !== null &&
       recipient.archivedAt === null &&
@@ -135,7 +142,11 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           pinnedAt: null,
           createdByThreadId: ThreadId.make(record.creatorThreadId),
         }));
-    return { project, target: usable ? recipient.id : coordinatorId };
+    return {
+      project,
+      target: usable ? recipient.id : coordinatorId,
+      blockedManagerId: usable ? undefined : owner,
+    };
   });
 
   const notifyWait = Effect.fn("RemoteAgentBridge.notifyWait")(function* (
@@ -214,6 +225,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             outcome,
             text,
             questions: [],
+            blockedManagerId: resolved.blockedManagerId,
             statusNote:
               resolved.target === resolved.project.assistant?.coordinatorThreadId
                 ? agentStatusReminder(

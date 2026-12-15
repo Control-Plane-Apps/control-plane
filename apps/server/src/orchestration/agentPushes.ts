@@ -651,6 +651,7 @@ export function formatAgentResult(input: {
   readonly questions: ReadonlyArray<string>;
   /** A prompt to update the Status rows that list this agent, for its coordinator. */
   readonly statusNote?: string | undefined;
+  readonly blockedManagerId?: string | undefined;
 }): string {
   const header = `Result from agent "${input.agentTitle}" (threadId ${input.agentThreadId}): ${outcomeLabel(input.outcome)}`;
   const reply = input.text?.trim() ?? "";
@@ -663,6 +664,11 @@ export function formatAgentResult(input: {
   if (input.questions.length > 0) {
     parts.push(
       ["Questions for the user:", ...input.questions.map((question) => `- ${question}`)].join("\n"),
+    );
+  }
+  if (input.blockedManagerId !== undefined) {
+    parts.push(
+      `Handoff blocked. Recover manager ${input.blockedManagerId} or escalate. Do not direct the worker yourself.`,
     );
   }
   if (input.statusNote !== undefined) parts.push(`Status: ${input.statusNote}`);
