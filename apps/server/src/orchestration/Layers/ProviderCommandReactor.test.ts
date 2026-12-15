@@ -137,6 +137,7 @@ describe("ProviderCommandReactor", () => {
     | OrchestrationEngineService
     | ProviderCommandReactor
     | ProviderRuntimeIngestionService
+    | ServerSettingsService
     | ProjectionSnapshotQuery
     | ProviderSessionDirectory
     | SqlClient.SqlClient,
@@ -548,6 +549,7 @@ describe("ProviderCommandReactor", () => {
     const engine = await runtime.runPromise(Effect.service(OrchestrationEngineService));
     const snapshotQuery = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
     const reactor = await runtime.runPromise(Effect.service(ProviderCommandReactor));
+    const settings = await runtime.runPromise(Effect.service(ServerSettingsService));
     const sessionDirectory = await runtime.runPromise(Effect.service(ProviderSessionDirectory));
     const runEffect = <A, E>(effect: Effect.Effect<A, E, SqlClient.SqlClient>) =>
       runtime!.runPromise(effect);
@@ -656,6 +658,7 @@ describe("ProviderCommandReactor", () => {
 
     return {
       engine,
+      settings,
       snapshotQuery,
       readModel: () => Effect.runPromise(snapshotQuery.getSnapshot()),
       readPendingTurnStarts: () =>
@@ -3813,12 +3816,18 @@ describe("ProviderCommandReactor", () => {
 
   it.each([
     "rotate",
+    "spawn-stop",
+    "spawn-hold",
+    "spawn-revoke",
     "registry-failed",
     "event-registry-failed",
     "recovery-registry-failed",
     "global",
     "standing",
     "rollback",
+    "rollback-invalid-resume",
+    "rollback-invalid-remaining",
+    "rollback-cleanup-error",
     "busy",
     "pending",
     "background",
@@ -3847,6 +3856,8 @@ describe("ProviderCommandReactor", () => {
         WHERE t.thread_id=${threadId} AND t.pending_message_id=${pendingId}`;
     });
     const duringStop: unknown[] = [];
+    let preparedTask = false;
+    let stopAttempts = 0;
     const old: ProviderSession = {
       threadId,
       provider: ProviderDriverKind.make("codex"),
@@ -3879,22 +3890,63 @@ describe("ProviderCommandReactor", () => {
               creatorThreadId: threadId,
             }),
           ]),
-      ...(scenario === "stop-failed"
+      ...(scenario === "stop-failed" ||
+      scenario === "rollback-invalid-remaining" ||
+      scenario === "rollback-cleanup-error"
         ? {
-            stopSessionEffect: () =>
-              Effect.fail(
+            stopSessionEffect: () => {
+              if (scenario === "rollback-cleanup-error" && stopAttempts++ === 0) return Effect.void;
+              if (scenario === "rollback-invalid-remaining")
+                harness.runtimeSessions[0] = { ...old, status: "error" };
+              return Effect.fail(
                 new ProviderAdapterRequestError({
                   provider: old.provider,
                   method: "stopSession",
                   detail: "synthetic stop failure",
                 }),
-              ),
+              );
+            },
           }
         : {}),
       startSessionEffect: (session) =>
         Effect.gen(function* () {
           const resumed = (session.resumeCursor as { threadId?: string }).threadId === "old";
-          if (!resumed && scenario === "rollback") {
+          if (scenario === "spawn-stop")
+            yield* harness.engine
+              .dispatch({
+                type: "thread.session.stop",
+                commandId: CommandId.make("stop-in-spawn"),
+                threadId,
+                createdAt: now,
+              })
+              .pipe(Effect.orDie);
+          if (scenario === "spawn-hold")
+            yield* Effect.promise(() =>
+              harness.runEffect(
+                Effect.gen(function* () {
+                  const sql = yield* SqlClient.SqlClient;
+                  yield* sql`INSERT INTO projection_pending_approvals(request_id,thread_id,status,created_at)
+                    VALUES ('hold',${threadId},'pending',${now})`;
+                }),
+              ),
+            );
+          if (scenario === "spawn-revoke") {
+            preparedTask = yield* Effect.promise(() =>
+              harness.runEffect(
+                Effect.gen(function* () {
+                  const sql = yield* SqlClient.SqlClient;
+                  const [row] = yield* sql<{
+                    handoff: string;
+                  }>`SELECT handoff FROM provider_session_rotation WHERE thread_id=${threadId}`;
+                  return row?.handoff.includes("Private task sentinel") === true;
+                }),
+              ),
+            );
+            yield* harness.settings
+              .updateSettings({ assistant: { tasks: "off" } })
+              .pipe(Effect.orDie);
+          }
+          if (!resumed && (scenario === "rollback" || scenario === "rollback-invalid-resume")) {
             return yield* new ProviderAdapterRequestError({
               provider: old.provider,
               method: "startSession",
@@ -3907,7 +3959,9 @@ describe("ProviderCommandReactor", () => {
             readFile: (path) =>
               Effect.succeed(path.endsWith("/MEMORY.md") ? "synthetic memory rule" : ""),
           });
-          const resumeCursor = { threadId: resumed ? "old" : "new" };
+          const resumeCursor = {
+            threadId: resumed && scenario !== "rollback-invalid-resume" ? "old" : "new",
+          };
           if (scenario !== "binding-failed" || resumed)
             yield* directory!.upsert({
               threadId,
@@ -3915,7 +3969,11 @@ describe("ProviderCommandReactor", () => {
               providerInstanceId: instanceId,
               resumeCursor,
             });
-          return { ...session, resumeCursor };
+          return {
+            ...session,
+            resumeCursor,
+            ...(scenario === "rollback-cleanup-error" ? { status: "error" as const } : {}),
+          };
         }),
     });
     projection = harness.snapshotQuery;
@@ -3929,7 +3987,9 @@ describe("ProviderCommandReactor", () => {
             projectId: asProjectId("project-1"),
             assistant: {
               coordinatorThreadId: scenario === "standing" ? ThreadId.make("thread-2") : threadId,
-              ...(scenario === "global" ? { scope: "global" as const } : {}),
+              ...(scenario === "global" || scenario === "spawn-revoke"
+                ? { scope: "global" as const }
+                : {}),
             },
           }),
         );
@@ -3980,6 +4040,10 @@ describe("ProviderCommandReactor", () => {
       await harness.runEffect(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
+          if (scenario === "spawn-revoke") {
+            yield* harness.settings.updateSettings({ assistant: { tasks: "read" } });
+            yield* sql`INSERT INTO projection_tasks VALUES ('a',json_object('id','a','title','Private task sentinel','status','todo','home',json_object('kind','backlog','horizon',NULL),'createdAt',${now},'updatedAt',${now},'links',json_object('projectId','project-1','threadId',${threadId})),${now})`;
+          }
           if (scenario === "unverified")
             yield* sql`CREATE TRIGGER corrupt_brief
             AFTER INSERT ON provider_session_rotation BEGIN
@@ -4049,6 +4113,49 @@ describe("ProviderCommandReactor", () => {
             : {}),
       });
       await harness.drain();
+      if (scenario === "spawn-stop" || scenario === "spawn-hold") {
+        expect(harness.startSession).toHaveBeenCalledTimes(1);
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        expect((await readThread(harness))?.session?.status).toBe(
+          scenario === "spawn-stop" ? "stopped" : "error",
+        );
+        return;
+      }
+      if (scenario.startsWith("rollback-")) {
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        expect((await readThread(harness))?.session?.status).toBe("error");
+        const restored = Option.getOrThrow(
+          await harness.runEffect(harness.sessionDirectory.getBinding(threadId)),
+        );
+        expect(restored.resumeCursor).toEqual(old.resumeCursor);
+        expect(harness.stopSession).toHaveBeenCalledTimes(
+          scenario === "rollback-cleanup-error" ? 2 : 1,
+        );
+        // Even a late ready notice must not let the unbound replacement take a turn.
+        if (scenario === "rollback-invalid-resume")
+          await harness.runEffect(
+            harness.engine.dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("late-ready"),
+              threadId,
+              session: {
+                threadId,
+                status: "ready",
+                providerName: old.provider,
+                providerInstanceId: instanceId,
+                runtimeMode: old.runtimeMode,
+                activeTurnId: null,
+                lastError: null,
+                updatedAt: now,
+              },
+              createdAt: now,
+            }),
+          );
+        await dispatchUserTurn(harness, { id: "unsafe-retry", text: "retry" });
+        await harness.drain();
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        return;
+      }
       if (scenario === "recovery-registry-failed") {
         expect(harness.sendTurn).not.toHaveBeenCalled();
         expect((await readThread(harness))?.session?.status).toBe("error");
@@ -4111,7 +4218,13 @@ describe("ProviderCommandReactor", () => {
       expect((await readThread(harness))?.messages.map((m) => m.text)).toContain(
         "old summary sentinel",
       );
-      if (scenario === "rotate" || scenario === "global" || scenario === "standing") {
+      if (scenario === "spawn-revoke") expect(preparedTask).toBe(true);
+      if (
+        scenario === "rotate" ||
+        scenario === "global" ||
+        scenario === "standing" ||
+        scenario === "spawn-revoke"
+      ) {
         expect(harness.stopSession).toHaveBeenCalledTimes(1);
         expect(harness.startSession).toHaveBeenCalledTimes(1);
         expect(harness.startSession.mock.calls[0]?.[1]).toMatchObject({

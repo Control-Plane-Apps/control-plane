@@ -708,11 +708,12 @@ const make = Effect.gen(function* () {
   const recoveryBrief = Effect.fnUntraced(function* (threadId: ThreadId, projectId: ProjectId) {
     const linkedWorkers = yield* linkedWorkersFor(threadId, projectId);
     const settings = yield* serverSettingsService.getSettings;
-    return yield* buildRotationContext({
+    const text = yield* buildRotationContext({
       threadId,
       linkedWorkers,
       assistantTasksEnabled: settings.assistant.tasks !== "off",
     }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+    return { text, tasksEnabled: settings.assistant.tasks !== "off" };
   });
 
   const ensureSessionForThread = Effect.fn("ensureSessionForThread")(function* (
@@ -1113,6 +1114,33 @@ const make = Effect.gen(function* () {
     }
 
     const sourceKey = manager && sessionKey(preferredProvider, desiredInstanceId, cursor);
+    const ready = (session: ProviderSession) =>
+      session.threadId === threadId &&
+      session.provider === preferredProvider &&
+      session.providerInstanceId === desiredInstanceId &&
+      session.runtimeMode === desiredRuntimeMode &&
+      session.status === "ready" &&
+      !session.activeTurnId &&
+      !session.claudeHasBackgroundWork;
+    // A failed rollback can leave an adapter alive after restoring the durable
+    // cursor. Never let a retry bypass verification by reusing that session.
+    if (
+      manager &&
+      activeSession &&
+      (!binding ||
+        binding.providerInstanceId !== desiredInstanceId ||
+        !sourceKey ||
+        sessionKey(binding.provider, desiredInstanceId, binding.resumeCursor) !== sourceKey ||
+        (thread.session?.status === "error" &&
+          (!ready(activeSession) || !readAssistantRuntime(threadId)?.agents))) &&
+      (yield* rotation.hasHandoff(threadId))
+    ) {
+      return yield* new ProviderAdapterRequestError({
+        provider: preferredProvider,
+        method: "thread.turn.start",
+        detail: "Unable to verify the previous rotation. Stop the session before retrying.",
+      });
+    }
     const rotationInput = options?.rotationInput;
     const payload = binding?.runtimePayload;
     if (
@@ -1151,7 +1179,7 @@ const make = Effect.gen(function* () {
           }))
         )
           return false;
-        const brief = yield* recoveryBrief(threadId, thread.projectId);
+        const { text: brief } = yield* recoveryBrief(threadId, thread.projectId);
         if (brief.length + 2 + rotationInput.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS)
           return false;
         return yield* rotation.prepare(
@@ -1181,64 +1209,84 @@ const make = Effect.gen(function* () {
               sessionKey(live.provider, desiredInstanceId, live.resumeCursor) === sourceKey
             : !activeSession)
         ) {
-          yield* Effect.gen(function* () {
-            if (live) yield* providerService.stopSession({ threadId }, "rotation");
-            const fresh = yield* spawnProviderSession({ fresh: true });
-            const key = sessionKey(fresh.provider, desiredInstanceId, fresh.resumeCursor);
+          const verify = Effect.fnUntraced(function* (
+            candidate: ProviderSession,
+            original: boolean,
+          ) {
+            const key = sessionKey(candidate.provider, desiredInstanceId, candidate.resumeCursor);
             const persisted = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
+            const current = yield* resolveActiveSession(threadId);
             if (
               !key ||
+              (key === sourceKey) !== original ||
+              !ready(candidate) ||
+              !current ||
+              !ready(current) ||
+              sessionKey(current.provider, desiredInstanceId, current.resumeCursor) !== key ||
               !persisted ||
               persisted.providerInstanceId !== desiredInstanceId ||
               sessionKey(persisted.provider, desiredInstanceId, persisted.resumeCursor) !== key ||
-              key === sourceKey ||
-              fresh.status !== "ready" ||
-              fresh.providerInstanceId !== desiredInstanceId ||
-              fresh.threadId !== threadId ||
-              fresh.runtimeMode !== desiredRuntimeMode ||
               !readAssistantRuntime(threadId)?.agents
             ) {
               return yield* new ProviderAdapterRequestError({
                 provider: preferredProvider,
                 method: "thread.turn.start",
-                detail: "Could not verify a fresh manager session.",
+                detail: "Could not verify the manager session during rotation.",
               });
             }
+          });
+          const restoreCursor = sessionDirectory.upsert({
+            ...binding,
+            resumeCursor: cursor,
+            status: "stopped",
+          });
+          yield* Effect.gen(function* () {
+            if (live) yield* providerService.stopSession({ threadId }, "rotation");
+            const fresh = yield* spawnProviderSession({ fresh: true });
+            yield* verify(fresh, false);
             yield* bindSessionToThread(fresh);
           }).pipe(
             Effect.catch(() =>
               Effect.gen(function* () {
-                // No prompt has been sent. Restore the durable cursor before
-                // attempting to reopen it, even if the provider is unavailable.
                 const remaining = yield* resolveActiveSession(threadId);
                 if (
                   remaining &&
                   sessionKey(remaining.provider, desiredInstanceId, remaining.resumeCursor) ===
                     sourceKey
                 ) {
-                  return yield* rotation.cancel(threadId, sourceKey);
+                  yield* verify(remaining, true);
+                } else {
+                  if (remaining) {
+                    if (
+                      remaining.providerInstanceId !== desiredInstanceId ||
+                      remaining.provider !== preferredProvider ||
+                      remaining.activeTurnId ||
+                      remaining.claudeHasBackgroundWork ||
+                      remaining.status === "running"
+                    )
+                      return yield* new ProviderAdapterRequestError({
+                        provider: preferredProvider,
+                        method: "thread.turn.start",
+                        detail: "Cannot safely stop the replacement session.",
+                      });
+                    yield* providerService.stopSession({ threadId }, "rotation");
+                  }
+                  yield* restoreCursor;
+                  const restored = yield* spawnProviderSession({
+                    resumeCursor: cursor,
+                    verifyClaudeResume: preferredProvider === "claudeAgent",
+                  });
+                  // A provider may silently create another session if native resume fails.
+                  // Do not send on it as though it had the original conversation.
+                  yield* verify(restored, true);
+                  yield* bindSessionToThread(restored);
                 }
-                if (remaining) yield* providerService.stopSession({ threadId }, "rotation");
-                yield* sessionDirectory.upsert({
-                  ...binding,
-                  resumeCursor: cursor,
-                  status: "stopped",
-                });
+                yield* rotation.cancel(threadId, sourceKey);
                 yield* Effect.logWarning("Session rotation rolled back", { threadId });
-                const restored = yield* spawnProviderSession({
-                  resumeCursor: cursor,
-                  verifyClaudeResume: preferredProvider === "claudeAgent",
-                });
-                // Some adapters fall back to a new native session on resume failure.
-                // In that case the saved brief is still owed to the replacement.
-                if (
-                  sessionKey(restored.provider, desiredInstanceId, restored.resumeCursor) ===
-                  sourceKey
-                ) {
-                  yield* rotation.cancel(threadId, sourceKey);
-                }
-                yield* bindSessionToThread(restored);
-              }),
+              }).pipe(
+                // A failed cleanup or failed resume may already have updated the directory.
+                Effect.catch((error) => restoreCursor.pipe(Effect.andThen(Effect.fail(error)))),
+              ),
             ),
           );
           return { manager, rotated: true };
@@ -1500,13 +1548,42 @@ const make = Effect.gen(function* () {
     const base = [brief ? undefined : input.peerDigest, normalizedInput]
       .filter(Boolean)
       .join("\n\n");
-    // A restart or failed send can leave a brief pending. Reconstruct it
-    // against current permissions and work instead of replaying stale data.
-    const extra = brief
-      ? "rotated" in ensured
-        ? brief.text
-        : yield* recoveryBrief(input.threadId, thread.projectId)
-      : ready;
+    // Startup can outlive a permission change. The saved handoff proves
+    // recoverability, but only a new snapshot may enter a provider prompt.
+    const snapshot = brief ? yield* recoveryBrief(input.threadId, thread.projectId) : undefined;
+    const extra = snapshot?.text ?? ready;
+    const guard =
+      brief || "rotated" in ensured
+        ? Effect.gen(function* () {
+            const current = yield* resolveThreadShell(input.threadId);
+            const live = (yield* providerService.listSessions()).find(
+              (s) => s.threadId === input.threadId,
+            );
+            if (
+              !current ||
+              current.projectId !== thread.projectId ||
+              current.settledAt ||
+              !live ||
+              !rotationIdle(current, live, true) ||
+              stoppingThreadIds.has(input.threadId) ||
+              !key ||
+              live.providerInstanceId !== activeSession?.providerInstanceId ||
+              sessionKey(live.provider, String(live.providerInstanceId), live.resumeCursor) !==
+                key ||
+              !(yield* rotation.reserved(input.threadId, input.messageId, input.turnSequence)) ||
+              (snapshot?.tasksEnabled &&
+                (yield* serverSettingsService.getSettings).assistant.tasks === "off")
+            ) {
+              return yield* new ProviderAdapterRequestError({
+                provider: providerErrorLabel(activeSession?.provider),
+                method: "thread.turn.start",
+                detail:
+                  "The manager turn was stopped or its permissions or pending work changed during rotation.",
+              });
+            }
+          })
+        : undefined;
+    if (guard) yield* guard;
     // Drop the optional digest first. Never silently omit a hold instruction
     // when an event is near the provider input limit.
     const body =
@@ -1515,6 +1592,7 @@ const make = Effect.gen(function* () {
         : base;
     const providerInput = [extra, body].filter(Boolean).join("\n\n");
     return {
+      guard,
       acknowledgeRotation: brief?.acknowledge,
       request: {
         threadId: input.threadId,
@@ -2238,7 +2316,11 @@ const make = Effect.gen(function* () {
     const send = withProjectWriter(
       sql,
       thread.projectId,
-      providerService.sendTurn(sendTurnRequest.value.request),
+      sendTurnRequest.value.guard
+        ? sendTurnRequest.value.guard.pipe(
+            Effect.andThen(() => providerService.sendTurn(sendTurnRequest.value.request)),
+          )
+        : providerService.sendTurn(sendTurnRequest.value.request),
       "provider",
     ).pipe(
       Effect.tap(

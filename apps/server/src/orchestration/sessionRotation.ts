@@ -4,6 +4,7 @@ import {
   type ProviderSession,
   type ThreadId,
 } from "@t3tools/contracts";
+import { AGENT_STOP_PREFIX } from "./agentProtocol.ts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
@@ -135,5 +136,30 @@ export function sessionRotation(sql: SqlClient.SqlClient) {
     UPDATE provider_session_rotation SET handoff=NULL, prepared_at=NULL
     WHERE thread_id=${threadId} AND session_key=${key}
   `.pipe(Effect.asVoid);
-  return { due, prepare, observe, cancel };
+  // The Stop handler may still be queued behind the start that spawned this
+  // session. Consult durable intent, including a manager Stop receipt.
+  const reserved = (threadId: ThreadId, messageId: string, sequence: number) =>
+    sql`SELECT 1 FROM projection_turns t JOIN projection_thread_messages m
+         ON m.thread_id=t.thread_id AND m.message_id=t.pending_message_id
+       WHERE t.thread_id=${threadId} AND t.state='pending' AND t.turn_id IS NULL
+         AND t.pending_message_id=${messageId}
+         AND NOT EXISTS (SELECT 1 FROM projection_pending_approvals a
+           WHERE a.thread_id=t.thread_id AND a.status='pending')
+         AND NOT EXISTS (SELECT 1 FROM orchestration_events e
+           WHERE e.aggregate_kind='thread' AND e.stream_id=t.thread_id AND e.sequence>${sequence}
+             AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested',
+                                  'thread.archived','thread.settled','thread.deleted'))
+         AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts c
+           WHERE c.status='accepted' AND c.command_id=${AGENT_STOP_PREFIX} || json_extract(m.source_json,'$.replyTo')
+             || ':' || m.thread_id || ':' || m.message_id)
+        LIMIT 1`.pipe(Effect.map((rows) => rows.length === 1));
+  return {
+    due,
+    reserved,
+    prepare,
+    observe,
+    cancel,
+    hasHandoff: (threadId: ThreadId) =>
+      read(threadId).pipe(Effect.map((row) => Boolean(row?.handoff))),
+  };
 }
