@@ -377,8 +377,8 @@ export const make = Effect.gen(function* () {
           source: {
             kind: "agent",
             threadId: agentThreadId,
-            ...(owed.replyPath && target === owed.replyTo
-              ? { replyPath: [...owed.replyPath, agentThreadId] }
+            ...(owed.replyPath || target !== owed.replyTo
+              ? { replyPath: [...(owed.replyPath ?? [owed.replyTo]), agentThreadId] }
               : {}),
             ...(agent.title.trim().length > 0 ? { threadTitle: agent.title } : {}),
           },

@@ -565,6 +565,25 @@ describe("dispatchPeerCommand", () => {
 });
 
 describe("fetchPeerThread", () => {
+  it.effect("requests an older linked result page with the opaque cursor intact", () => {
+    const peer = fakePeer(() => ({
+      status: 404,
+      body: {
+        _tag: "EnvironmentResourceNotFoundError",
+        code: "not_found",
+        reason: "thread_not_found",
+        traceId: "trace-5",
+      },
+    }));
+    return Effect.gen(function* () {
+      yield* fetchPeerThread(BASE_URL, "session-token", "thread-9", 16, "older+/=");
+      const params = new URL(peer.requests[0]!.url).searchParams;
+      expect(params.get("beforeCursor")).toBe("older+/=");
+      expect(params.get("agentTurns")).toBe("true");
+      expect(params.get("turnLimit")).toBe("16");
+    }).pipe(Effect.provide(peer.layer));
+  });
+
   it.effect("is none when the peer has no such thread", () => {
     const peer = fakePeer(() => ({
       status: 404,

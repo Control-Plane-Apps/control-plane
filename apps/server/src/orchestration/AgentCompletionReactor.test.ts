@@ -2276,6 +2276,59 @@ describe("Causal agent replies", () => {
   });
 
   it.effect(
+    "preserves sender ancestry on a local recipient change and blocks a repeated edge",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* helpers;
+        const { worker, other } = f;
+        yield* f.startTurn(worker, M("redirect"), {
+          kind: "agent",
+          threadId: other,
+          replyTo: other,
+          replyPath: [COORDINATOR, worker, other],
+        });
+        yield* f.withReactor((drain) =>
+          Effect.gen(function* () {
+            yield* f.finishTurn(worker, T("redirect"), "Done.");
+            yield* drain;
+            yield* f.beginTurn(COORDINATOR, T("fallback"));
+            const error = yield* f.send(COORDINATOR, worker, "Again").pipe(Effect.flip);
+            assert.strictEqual(error._tag, "ThreadSendFailedError");
+            assert.lengthOf(yield* f.activities(COORDINATOR, "agent-reply.cycle"), 1);
+            yield* f.send(COORDINATOR, other, "Independent.");
+          }),
+        );
+      }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  );
+
+  it.effect(
+    "allows a post-result revision after an earlier clarification and a fresh worker question",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* helpers;
+        const { worker } = f;
+        yield* f.withReactor((drain) =>
+          Effect.gen(function* () {
+            yield* f.send(worker, COORDINATOR, "Clarify.");
+            yield* f.beginTurn(COORDINATOR, T("answer"));
+            yield* f.send(COORDINATOR, worker, "Revise.");
+            yield* f.endTurn(COORDINATOR, T("answer"), "Assigned.");
+            yield* f.finishTurn(worker, T("first"), "Done.");
+            yield* drain;
+            yield* f.beginTurn(COORDINATOR, T("result"));
+            yield* f.send(COORDINATOR, worker, "Revise.");
+            yield* f.endTurn(COORDINATOR, T("result"), "Assigned.");
+            yield* f.beginTurn(worker, T("second"));
+            yield* f.send(worker, COORDINATOR, "Clarify.");
+            assert.isEmpty(yield* f.activities(COORDINATOR, "agent-reply.cycle"));
+            assert.isEmpty(yield* f.activities(worker, "agent-reply.cycle"));
+            assert.lengthOf(yield* f.userMessages(worker), 2);
+          }),
+        );
+      }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  );
+
+  it.effect(
     "allows repeated managed revisions after each terminal result, including a worker clarification",
     () =>
       Effect.gen(function* () {
