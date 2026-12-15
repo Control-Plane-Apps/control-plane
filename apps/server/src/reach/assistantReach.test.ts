@@ -279,10 +279,31 @@ describe("the Assistant across servers", () => {
         updatedAt: AT,
       },
     });
+  const adoptHuman = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      yield* dispatch({
+        type: "thread.turn.start",
+        commandId: cid(),
+        threadId,
+        message: {
+          messageId: MessageId.make("human-" + threadId),
+          role: "user",
+          text: "Check progress",
+          attachments: [],
+        },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdAt: AT,
+      });
+      yield* session(threadId, "human-turn-" + threadId);
+    });
+
   it.effect("blocks circular cross-Project Assistant replies with fresh send ids", () =>
     run(
       Effect.gen(function* () {
+        yield* adoptHuman(ASSISTANT);
         yield* send(ASSISTANT, { threadId: LOCAL_COORD, message: "Question" });
+        yield* session(ASSISTANT, null);
         yield* session(LOCAL_COORD, "one");
         yield* send(LOCAL_COORD, { threadId: ASSISTANT, message: "Answer" });
         yield* session(LOCAL_COORD, null);
@@ -292,6 +313,7 @@ describe("the Assistant across servers", () => {
           message: "New wording",
         }).pipe(Effect.flip);
         expect(error).toMatchObject({ _tag: "ThreadSendFailedError" });
+        expect(error.message).toContain("would repeat a send");
         const messages = yield* (yield* ProjectionThreadMessageRepository).listByThreadId({
           threadId: LOCAL_COORD,
         });
@@ -425,6 +447,7 @@ describe("the Assistant across servers", () => {
   it.effect("the Assistant sends to a thread on a linked machine by title", () =>
     run(
       Effect.gen(function* () {
+        yield* adoptHuman(ASSISTANT);
         const sent = yield* send(ASSISTANT, { threadTitle: "Hometrace", message: "Status?" });
         expect(sent).toEqual({
           threadId: "ht-coord",
@@ -459,6 +482,7 @@ describe("the Assistant across servers", () => {
       Effect.sync(() => void (remoteAssistant = true)).pipe(
         Effect.andThen(
           Effect.gen(function* () {
+            yield* adoptHuman(LOCAL_COORD);
             const sent = yield* send(LOCAL_COORD, { threadTitle: "Assistant", message: "Done" });
             expect(sent).toEqual({
               threadId: "remote-assistant",

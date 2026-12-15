@@ -324,12 +324,15 @@ it.live(
           Effect.gen(function* () {
             yield* guest.fixture.createThread(workerProject, id, "Worker");
             yield* guest.fixture.dispatch({
-              type: "thread.message.user.append",
+              type: "thread.turn.start",
+              runtimeMode: "full-access",
+              interactionMode: "default",
               threadId: id,
               commandId: CommandId.make("prompt-" + id),
               createdAt: yield* guest.fixture.now,
               message: {
-                messageId: MessageId.make("prompt-" + id),
+                messageId: MessageId.make("cp-agent-message:" + id),
+                role: "user",
                 text: "Synthetic task",
                 attachments: [],
                 source: {
@@ -340,6 +343,9 @@ it.live(
                 },
               },
             });
+            yield* guest.fixture.setSession(id, "running", TurnId.make("task-" + id));
+            // Moving a Project requires idle workers with their adopted task still in history.
+            yield* guest.fixture.setSession(id, "ready");
             yield* host.store.put(
               makeRecord({
                 threadId: id,
