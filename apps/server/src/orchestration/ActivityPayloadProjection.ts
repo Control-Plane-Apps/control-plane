@@ -40,21 +40,37 @@ export function hasCheckpointedEdit(
 ): boolean {
   const changed = new Set(files.filter((f) => f.additions || f.deletions).map((f) => f.path));
   if (!changed.size) return false;
+  const prefix = root ? root.replace(/\/+$/, "") + "/" : undefined;
+  const matches = (path: unknown) =>
+    typeof path === "string" &&
+    (changed.has(path) ||
+      (prefix !== undefined && path.startsWith(prefix) && changed.has(path.slice(prefix.length))));
   return payloads.some((value) => {
     const payload = asRecord(value);
     if (payload?.itemType !== "file_change" || payload.status !== "completed") return false;
     const data = asRecord(payload.data);
-    const status = asRecord(data?.item)?.status;
-    if (status !== undefined && status !== "completed" && status !== "success") return false;
-    // Native file changes have item.changes. A linked snapshot projects
-    // those entries to files. Do not infer ownership from path suffixes.
-    const changes = asRecord(data?.item)?.changes ?? data?.files;
-    const prefix = root ? root.replace(/\/+$/, "") + "/" : undefined;
-    return Array.isArray(changes) && changes.some(entry => {
-      const path = asRecord(entry)?.path;
-      return typeof path === "string" && (changed.has(path) ||
-        (prefix !== undefined && path.startsWith(prefix) && changed.has(path.slice(prefix.length))));
-    });
+    // Claude also closes unfinished tools on turn completion. Only a real
+    // successful result for the same tool use corroborates an Edit or Write.
+    if (data?.toolName !== undefined) {
+      const result = asRecord(data.result);
+      return (
+        (data.toolName === "Edit" || data.toolName === "Write") &&
+        typeof payload.toolCallId === "string" &&
+        payload.toolCallId.length > 0 &&
+        result?.type === "tool_result" &&
+        result.tool_use_id === payload.toolCallId &&
+        (result.is_error === false || result.is_error === undefined) &&
+        matches(asRecord(data.input)?.file_path)
+      );
+    }
+    // Never use projected data.files. It is a lossy display summary.
+    const item = asRecord(data?.item);
+    return (
+      item?.type === "fileChange" &&
+      item.status === "completed" &&
+      Array.isArray(item.changes) &&
+      item.changes.some((entry) => matches(asRecord(entry)?.path))
+    );
   });
 }
 

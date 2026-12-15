@@ -13,6 +13,8 @@ import {
   MessageId,
   ProjectId,
   ThreadId,
+  type OrchestrationAgentMessageSource,
+  type TurnId,
   type PeerMessageLimits,
   DEFAULT_PEER_MESSAGE_LIMITS,
   type ModelSelection,
@@ -158,6 +160,11 @@ export interface RemoteAgentsShape {
     { readonly phase: AgentPhase; readonly turns: ReadonlyArray<RemoteReadTurn> },
     RemoteAgentError
   >;
+  /** Re-read the original assignment after its delivery, never the most recent turn by implication. */
+  readonly verifyRevision: (
+    record: RemoteAgentRecord,
+    binding: NonNullable<OrchestrationAgentMessageSource["linkedResult"]>,
+  ) => Effect.Effect<boolean>;
   readonly stop: (
     record: RemoteAgentRecord,
     options: { readonly archive: boolean },
@@ -179,6 +186,7 @@ export interface RemoteAgentsShape {
       readonly peer?: boolean;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
       readonly replyPath?: ReadonlyArray<ThreadId> | undefined;
+      readonly revisionOf?: TurnId | undefined;
       readonly receiptId?: string;
     },
   ) => Effect.Effect<
@@ -234,6 +242,7 @@ const make = Effect.gen(function* () {
       readonly answering?: string;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
       readonly replyPath?: ReadonlyArray<ThreadId> | undefined;
+      readonly revisionOf?: TurnId | undefined;
       readonly messageId: string;
       readonly text: string;
       readonly replyTo: string;
@@ -324,6 +333,7 @@ const make = Effect.gen(function* () {
             source: {
               kind: "agent",
               ...(input.replyPath ? { replyPath: input.replyPath } : {}),
+              ...(input.revisionOf ? { revisionOf: input.revisionOf } : {}),
               ...(current.handoffHomeMachine
                 ? {
                     placementHome: {
@@ -868,6 +878,7 @@ const make = Effect.gen(function* () {
                   text: input.text,
                   replyTo: input.replyTo ?? input.sender.id,
                   ...(input.replyPath ? { replyPath: input.replyPath } : {}),
+                  ...(input.revisionOf ? { revisionOf: input.revisionOf } : {}),
                   sender: input.sender,
                   queuedAt: createdAt,
                   ...(input.replyTo === null ? { noResult: true as const } : {}),
@@ -908,6 +919,7 @@ const make = Effect.gen(function* () {
                 text: input.text,
                 replyTo: input.replyTo ?? input.sender.id,
                 ...(input.replyPath ? { replyPath: input.replyPath } : {}),
+                ...(input.revisionOf ? { revisionOf: input.revisionOf } : {}),
                 queuedAt: createdAt,
                 sender: input.sender,
                 ...(input.peer && input.replyTo === null ? { noResult: true as const } : {}),
@@ -921,6 +933,7 @@ const make = Effect.gen(function* () {
         origin: input.peer ? "peer" : "follow-up",
         peerMessageLimits: input.peerMessageLimits,
         replyPath: input.replyPath,
+        revisionOf: input.revisionOf,
         ...(answering ? { answering } : {}),
         messageId,
         text: input.text,
@@ -943,6 +956,7 @@ const make = Effect.gen(function* () {
         origin: "queue",
         peerMessageLimits: next.peerMessageLimits,
         replyPath: next.replyPath,
+        revisionOf: next.revisionOf,
         messageId: next.messageId,
         text: next.text,
         replyTo: next.replyTo,
@@ -1006,6 +1020,41 @@ const make = Effect.gen(function* () {
         ),
       ),
     read,
+    verifyRevision: (record, binding) =>
+      Effect.gen(function* () {
+        if (
+          record.state !== "open" ||
+          record.handoff ||
+          record.stoppingAt ||
+          record.waitId ||
+          binding.machineId !== record.machineId ||
+          binding.projectId !== record.peerProjectId
+        )
+          return false;
+        const detail = Option.getOrUndefined(yield* readView(record, 16));
+        if (
+          !detail ||
+          detail.thread.id !== record.threadId ||
+          detail.thread.projectId !== binding.projectId ||
+          detail.thread.archivedAt !== null ||
+          detail.thread.deletedAt !== null
+        )
+          return false;
+        const request = detail.thread.messages.find(
+          (m) => m.id === binding.requestId && m.role === "user",
+        );
+        return (
+          request?.source?.kind === "agent" &&
+          request.source.threadId === binding.recipient &&
+          detail.page?.agentTurns?.some(
+            (t) =>
+              t.requestId === binding.requestId &&
+              t.turnId === binding.turnId &&
+              t.state === "completed" &&
+              t.verifiedEdit === true,
+          ) === true
+        );
+      }).pipe(Effect.orElseSucceed(() => false)),
     stop: (record, options) =>
       write(
         record.homeProjectId,

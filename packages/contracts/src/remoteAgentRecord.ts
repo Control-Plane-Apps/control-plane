@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 import { AgentHandoffPhase, AgentWorkspaceCheckpoint } from "./agentPlacement.ts";
 import { PeerMessageLimits } from "./assistants.ts";
-import { ThreadId } from "./baseSchemas.ts";
+import { ThreadId, TurnId } from "./baseSchemas.ts";
 import { RuntimeMode } from "./orchestration.ts";
 
 import { AgentPhase } from "./agentPhase.ts";
@@ -31,6 +31,7 @@ export const RemoteAgentQueuedSend = Schema.Struct({
   replyTo: Schema.String,
   replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
   noResult: Schema.optionalKey(Schema.Literal(true)),
+  revisionOf: Schema.optionalKey(TurnId),
   queuedAt: Schema.String,
   baselineTurnId: Schema.optionalKey(Schema.NullOr(Schema.String)),
   sender: Schema.optionalKey(Schema.Struct({ id: Schema.String, title: Schema.String })),

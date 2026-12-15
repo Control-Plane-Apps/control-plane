@@ -641,8 +641,18 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
   handoffWorkerId: Schema.optionalKey(ThreadId),
   /** Senders in this causal reply chain, ending with threadId. Absent on independent work. */
   replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
-  /** Linked bridge verified an edit against this exact result turn's checkpoint. */
-  verifiedEditTurnId: Schema.optionalKey(TurnId),
+  /** Binding for a fresh checkpoint read after delivery, never proof of an edit. */
+  linkedResult: Schema.optionalKey(
+    Schema.Struct({
+      machineId: TrimmedNonEmptyString,
+      projectId: ProjectId,
+      requestId: MessageId,
+      turnId: TurnId,
+      recipient: ThreadId,
+    }),
+  ),
+  /** A worker can clarify an authorized revision without losing its ancestors. */
+  revisionOf: Schema.optionalKey(TurnId),
   /** The thread this request's result goes to. Absent: nothing is sent back. */
   replyTo: Schema.optional(ThreadId),
   placementHome: Schema.optionalKey(
@@ -1260,6 +1270,7 @@ export const OrchestrationThreadDetailPage = Schema.Struct({
         requestId: MessageId,
         turnId: TurnId,
         state: OrchestrationLatestTurnState,
+        verifiedEdit: Schema.optionalKey(Schema.Literal(true)),
       }),
     ),
   ),

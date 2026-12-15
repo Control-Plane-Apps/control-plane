@@ -1,7 +1,5 @@
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import {
-  CheckpointRef,
-  EventId,
   ProjectId,
   MessageId,
   TurnId,
@@ -25,7 +23,7 @@ import { PeerError } from "./AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "./AgentMachines.ts";
 import { recoverOutageHold } from "./recoverOutageHold.ts";
 import { RemoteAgentBridge, makeRemoteAgentBridge } from "./RemoteAgentBridge.ts";
-import { RemoteAgentsLive } from "./RemoteAgents.ts";
+import { RemoteAgents, RemoteAgentsLive } from "./RemoteAgents.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts";
 import {
   MemoryRemoteAgentStore,
@@ -185,8 +183,9 @@ const harness = (options: HarnessOptions = {}) => {
   const layer = Layer.effect(RemoteAgentBridge, makeRemoteAgentBridge).pipe(
     Layer.provideMerge(services),
   );
-  const run = <A, E>(effect: Effect.Effect<A, E, RemoteAgentBridge | RemoteAgentStore>) =>
-    effect.pipe(Effect.provide(layer));
+  const run = <A, E>(
+    effect: Effect.Effect<A, E, RemoteAgentBridge | RemoteAgentStore | RemoteAgents>,
+  ) => effect.pipe(Effect.provide(layer));
   const pushes = () => appended.filter((command) => command.type === "thread.message.user.append");
   return { peer, detail, run, appended, enqueued, pushes, threads };
 };
@@ -317,38 +316,62 @@ describe("RemoteAgentBridge delivery", () => {
     }),
   );
 
-  for (const mode of ["verified", "other-turn", "no-map", "failed-tool", "empty-diff"] as const) {
-    it.effect("anchors linked revision evidence to the exact request: " + mode, () =>
+  it.effect(
+    "rechecks a late linked checkpoint after delivery, binding the original request, turn and placement",
+    () =>
       Effect.gen(function* () {
         const h = harness();
-        const current = TurnId.make("turn-1");
-        if (mode !== "no-map") h.detail.agentTurns = [
-          {requestId: MessageId.make(request().messageId), turnId: current, state:"completed"},
-        ];
-        yield* h.run(Effect.gen(function* () {
-          const bridge = yield* RemoteAgentBridge;
-          yield* seed(h, {}, { latestTurn: completedTurn() }, finishedMessages);
-          const turnId = mode === "other-turn" ? TurnId.make("other") : current;
-          h.peer.details.set("remote-1", {
-            ...h.peer.details.get("remote-1"),
-            checkpoints: [{
-              turnId, checkpointRef: CheckpointRef.make("refs/test/linked"), checkpointTurnCount: 1,
-              status: "ready", completedAt: TEST_NOW, assistantMessageId: null,
-              files: mode === "empty-diff" ? [] : [{path:"src/a.ts", kind:"modified", additions:1, deletions:0}],
-            }],
-            activities: [{
-              id:EventId.make("edit"), kind:"tool.completed", tone:"tool", summary:"Edit", turnId, createdAt:TEST_NOW,
-              payload:{ itemType:"file_change", status: mode === "failed-tool" ? "failed" : "completed", data:{files:[{path:"src/a.ts"}]} },
-            }],
-          });
-          yield* bridge.pollOnce;
-        }));
-        const source = h.pushes()[0]?.message.source;
-        expect(source).toMatchObject({replyPath:[COORDINATOR,"remote-1"]});
-        expect(source?.kind === "agent" && source.verifiedEditTurnId).toBe(mode === "verified" ? current : undefined);
+        const turnId = TurnId.make("turn-1");
+        const requestId = MessageId.make(request().messageId);
+        const mapped = { requestId, turnId, state: "completed" as const };
+        h.detail.agentTurns = [mapped];
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const remote = yield* RemoteAgents;
+            const store = yield* RemoteAgentStore;
+            yield* seed(h, {}, { latestTurn: completedTurn() }, finishedMessages);
+            const prior = h.peer.details.get("remote-1")!;
+            h.peer.details.set("remote-1", {
+              ...prior,
+              messages: prior.messages!.map((m) =>
+                m.id === requestId
+                  ? { ...m, source: { kind: "agent" as const, threadId: COORDINATOR } }
+                  : m,
+              ),
+            });
+            yield* bridge.pollOnce;
+            const record = Option.getOrThrow(yield* store.get("remote-1"));
+            expect(record.inFlight).toBeNull();
+            const source = h.pushes()[0]?.message.source;
+            const binding = source?.kind === "agent" ? source.linkedResult : undefined;
+            expect(binding).toEqual({
+              turnId,
+              requestId,
+              machineId: "mini",
+              projectId: "peer-project",
+              recipient: COORDINATOR,
+            });
+            if (!binding) return;
+            expect(yield* remote.verifyRevision(record, binding)).toBe(false);
+            h.detail.agentTurns = [{ ...mapped, verifiedEdit: true }];
+            expect(yield* remote.verifyRevision(record, binding)).toBe(true);
+            for (const wrong of [
+              { machineId: "other" },
+              { projectId: ProjectId.make("elsewhere") },
+              { turnId: TurnId.make("wrong") },
+              { requestId: MessageId.make("other") },
+              { recipient: STANDING },
+            ]) {
+              expect(yield* remote.verifyRevision(record, { ...binding, ...wrong })).toBe(false);
+            }
+            h.detail.agentTurns = undefined;
+            expect(yield* remote.verifyRevision(record, binding)).toBe(false);
+            expect(h.pushes()).toHaveLength(1);
+          }),
+        );
       }),
-    );
-  }
+  );
 
   it.effect("keeps a completed request until its detail can be read", () =>
     Effect.gen(function* () {

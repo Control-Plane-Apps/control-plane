@@ -40,6 +40,34 @@ function toPersistenceSqlOrDecodeError(sqlOperation: string, decodeOperation: st
       : toPersistenceSqlError(sqlOperation)(cause);
 }
 
+export const makeRequestEdits = (sql: SqlClient.SqlClient) =>
+  SqlSchema.findOneOption({
+    Request: Schema.Struct({
+      threadId: ThreadId,
+      messageId: MessageId,
+      continuation: Schema.NullOr(TurnId),
+    }),
+    Result: Schema.Struct({
+      turnId: TurnId,
+      files: Schema.fromJsonString(Schema.Array(OrchestrationCheckpointFile)),
+      payloads: Schema.fromJsonString(Schema.Array(Schema.Unknown)),
+      root: Schema.NullOr(Schema.String),
+    }),
+    execute: ({ threadId, messageId, continuation }) => sql`
+      SELECT t.turn_id AS "turnId", t.checkpoint_files_json AS files,
+        coalesce(w.worktree_path, p.workspace_root) AS root,
+        (SELECT json_group_array(json(a.payload_json)) FROM projection_thread_activities a
+         WHERE a.thread_id = t.thread_id AND a.turn_id = t.turn_id AND a.kind = 'tool.completed'
+           AND json_extract(a.payload_json, '$.itemType') = 'file_change') AS payloads
+      FROM projection_turns t
+      JOIN projection_threads w ON w.thread_id = t.thread_id
+      JOIN projection_projects p ON p.project_id = w.project_id
+      WHERE t.thread_id = ${threadId} AND t.state = 'completed' AND t.checkpoint_status = 'ready'
+        AND ${continuation === null ? sql`t.pending_message_id = ${messageId}` : sql`t.turn_id = ${continuation} AND t.pending_message_id IS NULL`}
+      ORDER BY t.row_id DESC LIMIT 1
+    `,
+  });
+
 const makeProjectionTurnRepository = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
@@ -236,32 +264,7 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
       `,
   });
 
-  const requestEdits = SqlSchema.findOneOption({
-    Request: Schema.Struct({
-      threadId: ThreadId,
-      messageId: MessageId,
-      continuation: Schema.NullOr(TurnId),
-    }),
-    Result: Schema.Struct({
-      turnId: TurnId,
-      files: Schema.fromJsonString(Schema.Array(OrchestrationCheckpointFile)),
-      payloads: Schema.fromJsonString(Schema.Array(Schema.Unknown)),
-      root: Schema.NullOr(Schema.String),
-    }),
-    execute: ({ threadId, messageId, continuation }) => sql`
-      SELECT t.turn_id AS "turnId", t.checkpoint_files_json AS files,
-        coalesce(w.worktree_path, p.workspace_root) AS root,
-        (SELECT json_group_array(json(a.payload_json)) FROM projection_thread_activities a
-         WHERE a.thread_id = t.thread_id AND a.turn_id = t.turn_id AND a.kind = 'tool.completed'
-           AND json_extract(a.payload_json, '$.itemType') = 'file_change') AS payloads
-      FROM projection_turns t
-      JOIN projection_threads w ON w.thread_id = t.thread_id
-      JOIN projection_projects p ON p.project_id = w.project_id
-      WHERE t.thread_id = ${threadId} AND t.state = 'completed' AND t.checkpoint_status = 'ready'
-        AND ${continuation === null ? sql`t.pending_message_id = ${messageId}` : sql`t.turn_id = ${continuation} AND t.pending_message_id IS NULL`}
-      ORDER BY t.row_id DESC LIMIT 1
-    `,
-  });
+  const requestEdits = makeRequestEdits(sql);
 
   // Match findOwedContinuations by row order. A newer prompt may have
   // started between the result append and the manager reading it.

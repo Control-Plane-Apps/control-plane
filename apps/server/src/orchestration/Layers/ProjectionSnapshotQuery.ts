@@ -20,6 +20,7 @@ import {
   OrchestrationShellSnapshot,
   OrchestrationThread,
   OrchestrationThreadDetailSnapshot,
+  OrchestrationThreadDetailPage,
   ProjectAssistant,
   type RemoteAgentRecord,
   ProjectScript,
@@ -78,7 +79,8 @@ import {
   decodeThreadDetailPageCursor,
   encodeThreadDetailPageCursor,
 } from "../threadDetailCursor.ts";
-import { projectActivityPayload } from "../ActivityPayloadProjection.ts";
+import { makeRequestEdits } from "../../persistence/Layers/ProjectionTurns.ts";
+import { hasCheckpointedEdit, projectActivityPayload } from "../ActivityPayloadProjection.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "./ProjectionPipeline.ts";
 import {
@@ -554,6 +556,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   const threadBackgroundLiveness = yield* ThreadBackgroundLivenessService;
   const threadPlanProgress = yield* ThreadPlanProgressService;
   const sql = yield* SqlClient.SqlClient;
+  const requestEdits = makeRequestEdits(sql);
   const repositoryIdentityResolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const formattedNotices = new Map<ThreadId, { source: string; text: string }>();
   function shellNotice(
@@ -4059,13 +4062,55 @@ pending_approval_requests AS (
                   .map((m) => m.id),
               )
             : undefined;
-          const agentTurns =
-            visible &&
-            windowRows.flatMap((row) =>
-              row.requestId && visible.has(row.requestId) && row.turnKey && row.state !== "pending"
-                ? [{ requestId: row.requestId, turnId: TurnId.make(row.turnKey), state: row.state }]
-                : [],
-            );
+          const agentTurns:
+            | Array<NonNullable<OrchestrationThreadDetailPage["agentTurns"]>[number]>
+            | undefined = visible ? [] : undefined;
+          if (visible && agentTurns)
+            for (const row of windowRows) {
+              if (
+                !row.requestId ||
+                !visible.has(row.requestId) ||
+                !row.turnKey ||
+                row.state === "pending"
+              )
+                continue;
+              const requestId = row.requestId;
+              const turnId = TurnId.make(row.turnKey);
+              const state = row.state;
+              let verifiedEdit = false;
+              const checkpoint = thread.value.checkpoints.find((c) => c.turnId === turnId);
+              if (
+                state === "completed" &&
+                checkpoint?.status === "ready" &&
+                checkpoint.files.length
+              ) {
+                // Use raw worker evidence in this transaction. Client activity
+                // previews can be truncated or contain paths from unrelated tools.
+                const edit = Option.getOrUndefined(
+                  yield* requestEdits({
+                    threadId,
+                    messageId: requestId,
+                    continuation: null,
+                  }).pipe(
+                    Effect.mapError(
+                      toPersistenceSqlOrDecodeError(
+                        "ProjectionSnapshotQuery.getThreadDetailSnapshot:edits:query",
+                        "ProjectionSnapshotQuery.getThreadDetailSnapshot:edits:decode",
+                      ),
+                    ),
+                  ),
+                );
+                verifiedEdit =
+                  edit?.turnId === turnId &&
+                  hasCheckpointedEdit(edit.files, edit.payloads, edit.root);
+              }
+              agentTurns.push({
+                requestId,
+                turnId,
+                state,
+                ...(verifiedEdit ? { verifiedEdit: true } : {}),
+              });
+            }
           return Option.some({
             snapshotSequence,
             thread: thread.value,

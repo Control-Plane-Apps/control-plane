@@ -27,7 +27,11 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { TestClock } from "effect/testing";
 
 import { RemoteAgents } from "../agentMachines/RemoteAgents.ts";
-import { localOnlyRemoteAgents, makeRecord, RemoteAgentsLocalOnly } from "../agentMachines/testFixtures.ts";
+import {
+  localOnlyRemoteAgents,
+  makeRecord,
+  RemoteAgentsLocalOnly,
+} from "../agentMachines/testFixtures.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { ThreadsToolkitHandlersLive } from "../mcp/toolkits/threads/handlers.ts";
 import { ThreadsToolkit } from "../mcp/toolkits/threads/tools.ts";
@@ -2648,7 +2652,7 @@ describe("Causal agent replies", () => {
           {
             itemType: "file_change",
             status: "completed",
-            data: { item: { changes: [{ path }] } },
+            data: { item: { type: "fileChange", status: "completed", changes: [{ path }] } },
           },
           turnId,
         );
@@ -2665,12 +2669,18 @@ describe("Causal agent replies", () => {
           createdAt: yield* f.now,
         });
       });
-    return { ...f, worker, other, send, peer, edit };
+    const human = (id: ThreadId) =>
+      Effect.gen(function* () {
+        yield* f.startTurn(id, M("human-" + id));
+        yield* f.finishTurn(id, T("human-" + id), "Ready");
+      });
+    return { ...f, worker, other, send, peer, edit, human };
   });
 
   it.effect("stops a worker peer bounce through a managed cp_thread_send before the result", () =>
     Effect.gen(function* () {
       const f = yield* helpers;
+      yield* f.human(f.worker);
       yield* f.peer(f.worker, COORDINATOR, "Question");
       yield* f.beginTurn(COORDINATOR, T("peer"));
       yield* f.send(COORDINATOR, f.worker, "Response");
@@ -2687,20 +2697,143 @@ describe("Causal agent replies", () => {
     }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
   );
 
+  it.effect("does not use a prior human or pending human as permission during adoption", () =>
+    Effect.gen(function* () {
+      const f = yield* helpers;
+      const attempt = () => f.send(COORDINATOR, f.worker, "Repeat").pipe(Effect.flip);
+      yield* attempt();
+      yield* f.human(COORDINATOR);
+      yield* f.request(f.worker, M("initial"), COORDINATOR);
+      yield* f.finishTurn(f.worker, T("initial"), "No change");
+      yield* f.withReactor(() => Effect.void);
+      yield* attempt();
+      yield* f.finishTurn(COORDINATOR, T("result"), "Received");
+      yield* f.startTurn(COORDINATOR, M("incoming-human"));
+      yield* attempt();
+      assert.lengthOf(yield* f.userMessages(f.worker), 1);
+      assert.lengthOf(yield* f.activities(COORDINATOR, "agent-reply.cycle"), 3);
+      yield* f.beginTurn(COORDINATOR, T("incoming-human"));
+      yield* f.send(COORDINATOR, f.worker, "Repeat");
+      assert.lengthOf(yield* f.userMessages(f.worker), 2);
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  );
+
+  it.effect(
+    "keeps worker ancestry across fan-out and allows a scheduled review and durable testing handoff",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* helpers;
+        yield* f.human(COORDINATOR);
+        yield* f.send(COORDINATOR, f.worker, "Review");
+        yield* f.finishTurn(f.worker, T("review"), "Done");
+        yield* f.withReactor(() => Effect.void);
+        yield* f.beginTurn(COORDINATOR, T("report"));
+        yield* f.send(COORDINATOR, f.other, "Test");
+        yield* f.endTurn(COORDINATOR, T("report"), "Sent");
+        yield* f.finishTurn(f.other, T("test"), "Done");
+        yield* f.withReactor(() => Effect.void);
+        yield* f.beginTurn(COORDINATOR, T("report2"));
+        yield* f.send(COORDINATOR, f.worker, "Review").pipe(Effect.flip);
+        yield* f.endTurn(COORDINATOR, T("report2"), "Held");
+        yield* f.startTurn(COORDINATOR, M("cp-schedule:project-personal:review:1"), {
+          kind: "agent",
+          scheduleId: "review",
+        });
+        yield* f.beginTurn(COORDINATOR, T("scheduled"));
+        yield* f.send(COORDINATOR, f.worker, "Review");
+        yield* f.endTurn(COORDINATOR, T("scheduled"), "Sent");
+        const taskId = TaskId.make("verify");
+        yield* f.dispatch({
+          type: "task.create",
+          commandId: CommandId.make("create-verify"),
+          taskId,
+          title: "Independent tests",
+          home: { kind: "date", date: "2026-09-30" },
+          createdAt: NOW,
+        });
+        yield* f.dispatch({
+          type: "task.handoff",
+          commandId: CommandId.make(taskHandoffDeliveryId(COORDINATOR, "verify")),
+          taskId,
+          handoff: { kind: "coordinator", threadId: COORDINATOR, at: NOW },
+          deliver: { taskIds: [taskId] },
+          createdAt: NOW,
+        });
+        yield* f.withReactor(() => Effect.void);
+        yield* f.beginTurn(COORDINATOR, T("handoff"));
+        yield* f.send(COORDINATOR, f.other, "Test");
+        assert.lengthOf(yield* f.userMessages(f.worker), 2);
+        assert.lengthOf(yield* f.userMessages(f.other), 2);
+        assert.lengthOf(yield* f.activities(COORDINATOR, "agent-reply.cycle"), 1);
+      }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  );
+
+  it.effect(
+    "allows worker clarification on a verified revision without clearing earlier edges",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* helpers;
+        yield* f.human(COORDINATOR);
+        yield* f.send(COORDINATOR, f.worker, "Edit");
+        yield* f.finishTurn(f.worker, T("edit"), "Edited");
+        yield* f.withReactor(() => Effect.void);
+        yield* f.beginTurn(COORDINATOR, T("result"));
+        yield* f.send(COORDINATOR, f.worker, "Revise").pipe(Effect.flip);
+        yield* f.edit(T("edit"));
+        yield* f.send(COORDINATOR, f.worker, "Revise");
+        yield* f.endTurn(COORDINATOR, T("result"), "Sent");
+        yield* f.beginTurn(f.worker, T("revision"));
+        yield* f.peer(f.worker, COORDINATOR, "Which part?");
+        yield* f.beginTurn(COORDINATOR, T("clarification"));
+        yield* f.send(COORDINATOR, f.worker, "Revise").pipe(Effect.flip);
+        assert.lengthOf(yield* f.userMessages(f.worker), 2);
+        assert.isEmpty(yield* f.activities(f.worker, "agent-reply.cycle"));
+      }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  );
+
   it.effect("requires fresh linked edit evidence and valid ancestry even after a restart", () =>
     Effect.gen(function* () {
       const linked = A("linked");
       const paths: Array<ReadonlyArray<ThreadId>> = [];
-      const f = yield* helpers.pipe(Effect.provide(Layer.mock(RemoteAgents)({
-        ...localOnlyRemoteAgents,
-        find: () => Effect.succeed([makeRecord({homeProjectId: PROJECT, threadId: linked, creatorThreadId: COORDINATOR})]),
-        send: (_, input) => Effect.sync(() => { paths.push(input.replyPath ?? []); return {queued: false}; }),
-      })));
+      const f = yield* helpers.pipe(
+        Effect.provide(
+          Layer.mock(RemoteAgents)({
+            ...localOnlyRemoteAgents,
+            find: () =>
+              Effect.succeed([
+                makeRecord({
+                  homeProjectId: PROJECT,
+                  threadId: linked,
+                  creatorThreadId: COORDINATOR,
+                }),
+              ]),
+            verifyRevision: () => Effect.succeed(true),
+            send: (_, input) =>
+              Effect.sync(() => {
+                paths.push(input.replyPath ?? []);
+                return { queued: false };
+              }),
+          }),
+        ),
+      );
       for (const mode of ["legacy", "empty", "progress", "replayed", "wrong-origin"] as const) {
         yield* f.startTurn(COORDINATOR, pushIdOf(linked, M("request-" + mode)), {
-          kind: "agent", threadId: linked,
-          ...(mode === "legacy" ? {} : { replyPath: [mode === "wrong-origin" ? f.other : COORDINATOR, linked] }),
-          ...(mode === "empty" ? {} : { verifiedEditTurnId: T("linked-edit") }),
+          kind: "agent",
+          threadId: linked,
+          ...(mode === "legacy"
+            ? {}
+            : { replyPath: [mode === "wrong-origin" ? f.other : COORDINATOR, linked] }),
+          ...(mode === "empty"
+            ? {}
+            : {
+                linkedResult: {
+                  requestId: M("request-" + mode),
+                  machineId: "mini",
+                  projectId: ProjectId.make("peer-project"),
+                  recipient: COORDINATOR,
+                  turnId: T("linked-edit"),
+                },
+              }),
         });
         yield* f.beginTurn(COORDINATOR, T(mode));
         yield* f.withReactor(() => Effect.void);
@@ -2717,6 +2850,7 @@ describe("Causal agent replies", () => {
   it.effect("retains the last adopted result without an active turn until a fresh human turn", () =>
     Effect.gen(function* () {
       const f = yield* helpers;
+      yield* f.human(COORDINATOR);
       yield* f.send(COORDINATOR, f.worker, "Initial work");
       yield* f.finishTurn(f.worker, T("answer"), "Ready");
       yield* f.withReactor(() => Effect.void);
@@ -2794,6 +2928,7 @@ describe("Causal agent replies", () => {
       const { worker } = f;
       yield* f.withReactor((drain) =>
         Effect.gen(function* () {
+          yield* f.human(worker);
           yield* f.peer(worker, COORDINATOR, "Clarify");
           yield* f.beginTurn(COORDINATOR, T("clarify"));
           yield* f.send(COORDINATOR, worker, "Check pricing");
@@ -2852,6 +2987,7 @@ describe("Causal agent replies", () => {
     Effect.gen(function* () {
       const f = yield* helpers;
       const { worker } = f;
+      yield* f.human(worker);
       yield* f.send(worker, COORDINATOR, "Clarify.");
       yield* f.beginTurn(COORDINATOR, T("answer"));
       yield* f.send(COORDINATOR, worker, "Revise.");
@@ -2862,7 +2998,7 @@ describe("Causal agent replies", () => {
       yield* f.beginTurn(COORDINATOR, T("result"));
       yield* f.send(COORDINATOR, worker, "Revise.");
       yield* f.send(COORDINATOR, worker, "Another revision").pipe(Effect.flip);
-      assert.lengthOf(yield* f.userMessages(worker), 2);
+      assert.lengthOf(yield* f.userMessages(worker), 3);
       const sql = yield* SqlClient.SqlClient;
       const revision = yield* sql<{ sender: string }>`
         SELECT value AS sender FROM json_each((
@@ -2870,18 +3006,16 @@ describe("Causal agent replies", () => {
           WHERE thread_id = ${worker} AND role = 'user' ORDER BY rowid DESC LIMIT 1
         ), '$.replyPath') ORDER BY key
       `;
-      assert.deepStrictEqual(revision.map(row => row.sender), [
-        worker,
-        COORDINATOR,
-        worker,
-        COORDINATOR,
-      ]);
+      assert.deepStrictEqual(
+        revision.map((row) => row.sender),
+        [worker, COORDINATOR, worker, COORDINATOR],
+      );
       yield* f.endTurn(COORDINATOR, T("result"), "Assigned.");
       yield* f.finishTurn(worker, T("second"), "Done.");
       yield* f.withReactor(() => Effect.void);
       yield* f.beginTurn(COORDINATOR, T("no-new-edit"));
       yield* f.send(COORDINATOR, worker, "Revise.").pipe(Effect.flip);
-      assert.lengthOf(yield* f.userMessages(worker), 2);
+      assert.lengthOf(yield* f.userMessages(worker), 3);
     }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
   );
 
@@ -2924,6 +3058,8 @@ describe("Causal agent replies", () => {
       Effect.gen(function* () {
         const f = yield* helpers;
         const { worker, other } = f;
+        yield* f.human(worker);
+        yield* f.human(other);
         yield* f.send(worker, COORDINATOR, "Please reply");
         yield* f.beginTurn(COORDINATOR, T("reply"));
         yield* f.send(COORDINATOR, worker, "Your turn");
@@ -2964,6 +3100,7 @@ describe("Causal agent replies", () => {
       Effect.gen(function* () {
         const f = yield* helpers;
         const { worker, other } = f;
+        yield* f.human(COORDINATOR);
         yield* f.send(COORDINATOR, worker, "One");
         yield* f.beginTurn(worker, T("one"));
         yield* f.send(worker, other, "Two");

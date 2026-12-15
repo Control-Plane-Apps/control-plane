@@ -30,7 +30,6 @@ import * as Struct from "effect/Struct";
 import * as Random from "effect/Random";
 import type * as Scope from "effect/Scope";
 
-import { hasCheckpointedEdit } from "../orchestration/ActivityPayloadProjection.ts";
 import { AgentCompletionReactor } from "../orchestration/AgentCompletionReactor.ts";
 import { isOrchestrationCommandRejection } from "../orchestration/Errors.ts";
 import { agentPushId } from "../orchestration/agentProtocol.ts";
@@ -204,7 +203,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     outcome: AgentResultOutcome,
     text: string | null,
     idSuffix = "",
-    verifiedEditTurnId?: TurnId,
+    resultTurnId?: TurnId,
   ) {
     const resolved = yield* resolveRecipient(
       record,
@@ -245,11 +244,19 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           source: {
             kind: "agent",
             threadId: ThreadId.make(record.threadId),
-            ...(verifiedEditTurnId &&
+            ...(resultTurnId &&
             resolved.target === request.replyTo &&
             !isRemotePeerRequestId(request.messageId) &&
             !request.answeredPeerMessageId
-              ? { verifiedEditTurnId }
+              ? {
+                  linkedResult: {
+                    machineId: record.machineId,
+                    projectId: ProjectId.make(record.peerProjectId),
+                    requestId: MessageId.make(request.messageId),
+                    turnId: resultTurnId,
+                    recipient: resolved.target,
+                  },
+                }
               : {}),
             replyPath: [
               ...(request.replyPath ??
@@ -314,7 +321,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       }
       const thread = Option.getOrNull(detail)?.thread;
       let text: string | null | undefined;
-      let verifiedEditTurnId: TurnId | undefined;
+      let resultTurnId: TurnId | undefined;
       let nextCursor: string | undefined;
       if (verdict.startFailure) {
         const failure = remoteStartFailureDetail({
@@ -341,22 +348,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         }
         const evidence = page?.agentTurns;
         const own = evidence?.find((turn) => turn.requestId === request.messageId);
-        if (own?.state === "completed") {
-          const checkpoint = thread.checkpoints.find(
-            (c) => c.turnId === own.turnId && c.status === "ready",
-          );
-          if (
-            checkpoint &&
-            hasCheckpointedEdit(
-              checkpoint.files,
-              thread.activities
-                .filter((a) => a.turnId === own.turnId && a.kind === "tool.completed")
-                .map((a) => a.payload),
-              thread.worktreePath ?? record.workspaceRoot,
-            )
-          )
-            verifiedEditTurnId = own.turnId;
-        }
+        // Checkpoints can arrive after this poll. Persist the attribution,
+        // release the queue, and check progress only if a revision is requested.
+        if (own?.state === "completed") resultTurnId = own.turnId;
         // Older peers supply no map. Only an unambiguous latest request
         // can use their shell outcome. An empty map explicitly proves less.
         if ((!cursor && evidence === undefined) || (own && own.state !== "running")) {
@@ -423,7 +417,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         wait.notified = true;
         return;
       }
-      const delivered = yield* deliver(record, request, outcome, text, "", verifiedEditTurnId);
+      const delivered = yield* deliver(record, request, outcome, text, "", resultTurnId);
       if (!delivered) return;
     }
     // The agent stays open for follow-ups, as a local one does: only the

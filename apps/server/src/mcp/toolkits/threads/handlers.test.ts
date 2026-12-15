@@ -5,6 +5,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  TurnId,
   type OrchestrationCommand,
   type OrchestrationProjectShell,
   type OrchestrationThreadShell,
@@ -229,7 +230,20 @@ const makeHarness = Effect.fn("makeThreadsToolkitHarness")(function* (
               ]
             : [],
         ),
-      getThreadShellById: (threadId) => Effect.succeed(Option.fromNullishOr(byId.get(threadId))),
+      getThreadShellById: (threadId) =>
+        Effect.succeed(
+          Option.map(Option.fromNullishOr(byId.get(threadId)), (thread) => ({
+            ...thread,
+            latestTurn: {
+              turnId: TurnId.make("human-" + threadId),
+              state: "completed" as const,
+              requestedAt: NOW,
+              startedAt: NOW,
+              completedAt: NOW,
+              assistantMessageId: null,
+            },
+          })),
+        ),
       getProjectShellById: (projectId) =>
         Effect.succeed(Option.fromNullishOr(projectById.get(projectId))),
       getShellSnapshot: () =>
@@ -251,12 +265,37 @@ const makeHarness = Effect.fn("makeThreadsToolkitHarness")(function* (
   );
   const repositories = Layer.mergeAll(
     Layer.mock(ProjectionThreadMessageRepository)({
+      getByMessageId: ({ messageId }) =>
+        Effect.succeed(
+          Option.some(
+            userMessage(ThreadId.make(messageId.slice("human-".length)), messageId, "User request"),
+          ),
+        ),
       listByThreadId: ({ threadId }) => messagesOf(threadId),
     }),
     Layer.mock(AgentLineage)({
       creatorOf: (threadId) => Effect.succeed(creators.get(threadId) ?? null),
     }),
     Layer.mock(ProjectionTurnRepository)({
+      getByTurnId: ({ threadId, turnId }) =>
+        Effect.succeed(
+          Option.some({
+            threadId,
+            turnId,
+            pendingMessageId: MessageId.make(turnId),
+            state: "completed" as const,
+            requestedAt: NOW,
+            startedAt: NOW,
+            completedAt: NOW,
+            assistantMessageId: null,
+            sourceProposedPlanThreadId: null,
+            sourceProposedPlanId: null,
+            checkpointTurnCount: null,
+            checkpointRef: null,
+            checkpointStatus: null,
+            checkpointFiles: [],
+          }),
+        ),
       getPendingTurnStartByThreadId: ({ threadId }) => {
         const requestedAt = options.pendingStarts?.get(threadId);
         return Effect.succeed(
