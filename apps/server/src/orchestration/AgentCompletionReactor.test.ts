@@ -1229,6 +1229,34 @@ describe("AgentCompletionReactor", () => {
   );
 
   test(
+    "releases only the exact managed start interrupted before adoption",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.createProject;
+      const agent = A("pending-stop");
+      yield* f.createThread(agent, "Worker", { createdBy: COORDINATOR });
+      const first = M("pending-one");
+      const next = M(agentSendId(agent, "pending-two"));
+      yield* f.request(agent, first, COORDINATOR);
+      yield* f.holdSend(agent, next, COORDINATOR, "Next request.");
+      const stop = (id: MessageId) =>
+        f.dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make(agentStopId(COORDINATOR, agent, id)),
+          threadId: agent,
+          createdAt: NOW,
+        });
+      yield* stop(M("another-request"));
+      yield* f.withReactor((drain) => drain);
+      assert.strictEqual(yield* f.turnStartsOf(next), 0);
+      yield* stop(first);
+      yield* f.withReactor((drain) => drain);
+      assert.strictEqual(yield* f.turnStartsOf(next), 1);
+      assert.isEmpty(yield* f.userMessages(COORDINATOR));
+    }),
+  );
+
+  test(
     "retries a pushed result whose start failed once",
     Effect.gen(function* () {
       const f = yield* makeFixture;
@@ -2368,6 +2396,42 @@ describe("Assistant ask delivery", () => {
       assert.include((yield* f.userMessages(assistant))[0]?.text ?? "", "First answer.");
     }),
   );
+
+  for (const stop of ["thread.session.stop", "thread.turn.interrupt"] as const) {
+    test(
+      `never retries a result canceled during rotation by ${stop}`,
+      Effect.gen(function* () {
+        const f = yield* setup;
+        const messageId = push(1);
+        yield* f.append(messageId);
+        yield* f.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make(agentDeliveryStartId(messageId)),
+          threadId: COORDINATOR,
+          message: { messageId, role: "user", text: "Worker finished.", attachments: [] },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt: NOW,
+        });
+        yield* f.dispatch({
+          type: stop,
+          commandId: CommandId.make("stop-during-rotation"),
+          threadId: COORDINATOR,
+          createdAt: NOW,
+        });
+        yield* f.appendActivity(COORDINATOR, "provider.turn.start.failed", {
+          requestId: messageId,
+          detail: "Provider unavailable",
+        });
+        yield* f.append(push(2));
+        yield* f.withReactor((drain) => drain);
+        yield* f.withReactor((drain) => drain);
+        assert.deepStrictEqual(yield* f.receipts("cp-retry:"), []);
+        assert.strictEqual(yield* f.turnStartsOf(messageId), 1);
+        assert.strictEqual(yield* f.turnStartsOf(push(2)), 1);
+      }),
+    );
+  }
 
   test(
     "starts an older queued ask ahead of a newer worker retry left by a previous server",

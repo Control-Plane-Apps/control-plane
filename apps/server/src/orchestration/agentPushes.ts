@@ -499,6 +499,27 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
               WHERE f.thread_id = m.thread_id AND f.kind = 'provider.turn.start.failed'
                 AND json_extract(f.payload_json, '$.requestId') = m.message_id
             )
+            -- A Stop during spawn also produces a start failure. A retry
+            -- would acquire a new sequence and miss the original cancellation.
+            -- Use the first boundary after this delivery, never wall time or
+            -- failure text. An unrelated Stop after failure does not count.
+            AND (
+              SELECT e.event_type FROM orchestration_events e
+              WHERE e.aggregate_kind = 'thread' AND e.stream_id = m.thread_id
+                AND e.sequence > (
+                  SELECT c.result_sequence FROM orchestration_command_receipts c
+                  WHERE c.command_id = ${AGENT_DELIVERY_START_PREFIX} || m.message_id
+                )
+                AND (
+                  e.event_type = 'thread.session-stop-requested'
+                  OR (e.event_type = 'thread.turn-interrupt-requested'
+                      AND json_extract(e.payload_json, '$.turnId') IS NULL)
+                  OR (e.event_type = 'thread.activity-appended'
+                      AND json_extract(e.payload_json, '$.activity.kind') = 'provider.turn.start.failed'
+                      AND json_extract(e.payload_json, '$.activity.payload.requestId') = m.message_id)
+                )
+              ORDER BY e.sequence LIMIT 1
+            ) = 'thread.activity-appended'
           )
         )
       ORDER BY m.rowid
