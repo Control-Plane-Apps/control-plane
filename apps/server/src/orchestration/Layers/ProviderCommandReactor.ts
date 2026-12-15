@@ -1113,6 +1113,33 @@ const make = Effect.gen(function* () {
     }
 
     const sourceKey = manager && sessionKey(preferredProvider, desiredInstanceId, cursor);
+    const ready = (session: ProviderSession) =>
+      session.threadId === threadId &&
+      session.provider === preferredProvider &&
+      session.providerInstanceId === desiredInstanceId &&
+      session.runtimeMode === desiredRuntimeMode &&
+      session.status === "ready" &&
+      !session.activeTurnId &&
+      !session.claudeHasBackgroundWork;
+    // A failed rollback can leave an adapter alive after restoring the durable
+    // cursor. Never let a retry bypass verification by reusing that session.
+    if (
+      manager &&
+      activeSession &&
+      (!binding ||
+        binding.providerInstanceId !== desiredInstanceId ||
+        !sourceKey ||
+        sessionKey(binding.provider, desiredInstanceId, binding.resumeCursor) !== sourceKey ||
+        (thread.session?.status === "error" &&
+          (!ready(activeSession) || !readAssistantRuntime(threadId)?.agents))) &&
+      (yield* rotation.hasHandoff(threadId))
+    ) {
+      return yield* new ProviderAdapterRequestError({
+        provider: preferredProvider,
+        method: "thread.turn.start",
+        detail: "Unable to verify the previous rotation. Stop the session before retrying.",
+      });
+    }
     const rotationInput = options?.rotationInput;
     const payload = binding?.runtimePayload;
     if (
@@ -1181,64 +1208,84 @@ const make = Effect.gen(function* () {
               sessionKey(live.provider, desiredInstanceId, live.resumeCursor) === sourceKey
             : !activeSession)
         ) {
-          yield* Effect.gen(function* () {
-            if (live) yield* providerService.stopSession({ threadId }, "rotation");
-            const fresh = yield* spawnProviderSession({ fresh: true });
-            const key = sessionKey(fresh.provider, desiredInstanceId, fresh.resumeCursor);
+          const verify = Effect.fnUntraced(function* (
+            candidate: ProviderSession,
+            original: boolean,
+          ) {
+            const key = sessionKey(candidate.provider, desiredInstanceId, candidate.resumeCursor);
             const persisted = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
+            const current = yield* resolveActiveSession(threadId);
             if (
               !key ||
+              (key === sourceKey) !== original ||
+              !ready(candidate) ||
+              !current ||
+              !ready(current) ||
+              sessionKey(current.provider, desiredInstanceId, current.resumeCursor) !== key ||
               !persisted ||
               persisted.providerInstanceId !== desiredInstanceId ||
               sessionKey(persisted.provider, desiredInstanceId, persisted.resumeCursor) !== key ||
-              key === sourceKey ||
-              fresh.status !== "ready" ||
-              fresh.providerInstanceId !== desiredInstanceId ||
-              fresh.threadId !== threadId ||
-              fresh.runtimeMode !== desiredRuntimeMode ||
               !readAssistantRuntime(threadId)?.agents
             ) {
               return yield* new ProviderAdapterRequestError({
                 provider: preferredProvider,
                 method: "thread.turn.start",
-                detail: "Could not verify a fresh manager session.",
+                detail: "Could not verify the manager session during rotation.",
               });
             }
+          });
+          const restoreCursor = sessionDirectory.upsert({
+            ...binding,
+            resumeCursor: cursor,
+            status: "stopped",
+          });
+          yield* Effect.gen(function* () {
+            if (live) yield* providerService.stopSession({ threadId }, "rotation");
+            const fresh = yield* spawnProviderSession({ fresh: true });
+            yield* verify(fresh, false);
             yield* bindSessionToThread(fresh);
           }).pipe(
             Effect.catch(() =>
               Effect.gen(function* () {
-                // No prompt has been sent. Restore the durable cursor before
-                // attempting to reopen it, even if the provider is unavailable.
                 const remaining = yield* resolveActiveSession(threadId);
                 if (
                   remaining &&
                   sessionKey(remaining.provider, desiredInstanceId, remaining.resumeCursor) ===
                     sourceKey
                 ) {
-                  return yield* rotation.cancel(threadId, sourceKey);
+                  yield* verify(remaining, true);
+                } else {
+                  if (remaining) {
+                    if (
+                      remaining.providerInstanceId !== desiredInstanceId ||
+                      remaining.provider !== preferredProvider ||
+                      remaining.activeTurnId ||
+                      remaining.claudeHasBackgroundWork ||
+                      remaining.status === "running"
+                    )
+                      return yield* new ProviderAdapterRequestError({
+                        provider: preferredProvider,
+                        method: "thread.turn.start",
+                        detail: "Cannot safely stop the replacement session.",
+                      });
+                    yield* providerService.stopSession({ threadId }, "rotation");
+                  }
+                  yield* restoreCursor;
+                  const restored = yield* spawnProviderSession({
+                    resumeCursor: cursor,
+                    verifyClaudeResume: preferredProvider === "claudeAgent",
+                  });
+                  // A provider may silently create another session if native resume fails.
+                  // Do not send on it as though it had the original conversation.
+                  yield* verify(restored, true);
+                  yield* bindSessionToThread(restored);
                 }
-                if (remaining) yield* providerService.stopSession({ threadId }, "rotation");
-                yield* sessionDirectory.upsert({
-                  ...binding,
-                  resumeCursor: cursor,
-                  status: "stopped",
-                });
+                yield* rotation.cancel(threadId, sourceKey);
                 yield* Effect.logWarning("Session rotation rolled back", { threadId });
-                const restored = yield* spawnProviderSession({
-                  resumeCursor: cursor,
-                  verifyClaudeResume: preferredProvider === "claudeAgent",
-                });
-                // Some adapters fall back to a new native session on resume failure.
-                // In that case the saved brief is still owed to the replacement.
-                if (
-                  sessionKey(restored.provider, desiredInstanceId, restored.resumeCursor) ===
-                  sourceKey
-                ) {
-                  yield* rotation.cancel(threadId, sourceKey);
-                }
-                yield* bindSessionToThread(restored);
-              }),
+              }).pipe(
+                // A failed cleanup or failed resume may already have updated the directory.
+                Effect.catch((error) => restoreCursor.pipe(Effect.andThen(Effect.fail(error)))),
+              ),
             ),
           );
           return { manager, rotated: true };

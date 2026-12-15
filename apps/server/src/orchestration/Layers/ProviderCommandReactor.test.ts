@@ -3819,6 +3819,9 @@ describe("ProviderCommandReactor", () => {
     "global",
     "standing",
     "rollback",
+    "rollback-invalid-resume",
+    "rollback-invalid-remaining",
+    "rollback-cleanup-error",
     "busy",
     "pending",
     "background",
@@ -3847,6 +3850,7 @@ describe("ProviderCommandReactor", () => {
         WHERE t.thread_id=${threadId} AND t.pending_message_id=${pendingId}`;
     });
     const duringStop: unknown[] = [];
+    let stopAttempts = 0;
     const old: ProviderSession = {
       threadId,
       provider: ProviderDriverKind.make("codex"),
@@ -3879,22 +3883,28 @@ describe("ProviderCommandReactor", () => {
               creatorThreadId: threadId,
             }),
           ]),
-      ...(scenario === "stop-failed"
+      ...(scenario === "stop-failed" ||
+      scenario === "rollback-invalid-remaining" ||
+      scenario === "rollback-cleanup-error"
         ? {
-            stopSessionEffect: () =>
-              Effect.fail(
+            stopSessionEffect: () => {
+              if (scenario === "rollback-cleanup-error" && stopAttempts++ === 0) return Effect.void;
+              if (scenario === "rollback-invalid-remaining")
+                harness.runtimeSessions[0] = { ...old, status: "error" };
+              return Effect.fail(
                 new ProviderAdapterRequestError({
                   provider: old.provider,
                   method: "stopSession",
                   detail: "synthetic stop failure",
                 }),
-              ),
+              );
+            },
           }
         : {}),
       startSessionEffect: (session) =>
         Effect.gen(function* () {
           const resumed = (session.resumeCursor as { threadId?: string }).threadId === "old";
-          if (!resumed && scenario === "rollback") {
+          if (!resumed && (scenario === "rollback" || scenario === "rollback-invalid-resume")) {
             return yield* new ProviderAdapterRequestError({
               provider: old.provider,
               method: "startSession",
@@ -3907,7 +3917,9 @@ describe("ProviderCommandReactor", () => {
             readFile: (path) =>
               Effect.succeed(path.endsWith("/MEMORY.md") ? "synthetic memory rule" : ""),
           });
-          const resumeCursor = { threadId: resumed ? "old" : "new" };
+          const resumeCursor = {
+            threadId: resumed && scenario !== "rollback-invalid-resume" ? "old" : "new",
+          };
           if (scenario !== "binding-failed" || resumed)
             yield* directory!.upsert({
               threadId,
@@ -3915,7 +3927,11 @@ describe("ProviderCommandReactor", () => {
               providerInstanceId: instanceId,
               resumeCursor,
             });
-          return { ...session, resumeCursor };
+          return {
+            ...session,
+            resumeCursor,
+            ...(scenario === "rollback-cleanup-error" ? { status: "error" as const } : {}),
+          };
         }),
     });
     projection = harness.snapshotQuery;
@@ -4049,6 +4065,41 @@ describe("ProviderCommandReactor", () => {
             : {}),
       });
       await harness.drain();
+      if (scenario.startsWith("rollback-")) {
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        expect((await readThread(harness))?.session?.status).toBe("error");
+        const restored = Option.getOrThrow(
+          await harness.runEffect(harness.sessionDirectory.getBinding(threadId)),
+        );
+        expect(restored.resumeCursor).toEqual(old.resumeCursor);
+        expect(harness.stopSession).toHaveBeenCalledTimes(
+          scenario === "rollback-cleanup-error" ? 2 : 1,
+        );
+        // Even a late ready notice must not let the unbound replacement take a turn.
+        if (scenario === "rollback-invalid-resume")
+          await harness.runEffect(
+            harness.engine.dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("late-ready"),
+              threadId,
+              session: {
+                threadId,
+                status: "ready",
+                providerName: old.provider,
+                providerInstanceId: instanceId,
+                runtimeMode: old.runtimeMode,
+                activeTurnId: null,
+                lastError: null,
+                updatedAt: now,
+              },
+              createdAt: now,
+            }),
+          );
+        await dispatchUserTurn(harness, { id: "unsafe-retry", text: "retry" });
+        await harness.drain();
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        return;
+      }
       if (scenario === "recovery-registry-failed") {
         expect(harness.sendTurn).not.toHaveBeenCalled();
         expect((await readThread(harness))?.session?.status).toBe("error");

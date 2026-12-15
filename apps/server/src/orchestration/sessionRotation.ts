@@ -135,5 +135,12 @@ export function sessionRotation(sql: SqlClient.SqlClient) {
     UPDATE provider_session_rotation SET handoff=NULL, prepared_at=NULL
     WHERE thread_id=${threadId} AND session_key=${key}
   `.pipe(Effect.asVoid);
-  return { due, prepare, observe, cancel };
+  return {
+    due,
+    prepare,
+    observe,
+    cancel,
+    hasHandoff: (threadId: ThreadId) =>
+      read(threadId).pipe(Effect.map((row) => Boolean(row?.handoff))),
+  };
 }
