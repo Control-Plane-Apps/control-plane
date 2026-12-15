@@ -9,8 +9,6 @@
  *    that reply once more.
  * 2. Each idle thread starts its oldest appended delivery: a pushed result, a
  *    `cp_thread_send` that was held for it, or a Project schedule's prompt.
- *    Pushes pause after a budget until the user, a manager or a schedule
- *    starts a turn in the recipient.
  *
  * Receipts are the ledger (see `agentProtocol.ts`), so a pass is idempotent
  * and a restart recomputes what is owed. There are no timers: a pass runs when
@@ -23,6 +21,7 @@ import {
   EventId,
   MessageId,
   canManageAgent,
+  assistantAskIdOf,
   isReachRequestId,
   isScheduleMessageId,
   REACH_RESULT_ACTIVITY_KIND,
@@ -32,7 +31,7 @@ import {
   type OrchestrationThreadActivityTone,
   type ProjectAssistant,
   type ProjectId,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
@@ -46,6 +45,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
 import { ProjectionProjectRepositoryLive } from "../persistence/Layers/ProjectionProjects.ts";
 import { ProjectionThreadActivityRepositoryLive } from "../persistence/Layers/ProjectionThreadActivities.ts";
 import { ProjectionThreadRepositoryLive } from "../persistence/Layers/ProjectionThreads.ts";
@@ -62,17 +62,17 @@ import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurn
 import { forkParked } from "../serverActivation.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import {
-  AGENT_PUSH_BUDGET,
   AGENT_SEND_MESSAGE_PREFIX,
+  AGENT_STOP_PREFIX,
+  AGENT_PUSH_MESSAGE_PREFIX,
   agentDeliveryRetryId,
   agentDeliveryStartId,
   agentPushFailedId,
   agentPushId,
-  agentPushPausedId,
 } from "./agentProtocol.ts";
 import {
+  followsDeliveryStart,
   formatAgentResult,
-  isBudgetedPush,
   isDeliveryIdle,
   makeAgentPushQueries,
   openMessageQuestions,
@@ -82,6 +82,129 @@ import {
 import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { agentStatusReminder } from "./statusFreshness.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
+
+/**
+ * Cold process startup only, before any new starts can be dispatched. A
+ * provider command accepted by the old process is not replayed. Fail that
+ * request once instead of resending it or stealing a delayed live start.
+ */
+export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* (
+  protectedThreads: ReadonlySet<ThreadId>,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const engine = yield* OrchestrationEngineService;
+  // A crash after the interrupt but before session shutdown can leave a
+  // canceled slot behind. Record its cancellation without reporting a result.
+  const canceled = yield* sql<{ threadId: string; requestId: string }>`
+    SELECT p.thread_id AS threadId, p.pending_message_id AS requestId
+    FROM projection_turns p
+    JOIN projection_thread_messages m ON m.thread_id = p.thread_id AND m.message_id = p.pending_message_id
+    JOIN orchestration_command_receipts stop
+      ON stop.command_id = ${AGENT_STOP_PREFIX} || json_extract(m.source_json, '$.replyTo')
+                            || ':' || p.thread_id || ':' || p.pending_message_id
+    JOIN projection_threads t ON t.thread_id = p.thread_id
+    LEFT JOIN projection_thread_sessions s ON s.thread_id = p.thread_id
+    WHERE p.turn_id IS NULL AND p.state = 'pending' AND stop.status = 'accepted'
+      AND m.role = 'user' AND json_extract(m.source_json, '$.kind') = 'agent'
+      AND t.deleted_at IS NULL AND (s.status IS NULL OR s.status = 'ready')
+      AND s.active_turn_id IS NULL
+  `;
+  for (const { threadId, requestId } of canceled) {
+    const target = ThreadId.make(threadId);
+    if (protectedThreads.has(target)) continue;
+    const id = `cp-stopped-start:${requestId}`;
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    yield* engine.dispatch({
+      type: "thread.activity.append",
+      threadId: target,
+      commandId: CommandId.make(id),
+      createdAt,
+      activity: {
+        id: EventId.make(id),
+        turnId: null,
+        createdAt,
+        tone: "info",
+        kind: "agent-send.dropped",
+        summary: "Agent request stopped before it started",
+        payload: { messageId: requestId, requestId },
+      },
+    });
+  }
+  const asks = yield* sql<{ threadId: string; requestId: string }>`
+    SELECT m.thread_id AS threadId, m.message_id AS requestId
+    FROM projection_thread_messages m
+    JOIN projection_threads t ON t.thread_id = m.thread_id
+    LEFT JOIN projection_thread_sessions s ON s.thread_id = m.thread_id
+    WHERE m.role = 'user' AND json_extract(m.source_json, '$.replyTo') IS NOT NULL
+      AND json_extract(m.source_json, '$.kind') = 'agent'
+      AND m.message_id NOT GLOB ${AGENT_PUSH_MESSAGE_PREFIX + "*"}
+      AND t.deleted_at IS NULL AND t.archived_at IS NULL
+      AND (s.status IS NULL OR s.status = 'ready') AND s.active_turn_id IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_command_receipts done
+        WHERE done.command_id = ${AGENT_PUSH_MESSAGE_PREFIX} || m.thread_id || ':' || m.message_id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_command_receipts stop
+        WHERE stop.status = 'accepted'
+          AND stop.command_id = ${AGENT_STOP_PREFIX} || json_extract(m.source_json, '$.replyTo')
+                                || ':' || m.thread_id || ':' || m.message_id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM projection_turns adopted
+        JOIN projection_thread_messages lm ON lm.message_id = adopted.pending_message_id
+        WHERE adopted.thread_id = m.thread_id AND adopted.turn_id IS NOT NULL
+          AND (lm.message_id = m.message_id OR (lm.rowid > m.rowid AND ${followsDeliveryStart(sql)}))
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM projection_thread_activities a WHERE a.thread_id = m.thread_id AND (
+          (a.kind = 'provider.turn.start.failed' AND json_extract(a.payload_json, '$.requestId') = m.message_id)
+          OR (a.kind = 'agent-send.dropped' AND json_extract(a.payload_json, '$.messageId') = m.message_id)
+        )
+      )
+      -- Direct sends, creates and held messages use different command ids.
+      -- Only a committed start for this exact message proves acceptance.
+      AND EXISTS (
+        SELECT 1 FROM orchestration_events e
+        JOIN orchestration_command_receipts c ON c.command_id = e.command_id
+        WHERE e.aggregate_kind = 'thread' AND e.stream_id = m.thread_id
+          AND e.event_type = 'thread.turn-start-requested' AND c.status = 'accepted'
+          AND json_extract(e.payload_json, '$.messageId') = m.message_id
+      )
+  `;
+  for (const ask of asks) {
+    const threadId = ThreadId.make(ask.threadId);
+    if (
+      protectedThreads.has(threadId) ||
+      isScheduleMessageId(ask.requestId) ||
+      isStatusMessageId(ask.requestId)
+    )
+      continue;
+    const assistant = assistantAskIdOf(ask.requestId) !== null;
+    const id = `cp-ask-orphan:${ask.requestId}`;
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    yield* engine.dispatch({
+      type: "thread.activity.append",
+      threadId,
+      commandId: CommandId.make(id),
+      createdAt,
+      activity: {
+        id: EventId.make(id),
+        turnId: null,
+        createdAt,
+        tone: "error",
+        kind: "provider.turn.start.failed",
+        summary: assistant
+          ? "Assistant request interrupted by restart"
+          : "Agent request interrupted by restart",
+        payload: {
+          requestId: ask.requestId,
+          detail: "The server restarted before the request started. Ask again.",
+        },
+      },
+    });
+  }
+});
 
 export class AgentCompletionReactor extends Context.Service<
   AgentCompletionReactor,
@@ -131,6 +254,7 @@ export const make = Effect.gen(function* () {
   const turns = yield* ProjectionTurnRepository;
   const activities = yield* ProjectionThreadActivityRepository;
   const lineage = yield* AgentLineage;
+  const remoteStore = yield* Effect.serviceOption(RemoteAgentStore);
   const queries = makeAgentPushQueries(yield* SqlClient.SqlClient);
 
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
@@ -144,6 +268,7 @@ export const make = Effect.gen(function* () {
     readonly kind: string;
     readonly summary: string;
     readonly detail: string;
+    readonly messageId?: string;
     readonly createdAt: string;
   }) =>
     engine.dispatch({
@@ -155,7 +280,10 @@ export const make = Effect.gen(function* () {
         tone: input.tone,
         kind: input.kind,
         summary: input.summary,
-        payload: { detail: input.detail },
+        payload: {
+          detail: input.detail,
+          ...(input.messageId ? { messageId: input.messageId } : {}),
+        },
         turnId: null,
         createdAt: input.createdAt,
       },
@@ -188,8 +316,15 @@ export const make = Effect.gen(function* () {
     replyTo: ThreadId,
   ) {
     const coordinatorId = project.assistant.coordinatorThreadId;
-    const recipient = yield* getThread(replyTo);
+    // Requests persisted before manager routing can still name the coordinator.
+    const worker = agent.pinnedAt === null && agent.threadId !== coordinatorId;
+    const creator = worker ? yield* lineage.creatorOf(agent.threadId) : null;
+    const owner =
+      project.assistant.scope !== "global" && creator !== coordinatorId ? creator : null;
+    const requested = replyTo === coordinatorId && owner !== null ? owner : replyTo;
+    const recipient = yield* getThread(requested);
     if (
+      requested === replyTo &&
       recipient !== null &&
       recipient.deletedAt === null &&
       recipient.archivedAt === null &&
@@ -198,24 +333,22 @@ export const make = Effect.gen(function* () {
     ) {
       // Its pass starts the delivery; nothing in this Project's pass would.
       yield* enqueueOther(recipient.projectId);
-      return replyTo;
+      return { target: replyTo, blockedManagerId: undefined };
     }
-    if (
-      recipient === null ||
-      recipient.deletedAt !== null ||
-      recipient.archivedAt !== null ||
-      recipient.projectId !== project.id
-    ) {
-      return coordinatorId;
-    }
-    if (replyTo === coordinatorId) return replyTo;
-    const createdByThreadId = yield* lineage.creatorOf(agent.threadId);
-    return canManageAgent(project, managedThread(recipient), {
-      ...managedThread(agent),
-      createdByThreadId,
-    })
-      ? replyTo
-      : coordinatorId;
+    const usable =
+      recipient !== null &&
+      recipient.deletedAt === null &&
+      recipient.archivedAt === null &&
+      recipient.projectId === project.id &&
+      (requested === coordinatorId ||
+        canManageAgent(project, managedThread(recipient), {
+          ...managedThread(agent),
+          createdByThreadId: creator,
+        }));
+    return {
+      target: usable ? requested : coordinatorId,
+      blockedManagerId: !usable && owner !== null ? owner : undefined,
+    };
   });
 
   const deliverResult = Effect.fn("AgentCompletionReactor.deliverResult")(function* (
@@ -265,7 +398,7 @@ export const make = Effect.gen(function* () {
       });
       return;
     }
-    const target = yield* resolveTarget(project, agent, owed.replyTo);
+    const { target, blockedManagerId } = yield* resolveTarget(project, agent, owed.replyTo);
     if (target === agentThreadId) {
       // Set as coordinator promoted the agent, so the result has nowhere to go.
       // The activity takes the push id, which marks the request handled.
@@ -297,6 +430,7 @@ export const make = Effect.gen(function* () {
             outcome: result.outcome,
             text: result.text,
             questions,
+            blockedManagerId,
             // Only the coordinator keeps Status, so only its copy asks for an update.
             statusNote:
               target === project.assistant.coordinatorThreadId
@@ -316,6 +450,12 @@ export const make = Effect.gen(function* () {
           source: {
             kind: "agent",
             threadId: agentThreadId,
+            // Even a first assignment has a return edge. Preserve it across
+            // restarts and never invent an owner on a rerouted result.
+            replyPath: [
+              ...(owed.replyPath ?? (target === owed.replyTo ? [target] : [])),
+              agentThreadId,
+            ],
             ...(agent.title.trim().length > 0 ? { threadTitle: agent.title } : {}),
           },
         },
@@ -363,39 +503,73 @@ export const make = Effect.gen(function* () {
       createdAt,
     });
 
-  const notifyPaused = Effect.fn("AgentCompletionReactor.notifyPaused")(function* (
-    coordinatorId: ThreadId | null,
-    recipientId: ThreadId,
-    releaseMessageId: string | null,
-    createdAt: string,
+  // A held request may outlive a manager assignment or a coordinator change.
+  // Consume an obsolete start like Stop so restart cannot replay it as work.
+  const obsoleteRequest = Effect.fn("AgentCompletionReactor.obsoleteRequest")(function* (
+    project: ActiveProject | null,
+    delivery: AgentDelivery,
   ) {
-    const recipient = yield* getThread(recipientId);
-    if (recipient === null) return;
-    // Ids are per release, so a paused recipient is told once until released.
-    yield* appendActivity({
-      id: agentPushPausedId(recipientId, recipientId, releaseMessageId),
-      threadId: recipientId,
-      tone: "info",
-      kind: "agent-results.paused",
-      summary: "Agent results paused",
-      detail: `Agent results paused after ${AGENT_PUSH_BUDGET} in a row. The rest start after your next message here.`,
-      createdAt,
-    });
-    if (coordinatorId === null || recipientId === coordinatorId) return;
-    yield* appendActivity({
-      id: agentPushPausedId(coordinatorId, recipientId, releaseMessageId),
-      threadId: coordinatorId,
-      tone: "info",
-      kind: "agent-results.paused",
-      summary: "Agent results paused",
-      detail: `Results for ${recipient.title} paused after ${AGENT_PUSH_BUDGET} in a row. Message ${recipient.title} to continue.`,
-      createdAt,
-    });
+    const source = delivery.source;
+    if (
+      !delivery.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) ||
+      source?.kind !== "agent" ||
+      !source.replyTo ||
+      source.replyTo !== source.threadId
+    )
+      return false;
+    const workerId = source.handoffWorkerId;
+    if (!project || project.assistant.scope === "global") return workerId !== undefined;
+    const coordinator = project.assistant.coordinatorThreadId;
+    const target = yield* getThread(delivery.threadId);
+    if (!target) return true;
+    if (workerId !== undefined) {
+      if (
+        source.threadId !== coordinator ||
+        target.threadId === coordinator ||
+        target.settledAt !== null ||
+        target.pinnedAt === null
+      )
+        return true;
+      const worker = yield* getThread(workerId);
+      if (worker) {
+        return (
+          worker.projectId !== project.id ||
+          worker.deletedAt !== null ||
+          worker.archivedAt !== null ||
+          worker.pinnedAt !== null ||
+          workerId === coordinator ||
+          (yield* lineage.creatorOf(workerId)) !== target.threadId
+        );
+      }
+      if (Option.isNone(remoteStore)) return true;
+      const record = Option.getOrNull(yield* remoteStore.value.get(workerId));
+      return (
+        !record ||
+        record.homeProjectId !== project.id ||
+        record.creatorThreadId !== target.threadId ||
+        record.state !== "open"
+      );
+    }
+    if (target.threadId === coordinator) return false;
+    const creator = target.pinnedAt === null ? yield* lineage.creatorOf(target.threadId) : null;
+    if (source.threadId === coordinator) return creator !== null && creator !== coordinator;
+    const sender = yield* getThread(source.threadId);
+    // Cross-Project Assistant requests are independent of this reporting line.
+    if (!sender || sender.projectId !== project.id) return false;
+    return (
+      sender.deletedAt !== null ||
+      sender.archivedAt !== null ||
+      sender.settledAt !== null ||
+      !canManageAgent(project, managedThread(sender), {
+        ...managedThread(target),
+        createdByThreadId: creator,
+      })
+    );
   });
 
   /** Starts at most one delivery, and only into an idle thread. */
   const startNextDelivery = Effect.fn("AgentCompletionReactor.startNextDelivery")(function* (
-    coordinatorId: ThreadId | null,
+    project: ActiveProject | null,
     recipientId: ThreadId,
     deliveries: ReadonlyArray<AgentDelivery>,
   ) {
@@ -407,25 +581,24 @@ export const make = Effect.gen(function* () {
     if (!isDeliveryIdle(Option.getOrNull(session), Option.getOrNull(pendingStart), createdAt)) {
       return;
     }
-    const retry = deliveries.find((delivery) => delivery.started);
-    if (retry !== undefined) {
-      return yield* startDelivery(retry, agentDeliveryRetryId(retry.messageId), createdAt);
-    }
-    const head = deliveries[0];
-    if (head === undefined) return;
-    if (isBudgetedPush(head.messageId)) {
-      const budget = yield* queries.pushBudget(recipientId);
-      if (budget.pushedSinceRelease >= AGENT_PUSH_BUDGET) {
-        yield* notifyPaused(coordinatorId, recipientId, budget.releaseMessageId, createdAt);
-        // A held send or scheduled prompt still starts, and releases the pause.
-        const unbudgeted = deliveries.find((delivery) => !isBudgetedPush(delivery.messageId));
-        if (unbudgeted !== undefined) {
-          yield* startDelivery(unbudgeted, agentDeliveryStartId(unbudgeted.messageId), createdAt);
-        }
+    // The query orders both first attempts and retries by append order.
+    for (const head of deliveries) {
+      const commandId = head.started ? agentDeliveryRetryId : agentDeliveryStartId;
+      if (!(yield* obsoleteRequest(project, head))) {
+        yield* startDelivery(head, commandId(head.messageId), createdAt);
         return;
       }
+      yield* appendActivity({
+        id: commandId(head.messageId),
+        threadId: recipientId,
+        tone: "error",
+        kind: "agent-send.dropped",
+        summary: "Queued request blocked because management changed",
+        detail: "Check the current owner before assigning this work again.",
+        messageId: head.messageId,
+        createdAt,
+      });
     }
-    yield* startDelivery(head, agentDeliveryStartId(head.messageId), createdAt);
   });
 
   const processProject = Effect.fn("AgentCompletionReactor.processProject")(function* (
@@ -459,12 +632,13 @@ export const make = Effect.gen(function* () {
     }
     // Without a marker (Move to Tasks) nothing new is owed, but what was
     // already held still starts, so a queued send is never stranded.
-    const coordinatorId = assistant?.coordinatorThreadId ?? null;
     const deliveries = yield* queries.listDeliveries(projectId);
     for (const [recipientId, pending] of Map.groupBy(deliveries, (delivery) => delivery.threadId)) {
-      yield* startNextDelivery(coordinatorId, recipientId, pending).pipe(
-        warnOnFailure("agent delivery not started", { threadId: recipientId }),
-      );
+      yield* startNextDelivery(
+        assistant ? { id: projectId, assistant } : null,
+        recipientId,
+        pending,
+      ).pipe(warnOnFailure("agent delivery not started", { threadId: recipientId }));
     }
   });
 

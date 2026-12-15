@@ -475,7 +475,7 @@ export function makeCursorAdapter(
       return Effect.succeed(ctx);
     };
 
-    const stopSessionInternal = (ctx: CursorSessionContext) =>
+    const stopSessionInternal = (ctx: CursorSessionContext, reason?: "rotation") =>
       Effect.gen(function* () {
         if (ctx.stopped) return;
         ctx.stopped = true;
@@ -491,7 +491,10 @@ export function makeCursorAdapter(
           ...(yield* makeEventStamp()),
           provider: PROVIDER,
           threadId: ctx.threadId,
-          payload: { exitKind: "graceful" },
+          payload: {
+            ...(reason === "rotation" ? { forRotation: true as const } : {}),
+            exitKind: "graceful",
+          },
         });
       });
 
@@ -1249,12 +1252,12 @@ export function makeCursorAdapter(
         });
       });
 
-    const stopSession: CursorAdapterShape["stopSession"] = (threadId) =>
+    const stopSession: CursorAdapterShape["stopSession"] = (threadId, reason) =>
       withThreadLock(
         threadId,
         Effect.gen(function* () {
           const ctx = yield* requireSession(threadId);
-          yield* stopSessionInternal(ctx);
+          yield* stopSessionInternal(ctx, reason);
         }),
       );
 
@@ -1268,10 +1271,14 @@ export function makeCursorAdapter(
       });
 
     const stopAll: CursorAdapterShape["stopAll"] = () =>
-      Effect.forEach(sessions.values(), stopSessionInternal, { discard: true });
+      Effect.forEach(sessions.values(), (session) => stopSessionInternal(session), {
+        discard: true,
+      });
 
     yield* Effect.addFinalizer(() =>
-      Effect.forEach(sessions.values(), stopSessionInternal, { discard: true }).pipe(
+      Effect.forEach(sessions.values(), (session) => stopSessionInternal(session), {
+        discard: true,
+      }).pipe(
         Effect.catch((cause) =>
           Effect.logError("Failed to emit Cursor session shutdown event.", { cause }),
         ),

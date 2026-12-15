@@ -1,3 +1,4 @@
+import { agentStopId, AGENT_STOP_PREFIX } from "../agentProtocol.ts";
 import {
   projectionEvent,
   ApprovalRequestId,
@@ -1473,7 +1474,14 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             yield* projectionTurnRepository.deletePendingTurnStartByThreadId(event.payload);
             return;
           }
-          if (event.payload.activity.kind !== "provider.turn.start.failed") return;
+          if (
+            event.payload.activity.kind !== "provider.turn.start.failed" &&
+            !(
+              event.payload.activity.kind === "agent-send.dropped" &&
+              event.commandId?.startsWith("cp-stopped-start:")
+            )
+          )
+            return;
           const pendingTurnStart = yield* projectionTurnRepository.getPendingTurnStartByThreadId(
             event.payload,
           );
@@ -1498,9 +1506,17 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               event.payload.session.status === "stopped" ||
               event.payload.session.status === "interrupted"
             ) {
-              yield* projectionTurnRepository.deletePendingTurnStartByThreadId({
-                threadId: event.payload.threadId,
-              });
+              // Ready may precede provider adoption. Keep only a request
+              // awaiting a result, and still settle earlier running turns.
+              const pending =
+                event.payload.session.status === "ready"
+                  ? yield* projectionTurnRepository.getPendingTurnStartByThreadId(event.payload)
+                  : Option.none();
+              if (Option.isNone(pending) || !pending.value.owesResult) {
+                yield* projectionTurnRepository.deletePendingTurnStartByThreadId({
+                  threadId: event.payload.threadId,
+                });
+              }
             }
             // Leaving the "running" session status is the turn-end signal:
             // settle still-running turns so their duration reflects the whole
@@ -1688,6 +1704,24 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
 
         case "thread.turn-interrupt-requested": {
           if (event.payload.turnId === undefined) {
+            // A manager can cancel before provider adoption. Its Stop id
+            // identifies the exact request even without a native turn id.
+            if (!event.commandId?.startsWith(AGENT_STOP_PREFIX)) return;
+            const pending = yield* projectionTurnRepository.getPendingTurnStartByThreadId(
+              event.payload,
+            );
+            if (Option.isNone(pending)) return;
+            const { messageId } = pending.value;
+            const message = yield* projectionThreadMessageRepository.getByMessageId({ messageId });
+            if (Option.isNone(message) || message.value.threadId !== event.payload.threadId) return;
+            const source = message.value.source;
+            if (
+              source?.kind === "agent" &&
+              source.replyTo &&
+              event.commandId === agentStopId(source.replyTo, event.payload.threadId, messageId)
+            ) {
+              yield* projectionTurnRepository.deletePendingTurnStartByThreadId(event.payload);
+            }
             return;
           }
           const existingTurn = yield* projectionTurnRepository.getByTurnId({

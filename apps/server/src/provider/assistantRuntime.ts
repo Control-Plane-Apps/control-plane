@@ -71,8 +71,11 @@ export const AGENT_PEER_RULE =
 const AGENT_DECISION_RULE =
   "Only the owning Project's current top-level coordinator can create, change, clear or remove Status decisions. Send the question, recommendation and blocker to your assigned manager, or to the Project coordinator if you have no manager. Managers review and escalate to the Project coordinator. Use cp_agent_message or report back to the delegating thread. Only the coordinator brings the decision to the user.";
 
+const MANAGER_WORK_RULE =
+  "Own worker assignments, reviews, retries and next steps. On results and recovery, reconcile active and queued work by ID, respect Stop and holds, and keep eligible work moving within capacity. Escalate blockers.";
+
 const COORDINATOR_MANAGER_RULE =
-  'Stay responsive to the user. When delegation is allowed, use managers as soon as related tasks need ongoing coordination or worker updates compete with user requests. Keep simple tasks direct. Reuse a suitable standing agent or create one with standing: true for each independent group. Title new manager threads "manager: " followed by the project or projects they own. Give each manager a clear outcome, scope and worker budget within the shared Project limit. Have managers direct their own one-off workers, resolve routine issues and report consolidated milestones, blockers and decisions. Keep cross-team priorities and user decisions with you.';
+  'Stay responsive to the user. When delegation is allowed, use managers as soon as related tasks need ongoing coordination or worker updates compete with user requests. Keep simple unassigned tasks direct. Before dispatch and after compaction, rotation or restart, reconcile local and linked assignments and queued work by thread ID, never by title. Use cp_agent_create only for unassigned work or a needed manager. Send team outcomes, user answers and follow-ups only to the owning manager with cp_thread_send. A busy manager queues the request. If unavailable, recover that manager or escalate the blocked handoff. Never bypass the manager with peer messages, replacement workers or duplicate requests. A redirected send returns the manager ID. Do not resend it. Preserve human control, Stop, safety escalation and peer coordination. Reuse a suitable standing agent or create one with standing: true for each independent group. Title new manager threads "manager: " followed by the project or projects they own. Give each manager a clear outcome, scope and worker budget within the shared Project limit. Have managers direct their own one-off workers, resolve routine issues and report consolidated milestones, blockers and decisions. Keep cross-team priorities and user decisions with you.';
 
 /** Coordinator side of the peer rule. */
 export const COORDINATOR_PEER_RULE =
@@ -367,8 +370,8 @@ export function buildAssistantRuntimeBlock(
       `The root ${ROLE_FILE} is shared by you and every agent. Coordinator-only routing and user preferences go in ${MEMORY_FILE}.`,
       "Do not reply to acknowledgements.",
       `Delegate work to agents with cp_agent_create. An agent is one-off by default and stays available for follow-ups after it reports. Pass standing: true only for a role you will reuse, and first write its role to \`${roleFilePattern}\` (slug: its title in lowercase with dashes).`,
-      "When an agent you started or messaged finishes, its final message arrives here as a message from it, including any question it has for the user. Nothing polls: after delegating, end your turn. Relay an agent's question to the user, then send the answer with cp_thread_send and the agent's threadId.",
-      `${coordinatorCap} Use cp_agent_list, cp_agent_read and cp_agent_stop to check on them or stop them. A message to a busy agent waits until its turn ends; stop it first to redirect it. Pass threadId to cp_thread_send, since titles can match threads outside this Project.`,
+      "When an agent you started or messaged finishes, its final message arrives here as a message from it, including any question it has for the user. Nothing polls: after delegating, end your turn. Relay an agent's question to the user, then return the answer through the responsible manager or directly to an unassigned agent.",
+      `${coordinatorCap} Use cp_agent_list, cp_agent_read and cp_agent_stop to check on them or stop them. A message to a busy agent waits until its turn ends. Pass threadId to cp_thread_send, since titles can match threads outside this Project.`,
       COORDINATOR_PEER_RULE,
       peerRule,
       COORDINATOR_MANAGER_RULE,
@@ -415,7 +418,7 @@ export function buildAssistantRuntimeBlock(
   // By id: an agent can share the coordinator's title (the Project's name).
   const sendCombined = `send the combined result to the coordinator (threadId ${role.coordinatorThreadId}) with cp_thread_send.`;
   const guidance = role.standing
-    ? `You may start one-off agents with cp_agent_create (never standing ones); their final messages come back to you, and you count toward the Project's limit of ${limit} running agents. ${sharedCap} Your final message reaches the coordinator automatically only for turns it asked for. After your agents report back, ${sendCombined}`
+    ? `You may start one-off agents with cp_agent_create (never standing ones); their final messages come back to you, and you count toward the Project's limit of ${limit} running agents. ${sharedCap} Your final message reaches the coordinator automatically only for turns it asked for. ${MANAGER_WORK_RULE} After your agents report back, ${sendCombined}`
     : oneOffGuidance;
   // A missing or empty role file is left out; saving it later restarts the agent.
   const rolePath =
@@ -454,7 +457,7 @@ export function buildAssistantRuntimeBlock(
     // Each role keeps its delivery rule: a one-off agent's own send would arrive
     // twice, and a standing agent's combined result would never arrive.
     role.standing
-      ? `You may start one-off agents with cp_agent_create; you count toward the Project's ${limit} running agents. ${sharedCap} Only turns the coordinator asked for report back automatically; after your agents report, ${sendCombined}`
+      ? `You may start one-off agents with cp_agent_create; you count toward the Project's ${limit} running agents. ${sharedCap} ${MANAGER_WORK_RULE} Only turns the coordinator asked for report back automatically; after your agents report, ${sendCombined}`
       : oneOffGuidance,
     AGENT_PEER_RULE,
     peerRule,

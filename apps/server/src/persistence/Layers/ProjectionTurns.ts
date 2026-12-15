@@ -1,4 +1,4 @@
-import { OrchestrationCheckpointFile } from "@t3tools/contracts";
+import { MessageId, OrchestrationCheckpointFile, ThreadId, TurnId } from "@t3tools/contracts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as SqlSchema from "effect/unstable/sql/SqlSchema";
 import * as Effect from "effect/Effect";
@@ -39,6 +39,34 @@ function toPersistenceSqlOrDecodeError(sqlOperation: string, decodeOperation: st
       ? toPersistenceDecodeError(decodeOperation)(cause)
       : toPersistenceSqlError(sqlOperation)(cause);
 }
+
+export const makeRequestEdits = (sql: SqlClient.SqlClient) =>
+  SqlSchema.findOneOption({
+    Request: Schema.Struct({
+      threadId: ThreadId,
+      messageId: MessageId,
+      continuation: Schema.NullOr(TurnId),
+    }),
+    Result: Schema.Struct({
+      turnId: TurnId,
+      files: Schema.fromJsonString(Schema.Array(OrchestrationCheckpointFile)),
+      payloads: Schema.fromJsonString(Schema.Array(Schema.Unknown)),
+      root: Schema.NullOr(Schema.String),
+    }),
+    execute: ({ threadId, messageId, continuation }) => sql`
+      SELECT t.turn_id AS "turnId", t.checkpoint_files_json AS files,
+        coalesce(w.worktree_path, p.workspace_root) AS root,
+        (SELECT json_group_array(json(a.payload_json)) FROM projection_thread_activities a
+         WHERE a.thread_id = t.thread_id AND a.turn_id = t.turn_id AND a.kind = 'tool.completed'
+           AND json_extract(a.payload_json, '$.itemType') = 'file_change') AS payloads
+      FROM projection_turns t
+      JOIN projection_threads w ON w.thread_id = t.thread_id
+      JOIN projection_projects p ON p.project_id = w.project_id
+      WHERE t.thread_id = ${threadId} AND t.state = 'completed' AND t.checkpoint_status = 'ready'
+        AND ${continuation === null ? sql`t.pending_message_id = ${messageId}` : sql`t.turn_id = ${continuation} AND t.pending_message_id IS NULL`}
+      ORDER BY t.row_id DESC LIMIT 1
+    `,
+  });
 
 const makeProjectionTurnRepository = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -155,6 +183,13 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
         SELECT
           thread_id AS "threadId",
           pending_message_id AS "messageId",
+          EXISTS (
+            SELECT 1 FROM projection_thread_messages m
+            WHERE m.message_id = projection_turns.pending_message_id
+              AND m.thread_id = projection_turns.thread_id AND m.role = 'user'
+              AND json_extract(m.source_json, '$.kind') = 'agent'
+              AND json_extract(m.source_json, '$.replyTo') IS NOT NULL
+          ) AS "owesResult",
           source_proposed_plan_thread_id AS "sourceProposedPlanThreadId",
           source_proposed_plan_id AS "sourceProposedPlanId",
           requested_at AS "requestedAt"
@@ -227,6 +262,23 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
           AND turn_id = ${turnId}
         LIMIT 1
       `,
+  });
+
+  const requestEdits = makeRequestEdits(sql);
+
+  // Match findOwedContinuations by row order. A newer prompt may have
+  // started between the result append and the manager reading it.
+  const continuationRequest = SqlSchema.findOneOption({
+    Request: GetProjectionTurnByTurnIdInput,
+    Result: Schema.Struct({ messageId: MessageId }),
+    execute: ({ threadId, turnId }) => sql`
+      SELECT r.pending_message_id AS "messageId" FROM projection_turns c
+      JOIN projection_turns r ON r.thread_id = c.thread_id AND r.row_id < c.row_id
+      WHERE c.thread_id = ${threadId} AND c.turn_id = ${turnId}
+        AND c.pending_message_id IS NULL AND c.state IN ('running', 'completed')
+        AND r.turn_id IS NOT NULL AND r.pending_message_id IS NOT NULL
+      ORDER BY r.row_id DESC LIMIT 1
+    `,
   });
 
   const clearCheckpointTurnConflictRow = SqlSchema.void({
@@ -344,6 +396,24 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
     deletePendingTurnStartByThreadId,
     listByThreadId,
     getByTurnId,
+    getRequestEdits: (input) =>
+      requestEdits(input).pipe(
+        Effect.mapError(
+          toPersistenceSqlOrDecodeError(
+            "ProjectionTurnRepository.getRequestEdits:query",
+            "ProjectionTurnRepository.getRequestEdits:decodeRow",
+          ),
+        ),
+      ),
+    getContinuationRequest: (input) =>
+      continuationRequest(input).pipe(
+        Effect.mapError(
+          toPersistenceSqlOrDecodeError(
+            "ProjectionTurnRepository.getContinuationRequest:query",
+            "ProjectionTurnRepository.getContinuationRequest:decodeRow",
+          ),
+        ),
+      ),
     clearCheckpointTurnConflict,
     deleteByThreadId,
   } satisfies ProjectionTurnRepositoryShape;

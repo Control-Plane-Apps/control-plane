@@ -1180,7 +1180,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             ),
           );
         }
-      } else if (canonicalEvent.type === "session.exited") {
+      } else if (
+        canonicalEvent.type === "session.exited" &&
+        !(canonicalEvent.payload?.exitKind === "graceful" && canonicalEvent.payload.forRotation)
+      ) {
         yield* clearTurnAnalyticsSession(source.instanceId, canonicalEvent.threadId);
       }
       if (
@@ -1448,7 +1451,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   });
 
   const startSession: ProviderServiceMethod<"startSession"> = Effect.fn("startSession")(
-    function* (threadId, rawInput) {
+    function* (threadId, rawInput, options) {
       const parsed = yield* decodeInputOrValidationError({
         operation: "ProviderService.startSession",
         schema: ProviderSessionStartInput,
@@ -1508,11 +1511,13 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             );
           }
         }
-        const effectiveResumeCursor =
-          input.resumeCursor ??
-          (persistedBinding?.providerInstanceId === resolvedInstanceId
-            ? persistedBinding.resumeCursor
-            : undefined);
+        // Rotation keeps the old cursor durable until the adapter actually starts.
+        const effectiveResumeCursor = options?.fresh
+          ? undefined
+          : (input.resumeCursor ??
+            (persistedBinding?.providerInstanceId === resolvedInstanceId
+              ? persistedBinding.resumeCursor
+              : undefined));
         const effectiveCwd =
           input.cwd ??
           (persistedBinding?.providerInstanceId === resolvedInstanceId
@@ -1619,11 +1624,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     },
   );
 
-  const sendTurn: ProviderServiceMethod<"sendTurn"> = Effect.fn("sendTurn")(function* (rawInput) {
+  const sendTurn: ProviderServiceMethod<"sendTurn"> = Effect.fn("sendTurn")(function* (raw, guard) {
     const parsed = yield* decodeInputOrValidationError({
       operation: "ProviderService.sendTurn",
       schema: ProviderSendTurnInput,
-      payload: rawInput,
+      payload: raw,
     });
 
     const attachments = parsed.attachments ?? [];
@@ -1757,6 +1762,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         );
       }
       if (!routed.isActive) {
+        if (guard?.expectedTurnId)
+          return yield* toValidationError(
+            "ProviderService.sendTurn",
+            "The original worker session ended. A clarification cannot resume it.",
+          );
         routed = yield* resolveRoutableSession({
           threadId: input.threadId,
           operation: "ProviderService.sendTurn",
@@ -1788,6 +1798,18 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         }),
         (turnMetadata) =>
           Effect.gen(function* () {
+            // Routing and analytics can yield after the reactor checked the
+            // session. Ask the selected adapter again immediately before send.
+            if (guard?.expectedTurnId) {
+              const live = (yield* routed.adapter.listSessions()).find(
+                (session) => session.threadId === input.threadId,
+              );
+              if (live?.status !== "running" || live.activeTurnId !== guard.expectedTurnId)
+                return yield* toValidationError(
+                  "ProviderService.sendTurn",
+                  "The original worker turn changed. The clarification was not sent.",
+                );
+            }
             const turn = yield* routed.adapter.sendTurn(input);
             yield* associateTurnAnalytics({
               providerInstanceId: routed.instanceId,
@@ -2086,7 +2108,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   });
 
   const stopSession: ProviderServiceMethod<"stopSession"> = Effect.fn("stopSession")(
-    function* (rawInput) {
+    function* (rawInput, reason) {
       const input = yield* decodeInputOrValidationError({
         operation: "ProviderService.stopSession",
         schema: ProviderStopSessionInput,
@@ -2115,7 +2137,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
               input.threadId,
             );
           }
-          yield* routed.adapter.stopSession(routed.threadId);
+          yield* reason
+            ? routed.adapter.stopSession(routed.threadId, reason)
+            : routed.adapter.stopSession(routed.threadId);
         }
         const pendingCompaction = pendingCompactions.get(input.threadId);
         if (pendingCompaction !== undefined) {

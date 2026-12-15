@@ -112,6 +112,7 @@ interface CodexAdapterSessionContext {
   readonly scope: Scope.Closeable;
   readonly runtime: CodexSessionRuntimeShape;
   readonly eventFiber: Fiber.Fiber<void, never>;
+  readonly closeIntent: { forRotation: boolean };
   readonly turnTokenUsage: CodexTurnTokenUsageState;
   stopped: boolean;
 }
@@ -2347,6 +2348,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         // this a child of `startSession`, and Effect interrupts a fiber's
         // children when it completes, so the consumer died on return and every
         // runtime event the session emitted afterwards was dropped.
+        const closeIntent = { forRotation: false };
         const eventFiber = yield* Stream.runForEach(runtime.events, (event) =>
           Effect.gen(function* () {
             yield* writeNativeEvent(event);
@@ -2423,6 +2425,16 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             }
 
             const mappedEvents = mapToRuntimeEvents(event, event.threadId).map((runtimeEvent) => {
+              if (
+                runtimeEvent.type === "session.exited" &&
+                runtimeEvent.payload.exitKind === "graceful" &&
+                closeIntent.forRotation
+              ) {
+                return {
+                  ...runtimeEvent,
+                  payload: { ...runtimeEvent.payload, forRotation: true as const },
+                };
+              }
               if (runtimeEvent.type === "turn.completed" && runtimeEvent.turnId) {
                 return {
                   ...runtimeEvent,
@@ -2492,6 +2504,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           scope: sessionScope,
           runtime,
           eventFiber,
+          closeIntent,
           turnTokenUsage,
           stopped: false,
         });
@@ -2693,12 +2706,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     yield* Fiber.interrupt(session.eventFiber).pipe(Effect.ignore);
   });
 
-  const stopSession: CodexAdapterShape["stopSession"] = (threadId) =>
+  const stopSession: CodexAdapterShape["stopSession"] = (threadId, reason) =>
     Effect.gen(function* () {
       const session = sessions.get(threadId);
       if (!session) {
         return;
       }
+      session.closeIntent.forRotation = reason === "rotation";
       yield* stopSessionInternal(session);
     });
 

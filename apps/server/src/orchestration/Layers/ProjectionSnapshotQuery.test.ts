@@ -2762,6 +2762,92 @@ projectionSnapshotLayer("ProjectionSnapshotQuery windowed thread detail", (it) =
     }),
   );
 
+  it.effect(
+    "returns linked agent turn evidence only for visible requests on an opted-in page",
+    () =>
+      Effect.gen(function* () {
+        yield* seedFanOutThread();
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE projection_thread_messages SET source_json='{"kind":"agent","threadId":"caller"}'
+        WHERE message_id IN ('user-msg-1','user-msg-4','user-msg-straggler')`;
+        yield* sql`UPDATE projection_turns SET state='interrupted' WHERE turn_id='turn-5'`;
+        const query = yield* ProjectionSnapshotQuery;
+        const ordinary = yield* query.getThreadDetailSnapshot(threadW, { turnLimit: 2 });
+        assert.isTrue(Option.isSome(ordinary));
+        if (Option.isSome(ordinary)) assert.isFalse("agentTurns" in (ordinary.value.page ?? {}));
+        const linked = yield* query.getThreadDetailSnapshot(threadW, {
+          turnLimit: 2,
+          agentTurns: true,
+        });
+        assert.isTrue(Option.isSome(linked));
+        if (Option.isSome(linked))
+          assert.deepEqual(projectThreadDetailSnapshot(linked.value).page?.agentTurns, [
+            {
+              requestId: asMessageId("user-msg-4"),
+              turnId: asTurnId("turn-4"),
+              state: "completed",
+            },
+          ]);
+      }),
+  );
+
+  it.effect(
+    "proves a linked edit only from an exact raw successful tool result and ready checkpoint",
+    () =>
+      Effect.gen(function* () {
+        yield* seedFanOutThread();
+        const sql = yield* SqlClient.SqlClient;
+        const query = yield* ProjectionSnapshotQuery;
+        yield* sql`UPDATE projection_thread_messages SET source_json='{"kind":"agent","threadId":"caller"}' WHERE message_id='user-msg-4'`;
+        yield* sql`UPDATE projection_turns SET checkpoint_ref='refs/checkpoints/4', checkpoint_turn_count=4,
+        checkpoint_status='ready', checkpoint_files_json='[{"path":"src/a.ts","kind":"modified","additions":2,"deletions":0}]'
+        WHERE turn_id='turn-4'`;
+        const read = () =>
+          query
+            .getThreadDetailSnapshot(threadW, { turnLimit: 2, agentTurns: true })
+            .pipe(
+              Effect.map(
+                (snapshot) =>
+                  Option.getOrThrow(snapshot).page?.agentTurns?.[0]?.verifiedEdit === true,
+              ),
+            );
+        const call = (
+          name: string,
+          path: string,
+          result?: string,
+        ) => sql`UPDATE projection_thread_activities
+        SET payload_json=json_object('itemType','file_change','status','completed','toolCallId','tool-1',
+          'data',json_object('toolName',${name},'input',json_object('file_path',${path}), 'result',json(${result ?? "null"})))
+        WHERE activity_id='turn-4-activity'`;
+        const success = '{"type":"tool_result","tool_use_id":"tool-1","is_error":false}';
+        for (const name of ["Edit", "Write"]) {
+          yield* call(name, "/tmp/project-w/src/a.ts", success);
+          assert.isTrue(yield* read());
+        }
+        for (const result of [
+          undefined,
+          '{"type":"tool_result","tool_use_id":"tool-2"}',
+          '{"type":"tool_result","tool_use_id":"tool-1","is_error":true}',
+          '{"type":"other","tool_use_id":"tool-1"}',
+        ]) {
+          yield* call("Edit", "src/a.ts", result);
+          assert.isFalse(yield* read());
+        }
+        yield* call("Read", "src/a.ts", success);
+        assert.isFalse(yield* read());
+        yield* call("Edit", "/tmp/other/src/a.ts", success);
+        assert.isFalse(yield* read());
+        yield* sql`UPDATE projection_thread_activities SET payload_json='{"itemType":"file_change","status":"completed","data":{"files":[{"path":"src/a.ts"}]}}'
+        WHERE activity_id='turn-4-activity'`;
+        assert.isFalse(yield* read());
+        yield* sql`UPDATE projection_thread_activities SET payload_json='{"itemType":"file_change","status":"completed","data":{"item":{"type":"fileChange","status":"completed","changes":[{"path":"src/a.ts"}]}}}'
+        WHERE activity_id='turn-4-activity'`;
+        assert.isTrue(yield* read());
+        yield* sql`UPDATE projection_turns SET checkpoint_status='missing' WHERE turn_id='turn-4'`;
+        assert.isFalse(yield* read());
+      }),
+  );
+
   it.effect("windows to the last N user-anchored turns with subagent turns riding along", () =>
     Effect.gen(function* () {
       yield* seedFanOutThread();

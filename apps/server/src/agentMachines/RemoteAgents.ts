@@ -13,6 +13,8 @@ import {
   MessageId,
   ProjectId,
   ThreadId,
+  type OrchestrationAgentMessageSource,
+  type TurnId,
   type PeerMessageLimits,
   DEFAULT_PEER_MESSAGE_LIMITS,
   type ModelSelection,
@@ -158,6 +160,11 @@ export interface RemoteAgentsShape {
     { readonly phase: AgentPhase; readonly turns: ReadonlyArray<RemoteReadTurn> },
     RemoteAgentError
   >;
+  /** Re-read the original assignment after its delivery, never the most recent turn by implication. */
+  readonly verifyRevision: (
+    record: RemoteAgentRecord,
+    binding: NonNullable<OrchestrationAgentMessageSource["linkedResult"]>,
+  ) => Effect.Effect<boolean>;
   readonly stop: (
     record: RemoteAgentRecord,
     options: { readonly archive: boolean },
@@ -178,6 +185,10 @@ export interface RemoteAgentsShape {
       /** From an agent that does not manage this one (`cp_agent_message`); its result still goes back to it. */
       readonly peer?: boolean;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
+      readonly replyPath?: ReadonlyArray<ThreadId> | undefined;
+      readonly revisionOf?: TurnId | undefined;
+      /** A causal exception for one question must never fall back to queued work. */
+      readonly requiredAnswer?: { readonly assignment: string; readonly question: string };
       readonly receiptId?: string;
     },
   ) => Effect.Effect<
@@ -231,7 +242,10 @@ const make = Effect.gen(function* () {
     input: {
       readonly origin: "create" | "follow-up" | "peer" | "queue";
       readonly answering?: string;
+      readonly answerTurnId?: TurnId;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
+      readonly replyPath?: ReadonlyArray<ThreadId> | undefined;
+      readonly revisionOf?: TurnId | undefined;
       readonly messageId: string;
       readonly text: string;
       readonly replyTo: string;
@@ -321,6 +335,9 @@ const make = Effect.gen(function* () {
             attachments: [],
             source: {
               kind: "agent",
+              ...(input.answerTurnId ? { answerTurnId: input.answerTurnId } : {}),
+              ...(input.replyPath ? { replyPath: input.replyPath } : {}),
+              ...(input.revisionOf ? { revisionOf: input.revisionOf } : {}),
               ...(current.handoffHomeMachine
                 ? {
                     placementHome: {
@@ -401,6 +418,7 @@ const make = Effect.gen(function* () {
       const request: RemoteAgentRequest = {
         messageId: input.messageId,
         replyTo: input.replyTo,
+        ...(input.replyPath ? { replyPath: input.replyPath } : {}),
         ...(input.noResult ? { noResult: true as const } : {}),
         sentAt: input.createdAt,
         baselineTurnId,
@@ -784,6 +802,7 @@ const make = Effect.gen(function* () {
       // Only the recipient of an outstanding worker message can answer it mid-turn.
       // This also finds messages that 0.0.107 delivered before the home updated.
       let answering: string | undefined;
+      let answerTurnId: TurnId | undefined;
       if (
         request &&
         !request.suppressed &&
@@ -806,8 +825,9 @@ const make = Effect.gen(function* () {
           view.latestTurn.turnId !== request.baselineTurnId
         ) {
           const prefix = agentPeerMessageId(input.sender.id, latest.threadId, "");
-          const [message] = yield* sql<{ message_id: string }>`
-            SELECT message_id FROM projection_thread_messages
+          const [message] = yield* sql<{ message_id: string; assignment: string | null }>`
+            SELECT message_id, json_extract(source_json, '$.clarificationOf') AS assignment
+            FROM projection_thread_messages
             WHERE thread_id = ${input.sender.id} AND role = 'user' AND created_at >= ${request.sentAt}
               AND instr(message_id, ${prefix}) = 1 AND json_extract(source_json, '$.kind') = 'agent'
               AND json_extract(source_json, '$.threadId') = ${latest.threadId}
@@ -817,15 +837,55 @@ const make = Effect.gen(function* () {
               () => new RemoteAgentError({ detail: "Could not read the worker's message." }),
             ),
           );
-          if (message && message.message_id !== request.answeredPeerMessageId) {
-            answering = message.message_id;
-            // Retry the same command if the peer accepted the reply but the acknowledgment was lost.
-            const digest = NodeCrypto.createHash("sha256")
-              .update(JSON.stringify([answering, input.text]))
-              .digest("hex");
-            messageId = `${REMOTE_SEND_PREFIX}${latest.threadId}:${input.peer ? REMOTE_PEER_SEGMENT : ""}reply:${digest}`;
+          if (
+            message &&
+            message.message_id !== request.answeredPeerMessageId &&
+            (message.assignment === null || message.assignment === request.messageId)
+          ) {
+            // A running thread may already be on a later human turn. Only
+            // convert ordinary work to a steer after proving ownership. If
+            // detail is unavailable, leave the ordinary send in FIFO order.
+            const detail = Option.getOrUndefined(
+              yield* readView(latest, 2).pipe(Effect.orElseSucceed(() => Option.none())),
+            );
+            const current = view.latestTurn.turnId;
+            if (
+              detail &&
+              detail.thread.id === latest.threadId &&
+              detail.thread.projectId === latest.peerProjectId &&
+              detail.thread.archivedAt === null &&
+              detail.thread.deletedAt === null &&
+              detail.thread.latestTurn?.turnId === current &&
+              detail.thread.latestTurn.state === "running" &&
+              detail.page?.agentTurns?.some(
+                (turn) =>
+                  turn.requestId === request.messageId &&
+                  turn.turnId === current &&
+                  turn.state === "running" &&
+                  turn.guardedAnswer === true,
+              )
+            ) {
+              answering = message.message_id;
+              answerTurnId = current;
+            }
           }
         }
+      }
+      if (
+        input.requiredAnswer &&
+        (request?.messageId !== input.requiredAnswer.assignment ||
+          answering !== input.requiredAnswer.question)
+      )
+        return yield* new RemoteAgentError({
+          detail:
+            "Could not verify the original worker turn. Nothing was sent or queued. Start a fresh request to continue.",
+        });
+      if (answering) {
+        // Retry the same command if the peer accepted the reply but the acknowledgment was lost.
+        const digest = NodeCrypto.createHash("sha256")
+          .update(JSON.stringify([answering, input.text]))
+          .digest("hex");
+        messageId = `${REMOTE_SEND_PREFIX}${latest.threadId}:${input.peer ? REMOTE_PEER_SEGMENT : ""}reply:${digest}`;
       }
       if (input.peer) {
         if (view.settledAt != null)
@@ -863,6 +923,8 @@ const make = Effect.gen(function* () {
                   ...(input.peerMessageLimits ? { peerMessageLimits: limits } : {}),
                   text: input.text,
                   replyTo: input.replyTo ?? input.sender.id,
+                  ...(input.replyPath ? { replyPath: input.replyPath } : {}),
+                  ...(input.revisionOf ? { revisionOf: input.revisionOf } : {}),
                   sender: input.sender,
                   queuedAt: createdAt,
                   ...(input.replyTo === null ? { noResult: true as const } : {}),
@@ -890,7 +952,9 @@ const make = Effect.gen(function* () {
           return { queued: false, messageId };
         }
       }
-      if (busy && !answering) {
+      // Completion clears inFlight before the next poll starts the queue.
+      // During that gap a new manager request still joins behind the head.
+      if ((busy || latest.queuedSends.length > 0) && !answering) {
         yield* store
           .update(record.threadId, (current) => ({
             ...current,
@@ -900,6 +964,8 @@ const make = Effect.gen(function* () {
                 messageId,
                 text: input.text,
                 replyTo: input.replyTo ?? input.sender.id,
+                ...(input.replyPath ? { replyPath: input.replyPath } : {}),
+                ...(input.revisionOf ? { revisionOf: input.revisionOf } : {}),
                 queuedAt: createdAt,
                 sender: input.sender,
                 ...(input.peer && input.replyTo === null ? { noResult: true as const } : {}),
@@ -912,7 +978,10 @@ const make = Effect.gen(function* () {
       yield* startRequest(latest, {
         origin: input.peer ? "peer" : "follow-up",
         peerMessageLimits: input.peerMessageLimits,
+        replyPath: input.replyPath,
+        revisionOf: input.revisionOf,
         ...(answering ? { answering } : {}),
+        ...(answerTurnId ? { answerTurnId } : {}),
         messageId,
         text: input.text,
         replyTo: input.replyTo ?? input.sender.id,
@@ -933,6 +1002,8 @@ const make = Effect.gen(function* () {
       yield* startRequest(record, {
         origin: "queue",
         peerMessageLimits: next.peerMessageLimits,
+        replyPath: next.replyPath,
+        revisionOf: next.revisionOf,
         messageId: next.messageId,
         text: next.text,
         replyTo: next.replyTo,
@@ -996,6 +1067,41 @@ const make = Effect.gen(function* () {
         ),
       ),
     read,
+    verifyRevision: (record, binding) =>
+      Effect.gen(function* () {
+        if (
+          record.state !== "open" ||
+          record.handoff ||
+          record.stoppingAt ||
+          record.waitId ||
+          binding.machineId !== record.machineId ||
+          binding.projectId !== record.peerProjectId
+        )
+          return false;
+        const detail = Option.getOrUndefined(yield* readView(record, 16));
+        if (
+          !detail ||
+          detail.thread.id !== record.threadId ||
+          detail.thread.projectId !== binding.projectId ||
+          detail.thread.archivedAt !== null ||
+          detail.thread.deletedAt !== null
+        )
+          return false;
+        const request = detail.thread.messages.find(
+          (m) => m.id === binding.requestId && m.role === "user",
+        );
+        return (
+          request?.source?.kind === "agent" &&
+          request.source.threadId === binding.recipient &&
+          detail.page?.agentTurns?.some(
+            (t) =>
+              t.requestId === binding.requestId &&
+              t.turnId === binding.turnId &&
+              t.state === "completed" &&
+              t.verifiedEdit === true,
+          ) === true
+        );
+      }).pipe(Effect.orElseSucceed(() => false)),
     stop: (record, options) =>
       write(
         record.homeProjectId,

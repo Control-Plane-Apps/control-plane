@@ -20,6 +20,7 @@ import {
   OrchestrationShellSnapshot,
   OrchestrationThread,
   OrchestrationThreadDetailSnapshot,
+  OrchestrationThreadDetailPage,
   ProjectAssistant,
   type RemoteAgentRecord,
   ProjectScript,
@@ -78,7 +79,8 @@ import {
   decodeThreadDetailPageCursor,
   encodeThreadDetailPageCursor,
 } from "../threadDetailCursor.ts";
-import { projectActivityPayload } from "../ActivityPayloadProjection.ts";
+import { makeRequestEdits } from "../../persistence/Layers/ProjectionTurns.ts";
+import { hasCheckpointedEdit, projectActivityPayload } from "../ActivityPayloadProjection.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "./ProjectionPipeline.ts";
 import {
@@ -261,6 +263,8 @@ const ProjectionTurnWindowRowSchema = Schema.Struct({
   // (user messages and turnless activities) to the same page window.
   anchorAt: Schema.String,
   turnKey: Schema.String,
+  requestId: Schema.NullOr(MessageId),
+  state: Schema.Literals(["pending", "running", "completed", "interrupted", "error"]),
 });
 const ThreadTurnRangeLookupInput = Schema.Struct({
   threadId: ThreadId,
@@ -552,6 +556,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   const threadBackgroundLiveness = yield* ThreadBackgroundLivenessService;
   const threadPlanProgress = yield* ThreadPlanProgressService;
   const sql = yield* SqlClient.SqlClient;
+  const requestEdits = makeRequestEdits(sql);
   const repositoryIdentityResolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const formattedNotices = new Map<ThreadId, { source: string; text: string }>();
   function shellNotice(
@@ -2013,7 +2018,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           SELECT
             turns.requested_at AS anchor_at,
             COALESCE(turns.turn_id, '') AS turn_key,
-            turns.pending_message_id
+            turns.pending_message_id, turns.state
           FROM projection_turns AS turns
           WHERE turns.thread_id = ${threadId}
             AND (
@@ -2029,7 +2034,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         walked AS (
           SELECT
             candidates.anchor_at,
-            candidates.turn_key,
+            candidates.turn_key, candidates.pending_message_id, candidates.state,
             CASE WHEN messages.role = 'user' THEN 1 ELSE 0 END AS is_user_turn,
             SUM(CASE WHEN messages.role = 'user' THEN 1 ELSE 0 END) OVER (
               ORDER BY candidates.anchor_at DESC, candidates.turn_key DESC
@@ -2040,7 +2045,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         )
         SELECT
           anchor_at AS "anchorAt",
-          turn_key AS "turnKey"
+          turn_key AS "turnKey",
+          pending_message_id AS "requestId", state
         FROM walked
         WHERE user_turns_seen < ${userTurnLimit}
           OR (user_turns_seen = ${userTurnLimit} AND is_user_turn = 1)
@@ -4047,10 +4053,70 @@ pending_approval_requests AS (
             onNone: () => 0,
             onSome: (row) => row.threadSequence ?? 0,
           });
+          // Reuse the bounded turn query. Never expose a hidden request or
+          // attach turn evidence to ordinary client snapshots.
+          const visible = window.agentTurns
+            ? new Set(
+                thread.value.messages
+                  .filter((m) => m.role === "user" && m.source?.kind === "agent")
+                  .map((m) => m.id),
+              )
+            : undefined;
+          const agentTurns:
+            | Array<NonNullable<OrchestrationThreadDetailPage["agentTurns"]>[number]>
+            | undefined = visible ? [] : undefined;
+          if (visible && agentTurns)
+            for (const row of windowRows) {
+              if (
+                !row.requestId ||
+                !visible.has(row.requestId) ||
+                !row.turnKey ||
+                row.state === "pending"
+              )
+                continue;
+              const requestId = row.requestId;
+              const turnId = TurnId.make(row.turnKey);
+              const state = row.state;
+              let verifiedEdit = false;
+              const checkpoint = thread.value.checkpoints.find((c) => c.turnId === turnId);
+              if (
+                state === "completed" &&
+                checkpoint?.status === "ready" &&
+                checkpoint.files.length
+              ) {
+                // Use raw worker evidence in this transaction. Client activity
+                // previews can be truncated or contain paths from unrelated tools.
+                const edit = Option.getOrUndefined(
+                  yield* requestEdits({
+                    threadId,
+                    messageId: requestId,
+                    continuation: null,
+                  }).pipe(
+                    Effect.mapError(
+                      toPersistenceSqlOrDecodeError(
+                        "ProjectionSnapshotQuery.getThreadDetailSnapshot:edits:query",
+                        "ProjectionSnapshotQuery.getThreadDetailSnapshot:edits:decode",
+                      ),
+                    ),
+                  ),
+                );
+                verifiedEdit =
+                  edit?.turnId === turnId &&
+                  hasCheckpointedEdit(edit.files, edit.payloads, edit.root);
+              }
+              agentTurns.push({
+                requestId,
+                turnId,
+                state,
+                ...(verifiedEdit ? { verifiedEdit: true } : {}),
+                ...(state === "running" ? { guardedAnswer: true as const } : {}),
+              });
+            }
           return Option.some({
             snapshotSequence,
             thread: thread.value,
             page: {
+              ...(agentTurns ? { agentTurns } : {}),
               beforeCursor:
                 hasMore && oldest !== undefined
                   ? encodeThreadDetailPageCursor({

@@ -2775,6 +2775,23 @@ routing.layer("ProviderServiceLive routing", (it) => {
     }),
   );
 
+  it.effect("routes a rotation stop only to the outgoing adapter", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService.ProviderService;
+      const threadId = asThreadId("thread-rotation-stop");
+      yield* provider.startSession(threadId, {
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: codexInstanceId,
+        threadId,
+        cwd: fixtureCwd("project-rotation-stop"),
+        runtimeMode: "approval-required",
+      });
+      routing.codex.stopSession.mockClear();
+      yield* provider.stopSession({ threadId }, "rotation");
+      assert.deepEqual(routing.codex.stopSession.mock.calls, [[threadId, "rotation"]]);
+    }),
+  );
+
   it.effect("stops stale sessions in other providers after a successful replacement start", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService.ProviderService;
@@ -2812,6 +2829,40 @@ routing.layer("ProviderServiceLive routing", (it) => {
         ["claudeAgent"],
       );
     }),
+  );
+
+  it.effect.each(["same turn", "missing session", "human turn", "idle"] as const)(
+    "guards a clarification at the adapter boundary with %s",
+    (mode) =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService.ProviderService;
+        const threadId = asThreadId("guarded-answer-" + mode.replaceAll(" ", "-"));
+        const original = asTurnId("original");
+        yield* provider.startSession(threadId, {
+          provider: CODEX_DRIVER,
+          providerInstanceId: codexInstanceId,
+          threadId,
+          cwd: fixtureCwd("guarded-answer"),
+          runtimeMode: "full-access",
+        });
+        if (mode === "missing session") yield* routing.codex.stopSession(threadId);
+        else
+          routing.codex.updateSession(threadId, (current) => ({
+            ...current,
+            status: mode === "idle" ? "ready" : "running",
+            activeTurnId: mode === "human turn" ? asTurnId("human-t2") : original,
+          }));
+        routing.codex.startSession.mockClear();
+        routing.codex.sendTurn.mockClear();
+        const send = provider.sendTurn(
+          { threadId, input: "The annual plan" },
+          { expectedTurnId: original },
+        );
+        if (mode === "same turn") yield* send;
+        else assert.instanceOf(yield* Effect.flip(send), ProviderValidationError);
+        assert.equal(routing.codex.startSession.mock.calls.length, 0);
+        assert.equal(routing.codex.sendTurn.mock.calls.length, mode === "same turn" ? 1 : 0);
+      }),
   );
 
   it.effect("recovers stale sessions for sendTurn using persisted cwd", () =>
@@ -3142,6 +3193,23 @@ routing.layer("ProviderServiceLive routing", (it) => {
         assert.deepEqual(startPayload.resumeCursor, initial.resumeCursor);
         assert.equal(startPayload.threadId, initial.threadId);
       }
+
+      // Rotation bypasses the registry fallback without deleting the recovery cursor first.
+      yield* Effect.gen(function* () {
+        const provider = yield* ProviderService.ProviderService;
+        yield* provider.startSession(
+          initial.threadId,
+          {
+            provider: initial.provider,
+            providerInstanceId: claudeAgentInstanceId,
+            threadId: initial.threadId,
+            cwd: fixtureCwd("project-claude-start"),
+            runtimeMode: "full-access",
+          },
+          { fresh: true },
+        );
+      }).pipe(Effect.provide(secondProviderLayer));
+      assert.notProperty(secondClaude.startSession.mock.calls[1]?.[0] ?? {}, "resumeCursor");
 
       NodeFS.rmSync(tempDir, { recursive: true, force: true });
     }).pipe(Effect.provide(NodeServices.layer)),

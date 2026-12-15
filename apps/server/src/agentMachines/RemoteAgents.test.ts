@@ -1,3 +1,11 @@
+import {
+  RemoteAgentRecord,
+  ThreadId,
+  TurnId,
+  MessageId,
+  type OrchestrationThreadDetailPage,
+} from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -6,6 +14,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { agentCreateIds, agentPeerMessageId } from "../orchestration/agentProtocol.ts";
+import { AgentMachines } from "./AgentMachines.ts";
 import { RemoteAgents, RemoteAgentsLive, type CreateRemoteInput } from "./RemoteAgents.ts";
 import { RemoteAgentStore } from "./RemoteAgentStore.ts";
 import {
@@ -39,11 +48,34 @@ const createInput = (overrides: Partial<CreateRemoteInput> = {}): CreateRemoteIn
   ...overrides,
 });
 
-const harness = (options?: FakePeerOptions) => {
+const harness = (
+  options?: FakePeerOptions,
+  agentTurns?: OrchestrationThreadDetailPage["agentTurns"],
+) => {
   const peer = makeFakePeer(options);
   const layer = RemoteAgentsLive.pipe(
     Layer.provideMerge(SqlitePersistenceMemory),
-    Layer.provideMerge(peer.layer),
+    Layer.provideMerge(
+      !agentTurns
+        ? peer.layer
+        : Layer.succeed(AgentMachines, {
+            ...peer.service,
+            thread: (...args) =>
+              peer.service.thread(...args).pipe(
+                Effect.map(
+                  Option.map((detail) => ({
+                    ...detail,
+                    page: {
+                      agentTurns,
+                      beforeCursor: null,
+                      hasMore: false,
+                      snapshotSequence: detail.snapshotSequence,
+                    },
+                  })),
+                ),
+              ),
+          }),
+    ),
     Layer.provideMerge(MemoryRemoteAgentStore),
   );
   const run = <A, E>(
@@ -614,6 +646,53 @@ describe("RemoteAgents.send and startQueued", () => {
     }),
   );
 
+  it.effect("persists a causal reply path across a busy linked queue and later start", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      const replyPath = [ThreadId.make("prior"), ThreadId.make(sender.id)];
+      peer.threads.set("remote-1", makePeerThread("remote-1"));
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const record = makeRecord({
+            inFlight: {
+              messageId: "working",
+              replyTo: sender.id,
+              sentAt: TEST_NOW,
+              baselineTurnId: null,
+              suppressed: false,
+            },
+          });
+          yield* store.put(record);
+          const sent = yield* remote.send(record, {
+            text: "Follow up",
+            sender,
+            replyTo: sender.id,
+            replyPath,
+            runtimeMode: "approval-required",
+          });
+          expect(sent.queued).toBe(true);
+          const saved = Option.getOrThrow(yield* store.get(record.threadId));
+          const codec = Schema.fromJsonString(RemoteAgentRecord);
+          const restored = yield* Schema.decodeUnknownEffect(codec)(
+            yield* Schema.encodeEffect(codec)(saved),
+          );
+          expect(restored.queuedSends[0]?.replyPath).toEqual(replyPath);
+          const idle = { ...restored, inFlight: null };
+          yield* store.put(idle);
+          yield* remote.startQueued(idle, makePeerThread(record.threadId));
+          const current = Option.getOrThrow(yield* store.get(record.threadId));
+          expect(current.inFlight?.replyPath).toEqual(replyPath);
+          expect(peer.commands[0]).toMatchObject({
+            type: "thread.turn.start",
+            message: { source: { replyPath } },
+          });
+        }),
+      );
+    }),
+  );
+
   it.effect("recovers the pre-dispatch baseline when an acknowledgement was lost", () =>
     Effect.gen(function* () {
       const queued = makeRecord({
@@ -779,10 +858,16 @@ describe("RemoteAgents.send and startQueued", () => {
     },
   });
 
+  const runningEvidence = {
+    requestId: MessageId.make("original-request"),
+    turnId: TurnId.make("current"),
+    state: "running" as const,
+    guardedAnswer: true as const,
+  };
   for (const peerMessage of [false, true]) {
-    it.effect(`delivers the manager's reply to a live request (peer message: ${peerMessage})`, () =>
+    it.effect(`guards an inferred answer (peer: ${peerMessage})`, () =>
       Effect.gen(function* () {
-        const { peer, run } = harness();
+        const { peer, run } = harness(undefined, [runningEvidence]);
         peer.threads.set(
           "remote-1",
           makePeerThread("remote-1", {
@@ -826,7 +911,10 @@ describe("RemoteAgents.send and startQueued", () => {
                 type: "thread.turn.start",
                 threadId: "remote-1",
                 runtimeMode: "approval-required",
-                message: { text: "Compare annual." },
+                message: {
+                  text: "Compare annual.",
+                  source: { answerTurnId: runningEvidence.turnId },
+                },
               },
             ]);
             const saved = Option.getOrThrow(yield* store.get(runningRequest.threadId));
@@ -848,6 +936,62 @@ describe("RemoteAgents.send and startQueued", () => {
             yield* store.put(legacyHold);
             expect((yield* send("Compare annual.")).queued).toBe(false);
             expect(peer.commands[1]?.commandId).toBe(peer.commands[0]?.commandId);
+          }),
+        );
+      }),
+    );
+  }
+
+  for (const mode of ["human T2", "missing evidence", "old question"] as const) {
+    it.effect(`queues independent work behind an unproven inferred answer (${mode})`, () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness(
+          undefined,
+          mode === "missing evidence" ? undefined : [runningEvidence],
+        );
+        peer.threads.set(
+          "remote-1",
+          makePeerThread("remote-1", {
+            latestTurn: {
+              turnId: mode === "human T2" ? TurnId.make("human-t2") : runningEvidence.turnId,
+              state: "running",
+              requestedAt: TEST_NOW,
+              startedAt: TEST_NOW,
+              completedAt: null,
+              assistantMessageId: null,
+            },
+          }),
+        );
+        yield* run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            yield* store.put(runningRequest);
+            const question = agentPeerMessageId(sender.id, runningRequest.threadId, "stale");
+            yield* sql`INSERT INTO projection_thread_messages
+            (message_id, thread_id, role, text, is_streaming, created_at, updated_at, source_json)
+            VALUES (${question}, ${sender.id}, 'user', 'Which plan?', 0, ${TEST_NOW}, ${TEST_NOW},
+            json_object('kind','agent','threadId',${runningRequest.threadId},'clarificationOf',${mode === "old question" ? "previous" : runningEvidence.requestId}))`;
+            for (const text of ["Independent one", "Independent two"]) {
+              const receipt = yield* remote.send(runningRequest, {
+                text,
+                sender,
+                replyTo: sender.id,
+                runtimeMode: "approval-required",
+              });
+              expect(receipt.queued).toBe(true);
+            }
+            const saved = Option.getOrThrow(yield* store.get(runningRequest.threadId));
+            expect(saved.inFlight).toEqual(runningRequest.inFlight);
+            expect(saved.queuedSends.map((entry) => entry.text)).toEqual([
+              "Independent one",
+              "Independent two",
+            ]);
+            expect(saved.queuedSends.some((entry) => entry.messageId.includes(":reply:"))).toBe(
+              false,
+            );
+            expect(peer.commands).toHaveLength(0);
           }),
         );
       }),
@@ -889,6 +1033,45 @@ describe("RemoteAgents.send and startQueued", () => {
       }),
     );
   }
+
+  it.effect(
+    "queues a manager follow-up behind an idle peer's older send between bridge polls",
+    () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness();
+        const view = makePeerThread("remote-1");
+        peer.threads.set("remote-1", view);
+        const old = {
+          messageId: "cp-remote-send:remote-1:old",
+          text: "Old.",
+          replyTo: "coordinator",
+          queuedAt: TEST_NOW,
+        };
+        const record = makeRecord({ queuedSends: [old] });
+        yield* run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            yield* store.put(record);
+            const sent = yield* remote.send(record, {
+              text: "New.",
+              sender,
+              replyTo: "coordinator",
+              runtimeMode: "approval-required",
+            });
+            expect(sent).toEqual({ queued: true });
+            expect(peer.commands).toHaveLength(0);
+            const waiting = Option.getOrThrow(yield* store.get("remote-1"));
+            expect(waiting.queuedSends.map((m) => m.text)).toEqual(["Old.", "New."]);
+            yield* remote.startQueued(waiting, view);
+            const active = Option.getOrThrow(yield* store.get("remote-1"));
+            expect(active.inFlight?.messageId).toBe(old.messageId);
+            expect(active.queuedSends.map((m) => m.text)).toEqual(["New."]);
+          }),
+        );
+        expect(peer.commands).toHaveLength(1);
+      }),
+  );
 
   it.effect("queues a send while a request is in flight, and sends nothing", () =>
     Effect.gen(function* () {

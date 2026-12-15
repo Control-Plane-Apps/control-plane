@@ -201,9 +201,8 @@ export function remoteReadTurns(input: {
 }
 
 /**
- * The agent's last complete reply after the request, from a peer thread's
- * messages. Falls back to the last complete reply when the request is outside
- * the window the peer returned.
+ * Undefined means the page cannot establish the result. Null means we saw
+ * the request and its turn ended without a final message.
  */
 export function remoteResultText(input: {
   readonly messages: ReadonlyArray<{
@@ -211,15 +210,54 @@ export function remoteResultText(input: {
     readonly role: string;
     readonly text: string;
     readonly streaming: boolean;
+    readonly turnId?: string | null;
   }>;
   readonly requestMessageId: string;
-}): string | null {
-  const at = input.messages.findIndex((message) => message.id === input.requestMessageId);
-  const after = at === -1 ? input.messages : input.messages.slice(at + 1);
-  const reply = after.findLast(
-    (message) =>
-      message.role === "assistant" && !message.streaming && message.text.trim().length > 0,
+  readonly continuationThreadId?: string;
+  readonly latestTurn?: PeerThreadView["latestTurn"];
+  /** Exact historical association from the peer's bounded projection. */
+  readonly requestTurnId?: string | undefined;
+}): string | null | undefined {
+  const at = input.messages.findIndex(
+    (message) => message.role === "user" && message.id === input.requestMessageId,
   );
+  if (at === -1) return undefined;
+  // An answer to a worker's question steers the same running turn. Any
+  // other user message starts a separate response window.
+  const prefix = input.continuationThreadId && `cp-remote-send:${input.continuationThreadId}:`;
+  const after = input.messages.slice(at + 1);
+  const next = after.findIndex(
+    (m) =>
+      m.role === "user" &&
+      !(prefix && (m.id.startsWith(prefix + "reply:") || m.id.startsWith(prefix + "peer:reply:"))),
+  );
+  const window = next < 0 ? after : after.slice(0, next);
+  // Some windows contain turn-linked assistant rows but omit the turnless
+  // user row between them. Their order alone cannot identify the reply.
+  const turns = new Set(
+    window.filter((m) => m.role === "assistant" && m.turnId).map((m) => m.turnId),
+  );
+  if (turns.size > 1) return undefined;
+  // Old peers expose only latestTurn. A later prompt makes the earlier
+  // outcome unknowable, even when we can see the earlier reply text.
+  if (next >= 0 && input.latestTurn && !input.requestTurnId) return undefined;
+  if (input.requestTurnId && turns.size && !turns.has(input.requestTurnId)) return undefined;
+  const latest =
+    next < 0 && (!input.requestTurnId || input.requestTurnId === input.latestTurn?.turnId)
+      ? input.latestTurn
+      : null;
+  if (latest?.assistantMessageId) {
+    const final = window.find((m) => m.role === "assistant" && m.id === latest.assistantMessageId);
+    if (!final || final.streaming || (final.turnId && final.turnId !== latest.turnId)) {
+      return undefined;
+    }
+    return final.text.trim().length > 0 ? final.text : null;
+  }
+  const reply = window.findLast(
+    (m) => m.role === "assistant" && !m.streaming && m.text.trim().length > 0,
+  );
+  if (reply?.turnId && latest && reply.turnId !== latest.turnId) return undefined;
+  if (!reply && window.some((m) => m.role === "assistant" && m.streaming)) return undefined;
   return reply?.text ?? null;
 }
 

@@ -443,7 +443,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
       }),
     );
 
-  const stopContext = (context: SessionContext) =>
+  const stopContext = (context: SessionContext, reason?: "rotation") =>
     context.stopLock
       .withPermit(
         Effect.gen(function* () {
@@ -470,6 +470,9 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             provider: PROVIDER,
             threadId: context.threadId,
             payload: {
+              ...(reason === "rotation" && !context.disconnected
+                ? { forRotation: true as const }
+                : {}),
               exitKind: context.disconnected ? "error" : "graceful",
               ...(context.disconnected ? { reason: "Antigravity process stopped." } : {}),
             },
@@ -1263,10 +1266,13 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
       yield* Deferred.succeed(pending.response, { answers, result });
     });
 
-  const stopSession: Adapter["stopSession"] = (threadId) =>
-    withThreadLock(threadId, Effect.flatMap(requireSession(threadId), stopContext));
+  const stopSession: Adapter["stopSession"] = (threadId, reason) =>
+    withThreadLock(
+      threadId,
+      Effect.flatMap(requireSession(threadId), (ctx) => stopContext(ctx, reason)),
+    );
   const stopAll: Adapter["stopAll"] = () =>
-    Effect.forEach([...sessions.values()], stopContext, { discard: true });
+    Effect.forEach([...sessions.values()], (session) => stopContext(session), { discard: true });
   yield* Effect.addFinalizer(() =>
     stopAll().pipe(
       Effect.catchCause((cause) =>
