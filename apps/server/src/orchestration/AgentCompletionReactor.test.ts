@@ -516,6 +516,45 @@ describe("AgentCompletionReactor", () => {
   );
 
   test(
+    "preserves human turns on managed workers without sending results to either manager",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.createProject;
+      const manager = A("human-manager");
+      const worker = A("human-worker");
+      yield* f.createThread(manager, "Owner", { pinned: true });
+      yield* f.createThread(worker, "Helper", { createdBy: manager });
+      yield* f.startTurn(worker, M("human-request"));
+      yield* f.finishTurn(worker, T("human-turn"), "For the user.");
+      yield* f.withReactor((drain) => drain);
+      assert.deepStrictEqual(yield* f.userMessages(manager), []);
+      assert.deepStrictEqual(yield* f.userMessages(COORDINATOR), []);
+      assert.deepStrictEqual(yield* f.receipts("cp-push:"), []);
+    }),
+  );
+
+  test(
+    "routes a recovered coordinator request to the worker's creator exactly once",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.createProject;
+      const manager = A("manager");
+      const worker = A("worker");
+      yield* f.createThread(manager, "Owner", { pinned: true });
+      yield* f.createThread(worker, "Helper", { createdBy: manager });
+      yield* f.request(worker, M("legacy"), COORDINATOR);
+      yield* f.finishTurn(worker, T("legacy-turn"), "Done.");
+      yield* f.withReactor((drain) => drain);
+      yield* f.withReactor((drain) => drain);
+      assert.deepStrictEqual(
+        (yield* f.userMessages(manager)).map((message) => message.id),
+        [pushIdOf(worker, M("legacy"))],
+      );
+      assert.deepStrictEqual(yield* f.userMessages(COORDINATOR), []);
+    }),
+  );
+
+  test(
     "never pushes a pushed turn onward",
     Effect.gen(function* () {
       const f = yield* makeFixture;
@@ -1108,6 +1147,9 @@ describe("AgentCompletionReactor", () => {
         (yield* f.userMessages(COORDINATOR)).map((message) => message.id),
         cases.map(({ name }) => pushIdOf(A(`helper-${name}`), M(`request-${name}`))),
       );
+      for (const message of yield* f.userMessages(COORDINATOR)) {
+        assert.include(message.text, "Handoff blocked. Recover manager");
+      }
       for (const { name } of cases) {
         assert.deepStrictEqual(yield* f.userMessages(A(`standing-${name}`)), []);
       }

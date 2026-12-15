@@ -428,6 +428,27 @@ describe("RemoteAgentBridge routing", () => {
     }),
   );
 
+  it.effect("routes a legacy coordinator request to the linked worker's creator once", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          yield* seed(
+            h,
+            { creatorThreadId: STANDING, inFlight: request() },
+            { latestTurn: completedTurn() },
+            finishedMessages,
+          );
+          yield* bridge.pollOnce;
+          yield* bridge.pollOnce;
+        }),
+      );
+      expect(h.pushes()).toHaveLength(1);
+      expect(h.pushes()[0]).toMatchObject({ threadId: STANDING });
+    }),
+  );
+
   it.effect("falls back to the coordinator when the asker no longer manages the agent", () =>
     Effect.gen(function* () {
       const h = harness();
