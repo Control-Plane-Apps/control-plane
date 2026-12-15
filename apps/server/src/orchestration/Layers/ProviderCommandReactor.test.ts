@@ -1,6 +1,11 @@
 import { ledgerMemoryDirs } from "../../provider/projectMemory.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
-import { agentPushId, agentDeliveryStartId, agentDeliveryRetryId } from "../agentProtocol.ts";
+import {
+  agentStopId,
+  agentPushId,
+  agentDeliveryStartId,
+  agentDeliveryRetryId,
+} from "../agentProtocol.ts";
 import { agentStatusReminder } from "../statusFreshness.ts";
 import { formatAgentResult, isDeliveryIdle } from "../agentPushes.ts";
 import { makeRecord } from "../../agentMachines/testFixtures.ts";
@@ -1659,6 +1664,94 @@ describe("ProviderCommandReactor", () => {
       expect(runningThread?.session?.status).toBe("running");
     }),
   );
+  effectIt.effect.each(["managed", "interrupt", "result", "unrelated", "human"] as const)(
+    "checks ordinary %s starts for cancellation during provider spawn",
+    (scenario) =>
+      Effect.gen(function* () {
+        const spawning = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const harness = yield* Effect.promise(() =>
+          createHarness({
+            secondThread: true,
+            startSessionEffect: (session) =>
+              Deferred.succeed(spawning, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.as(session),
+              ),
+          }),
+        );
+        const threadId = ThreadId.make("thread-1");
+        const manager = ThreadId.make("thread-2");
+        yield* harness.engine.dispatch({
+          type: "project.meta.update",
+          commandId: CommandId.make("manager"),
+          projectId: asProjectId("project-1"),
+          assistant: { coordinatorThreadId: manager },
+        });
+        const first = asMessageId(scenario === "result" ? agentPushId(manager, "job") : "first");
+        const now = "2026-01-01T00:00:00.000Z";
+        const start = (messageId: MessageId) =>
+          harness.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make("starting-" + messageId),
+            threadId,
+            message: {
+              messageId,
+              role: "user",
+              text: messageId,
+              attachments: [],
+              ...(scenario === "human"
+                ? {}
+                : {
+                    source: {
+                      kind: "agent" as const,
+                      threadId: manager,
+                      threadTitle: "Manager",
+                      ...(scenario === "result" ? {} : { replyTo: manager }),
+                    },
+                  }),
+            },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            createdAt: now,
+          });
+        yield* start(first);
+        yield* Deferred.await(spawning);
+        const canceled =
+          scenario === "managed" || scenario === "interrupt" || scenario === "result";
+        if (scenario !== "result")
+          yield* harness.engine.dispatch({
+            type: "thread.turn.interrupt",
+            commandId: CommandId.make(
+              agentStopId(manager, threadId, scenario === "unrelated" ? "other" : first),
+            ),
+            threadId,
+            createdAt: now,
+          });
+        if (scenario === "managed")
+          expect(yield* Effect.promise(harness.readPendingTurnStarts)).toEqual([]);
+        if (canceled && scenario !== "interrupt")
+          yield* harness.engine.dispatch({
+            type: "thread.session.stop",
+            commandId: CommandId.make("stop-during-start"),
+            threadId,
+            createdAt: now,
+          });
+        yield* Deferred.succeed(release, undefined);
+        yield* Effect.promise(harness.drain);
+        if (canceled) {
+          expect(harness.sendTurn).not.toHaveBeenCalled();
+          expect(harness.stopSession).toHaveBeenCalledTimes(scenario === "interrupt" ? 0 : 1);
+          yield* start(asMessageId("independent"));
+          yield* Effect.promise(harness.drain);
+        }
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        expect(harness.sendTurn).toHaveBeenCalledWith(
+          expect.objectContaining({ input: canceled ? "independent" : first }),
+        );
+      }),
+  );
+
   effectIt.effect("projects starting before a slow provider session finishes", () =>
     Effect.gen(function* () {
       const releaseStart = yield* Deferred.make<void>();
