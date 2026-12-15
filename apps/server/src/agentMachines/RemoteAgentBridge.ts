@@ -242,9 +242,15 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           source: {
             kind: "agent",
             threadId: ThreadId.make(record.threadId),
-            ...(request.replyPath || resolved.target !== request.replyTo
-              ? { replyPath: [...(request.replyPath ?? []), ThreadId.make(record.threadId)] }
-              : {}),
+            replyPath: [
+              ...(request.replyPath ??
+                (resolved.target === request.replyTo &&
+                !isRemotePeerRequestId(request.messageId) &&
+                !idSuffix
+                  ? [resolved.target]
+                  : [])),
+              ThreadId.make(record.threadId),
+            ],
             threadTitle: `${record.title} (on ${record.machineLabel})`,
           },
         },

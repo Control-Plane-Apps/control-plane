@@ -976,7 +976,10 @@ describe("RemoteAgentBridge routing", () => {
           yield* bridge.pollOnce;
         }),
       );
-      expect(h.pushes()[0]).toMatchObject({ threadId: "standing" });
+      expect(h.pushes()[0]).toMatchObject({
+        threadId: "standing",
+        message: { source: { replyPath: ["standing", "remote-1"] } },
+      });
     }),
   );
 
