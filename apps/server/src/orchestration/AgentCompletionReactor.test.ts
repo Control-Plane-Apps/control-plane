@@ -2281,6 +2281,47 @@ describe("Assistant ask delivery", () => {
     );
   }
 
+  for (const workerFirst of [false, true]) {
+    test(
+      `attributes the first adopted replacement when a worker is queued before a human (worker first: ${workerFirst})`,
+      Effect.gen(function* () {
+        const f = yield* setup;
+        yield* f.append(first);
+        yield* f.withReactor(() => Effect.void);
+        yield* f.append(push(1));
+        const startWorker = f
+          .dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make(agentDeliveryStartId(push(1))),
+            threadId: COORDINATOR,
+            message: {
+              messageId: push(1),
+              role: "user",
+              text: "Worker finished.",
+              attachments: [],
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdAt: NOW,
+          })
+          .pipe(Effect.andThen(f.finishTurn(COORDINATOR, T("worker-first"), "Worker answer.")));
+        if (workerFirst) yield* startWorker;
+        yield* f.startTurn(COORDINATOR, M("human"));
+        yield* f.finishTurn(COORDINATOR, T("human"), "Human answer.");
+        if (!workerFirst) yield* startWorker;
+        yield* f.withReactor(() => Effect.void);
+        const replies = yield* f.userMessages(assistant);
+        assert.lengthOf(replies, 1);
+        const text = replies[0]!.text;
+        assert.notInclude(text, "Worker answer.");
+        if (workerFirst) {
+          assert.include(text, "Ask again.");
+          assert.notInclude(text, "Human answer.");
+        } else assert.include(text, "Human answer.");
+      }),
+    );
+  }
+
   test(
     "preserves explicit start failure before a later user reply",
     Effect.gen(function* () {

@@ -386,7 +386,9 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
                      WHERE failure.thread_id = t.thread_id AND failure.kind = 'provider.turn.start.failed'
                        AND json_extract(failure.payload_json, '$.requestId') = ${requestId}
                    )
-                 ORDER BY lm.rowid ASC
+                 -- A queued worker message can be appended first but
+                 -- adopted after the user turn that replaced this ask.
+                 ORDER BY t.row_id ASC
                  LIMIT 1
                ) AS folded_turn
         FROM own
