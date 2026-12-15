@@ -2831,6 +2831,40 @@ routing.layer("ProviderServiceLive routing", (it) => {
     }),
   );
 
+  it.effect.each(["same turn", "missing session", "human turn", "idle"] as const)(
+    "guards a clarification at the adapter boundary with %s",
+    (mode) =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService.ProviderService;
+        const threadId = asThreadId("guarded-answer-" + mode.replaceAll(" ", "-"));
+        const original = asTurnId("original");
+        yield* provider.startSession(threadId, {
+          provider: CODEX_DRIVER,
+          providerInstanceId: codexInstanceId,
+          threadId,
+          cwd: fixtureCwd("guarded-answer"),
+          runtimeMode: "full-access",
+        });
+        if (mode === "missing session") yield* routing.codex.stopSession(threadId);
+        else
+          routing.codex.updateSession(threadId, (current) => ({
+            ...current,
+            status: mode === "idle" ? "ready" : "running",
+            activeTurnId: mode === "human turn" ? asTurnId("human-t2") : original,
+          }));
+        routing.codex.startSession.mockClear();
+        routing.codex.sendTurn.mockClear();
+        const send = provider.sendTurn(
+          { threadId, input: "The annual plan" },
+          { expectedTurnId: original },
+        );
+        if (mode === "same turn") yield* send;
+        else assert.instanceOf(yield* Effect.flip(send), ProviderValidationError);
+        assert.equal(routing.codex.startSession.mock.calls.length, 0);
+        assert.equal(routing.codex.sendTurn.mock.calls.length, mode === "same turn" ? 1 : 0);
+      }),
+  );
+
   it.effect("recovers stale sessions for sendTurn using persisted cwd", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService.ProviderService;

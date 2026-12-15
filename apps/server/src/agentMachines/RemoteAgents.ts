@@ -802,6 +802,7 @@ const make = Effect.gen(function* () {
       // Only the recipient of an outstanding worker message can answer it mid-turn.
       // This also finds messages that 0.0.107 delivered before the home updated.
       let answering: string | undefined;
+      let answerTurnId: TurnId | undefined;
       if (
         request &&
         !request.suppressed &&
@@ -824,8 +825,9 @@ const make = Effect.gen(function* () {
           view.latestTurn.turnId !== request.baselineTurnId
         ) {
           const prefix = agentPeerMessageId(input.sender.id, latest.threadId, "");
-          const [message] = yield* sql<{ message_id: string }>`
-            SELECT message_id FROM projection_thread_messages
+          const [message] = yield* sql<{ message_id: string; assignment: string | null }>`
+            SELECT message_id, json_extract(source_json, '$.clarificationOf') AS assignment
+            FROM projection_thread_messages
             WHERE thread_id = ${input.sender.id} AND role = 'user' AND created_at >= ${request.sentAt}
               AND instr(message_id, ${prefix}) = 1 AND json_extract(source_json, '$.kind') = 'agent'
               AND json_extract(source_json, '$.threadId') = ${latest.threadId}
@@ -835,51 +837,55 @@ const make = Effect.gen(function* () {
               () => new RemoteAgentError({ detail: "Could not read the worker's message." }),
             ),
           );
-          if (message && message.message_id !== request.answeredPeerMessageId) {
-            answering = message.message_id;
-            // Retry the same command if the peer accepted the reply but the acknowledgment was lost.
-            const digest = NodeCrypto.createHash("sha256")
-              .update(JSON.stringify([answering, input.text]))
-              .digest("hex");
-            messageId = `${REMOTE_SEND_PREFIX}${latest.threadId}:${input.peer ? REMOTE_PEER_SEGMENT : ""}reply:${digest}`;
+          if (
+            message &&
+            message.message_id !== request.answeredPeerMessageId &&
+            (message.assignment === null || message.assignment === request.messageId)
+          ) {
+            // A running thread may already be on a later human turn. Only
+            // convert ordinary work to a steer after proving ownership. If
+            // detail is unavailable, leave the ordinary send in FIFO order.
+            const detail = Option.getOrUndefined(
+              yield* readView(latest, 2).pipe(Effect.orElseSucceed(() => Option.none())),
+            );
+            const current = view.latestTurn.turnId;
+            if (
+              detail &&
+              detail.thread.id === latest.threadId &&
+              detail.thread.projectId === latest.peerProjectId &&
+              detail.thread.archivedAt === null &&
+              detail.thread.deletedAt === null &&
+              detail.thread.latestTurn?.turnId === current &&
+              detail.thread.latestTurn.state === "running" &&
+              detail.page?.agentTurns?.some(
+                (turn) =>
+                  turn.requestId === request.messageId &&
+                  turn.turnId === current &&
+                  turn.state === "running" &&
+                  turn.guardedAnswer === true,
+              )
+            ) {
+              answering = message.message_id;
+              answerTurnId = current;
+            }
           }
         }
       }
-      let answerTurnId: TurnId | undefined;
-      if (input.requiredAnswer) {
-        const { assignment, question } = input.requiredAnswer;
-        const stale = new RemoteAgentError({
+      if (
+        input.requiredAnswer &&
+        (request?.messageId !== input.requiredAnswer.assignment ||
+          answering !== input.requiredAnswer.question)
+      )
+        return yield* new RemoteAgentError({
           detail:
             "Could not verify the original worker turn. Nothing was sent or queued. Start a fresh request to continue.",
         });
-        if (
-          request?.messageId !== assignment ||
-          answering !== question ||
-          view.latestTurn?.state !== "running"
-        )
-          return yield* stale;
-        // The bridge may still owe T1's result while a human is already running
-        // T2. A newer running turn alone never establishes request ownership.
-        const detail = Option.getOrUndefined(yield* readView(latest, 2));
-        const current = view.latestTurn.turnId;
-        if (
-          !detail ||
-          detail.thread.id !== latest.threadId ||
-          detail.thread.projectId !== latest.peerProjectId ||
-          detail.thread.archivedAt !== null ||
-          detail.thread.deletedAt !== null ||
-          detail.thread.latestTurn?.turnId !== current ||
-          detail.thread.latestTurn.state !== "running" ||
-          !detail.page?.agentTurns?.some(
-            (turn) =>
-              turn.requestId === assignment &&
-              turn.turnId === current &&
-              turn.state === "running" &&
-              turn.guardedAnswer === true,
-          )
-        )
-          return yield* stale;
-        answerTurnId = current;
+      if (answering) {
+        // Retry the same command if the peer accepted the reply but the acknowledgment was lost.
+        const digest = NodeCrypto.createHash("sha256")
+          .update(JSON.stringify([answering, input.text]))
+          .digest("hex");
+        messageId = `${REMOTE_SEND_PREFIX}${latest.threadId}:${input.peer ? REMOTE_PEER_SEGMENT : ""}reply:${digest}`;
       }
       if (input.peer) {
         if (view.settledAt != null)

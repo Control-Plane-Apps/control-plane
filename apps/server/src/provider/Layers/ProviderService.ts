@@ -1624,11 +1624,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     },
   );
 
-  const sendTurn: ProviderServiceMethod<"sendTurn"> = Effect.fn("sendTurn")(function* (rawInput) {
+  const sendTurn: ProviderServiceMethod<"sendTurn"> = Effect.fn("sendTurn")(function* (raw, guard) {
     const parsed = yield* decodeInputOrValidationError({
       operation: "ProviderService.sendTurn",
       schema: ProviderSendTurnInput,
-      payload: rawInput,
+      payload: raw,
     });
 
     const attachments = parsed.attachments ?? [];
@@ -1762,6 +1762,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         );
       }
       if (!routed.isActive) {
+        if (guard?.expectedTurnId)
+          return yield* toValidationError(
+            "ProviderService.sendTurn",
+            "The original worker session ended. A clarification cannot resume it.",
+          );
         routed = yield* resolveRoutableSession({
           threadId: input.threadId,
           operation: "ProviderService.sendTurn",
@@ -1793,6 +1798,18 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         }),
         (turnMetadata) =>
           Effect.gen(function* () {
+            // Routing and analytics can yield after the reactor checked the
+            // session. Ask the selected adapter again immediately before send.
+            if (guard?.expectedTurnId) {
+              const live = (yield* routed.adapter.listSessions()).find(
+                (session) => session.threadId === input.threadId,
+              );
+              if (live?.status !== "running" || live.activeTurnId !== guard.expectedTurnId)
+                return yield* toValidationError(
+                  "ProviderService.sendTurn",
+                  "The original worker turn changed. The clarification was not sent.",
+                );
+            }
             const turn = yield* routed.adapter.sendTurn(input);
             yield* associateTurnAnalytics({
               providerInstanceId: routed.instanceId,

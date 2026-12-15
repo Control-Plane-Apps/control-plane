@@ -2097,6 +2097,11 @@ const make = Effect.gen(function* () {
         return Effect.void;
       }
       const detail = formatFailureDetail(cause);
+      // Failure of an answer to T1 must never fail a newer T2.
+      if (answerTurnId)
+        return appendTurnStartFailure("Worker clarification was not sent", detail).pipe(
+          Effect.asVoid,
+        );
       return setThreadSessionErrorOnTurnStartFailure({
         threadId: event.payload.threadId,
         detail,
@@ -2412,11 +2417,12 @@ const make = Effect.gen(function* () {
         // Keep the correction last, outside the optional digest and snapshot.
         // The provider's length check must reject an oversized whole request
         // rather than drop this instruction or trim any worker text.
-        return yield* providerService.sendTurn(
-          note
-            ? { ...request, input: [request.input, note].filter(Boolean).join("\n\n") }
-            : request,
-        );
+        const input = note
+          ? { ...request, input: [request.input, note].filter(Boolean).join("\n\n") }
+          : request;
+        return yield* answerTurnId
+          ? providerService.sendTurn(input, { expectedTurnId: answerTurnId })
+          : providerService.sendTurn(input);
       }),
       "provider",
     ).pipe(

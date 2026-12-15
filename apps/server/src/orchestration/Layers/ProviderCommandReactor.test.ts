@@ -3909,7 +3909,12 @@ describe("ProviderCommandReactor", () => {
         createdAt: "2026-01-01T00:00:00.000Z",
       }),
     );
-  for (const timing of ["same", "before dispatch", "during preparation"] as const) {
+  for (const timing of [
+    "same",
+    "before dispatch",
+    "during preparation",
+    "adapter refusal",
+  ] as const) {
     effectIt.effect(`guards a linked answer against a changed worker turn (${timing})`, () =>
       Effect.gen(function* () {
         const threadId = ThreadId.make("thread-1");
@@ -3999,6 +4004,21 @@ describe("ProviderCommandReactor", () => {
           harness.tryHandlePromptCommand.mockImplementationOnce(() =>
             running(t2).pipe(Effect.as(false), Effect.orDie),
           );
+        if (timing === "adapter refusal")
+          harness.sendTurn.mockImplementationOnce(
+            () =>
+              running(t2).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new ProviderAdapterRequestError({
+                      provider: "codex",
+                      method: "turn/start",
+                      detail: "Original turn changed",
+                    }),
+                  ),
+                ),
+              ) as never,
+          );
         const answer = start(asMessageId("cp-remote-send:thread-1:peer:reply:guard"), t1);
         if (timing === "before dispatch")
           expect((yield* Effect.flip(answer)).message).toMatch(/worker turn changed/);
@@ -4007,12 +4027,18 @@ describe("ProviderCommandReactor", () => {
           yield* Deferred.await(outcome);
         }
         yield* Effect.promise(harness.drain);
-        expect(harness.sendTurn).toHaveBeenCalledTimes(timing === "same" ? 2 : 1);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(
+          timing === "same" || timing === "adapter refusal" ? 2 : 1,
+        );
+        if (timing === "adapter refusal")
+          expect(harness.sendTurn).toHaveBeenLastCalledWith(expect.objectContaining({ threadId }), {
+            expectedTurnId: t1,
+          });
         const current = (yield* Effect.promise(harness.readModel)).threads.find(
           (t) => t.id === threadId,
         );
         expect(current?.session?.activeTurnId).toBe(timing === "same" ? t1 : t2);
-        if (timing === "during preparation")
+        if (timing === "during preparation" || timing === "adapter refusal")
           expect(
             current?.activities.some((a) => a.summary === "Worker clarification was not sent"),
           ).toBe(true);
