@@ -295,6 +295,12 @@ it.effect("scopes a Stop to the original request when its manager later assigns 
     assert.include(yield* read, '"stopped":["req"]');
     yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at,source_json)
       VALUES ('next','worker','user','New work',0,${at},${at},'{"kind":"agent","replyTo":"owner"}')`;
+    yield* sql`INSERT INTO projection_turns(thread_id,pending_message_id,state,requested_at,checkpoint_files_json)
+      VALUES ('worker','next','pending',${at},'[]')`;
+    const queued = yield* read;
+    assert.include(queued, '"stopped":["req"]');
+    assert.include(queued, '"requestId":"next"');
+    yield* sql`UPDATE projection_turns SET turn_id='adopted',state='running' WHERE pending_message_id='next'`;
     const brief = yield* read;
     assert.include(brief, '"stopped":[]');
     assert.include(brief, '"requestId":"next"');

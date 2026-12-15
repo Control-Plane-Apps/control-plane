@@ -97,7 +97,8 @@ const snapshot = Effect.fnUntraced(function* (
     WHERE thread_id = ${threadId} AND turn_id IS NOT NULL AND completed_at IS NOT NULL
     ORDER BY row_id DESC LIMIT 1
   `;
-  // An agent's latest request can be outstanding, already returned, or explicitly stopped.
+  // A queued request does not lift a Stop. Only a later request from the same
+  // manager adopted by its own turn supersedes the old hold.
   const requests = yield* sql<{
     owner: string;
     title: string;
@@ -117,8 +118,10 @@ const snapshot = Effect.fnUntraced(function* (
       AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts c
         WHERE c.command_id = ${AGENT_PUSH_MESSAGE_PREFIX} || m.thread_id || ':' || m.message_id)
       AND (NOT stopped OR NOT EXISTS (
-        SELECT 1 FROM projection_thread_messages newer
-        WHERE newer.thread_id = m.thread_id AND newer.role = 'user' AND newer.rowid > m.rowid
+        SELECT 1 FROM projection_turns adopted
+        JOIN projection_thread_messages newer ON newer.message_id = adopted.pending_message_id
+        WHERE adopted.thread_id = m.thread_id AND adopted.turn_id IS NOT NULL
+          AND newer.thread_id = m.thread_id AND newer.role = 'user' AND newer.rowid > m.rowid
           AND json_extract(newer.source_json, '$.replyTo') = json_extract(m.source_json, '$.replyTo')
       ))
     ORDER BY m.rowid DESC LIMIT 65
