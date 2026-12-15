@@ -91,6 +91,43 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
 ) {
   const sql = yield* SqlClient.SqlClient;
   const engine = yield* OrchestrationEngineService;
+  // A crash after the interrupt but before session shutdown can leave a
+  // canceled slot behind. Record its cancellation without reporting a result.
+  const canceled = yield* sql<{ threadId: string; requestId: string }>`
+    SELECT p.thread_id AS threadId, p.pending_message_id AS requestId
+    FROM projection_turns p
+    JOIN projection_thread_messages m ON m.thread_id = p.thread_id AND m.message_id = p.pending_message_id
+    JOIN orchestration_command_receipts stop
+      ON stop.command_id = ${AGENT_STOP_PREFIX} || json_extract(m.source_json, '$.replyTo')
+                            || ':' || p.thread_id || ':' || p.pending_message_id
+    JOIN projection_threads t ON t.thread_id = p.thread_id
+    LEFT JOIN projection_thread_sessions s ON s.thread_id = p.thread_id
+    WHERE p.turn_id IS NULL AND p.state = 'pending' AND stop.status = 'accepted'
+      AND m.role = 'user' AND json_extract(m.source_json, '$.kind') = 'agent'
+      AND t.deleted_at IS NULL AND (s.status IS NULL OR s.status = 'ready')
+      AND s.active_turn_id IS NULL
+  `;
+  for (const { threadId, requestId } of canceled) {
+    const target = ThreadId.make(threadId);
+    if (protectedThreads.has(target)) continue;
+    const id = `cp-stopped-start:${requestId}`;
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    yield* engine.dispatch({
+      type: "thread.activity.append",
+      threadId: target,
+      commandId: CommandId.make(id),
+      createdAt,
+      activity: {
+        id: EventId.make(id),
+        turnId: null,
+        createdAt,
+        tone: "info",
+        kind: "agent-send.dropped",
+        summary: "Agent request stopped before it started",
+        payload: { messageId: requestId, requestId },
+      },
+    });
+  }
   const asks = yield* sql<{ threadId: string; requestId: string }>`
     SELECT m.thread_id AS threadId, m.message_id AS requestId
     FROM projection_thread_messages m

@@ -1744,7 +1744,7 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
   }
 
   test(
-    "does not recover a stopped managed request or an unstarted held send",
+    "clears only the canceled managed start after a crash between Stop and session shutdown",
     Effect.gen(function* () {
       const f = yield* makeFixture;
       yield* f.createProject;
@@ -1758,10 +1758,33 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
         threadId: agent,
         createdAt: NOW,
       });
-      yield* f.holdSend(agent, M(agentSendId(agent, "held")), COORDINATOR, "Waiting.");
+      const next = M(agentSendId(agent, "held"));
+      yield* f.holdSend(agent, next, COORDINATOR, "Waiting.");
+      const sql = yield* SqlClient.SqlClient;
+      const pending = sql<{ id: string }>`
+        SELECT pending_message_id AS id FROM projection_turns
+        WHERE thread_id = ${agent} AND state = 'pending' AND turn_id IS NULL
+      `;
+      yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set([agent]));
+      assert.deepStrictEqual(yield* pending, [{ id: first }]);
       yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+      assert.isEmpty(yield* pending);
+      yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+      assert.lengthOf(yield* f.activities(agent, "agent-send.dropped"), 1);
       assert.isEmpty(yield* f.activities(agent, "provider.turn.start.failed"));
       assert.isEmpty(yield* f.userMessages(COORDINATOR));
+      yield* f.withReactor(() => Effect.void);
+      yield* f.withReactor(() => Effect.void);
+      assert.deepStrictEqual(yield* pending, [{ id: next }]);
+      assert.strictEqual(yield* f.turnStartsOf(first), 1);
+      assert.strictEqual(yield* f.turnStartsOf(next), 1);
+      yield* f.finishTurn(agent, T("independent"), "Next answer.");
+      yield* f.withReactor(() => Effect.void);
+      const answers = yield* f.userMessages(COORDINATOR);
+      assert.deepStrictEqual(
+        answers.map((message) => message.id),
+        [pushIdOf(agent, next)],
+      );
     }),
   );
 
