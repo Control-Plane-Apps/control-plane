@@ -9,8 +9,6 @@
  *    that reply once more.
  * 2. Each idle thread starts its oldest appended delivery: a pushed result, a
  *    `cp_thread_send` that was held for it, or a Project schedule's prompt.
- *    Pushes pause after a budget until the user, a manager or a schedule
- *    starts a turn in the recipient.
  *
  * Receipts are the ledger (see `agentProtocol.ts`), so a pass is idempotent
  * and a restart recomputes what is owed. There are no timers: a pass runs when
@@ -62,17 +60,14 @@ import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurn
 import { forkParked } from "../serverActivation.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import {
-  AGENT_PUSH_BUDGET,
   AGENT_SEND_MESSAGE_PREFIX,
   agentDeliveryRetryId,
   agentDeliveryStartId,
   agentPushFailedId,
   agentPushId,
-  agentPushPausedId,
 } from "./agentProtocol.ts";
 import {
   formatAgentResult,
-  isBudgetedPush,
   isDeliveryIdle,
   makeAgentPushQueries,
   openMessageQuestions,
@@ -363,39 +358,8 @@ export const make = Effect.gen(function* () {
       createdAt,
     });
 
-  const notifyPaused = Effect.fn("AgentCompletionReactor.notifyPaused")(function* (
-    coordinatorId: ThreadId | null,
-    recipientId: ThreadId,
-    releaseMessageId: string | null,
-    createdAt: string,
-  ) {
-    const recipient = yield* getThread(recipientId);
-    if (recipient === null) return;
-    // Ids are per release, so a paused recipient is told once until released.
-    yield* appendActivity({
-      id: agentPushPausedId(recipientId, recipientId, releaseMessageId),
-      threadId: recipientId,
-      tone: "info",
-      kind: "agent-results.paused",
-      summary: "Agent results paused",
-      detail: `Agent results paused after ${AGENT_PUSH_BUDGET} in a row. The rest start after your next message here.`,
-      createdAt,
-    });
-    if (coordinatorId === null || recipientId === coordinatorId) return;
-    yield* appendActivity({
-      id: agentPushPausedId(coordinatorId, recipientId, releaseMessageId),
-      threadId: coordinatorId,
-      tone: "info",
-      kind: "agent-results.paused",
-      summary: "Agent results paused",
-      detail: `Results for ${recipient.title} paused after ${AGENT_PUSH_BUDGET} in a row. Message ${recipient.title} to continue.`,
-      createdAt,
-    });
-  });
-
   /** Starts at most one delivery, and only into an idle thread. */
   const startNextDelivery = Effect.fn("AgentCompletionReactor.startNextDelivery")(function* (
-    coordinatorId: ThreadId | null,
     recipientId: ThreadId,
     deliveries: ReadonlyArray<AgentDelivery>,
   ) {
@@ -413,18 +377,6 @@ export const make = Effect.gen(function* () {
     }
     const head = deliveries[0];
     if (head === undefined) return;
-    if (isBudgetedPush(head.messageId)) {
-      const budget = yield* queries.pushBudget(recipientId);
-      if (budget.pushedSinceRelease >= AGENT_PUSH_BUDGET) {
-        yield* notifyPaused(coordinatorId, recipientId, budget.releaseMessageId, createdAt);
-        // A held send or scheduled prompt still starts, and releases the pause.
-        const unbudgeted = deliveries.find((delivery) => !isBudgetedPush(delivery.messageId));
-        if (unbudgeted !== undefined) {
-          yield* startDelivery(unbudgeted, agentDeliveryStartId(unbudgeted.messageId), createdAt);
-        }
-        return;
-      }
-    }
     yield* startDelivery(head, agentDeliveryStartId(head.messageId), createdAt);
   });
 
@@ -459,10 +411,9 @@ export const make = Effect.gen(function* () {
     }
     // Without a marker (Move to Tasks) nothing new is owed, but what was
     // already held still starts, so a queued send is never stranded.
-    const coordinatorId = assistant?.coordinatorThreadId ?? null;
     const deliveries = yield* queries.listDeliveries(projectId);
     for (const [recipientId, pending] of Map.groupBy(deliveries, (delivery) => delivery.threadId)) {
-      yield* startNextDelivery(coordinatorId, recipientId, pending).pipe(
+      yield* startNextDelivery(recipientId, pending).pipe(
         warnOnFailure("agent delivery not started", { threadId: recipientId }),
       );
     }

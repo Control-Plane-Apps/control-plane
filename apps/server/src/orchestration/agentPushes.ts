@@ -80,13 +80,6 @@ export interface AgentDelivery {
   readonly interactionMode: ProviderInteractionMode;
 }
 
-export interface PushBudget {
-  /** Pushed turns since the recipient's latest release. */
-  readonly pushedSinceRelease: number;
-  /** The message that started that release turn, or null before the first. */
-  readonly releaseMessageId: MessageId | null;
-}
-
 const OwedResultRow = Schema.Struct({
   agentThreadId: ThreadId,
   requestId: MessageId,
@@ -113,31 +106,12 @@ const AgentDeliveryRow = Schema.Struct({
   interactionMode: ProviderInteractionMode,
 });
 
-const PushBudgetRow = Schema.Struct({
-  pushedSinceRelease: Schema.Int,
-  releaseMessageId: Schema.NullOr(MessageId),
-});
-
 const pushPattern = `${AGENT_PUSH_MESSAGE_PREFIX}*`;
 const sendPattern = `${AGENT_SEND_MESSAGE_PREFIX}*`;
 /** A Project schedule's prompt, appended by `ScheduleRunner`. */
 const schedulePattern = `${SCHEDULE_MESSAGE_PREFIX}*`;
 /** A Status deadline reminder, appended by `StatusDeadlineReactor`; delivered like a schedule run. */
 const statusPattern = `${STATUS_MESSAGE_PREFIX}*`;
-/** A push that answers a scheduled request: `cp-push:<agent>:cp-schedule:<key>`. */
-const scheduleAnswerPattern = `${AGENT_PUSH_MESSAGE_PREFIX}*:${SCHEDULE_MESSAGE_PREFIX}*`;
-
-/**
- * A pushed result that counts against the recipient's budget. A standing
- * agent's scheduled run answers the coordinator every day, so those pushes
- * neither count nor wait for a release.
- */
-export function isBudgetedPush(messageId: string): boolean {
-  return (
-    messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX) &&
-    !messageId.includes(`:${SCHEDULE_MESSAGE_PREFIX}`)
-  );
-}
 
 function toRepositoryError(operation: string) {
   return (cause: unknown): ProjectionRepositoryError =>
@@ -167,6 +141,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         -- has no replyTo, which is why it needs no test of its own.
         AND m.role = 'user'
         AND json_extract(m.source_json, '$.replyTo') IS NOT NULL
+        -- Results are terminal even if replayed history carries a stale replyTo.
+        AND m.message_id NOT GLOB ${pushPattern}
         AND (s.status IS NULL OR s.status NOT IN ('starting', 'running'))
         AND NOT EXISTS (
           SELECT 1 FROM orchestration_command_receipts c
@@ -279,6 +255,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         AND c.turn_id IS NOT NULL AND c.pending_message_id IS NULL AND c.state = 'completed'
         AND (s.status IS NULL OR s.status NOT IN ('starting', 'running'))
         AND rm.role = 'user' AND json_extract(rm.source_json, '$.replyTo') IS NOT NULL
+        AND rm.message_id NOT GLOB ${pushPattern}
         AND NOT EXISTS (
           SELECT 1 FROM projection_thread_messages e
           WHERE e.thread_id = c.thread_id AND e.role = 'assistant' AND e.turn_id = r.turn_id
@@ -523,37 +500,6 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     `,
   });
 
-  // A release is a turn started by the user (no source), by a manager's
-  // request (a replyTo) or by a schedule. Turns with no starting message
-  // count as neither, and pushes answering a schedule are not counted.
-  const findPushBudget = SqlSchema.findOne({
-    Request: Schema.Struct({ threadId: Schema.String }),
-    Result: PushBudgetRow,
-    execute: ({ threadId }) => sql`
-      WITH started AS (
-        SELECT t.row_id AS row_id, t.pending_message_id AS message_id, m.source_json AS source_json
-        FROM projection_turns t
-        JOIN projection_thread_messages m ON m.message_id = t.pending_message_id
-        WHERE t.thread_id = ${threadId}
-      ),
-      release AS (
-        SELECT row_id, message_id FROM started
-        WHERE source_json IS NULL OR json_extract(source_json, '$.replyTo') IS NOT NULL
-          OR message_id GLOB ${schedulePattern}
-          OR message_id GLOB ${statusPattern}
-        ORDER BY row_id DESC
-        LIMIT 1
-      )
-      SELECT
-        (
-          SELECT COUNT(*) FROM started
-          WHERE message_id GLOB ${pushPattern} AND message_id NOT GLOB ${scheduleAnswerPattern}
-            AND row_id > COALESCE((SELECT row_id FROM release), 0)
-        ) AS "pushedSinceRelease",
-        (SELECT message_id FROM release) AS "releaseMessageId"
-    `,
-  });
-
   /**
    * Requests owed a result. `foldedSince` bounds recovery of folded requests
    * (see findOwedResults) to recent ones.
@@ -604,9 +550,6 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   ): Effect.Effect<ReadonlyArray<AgentDelivery>, ProjectionRepositoryError> =>
     findDeliveries({ projectId }).pipe(Effect.mapError(toRepositoryError("listDeliveries")));
 
-  const pushBudget = (threadId: ThreadId): Effect.Effect<PushBudget, ProjectionRepositoryError> =>
-    findPushBudget({ threadId }).pipe(Effect.mapError(toRepositoryError("pushBudget")));
-
   const hasHeldDelivery = (threadId: ThreadId): Effect.Effect<boolean, ProjectionRepositoryError> =>
     findThreadHasHeldDelivery({ threadId }).pipe(
       Effect.map((row) => row.held),
@@ -627,7 +570,6 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     listOwedContinuations,
     readAgentResult,
     listDeliveries,
-    pushBudget,
     hasHeldDelivery,
     listProjectsWithHeldDeliveries,
   };

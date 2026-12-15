@@ -29,7 +29,6 @@ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolv
 import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import {
-  AGENT_PUSH_BUDGET,
   agentContinuationId,
   agentPushId,
   agentPeerMessageId,
@@ -638,126 +637,75 @@ describe("AgentCompletionReactor", () => {
     }),
   );
 
+  for (const role of ["coordinator", "manager"] as const) {
+    test(
+      `starts distinct results beyond six for a ${role} even when the same worker repeats its answer`,
+      Effect.gen(function* () {
+        const f = yield* makeFixture;
+        yield* f.createProject;
+        const recipient = role === "coordinator" ? COORDINATOR : A("standing-research");
+        if (role === "manager") yield* f.createThread(recipient, "Research", { pinned: true });
+        const worker = A("helper");
+        yield* f.createThread(worker, "Helper", { createdBy: recipient });
+        const results: MessageId[] = [];
+        yield* f.withReactor((drain) =>
+          Effect.gen(function* () {
+            for (let i = 1; i <= 20; i++) {
+              const request = M(`request-${i}`);
+              const push = pushIdOf(worker, request);
+              results.push(push);
+              yield* f.request(worker, request, recipient);
+              yield* f.finishTurn(worker, T(`answer-${i}`), "No changes.");
+              yield* drain;
+              assert.strictEqual(yield* f.turnStartsOf(push), 1, `result ${i}`);
+              yield* f.finishTurn(recipient, T(`delivery-${i}`), "Noted.");
+              yield* drain;
+            }
+          }),
+        );
+        yield* f.withReactor(() => Effect.void);
+        assert.deepStrictEqual(
+          (yield* f.userMessages(recipient)).map((m) => m.id),
+          results,
+        );
+        assert.lengthOf(yield* f.receipts("cp-start:"), results.length);
+        assert.lengthOf(yield* f.receipts("cp-push:"), results.length);
+        assert.isEmpty(yield* f.activities(recipient, "agent-results.paused"));
+        if (role === "manager") {
+          assert.isEmpty(yield* f.activities(COORDINATOR, "agent-results.paused"));
+          assert.isEmpty(yield* f.userMessages(COORDINATOR));
+        }
+      }),
+    );
+  }
+
   test(
-    `pauses a coordinator's results after ${AGENT_PUSH_BUDGET} in a row until the user writes`,
+    "does not turn stored results with cyclic reply metadata back into requests",
     Effect.gen(function* () {
       const f = yield* makeFixture;
       yield* f.createProject;
-      const pushes: Array<MessageId> = [];
-
-      yield* f.withReactor((drain) =>
-        Effect.gen(function* () {
-          for (let index = 1; index <= AGENT_PUSH_BUDGET + 1; index += 1) {
-            const agent = A(`agent-${index}`);
-            yield* f.createThread(agent, `Agent ${index}`, { createdBy: COORDINATOR });
-            yield* f.request(agent, M(`request-${index}`), COORDINATOR);
-            yield* f.finishTurn(agent, T(`turn-agent-${index}`), `Answer ${index}.`);
-            yield* drain;
-            pushes.push(pushIdOf(agent, M(`request-${index}`)));
-            if (index <= AGENT_PUSH_BUDGET) {
-              assert.strictEqual((yield* f.receipts("cp-start:")).length, index);
-              yield* f.finishTurn(COORDINATOR, T(`turn-push-${index}`), "Noted.");
-              yield* drain;
-            }
-          }
-          const held = pushes.at(-1)!;
-          assert.include(
-            (yield* f.userMessages(COORDINATOR)).map((message) => message.id),
-            held,
-          );
-          assert.notInclude(yield* f.receipts("cp-start:"), `accepted cp-start:${held}`);
-          const notices = yield* f.activities(COORDINATOR, "agent-results.paused");
-          assert.deepStrictEqual(
-            notices.map((notice) => notice.detail),
-            [
-              `Agent results paused after ${AGENT_PUSH_BUDGET} in a row. The rest start after your next message here.`,
-            ],
-          );
-
-          // Another pass while paused adds no second notice.
-          yield* f.setSession(COORDINATOR, "ready", null);
-          yield* drain;
-          assert.lengthOf(yield* f.activities(COORDINATOR, "agent-results.paused"), 1);
-          assert.notInclude(yield* f.receipts("cp-start:"), `accepted cp-start:${held}`);
-
-          yield* f.startTurn(COORDINATOR, M("user-message"));
-          yield* f.finishTurn(COORDINATOR, T("turn-user"), "Carry on.");
-          yield* drain;
-          assert.include(yield* f.receipts("cp-start:"), `accepted cp-start:${held}`);
-        }),
-      );
-    }),
-  );
-
-  test(
-    "lets a manager's request through a paused standing agent and release it",
-    Effect.gen(function* () {
-      const f = yield* makeFixture;
-      yield* f.createProject;
-      const standing = A("standing-research");
-      yield* f.createThread(standing, "Research", { pinned: true });
-      const pushes: Array<MessageId> = [];
-
-      yield* f.withReactor((drain) =>
-        Effect.gen(function* () {
-          for (let index = 1; index <= AGENT_PUSH_BUDGET + 1; index += 1) {
-            const helper = A(`helper-${index}`);
-            yield* f.createThread(helper, `Helper ${index}`, { createdBy: standing });
-            yield* f.request(helper, M(`request-${index}`), standing);
-            yield* f.finishTurn(helper, T(`turn-helper-${index}`), `Finding ${index}.`);
-            yield* drain;
-            pushes.push(pushIdOf(helper, M(`request-${index}`)));
-            if (index <= AGENT_PUSH_BUDGET) {
-              yield* f.finishTurn(standing, T(`turn-push-${index}`), "Noted.");
-              yield* drain;
-            }
-          }
-          const held = pushes.at(-1)!;
-          assert.notInclude(yield* f.receipts("cp-start:"), `accepted cp-start:${held}`);
-          const noticeText = (threadId: ThreadId) =>
-            f
-              .activities(threadId, "agent-results.paused")
-              .pipe(Effect.map((rows) => rows.map((row) => row.detail)));
-          assert.deepStrictEqual(yield* noticeText(standing), [
-            `Agent results paused after ${AGENT_PUSH_BUDGET} in a row. The rest start after your next message here.`,
-          ]);
-          assert.deepStrictEqual(yield* noticeText(COORDINATOR), [
-            `Results for Research paused after ${AGENT_PUSH_BUDGET} in a row. Message Research to continue.`,
-          ]);
-
-          // The coordinator's follow-up was held for the busy agent; it starts
-          // while results are paused, and as a manager request it releases them.
-          const followUp = M(agentSendId(standing, "follow-up"));
-          yield* f.dispatch({
-            type: "thread.message.user.append",
-            commandId: CommandId.make(followUp),
-            threadId: standing,
-            message: {
-              messageId: followUp,
-              text: "Combine what you have.",
-              attachments: [],
-              source: {
-                kind: "agent",
-                threadId: COORDINATOR,
-                threadTitle: "Personal",
-                replyTo: COORDINATOR,
-              },
-            },
-            createdAt: yield* f.now,
-          });
-          yield* drain;
-          assert.include(yield* f.receipts("cp-start:"), `accepted cp-start:${followUp}`);
-          assert.notInclude(yield* f.receipts("cp-start:"), `accepted cp-start:${held}`);
-
-          yield* f.finishTurn(standing, T("turn-follow-up"), "Combined findings.");
-          yield* drain;
-          assert.include(yield* f.receipts("cp-start:"), `accepted cp-start:${held}`);
-          assert.include(
-            (yield* f.userMessages(COORDINATOR)).map((message) => message.id),
-            pushIdOf(standing, followUp),
-          );
-        }),
-      );
+      const sql = yield* SqlClient.SqlClient;
+      const manager = A("manager");
+      const worker = A("worker");
+      yield* f.createThread(manager, "Manager", { pinned: true });
+      yield* f.createThread(worker, "Worker", { createdBy: manager });
+      // Simulate older history that did not pass today's replyTo validation.
+      const result = pushIdOf(worker, M("prior"));
+      for (const [from, to, id, answer] of [
+        [worker, manager, result, ""],
+        [manager, worker, pushIdOf(manager, result), "Acknowledged."],
+      ] as const) {
+        yield* f.startTurn(to, id, { kind: "agent", threadId: from });
+        yield* f.finishTurn(to, T(`turn-${to}`), answer);
+        yield* sql`UPDATE projection_thread_messages
+          SET source_json = json_set(source_json, '$.replyTo', ${from})
+          WHERE message_id = ${id}`;
+      }
+      // Even a late continuation of the empty turn must not send another answer.
+      yield* f.finishTurn(manager, T("late"), "Acknowledged.");
+      yield* f.withReactor(() => Effect.void);
+      assert.isEmpty(yield* f.receipts("cp-push:"));
+      assert.isEmpty(yield* f.receipts("cp-start:"));
     }),
   );
 
@@ -1498,6 +1446,45 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
     });
 
   test(
+    "recovers a pre-upgrade seventh result on startup without new input or another notice",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.createProject;
+      yield* f.withReactor((drain) =>
+        Effect.gen(function* () {
+          for (let i = 1; i <= 6; i++) yield* pushResult(f, drain, i, true);
+        }),
+      );
+      // The previous server committed the append and notice but no start.
+      const worker = A("agent-7");
+      const id = pushIdOf(worker, M("request-7"));
+      yield* f.dispatch({
+        type: "thread.message.user.append",
+        commandId: CommandId.make(id),
+        threadId: COORDINATOR,
+        message: {
+          messageId: id,
+          text: "Answer 7.",
+          attachments: [],
+          source: { kind: "agent", threadId: worker },
+        },
+        createdAt: yield* f.now,
+      });
+      yield* f.appendActivity(COORDINATOR, "agent-results.paused", { detail: "Legacy notice" });
+      const notices = yield* f.activities(COORDINATOR, "agent-results.paused");
+      assert.lengthOf(notices, 1);
+      assert.strictEqual(yield* f.turnStartsOf(id), 0);
+      yield* f.withReactor(() => Effect.void);
+      assert.strictEqual(yield* f.turnStartsOf(id), 1);
+      yield* f.finishTurn(COORDINATOR, T("turn-push-7"), "Noted.");
+      yield* f.withReactor(() => Effect.void);
+      assert.strictEqual(yield* f.turnStartsOf(id), 1);
+      assert.lengthOf(yield* f.userMessages(COORDINATOR), 7);
+      assert.deepStrictEqual(yield* f.activities(COORDINATOR, "agent-results.paused"), notices);
+    }),
+  );
+
+  test(
     "starts a scheduled prompt in an idle coordinator exactly once",
     Effect.gen(function* () {
       const f = yield* makeFixture;
@@ -1584,7 +1571,7 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
   );
 
   test(
-    `starts a pushed answer to a scheduled request after ${AGENT_PUSH_BUDGET} counted pushes`,
+    "starts a scheduled answer after a series of worker results",
     Effect.gen(function* () {
       const f = yield* makeFixture;
       yield* f.createProject;
@@ -1593,7 +1580,7 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
 
       yield* f.withReactor((drain) =>
         Effect.gen(function* () {
-          for (let index = 1; index <= AGENT_PUSH_BUDGET; index += 1) {
+          for (let index = 1; index <= 6; index += 1) {
             yield* pushResult(f, drain, index, true);
           }
           yield* appendScheduled(f, SALES, prompt, COORDINATOR);
@@ -1612,7 +1599,7 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
   );
 
   test(
-    "starts a scheduled prompt while results are paused, and its turn releases them",
+    "keeps a scheduled prompt behind the seventh result until the recipient is idle",
     Effect.gen(function* () {
       const f = yield* makeFixture;
       yield* f.createProject;
@@ -1620,20 +1607,19 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
 
       yield* f.withReactor((drain) =>
         Effect.gen(function* () {
-          for (let index = 1; index <= AGENT_PUSH_BUDGET; index += 1) {
+          for (let index = 1; index <= 6; index += 1) {
             yield* pushResult(f, drain, index, true);
           }
-          const held = yield* pushResult(f, drain, AGENT_PUSH_BUDGET + 1, false);
-          assert.notInclude(yield* f.receipts("cp-start:"), `accepted cp-start:${held}`);
+          const seventh = yield* pushResult(f, drain, 7, false);
+          assert.include(yield* f.receipts("cp-start:"), `accepted cp-start:${seventh}`);
 
           yield* appendScheduled(f, COORDINATOR, prompt);
           yield* drain;
-          assert.include(yield* f.receipts("cp-start:"), `accepted cp-start:${prompt}`);
-          assert.notInclude(yield* f.receipts("cp-start:"), `accepted cp-start:${held}`);
+          assert.notInclude(yield* f.receipts("cp-start:"), `accepted cp-start:${prompt}`);
 
-          yield* f.finishTurn(COORDINATOR, T("turn-scheduled"), "Brief sent.");
+          yield* f.finishTurn(COORDINATOR, T("turn-push-7"), "Noted.");
           yield* drain;
-          assert.include(yield* f.receipts("cp-start:"), `accepted cp-start:${held}`);
+          assert.include(yield* f.receipts("cp-start:"), `accepted cp-start:${prompt}`);
         }),
       );
     }),

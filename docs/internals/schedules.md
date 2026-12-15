@@ -87,6 +87,5 @@ target is idle, for up to 15 minutes, then is appended as `cp-schedule:<key>` an
 [agent result delivery](./providers.md#agent-result-delivery) queue. That reactor is the only thing
 that starts it, so a thread has one starter and a scheduled prompt never steers a running turn. A
 standing agent's scheduled prompt names the coordinator in `source.replyTo`, so its result reaches
-the coordinator like any request. Scheduled turns release the push budget, and pushes answering a
-schedule are not counted. How a sent run ended is read back from projections and receipts, so a
+the coordinator like any request. How a sent run ended is read back from projections and receipts, so a
 restart mid-turn still records it as failed.
