@@ -71,6 +71,7 @@ import {
   agentPushId,
 } from "./agentProtocol.ts";
 import {
+  followsDeliveryStart,
   formatAgentResult,
   isDeliveryIdle,
   makeAgentPushQueries,
@@ -151,8 +152,9 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
       )
       AND NOT EXISTS (
         SELECT 1 FROM projection_turns adopted
-        JOIN projection_thread_messages u ON u.message_id = adopted.pending_message_id
-        WHERE adopted.thread_id = m.thread_id AND adopted.turn_id IS NOT NULL AND u.rowid >= m.rowid
+        JOIN projection_thread_messages lm ON lm.message_id = adopted.pending_message_id
+        WHERE adopted.thread_id = m.thread_id AND adopted.turn_id IS NOT NULL
+          AND (lm.message_id = m.message_id OR (lm.rowid > m.rowid AND ${followsDeliveryStart(sql)}))
       )
       AND NOT EXISTS (
         SELECT 1 FROM projection_thread_activities a WHERE a.thread_id = m.thread_id AND (

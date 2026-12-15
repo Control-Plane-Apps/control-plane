@@ -2246,6 +2246,41 @@ describe("Assistant ask delivery", () => {
     );
   }
 
+  for (const mode of ["pending", "cleared", "error", "replacement"] as const) {
+    test(
+      `ignores user answers before the accepted ask start (${mode})`,
+      Effect.gen(function* () {
+        const f = yield* setup;
+        const sql = yield* SqlClient.SqlClient;
+        yield* f.append(first);
+        yield* f.startTurn(COORDINATOR, M("prior-user"));
+        yield* f.finishTurn(COORDINATOR, T("prior"), "Private previous answer.");
+        yield* f.withReactor(() => Effect.void);
+        assert.strictEqual(yield* f.turnStartsOf(first), 1);
+        if (mode === "cleared") {
+          yield* sql`DELETE FROM projection_turns WHERE pending_message_id = ${first} AND turn_id IS NULL`;
+        } else if (mode === "error") {
+          yield* f.setSession(COORDINATOR, "error", null, "Unattributed session detail");
+        } else if (mode === "replacement") {
+          yield* f.startTurn(COORDINATOR, M("later-user"));
+          yield* f.finishTurn(COORDINATOR, T("later"), "Actual replacement answer.");
+        }
+        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+        yield* f.withReactor(() => Effect.void);
+        const replies = yield* f.userMessages(assistant);
+        assert.lengthOf(replies, 1);
+        const text = replies[0]!.text;
+        assert.notInclude(text, "Private previous answer.");
+        assert.notInclude(text, "Unattributed session detail");
+        assert.include(
+          text,
+          mode === "replacement" ? "Actual replacement answer." : "failed to start",
+        );
+        assert.strictEqual(yield* f.turnStartsOf(first), 1);
+      }),
+    );
+  }
+
   test(
     "preserves explicit start failure before a later user reply",
     Effect.gen(function* () {
