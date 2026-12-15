@@ -7,7 +7,12 @@ import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
-import { buildRotationContext, readyWorkContext } from "./rotationContext.ts";
+import {
+  buildRotationContext,
+  readyWorkContext,
+  EVENT_BYTES,
+  RECOVERY_BYTES,
+} from "./rotationContext.ts";
 
 const at = "2026-12-15T09:00:00.000Z";
 const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -188,15 +193,15 @@ it.effect(
       yield* sql`UPDATE projection_threads SET latest_turn_id = 'done' WHERE thread_id='worker'`;
       yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,completed_at,checkpoint_files_json)
       VALUES ('worker','done','req','completed',${at},${at},'[]')`;
-      assert.include(yield* read, '"review":["ready"]');
+      assert.include(yield* read, '"review":[]');
       yield* receipt("cp-push:worker:req");
-      assert.include(yield* read, '"review":["ready","assigned"]');
+      assert.include(yield* read, '"review":["assigned"]');
       yield* sql`INSERT INTO projection_turns(thread_id,state,requested_at,checkpoint_files_json)
       VALUES ('worker','pending',${at},'[]')`;
-      assert.include(yield* read, '"review":["ready"]');
+      assert.include(yield* read, '"review":[]');
       yield* sql`DELETE FROM projection_turns WHERE state='pending'`;
       yield* sql`UPDATE projection_threads SET pending_approval_count=1 WHERE thread_id='worker'`;
-      assert.include(yield* read, '"review":["ready"]');
+      assert.include(yield* read, '"review":[]');
     }).pipe(Effect.provide(SqlitePersistenceMemory)),
 );
 
@@ -305,5 +310,68 @@ it.effect("scopes a Stop to the original request when its manager later assigns 
     assert.include(brief, '"stopped":[]');
     assert.include(brief, '"requestId":"next"');
     assert.notInclude(brief, '"requestId":"req"');
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("bounds fresh recovery and isolates a wake on a large board with long history", () =>
+  Effect.gen(function* () {
+    const sql = yield* seed;
+    const board = Array.from({ length: 500 }, (_, i) => ({
+      ...base,
+      id: "work-" + i,
+      title: "📦".repeat(300),
+      summary: "Internal note ".repeat(50),
+      kind: "waiting",
+      waitingOn: "Hold for user " + i,
+    }));
+    yield* sql`UPDATE projection_projects SET assistant_json=${encode({ ...project, statuses: [...project.statuses, ...board] })}`;
+    yield* sql`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+      INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at)
+      SELECT 'log-'||i,'owner','assistant','Historical output '||i,0,${at},${at} FROM n`;
+    yield* sql`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100)
+      INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at,source_json)
+      SELECT 'ask-'||i,'worker','user','Private ask '||i,0,${at},${at},'{"kind":"agent","replyTo":"owner"}' FROM n`;
+    yield* sql`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100)
+      INSERT INTO projection_tasks(task_id,task_json,updated_at)
+      SELECT 'task-'||i,json_object('id','task-'||i,'title','Linked task','home',json_object('kind','backlog','horizon',NULL),
+        'status','todo','links',json_object('projectId','p'),'createdAt',${at},'updatedAt',${at}),${at} FROM n`;
+    const brief = yield* buildRotationContext({ threadId: coordinator });
+    assert.isAtMost(Buffer.byteLength(brief), RECOVERY_BYTES);
+    assert.include(brief, '"holdUntilVerified":{"count":502');
+    assert.include(brief, '"review":[]');
+    assert.include(brief, '"overflow"');
+    assert.include(brief, '"from":"work-');
+    assert.include(brief, '"active":{"id":"assigned","owner":"worker"}');
+    assert.include(brief, '"from":"ask-');
+    assert.include(brief, '"from":"task-');
+    for (const text of ["Internal note", "Historical output", "Private ask", "work-499"])
+      assert.notInclude(brief, text);
+    const delta = yield* readyWorkContext({
+      threadId: coordinator,
+      messageId: "cp-status:p:dependent:stalled:12",
+    });
+    assert.isAtMost(Buffer.byteLength(delta), EVENT_BYTES);
+    assert.include(delta, "Needs signed package");
+    for (const text of ["Ship?", "work-", "assigned", "ask-", "task-", "ready"])
+      assert.notInclude(delta, text);
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("blocks continuation when mandatory safety records cannot fit", () =>
+  Effect.gen(function* () {
+    const sql = yield* seed;
+    yield* sql`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<120)
+      INSERT INTO projection_pending_approvals(request_id,thread_id,status,created_at)
+      SELECT 'approval-'||i,'owner','pending',${at} FROM n`;
+    assert.include(
+      (yield* Effect.flip(buildRotationContext({ threadId: coordinator }))).message,
+      "budget",
+    );
+    const delta = yield* readyWorkContext({
+      threadId: coordinator,
+      messageId: "cp-push:worker:req",
+    });
+    assert.include(delta, "Hold follow-through");
+    assert.notInclude(delta, "review");
   }).pipe(Effect.provide(SqlitePersistenceMemory)),
 );
