@@ -2782,7 +2782,11 @@ projectionSnapshotLayer("ProjectionSnapshotQuery windowed thread detail", (it) =
         assert.isTrue(Option.isSome(linked));
         if (Option.isSome(linked))
           assert.deepEqual(projectThreadDetailSnapshot(linked.value).page?.agentTurns, [
-            { requestId: "user-msg-4", turnId: "turn-4", state: "completed" },
+            {
+              requestId: asMessageId("user-msg-4"),
+              turnId: asTurnId("turn-4"),
+              state: "completed",
+            },
           ]);
       }),
   );

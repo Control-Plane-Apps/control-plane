@@ -1150,12 +1150,13 @@ describe("AgentCompletionReactor", () => {
       const sql = yield* SqlClient.SqlClient;
       for (const { name } of cases) {
         const worker = A(`helper-${name}`);
-        const rows = yield* sql<{ path: string }>`
-          SELECT json_extract(source_json, '$.replyPath') AS path
+        const rows = yield* sql<{ sender: string; length: number }>`
+          SELECT json_extract(source_json, '$.replyPath[0]') AS sender,
+                 json_array_length(source_json, '$.replyPath') AS length
           FROM projection_thread_messages
           WHERE message_id = ${pushIdOf(worker, M(`request-${name}`))}
         `;
-        assert.strictEqual(rows[0]?.path, JSON.stringify([worker]));
+        assert.deepStrictEqual(rows, [{ sender: worker, length: 1 }]);
         assert.deepStrictEqual(yield* f.userMessages(A(`standing-${name}`)), []);
       }
     }),
