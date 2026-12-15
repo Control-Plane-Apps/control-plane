@@ -114,7 +114,7 @@ export interface ProviderAdapterShape<TError> {
   /**
    * Stop one provider session.
    */
-  readonly stopSession: (threadId: ThreadId) => Effect.Effect<void, TError>;
+  readonly stopSession: (threadId: ThreadId, reason?: "rotation") => Effect.Effect<void, TError>;
 
   /**
    * List currently active provider sessions for this adapter.

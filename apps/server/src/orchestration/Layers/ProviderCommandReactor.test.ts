@@ -1,3 +1,9 @@
+import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
+import { isDeliveryIdle } from "../agentPushes.ts";
+import { makeRecord } from "../../agentMachines/testFixtures.ts";
+import { CheckpointStore } from "../../checkpointing/CheckpointStore.ts";
+import { ProviderRuntimeIngestionLive } from "./ProviderRuntimeIngestion.ts";
+import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeIngestion.ts";
 import { ClaudePlanChoiceStore } from "../../claudePlans/choiceStore.ts";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeCrypto from "node:crypto";
@@ -130,6 +136,7 @@ describe("ProviderCommandReactor", () => {
   let runtime: ManagedRuntime.ManagedRuntime<
     | OrchestrationEngineService
     | ProviderCommandReactor
+    | ProviderRuntimeIngestionService
     | ProjectionSnapshotQuery
     | ProviderSessionDirectory
     | SqlClient.SqlClient,
@@ -188,6 +195,8 @@ describe("ProviderCommandReactor", () => {
     readonly requiresNewThreadForModelChange?: boolean;
     readonly unreadableHistory?: boolean;
     readonly secondThread?: boolean;
+    readonly ingest?: boolean;
+    readonly placements?: RemoteAgentStore["Service"]["listForStatus"];
     readonly titleRegenerationCompletionDispatchFailures?: number;
     readonly titleRegenerationBeforeStart?: "one" | "two";
     readonly serverActivation?: Effect.Effect<void>;
@@ -208,7 +217,9 @@ describe("ProviderCommandReactor", () => {
     createdBaseDirs.add(baseDir);
     const { stateDir } = deriveServerPathsSync(baseDir, undefined);
     createdStateDirs.add(stateDir);
-    const runtimeEventPubSub = Effect.runSync(PubSub.unbounded<ProviderRuntimeEvent>());
+    const runtimeEventPubSub = Effect.runSync(
+      PubSub.unbounded<{ event: ProviderRuntimeEvent; enqueued: Deferred.Deferred<void> }>(),
+    );
     const tryHandlePromptCommand = vi.fn<ProviderAuthService["Service"]["tryHandlePromptCommand"]>(
       input?.tryHandlePromptCommandEffect ?? (() => Effect.succeed(false)),
     );
@@ -290,17 +301,11 @@ describe("ProviderCommandReactor", () => {
     const interruptTurn = vi.fn((_: unknown) => input?.interruptTurnEffect?.() ?? Effect.void);
     const respondToRequest = vi.fn<ProviderServiceShape["respondToRequest"]>(() => Effect.void);
     const respondToUserInput = vi.fn<ProviderServiceShape["respondToUserInput"]>(() => Effect.void);
-    const stopSession = vi.fn((stopInput: unknown) =>
+    const stopSession = vi.fn<ProviderServiceShape["stopSession"]>((stopInput) =>
       (input?.stopSessionEffect?.() ?? Effect.void).pipe(
         Effect.tap(() =>
           Effect.sync(() => {
-            const threadId =
-              typeof stopInput === "object" && stopInput !== null && "threadId" in stopInput
-                ? (stopInput as { threadId?: ThreadId }).threadId
-                : undefined;
-            if (!threadId) {
-              return;
-            }
+            const { threadId } = stopInput;
             const index = runtimeSessions.findIndex((session) => session.threadId === threadId);
             if (index >= 0) {
               runtimeSessions.splice(index, 1);
@@ -376,7 +381,7 @@ describe("ProviderCommandReactor", () => {
       interruptTurn: interruptTurn as ProviderServiceShape["interruptTurn"],
       respondToRequest: respondToRequest as ProviderServiceShape["respondToRequest"],
       respondToUserInput: respondToUserInput as ProviderServiceShape["respondToUserInput"],
-      stopSession: stopSession as ProviderServiceShape["stopSession"],
+      stopSession,
       listSessions: () => Effect.succeed(runtimeSessions),
       getCapabilities: (_provider) =>
         Effect.succeed({
@@ -411,7 +416,14 @@ describe("ProviderCommandReactor", () => {
       rollbackConversation: () => unsupported(),
       uploadFeedback: () => unsupported(),
       get streamEvents() {
-        return Stream.fromPubSub(runtimeEventPubSub);
+        return Stream.fromPubSub(runtimeEventPubSub).pipe(
+          Stream.flatMap(({ event, enqueued }) =>
+            Stream.concat(
+              Stream.succeed(event),
+              Stream.fromEffect(Deferred.succeed(enqueued, undefined)).pipe(Stream.drain),
+            ),
+          ),
+        );
       },
     };
 
@@ -474,7 +486,13 @@ describe("ProviderCommandReactor", () => {
         } satisfies OrchestrationEngineService["Service"];
       }),
     ).pipe(Layer.provide(orchestrationLayer));
-    const layer = ProviderCommandReactorLive.pipe(
+    const layer = Layer.merge(ProviderCommandReactorLive, ProviderRuntimeIngestionLive).pipe(
+      Layer.provide(
+        Layer.mock(RemoteAgentStore, { listForStatus: input?.placements ?? Effect.succeed([]) }),
+      ),
+      Layer.provide(Layer.mock(CheckpointStore, { isGitRepository: () => Effect.succeed(false) })),
+      Layer.provide(ThreadBackgroundLiveness.layer),
+      Layer.provide(ThreadPlanProgress.layer),
       Layer.provideMerge(reactorOrchestrationLayer),
       Layer.provideMerge(projectionSnapshotLayer),
       Layer.provideMerge(Layer.succeed(ProviderService, service)),
@@ -615,6 +633,15 @@ describe("ProviderCommandReactor", () => {
 
     scope = await Effect.runPromise(Scope.make("sequential"));
     const reactorScope = scope;
+    const ingestion = await runtime.runPromise(Effect.service(ProviderRuntimeIngestionService));
+    if (input?.ingest)
+      await runtime.runPromise(ingestion.start().pipe(Scope.provide(reactorScope)));
+    const emitAndDrain = Effect.fnUntraced(function* (event: ProviderRuntimeEvent) {
+      const enqueued = yield* Deferred.make<void>();
+      yield* PubSub.publish(runtimeEventPubSub, { event, enqueued });
+      yield* Deferred.await(enqueued);
+      yield* ingestion.drain;
+    });
     const startReactor = () =>
       Effect.runPromise(
         reactor
@@ -662,6 +689,7 @@ describe("ProviderCommandReactor", () => {
       drain,
       startReactor,
       runEffect,
+      emitAndDrain,
       get titleRegenerationCompletionDispatchAttempts() {
         return titleRegenerationCompletionDispatchAttempts;
       },
@@ -3785,6 +3813,9 @@ describe("ProviderCommandReactor", () => {
 
   it.each([
     "rotate",
+    "registry-failed",
+    "event-registry-failed",
+    "recovery-registry-failed",
     "global",
     "standing",
     "rollback",
@@ -3802,7 +3833,20 @@ describe("ProviderCommandReactor", () => {
     const threadId = ThreadId.make("thread-1");
     const instanceId = ProviderInstanceId.make("codex");
     const now = "2026-01-01T00:00:00.000Z";
-    const busy = scenario === "busy" || scenario === "result";
+    const result = scenario === "result" || scenario === "event-registry-failed";
+    const busy = scenario === "busy" || result;
+    const ingest =
+      scenario === "rotate" || scenario === "rollback" || scenario === "binding-failed";
+    const pendingId = asMessageId("cp-send:thread-1:ask:abcdef:rotation");
+    const exits: ProviderRuntimeEvent[] = [];
+    const readAdoption = Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ pending_message_id: string; turn_id: string | null; status: string }>`
+        SELECT t.pending_message_id,t.turn_id,s.status FROM projection_turns t
+        JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
+        WHERE t.thread_id=${threadId} AND t.pending_message_id=${pendingId}`;
+    });
+    const duringStop: unknown[] = [];
     const old: ProviderSession = {
       threadId,
       provider: ProviderDriverKind.make("codex"),
@@ -3820,6 +3864,21 @@ describe("ProviderCommandReactor", () => {
     let directory: ProviderSessionDirectory["Service"] | undefined;
     const harness = await createHarness({
       secondThread: scenario === "standing",
+      ingest,
+      placements: scenario.endsWith("registry-failed")
+        ? Effect.fail(new RemoteAgentStoreError({ detail: "unavailable" }))
+        : Effect.succeed([
+            makeRecord({
+              threadId: "worker",
+              creatorThreadId: threadId,
+              title: "linked title sentinel",
+            }),
+            makeRecord({
+              threadId: "foreign sentinel",
+              homeProjectId: "foreign",
+              creatorThreadId: threadId,
+            }),
+          ]),
       ...(scenario === "stop-failed"
         ? {
             stopSessionEffect: () =>
@@ -3926,7 +3985,7 @@ describe("ProviderCommandReactor", () => {
             AFTER INSERT ON provider_session_rotation BEGIN
               UPDATE provider_session_rotation SET handoff = 'bad' WHERE thread_id=NEW.thread_id;
             END`;
-          if (scenario === "recovery")
+          if (scenario === "recovery" || scenario === "recovery-registry-failed")
             yield* sql`INSERT INTO provider_session_rotation
             (thread_id,session_key,started_at,handoff,prepared_at)
             VALUES (${threadId},'previous',${now},'stale permissions sentinel',${now})`;
@@ -3951,16 +4010,102 @@ describe("ProviderCommandReactor", () => {
           return { threadId, turnId: asTurnId("rotation-turn") };
         }),
       );
+      if (ingest) {
+        const db = await harness.runEffect(Effect.service(SqlClient.SqlClient));
+        harness.stopSession.mockImplementation((stopInput, reason) =>
+          Effect.gen(function* () {
+            const event: ProviderRuntimeEvent = {
+              type: "session.exited",
+              eventId: EventId.make("exit-" + exits.length),
+              provider: old.provider,
+              threadId: stopInput.threadId,
+              createdAt: now,
+              payload: {
+                exitKind: "graceful",
+                ...(reason === "rotation" ? { forRotation: true as const } : {}),
+              },
+            };
+            exits.push(event);
+            if (scenario !== "binding-failed") {
+              yield* harness.emitAndDrain(event);
+              duringStop.push(
+                yield* readAdoption.pipe(
+                  Effect.provideService(SqlClient.SqlClient, db),
+                  Effect.orDie,
+                ),
+              );
+            }
+            harness.runtimeSessions.splice(0);
+          }),
+        );
+      }
       await dispatchUserTurn(harness, {
         id: "rotation",
         text: "current input",
-        ...(scenario === "result" ? { messageId: asMessageId("cp-push:worker:request") } : {}),
+        ...(ingest
+          ? { messageId: pendingId }
+          : result
+            ? { messageId: asMessageId("cp-push:worker:request") }
+            : {}),
       });
       await harness.drain();
+      if (scenario === "recovery-registry-failed") {
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        expect((await readThread(harness))?.session?.status).toBe("error");
+        return;
+      }
       await sent.promise;
       const request = harness.sendTurn.mock.calls[0]?.[0] as { threadId: string; input: string };
       expect(request.threadId).toBe(threadId);
       expect(request.input).not.toContain("sentinel");
+      if (ingest) {
+        const starting = [{ pending_message_id: pendingId, turn_id: null, status: "starting" }];
+        expect(exits.length).toBe(scenario === "binding-failed" ? 2 : 1);
+        expect(duringStop).toHaveLength(scenario === "binding-failed" ? 0 : 1);
+        for (const row of duringStop) expect(row).toEqual(starting);
+        expect(await harness.runEffect(readAdoption)).toEqual(starting);
+        expect(
+          isDeliveryIdle(
+            (await readThread(harness))?.session ?? null,
+            { requestedAt: now },
+            "2026-01-02T00:00:00.000Z",
+          ),
+        ).toBe(false);
+        const turnId = asTurnId("rotation-turn");
+        await harness.runEffect(
+          harness.emitAndDrain({
+            type: "turn.started",
+            eventId: EventId.make("adoption"),
+            provider: old.provider,
+            threadId,
+            turnId,
+            createdAt: now,
+            payload: {},
+          }),
+        );
+        for (const exit of exits)
+          await harness.runEffect(
+            harness.emitAndDrain({ ...exit, eventId: EventId.make("late-" + exit.eventId) }),
+          );
+        expect(await harness.runEffect(readAdoption)).toEqual([
+          { pending_message_id: pendingId, turn_id: turnId, status: "running" },
+        ]);
+        expect((await readThread(harness))?.session?.activeTurnId).toBe(turnId);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        await harness.runEffect(
+          harness.emitAndDrain({
+            type: "session.exited",
+            eventId: EventId.make("normal-stop"),
+            provider: old.provider,
+            threadId,
+            createdAt: now,
+            payload: { exitKind: "graceful" },
+          }),
+        );
+        expect((await readThread(harness))?.session?.status).toBe("stopped");
+      }
+      if (scenario === "rotate" || scenario === "recovery" || scenario === "result")
+        expect(request.input).toContain('"workerId":"worker"');
       expect(request.input.split("current input")).toHaveLength(2);
       expect(request.input.endsWith("current input")).toBe(true);
       expect((await readThread(harness))?.messages.map((m) => m.text)).toContain(
@@ -4001,6 +4146,9 @@ describe("ProviderCommandReactor", () => {
         expect(harness.stopSession).not.toHaveBeenCalled();
         expect(harness.startSession).not.toHaveBeenCalled();
         expect(request.input).toContain("<work_snapshot>");
+      } else if (scenario === "event-registry-failed") {
+        expect(request.input).toContain("Hold follow-through");
+        expect(harness.stopSession).not.toHaveBeenCalled();
       } else if (scenario === "stop-failed") {
         expect(harness.startSession).not.toHaveBeenCalled();
         expect(harness.stopSession).toHaveBeenCalledTimes(1);

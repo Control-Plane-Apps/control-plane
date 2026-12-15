@@ -827,7 +827,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       yield* Effect.forkDetach(Scope.close(ctx.scope, Exit.void));
     });
 
-  const stopSessionInternal = (ctx: MuseSessionContext) =>
+  const stopSessionInternal = (ctx: MuseSessionContext, reason?: "rotation") =>
     Effect.gen(function* () {
       if (ctx.stopped) return;
       ctx.stopped = true;
@@ -836,7 +836,13 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
         yield* resolvePending(ctx, requestId, entry, {});
       sessions.delete(ctx.threadId);
       yield* Scope.close(ctx.scope, Exit.void).pipe(Effect.ignore);
-      yield* publish(ctx, { type: "session.exited", payload: { exitKind: "graceful" } });
+      yield* publish(ctx, {
+        type: "session.exited",
+        payload: {
+          ...(reason === "rotation" ? { forRotation: true as const } : {}),
+          exitKind: "graceful",
+        },
+      });
     });
 
   const startSession: MuseAdapterShape["startSession"] = (input) =>
@@ -1292,8 +1298,8 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       );
     });
 
-  const stopSession: MuseAdapterShape["stopSession"] = (threadId) =>
-    Effect.flatMap(requireSession(threadId), stopSessionInternal);
+  const stopSession: MuseAdapterShape["stopSession"] = (threadId, reason) =>
+    Effect.flatMap(requireSession(threadId), (ctx) => stopSessionInternal(ctx, reason));
 
   const listSessions: MuseAdapterShape["listSessions"] = () =>
     Effect.sync(() => Array.from(sessions.values(), (ctx) => ({ ...ctx.session })));
@@ -1305,13 +1311,14 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
     });
 
   const stopAll: MuseAdapterShape["stopAll"] = () =>
-    Effect.forEach([...sessions.values()], stopSessionInternal, { discard: true });
+    Effect.forEach([...sessions.values()], (session) => stopSessionInternal(session), {
+      discard: true,
+    });
 
   yield* Effect.addFinalizer(() =>
-    Effect.forEach([...sessions.values()], stopSessionInternal, { discard: true }).pipe(
-      Effect.ignore,
-      Effect.andThen(PubSub.shutdown(runtimeEvents)),
-    ),
+    Effect.forEach([...sessions.values()], (session) => stopSessionInternal(session), {
+      discard: true,
+    }).pipe(Effect.ignore, Effect.andThen(PubSub.shutdown(runtimeEvents))),
   );
 
   return {

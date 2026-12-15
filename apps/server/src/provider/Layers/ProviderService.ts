@@ -1180,7 +1180,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             ),
           );
         }
-      } else if (canonicalEvent.type === "session.exited") {
+      } else if (
+        canonicalEvent.type === "session.exited" &&
+        !(canonicalEvent.payload?.exitKind === "graceful" && canonicalEvent.payload.forRotation)
+      ) {
         yield* clearTurnAnalyticsSession(source.instanceId, canonicalEvent.threadId);
       }
       if (
@@ -2088,7 +2091,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   });
 
   const stopSession: ProviderServiceMethod<"stopSession"> = Effect.fn("stopSession")(
-    function* (rawInput) {
+    function* (rawInput, reason) {
       const input = yield* decodeInputOrValidationError({
         operation: "ProviderService.stopSession",
         schema: ProviderStopSessionInput,
@@ -2117,7 +2120,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
               input.threadId,
             );
           }
-          yield* routed.adapter.stopSession(routed.threadId);
+          yield* reason
+            ? routed.adapter.stopSession(routed.threadId, reason)
+            : routed.adapter.stopSession(routed.threadId);
         }
         const pendingCompaction = pendingCompactions.get(input.threadId);
         if (pendingCompaction !== undefined) {

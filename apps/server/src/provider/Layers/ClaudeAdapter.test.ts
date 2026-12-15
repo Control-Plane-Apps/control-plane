@@ -4261,6 +4261,31 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
+  it.effect("marks a graceful Claude exit during rotation", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const exit = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.type === "session.exited"),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        runtimeMode: "full-access",
+      });
+      yield* adapter.stopSession(THREAD_ID, "rotation");
+      const event = yield* Fiber.join(exit);
+      assert.equal(event._tag, "Some");
+      if (event._tag === "Some")
+        assert.deepEqual(event.value.payload, {
+          reason: "Session stopped",
+          exitKind: "graceful",
+          forRotation: true,
+        });
+    }).pipe(Effect.provide(harness.layer));
+  });
   it.effect("closes the session when the Claude stream aborts after a turn starts", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {

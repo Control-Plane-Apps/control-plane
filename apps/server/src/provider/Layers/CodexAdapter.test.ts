@@ -26,6 +26,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Deferred from "effect/Deferred";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -1782,6 +1783,38 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
     }),
   );
 
+  it.effect("tags only the graceful close from the rotating Codex runtime", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime();
+      const threadId = asThreadId("thread-1");
+      const observed = yield* Deferred.make<void>();
+      const first = yield* Stream.runHead(adapter.streamEvents).pipe(
+        Effect.tap(() => Deferred.succeed(observed, undefined)),
+        Effect.forkChild,
+      );
+      runtime.close = runtime
+        .emit({
+          id: asEventId("rotating-close"),
+          kind: "session",
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          method: "session/closed",
+          message: "Session stopped",
+        })
+        .pipe(Effect.andThen(Deferred.await(observed)), Effect.as(undefined));
+      yield* adapter.stopSession(threadId, "rotation");
+      const event = Option.getOrThrow(yield* Fiber.join(first));
+      NodeAssert.equal(event.type, "session.exited");
+      if (event.type === "session.exited")
+        NodeAssert.deepEqual(event.payload, {
+          reason: "Session stopped",
+          exitKind: "graceful",
+          forRotation: true,
+        });
+    }),
+  );
+
   it.effect("maps session/closed lifecycle events to canonical session.exited runtime events", () =>
     Effect.gen(function* () {
       const { adapter, runtime } = yield* startLifecycleRuntime();
@@ -1810,6 +1843,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
       }
       NodeAssert.equal(firstEvent.value.threadId, "thread-1");
       NodeAssert.equal(firstEvent.value.payload.reason, "Session stopped");
+      NodeAssert.equal(firstEvent.value.payload.forRotation, undefined);
     }),
   );
 
