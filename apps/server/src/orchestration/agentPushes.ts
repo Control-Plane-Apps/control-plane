@@ -127,6 +127,26 @@ function toRepositoryError(operation: string) {
 /** How far back a folded request (answered inside another turn) is still owed its result. */
 export const FOLDED_RESULT_WINDOW_MS = 6 * 60 * 60 * 1000;
 
+/**
+ * For a queued request, a newer message can already have finished before
+ * the request actually starts. Require a later start event for candidate
+ * message lm. Direct requests are appended by their own start command.
+ */
+export function followsDeliveryStart(sql: SqlClient.SqlClient, requestId?: string) {
+  return sql`NOT EXISTS (
+    SELECT 1 FROM orchestration_command_receipts started
+    WHERE started.command_id = ${AGENT_DELIVERY_START_PREFIX} || ${requestId ?? sql`m.message_id`}
+      AND started.status = 'accepted'
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_events replacement
+        WHERE replacement.aggregate_kind = 'thread' AND replacement.stream_id = lm.thread_id
+          AND replacement.sequence > started.result_sequence
+          AND replacement.event_type = 'thread.turn-start-requested'
+          AND json_extract(replacement.payload_json, '$.messageId') = lm.message_id
+      )
+  )`;
+}
+
 export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   // Receipts are keyed by `agentPushId` and `agentStopId`; the concatenations
   // below build the same ids.
@@ -195,6 +215,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
               SELECT 1 FROM projection_turns later
               JOIN projection_thread_messages lm ON lm.message_id = later.pending_message_id
               WHERE later.thread_id = m.thread_id AND lm.rowid > m.rowid
+                AND ${followsDeliveryStart(sql)}
                 AND later.turn_id IS NOT NULL
                 AND later.state IN ('completed', 'error', 'interrupted')
             )
@@ -213,6 +234,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
               SELECT 1 FROM projection_turns later
               JOIN projection_thread_messages lm ON lm.message_id = later.pending_message_id
               WHERE later.thread_id = m.thread_id AND lm.rowid > m.rowid
+                AND ${followsDeliveryStart(sql)}
             )
             AND (
               (
@@ -358,6 +380,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
                  JOIN projection_thread_messages lm ON lm.message_id = t.pending_message_id
                  WHERE own.own_row IS NULL AND t.thread_id = ${agentThreadId}
                    AND t.turn_id IS NOT NULL AND lm.rowid > own.message_row
+                   AND ${followsDeliveryStart(sql, requestId)}
                    AND NOT EXISTS (
                      SELECT 1 FROM projection_thread_activities failure
                      WHERE failure.thread_id = t.thread_id AND failure.kind = 'provider.turn.start.failed'
@@ -398,7 +421,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
           SELECT 1 FROM projection_turns t
           JOIN projection_thread_messages lm ON lm.message_id = t.pending_message_id
           WHERE t.thread_id = ${agentThreadId} AND t.turn_id IS NOT NULL
-            AND lm.rowid > request.message_row
+            AND lm.rowid > request.message_row AND ${followsDeliveryStart(sql, requestId)}
         ) AS "displaced",
         (
           SELECT s.status FROM projection_thread_sessions s
@@ -408,7 +431,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
           SELECT s.last_error FROM projection_thread_sessions s
           JOIN projection_threads a ON a.thread_id = s.thread_id
           WHERE s.thread_id = ${agentThreadId}
-            AND (request.turn_row IS NULL OR a.latest_turn_id IN (SELECT turn_id FROM answers))
+            AND ((request.turn_row IS NULL AND a.latest_turn_id IS NULL)
+                 OR a.latest_turn_id IN (SELECT turn_id FROM answers))
         ) AS "lastError",
         EXISTS (
           SELECT 1 FROM projection_thread_activities f
