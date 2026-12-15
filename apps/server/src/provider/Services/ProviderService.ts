@@ -45,6 +45,7 @@ export interface ProviderServiceShape {
   readonly startSession: (
     threadId: ThreadId,
     input: ProviderSessionStartInput,
+    options?: { readonly fresh: true },
   ) => Effect.Effect<ProviderSession, ProviderServiceError>;
 
   /**

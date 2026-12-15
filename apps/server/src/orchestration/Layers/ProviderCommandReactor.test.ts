@@ -63,6 +63,7 @@ import {
   prepareAssistantRuntime,
   readAssistantRuntime,
 } from "../../provider/assistantRuntime.ts";
+import { buildTurnStartParams } from "../../provider/Layers/CodexSessionRuntime.ts";
 import { makeProviderRegistryLayer } from "../../provider/testUtils/providerRegistryMock.ts";
 import { TextGeneration } from "../../textGeneration/TextGeneration.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
@@ -186,6 +187,7 @@ describe("ProviderCommandReactor", () => {
     readonly sessionModelSwitch?: "unsupported" | "in-session";
     readonly requiresNewThreadForModelChange?: boolean;
     readonly unreadableHistory?: boolean;
+    readonly secondThread?: boolean;
     readonly titleRegenerationCompletionDispatchFailures?: number;
     readonly titleRegenerationBeforeStart?: "one" | "two";
     readonly serverActivation?: Effect.Effect<void>;
@@ -575,7 +577,7 @@ describe("ProviderCommandReactor", () => {
         }),
       );
     }
-    if (input?.titleRegenerationBeforeStart === "two") {
+    if (input?.titleRegenerationBeforeStart === "two" || input?.secondThread) {
       await Effect.runPromise(
         engine.dispatch({
           type: "thread.create",
@@ -3750,7 +3752,12 @@ describe("ProviderCommandReactor", () => {
   };
   const dispatchUserTurn = (
     harness: Awaited<ReturnType<typeof createHarness>>,
-    input: { readonly id: string; readonly text: string; readonly modelSelection?: ModelSelection },
+    input: {
+      readonly id: string;
+      readonly text: string;
+      readonly modelSelection?: ModelSelection;
+      readonly messageId?: MessageId;
+    },
   ) =>
     Effect.runPromise(
       harness.engine.dispatch({
@@ -3758,7 +3765,7 @@ describe("ProviderCommandReactor", () => {
         commandId: CommandId.make(`cmd-turn-start-${input.id}`),
         threadId: ThreadId.make("thread-1"),
         message: {
-          messageId: asMessageId(`user-message-${input.id}`),
+          messageId: input.messageId ?? asMessageId(`user-message-${input.id}`),
           role: "user",
           text: input.text,
           attachments: [],
@@ -3775,6 +3782,244 @@ describe("ProviderCommandReactor", () => {
     Option.getOrUndefined(
       await harness.runEffect(harness.sessionDirectory.getBinding(ThreadId.make("thread-1"))),
     )?.runtimePayload;
+
+  it.each([
+    "rotate",
+    "global",
+    "standing",
+    "rollback",
+    "busy",
+    "pending",
+    "background",
+    "one-off",
+    "unverified",
+    "approval",
+    "recovery",
+    "stop-failed",
+    "binding-failed",
+    "result",
+  ] as const)("handles manager session rotation at a turn boundary (%s)", async (scenario) => {
+    const threadId = ThreadId.make("thread-1");
+    const instanceId = ProviderInstanceId.make("codex");
+    const now = "2026-01-01T00:00:00.000Z";
+    const busy = scenario === "busy" || scenario === "result";
+    const old: ProviderSession = {
+      threadId,
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: instanceId,
+      status: busy ? "running" : "ready",
+      runtimeMode: "approval-required",
+      resumeCursor: { threadId: "old" },
+      createdAt: now,
+      updatedAt: now,
+      cwd: "/tmp/provider-project",
+      model: "gpt-5-codex",
+      ...(scenario === "background" ? { claudeHasBackgroundWork: true } : {}),
+    };
+    let projection: ProjectionSnapshotQuery["Service"] | undefined;
+    let directory: ProviderSessionDirectory["Service"] | undefined;
+    const harness = await createHarness({
+      secondThread: scenario === "standing",
+      ...(scenario === "stop-failed"
+        ? {
+            stopSessionEffect: () =>
+              Effect.fail(
+                new ProviderAdapterRequestError({
+                  provider: old.provider,
+                  method: "stopSession",
+                  detail: "synthetic stop failure",
+                }),
+              ),
+          }
+        : {}),
+      startSessionEffect: (session) =>
+        Effect.gen(function* () {
+          const resumed = (session.resumeCursor as { threadId?: string }).threadId === "old";
+          if (!resumed && scenario === "rollback") {
+            return yield* new ProviderAdapterRequestError({
+              provider: old.provider,
+              method: "startSession",
+              detail: "synthetic start failure",
+            });
+          }
+          yield* prepareAssistantRuntime({
+            threadId,
+            projection: projection!,
+            readFile: (path) =>
+              Effect.succeed(path.endsWith("/MEMORY.md") ? "synthetic memory rule" : ""),
+          });
+          const resumeCursor = { threadId: resumed ? "old" : "new" };
+          if (scenario !== "binding-failed" || resumed)
+            yield* directory!.upsert({
+              threadId,
+              provider: old.provider,
+              providerInstanceId: instanceId,
+              resumeCursor,
+            });
+          return { ...session, resumeCursor };
+        }),
+    });
+    projection = harness.snapshotQuery;
+    directory = harness.sessionDirectory;
+    try {
+      if (scenario !== "one-off")
+        await harness.runEffect(
+          harness.engine.dispatch({
+            type: "project.meta.update",
+            commandId: CommandId.make("rotation-manager"),
+            projectId: asProjectId("project-1"),
+            assistant: {
+              coordinatorThreadId: scenario === "standing" ? ThreadId.make("thread-2") : threadId,
+              ...(scenario === "global" ? { scope: "global" as const } : {}),
+            },
+          }),
+        );
+      if (scenario === "standing")
+        await harness.runEffect(
+          harness.engine.dispatch({
+            type: "thread.pin",
+            threadId,
+            commandId: CommandId.make("pin-standing"),
+          }),
+        );
+      await harness.runEffect(
+        prepareAssistantRuntime({
+          threadId,
+          projection,
+          readFile: (path) =>
+            Effect.succeed(path.endsWith("/MEMORY.md") ? "synthetic memory rule" : ""),
+        }),
+      );
+      await harness.runEffect(
+        harness.sessionDirectory.upsert({
+          threadId,
+          provider: old.provider,
+          providerInstanceId: instanceId,
+          runtimeMode: old.runtimeMode,
+          resumeCursor: old.resumeCursor,
+        }),
+      );
+      harness.runtimeSessions.push(old);
+      await harness.runEffect(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("rotation-ready"),
+          threadId,
+          session: {
+            threadId,
+            status: busy ? "running" : "ready",
+            providerName: old.provider,
+            providerInstanceId: instanceId,
+            runtimeMode: old.runtimeMode,
+            activeTurnId: busy ? asTurnId("running") : null,
+            lastError: null,
+            updatedAt: now,
+          },
+          createdAt: now,
+        }),
+      );
+      await harness.runEffect(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          if (scenario === "unverified")
+            yield* sql`CREATE TRIGGER corrupt_brief
+            AFTER INSERT ON provider_session_rotation BEGIN
+              UPDATE provider_session_rotation SET handoff = 'bad' WHERE thread_id=NEW.thread_id;
+            END`;
+          if (scenario === "recovery")
+            yield* sql`INSERT INTO provider_session_rotation
+            (thread_id,session_key,started_at,handoff,prepared_at)
+            VALUES (${threadId},'previous',${now},'stale permissions sentinel',${now})`;
+          if (scenario === "approval")
+            yield* sql`UPDATE projection_threads SET pending_approval_count=1 WHERE thread_id=${threadId}`;
+          if (scenario === "pending")
+            yield* sql`UPDATE projection_threads
+            SET pending_user_input_count=1 WHERE thread_id=${threadId}`;
+          yield* sql`INSERT INTO projection_thread_messages
+            (message_id,thread_id,role,text,is_streaming,created_at,updated_at)
+            VALUES ('history',${threadId},'assistant','old summary sentinel',0,${now},${now})`;
+          for (let i = 0; i < 5; i++)
+            yield* sql`INSERT INTO projection_thread_activities
+            (activity_id,thread_id,tone,kind,summary,payload_json,created_at)
+            VALUES (${String(i)},${threadId},'info','context-compaction','backlog sentinel','{}',${now})`;
+        }),
+      );
+      const sent = Promise.withResolvers<void>();
+      harness.sendTurn.mockImplementation(() =>
+        Effect.sync(() => {
+          sent.resolve();
+          return { threadId, turnId: asTurnId("rotation-turn") };
+        }),
+      );
+      await dispatchUserTurn(harness, {
+        id: "rotation",
+        text: "current input",
+        ...(scenario === "result" ? { messageId: asMessageId("cp-push:worker:request") } : {}),
+      });
+      await harness.drain();
+      await sent.promise;
+      const request = harness.sendTurn.mock.calls[0]?.[0] as { threadId: string; input: string };
+      expect(request.threadId).toBe(threadId);
+      expect(request.input).not.toContain("sentinel");
+      expect(request.input.split("current input")).toHaveLength(2);
+      expect(request.input.endsWith("current input")).toBe(true);
+      expect((await readThread(harness))?.messages.map((m) => m.text)).toContain(
+        "old summary sentinel",
+      );
+      if (scenario === "rotate" || scenario === "global" || scenario === "standing") {
+        expect(harness.stopSession).toHaveBeenCalledTimes(1);
+        expect(harness.startSession).toHaveBeenCalledTimes(1);
+        expect(harness.startSession.mock.calls[0]?.[1]).toMatchObject({
+          threadId,
+          runtimeMode: old.runtimeMode,
+          providerInstanceId: instanceId,
+          modelSelection: { instanceId, model: old.model },
+          cwd: old.cwd,
+        });
+        expect(harness.startSession.mock.calls[0]?.[1]).not.toHaveProperty("resumeCursor");
+        expect(request.input).toContain("<work_snapshot>");
+        expect(request.input.split("<work_snapshot>")).toHaveLength(2);
+        expect(request.input).not.toContain("<control_plane_project");
+        const params = await harness.runEffect(
+          buildTurnStartParams({
+            threadId: "new",
+            runtimeThreadId: threadId,
+            runtimeMode: old.runtimeMode,
+            prompt: request.input,
+            interactionMode: "default",
+          }),
+        );
+        expect(params.input).toEqual([{ type: "text", text: request.input }]);
+        const context = Object.values(params.additionalContext ?? {})
+          .map((entry) => entry.value)
+          .join("\n");
+        expect(context.split("synthetic memory rule")).toHaveLength(2);
+        expect(context).not.toContain("<work_snapshot>");
+        expect(context).not.toContain("sentinel");
+        expect(request.input).not.toContain("synthetic memory rule");
+      } else if (scenario === "recovery" || scenario === "result") {
+        expect(harness.stopSession).not.toHaveBeenCalled();
+        expect(harness.startSession).not.toHaveBeenCalled();
+        expect(request.input).toContain("<work_snapshot>");
+      } else if (scenario === "stop-failed") {
+        expect(harness.startSession).not.toHaveBeenCalled();
+        expect(harness.stopSession).toHaveBeenCalledTimes(1);
+        expect(request.input).toBe("current input");
+      } else if (scenario === "rollback" || scenario === "binding-failed") {
+        expect(harness.startSession).toHaveBeenCalledTimes(2);
+        expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+          resumeCursor: old.resumeCursor,
+        });
+        expect(request.input).toBe("current input");
+      } else {
+        expect(harness.stopSession).not.toHaveBeenCalled();
+        expect(harness.startSession).not.toHaveBeenCalled();
+        expect(request.input).toBe("current input");
+      }
+    } finally {
+      clearAssistantRuntime(threadId);
+    }
+  });
 
   it("launches the global Assistant on its own account after a Projects choice", async () => {
     const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "claude-assistant-role-"));
