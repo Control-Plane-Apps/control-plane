@@ -3143,6 +3143,23 @@ routing.layer("ProviderServiceLive routing", (it) => {
         assert.equal(startPayload.threadId, initial.threadId);
       }
 
+      // Rotation bypasses the registry fallback without deleting the recovery cursor first.
+      yield* Effect.gen(function* () {
+        const provider = yield* ProviderService.ProviderService;
+        yield* provider.startSession(
+          initial.threadId,
+          {
+            provider: initial.provider,
+            providerInstanceId: claudeAgentInstanceId,
+            threadId: initial.threadId,
+            cwd: fixtureCwd("project-claude-start"),
+            runtimeMode: "full-access",
+          },
+          { fresh: true },
+        );
+      }).pipe(Effect.provide(secondProviderLayer));
+      assert.notProperty(secondClaude.startSession.mock.calls[1]?.[0] ?? {}, "resumeCursor");
+
       NodeFS.rmSync(tempDir, { recursive: true, force: true });
     }).pipe(Effect.provide(NodeServices.layer)),
   );

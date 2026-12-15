@@ -1,6 +1,13 @@
 import { claudePlanThreadRole } from "../../claudePlans/threadRole.ts";
 import { claudeCursorAccount } from "../../claudePlans/cursor.ts";
-import { EnvironmentId, isAssistantChannel } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  isAssistantChannel,
+  agentManagerRole,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+} from "@t3tools/contracts";
+import { buildRotationContext, readyWorkContext } from "../rotationContext.ts";
+import { rotationIdle, rotationPolicy, sessionKey, sessionRotation } from "../sessionRotation.ts";
 import { ServerConfig } from "../../config.ts";
 import { ClaudePlanChoiceStore } from "../../claudePlans/choiceStore.ts";
 
@@ -241,6 +248,7 @@ function buildGeneratedWorktreeBranchName(raw: string): string {
 const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const sql = yield* SqlClient.SqlClient;
+  const rotation = sessionRotation(sql);
   const orchestrationEngine = yield* OrchestrationEngineService;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const providerAuthService = yield* ProviderAuthService;
@@ -282,6 +290,9 @@ const make = Effect.gen(function* () {
 
   const threadModelSelections = new Map<string, ModelSelection>();
   const compactingThreadIds = new Set<ThreadId>();
+  // Sends are forked. A steer arriving before acknowledgement must not
+  // prepend the same recovery brief a second time.
+  const sendingRotation = new Set<ThreadId>();
   type QueuedTurnStart = Extract<ProviderIntentEvent, { type: "thread.turn-start-requested" }>;
   // Turn starts received while a thread compacts, replayed in order once its session is restored.
   const turnsAfterCompaction = new Map<ThreadId, Array<QueuedTurnStart>>();
@@ -661,6 +672,14 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const recoveryBrief = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const settings = yield* serverSettingsService.getSettings;
+    return yield* buildRotationContext({
+      threadId,
+      assistantTasksEnabled: settings.assistant.tasks !== "off",
+    }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+  });
+
   const ensureSessionForThread = Effect.fn("ensureSessionForThread")(function* (
     threadId: ThreadId,
     createdAt: string,
@@ -669,6 +688,7 @@ const make = Effect.gen(function* () {
       readonly pendingTurnStart?: boolean;
       /** Only a user turn can carry the earlier conversation to a new provider. */
       readonly allowProviderHandoff?: boolean;
+      readonly rotationInput?: string;
     },
   ) {
     const thread = yield* resolveThreadShell(threadId);
@@ -735,6 +755,7 @@ const make = Effect.gen(function* () {
     // conversation: clients update the selection before the turn that switches.
     const binding = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
     const project = yield* resolveProject(thread.projectId);
+    const manager = project !== undefined && agentManagerRole(project, thread) !== null;
     const cursor = activeSession?.resumeCursor ?? binding?.resumeCursor;
     const boundInstanceId =
       activeSession?.providerInstanceId ??
@@ -789,7 +810,7 @@ const make = Effect.gen(function* () {
             activeSession.activeTurnId ||
             activeSession.claudeHasBackgroundWork)
         ) {
-          return thread.id;
+          return { manager };
         }
         // Compact, runtime-setting changes, and warm starts have no message to carry history.
         if (sameInstance && !options?.allowProviderHandoff && cursor) accountId = previousAccountId;
@@ -881,22 +902,27 @@ const make = Effect.gen(function* () {
 
     const spawnProviderSession = (input?: {
       readonly verifyClaudeResume?: boolean;
+      readonly fresh?: boolean;
       readonly resumeCursor?: unknown;
       readonly provider?: ProviderDriverKind;
     }) =>
       providerService
-        .startSession(threadId, {
+        .startSession(
           threadId,
-          ...(preferredProvider ? { provider: preferredProvider } : {}),
-          ...(accountId ? { claudeAccountId: accountId } : {}),
-          ...(input?.verifyClaudeResume ? { verifyClaudeResume: true } : {}),
-          providerInstanceId: desiredInstanceId,
-          ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
-          ...(thread.title ? { title: thread.title } : {}),
-          modelSelection: desiredModelSelection,
-          ...(input?.resumeCursor !== undefined ? { resumeCursor: input.resumeCursor } : {}),
-          runtimeMode: desiredRuntimeMode,
-        })
+          {
+            threadId,
+            ...(preferredProvider ? { provider: preferredProvider } : {}),
+            ...(accountId ? { claudeAccountId: accountId } : {}),
+            ...(input?.verifyClaudeResume ? { verifyClaudeResume: true } : {}),
+            providerInstanceId: desiredInstanceId,
+            ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+            ...(thread.title ? { title: thread.title } : {}),
+            modelSelection: desiredModelSelection,
+            ...(input?.resumeCursor !== undefined ? { resumeCursor: input.resumeCursor } : {}),
+            runtimeMode: desiredRuntimeMode,
+          },
+          input?.fresh ? { fresh: true } : undefined,
+        )
         .pipe(Effect.tap(() => refreshWorkspaceSnapshot));
 
     const startProviderSession = (input?: { readonly resumeCursor?: unknown }) =>
@@ -986,7 +1012,7 @@ const make = Effect.gen(function* () {
       });
       yield* bindSessionToThread(session);
       yield* sql`DELETE FROM project_move_provider_restarts WHERE thread_id=${threadId} AND move_id=${moveRestart.move_id}`;
-      return session.threadId;
+      return { manager };
     }
     if (handoffSource !== undefined) {
       const detail = yield* resolveThreadDetail(threadId);
@@ -1048,7 +1074,142 @@ const make = Effect.gen(function* () {
         },
         createdAt,
       });
-      return handoffSession.threadId;
+      return { manager };
+    }
+
+    const sourceKey = manager && sessionKey(preferredProvider, desiredInstanceId, cursor);
+    const rotationInput = options?.rotationInput;
+    const payload = binding?.runtimePayload;
+    if (
+      rotationInput !== undefined &&
+      !(
+        payload &&
+        typeof payload === "object" &&
+        (("continueAfterServerUpdate" in payload && payload.continueAfterServerUpdate) ||
+          ("continueAfterServerUpdatePrepared" in payload &&
+            payload.continueAfterServerUpdatePrepared))
+      ) &&
+      sourceKey &&
+      binding &&
+      sameInstance &&
+      !accountChanged &&
+      binding.providerInstanceId === desiredInstanceId &&
+      sessionKey(binding.provider, desiredInstanceId, binding.resumeCursor) === sourceKey &&
+      !readPendingProviderHandoff(binding.runtimePayload) &&
+      rotationIdle(thread, activeSession) &&
+      !compactingThreadIds.has(threadId) &&
+      !turnsAfterCompaction.has(threadId) &&
+      !stoppingThreadIds.has(threadId)
+    ) {
+      const now = yield* DateTime.now;
+      // On upgrade an untracked, cold binding has no native creation date.
+      // Never charge it for the age of the visible thread or previous providers.
+      const startedAt = activeSession?.createdAt ?? DateTime.formatIso(now);
+      const prepared = yield* Effect.gen(function* () {
+        if (
+          !(yield* rotation.due({
+            threadId,
+            key: sourceKey,
+            startedAt,
+            now: DateTime.toEpochMillis(now),
+            policy: rotationPolicy(process.env),
+          }))
+        )
+          return false;
+        const brief = yield* recoveryBrief(threadId);
+        if (brief.length + 2 + rotationInput.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS)
+          return false;
+        return yield* rotation.prepare(
+          threadId,
+          sourceKey,
+          startedAt,
+          brief,
+          DateTime.formatIso(now),
+        );
+      }).pipe(
+        Effect.catch(() =>
+          Effect.logWarning("Session rotation deferred: handoff unavailable", { threadId }).pipe(
+            Effect.as(false),
+          ),
+        ),
+      );
+      if (prepared) {
+        // The reactor has reserved this turn as starting. Recheck both the
+        // projection and the adapter after the asynchronous snapshot/readback.
+        const latest = yield* resolveThreadShell(threadId);
+        const live = yield* resolveActiveSession(threadId);
+        if (
+          latest &&
+          rotationIdle(latest, live, true) &&
+          (live
+            ? live.providerInstanceId === desiredInstanceId &&
+              sessionKey(live.provider, desiredInstanceId, live.resumeCursor) === sourceKey
+            : !activeSession)
+        ) {
+          yield* Effect.gen(function* () {
+            if (live) yield* providerService.stopSession({ threadId });
+            const fresh = yield* spawnProviderSession({ fresh: true });
+            const key = sessionKey(fresh.provider, desiredInstanceId, fresh.resumeCursor);
+            const persisted = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
+            if (
+              !key ||
+              !persisted ||
+              persisted.providerInstanceId !== desiredInstanceId ||
+              sessionKey(persisted.provider, desiredInstanceId, persisted.resumeCursor) !== key ||
+              key === sourceKey ||
+              fresh.status !== "ready" ||
+              fresh.providerInstanceId !== desiredInstanceId ||
+              fresh.threadId !== threadId ||
+              fresh.runtimeMode !== desiredRuntimeMode ||
+              !readAssistantRuntime(threadId)?.agents
+            ) {
+              return yield* new ProviderAdapterRequestError({
+                provider: preferredProvider,
+                method: "thread.turn.start",
+                detail: "Could not verify a fresh manager session.",
+              });
+            }
+            yield* bindSessionToThread(fresh);
+          }).pipe(
+            Effect.catch(() =>
+              Effect.gen(function* () {
+                // No prompt has been sent. Restore the durable cursor before
+                // attempting to reopen it, even if the provider is unavailable.
+                const remaining = yield* resolveActiveSession(threadId);
+                if (
+                  remaining &&
+                  sessionKey(remaining.provider, desiredInstanceId, remaining.resumeCursor) ===
+                    sourceKey
+                ) {
+                  return yield* rotation.cancel(threadId, sourceKey);
+                }
+                if (remaining) yield* providerService.stopSession({ threadId });
+                yield* sessionDirectory.upsert({
+                  ...binding,
+                  resumeCursor: cursor,
+                  status: "stopped",
+                });
+                yield* Effect.logWarning("Session rotation rolled back", { threadId });
+                const restored = yield* spawnProviderSession({
+                  resumeCursor: cursor,
+                  verifyClaudeResume: preferredProvider === "claudeAgent",
+                });
+                // Some adapters fall back to a new native session on resume failure.
+                // In that case the saved brief is still owed to the replacement.
+                if (
+                  sessionKey(restored.provider, desiredInstanceId, restored.resumeCursor) ===
+                  sourceKey
+                ) {
+                  yield* rotation.cancel(threadId, sourceKey);
+                }
+                yield* bindSessionToThread(restored);
+              }),
+            ),
+          );
+          return { manager, rotated: true };
+        }
+        yield* rotation.cancel(threadId, sourceKey);
+      }
     }
 
     const existingSessionThreadId =
@@ -1089,7 +1250,7 @@ const make = Effect.gen(function* () {
         !assistantRoleChanged
       ) {
         yield* refreshWorkspaceSnapshot;
-        return existingSessionThreadId;
+        return { manager };
       }
 
       const resumeCursor = shouldRestartForModelChange
@@ -1127,12 +1288,12 @@ const make = Effect.gen(function* () {
         cwd: restartedSession.cwd,
       });
       yield* bindSessionToThread(restartedSession);
-      return restartedSession.threadId;
+      return { manager };
     }
 
     const startedSession = yield* startProviderSession(undefined);
     yield* bindSessionToThread(startedSession);
-    return startedSession.threadId;
+    return { manager };
   });
 
   /**
@@ -1202,6 +1363,8 @@ const make = Effect.gen(function* () {
     readonly messageId: MessageId;
     readonly turnSequence: number;
     readonly messageText: string;
+    readonly peerDigest?: string;
+    readonly moved?: boolean;
     readonly attachments?: ReadonlyArray<ChatAttachment>;
     readonly modelSelection?: ModelSelection;
     readonly interactionMode?: "default" | "plan";
@@ -1213,10 +1376,13 @@ const make = Effect.gen(function* () {
         new Error(`Thread '${input.threadId}' was not found in read model.`),
       );
     }
-    yield* ensureSessionForThread(input.threadId, input.createdAt, {
+    const ensured = yield* ensureSessionForThread(input.threadId, input.createdAt, {
       ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
       pendingTurnStart: true,
       allowProviderHandoff: true,
+      ...(!input.moved && !input.messageText.trimStart().startsWith("/")
+        ? { rotationInput: input.messageText }
+        : {}),
     });
     if (input.modelSelection !== undefined) {
       threadModelSelections.set(input.threadId, input.modelSelection);
@@ -1256,10 +1422,51 @@ const make = Effect.gen(function* () {
           : requestedModelSelection
         : input.modelSelection;
 
+    const { manager } = ensured;
+    const key =
+      manager &&
+      activeSession?.providerInstanceId &&
+      sessionKey(
+        activeSession.provider,
+        activeSession.providerInstanceId,
+        activeSession.resumeCursor,
+      );
+    const pending =
+      key && activeSession
+        ? yield* rotation.observe(input.threadId, key, activeSession.createdAt)
+        : undefined;
+    const ordinary = !normalizedInput?.startsWith("/") && !handoffDelivered && !input.moved;
+    const brief = ordinary && !sendingRotation.has(input.threadId) ? pending : undefined;
+    const ready =
+      ordinary && manager && !brief
+        ? yield* readyWorkContext({ threadId: input.threadId, messageId: input.messageId }).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.catch(() =>
+              Effect.logWarning("Ready work context unavailable", {
+                threadId: input.threadId,
+              }).pipe(Effect.as("")),
+            ),
+          )
+        : "";
+    const base = [brief ? undefined : input.peerDigest, normalizedInput]
+      .filter(Boolean)
+      .join("\n\n");
+    // A restart or failed send can leave a brief pending. Reconstruct it
+    // against current permissions and work instead of replaying stale data.
+    const extra = brief
+      ? "rotated" in ensured
+        ? brief.text
+        : yield* recoveryBrief(input.threadId)
+      : ready;
+    const providerInput =
+      extra && (brief || extra.length + 2 + base.length <= PROVIDER_SEND_TURN_MAX_INPUT_CHARS)
+        ? [extra, base].filter(Boolean).join("\n\n")
+        : base;
     return {
+      acknowledgeRotation: brief?.acknowledge,
       request: {
         threadId: input.threadId,
-        ...(normalizedInput ? { input: normalizedInput } : {}),
+        ...(providerInput ? { input: providerInput } : {}),
         ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
         ...(modelForTurn !== undefined ? { modelSelection: modelForTurn } : {}),
         ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
@@ -1949,11 +2156,12 @@ const make = Effect.gen(function* () {
       threadId: event.payload.threadId,
       messageId: event.payload.messageId,
       turnSequence: event.sequence,
+      ...(peerDigest ? { peerDigest } : {}),
+      moved: Boolean(handoffTranscript),
       messageText: [
         handoffTranscript && !providerText.startsWith("/")
           ? `Recent conversation on the original machine:\n${handoffTranscript}`
           : undefined,
-        peerDigest,
         providerText,
       ]
         .filter((part) => part !== undefined)
@@ -1973,12 +2181,20 @@ const make = Effect.gen(function* () {
       return;
     }
 
+    const deliveringRotation = sendTurnRequest.value.acknowledgeRotation !== undefined;
+    if (deliveringRotation) sendingRotation.add(thread.id);
     const send = withProjectWriter(
       sql,
       thread.projectId,
       providerService.sendTurn(sendTurnRequest.value.request),
       "provider",
     ).pipe(
+      Effect.tap(
+        () =>
+          sendTurnRequest.value.acknowledgeRotation?.pipe(
+            Effect.ignore({ log: true, message: "failed to acknowledge session rotation" }),
+          ) ?? Effect.void,
+      ),
       Effect.tap(() =>
         sendTurnRequest.value.handoffDelivered
           ? clearPendingProviderHandoff(event.payload.threadId).pipe(
@@ -1988,6 +2204,9 @@ const make = Effect.gen(function* () {
       ),
       Effect.asVoid,
       Effect.catchCause(recoverTurnStartFailure),
+      Effect.ensuring(
+        deliveringRotation ? Effect.sync(() => sendingRotation.delete(thread.id)) : Effect.void,
+      ),
     );
     // The forked send settles `sent` from here on, so drop the entry the post-processing hook uses.
     if (resumed && event.commandId !== null) resumedTurnStarts.delete(event.commandId);
