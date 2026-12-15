@@ -1,3 +1,4 @@
+import { agentStopId, AGENT_STOP_PREFIX } from "../agentProtocol.ts";
 import {
   projectionEvent,
   ApprovalRequestId,
@@ -1696,6 +1697,24 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
 
         case "thread.turn-interrupt-requested": {
           if (event.payload.turnId === undefined) {
+            // A manager can cancel before provider adoption. Its Stop id
+            // identifies the exact request even without a native turn id.
+            if (!event.commandId?.startsWith(AGENT_STOP_PREFIX)) return;
+            const pending = yield* projectionTurnRepository.getPendingTurnStartByThreadId(
+              event.payload,
+            );
+            if (Option.isNone(pending)) return;
+            const { messageId } = pending.value;
+            const message = yield* projectionThreadMessageRepository.getByMessageId({ messageId });
+            if (Option.isNone(message) || message.value.threadId !== event.payload.threadId) return;
+            const source = message.value.source;
+            if (
+              source?.kind === "agent" &&
+              source.replyTo &&
+              event.commandId === agentStopId(source.replyTo, event.payload.threadId, messageId)
+            ) {
+              yield* projectionTurnRepository.deletePendingTurnStartByThreadId(event.payload);
+            }
             return;
           }
           const existingTurn = yield* projectionTurnRepository.getByTurnId({
