@@ -400,7 +400,7 @@ export const make = Effect.gen(function* () {
             kind: "agent",
             threadId: agentThreadId,
             ...(owed.replyPath || target !== owed.replyTo
-              ? { replyPath: [...(owed.replyPath ?? [owed.replyTo]), agentThreadId] }
+              ? { replyPath: [...(owed.replyPath ?? []), agentThreadId] }
               : {}),
             ...(agent.title.trim().length > 0 ? { threadTitle: agent.title } : {}),
           },
