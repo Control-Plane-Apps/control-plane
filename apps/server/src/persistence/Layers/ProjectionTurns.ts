@@ -1,4 +1,4 @@
-import { OrchestrationCheckpointFile } from "@t3tools/contracts";
+import { MessageId, OrchestrationCheckpointFile } from "@t3tools/contracts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as SqlSchema from "effect/unstable/sql/SqlSchema";
 import * as Effect from "effect/Effect";
@@ -236,6 +236,21 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
       `,
   });
 
+  // Match findOwedContinuations by row order. A newer prompt may have
+  // started between the result append and the manager reading it.
+  const continuationRequest = SqlSchema.findOneOption({
+    Request: GetProjectionTurnByTurnIdInput,
+    Result: Schema.Struct({ messageId: MessageId }),
+    execute: ({ threadId, turnId }) => sql`
+      SELECT r.pending_message_id AS "messageId" FROM projection_turns c
+      JOIN projection_turns r ON r.thread_id = c.thread_id AND r.row_id < c.row_id
+      WHERE c.thread_id = ${threadId} AND c.turn_id = ${turnId}
+        AND c.pending_message_id IS NULL AND c.state = 'completed'
+        AND r.turn_id IS NOT NULL AND r.pending_message_id IS NOT NULL
+      ORDER BY r.row_id DESC LIMIT 1
+    `,
+  });
+
   const clearCheckpointTurnConflictRow = SqlSchema.void({
     Request: ClearCheckpointTurnConflictInput,
     execute: ({ threadId, turnId, checkpointTurnCount }) =>
@@ -351,6 +366,15 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
     deletePendingTurnStartByThreadId,
     listByThreadId,
     getByTurnId,
+    getContinuationRequest: (input) =>
+      continuationRequest(input).pipe(
+        Effect.mapError(
+          toPersistenceSqlOrDecodeError(
+            "ProjectionTurnRepository.getContinuationRequest:query",
+            "ProjectionTurnRepository.getContinuationRequest:decodeRow",
+          ),
+        ),
+      ),
     clearCheckpointTurnConflict,
     deleteByThreadId,
   } satisfies ProjectionTurnRepositoryShape;

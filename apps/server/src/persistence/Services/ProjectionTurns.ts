@@ -151,6 +151,11 @@ export interface ProjectionTurnRepositoryShape {
     input: GetProjectionTurnByTurnIdInput,
   ) => Effect.Effect<Option.Option<ProjectionTurnById>, ProjectionRepositoryError>;
 
+  /** The last prompted turn preceding this completed, unprompted continuation. */
+  readonly getContinuationRequest: (
+    input: GetProjectionTurnByTurnIdInput,
+  ) => Effect.Effect<Option.Option<{ readonly messageId: MessageId }>, ProjectionRepositoryError>;
+
   /**
    * Clears checkpoint fields on conflicting rows that reuse the same checkpoint turn count in a thread, excluding the provided turn.
    */
