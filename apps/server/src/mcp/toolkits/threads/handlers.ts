@@ -118,14 +118,14 @@ const make = Effect.gen(function* () {
   const mintId = (tag: string, threadId: ThreadId) =>
     randomUuid.pipe(Effect.map((uuid) => `${tag}:${threadId}:${uuid}`));
 
-  // Claim each edit once, even across concurrent tool calls and restarts.
+  // Claim each edit or outstanding question once, even across concurrent tool calls and restarts.
   // Dispatch returns the original sequence on replay. Only the call whose
   // activity landed may send. A crash before send requires a fresh request.
-  const claimEdit = Effect.fn("ThreadsToolkit.claimEdit")(function* (
+  const claimReply = Effect.fn("ThreadsToolkit.claimReply")(function* (
     sender: ThreadId,
     target: ThreadId,
     turnId: TurnId,
-    editTurn: TurnId,
+    proof: { editTurn: TurnId } | { question: MessageId },
   ) {
     const id = EventId.make(yield* randomUuid);
     const createdAt = DateTime.formatIso(yield* DateTime.now);
@@ -133,13 +133,20 @@ const make = Effect.gen(function* () {
       engine.dispatch({
         type: "thread.activity.append",
         threadId: sender,
-        commandId: CommandId.make(`cp-revision:${target}:${editTurn}`),
+        commandId: CommandId.make(
+          "editTurn" in proof
+            ? `cp-revision:${target}:${proof.editTurn}`
+            : `cp-clarification:${target}:${proof.question}`,
+        ),
         activity: {
           id,
-          kind: "agent-reply.revision",
+          kind: "editTurn" in proof ? "agent-reply.revision" : "agent-reply.clarification",
           tone: "info",
-          summary: "Revision requested after a verified edit",
-          payload: { target, editTurn },
+          summary:
+            "editTurn" in proof
+              ? "Revision requested after a verified edit"
+              : "Answering a worker clarification",
+          payload: { target, ...proof },
           turnId,
           createdAt,
         },
@@ -159,6 +166,7 @@ const make = Effect.gen(function* () {
     target: ThreadId,
     title: string,
     managedRequest?: "local" | RemoteAgentRecord,
+    peer?: PeerTarget,
   ) {
     // An accepted prompt is not an adoption. During the gap neither a
     // previous human turn nor a pending human prompt can reset ancestry.
@@ -194,7 +202,9 @@ const make = Effect.gen(function* () {
       (isTaskHandoffDeliveryId(messageId, sender.id) ||
         (source?.kind === "agent"
           ? source.scheduleId && isScheduleMessageId(messageId)
-          : !messageId.startsWith("cp-send:")))
+          : !["cp-send:", "agent-message:", "cp-agent-message:", "cp-remote-send:"].some((prefix) =>
+              messageId.startsWith(prefix),
+            )))
     )
       return {};
 
@@ -222,6 +232,72 @@ const make = Effect.gen(function* () {
       from === target &&
       path.at(-2) === sender.id &&
       path.at(-3) === target;
+    // Preserve the whole edge history. Only a peer question tied to a live
+    // assignment can cross the earlier automatic return edge in reverse.
+    if (
+      valid &&
+      peer &&
+      from === target &&
+      !push &&
+      messageId &&
+      active &&
+      (!repeated || clarifying) &&
+      (agent?.replyTo === target ||
+        (peer.kind === "home" &&
+          (messageId.startsWith("cp-agent-message:") ||
+            (messageId.startsWith("cp-remote-send:") && !isRemotePeerRequestId(messageId)))))
+    ) {
+      return { replyPath, clarificationOf: messageId };
+    }
+    const assignment = agent?.clarificationOf;
+    if (
+      valid &&
+      peer &&
+      from === target &&
+      assignment &&
+      messageId &&
+      active &&
+      messageId.startsWith(agentPeerMessageId(sender.id, target, "")) &&
+      path.at(-2) === sender.id
+    ) {
+      if (peer.kind === "local" && peer.thread.session?.activeTurnId) {
+        const turn = Option.getOrUndefined(
+          yield* toSendFailure(
+            turns.getByTurnId({
+              threadId: target,
+              turnId: peer.thread.session.activeTurnId,
+            }),
+          ),
+        );
+        const request =
+          turn?.state === "running" && turn.pendingMessageId === assignment
+            ? Option.getOrUndefined(
+                yield* toSendFailure(messageRows.getByMessageId({ messageId: assignment })),
+              )
+            : undefined;
+        if (
+          request?.threadId === target &&
+          request.source?.kind === "agent" &&
+          request.source.threadId === sender.id &&
+          request.source.replyTo === sender.id &&
+          (yield* claimReply(sender.id, target, active, { question: messageId }))
+        )
+          return { replyPath };
+      }
+      if (peer.kind === "remote") {
+        const request = peer.record.inFlight;
+        if (
+          request?.messageId === assignment &&
+          request.replyTo === sender.id &&
+          !request.suppressed &&
+          !request.noResult &&
+          request.answeredPeerMessageId !== messageId &&
+          (yield* claimReply(sender.id, target, active, { question: messageId }))
+        ) {
+          return { replyPath, requiredAnswer: { assignment, question: messageId } };
+        }
+      }
+    }
     if (valid && (!repeated || clarifying) && !returning) {
       if (!agent?.replyPath && agent?.replyTo === target && from === target) {
         return { replyPath: [sender.id] };
@@ -289,7 +365,7 @@ const make = Effect.gen(function* () {
         )
           editTurn = binding.turnId;
       }
-      if (editTurn && (yield* claimEdit(sender.id, target, turnId, editTurn)))
+      if (editTurn && (yield* claimReply(sender.id, target, turnId, { editTurn })))
         return { replyPath, revisionOf: editTurn };
     }
     // One durable, non-waking explanation per offending edge and triggering
@@ -724,7 +800,13 @@ const make = Effect.gen(function* () {
           thread: target.peer.threadId,
           message,
           notify,
-          ...(yield* replyRoute(sender, target.peer.threadId, target.peer.title)),
+          ...(yield* replyRoute(
+            sender,
+            target.peer.threadId,
+            target.peer.title,
+            undefined,
+            target,
+          )),
         },
         AgentMessageResult,
       ).pipe(
@@ -750,7 +832,7 @@ const make = Effect.gen(function* () {
       const receiptId = yield* randomUuid;
       const { queued, duplicate, messageId } = yield* remote
         .send(record, {
-          ...(yield* replyRoute(sender, toId, record.title)),
+          ...(yield* replyRoute(sender, toId, record.title, undefined, target)),
           text,
           sender: { id: sender.id, title: sender.title },
           replyTo: sender.id,
@@ -833,7 +915,7 @@ const make = Effect.gen(function* () {
     const source: OrchestrationAgentMessageSource = {
       kind: "agent",
       threadId: sender.id,
-      ...(yield* replyRoute(sender, toId, recipient.title)),
+      ...(yield* replyRoute(sender, toId, recipient.title, undefined, target)),
       ...(sender.title.trim().length > 0 ? { threadTitle: sender.title } : {}),
     };
     yield* toSendFailure(

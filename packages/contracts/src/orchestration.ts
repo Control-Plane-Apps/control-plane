@@ -653,6 +653,8 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
   ),
   /** A worker can clarify an authorized revision without losing its ancestors. */
   revisionOf: Schema.optionalKey(TurnId),
+  /** A peer question about this specific live assignment, never a new assignment. */
+  clarificationOf: Schema.optionalKey(MessageId),
   /** The thread this request's result goes to. Absent: nothing is sent back. */
   replyTo: Schema.optional(ThreadId),
   placementHome: Schema.optionalKey(

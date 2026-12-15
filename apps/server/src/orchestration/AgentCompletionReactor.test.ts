@@ -26,9 +26,16 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { TestClock } from "effect/testing";
 
-import { RemoteAgents } from "../agentMachines/RemoteAgents.ts";
+import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
+import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
+import { makeScriptedReach } from "../reach/testReach.ts";
+import { makePlacedAgentPeerHost } from "../reach/placedAgentPeers.ts";
+import { ProjectionThreadMessageRepositoryLive } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import {
   localOnlyRemoteAgents,
+  makeFakePeer,
+  makePeerThread,
+  MemoryRemoteAgentStore,
   makeRecord,
   RemoteAgentsLocalOnly,
 } from "../agentMachines/testFixtures.ts";
@@ -2769,7 +2776,7 @@ describe("Causal agent replies", () => {
   );
 
   it.effect(
-    "allows worker clarification on a verified revision without clearing earlier edges",
+    "answers a live clarification once after a verified revision without clearing earlier edges",
     () =>
       Effect.gen(function* () {
         const f = yield* helpers;
@@ -2786,10 +2793,213 @@ describe("Causal agent replies", () => {
         yield* f.peer(f.worker, COORDINATOR, "Which part?");
         yield* f.beginTurn(COORDINATOR, T("clarification"));
         yield* f.send(COORDINATOR, f.worker, "Revise").pipe(Effect.flip);
-        assert.lengthOf(yield* f.userMessages(f.worker), 2);
+        yield* f.peer(COORDINATOR, f.worker, "The annual plan");
+        yield* f.peer(COORDINATOR, f.worker, "Another answer").pipe(Effect.flip);
+        const messages = yield* f.userMessages(f.worker);
+        assert.lengthOf(messages, 3);
+        assert.include(messages[2]!.text, "The annual plan");
         assert.isEmpty(yield* f.activities(f.worker, "agent-reply.cycle"));
+        yield* f.endTurn(f.worker, T("revision"), "Noted");
+        yield* f.withReactor(() => Effect.void);
+        yield* f.beginTurn(f.worker, T("answer"));
+        yield* f.peer(f.worker, COORDINATOR, "Bounce").pipe(Effect.flip);
+        assert.lengthOf(yield* f.activities(f.worker, "agent-reply.cycle"), 1);
       }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
   );
+
+  it.effect("holds unattributed machine IDs until an adopted human request", () =>
+    Effect.gen(function* () {
+      const f = yield* helpers;
+      for (const prefix of ["agent-message:", "cp-agent-message:", "cp-remote-send:"]) {
+        yield* f.startTurn(COORDINATOR, M(prefix + "orphan"));
+        yield* f.beginTurn(COORDINATOR, T(prefix + "turn"));
+        yield* f.send(COORDINATOR, f.worker, "Repeat").pipe(Effect.flip);
+        yield* f.endTurn(COORDINATOR, T(prefix + "turn"), "Held");
+      }
+      assert.lengthOf(yield* f.activities(COORDINATOR, "agent-reply.cycle"), 3);
+      assert.isEmpty(yield* f.userMessages(f.worker));
+      yield* f.human(COORDINATOR);
+      yield* f.send(COORDINATOR, f.worker, "Independent");
+      assert.lengthOf(yield* f.userMessages(f.worker), 1);
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  );
+
+  it.effect(
+    "binds placed worker questions to initial and revised assignments without replyTo",
+    () => {
+      const home = A("home-coordinator");
+      const reach = makeScriptedReach([
+        {
+          id: "home",
+          label: "Home",
+          online: true,
+          answer: (_op, input) =>
+            (input as { action: string }).action === "list"
+              ? {
+                  peers: [
+                    {
+                      threadId: home,
+                      title: "Manager",
+                      role: "coordinator",
+                      phase: "idle",
+                      machine: null,
+                    },
+                  ],
+                }
+              : {
+                  threadId: home,
+                  title: "Manager",
+                  duplicate: false,
+                  queued: true,
+                  coordinatorNotified: false,
+                  machine: null,
+                },
+        },
+      ]);
+      return Effect.gen(function* () {
+        const f = yield* helpers;
+        for (const revised of [false, true]) {
+          const assignment = M(
+            revised ? "cp-remote-send:worker:revision" : "cp-agent-message:home:first",
+          );
+          const turn = T("placed-" + revised);
+          const path = revised ? [home, f.worker, home] : [home];
+          yield* f.startTurn(f.worker, assignment, {
+            kind: "agent",
+            threadId: home,
+            ...(revised
+              ? { revisionOf: T("prior-edit"), replyPath: path }
+              : { placementHome: { machineId: "home", projectId: PROJECT } }),
+          });
+          yield* f.beginTurn(f.worker, turn);
+          yield* f.peer(f.worker, home, "Which part?");
+          assert.deepStrictEqual(reach.calls.at(-1)?.input, {
+            action: "message",
+            thread: home,
+            message: "Which part?",
+            notify: false,
+            threadId: f.worker,
+            projectId: PROJECT,
+            replyPath: [...path, f.worker],
+            clarificationOf: assignment,
+          });
+          yield* f.endTurn(f.worker, turn, "Thanks");
+        }
+      }).pipe(
+        Effect.provide(reach.layer),
+        Effect.provide(RemoteAgentsLocalOnly),
+        Effect.provide(EngineLayer),
+      );
+    },
+  );
+
+  for (const mode of ["initial", "revision", "ended"] as const) {
+    it.effect(
+      `answers only the exact linked clarification without queue fallback (${mode})`,
+      () => {
+        const peer = makeFakePeer();
+        const linked = A("linked");
+        const assignment = M(
+          mode === "initial"
+            ? "cp-agent-message:coordinator:first"
+            : "cp-remote-send:linked:revision",
+        );
+        const path = mode === "initial" ? [COORDINATOR] : [COORDINATOR, linked, COORDINATOR];
+        peer.threads.set(
+          linked,
+          makePeerThread(linked, {
+            latestTurn: {
+              turnId: T("linked-active"),
+              state: mode === "ended" ? "completed" : "running",
+              requestedAt: NOW,
+              startedAt: NOW,
+              completedAt: mode === "ended" ? NOW : null,
+              assistantMessageId: null,
+            },
+          }),
+        );
+        return Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          yield* store.put(
+            makeRecord({
+              threadId: linked,
+              homeProjectId: PROJECT,
+              creatorThreadId: COORDINATOR,
+              inFlight: {
+                messageId: assignment,
+                replyTo: COORDINATOR,
+                sentAt: NOW,
+                baselineTurnId: null,
+                suppressed: false,
+                ...(mode === "initial" ? {} : { replyPath: path }),
+              },
+            }),
+          );
+          const f = yield* helpers;
+          const receive = yield* makePlacedAgentPeerHost.pipe(
+            Effect.provide(ProjectionThreadMessageRepositoryLive),
+          );
+          yield* receive({
+            op: "agent.peers",
+            requestId: "question1",
+            caller: {
+              environmentId: "mini",
+              label: "Mini",
+              threadId: linked,
+              threadTitle: "Pricing",
+            },
+            input: {
+              threadId: linked,
+              projectId: "peer-project",
+              action: "message",
+              thread: COORDINATOR,
+              notify: false,
+              message: "Which part?",
+              replyPath: [...path, linked],
+              clarificationOf: assignment,
+            },
+          });
+          yield* f.withReactor(() => Effect.void);
+          yield* f.beginTurn(COORDINATOR, T("question"));
+          yield* f.send(COORDINATOR, linked, "Start another assignment").pipe(Effect.flip);
+          const answer = f.peer(COORDINATOR, linked, "The annual plan");
+          if (mode === "ended") yield* answer.pipe(Effect.flip);
+          else yield* answer;
+          yield* f.peer(COORDINATOR, linked, "Another answer").pipe(Effect.flip);
+          const stored = yield* store.get(linked);
+          assert.strictEqual(stored._tag, "Some");
+          if (stored._tag === "None") return;
+          assert.isEmpty(stored.value.queuedSends);
+          assert.strictEqual(stored.value.inFlight?.messageId, assignment);
+          assert.lengthOf(peer.commands, mode === "ended" ? 0 : 1);
+          if (mode !== "ended") {
+            assert.strictEqual(
+              stored.value.inFlight?.answeredPeerMessageId,
+              agentPeerMessageId(COORDINATOR, linked, "question1"),
+            );
+            const command = peer.commands[0];
+            assert.isTrue(command?.type === "thread.turn.start");
+            if (command?.type === "thread.turn.start") {
+              assert.include(command.message.text, "The annual plan");
+              assert.deepStrictEqual(command.message.source?.replyPath, [
+                ...path,
+                linked,
+                COORDINATOR,
+              ]);
+            }
+          }
+        }).pipe(
+          Effect.provide(
+            RemoteAgentsLive.pipe(
+              Layer.provide(peer.layer),
+              Layer.provideMerge(MemoryRemoteAgentStore),
+            ),
+          ),
+          Effect.provide(EngineLayer),
+        );
+      },
+    );
+  }
 
   it.effect("requires fresh linked edit evidence and valid ancestry even after a restart", () =>
     Effect.gen(function* () {
@@ -2844,7 +3054,7 @@ describe("Causal agent replies", () => {
       }
       assert.deepStrictEqual(paths, [[COORDINATOR, linked, COORDINATOR]]);
       assert.lengthOf(yield* f.activities(COORDINATOR, "agent-reply.cycle"), 4);
-    }).pipe(Effect.provide(EngineLayer)),
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
   );
 
   it.effect("retains the last adopted result without an active turn until a fresh human turn", () =>

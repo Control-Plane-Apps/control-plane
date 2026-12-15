@@ -33,6 +33,7 @@ const Input = Schema.Union([
     ...Caller,
     action: Schema.Literal("message"),
     replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
+    clarificationOf: Schema.optionalKey(MessageId),
     thread: Schema.String,
     message: Schema.String,
     notify: Schema.Boolean,
@@ -230,6 +231,13 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
             source: {
               kind: "agent",
               ...route,
+              ...(input.clarificationOf &&
+              caller.inFlight?.messageId === input.clarificationOf &&
+              caller.inFlight.replyTo === threadId &&
+              !caller.inFlight.suppressed &&
+              !caller.inFlight.noResult
+                ? { clarificationOf: input.clarificationOf }
+                : {}),
               threadId: ThreadId.make(caller.threadId),
               threadTitle: caller.title,
             },

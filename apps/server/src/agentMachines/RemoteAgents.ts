@@ -187,6 +187,8 @@ export interface RemoteAgentsShape {
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
       readonly replyPath?: ReadonlyArray<ThreadId> | undefined;
       readonly revisionOf?: TurnId | undefined;
+      /** A causal exception for one question must never fall back to queued work. */
+      readonly requiredAnswer?: { readonly assignment: string; readonly question: string };
       readonly receiptId?: string;
     },
   ) => Effect.Effect<
@@ -841,6 +843,14 @@ const make = Effect.gen(function* () {
           }
         }
       }
+      if (
+        input.requiredAnswer &&
+        (request?.messageId !== input.requiredAnswer.assignment ||
+          answering !== input.requiredAnswer.question)
+      )
+        return yield* new RemoteAgentError({
+          detail: "The worker question is no longer outstanding. Nothing was queued.",
+        });
       if (input.peer) {
         if (view.settledAt != null)
           return yield* new RemoteAgentError({ detail: "The peer is no longer active." });
