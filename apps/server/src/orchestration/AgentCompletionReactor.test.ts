@@ -1147,7 +1147,15 @@ describe("AgentCompletionReactor", () => {
       for (const message of yield* f.userMessages(COORDINATOR)) {
         assert.include(message.text, "Handoff blocked. Recover manager");
       }
+      const sql = yield* SqlClient.SqlClient;
       for (const { name } of cases) {
+        const worker = A(`helper-${name}`);
+        const rows = yield* sql<{ path: string }>`
+          SELECT json_extract(source_json, '$.replyPath') AS path
+          FROM projection_thread_messages
+          WHERE message_id = ${pushIdOf(worker, M(`request-${name}`))}
+        `;
+        assert.strictEqual(rows[0]?.path, JSON.stringify([worker]));
         assert.deepStrictEqual(yield* f.userMessages(A(`standing-${name}`)), []);
       }
     }),

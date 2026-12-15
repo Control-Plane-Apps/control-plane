@@ -1017,7 +1017,11 @@ describe("RemoteAgentBridge routing", () => {
           yield* bridge.pollOnce;
         }),
       );
-      expect(h.pushes()[0]).toMatchObject({ threadId: "coordinator" });
+      expect(h.pushes()[0]).toMatchObject({
+        threadId: "coordinator",
+        message: { source: { threadId: "remote-1", replyPath: ["remote-1"] } },
+      });
+      expect(h.pushes()[0]?.message.source).not.toHaveProperty("replyTo");
     }),
   );
 
