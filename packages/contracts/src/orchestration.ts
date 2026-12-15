@@ -641,6 +641,8 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
   handoffWorkerId: Schema.optionalKey(ThreadId),
   /** Senders in this causal reply chain, ending with threadId. Absent on independent work. */
   replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
+  /** Linked bridge verified an edit against this exact result turn's checkpoint. */
+  verifiedEditTurnId: Schema.optionalKey(TurnId),
   /** The thread this request's result goes to. Absent: nothing is sent back. */
   replyTo: Schema.optional(ThreadId),
   placementHome: Schema.optionalKey(

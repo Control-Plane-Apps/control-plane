@@ -151,7 +151,22 @@ export interface ProjectionTurnRepositoryShape {
     input: GetProjectionTurnByTurnIdInput,
   ) => Effect.Effect<Option.Option<ProjectionTurnById>, ProjectionRepositoryError>;
 
-  /** The last prompted turn preceding this completed, unprompted continuation. */
+  /** Exact completed request (or its specified continuation), with this turn's edit evidence only. */
+  readonly getRequestEdits: (input: {
+    readonly threadId: ThreadId;
+    readonly messageId: MessageId;
+    readonly continuation: TurnId | null;
+  }) => Effect.Effect<
+    Option.Option<{
+      readonly turnId: TurnId;
+      readonly files: ReadonlyArray<OrchestrationCheckpointFile>;
+      readonly payloads: ReadonlyArray<unknown>;
+      readonly root: string | null;
+    }>,
+    ProjectionRepositoryError
+  >;
+
+  /** The last prompted turn preceding this unprompted continuation. */
   readonly getContinuationRequest: (
     input: GetProjectionTurnByTurnIdInput,
   ) => Effect.Effect<Option.Option<{ readonly messageId: MessageId }>, ProjectionRepositoryError>;

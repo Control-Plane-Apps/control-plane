@@ -1,4 +1,4 @@
-import { MessageId, OrchestrationCheckpointFile } from "@t3tools/contracts";
+import { MessageId, OrchestrationCheckpointFile, ThreadId, TurnId } from "@t3tools/contracts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as SqlSchema from "effect/unstable/sql/SqlSchema";
 import * as Effect from "effect/Effect";
@@ -236,6 +236,33 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
       `,
   });
 
+  const requestEdits = SqlSchema.findOneOption({
+    Request: Schema.Struct({
+      threadId: ThreadId,
+      messageId: MessageId,
+      continuation: Schema.NullOr(TurnId),
+    }),
+    Result: Schema.Struct({
+      turnId: TurnId,
+      files: Schema.fromJsonString(Schema.Array(OrchestrationCheckpointFile)),
+      payloads: Schema.fromJsonString(Schema.Array(Schema.Unknown)),
+      root: Schema.NullOr(Schema.String),
+    }),
+    execute: ({ threadId, messageId, continuation }) => sql`
+      SELECT t.turn_id AS "turnId", t.checkpoint_files_json AS files,
+        coalesce(w.worktree_path, p.workspace_root) AS root,
+        (SELECT json_group_array(json(a.payload_json)) FROM projection_thread_activities a
+         WHERE a.thread_id = t.thread_id AND a.turn_id = t.turn_id AND a.kind = 'tool.completed'
+           AND json_extract(a.payload_json, '$.itemType') = 'file_change') AS payloads
+      FROM projection_turns t
+      JOIN projection_threads w ON w.thread_id = t.thread_id
+      JOIN projection_projects p ON p.project_id = w.project_id
+      WHERE t.thread_id = ${threadId} AND t.state = 'completed' AND t.checkpoint_status = 'ready'
+        AND ${continuation === null ? sql`t.pending_message_id = ${messageId}` : sql`t.turn_id = ${continuation} AND t.pending_message_id IS NULL`}
+      ORDER BY t.row_id DESC LIMIT 1
+    `,
+  });
+
   // Match findOwedContinuations by row order. A newer prompt may have
   // started between the result append and the manager reading it.
   const continuationRequest = SqlSchema.findOneOption({
@@ -245,7 +272,7 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
       SELECT r.pending_message_id AS "messageId" FROM projection_turns c
       JOIN projection_turns r ON r.thread_id = c.thread_id AND r.row_id < c.row_id
       WHERE c.thread_id = ${threadId} AND c.turn_id = ${turnId}
-        AND c.pending_message_id IS NULL AND c.state = 'completed'
+        AND c.pending_message_id IS NULL AND c.state IN ('running', 'completed')
         AND r.turn_id IS NOT NULL AND r.pending_message_id IS NOT NULL
       ORDER BY r.row_id DESC LIMIT 1
     `,
@@ -366,6 +393,15 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
     deletePendingTurnStartByThreadId,
     listByThreadId,
     getByTurnId,
+    getRequestEdits: (input) =>
+      requestEdits(input).pipe(
+        Effect.mapError(
+          toPersistenceSqlOrDecodeError(
+            "ProjectionTurnRepository.getRequestEdits:query",
+            "ProjectionTurnRepository.getRequestEdits:decodeRow",
+          ),
+        ),
+      ),
     getContinuationRequest: (input) =>
       continuationRequest(input).pipe(
         Effect.mapError(

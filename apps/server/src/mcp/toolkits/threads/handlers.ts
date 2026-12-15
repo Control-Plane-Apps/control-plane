@@ -5,6 +5,7 @@ import {
   agentManagerRole,
   canManageAgent,
   isAssistantChannel,
+  isAgentPushMessageId,
   isStandingAgent,
   type ProjectId,
   type OrchestrationAgentMessageSource,
@@ -20,6 +21,8 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import { hasCheckpointedEdit } from "../../../orchestration/ActivityPayloadProjection.ts";
 import { readLocalPeer } from "../../../reach/placedAgentPeers.ts";
 import { AgentReadResult } from "../agents/tools.ts";
 import { capAgentReadTurns } from "../agents/agentScope.ts";
@@ -113,46 +116,107 @@ const make = Effect.gen(function* () {
   const mintId = (tag: string, threadId: ThreadId) =>
     randomUuid.pipe(Effect.map((uuid) => `${tag}:${threadId}:${uuid}`));
 
-  // Follow the adopted message, never the newest queued message or a transcript
-  // match. A user turn and an independent task have no inherited reply path.
+  // Claim each edit once, even across concurrent tool calls and restarts.
+  // Dispatch returns the original sequence on replay. Only the call whose
+  // activity landed may send. A crash before send requires a fresh request.
+  const claimEdit = Effect.fn("ThreadsToolkit.claimEdit")(function* (
+    sender: ThreadId,
+    target: ThreadId,
+    turnId: TurnId,
+    editTurn: TurnId,
+  ) {
+    const id = EventId.make(yield* randomUuid);
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    const receipt = yield* toSendFailure(
+      engine.dispatch({
+        type: "thread.activity.append",
+        threadId: sender,
+        commandId: CommandId.make(`cp-revision:${target}:${editTurn}`),
+        activity: {
+          id,
+          kind: "agent-reply.revision",
+          tone: "info",
+          summary: "Revision requested after a verified edit",
+          payload: { target, editTurn },
+          turnId,
+          createdAt,
+        },
+        createdAt,
+      }),
+    );
+    const event = Option.getOrUndefined(
+      yield* toSendFailure(engine.readEvents(receipt.sequence - 1, 1).pipe(Stream.runHead)),
+    );
+    return event?.type === "thread.activity-appended" && event.payload.activity.id === id;
+  });
+
+  // Follow the adopted message, never a newer queued message or transcript
+  // text. An unprompted continuation inherits the last prompted turn.
   const replyRoute = Effect.fn("ThreadsToolkit.replyRoute")(function* (
     sender: OrchestrationThreadShell,
     target: ThreadId,
     title: string,
     managedRequest?: "local" | "linked",
   ) {
-    const turnId = sender.session?.activeTurnId;
-    if (!turnId) return {};
-    const turn = Option.getOrUndefined(
-      yield* toSendFailure(turns.getByTurnId({ threadId: sender.id, turnId })),
-    );
-    const messageId = turn?.pendingMessageId;
-    if (!messageId) return {};
-    const trigger = Option.getOrUndefined(
-      yield* toSendFailure(messageRows.getByMessageId({ messageId })),
-    );
+    // Clearing a session during recovery is not a human instruction. Prefer
+    // the last adoption over any newer, merely queued prompt.
+    const turnId = sender.session?.activeTurnId ?? sender.latestTurn?.turnId ?? null;
+    let messageId: MessageId | undefined;
+    if (turnId) {
+      const turn = Option.getOrUndefined(
+        yield* toSendFailure(turns.getByTurnId({ threadId: sender.id, turnId })),
+      );
+      messageId = turn?.pendingMessageId ?? Option.getOrUndefined(
+        yield* toSendFailure(turns.getContinuationRequest({ threadId: sender.id, turnId })),
+      )?.messageId;
+    } else {
+      messageId = Option.getOrUndefined(
+        yield* toSendFailure(turns.getPendingTurnStartByThreadId({ threadId: sender.id })),
+      )?.messageId;
+      if (!messageId) return {};
+    }
+    const trigger = messageId === undefined ? undefined :
+      Option.getOrUndefined(yield* toSendFailure(messageRows.getByMessageId({ messageId })));
     const source = trigger?.source;
-    if (
-      trigger?.threadId !== sender.id ||
-      source?.kind !== "agent" ||
-      !source.threadId ||
-      source.scheduleId
-    )
+    const push = messageId !== undefined && isAgentPushMessageId(messageId);
+    if (trigger?.threadId === sender.id && !push && (source?.kind !== "agent" || source.scheduleId))
       return {};
-    // Only the actual request owner can revise a completed assignment.
-    // A new assignment and deliberate repetition have the same evidence
-    // without a progress signal. Never guess from similar message text.
-    if (managedRequest && source.threadId === target && !source.replyTo) {
+
+    const agent = source?.kind === "agent" ? source : undefined;
+    const from = agent?.threadId;
+    const path = agent?.replyPath ?? (from ? [from] : []);
+    const replyPath = [...path, sender.id];
+    const valid = trigger?.threadId === sender.id && from && path.at(-1) === from;
+    const repeated = path.some((id, index) => id === sender.id && replyPath[index + 1] === target);
+    // Legacy results can lack the outbound edge. Never turn a missing path
+    // into permission to send the assignment back to its source.
+    const returning = push && from === target;
+    if (valid && !repeated && !returning) {
+      if (!agent?.replyPath && agent?.replyTo === target && from === target) {
+        return { replyPath: [sender.id] };
+      }
+      return { replyPath };
+    }
+    if (
+      valid &&
+      returning &&
+      turnId &&
+      managedRequest &&
+      !agent?.replyTo &&
+      path.at(-2) === sender.id &&
+      messageId
+    ) {
       const prefix = agentPushId(target, "");
       const requestId = messageId.startsWith(prefix) ? messageId.slice(prefix.length) : "";
+      let editTurn: TurnId | undefined;
       if (requestId && managedRequest === "local") {
-        const original = requestId.startsWith(AGENT_CONTINUATION_PREFIX)
+        const continuation = requestId.startsWith(AGENT_CONTINUATION_PREFIX)
+          ? TurnId.make(requestId.slice(AGENT_CONTINUATION_PREFIX.length))
+          : null;
+        const original = continuation
           ? Option.getOrUndefined(
               yield* toSendFailure(
-                turns.getContinuationRequest({
-                  threadId: target,
-                  turnId: TurnId.make(requestId.slice(AGENT_CONTINUATION_PREFIX.length)),
-                }),
+                turns.getContinuationRequest({ threadId: target, turnId: continuation }),
               ),
             )
           : { messageId: MessageId.make(requestId) };
@@ -164,38 +228,37 @@ const make = Effect.gen(function* () {
           request.source?.kind === "agent" &&
           request.source.threadId === sender.id &&
           request.source.replyTo === sender.id
-        )
-          return {};
-      }
-      // Linked requests live on the peer. The bridge records the confirmed
-      // owner directly before the worker, except on a recipient change.
-      if (
+        ) {
+          const edit = Option.getOrUndefined(
+            yield* toSendFailure(
+              turns.getRequestEdits({
+                threadId: target,
+                messageId: request.messageId,
+                continuation,
+              }),
+            ),
+          );
+          if (edit && hasCheckpointedEdit(edit.files, edit.payloads, edit.root)) editTurn = edit.turnId;
+        }
+      } else if (
         requestId &&
         managedRequest === "linked" &&
         !isRemotePeerRequestId(requestId) &&
-        !requestId.endsWith(":lost") &&
-        source.replyPath?.at(-2) === sender.id &&
-        source.replyPath.at(-1) === target
-      )
-        return {};
-    }
-    // A clarification about a fresh assignment starts a conversation.
-    // Subsequent explicit replies inherit the path, even between managers
-    // and workers, so changing tool call ids cannot keep a circle alive.
-    if (!source.replyPath && source.replyTo === target && source.threadId === target) {
-      return { replyPath: [sender.id] };
-    }
-    const path =
-      source.replyPath?.at(-1) === source.threadId ? source.replyPath : [source.threadId];
-    const replyPath = [...path, sender.id];
-    if (!path.some((from, index) => from === sender.id && replyPath[index + 1] === target)) {
-      return { replyPath };
+        !requestId.endsWith(":lost")
+      ) {
+        editTurn = agent?.verifiedEditTurnId;
+      }
+      if (editTurn && (yield* claimEdit(sender.id, target, turnId, editTurn))) return { replyPath };
     }
     // One durable, non-waking explanation per offending edge and triggering
     // turn. Retrying with a new tool-call id cannot extend that same cycle.
-    const id = `cp-reply-cycle:${messageId}:${target}`;
+    const id = `cp-reply-cycle:${messageId ?? turnId}:${target}`;
     const createdAt = DateTime.formatIso(yield* DateTime.now);
-    const detail = `A reply to "${title.trim() || target}" would repeat a send in this conversation. The message wasn't sent. To continue, start a new request in this thread.`;
+    const detail = returning
+      ? `Control Plane couldn't verify a new edit for another assignment to "${title.trim() || target}". Nothing was sent. To continue, start a new request in this thread.`
+      : !valid
+        ? "Control Plane couldn't verify which request started this turn. Nothing was sent. To continue, start a new request in this thread."
+        : `A reply to "${title.trim() || target}" would repeat a send in this conversation. The message wasn't sent. To continue, start a new request in this thread.`;
     yield* toSendFailure(
       engine.dispatch({
         type: "thread.activity.append",

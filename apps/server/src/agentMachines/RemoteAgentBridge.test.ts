@@ -1,5 +1,7 @@
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import {
+  CheckpointRef,
+  EventId,
   ProjectId,
   MessageId,
   TurnId,
@@ -314,6 +316,39 @@ describe("RemoteAgentBridge delivery", () => {
       expect(push?.message.source).not.toHaveProperty("replyTo");
     }),
   );
+
+  for (const mode of ["verified", "other-turn", "no-map", "failed-tool", "empty-diff"] as const) {
+    it.effect("anchors linked revision evidence to the exact request: " + mode, () =>
+      Effect.gen(function* () {
+        const h = harness();
+        const current = TurnId.make("turn-1");
+        if (mode !== "no-map") h.detail.agentTurns = [
+          {requestId: MessageId.make(request().messageId), turnId: current, state:"completed"},
+        ];
+        yield* h.run(Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          yield* seed(h, {}, { latestTurn: completedTurn() }, finishedMessages);
+          const turnId = mode === "other-turn" ? TurnId.make("other") : current;
+          h.peer.details.set("remote-1", {
+            ...h.peer.details.get("remote-1"),
+            checkpoints: [{
+              turnId, checkpointRef: CheckpointRef.make("refs/test/linked"), checkpointTurnCount: 1,
+              status: "ready", completedAt: TEST_NOW, assistantMessageId: null,
+              files: mode === "empty-diff" ? [] : [{path:"src/a.ts", kind:"modified", additions:1, deletions:0}],
+            }],
+            activities: [{
+              id:EventId.make("edit"), kind:"tool.completed", tone:"tool", summary:"Edit", turnId, createdAt:TEST_NOW,
+              payload:{ itemType:"file_change", status: mode === "failed-tool" ? "failed" : "completed", data:{files:[{path:"src/a.ts"}]} },
+            }],
+          });
+          yield* bridge.pollOnce;
+        }));
+        const source = h.pushes()[0]?.message.source;
+        expect(source).toMatchObject({replyPath:[COORDINATOR,"remote-1"]});
+        expect(source?.kind === "agent" && source.verifiedEditTurnId).toBe(mode === "verified" ? current : undefined);
+      }),
+    );
+  }
 
   it.effect("keeps a completed request until its detail can be read", () =>
     Effect.gen(function* () {

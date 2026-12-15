@@ -450,9 +450,12 @@ export const make = Effect.gen(function* () {
           source: {
             kind: "agent",
             threadId: agentThreadId,
-            ...(owed.replyPath || target !== owed.replyTo
-              ? { replyPath: [...(owed.replyPath ?? []), agentThreadId] }
-              : {}),
+            // Even a first assignment has a return edge. Preserve it across
+            // restarts and never invent an owner on a rerouted result.
+            replyPath: [
+              ...(owed.replyPath ?? (target === owed.replyTo ? [target] : [])),
+              agentThreadId,
+            ],
             ...(agent.title.trim().length > 0 ? { threadTitle: agent.title } : {}),
           },
         },

@@ -1,5 +1,6 @@
 import {
   REACH_RESULT_ACTIVITY_KIND,
+  CheckpointRef,
   CommandId,
   EnvironmentId,
   EventId,
@@ -25,7 +26,8 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { TestClock } from "effect/testing";
 
-import { RemoteAgentsLocalOnly } from "../agentMachines/testFixtures.ts";
+import { RemoteAgents } from "../agentMachines/RemoteAgents.ts";
+import { localOnlyRemoteAgents, makeRecord, RemoteAgentsLocalOnly } from "../agentMachines/testFixtures.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { ThreadsToolkitHandlersLive } from "../mcp/toolkits/threads/handlers.ts";
 import { ThreadsToolkit } from "../mcp/toolkits/threads/tools.ts";
@@ -2638,7 +2640,32 @@ describe("Causal agent replies", () => {
           issuedAt: 1,
         }),
       );
-    return { ...f, worker, other, send, peer };
+    const edit = (turnId: TurnId, path = "price.ts") =>
+      Effect.gen(function* () {
+        yield* f.appendActivity(
+          worker,
+          "tool.completed",
+          {
+            itemType: "file_change",
+            status: "completed",
+            data: { item: { changes: [{ path }] } },
+          },
+          turnId,
+        );
+        yield* f.dispatch({
+          type: "thread.turn.diff.complete",
+          commandId: CommandId.make(f.nextId("checkpoint")),
+          threadId: worker,
+          turnId,
+          checkpointRef: CheckpointRef.make("refs/test/" + turnId),
+          checkpointTurnCount: 1,
+          status: "ready",
+          files: [{ path: "price.ts", kind: "modified", additions: 1, deletions: 0 }],
+          completedAt: yield* f.now,
+          createdAt: yield* f.now,
+        });
+      });
+    return { ...f, worker, other, send, peer, edit };
   });
 
   it.effect("stops a worker peer bounce through a managed cp_thread_send before the result", () =>
@@ -2657,6 +2684,66 @@ describe("Causal agent replies", () => {
       assert.lengthOf(yield* f.userMessages(COORDINATOR), 1);
       yield* f.send(f.worker, f.other, "Independent");
       assert.lengthOf(yield* f.userMessages(f.other), 1);
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  );
+
+  it.effect("requires fresh linked edit evidence and valid ancestry even after a restart", () =>
+    Effect.gen(function* () {
+      const linked = A("linked");
+      const paths: Array<ReadonlyArray<ThreadId>> = [];
+      const f = yield* helpers.pipe(Effect.provide(Layer.mock(RemoteAgents)({
+        ...localOnlyRemoteAgents,
+        find: () => Effect.succeed([makeRecord({homeProjectId: PROJECT, threadId: linked, creatorThreadId: COORDINATOR})]),
+        send: (_, input) => Effect.sync(() => { paths.push(input.replyPath ?? []); return {queued: false}; }),
+      })));
+      for (const mode of ["legacy", "empty", "progress", "replayed", "wrong-origin"] as const) {
+        yield* f.startTurn(COORDINATOR, pushIdOf(linked, M("request-" + mode)), {
+          kind: "agent", threadId: linked,
+          ...(mode === "legacy" ? {} : { replyPath: [mode === "wrong-origin" ? f.other : COORDINATOR, linked] }),
+          ...(mode === "empty" ? {} : { verifiedEditTurnId: T("linked-edit") }),
+        });
+        yield* f.beginTurn(COORDINATOR, T(mode));
+        yield* f.withReactor(() => Effect.void);
+        const attempt = f.send(COORDINATOR, linked, "Please review");
+        if (mode === "progress") yield* attempt;
+        else assert.strictEqual((yield* attempt.pipe(Effect.flip))._tag, "ThreadSendFailedError");
+        yield* f.endTurn(COORDINATOR, T(mode), "Noted.");
+      }
+      assert.deepStrictEqual(paths, [[COORDINATOR, linked, COORDINATOR]]);
+      assert.lengthOf(yield* f.activities(COORDINATOR, "agent-reply.cycle"), 4);
+    }).pipe(Effect.provide(EngineLayer)),
+  );
+
+  it.effect("retains the last adopted result without an active turn until a fresh human turn", () =>
+    Effect.gen(function* () {
+      const f = yield* helpers;
+      yield* f.send(COORDINATOR, f.worker, "Initial work");
+      yield* f.finishTurn(f.worker, T("answer"), "Ready");
+      yield* f.withReactor(() => Effect.void);
+      yield* f.finishTurn(COORDINATOR, T("report"), "Received");
+      yield* f.withReactor(() => Effect.void);
+      yield* f.send(COORDINATOR, f.worker, "Repeat").pipe(Effect.flip);
+      yield* f.send(COORDINATOR, f.other, "Independent");
+      assert.lengthOf(yield* f.userMessages(f.worker), 1);
+      assert.lengthOf(yield* f.userMessages(f.other), 1);
+      assert.lengthOf(yield* f.activities(COORDINATOR, "agent-reply.cycle"), 1);
+      yield* f.startTurn(COORDINATOR, M("fresh-human"));
+      yield* f.finishTurn(COORDINATOR, T("fresh-human"), "OK");
+      yield* f.send(COORDINATOR, f.worker, "Repeat");
+      assert.lengthOf(yield* f.userMessages(f.worker), 2);
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  );
+
+  it.effect("keeps an unprompted manager continuation attached to a result without progress", () =>
+    Effect.gen(function* () {
+      const f = yield* helpers;
+      yield* f.request(f.worker, M("request"), COORDINATOR);
+      yield* f.finishTurn(f.worker, T("request"), "Done");
+      yield* f.withReactor(() => Effect.void);
+      yield* f.finishTurn(COORDINATOR, T("report"), "");
+      yield* f.beginTurn(COORDINATOR, T("continued"));
+      yield* f.send(COORDINATOR, f.worker, "Review").pipe(Effect.flip);
+      assert.lengthOf(yield* f.userMessages(f.worker), 1);
     }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
   );
 
@@ -2716,6 +2803,7 @@ describe("Causal agent replies", () => {
           yield* f.finishTurn(COORDINATOR, T("initial-report"), "Waiting");
           yield* drain;
           yield* f.finishTurn(worker, T("continuation"), "Recovered result");
+          yield* f.edit(T("continuation"));
           yield* drain;
           const push = pushIdOf(worker, M(agentContinuationId("continuation")));
           assert.strictEqual((yield* f.userMessages(COORDINATOR)).at(-1)?.id, push);
@@ -2760,61 +2848,73 @@ describe("Causal agent replies", () => {
     }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
   );
 
-  it.effect(
-    "allows a post-result revision after an earlier clarification and a fresh worker question",
-    () =>
-      Effect.gen(function* () {
-        const f = yield* helpers;
-        const { worker } = f;
-        yield* f.withReactor((drain) =>
-          Effect.gen(function* () {
-            yield* f.send(worker, COORDINATOR, "Clarify.");
-            yield* f.beginTurn(COORDINATOR, T("answer"));
-            yield* f.send(COORDINATOR, worker, "Revise.");
-            yield* f.endTurn(COORDINATOR, T("answer"), "Assigned.");
-            yield* f.finishTurn(worker, T("first"), "Done.");
-            yield* drain;
-            yield* f.beginTurn(COORDINATOR, T("result"));
-            yield* f.send(COORDINATOR, worker, "Revise.");
-            yield* f.endTurn(COORDINATOR, T("result"), "Assigned.");
-            yield* f.beginTurn(worker, T("second"));
-            yield* f.send(worker, COORDINATOR, "Clarify.");
-            assert.isEmpty(yield* f.activities(COORDINATOR, "agent-reply.cycle"));
-            assert.isEmpty(yield* f.activities(worker, "agent-reply.cycle"));
-            assert.lengthOf(yield* f.userMessages(worker), 2);
-          }),
-        );
-      }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  it.effect("allows one productive revision and keeps the entire earlier clarification path", () =>
+    Effect.gen(function* () {
+      const f = yield* helpers;
+      const { worker } = f;
+      yield* f.send(worker, COORDINATOR, "Clarify.");
+      yield* f.beginTurn(COORDINATOR, T("answer"));
+      yield* f.send(COORDINATOR, worker, "Revise.");
+      yield* f.endTurn(COORDINATOR, T("answer"), "Assigned.");
+      yield* f.finishTurn(worker, T("first"), "Done.");
+      yield* f.edit(T("first"), "/tmp/project-personal/price.ts");
+      yield* f.withReactor(() => Effect.void);
+      yield* f.beginTurn(COORDINATOR, T("result"));
+      yield* f.send(COORDINATOR, worker, "Revise.");
+      yield* f.send(COORDINATOR, worker, "Another revision").pipe(Effect.flip);
+      assert.lengthOf(yield* f.userMessages(worker), 2);
+      const sql = yield* SqlClient.SqlClient;
+      const revision = yield* sql<{ sender: string }>`
+        SELECT value AS sender FROM json_each((
+          SELECT source_json FROM projection_thread_messages
+          WHERE thread_id = ${worker} AND role = 'user' ORDER BY rowid DESC LIMIT 1
+        ), '$.replyPath') ORDER BY key
+      `;
+      assert.deepStrictEqual(revision.map(row => row.sender), [
+        worker,
+        COORDINATOR,
+        worker,
+        COORDINATOR,
+      ]);
+      yield* f.endTurn(COORDINATOR, T("result"), "Assigned.");
+      yield* f.finishTurn(worker, T("second"), "Done.");
+      yield* f.withReactor(() => Effect.void);
+      yield* f.beginTurn(COORDINATOR, T("no-new-edit"));
+      yield* f.send(COORDINATOR, worker, "Revise.").pipe(Effect.flip);
+      assert.lengthOf(yield* f.userMessages(worker), 2);
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
   );
 
   it.effect(
-    "allows repeated managed revisions after each terminal result, including a worker clarification",
+    "contains ten identical automatic pairs across reactor restarts and permits human recovery",
     () =>
       Effect.gen(function* () {
         const f = yield* helpers;
-        const { worker } = f;
-        yield* f.withReactor((drain) =>
-          Effect.gen(function* () {
-            yield* f.send(COORDINATOR, worker, "Review");
-            for (let i = 0; i < 10; i++) {
-              yield* f.finishTurn(worker, T(`revision-${i}`), "Same answer");
-              yield* drain;
-              const turn = T(`review-${i}`);
-              yield* f.beginTurn(COORDINATOR, turn);
-              yield* f.send(COORDINATOR, worker, "Revise");
-              yield* f.endTurn(COORDINATOR, turn, "Checking");
-              yield* drain;
-            }
-            yield* f.beginTurn(worker, T("clarification"));
-            yield* f.send(worker, COORDINATOR, "Which part?");
-            yield* f.beginTurn(COORDINATOR, T("answer"));
-            yield* f.send(COORDINATOR, worker, "The second part");
-            assert.isEmpty(yield* f.activities(COORDINATOR, "agent-reply.cycle"));
-            assert.isEmpty(yield* f.activities(worker, "agent-reply.cycle"));
-            assert.lengthOf(yield* f.userMessages(worker), 12);
-            assert.lengthOf(yield* f.receipts("cp-push:"), 10);
-          }),
-        );
+        const { worker, other } = f;
+        for (let i = 0; i < 10; i++) {
+          // Inject historical assignments accepted by older servers, with new ids each time.
+          yield* f.request(worker, M("legacy-" + i), COORDINATOR);
+          yield* f.finishTurn(worker, T("legacy-" + i), "Same answer");
+          if (i === 1) yield* f.edit(T("legacy-1"), "unrelated.ts");
+          yield* f.withReactor(() => Effect.void);
+          yield* f.beginTurn(COORDINATOR, T("review-" + i));
+          for (const text of ["Revise", "Completely different prose " + i]) {
+            const error = yield* f.send(COORDINATOR, worker, text).pipe(Effect.flip);
+            assert.strictEqual(error._tag, "ThreadSendFailedError");
+          }
+          if (i === 0) yield* f.send(COORDINATOR, other, "Independent");
+          yield* f.endTurn(COORDINATOR, T("review-" + i), "Waiting");
+        }
+        assert.lengthOf(yield* f.userMessages(other), 1);
+        assert.lengthOf(yield* f.userMessages(worker), 10);
+        assert.lengthOf(yield* f.receipts("cp-push:"), 10);
+        const notices = yield* f.activities(COORDINATOR, "agent-reply.cycle");
+        assert.lengthOf(notices, 10);
+        assert.include(notices[0]?.detail ?? "", "new request");
+        yield* f.startTurn(COORDINATOR, M("human"));
+        yield* f.beginTurn(COORDINATOR, T("human"));
+        yield* f.send(COORDINATOR, worker, "Revise");
+        assert.lengthOf(yield* f.userMessages(worker), 11);
       }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
   );
 

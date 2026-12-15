@@ -1,5 +1,6 @@
 import { projectQuestionToolInput } from "@t3tools/shared/toolActivity";
 import type {
+  OrchestrationCheckpointFile,
   OrchestrationEvent,
   OrchestrationThreadActivity,
   OrchestrationThreadDetailSnapshot,
@@ -28,6 +29,33 @@ function pushChangedFile(target: string[], seen: Set<string>, value: unknown): v
   }
   seen.add(normalized);
   target.push(normalized);
+}
+
+/** A workspace diff alone can belong to another thread. Require a successful
+ * file edit on the same turn and an exact path in its non-empty diff. */
+export function hasCheckpointedEdit(
+  files: ReadonlyArray<OrchestrationCheckpointFile>,
+  payloads: ReadonlyArray<unknown>,
+  root: string | null | undefined,
+): boolean {
+  const changed = new Set(files.filter((f) => f.additions || f.deletions).map((f) => f.path));
+  if (!changed.size) return false;
+  return payloads.some((value) => {
+    const payload = asRecord(value);
+    if (payload?.itemType !== "file_change" || payload.status !== "completed") return false;
+    const data = asRecord(payload.data);
+    const status = asRecord(data?.item)?.status;
+    if (status !== undefined && status !== "completed" && status !== "success") return false;
+    // Native file changes have item.changes. A linked snapshot projects
+    // those entries to files. Do not infer ownership from path suffixes.
+    const changes = asRecord(data?.item)?.changes ?? data?.files;
+    const prefix = root ? root.replace(/\/+$/, "") + "/" : undefined;
+    return Array.isArray(changes) && changes.some(entry => {
+      const path = asRecord(entry)?.path;
+      return typeof path === "string" && (changed.has(path) ||
+        (prefix !== undefined && path.startsWith(prefix) && changed.has(path.slice(prefix.length))));
+    });
+  });
 }
 
 function collectChangedFiles(
