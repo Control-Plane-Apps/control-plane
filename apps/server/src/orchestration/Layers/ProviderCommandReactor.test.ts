@@ -1,3 +1,4 @@
+import { ledgerMemoryDirs } from "../../provider/projectMemory.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
 import { agentPushId, agentDeliveryStartId, agentDeliveryRetryId } from "../agentProtocol.ts";
 import { agentStatusReminder } from "../statusFreshness.ts";
@@ -3966,8 +3967,54 @@ describe("ProviderCommandReactor", () => {
       expect(stored?.find((m) => m.id === id)).toMatchObject({ text, source });
   }
 
+  const sharedRules = [
+    "# Shared project instructions",
+    "Keep the release branch isolated. Run focused checks with synthetic fixtures and record the exact commit in the handoff.",
+    "Use the built-in browser for interface checks. Preserve unrelated changes and never restart an active service during validation.",
+    "Report outstanding approvals before shipping. A successful build alone does not authorize publication.",
+  ].join("\n");
+  const globalRules = [
+    "# Workspace instructions",
+    "Use the account's local time zone for schedules. Check resource headroom before starting a batch and release reservations when finished.",
+    "Keep test data separate from production. Do not send messages externally without an explicit request from the user.",
+    "Before continuing a delegated task, check whether the owner issued a Stop or a newer assignment.",
+  ].join("\n");
+  const memories = {
+    project: [
+      "# Project memory",
+      "The coordinator owns the release checklist and routes unanswered questions to the user. The deployment manager handles packaging only.",
+      "Pending work stays linked to its existing thread. Keep the original task ID when a reviewer asks for another pass.",
+      "The desktop release uses the stable channel. Integration tests use the local fixture project and a temporary database.",
+    ].join("\n"),
+    globalLedger:
+      "Use concise progress reports. Include the failing test name and its log location when a change is blocked. Prefer evidence from the affected worktree and avoid repeating checks that already passed on the same inputs.",
+    projectLedger:
+      "Project decisions belong to the coordinator. Confirm linked workers are available before dispatch and treat a stale result as informational until its request is verified. Never revive a completed row on a delayed reply.",
+  };
+  const measuredRuntime = {
+    global: {
+      path: "/fixture/GLOBAL_AGENTS.md",
+      text: globalRules,
+      scopes: { coordinators: true, projectAgents: true, tasks: true },
+    },
+    extraMemoryDirs: () => ledgerMemoryDirs("/fixture/ledger", "build"),
+    readFile: (path: string) =>
+      Effect.succeed(
+        path.endsWith("/AGENTS.md")
+          ? sharedRules
+          : path.endsWith("/MEMORY.md")
+            ? memories.project
+            : path.endsWith("/global/INDEX.md")
+              ? memories.globalLedger
+              : path.endsWith("/build/INDEX.md")
+                ? memories.projectLedger
+                : "",
+      ),
+  };
+
   it.each([
     "rotate",
+    "measure-input",
     "queued-ordinary",
     "queued-rotated",
     "spawn-stop",
@@ -3996,6 +4043,10 @@ describe("ProviderCommandReactor", () => {
     const threadId = ThreadId.make("thread-1");
     const instanceId = ProviderInstanceId.make("codex");
     const now = "2026-01-01T00:00:00.000Z";
+    const measure = scenario === "measure-input";
+    const userInput = measure
+      ? "Check the current build handoff and summarize the remaining review steps. Keep all deployments paused until I approve."
+      : "current input";
     const queued = scenario === "queued-ordinary" || scenario === "queued-rotated";
     const result = scenario === "result" || scenario === "event-registry-failed";
     const busy = scenario === "busy" || result;
@@ -4111,8 +4162,12 @@ describe("ProviderCommandReactor", () => {
           yield* prepareAssistantRuntime({
             threadId,
             projection: projection!,
-            readFile: (path) =>
-              Effect.succeed(path.endsWith("/MEMORY.md") ? "synthetic memory rule" : ""),
+            ...(measure
+              ? measuredRuntime
+              : {
+                  readFile: (path: string) =>
+                    Effect.succeed(path.endsWith("/MEMORY.md") ? "synthetic memory rule" : ""),
+                }),
           });
           const resumeCursor = {
             threadId: resumed && scenario !== "rollback-invalid-resume" ? "old" : "new",
@@ -4264,7 +4319,7 @@ describe("ProviderCommandReactor", () => {
       }
       await dispatchUserTurn(harness, {
         id: "rotation",
-        text: "current input",
+        text: userInput,
         ...(ingest
           ? { messageId: pendingId }
           : result
@@ -4372,14 +4427,15 @@ describe("ProviderCommandReactor", () => {
       }
       if (scenario === "rotate" || scenario === "recovery" || scenario === "result")
         expect(request.input).toContain('"workerId":"worker"');
-      expect(request.input.split("current input")).toHaveLength(2);
+      expect(request.input.split(userInput)).toHaveLength(2);
       if (result) expect(request.input).toContain("Take no Status action");
-      else expect(request.input.endsWith("current input")).toBe(true);
+      else expect(request.input.endsWith(userInput)).toBe(true);
       expect((await readThread(harness))?.messages.map((m) => m.text)).toContain(
         "old summary sentinel",
       );
       if (scenario === "spawn-revoke") expect(preparedTask).toBe(true);
       if (
+        measure ||
         scenario === "rotate" ||
         scenario === "global" ||
         scenario === "standing" ||
@@ -4411,7 +4467,37 @@ describe("ProviderCommandReactor", () => {
         const context = Object.values(params.additionalContext ?? {})
           .map((entry) => entry.value)
           .join("\n");
-        expect(context.split("synthetic memory rule")).toHaveLength(2);
+        if (measure) {
+          const runtime = readAssistantRuntime(threadId)!;
+          expect(runtime.instructionsFile?.text).toBe(sharedRules);
+          expect(runtime.instructionsFile?.nativeHarnesses).toContain("Codex");
+          expect(context).not.toContain(sharedRules);
+          expect(context).not.toContain("synthetic memory rule");
+          const additional = Object.values(params.additionalContext ?? {}).map(
+            (entry) => entry.value,
+          );
+          const developer = params.collaborationMode?.settings.developer_instructions ?? "";
+          const firstInput = [...additional, developer, request.input].join("\n");
+          for (const expected of [
+            globalRules,
+            ...Object.values(memories),
+            "You coordinate this Control Plane Project.",
+            userInput,
+            "<work_snapshot>",
+          ]) {
+            expect(firstInput.split(expected), expected).toHaveLength(2);
+          }
+          const bytes = Buffer.byteLength;
+          const memoryBytes = Object.values(memories).reduce(
+            (sum, memory) => sum + bytes(memory),
+            0,
+          );
+          const roleAndFraming = bytes(runtime.inline) - bytes(globalRules) - memoryBytes;
+          const brief = request.input.slice(0, -userInput.length - 2);
+          expect(brief.endsWith("</work_snapshot>\n")).toBe(true);
+          expect(bytes(brief)).toBeLessThanOrEqual(2000);
+          expect(roleAndFraming).toBeGreaterThan(0);
+        } else expect(context.split("synthetic memory rule")).toHaveLength(2);
         expect(context).not.toContain("<work_snapshot>");
         expect(context).not.toContain("sentinel");
         expect(request.input).not.toContain("synthetic memory rule");
@@ -4425,17 +4511,17 @@ describe("ProviderCommandReactor", () => {
       } else if (scenario === "stop-failed") {
         expect(harness.startSession).not.toHaveBeenCalled();
         expect(harness.stopSession).toHaveBeenCalledTimes(1);
-        expect(request.input).toBe("current input");
+        expect(request.input).toBe(userInput);
       } else if (scenario === "rollback" || scenario === "binding-failed") {
         expect(harness.startSession).toHaveBeenCalledTimes(2);
         expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
           resumeCursor: old.resumeCursor,
         });
-        expect(request.input).toBe("current input");
+        expect(request.input).toBe(userInput);
       } else {
         expect(harness.stopSession).not.toHaveBeenCalled();
         expect(harness.startSession).not.toHaveBeenCalled();
-        expect(request.input).toBe("current input");
+        expect(request.input).toBe(userInput);
       }
     } finally {
       clearAssistantRuntime(threadId);
