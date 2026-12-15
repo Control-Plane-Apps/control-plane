@@ -2374,8 +2374,55 @@ describe("Causal agent replies", () => {
           issuedAt: 1,
         }),
       );
-    return { ...f, worker, other, send };
+    const peer = (from: ThreadId, to: ThreadId, message: string) =>
+      toolkit.handle("cp_agent_message", { to, message, notifyCoordinator: false }).pipe(
+        Stream.unwrap,
+        Stream.runCollect,
+        Effect.provideService(McpInvocationContext, {
+          environmentId: EnvironmentId.make("test"),
+          threadId: from,
+          providerSessionId: "fixture",
+          providerInstanceId: CODEX,
+          capabilities: new Set<never>(),
+          issuedAt: 1,
+        }),
+      );
+    return { ...f, worker, other, send, peer };
   });
+
+  it.effect("stops a worker peer bounce through a managed cp_thread_send before the result", () =>
+    Effect.gen(function* () {
+      const f = yield* helpers;
+      yield* f.peer(f.worker, COORDINATOR, "Question");
+      yield* f.beginTurn(COORDINATOR, T("peer"));
+      yield* f.send(COORDINATOR, f.worker, "Response");
+      yield* f.endTurn(COORDINATOR, T("peer"), "Sent");
+      yield* f.beginTurn(f.worker, T("bounce"));
+      for (const text of ["Ask again", "Another question"]) {
+        const error = yield* f.peer(f.worker, COORDINATOR, text).pipe(Effect.flip);
+        assert.strictEqual(error._tag, "ThreadSendFailedError");
+      }
+      assert.lengthOf(yield* f.activities(f.worker, "agent-reply.cycle"), 1);
+      assert.lengthOf(yield* f.userMessages(COORDINATOR), 1);
+      yield* f.send(f.worker, f.other, "Independent");
+      assert.lengthOf(yield* f.userMessages(f.other), 1);
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  );
+
+  it.effect("a push-shaped trigger with no owned worker request cannot reset a repeated edge", () =>
+    Effect.gen(function* () {
+      const f = yield* helpers;
+      yield* f.startTurn(COORDINATOR, pushIdOf(f.worker, M("not-an-assignment")), {
+        kind: "agent",
+        threadId: f.worker,
+        replyPath: [COORDINATOR, f.worker],
+      });
+      yield* f.beginTurn(COORDINATOR, T("no-assignment"));
+      const error = yield* f.send(COORDINATOR, f.worker, "Retry").pipe(Effect.flip);
+      assert.strictEqual(error._tag, "ThreadSendFailedError");
+      assert.isEmpty(yield* f.userMessages(f.worker));
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  );
 
   it.effect(
     "preserves sender ancestry on a local recipient change and blocks a repeated edge",

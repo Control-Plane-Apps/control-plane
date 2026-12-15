@@ -26,7 +26,7 @@ import * as Option from "effect/Option";
 
 import type { AgentPhase } from "../../../agentMachines/agentPhase.ts";
 import type { RemoteAgentRecord } from "../../../agentMachines/RemoteAgentStore.ts";
-import { RemoteAgents } from "../../../agentMachines/RemoteAgents.ts";
+import { isRemotePeerRequestId, RemoteAgents } from "../../../agentMachines/RemoteAgents.ts";
 import { Reach, type ReachError, type ReachMachine } from "../../../reach/Reach.ts";
 import {
   ThreadFindResult as ReachFindResult,
@@ -43,7 +43,7 @@ import {
 } from "../../../orchestration/agentPeers.ts";
 import {
   agentDeliveryStartId,
-  isAgentPushMessageId,
+  agentPushId,
   agentPeerFyiId,
   agentPeerMessageId,
   agentSendId,
@@ -117,7 +117,7 @@ const make = Effect.gen(function* () {
     sender: OrchestrationThreadShell,
     target: ThreadId,
     title: string,
-    managedRequest = false,
+    managedRequest?: "local" | "linked",
   ) {
     const turnId = sender.session?.activeTurnId;
     if (!turnId) return {};
@@ -137,16 +137,38 @@ const make = Effect.gen(function* () {
       source.scheduleId
     )
       return {};
-    // A terminal result closes an assignment. Its manager can request a
-    // revision from that worker without counting the automatic result as a
-    // conversational reply. Peer messages never get this exception.
-    if (
-      managedRequest &&
-      source.threadId === target &&
-      isAgentPushMessageId(messageId) &&
-      (!source.replyPath || source.replyPath.at(-2) === sender.id)
-    )
-      return {};
+    // Only the actual request owner can revise a completed assignment.
+    // A new assignment and deliberate repetition have the same evidence
+    // without a progress signal. Never guess from similar message text.
+    if (managedRequest && source.threadId === target && !source.replyTo) {
+      const prefix = agentPushId(target, "");
+      const requestId = messageId.startsWith(prefix) ? messageId.slice(prefix.length) : "";
+      if (requestId && managedRequest === "local") {
+        const request = Option.getOrUndefined(
+          yield* toSendFailure(
+            messageRows.getByMessageId({ messageId: MessageId.make(requestId) }),
+          ),
+        );
+        if (
+          request?.threadId === target &&
+          request.source?.kind === "agent" &&
+          request.source.threadId === sender.id &&
+          request.source.replyTo === sender.id
+        )
+          return {};
+      }
+      // Linked requests live on the peer. The bridge records the confirmed
+      // owner directly before the worker, except on a recipient change.
+      if (
+        requestId &&
+        managedRequest === "linked" &&
+        !isRemotePeerRequestId(requestId) &&
+        !requestId.endsWith(":lost") &&
+        source.replyPath?.at(-2) === sender.id &&
+        source.replyPath.at(-1) === target
+      )
+        return {};
+    }
     // A clarification about a fresh assignment starts a conversation.
     // Subsequent explicit replies inherit the path, even between managers
     // and workers, so changing tool call ids cannot keep a circle alive.
@@ -298,7 +320,7 @@ const make = Effect.gen(function* () {
     const record = managed[0]!;
     const { queued } = yield* remote
       .send(record, {
-        ...(yield* replyRoute(sender, ThreadId.make(record.threadId), record.title, true)),
+        ...(yield* replyRoute(sender, ThreadId.make(record.threadId), record.title, "linked")),
         text: input.message,
         sender: { id: sender.id, title: sender.title },
         replyTo: sender.id,
@@ -907,7 +929,7 @@ const make = Effect.gen(function* () {
             sender.value,
             target.id,
             target.title,
-            route?.replyTo === sender.value.id,
+            route?.replyTo === sender.value.id ? "local" : undefined,
           )),
           ...(route?.replyTo !== undefined ? { replyTo: route.replyTo } : {}),
         };
