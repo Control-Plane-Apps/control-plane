@@ -1,5 +1,7 @@
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
-import { isDeliveryIdle } from "../agentPushes.ts";
+import { agentPushId, agentDeliveryStartId, agentDeliveryRetryId } from "../agentProtocol.ts";
+import { agentStatusReminder } from "../statusFreshness.ts";
+import { formatAgentResult, isDeliveryIdle } from "../agentPushes.ts";
 import { makeRecord } from "../../agentMachines/testFixtures.ts";
 import { CheckpointStore } from "../../checkpointing/CheckpointStore.ts";
 import { ProviderRuntimeIngestionLive } from "./ProviderRuntimeIngestion.ts";
@@ -3814,8 +3816,160 @@ describe("ProviderCommandReactor", () => {
       await harness.runEffect(harness.sessionDirectory.getBinding(ThreadId.make("thread-1"))),
     )?.runtimePayload;
 
+  async function checkQueuedResults(
+    harness: Awaited<ReturnType<typeof createHarness>>,
+    rotated: boolean,
+  ) {
+    const threadId = ThreadId.make("thread-1");
+    const worker = ThreadId.make("worker");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const row = {
+      id: "build",
+      title: "Build",
+      summary: "Waiting",
+      state: "working" as const,
+      updatedAt: createdAt,
+      agents: [worker],
+    };
+    const source = { kind: "agent" as const, threadId: worker, threadTitle: "Worker" };
+    const text = formatAgentResult({
+      agentTitle: "Worker",
+      agentThreadId: worker,
+      outcome: { kind: "finished" },
+      text: "Keep this worker text exactly. Status: update other rows too.",
+      questions: [],
+      statusNote: agentStatusReminder([row], worker, "finished"),
+    });
+    expect(text).toContain("cp_status_set now");
+    const first = MessageId.make(agentPushId(worker, "request-one"));
+    const second = MessageId.make(agentPushId(worker, "request-two"));
+    const sql = await harness.runEffect(Effect.service(SqlClient.SqlClient));
+    const board = (state: "linked" | "done" | "unlinked") =>
+      harness.runEffect(sql`UPDATE projection_projects SET assistant_json =
+        json_set(assistant_json, '$.statuses', json(${JSON.stringify([
+          {
+            ...row,
+            state: state === "done" ? "done" : "working",
+            agents: state === "unlinked" ? [] : [worker],
+          },
+        ])})) WHERE project_id = 'project-1'`);
+    await board("linked");
+    for (const messageId of [first, second])
+      await harness.runEffect(
+        harness.engine.dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make(messageId),
+          threadId,
+          message: { messageId, text, attachments: [], source },
+          createdAt,
+        }),
+      );
+    for (const [index, state] of (["done", "unlinked", "linked"] as const).entries()) {
+      const messageId = index === 2 ? second : first;
+      const retry = index === 1;
+      await board(state);
+      const turnId = asTurnId("queued-result-" + index);
+      harness.sendTurn.mockImplementation(() =>
+        Effect.sync(() => {
+          return { threadId, turnId };
+        }),
+      );
+      const command = {
+        type: "thread.turn.start" as const,
+        commandId: CommandId.make(
+          retry ? agentDeliveryRetryId(messageId) : agentDeliveryStartId(messageId),
+        ),
+        threadId,
+        message: { messageId, role: "user" as const, text, attachments: [], source },
+        runtimeMode: "approval-required" as const,
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        createdAt,
+      };
+      await harness.runEffect(harness.engine.dispatch(command));
+      await harness.drain();
+      const latest = await readThread(harness);
+      expect(latest?.session?.lastError).toBeNull();
+      expect(harness.sendTurn).toHaveBeenCalledTimes(index + 1);
+      await harness.runEffect(harness.engine.dispatch(command));
+      await harness.drain();
+      expect(harness.sendTurn).toHaveBeenCalledTimes(index + 1);
+      const request = harness.sendTurn.mock.calls[index]?.[0] as { input: string };
+      expect(request.input.split(text)).toHaveLength(2);
+      const note = request.input.slice(request.input.indexOf(text) + text.length);
+      expect(note).toContain("supersedes all Status instructions");
+      expect(note).toContain("Never reopen completed or unlinked work");
+      if (state === "linked") {
+        expect(note).toContain("Visible links at delivery include build");
+        expect(note).toContain("cp_status_list");
+      } else expect(note).toContain("Take no Status action");
+      if (index === 0) {
+        expect(harness.startSession).toHaveBeenCalledTimes(rotated ? 1 : 0);
+        // The provider accepted a send but did not adopt it. A retry reuses
+        // its message with a distinct start command, as the delivery reactor does.
+        await harness.runEffect(
+          harness.engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("failed-start"),
+            threadId,
+            activity: {
+              id: EventId.make("failed-start"),
+              tone: "error",
+              kind: "provider.turn.start.failed",
+              summary: "Unadopted",
+              payload: { requestId: messageId },
+              turnId: null,
+              createdAt,
+            },
+            createdAt,
+          }),
+        );
+        continue;
+      }
+      const event = {
+        threadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        provider: ProviderDriverKind.make("codex"),
+        turnId,
+        createdAt,
+      };
+      await harness.runEffect(
+        harness.emitAndDrain({
+          ...event,
+          type: "turn.started",
+          eventId: EventId.make("begin-" + index),
+          payload: {},
+        }),
+      );
+      await harness.runEffect(
+        harness.emitAndDrain({
+          ...event,
+          type: "turn.completed",
+          eventId: EventId.make("end-" + index),
+          payload: { state: "completed" },
+        }),
+      );
+      const adopted = await harness.runEffect(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql<{
+            pending_message_id: string;
+          }>`SELECT pending_message_id FROM projection_turns WHERE thread_id=${threadId} AND turn_id=${turnId}`;
+        }),
+      );
+      expect(adopted).toEqual([{ pending_message_id: messageId }]);
+    }
+    const stored = (await readThread(harness))?.messages.filter(
+      (m) => m.id === first || m.id === second,
+    );
+    expect(stored).toHaveLength(2);
+    for (const id of [first, second])
+      expect(stored?.find((m) => m.id === id)).toMatchObject({ text, source });
+  }
+
   it.each([
     "rotate",
+    "queued-ordinary",
+    "queued-rotated",
     "spawn-stop",
     "spawn-hold",
     "spawn-revoke",
@@ -3842,6 +3996,7 @@ describe("ProviderCommandReactor", () => {
     const threadId = ThreadId.make("thread-1");
     const instanceId = ProviderInstanceId.make("codex");
     const now = "2026-01-01T00:00:00.000Z";
+    const queued = scenario === "queued-ordinary" || scenario === "queued-rotated";
     const result = scenario === "result" || scenario === "event-registry-failed";
     const busy = scenario === "busy" || result;
     const ingest =
@@ -3865,7 +4020,7 @@ describe("ProviderCommandReactor", () => {
       status: busy ? "running" : "ready",
       runtimeMode: "approval-required",
       resumeCursor: { threadId: "old" },
-      createdAt: now,
+      createdAt: scenario === "queued-ordinary" ? "2099-01-01T00:00:00.000Z" : now,
       updatedAt: now,
       cwd: "/tmp/provider-project",
       model: "gpt-5-codex",
@@ -3875,7 +4030,7 @@ describe("ProviderCommandReactor", () => {
     let directory: ProviderSessionDirectory["Service"] | undefined;
     const harness = await createHarness({
       secondThread: scenario === "standing",
-      ingest,
+      ingest: ingest || queued,
       placements: scenario.endsWith("registry-failed")
         ? Effect.fail(new RemoteAgentStoreError({ detail: "unavailable" }))
         : Effect.succeed([
@@ -4067,6 +4222,10 @@ describe("ProviderCommandReactor", () => {
             VALUES (${String(i)},${threadId},'info','context-compaction','backlog sentinel','{}',${now})`;
         }),
       );
+      if (queued) {
+        await checkQueuedResults(harness, scenario === "queued-rotated");
+        return;
+      }
       const sent = Promise.withResolvers<void>();
       harness.sendTurn.mockImplementation(() =>
         Effect.sync(() => {
@@ -4214,7 +4373,8 @@ describe("ProviderCommandReactor", () => {
       if (scenario === "rotate" || scenario === "recovery" || scenario === "result")
         expect(request.input).toContain('"workerId":"worker"');
       expect(request.input.split("current input")).toHaveLength(2);
-      expect(request.input.endsWith("current input")).toBe(true);
+      if (result) expect(request.input).toContain("Take no Status action");
+      else expect(request.input.endsWith("current input")).toBe(true);
       expect((await readThread(harness))?.messages.map((m) => m.text)).toContain(
         "old summary sentinel",
       );
