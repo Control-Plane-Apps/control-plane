@@ -637,6 +637,8 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
   kind: Schema.Literal("agent"),
   threadId: Schema.optional(ThreadId),
   threadTitle: Schema.optional(TrimmedNonEmptyString),
+  /** Original worker of a coordinator request delegated to its manager. */
+  handoffWorkerId: Schema.optionalKey(ThreadId),
   /** Senders in this causal reply chain, ending with threadId. Absent on independent work. */
   replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
   /** The thread this request's result goes to. Absent: nothing is sent back. */

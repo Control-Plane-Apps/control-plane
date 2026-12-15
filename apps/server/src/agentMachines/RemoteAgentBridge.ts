@@ -581,6 +581,47 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         continue;
       }
       if (!record.waitId && request === null && record.queuedSends.length > 0) {
+        const next = record.queuedSends[0]!;
+        if (!next.noResult && !isRemotePeerRequestId(next.messageId)) {
+          const route = yield* resolveRecipient(record, next.replyTo);
+          if (!route) continue;
+          if (
+            route.project.assistant?.scope !== "global" &&
+            (next.replyTo !== record.creatorThreadId ||
+              route.target !== next.replyTo ||
+              route.blockedManagerId !== undefined)
+          ) {
+            const id = "cp-queued-handoff-blocked:" + next.messageId;
+            const createdAt = yield* nowIso;
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make(id),
+              threadId: route.project.assistant!.coordinatorThreadId,
+              activity: {
+                id: EventId.make(id),
+                tone: "error",
+                kind: "agent-send.dropped",
+                summary: "Queued request blocked because management changed",
+                payload: {
+                  detail: "Check the current owner before assigning this work again.",
+                  agentThreadId: record.threadId,
+                  messageId: next.messageId,
+                },
+                turnId: null,
+                createdAt,
+              },
+              createdAt,
+            });
+            yield* update(record, (current) =>
+              current.queuedSends[0]?.messageId === next.messageId &&
+              current.creatorThreadId === record.creatorThreadId &&
+              !current.inFlight
+                ? { ...current, queuedSends: current.queuedSends.slice(1) }
+                : current,
+            );
+            continue;
+          }
+        }
         yield* remote.startQueued(record, thread).pipe(
           Effect.catch((error) =>
             Effect.logWarning("queued send to a remote agent was not started", {

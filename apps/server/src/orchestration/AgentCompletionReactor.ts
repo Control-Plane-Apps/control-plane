@@ -45,6 +45,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
 import { ProjectionProjectRepositoryLive } from "../persistence/Layers/ProjectionProjects.ts";
 import { ProjectionThreadActivityRepositoryLive } from "../persistence/Layers/ProjectionThreadActivities.ts";
 import { ProjectionThreadRepositoryLive } from "../persistence/Layers/ProjectionThreads.ts";
@@ -192,6 +193,7 @@ export const make = Effect.gen(function* () {
   const turns = yield* ProjectionTurnRepository;
   const activities = yield* ProjectionThreadActivityRepository;
   const lineage = yield* AgentLineage;
+  const remoteStore = yield* Effect.serviceOption(RemoteAgentStore);
   const queries = makeAgentPushQueries(yield* SqlClient.SqlClient);
 
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
@@ -205,6 +207,7 @@ export const make = Effect.gen(function* () {
     readonly kind: string;
     readonly summary: string;
     readonly detail: string;
+    readonly messageId?: string;
     readonly createdAt: string;
   }) =>
     engine.dispatch({
@@ -216,7 +219,10 @@ export const make = Effect.gen(function* () {
         tone: input.tone,
         kind: input.kind,
         summary: input.summary,
-        payload: { detail: input.detail },
+        payload: {
+          detail: input.detail,
+          ...(input.messageId ? { messageId: input.messageId } : {}),
+        },
         turnId: null,
         createdAt: input.createdAt,
       },
@@ -433,8 +439,73 @@ export const make = Effect.gen(function* () {
       createdAt,
     });
 
+  // A held request may outlive a manager assignment or a coordinator change.
+  // Consume an obsolete start like Stop so restart cannot replay it as work.
+  const obsoleteRequest = Effect.fn("AgentCompletionReactor.obsoleteRequest")(function* (
+    project: ActiveProject | null,
+    delivery: AgentDelivery,
+  ) {
+    const source = delivery.source;
+    if (
+      !delivery.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) ||
+      source?.kind !== "agent" ||
+      !source.replyTo ||
+      source.replyTo !== source.threadId
+    )
+      return false;
+    const workerId = source.handoffWorkerId;
+    if (!project || project.assistant.scope === "global") return workerId !== undefined;
+    const coordinator = project.assistant.coordinatorThreadId;
+    const target = yield* getThread(delivery.threadId);
+    if (!target) return true;
+    if (workerId !== undefined) {
+      if (
+        source.threadId !== coordinator ||
+        target.threadId === coordinator ||
+        target.settledAt !== null ||
+        target.pinnedAt === null
+      )
+        return true;
+      const worker = yield* getThread(workerId);
+      if (worker) {
+        return (
+          worker.projectId !== project.id ||
+          worker.deletedAt !== null ||
+          worker.archivedAt !== null ||
+          worker.pinnedAt !== null ||
+          workerId === coordinator ||
+          (yield* lineage.creatorOf(workerId)) !== target.threadId
+        );
+      }
+      if (Option.isNone(remoteStore)) return true;
+      const record = Option.getOrNull(yield* remoteStore.value.get(workerId));
+      return (
+        !record ||
+        record.homeProjectId !== project.id ||
+        record.creatorThreadId !== target.threadId ||
+        record.state !== "open"
+      );
+    }
+    if (target.threadId === coordinator) return false;
+    const creator = target.pinnedAt === null ? yield* lineage.creatorOf(target.threadId) : null;
+    if (source.threadId === coordinator) return creator !== null && creator !== coordinator;
+    const sender = yield* getThread(source.threadId);
+    // Cross-Project Assistant requests are independent of this reporting line.
+    if (!sender || sender.projectId !== project.id) return false;
+    return (
+      sender.deletedAt !== null ||
+      sender.archivedAt !== null ||
+      sender.settledAt !== null ||
+      !canManageAgent(project, managedThread(sender), {
+        ...managedThread(target),
+        createdByThreadId: creator,
+      })
+    );
+  });
+
   /** Starts at most one delivery, and only into an idle thread. */
   const startNextDelivery = Effect.fn("AgentCompletionReactor.startNextDelivery")(function* (
+    project: ActiveProject | null,
     recipientId: ThreadId,
     deliveries: ReadonlyArray<AgentDelivery>,
   ) {
@@ -447,10 +518,23 @@ export const make = Effect.gen(function* () {
       return;
     }
     // The query orders both first attempts and retries by append order.
-    const head = deliveries[0];
-    if (head === undefined) return;
-    const commandId = head.started ? agentDeliveryRetryId : agentDeliveryStartId;
-    yield* startDelivery(head, commandId(head.messageId), createdAt);
+    for (const head of deliveries) {
+      const commandId = head.started ? agentDeliveryRetryId : agentDeliveryStartId;
+      if (!(yield* obsoleteRequest(project, head))) {
+        yield* startDelivery(head, commandId(head.messageId), createdAt);
+        return;
+      }
+      yield* appendActivity({
+        id: commandId(head.messageId),
+        threadId: recipientId,
+        tone: "error",
+        kind: "agent-send.dropped",
+        summary: "Queued request blocked because management changed",
+        detail: "Check the current owner before assigning this work again.",
+        messageId: head.messageId,
+        createdAt,
+      });
+    }
   });
 
   const processProject = Effect.fn("AgentCompletionReactor.processProject")(function* (
@@ -486,9 +570,11 @@ export const make = Effect.gen(function* () {
     // already held still starts, so a queued send is never stranded.
     const deliveries = yield* queries.listDeliveries(projectId);
     for (const [recipientId, pending] of Map.groupBy(deliveries, (delivery) => delivery.threadId)) {
-      yield* startNextDelivery(recipientId, pending).pipe(
-        warnOnFailure("agent delivery not started", { threadId: recipientId }),
-      );
+      yield* startNextDelivery(
+        assistant ? { id: projectId, assistant } : null,
+        recipientId,
+        pending,
+      ).pipe(warnOnFailure("agent delivery not started", { threadId: recipientId }));
     }
   });
 

@@ -813,6 +813,46 @@ describe("RemoteAgentBridge delivery", () => {
 });
 
 describe("RemoteAgentBridge routing", () => {
+  it.effect("blocks legacy direct queued assignments to a linked manager's worker", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          yield* seed(
+            h,
+            {
+              creatorThreadId: STANDING,
+              inFlight: null,
+              queuedSends: [
+                {
+                  messageId: "cp-remote-send:remote-1:legacy",
+                  text: "Revise",
+                  replyTo: COORDINATOR,
+                  queuedAt: TEST_NOW,
+                },
+              ],
+            },
+            { latestTurn: completedTurn() },
+            finishedMessages,
+          );
+          yield* bridge.pollOnce;
+          yield* bridge.pollOnce;
+          expect(Option.getOrThrow(yield* store.get("remote-1")).queuedSends).toEqual([]);
+        }),
+      );
+      expect(h.peer.commands).toEqual([]);
+      expect(
+        h.appended.filter(
+          (command) =>
+            command.type === "thread.activity.append" &&
+            command.activity.kind === "agent-send.dropped",
+        ),
+      ).toHaveLength(1);
+    }),
+  );
+
   it.effect("delivers to the standing agent that asked, when it may manage the agent", () =>
     Effect.gen(function* () {
       const h = harness();

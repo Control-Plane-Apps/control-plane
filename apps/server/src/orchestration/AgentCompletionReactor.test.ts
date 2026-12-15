@@ -183,7 +183,13 @@ const makeFixture = Effect.gen(function* () {
     });
 
   /** A manager's `cp_thread_send` held for a busy agent, as the toolkit appends it. */
-  const holdSend = (agent: ThreadId, messageId: MessageId, from: ThreadId, text: string) =>
+  const holdSend = (
+    agent: ThreadId,
+    messageId: MessageId,
+    from: ThreadId,
+    text: string,
+    handoffWorkerId?: ThreadId,
+  ) =>
     Effect.gen(function* () {
       yield* dispatch({
         type: "thread.message.user.append",
@@ -193,7 +199,13 @@ const makeFixture = Effect.gen(function* () {
           messageId,
           text,
           attachments: [],
-          source: { kind: "agent", threadId: from, threadTitle: "Manager", replyTo: from },
+          source: {
+            kind: "agent",
+            threadId: from,
+            threadTitle: "Manager",
+            replyTo: from,
+            ...(handoffWorkerId ? { handoffWorkerId } : {}),
+          },
         },
         createdAt: yield* now,
       });
@@ -520,6 +532,34 @@ describe("AgentCompletionReactor", () => {
       assert.deepStrictEqual(yield* f.receipts("cp-push"), []);
       assert.deepStrictEqual(yield* f.userMessages(COORDINATOR), []);
       assert.isFalse(yield* f.settled(agent));
+    }),
+  );
+
+  test(
+    "blocks obsolete queued assignments without consuming an independent manager request",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.createProject;
+      const former = A("former");
+      const owner = A("owner");
+      const worker = A("worker");
+      yield* f.createThread(former, "Former", { createdBy: COORDINATOR });
+      yield* f.createThread(owner, "Owner", { pinned: true });
+      yield* f.createThread(worker, "Worker", { createdBy: owner });
+      const stale = M(agentSendId(former, "obsolete"));
+      const direct = M(agentSendId(worker, "legacy"));
+      const current = M(agentSendId(worker, "current"));
+      yield* f.holdSend(former, stale, COORDINATOR, "Revise", worker);
+      yield* f.holdSend(worker, direct, COORDINATOR, "Legacy");
+      yield* f.holdSend(worker, current, owner, "Current");
+      yield* f.withReactor((drain) => drain);
+      yield* f.withReactor((drain) => drain);
+      assert.strictEqual(yield* f.turnStartsOf(stale), 0);
+      assert.strictEqual(yield* f.turnStartsOf(direct), 0);
+      assert.strictEqual(yield* f.turnStartsOf(current), 1);
+      assert.lengthOf(yield* f.activities(former, "agent-send.dropped"), 1);
+      assert.lengthOf(yield* f.activities(worker, "agent-send.dropped"), 1);
+      assert.deepStrictEqual(yield* f.receipts("cp-push:"), []);
     }),
   );
 

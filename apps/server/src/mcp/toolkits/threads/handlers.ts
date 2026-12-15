@@ -962,6 +962,7 @@ const make = Effect.gen(function* () {
             target.title,
             route?.replyTo === sender.value.id,
           )),
+          ...(workerId !== null ? { handoffWorkerId: workerId } : {}),
           ...(route?.replyTo !== undefined ? { replyTo: route.replyTo } : {}),
         };
         if (route !== null && !route.idle) {

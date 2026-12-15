@@ -619,7 +619,10 @@ describe("cp_thread_send to an agent on a linked machine", () => {
       expect(yield* onlyCommand(harness.commands)).toMatchObject({
         type: "thread.turn.start",
         threadId: STANDING,
-        message: { text: expect.stringContaining(remoteRecord.threadId) },
+        message: {
+          text: expect.stringContaining(remoteRecord.threadId),
+          source: { handoffWorkerId: remoteRecord.threadId },
+        },
       });
       const missing = yield* projectHarness({
         remote,
