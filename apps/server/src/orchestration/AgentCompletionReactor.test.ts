@@ -696,9 +696,11 @@ describe("AgentCompletionReactor", () => {
                 }
               : { reason: "No free worker capacity" },
           ),
-        reserve: () =>
+        reserve: (_projectId, workerId) =>
           Effect.sync(() => {
-            free--;
+            const demand = workerId === "next-c" ? 3 : 1;
+            if (demand > free) return "Insufficient capacity for this workload";
+            free -= demand;
             return () => Effect.succeed(null);
           }),
         reconcile: (event) =>
@@ -708,7 +710,7 @@ describe("AgentCompletionReactor", () => {
               event.payload.session.status === "ready" &&
               (event.aggregateId === A("first") || event.aggregateId === A("sibling"))
             ) {
-              free += event.aggregateId === A("first") ? 2 : 1;
+              free += event.aggregateId === A("first") ? 2 : 3;
               return true;
             }
             return false;
@@ -723,14 +725,15 @@ describe("AgentCompletionReactor", () => {
           sibling = A("sibling");
         yield* f.createProject;
         yield* f.createThread(manager, "Owner", { pinned: true, createdBy: COORDINATOR });
-        for (const worker of [first, sibling]) {
+        for (const worker of [A("zero"), first, sibling]) {
           yield* f.createThread(worker, worker, { createdBy: manager });
           yield* f.request(worker, M("req-" + worker), manager);
           yield* f.beginTurn(worker, T("turn-" + worker));
         }
         const targets = [A("next-a"), A("next-b"), A("next-c")];
         const ids: MessageId[] = [];
-        for (const target of targets) {
+        // Queue the largest assignment first. Its refusal must not block either smaller one.
+        for (const target of [targets[2]!, targets[0]!, targets[1]!]) {
           yield* f.createThread(target, target, { createdBy: manager });
           const id = yield* phases.approve({
             projectId: PROJECT,
@@ -755,7 +758,7 @@ describe("AgentCompletionReactor", () => {
             }),
             true,
           );
-          ids.push(id);
+          ids[targets.indexOf(target)] = id;
         }
         yield* f.withReactor((drain) =>
           Effect.gen(function* () {
@@ -763,6 +766,12 @@ describe("AgentCompletionReactor", () => {
               (yield* phases.waiting(PROJECT)).map((row) => row.blocker),
               targets.map(() => "No free worker capacity"),
             );
+            yield* TestClock.adjust(100);
+            // A completion does not guarantee any fresh headroom.
+            yield* f.endTurn(A("zero"), T("turn-zero"), "Done without spare capacity");
+            yield* drain;
+            for (const id of ids) assert.strictEqual(yield* f.turnStartsOf(id), 0);
+            assert.strictEqual((yield* phases.waiting(PROJECT)).length, 3);
             yield* TestClock.adjust(100);
             const endedAt = yield* f.now;
             yield* f.endTurn(first, T("turn-first"), "Done");
@@ -773,7 +782,7 @@ describe("AgentCompletionReactor", () => {
             assert.strictEqual(yield* f.turnStartsOf(ids[2]!), 0);
             assert.strictEqual(
               (yield* phases.waiting(PROJECT))[0]?.blocker,
-              "No free worker capacity",
+              "Insufficient capacity for this workload",
             );
             assert.deepStrictEqual(
               yield* sql`SELECT request_id FROM manager_phases WHERE adopted_at IS NOT NULL`,
