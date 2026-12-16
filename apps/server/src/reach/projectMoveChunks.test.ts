@@ -46,3 +46,34 @@ it("resumes at a complete chunk and isolates transfers by move and peer", async 
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+it("resumes above the previous 60 MiB limit with bounded wire messages", async () => {
+  const root = await fs.mkdtemp(join(tmpdir(), "move-large-"));
+  try {
+    const path = join(root, "source");
+    const hash = createHash("sha256");
+    const block = Buffer.alloc(moveChunkBytes);
+    const blocks = 123;
+    for (let i = 0; i < blocks; i++) {
+      block.writeUInt32BE(i);
+      hash.update(block);
+      await fs.appendFile(path, block);
+    }
+    const archive = { sha256: hash.digest("hex"), bytes: blocks * block.length };
+    const binding = ["peer", "project", "large"];
+    let transfer = incomingMove(root, binding, archive);
+    let offset = await transfer.resume();
+    while (offset < archive.bytes) {
+      const chunk = await readMoveChunk(path, archive, offset);
+      assert.ok(Buffer.byteLength(JSON.stringify(chunk)) < 1024 * 1024);
+      offset = await transfer.append(chunk);
+      if (offset === moveChunkBytes * 121) {
+        transfer = incomingMove(root, binding, archive);
+        assert.equal(await transfer.resume(), offset);
+      }
+    }
+    assert.equal((await fs.stat(await transfer.verify())).size, archive.bytes);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+}, 30_000);

@@ -557,8 +557,6 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
               return yield* refusal("Destination changed during preflight.");
             yield* phase(r, "staging");
           }
-          if (input.digest !== r.digest || input.digest !== data.digest(portable(input.bundle)))
-            return yield* refusal("The transfer checksum changed.");
           yield* data.install(
             projectId,
             moveId,
@@ -722,7 +720,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
         const cleanupDigest =
           r.phase === "restoring" || r.phase === "returning"
             ? r.digest
-            : data.digest(yield* data.capture(projectId));
+            : yield* data.partialDigest(projectId, moveId);
         if (!cleanupDigest) return yield* refusal("Missing rollback checksum.");
         yield* phase(r, "restoring", cleanupDigest);
         yield* data.recover(
@@ -1170,14 +1168,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                   return yield* refusal("Destination did not acknowledge the transfer block.");
                 offset = ack.offset;
               }
-              const staged = yield* call({
-                ...binding,
-                action: "stage",
-                targetDigest: r.target_digest,
-                requirements: yield* decodeRequirements(r.requirements),
-                bundle,
-                digest: r.digest,
-              });
+              const staged = yield* call({ ...request, action: "stage" });
               if (staged.phase !== "staging" || staged.digest !== r.digest)
                 return yield* refusal("Destination staging is unverified.");
               yield* phase(r, "staging");
