@@ -22,18 +22,28 @@ it.effect(
         caller: { environmentId: "home", label: "Home", threadId: "", threadTitle: "" },
         input: { origin, threadId: thread.id, machineId: "peer", projectId: thread.projectId },
       };
-      const check = (shell = thread) =>
+      const check = (shell = thread, bindFrom?: string) =>
         checkWorkerRoute(
           {
             ...unlinkedReach,
             self: Effect.succeed({ environmentId: "peer", label: "Peer" }),
-            machines: Effect.succeed([{ id: "home", label: "Home" }]),
+            machines: Effect.succeed([
+              { id: "home", label: "Home" },
+              { id: "mini", label: "Mini" },
+            ]),
           },
           {
             getThreadShellById: () => Effect.succeed(Option.some(shell)),
             getHandoffActivities: () => Effect.succeed([]),
           },
-          request,
+          bindFrom
+            ? {
+                ...request,
+                op: "agent.bindReturn",
+                caller: { ...request.caller, environmentId: bindFrom },
+                input: { ...request.input, destination: "mini", target: "new", moveId: "m1" },
+              }
+            : request,
           sql,
         );
 
@@ -49,6 +59,11 @@ it.effect(
       yield* sql`UPDATE projection_thread_messages SET source_json = ${source} WHERE message_id = 'a'`;
       yield* sql`UPDATE projection_thread_messages SET source_json = NULL WHERE message_id = 'b'`;
       expect(yield* check()).toEqual({ verified: true });
+      expect((yield* Effect.result(check(thread, "mini")))._tag).toBe("Failure");
+      expect(yield* sql`SELECT * FROM worker_return_routes`).toHaveLength(0);
+      expect(yield* check(thread, "home")).toEqual({ bound: "m1" });
+      expect(yield* check(thread, "home")).toEqual({ bound: "m1" });
+      expect(yield* sql`SELECT * FROM worker_return_routes`).toHaveLength(1);
       for (const change of [
         { projectId: ProjectId.make("other") },
         { archivedAt: thread.createdAt },

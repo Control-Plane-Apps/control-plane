@@ -54,13 +54,14 @@ import {
 } from "../schedules/schedules.testFixtures.ts";
 import { Reach, ReachLive } from "./Reach.ts";
 
+import { openBacklog } from "../approvedBacklog.ts";
 import { ProjectCoordinatorMove, ProjectCoordinatorMoveLive } from "./ProjectCoordinatorMove.ts";
 
 const decodeProvider = Schema.decodeEffect(ServerProvider);
 const decodePeerMessage = Schema.decodeUnknownEffect(AgentMessageResult);
 
 it.live(
-  "moves a linked worker association and routes scoped, deduplicated replies through its former home",
+  "routes inherited workers directly while the former home is disconnected and recovers on rollback",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -70,7 +71,7 @@ it.live(
         const coordinator = ThreadId.make("coordinator"),
           worker = ThreadId.make("worker-thread");
         const move = "transfer";
-        const machines = ["origin", "target", "worker", "next-origin"].map((id) => ({
+        const machines = ["origin", "target", "worker", "office-2", "next-origin"].map((id) => ({
           id,
           label: id,
         }));
@@ -135,7 +136,14 @@ it.live(
               makeProviderRegistryLayer([provider]),
               Secrets.layer,
               FetchHttpClient.layer,
-            ).pipe(Layer.provideMerge(makeScheduleEngineLayer("move-route-" + machine)));
+            ).pipe(
+              Layer.provideMerge(
+                makeScheduleEngineLayer("move-route-" + machine, {
+                  ...identity,
+                  getDescriptor: Effect.succeed(descriptor),
+                }),
+              ),
+            );
             const base = ProjectCoordinatorMoveLive.pipe(
               Layer.provideMerge(Layer.merge(RemoteAgentsLive, ReachLive)),
               Layer.provideMerge(AgentMachinesLive),
@@ -296,6 +304,23 @@ it.live(
                     ...(approvalDigest ? { approvalDigest } : {}),
                   });
                 return {
+                  stateDir: config.stateDir,
+                  publish: (state: "hold" | "admit") =>
+                    Effect.suspend(() => {
+                      const sampledAt = Date.now();
+                      return fs.writeFileString(
+                        config.stateDir + "/agent-capacity.json",
+                        JSON.stringify({
+                          environmentId: machine,
+                          sampledAt,
+                          expiresAt: sampledAt + 15000,
+                          state,
+                          available: { bytes: 4096, millicores: 4000 },
+                          projects: { [id]: { bytes: 512, millicores: 500 } },
+                          accounted: {},
+                        }),
+                      );
+                    }),
                   fixture,
                   store,
                   sql,
@@ -315,10 +340,11 @@ it.live(
         const src = yield* setup("origin", origin),
           dst = yield* setup("target", target),
           guest = yield* setup("worker", workerProject);
+        const office2 = yield* setup("office-2", workerProject);
         const replacementProject = ProjectId.make("replacement-project");
         const replacement = yield* setup("next-origin", replacementProject);
-        for (const holder of [src, dst, guest, replacement])
-          for (const issuer of [src, dst, guest, replacement]) {
+        for (const holder of [src, dst, guest, office2, replacement])
+          for (const issuer of [src, dst, guest, office2, replacement]) {
             if (holder.machine !== issuer.machine)
               yield* holder.save(issuer.machine, yield* issuer.issue(holder.machine));
           }
@@ -327,19 +353,24 @@ it.live(
           type: "project.meta.update",
           projectId: origin,
           commandId: CommandId.make("mark"),
-          assistant: { coordinatorThreadId: coordinator },
+          // Seven distinct replies plus headroom for the final rejection to
+          // exercise route ambiguity independently of the peer message budget.
+          assistant: {
+            coordinatorThreadId: coordinator,
+            peerMessageLimits: { total: 8, perSender: 4 },
+          },
         });
         const settled = ThreadId.make("settled-worker");
-        const attachWorker = (host: typeof src, home: ProjectId, id: ThreadId) =>
+        const attachWorker = (host: typeof src, home: ProjectId, id: ThreadId, execution = guest) =>
           Effect.gen(function* () {
-            yield* guest.fixture.createThread(workerProject, id, "Worker");
-            yield* guest.fixture.dispatch({
+            yield* execution.fixture.createThread(workerProject, id, "Worker");
+            const begin = execution.fixture.dispatch({
               type: "thread.turn.start",
               runtimeMode: "full-access",
               interactionMode: "default",
               threadId: id,
               commandId: CommandId.make("prompt-" + id),
-              createdAt: yield* guest.fixture.now,
+              createdAt: yield* execution.fixture.now,
               message: {
                 messageId: MessageId.make("cp-agent-message:" + id),
                 role: "user",
@@ -353,11 +384,24 @@ it.live(
                 },
               },
             });
-            yield* guest.fixture.setSession(id, "running", TurnId.make("task-" + id));
+            if (execution === office2) {
+              yield* execution.publish("hold");
+              const refusal = yield* Effect.result(begin);
+              expect(refusal._tag).toBe("Failure");
+              expect(
+                yield* execution.sql`SELECT 1 FROM agent_admission WHERE thread_id=${id}`,
+              ).toHaveLength(0);
+            }
+            yield* execution.publish("admit");
+            yield* begin;
+            expect(
+              yield* execution.sql`SELECT 1 FROM agent_admission WHERE thread_id=${id}`,
+            ).toHaveLength(1);
+            yield* execution.fixture.setSession(id, "running", TurnId.make("task-" + id));
             if (id === worker || id === settled) {
               const held = makeRecord({
                 threadId: id,
-                machineId: "worker",
+                machineId: execution.machine,
                 peerProjectId: workerProject,
                 homeProjectId: home,
                 waitId: id + ":1234",
@@ -366,33 +410,33 @@ it.live(
               expect((yield* Effect.result(verify()))._tag).toBe("Failure");
               const messageId = MessageId.make("answer-" + id);
               const turnId = TurnId.make("task-" + id);
-              yield* guest.fixture.dispatch({
+              yield* execution.fixture.dispatch({
                 type: "thread.message.assistant.delta",
                 commandId: CommandId.make("delta-" + id),
                 threadId: id,
                 messageId,
                 turnId,
                 delta: "Finished",
-                createdAt: yield* guest.fixture.now,
+                createdAt: yield* execution.fixture.now,
               });
               expect((yield* Effect.result(verify()))._tag).toBe("Failure");
-              yield* guest.fixture.dispatch({
+              yield* execution.fixture.dispatch({
                 type: "thread.message.assistant.complete",
                 commandId: CommandId.make("complete-" + id),
                 threadId: id,
                 messageId,
                 turnId,
-                createdAt: yield* guest.fixture.now,
+                createdAt: yield* execution.fixture.now,
               });
             }
             // Moving a Project requires idle workers with their adopted task still in history.
-            yield* guest.fixture.setSession(id, "ready");
+            yield* execution.fixture.setSession(id, "ready");
             yield* host.store.put(
               makeRecord({
                 threadId: id,
                 homeProjectId: home,
                 creatorThreadId: coordinator,
-                machineId: "worker",
+                machineId: execution.machine,
                 peerProjectId: workerProject,
               }),
             );
@@ -481,25 +525,109 @@ it.live(
         ).toBe("Failure");
         yield* dst.sql`INSERT INTO project_move_receipts (project_id,peer_id,peer_project_id,move_id,role,phase) VALUES (${target},'origin',${origin},'replacement','source','rolled-back')`;
         expect((yield* Effect.result(guest.send("origin", reply)))._tag).toBe("Failure");
+        expect((yield* Effect.result(guest.message(worker, "Stale receipt")))._tag).toBe("Failure");
+        expect(yield* messages(dst.query)).toHaveLength(1);
         yield* dst.sql`DELETE FROM project_move_receipts WHERE move_id='replacement'`;
         // A queued peer message must be consumed before the coordinator can move back.
         // Exercise the durable delivery and turn lifecycle without starting a model provider.
         const laterWorker = ThreadId.make("destination-worker");
-        yield* attachWorker(dst, target, laterWorker);
         const formerHome = addresses.get("origin")!;
         addresses.delete("origin");
-        expect((yield* Effect.result(guest.message(worker, "Former home is asleep")))._tag).toBe(
-          "Failure",
-        );
-        expect(yield* messages(dst.query)).toHaveLength(1);
+        // The Mini owns this synthetic queue. A disconnected but awake laptop
+        // cannot claim it. No laptop service runs while recovering the next step.
+        const queuePath = dst.stateDir + "/synthetic-queue.sqlite";
+        let queue = openBacklog(queuePath);
+        yield* Effect.addFinalizer(() => Effect.sync(() => queue.close()));
+        const first = { projectId: target, assignmentId: "approved", phaseId: "first" };
+        const next = { ...first, phaseId: "next" };
+        const stopped = { ...first, phaseId: "stopped" };
+        for (const id of [first, next, stopped]) {
+          queue.add({
+            ...id,
+            owner: coordinator,
+            dependencies: id === first ? [] : [first],
+            action: "Synthetic follow-up",
+            stopCondition: "Stop",
+            destinationId: id === first ? guest.machine : office2.machine,
+          });
+          queue.approve(id, id.phaseId);
+        }
+        const gates = (id: typeof first, destinationId: string) => ({
+          projectId: target,
+          owner: coordinator,
+          available: true,
+          hold: null,
+          capacity: {
+            now: 100,
+            checks: [
+              {
+                ...id,
+                attempt: 1,
+                decisionId: id.phaseId,
+                destinationId,
+                result: { offer: { environmentId: destinationId, expiresAt: 101 } },
+              },
+            ],
+          },
+        });
+        const firstGate = gates(first, guest.machine);
+        const nextGate = gates(next, office2.machine);
+        expect(queue.claim({ ...firstGate, projectId: origin })).toBeNull();
+        expect(queue.claim(nextGate)).toBeNull();
+        const start = queue.claim(firstGate)!;
+        expect(start.phaseId).toBe(first.phaseId);
+        yield* attachWorker(dst, target, laterWorker);
+        queue.receipt(start, coordinator, "started", laterWorker);
+        const dependent = "Former home is disconnected";
+        yield* guest.message(worker, dependent);
+        yield* guest.message(worker, dependent);
+        const offline = yield* messages(dst.query);
+        expect(offline).toHaveLength(2);
+        expect(offline[1]?.text).toContain(dependent);
         const reachableReply = "Reply directly to the active destination";
         yield* guest.message(laterWorker, reachableReply);
         const directMessages = yield* messages(dst.query, laterWorker);
         expect(directMessages).toHaveLength(1);
         expect(directMessages[0]?.text).toContain(reachableReply);
+        queue.receipt(start, coordinator, "completed", directMessages[0]!.id);
+        queue.stop(stopped, "Operator Stop");
+        queue.close();
+        queue = openBacklog(queuePath);
+        expect(queue.claim(gates(stopped, office2.machine))).toBeNull();
+        expect(queue.claim({ ...nextGate, hold: "paused" })).toBeNull();
+        expect(
+          queue.claim({ ...nextGate, capacity: { ...nextGate.capacity, now: 101 } }),
+        ).toBeNull();
+        const step = queue.claim(nextGate)!;
+        expect(step.phaseId).toBe(next.phaseId);
+        const secondWorker = ThreadId.make("second-office-worker");
+        yield* attachWorker(dst, target, secondWorker, office2);
+        queue.receipt(step, coordinator, "started", secondWorker);
+        yield* office2.message(secondWorker, "Dependent step completed");
+        const secondMessages = yield* messages(dst.query, secondWorker);
+        expect(secondMessages).toHaveLength(1);
+        queue.receipt(step, coordinator, "completed", secondMessages[0]!.id);
         addresses.set("origin", formerHome);
+        queue.close();
+        queue = openBacklog(queuePath);
+        queue.receipt(start, coordinator, "completed", directMessages[0]!.id);
+        for (const gate of [firstGate, nextGate, gates(stopped, office2.machine)])
+          expect(queue.claim(gate)).toBeNull();
+        expect(
+          queue
+            .list()
+            .map((row) => [row.phaseId, row.attempt, row.status])
+            .sort(),
+        ).toEqual([
+          ["first", 1, "completed"],
+          ["next", 1, "completed"],
+          ["stopped", 0, "stopped"],
+        ]);
 
-        for (const pendingReply of [...delivered, ...directMessages]) {
+        yield* guest.message(worker, dependent);
+        expect(yield* messages(dst.query)).toHaveLength(2);
+        expect(yield* messages(src.query)).toHaveLength(0);
+        for (const pendingReply of [...offline, ...directMessages, ...secondMessages]) {
           const createdAt = yield* dst.fixture.now;
           yield* dst.fixture.dispatch({
             type: "thread.turn.start",
@@ -546,7 +674,7 @@ it.live(
           queuedSends: [],
         });
         yield* guest.message(worker, "Synthetic reply after return");
-        expect(yield* messages(src.query)).toHaveLength(2);
+        expect(yield* messages(src.query)).toHaveLength(3);
         yield* guest.message(laterWorker, "Reply from agent placed at destination");
         expect(yield* messages(src.query, laterWorker)).toHaveLength(2);
         // A second origin occupies the returned checkout. It has an independent

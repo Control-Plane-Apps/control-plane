@@ -1,3 +1,4 @@
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import {
   CommandId,
   EventId,
@@ -90,7 +91,15 @@ interface PeerScope {
   readonly homeOnly?: boolean;
 }
 
+type DirectHome = {
+  origin: string;
+  home: string;
+  destination: string;
+  target: string;
+  move_id: string;
+};
 interface HomePeer {
+  readonly direct?: DirectHome;
   readonly kind: "home";
   readonly machine: ReachMachine;
   readonly peer: AgentPeer;
@@ -113,6 +122,7 @@ const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const remote = yield* RemoteAgents;
   const reach = yield* Reach;
+  const workerSql = yield* Effect.serviceOption(SqlClient.SqlClient);
 
   const randomUuid = crypto.randomUUIDv4.pipe(Effect.orDie);
   const mintId = (tag: string, threadId: ThreadId) =>
@@ -595,16 +605,21 @@ const make = Effect.gen(function* () {
     sender: OrchestrationThreadShell,
     input: Record<string, unknown>,
     schema: Schema.Codec<A, I>,
+    direct?: DirectHome,
   ) =>
     reach.call(
       machine,
-      "agent.peers",
-      { ...input, threadId: sender.id, projectId: sender.projectId },
+      direct ? "agent.movedPeers" : "agent.peers",
+      { ...direct, ...input, threadId: sender.id, projectId: sender.projectId },
       { threadId: sender.id, threadTitle: "" },
       schema,
     );
 
-  const homePeers = (sender: OrchestrationThreadShell, homeId?: string | null) =>
+  const homePeers = (
+    sender: OrchestrationThreadShell,
+    homeId?: string | null,
+    direct?: DirectHome,
+  ) =>
     Effect.gen(function* () {
       const groups = yield* Effect.forEach(
         (yield* reach.machines).filter((machine) => !homeId || machine.id === homeId),
@@ -614,10 +629,12 @@ const make = Effect.gen(function* () {
             sender,
             { action: "list" },
             Schema.Struct({ peers: Schema.Array(AgentPeer) }),
+            direct,
           ).pipe(
             Effect.map(({ peers }) =>
               peers.map((peer) => ({
                 kind: "home" as const,
+                ...(direct ? { direct } : {}),
                 machine,
                 peer: { ...peer, machine: peer.machine ?? machine.label },
               })),
@@ -662,7 +679,19 @@ const make = Effect.gen(function* () {
     if (!project || project.assistant?.archivedAt != null)
       return yield* new PeerMessagingUnavailableError({});
     const placed = yield* placementHomeOf(sender);
-    const homes = placed ? yield* homePeers(sender, placed.machineId) : [];
+    // Resolve once for this operation. Only list discovery can fall back to
+    // the original home. Never replay a send on an ambiguous response.
+    let homes: readonly HomePeer[] = [];
+    if (placed?.machineId && placed.projectId && Option.isSome(workerSql)) {
+      const [direct] = yield* workerSql.value<DirectHome>`
+        SELECT origin, home, destination, target, move_id FROM worker_return_routes
+        WHERE thread_id=${sender.id} AND worker_project=${sender.projectId}
+          AND origin=${placed.machineId} AND home=${placed.projectId}`.pipe(
+        Effect.mapError((cause) => new ThreadSendFailedError({ cause })),
+      );
+      if (direct) homes = yield* homePeers(sender, direct.destination, direct);
+    }
+    if (!homes.length && placed) homes = yield* homePeers(sender, placed.machineId);
     const scope = peerScopeOf(sender, project);
     if (homes.length > 0 || placed || scope === null) {
       const coordinator = homes.find((item) => item.peer.role === "coordinator");
@@ -826,6 +855,7 @@ const make = Effect.gen(function* () {
           )),
         },
         AgentMessageResult,
+        target.direct,
       ).pipe(
         Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
       );
@@ -1268,6 +1298,7 @@ const make = Effect.gen(function* () {
             scope.sender,
             { action: "read", target: { agent: target.peer.threadId, turns: limit } },
             AgentReadResult,
+            target.direct,
           ).pipe(Effect.mapError(fail));
         if (target.kind === "local")
           return yield* readLocalPeer(snapshots, scope.project.id, target.thread.id, limit).pipe(

@@ -72,6 +72,48 @@ const verified = Schema.Struct({
   verified: Schema.Literal(true),
   completedWaitId: Schema.optionalKey(Schema.NonEmptyString),
 });
+const Binding = Schema.Struct({
+  destination: Schema.NonEmptyString,
+  target: Schema.NonEmptyString,
+  moveId: Schema.NonEmptyString,
+});
+const decodeBinding = Schema.decodeUnknownEffect(Binding);
+const decodeDirect = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    origin: Schema.NonEmptyString,
+    home: Schema.NonEmptyString,
+    target: Schema.NonEmptyString,
+    move_id: Schema.NonEmptyString,
+  }),
+);
+
+// Install a hint only while the original home is fenced. It conveys no
+// authority until the destination can prove this exact move is active.
+export const bindWorkerReturns = (
+  reach: ReachShape,
+  routes: readonly WorkerRoute[],
+  binding: typeof Binding.Type,
+) =>
+  Effect.forEach(
+    routes.filter((route) => !route.wait?.settled),
+    (route) =>
+      Effect.gen(function* () {
+        const worker = (yield* reach.machines).find((machine) => machine.id === route.machineId);
+        if (!worker) return yield* opFailed("Missing worker return route.");
+        const ack = yield* reach.call(
+          worker,
+          "agent.bindReturn",
+          { ...route, ...binding },
+          { threadId: "", threadTitle: "" },
+          Schema.Struct({ bound: Schema.String }),
+          { fresh: true },
+        );
+        if (ack.bound !== binding.moveId)
+          return yield* opFailed("Worker return binding was not confirmed.");
+      }),
+    { discard: true },
+  );
+
 const decodeWorker = Schema.decodeUnknownEffect(WorkerRoute);
 
 /** Probe the actual worker's execution Project and immutable first prompt on its pinned link. */
@@ -167,7 +209,25 @@ export const checkWorkerRoute = (
           AND json_extract(source_json, '$.placementHome.machineId') = ${input.origin.machineId}
           AND json_extract(source_json, '$.placementHome.projectId') = ${input.origin.projectId}`;
         if (!first.length) return yield* unverified();
-        if (!wait) return { verified: true };
+        const bind = Effect.gen(function* () {
+          const binding = yield* decodeBinding(request.input);
+          if (
+            request.caller.environmentId !== input.origin.machineId ||
+            wait?.settled ||
+            binding.destination === input.origin.machineId ||
+            binding.destination === input.machineId ||
+            !(yield* reach.machines).some((machine) => machine.id === binding.destination)
+          )
+            return yield* unverified();
+          yield* sql`INSERT INTO worker_return_routes
+            (thread_id,worker_project,origin,home,destination,target,move_id)
+            VALUES (${id},${input.projectId},${input.origin.machineId},${input.origin.projectId},
+              ${binding.destination},${binding.target},${binding.moveId})
+            ON CONFLICT(thread_id) DO UPDATE SET destination=excluded.destination,
+              target=excluded.target, move_id=excluded.move_id`;
+          return { bound: binding.moveId };
+        });
+        if (!wait) return request.op === "agent.bindReturn" ? yield* bind : { verified: true };
 
         const turn = shell.latestTurn;
         const refused = () => opFailed("The linked worker has no verified completed outcome.");
@@ -208,6 +268,7 @@ export const checkWorkerRoute = (
               SELECT 1 FROM projection_thread_messages WHERE thread_id = ${id} AND is_streaming = 1
             )`;
         if (!rows.length) return yield* refused();
+        if (request.op === "agent.bindReturn") return yield* bind;
         return { verified: true, completedWaitId: wait.id };
       }),
     );
@@ -272,6 +333,21 @@ export const routePlacedPeer = <A, E>(
   localAssociations: Effect.Effect<readonly RemoteAgentRecord[], Error> | undefined,
 ) =>
   Effect.gen(function* () {
+    if (request.op === "agent.movedPeers") {
+      const input = yield* decodeDirect(request.input);
+      const [active] = yield* sql`SELECT 1 FROM project_move_receipts
+        WHERE project_id=${input.target} AND move_id=${input.move_id}
+        AND role='target' AND phase='active' AND peer_id=${input.origin}
+        AND peer_project_id=${input.home} AND rowid=(
+          SELECT MAX(rowid) FROM project_move_receipts WHERE project_id=${input.target})`;
+      if (!active || (yield* projectMoveFenceOwner(sql, input.target)) !== null)
+        return yield* opFailed("The direct worker route is no longer active.");
+      return yield* local(request, {
+        target: input.target,
+        origin: input.origin,
+        project: input.home,
+      });
+    }
     if (request.op === "agent.peerRelay") {
       const forwarded = yield* decodeForward(request.input);
       if (forwarded.original.op !== "agent.peers")
