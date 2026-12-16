@@ -63,3 +63,49 @@ describe("machine activity", () => {
     expect(() => decodeActivity({ ...report, availableBytes: -1 })).toThrow();
   });
 });
+
+describe("machine turnover", () => {
+  const completion = {
+    projectId: "project",
+    assignmentId: "assignment",
+    phaseId: "phase",
+    attempt: 1,
+    owner: "manager",
+    completedAt: report.reportedAt,
+    duplicateReceipts: 1,
+    delayedReceipts: 0,
+  };
+
+  it("preserves individual results without exposing receipts or requiring legacy reports to change", () => {
+    expect(decodeActivity(report)).not.toHaveProperty("turnover");
+    expect(decodeActivity({ ...report, turnover: [] }).turnover).toEqual([]);
+    const turnover = [
+      { ...completion, state: "unknown" },
+      { ...completion, state: "waiting", reason: "Capacity" },
+      { ...completion, state: "started", startedAt: report.reportedAt, elapsedMs: 0 },
+    ];
+    expect(
+      decodeActivity({
+        ...report,
+        turnover: turnover.map((row) => ({ ...row, evidence: "private" })),
+      }).turnover,
+    ).toEqual(turnover);
+  });
+
+  it("rejects invalid timestamps, states, identities and counters", () => {
+    for (const invalid of [
+      { completedAt: "now" },
+      { startedAt: "late" },
+      { state: "sent" },
+      { duplicateReceipts: -1 },
+      { delayedReceipts: 1.5 },
+      { elapsedMs: -1 },
+      { owner: " " },
+      { attempt: -1 },
+    ]) {
+      expect(() =>
+        decodeActivity({ ...report, turnover: [{ ...completion, state: "unknown", ...invalid }] }),
+      ).toThrow();
+    }
+  });
+});

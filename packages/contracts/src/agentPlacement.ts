@@ -213,11 +213,30 @@ export type AgentMachinePairingResult = typeof AgentMachinePairingResult.Type;
 
 const JobText = TrimmedNonEmptyString.check(Schema.isMaxLength(512));
 
+const ActivityTime = IsoDateTime.check(
+  Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/),
+  Schema.makeFilter((value) => Number.isFinite(Date.parse(value))),
+);
+
+export const AgentMachineTurnover = Schema.Struct({
+  projectId: JobText,
+  assignmentId: JobText,
+  phaseId: JobText,
+  attempt: NonNegativeInt,
+  owner: JobText,
+  completedAt: ActivityTime,
+  state: Schema.Literals(["started", "waiting", "unknown"]),
+  startedAt: Schema.optionalKey(ActivityTime),
+  elapsedMs: Schema.optionalKey(NonNegativeInt),
+  reason: Schema.optionalKey(JobText),
+  duplicateReceipts: NonNegativeInt,
+  delayedReceipts: NonNegativeInt,
+});
+export type AgentMachineTurnover = typeof AgentMachineTurnover.Type;
+
 export const AgentMachineActivity = Schema.Struct({
-  reportedAt: IsoDateTime.check(
-    Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/),
-    Schema.makeFilter((value) => Number.isFinite(Date.parse(value))),
-  ),
+  reportedAt: ActivityTime,
+  turnover: Schema.optionalKey(Schema.Array(AgentMachineTurnover)),
   agents: Schema.Array(
     Schema.Struct({
       projectId: Schema.String,
