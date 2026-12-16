@@ -556,6 +556,73 @@ describe("AgentMachines.manage unlink and check", () => {
     }),
   );
 
+  it.effect(
+    "preserves newer client activity when a slower turnover read finishes after recovery",
+    () =>
+      Effect.gen(function* () {
+        const reading = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const peer = makePeer();
+        const h = harness({
+          placement: linkedMini,
+          peer,
+          turnover: {
+            read: ({ asOf }) =>
+              asOf === DAY_MS
+                ? Deferred.succeed(reading, undefined).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                    Effect.as(undefined),
+                  )
+                : Effect.succeed(undefined),
+          },
+        });
+        yield* h.run(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(DAY_MS);
+            yield* storeToken();
+            const machines = yield* AgentMachines;
+            const check = machines
+              .manage({ action: "check" })
+              .pipe(Effect.map((result) => result.machines[0]));
+            const slow = yield* Effect.forkChild(check);
+            yield* Deferred.await(reading);
+            peer.state.reachable = false;
+            expect((yield* check)?.status).toBe("offline");
+            yield* TestClock.adjust("200 millis");
+            const recoveredAt = iso(DAY_MS + 200);
+            peer.state.reachable = true;
+            peer.state.threads = [
+              makePeerThread("new-worker", {
+                updatedAt: recoveredAt,
+                latestTurn: {
+                  turnId: TurnId.make("new-turn"),
+                  state: "running",
+                  requestedAt: recoveredAt,
+                  startedAt: recoveredAt,
+                  completedAt: null,
+                  assistantMessageId: null,
+                },
+              }),
+            ];
+            expect((yield* check)?.activity).toMatchObject({
+              reportedAt: recoveredAt,
+              agents: [{ threadId: "new-worker" }],
+            });
+            yield* Deferred.succeed(release, undefined);
+            expect((yield* Fiber.join(slow))?.activity).toMatchObject({
+              reportedAt: iso(DAY_MS),
+              agents: [],
+            });
+            expect(machines.cachedShell?.("env-mini")?.threads.map((thread) => thread.id)).toEqual([
+              "new-worker",
+            ]);
+            peer.state.reachable = false;
+            expect(yield* check).toMatchObject({ status: "offline", lastReportedAt: recoveredAt });
+          }),
+        );
+      }),
+  );
+
   it.effect("checks disabled peers in single mode and retains only the last report offline", () => {
     const h = harness({
       placement: {

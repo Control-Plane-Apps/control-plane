@@ -2,6 +2,7 @@ import type { AgentMachineStatus, AgentMachineTurnover } from "@t3tools/contract
 import { act } from "react";
 import { create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { agentMachineStatusesById } from "./AgentMachinesSettings.logic";
 import type { AgentMachinesCheckState } from "./AgentMachinesSettings";
 import { MachineActivityView } from "./MachineActivityView";
 
@@ -95,6 +96,86 @@ describe("mounted machine turnover", () => {
     act(() => renderer.unmount());
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it("keeps two mounted clients independent across peer loss, recovery and fresh idle reports", () => {
+    let second!: ReactTestRenderer;
+    const connected = {
+      id: machine.id,
+      status: "connected",
+      matchedProjectCount: 1,
+      projectCount: 1,
+    } as const;
+    const running = (projectId: string, title: string): AgentMachineStatus => ({
+      ...connected,
+      activity: {
+        reportedAt: new Date(Date.now()).toISOString(),
+        agents: [{ projectId, projectName: projectId, threadId: "same-id", title, role: "worker" }],
+        jobs: [],
+      },
+    });
+    const report = (status: AgentMachineStatus) =>
+      view(undefined, { checkedAt: Date.now(), statuses: agentMachineStatusesById([status]) });
+    act(() => {
+      renderer.update(report(running("Alpha", "Check export")));
+      second = create(report(running("Beta", "Review design")));
+    });
+    try {
+      expect(text(renderer.root)).toContain("Check export");
+      expect(text(renderer.root)).not.toContain("Review design");
+      expect(text(second.root)).toContain("Review design");
+      expect(text(second.root)).not.toContain("Check export");
+      act(() => {
+        vi.advanceTimersByTime(5000);
+        renderer.update(report({ ...connected, status: "offline", lastReportedAt: reportedAt }));
+      });
+      expect(text(renderer.root)).toContain("Offline");
+      expect(text(renderer.root)).toContain("Activity unknown");
+      expect(text(renderer.root)).not.toContain("Check export");
+      expect(text(second.root)).toContain("Review design");
+      act(() => {
+        vi.advanceTimersByTime(5000);
+        renderer.update(report(running("Alpha", "Recheck export")));
+      });
+      expect(text(renderer.root)).toContain("Recheck export");
+      expect(text(renderer.root)).not.toContain("Offline");
+      act(() => {
+        vi.advanceTimersByTime(55000);
+        renderer.update(
+          report({
+            ...connected,
+            activity: {
+              reportedAt: new Date(Date.now()).toISOString(),
+              agents: [],
+              jobs: [],
+              reason: "Release in progress",
+            },
+          }),
+        );
+      });
+      expect(text(renderer.root)).toContain("Idle");
+      expect(text(renderer.root)).toContain("Release in progress");
+      expect(text(renderer.root)).not.toContain("No reason");
+      expect(text(second.root)).toContain("Stale report");
+      expect(text(second.root)).not.toContain("Review design");
+      act(() =>
+        second.update(
+          report({
+            ...connected,
+            activity: {
+              reportedAt: new Date(Date.now()).toISOString(),
+              agents: [],
+              jobs: [],
+            },
+          }),
+        ),
+      );
+      expect(text(second.root)).toContain("No reason for inactivity reported.");
+      expect(text(second.root)).not.toContain("Release in progress");
+      expect(text(renderer.root)).toContain("Release in progress");
+    } finally {
+      act(() => second.unmount());
+    }
   });
 
   it("updates staggered completions independently while a sibling remains active", () => {
