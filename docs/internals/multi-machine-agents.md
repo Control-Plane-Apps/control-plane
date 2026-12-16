@@ -190,7 +190,13 @@ file may remain readable until its deadline, at most six seconds from collection
 - On Mac, supply the native `measure()` tuple and active locked peak tuples from
   `mac-check-capacity.py`. Exclude this server's own envelope from peer reservations.
   The owner must verify holds, disk demand, swap and responsiveness at launch on both paths.
-- Supply a measured incremental peak per destination Project, including provider children,
+- Provide `demand.history` and `demand.current` using the complete process windows in
+  `scripts/agent-demand.ts`. Bind each process to its kernel birth identity. Sample exclusive
+  CPU counters over the same interval as host idle CPU. Only private resident bytes the
+  controller already charges can offset a claim. The earliest profile expiry bounds the offer.
+  Incomplete snapshots and mixed measurement sources close admission.
+- Alternatively, the owner can provide `forecasts` and `attributed` together. Supply a
+  measured incremental peak per destination Project, including provider children,
   with a measurement reference. Use process group or cgroup accounting joined to the
   thread and request to credit only resources already included in that same sample.
   An empty attribution map charges all claims in full. Missing inputs close admission.

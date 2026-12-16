@@ -5,6 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import * as Schema from "effect/Schema";
+import { buildAgentDemand } from "./agent-demand.ts";
 
 const G = 2 ** 30;
 const n = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
@@ -151,7 +152,18 @@ function remainingCI(report: ReturnType<typeof report121>) {
 }
 
 export function buildCapacity(target: Destination, raw: unknown, now: number) {
-  const input = decode(raw);
+  // Resolve the entire profile from one source. An incomplete measurement
+  // must never fall back to a caller-supplied peak or unrelated credits.
+  let snapshot = raw;
+  if (typeof raw === "object" && raw !== null && "demand" in raw) {
+    requireSafe(!("forecasts" in raw || "attributed" in raw), "ambiguous demand sources");
+    const at = Schema.decodeUnknownSync(
+      Schema.Struct({ sampledAt: positive, expiresAt: positive }),
+    )(raw);
+    const measured = buildAgentDemand(target, raw.demand, at.sampledAt);
+    snapshot = { ...raw, ...measured, expiresAt: Math.min(at.expiresAt, measured.expiresAt) };
+  }
+  const input = decode(snapshot);
   const { source, machine, environmentId, sampledAt, boot } = input;
   requireSafe(
     machine === target.machine && environmentId === target.environmentId && boot === target.boot,
@@ -300,7 +312,13 @@ export function publishCapacity(
     replace(decision);
     return decision;
   } catch (error) {
-    const sampledAt = Date.now();
+    let sampledAt = Date.now();
+    try {
+      const timestamp = clock();
+      if (Number.isSafeInteger(timestamp) && timestamp > 0) sampledAt = timestamp;
+    } catch {
+      // Even a failed owner clock must invalidate the previous decision.
+    }
     replace({
       environmentId: target.environmentId,
       sampledAt,

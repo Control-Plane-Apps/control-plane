@@ -5,6 +5,53 @@ import { G, mac, office, target } from "./agent-capacity.fixtures.ts";
 
 const now = 1800000000000;
 describe("controller publication", () => {
+  it("binds measured demand, attribution and profile expiry to the same host publication", () => {
+    for (const input of [office(now), mac(now)]) {
+      const { forecasts, attributed, ...host } = input;
+      const ticksPerSecond = input.machine === "Mac16,1" ? 1e9 : 100;
+      const provider = { pid: 1, start: "birth" };
+      const row = {
+        ...provider,
+        parent: null,
+        before: { start: "birth", cpu: 0, rssBytes: 0 },
+        cpu: ticksPerSecond / 4,
+        rssBytes: G / 4,
+        chargedPrivateBytes: G / 8,
+      };
+      const current = {
+        machine: host.machine,
+        environmentId: host.environmentId,
+        boot: host.boot,
+        sampledAt: now,
+        elapsedMs: 1000,
+        ticksPerSecond,
+        complete: true,
+        roots: [{ ...provider, projectId: "alpha", threadId: "first", requestId: "request" }],
+        processes: [row, { ...row, pid: 2, parent: provider }],
+      };
+      const history = [
+        { ...current, sampledAt: now - 10000, measurement: "provider + child", expiresAt: now + 500 },
+      ];
+      const demand = { history, current };
+      const envelope = { bytes: (G * 3) / 4, millicores: 1000 };
+      const publication = buildCapacity(input, { ...host, demand, envelope }, now);
+      expect(publication.expiresAt).toBe(now + 500);
+      expect(publication.projects.alpha).toEqual({ bytes: G / 2, millicores: 500 });
+      const claim = {
+        thread_id: "first",
+        request_id: "request",
+        peak_bytes: G / 2,
+        peak_millicores: 500,
+      };
+      const inspect = (request_id: string) =>
+        evaluateCapacity(publication, host.environmentId, "alpha", now, [{ ...claim, request_id }]);
+      expect(inspect("request")).toHaveProperty("offer.headroom", 1);
+      expect(inspect("second")).toHaveProperty("reason");
+      expect(() => buildCapacity(input, { ...host, forecasts, attributed, demand }, now)).toThrow();
+      const incomplete = { ...demand, current: { ...current, complete: false } };
+      expect(() => buildCapacity(input, { ...host, demand: incomplete }, now)).toThrow();
+    }
+  });
   it("uses the Office-1 broker transition and actual ancestor room without a Windows RAM floor", () => {
     for (const delta of [0, 0.75, 1.5, 0.75, 0]) {
       const input = office(now, false, delta * G);
