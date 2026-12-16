@@ -1,4 +1,5 @@
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { join } from "node:path";
 import * as NodeCrypto from "node:crypto";
 import {
   HostProcessEnvironment,
@@ -6,7 +7,12 @@ import {
   HostProcessPlatform,
 } from "@t3tools/shared/hostProcess";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
-import { ProjectId, type OrchestrationProjectShell } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  type OrchestrationProjectShell,
+} from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 
@@ -22,6 +28,10 @@ import * as HttpClient from "effect/unstable/http/HttpClient";
 import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { ClaudePlanChoiceStore } from "../claudePlans/choiceStore.ts";
+import { CLAUDE_PLAN_PEER_PATH } from "../claudePlans/peer.ts";
+import { LINK_SCOPE_DENIED_HEADER } from "./linkToken.ts";
+import { placeAgent } from "./placement.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -70,6 +80,9 @@ interface PeerState {
   reachable: boolean;
   workspace: { root: string; branch: string; commit: string };
   idle: boolean;
+  planStatus: 401 | 403;
+  scopeDenied: boolean;
+  shellDenied: boolean;
   tokenStatus: number;
   renewStatus: number;
   renewRefusal: string | null;
@@ -90,6 +103,9 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
     reachable: true,
     workspace: { root: "/original", branch: "feature", commit: "a".repeat(40) },
     idle: true,
+    planStatus: 403,
+    scopeDenied: false,
+    shellDenied: false,
     tokenStatus: 200,
     renewStatus: 200,
     renewRefusal: null,
@@ -143,6 +159,17 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
               message: "no",
             });
       }
+      if (url.pathname === CLAUDE_PLAN_PEER_PATH) {
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response("Refused", {
+              status: state.planStatus,
+              headers: state.scopeDenied ? { [LINK_SCOPE_DENIED_HEADER]: "1" } : {},
+            }),
+          ),
+        );
+      }
       if (url.pathname === "/api/agent-machine/renew") {
         if (state.renewRefusal !== null) return answer(409, { error: state.renewRefusal });
         if (state.renewStatus !== 200) return answer(state.renewStatus, {});
@@ -180,6 +207,14 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
         return answer(200, { workspace: state.workspace, idle: state.idle });
       }
       if (url.pathname === "/api/orchestration/shell") {
+        if (state.shellDenied) {
+          return answer(403, {
+            _tag: "EnvironmentScopeRequiredError",
+            code: "insufficient_scope",
+            requiredScope: "orchestration:read",
+            traceId: "synthetic",
+          });
+        }
         return answer(200, {
           snapshotSequence: 1,
           projects: state.projects,
@@ -238,6 +273,7 @@ const harness = (input: HarnessInput = {}) => {
       A,
       E,
       | AgentMachines
+      | ServerConfig.ServerConfig
       | RemoteAgentStore
       | ServerSettings.ServerSettingsService
       | ServerSecretStore.ServerSecretStore
@@ -893,6 +929,96 @@ describe("AgentMachines.manage unlink and check", () => {
 
 describe("AgentMachines.placementInputs", () => {
   const project = { id: HOME_PROJECT_ID, title: "Acme", workspaceRoot: "/work/acme" };
+
+  const planHarness = (overrides: Partial<PeerState>) =>
+    harness({
+      placement: {
+        claudePlanOwnerEnvironmentId: EnvironmentId.make("env-home"),
+        agentPlacement: { mode: "balanced", machines: linkedMini.agentPlacement.machines },
+      },
+      peer: makePeer(overrides),
+    });
+
+  const syncPlan = Effect.gen(function* () {
+    const machines = yield* AgentMachines;
+    if (!machines.syncClaudePlans) throw new Error("Missing plan sync");
+    yield* machines.syncClaudePlans;
+  });
+
+  const seedAndSyncPlan = Effect.gen(function* () {
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const db = new ClaudePlanChoiceStore(join(stateDir, "claude-plan-choices.sqlite"));
+    try {
+      db.set("env-home", "claudeAgent", "projects", 0, "work", "1".repeat(64));
+      yield* syncPlan;
+      expect(db.receipt("env-home", "env-mini", "claudeAgent", "projects", 1)).toBe("waiting");
+    } finally {
+      db.close();
+    }
+  });
+
+  const placeCodex = Effect.gen(function* () {
+    const machines = yield* AgentMachines;
+    const requested = "Mac Mini";
+    const inputs = yield* machines.placementInputs(
+      {
+        ...project,
+        baseModel: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
+      },
+      { requested },
+    );
+    return placeAgent({ ...inputs, requested });
+  });
+
+  it.effect("places Codex after a refused background plan sync with a cold cache", () => {
+    const h = planHarness({});
+    return h.run(
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        yield* storeToken();
+        yield* seedAndSyncPlan;
+        expect((yield* machines.healthOf("env-mini")).status).toBe("unknown");
+        expect(yield* placeCodex).toMatchObject({ kind: "placed", machineId: "env-mini" });
+        expect(h.peer.requests.map((r) => r.path)).toEqual([
+          "/.well-known/t3/environment",
+          CLAUDE_PLAN_PEER_PATH,
+          "/api/orchestration/shell",
+        ]);
+        expect((yield* machines.healthOf("env-mini")).status).toBe("connected");
+      }),
+    );
+  });
+
+  for (const [reason, overrides, status] of [
+    ["wrong identity", { descriptor: descriptorBody("other") }, "wrong-environment"],
+    ["offline peer", { reachable: false }, "offline"],
+    ["missing link", {}, "needs-relink"],
+    ["invalid token", { planStatus: 401 }, "needs-relink"],
+    ["invalid link scopes", { scopeDenied: true }, "needs-relink"],
+    ["shell refusal", { shellDenied: true }, "needs-relink"],
+  ] as const) {
+    it.effect("rejects placement after plan sync with " + reason, () => {
+      const h = planHarness(overrides);
+      return h.run(
+        Effect.gen(function* () {
+          const machines = yield* AgentMachines;
+          if (reason !== "missing link") yield* storeToken();
+          yield* seedAndSyncPlan;
+          expect((yield* placeCodex).kind).toBe("rejected");
+          expect((yield* machines.healthOf("env-mini")).status).toBe(status);
+          const shells = () => h.peer.requests.filter((r) => r.path === "/api/orchestration/shell");
+          expect(shells()).toHaveLength(reason === "shell refusal" ? 1 : 0);
+          if (reason === "shell refusal") {
+            yield* syncPlan;
+            expect(h.peer.requests.filter((r) => r.path === CLAUDE_PLAN_PEER_PATH)).toHaveLength(2);
+            expect((yield* machines.healthOf("env-mini")).status).toBe("needs-relink");
+            expect((yield* placeCodex).kind).toBe("rejected");
+            expect(shells()).toHaveLength(1);
+          }
+        }),
+      );
+    });
+  }
 
   it.effect("stays local without probing when every agent runs here", () => {
     const h = harness({ placement: linkedMini });

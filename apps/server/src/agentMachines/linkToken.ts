@@ -19,6 +19,9 @@ export const LINK_RENEW_ROUTE_PATH = "/api/agent-machine/renew";
 /** Path a holder posts a token to once it no longer needs it; revokes that token only. */
 export const LINK_RETIRE_ROUTE_PATH = "/api/agent-machine/retire";
 
+/** Distinguish a link scope failure from a route's own permission check. */
+export const LINK_SCOPE_DENIED_HEADER = "x-t3-link-scope-denied";
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** How long one link token lasts. Matches the session default, so links from 0.0.91 behave the same. */
 export const LINK_TOKEN_TTL = Duration.days(30);

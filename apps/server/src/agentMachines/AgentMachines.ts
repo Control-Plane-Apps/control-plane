@@ -363,8 +363,9 @@ const make = Effect.gen(function* () {
       return result;
     }).pipe(
       withHttp,
-      Effect.tapError((error) =>
-        record(machineId, {
+      Effect.tapError((error) => {
+        if (error.kind === "plan-forbidden") return Effect.void;
+        return record(machineId, {
           status:
             error.kind === "unauthorized"
               ? "needs-relink"
@@ -375,8 +376,11 @@ const make = Effect.gen(function* () {
                   : "offline",
           detail: error.detail,
           ...(error.kind === "timeout" ? { timedOut: true } : {}),
-        }).pipe(Effect.tap(() => Effect.sync(() => identities.delete(machineId)))),
-      ),
+        }).pipe(
+          Effect.tap(() => Effect.sync(() => identities.delete(machineId))),
+          Effect.asVoid,
+        );
+      }),
     );
 
   const shell: AgentMachinesShape["shell"] = (machineId, options) =>

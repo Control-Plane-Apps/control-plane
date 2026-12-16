@@ -30,6 +30,7 @@ import {
   linkSubjectHolder,
   isLinkTokenScopes,
   LINK_HOLDER_ID_PATTERN,
+  LINK_SCOPE_DENIED_HEADER,
   LINK_RENEW_ROUTE_PATH,
   LINK_RETIRE_ROUTE_PATH,
 } from "./linkToken.ts";
@@ -65,7 +66,12 @@ const authenticateLinkToken = Effect.gen(function* () {
     return { reject: HttpServerResponse.text("Unauthorized", { status: 401 }) } as const;
   }
   if (session.method !== "bearer-access-token" || !isLinkTokenScopes(session.scopes)) {
-    return { reject: HttpServerResponse.text("Forbidden", { status: 403 }) } as const;
+    return {
+      reject: HttpServerResponse.text("Forbidden", {
+        status: 403,
+        headers: { [LINK_SCOPE_DENIED_HEADER]: "1" },
+      }),
+    } as const;
   }
   return { auth, request, session } as const;
 });
