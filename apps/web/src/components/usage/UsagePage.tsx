@@ -409,9 +409,9 @@ export function UsagePage() {
                 </section>
 
                 <div className="grid items-start gap-4 xl:grid-cols-2">
-                  <section className="flex h-full flex-col gap-3 rounded-xl border border-border bg-card p-5">
+                  <section className="@container flex h-full min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-5">
                     <h2 className="text-sm font-medium text-foreground">Totals</h2>
-                    <div className="grid grid-cols-2 gap-x-4 gap-y-4 py-1 2xl:grid-cols-4">
+                    <div className="grid grid-cols-1 gap-4 py-1 @min-[25rem]:grid-cols-2 @min-[51rem]:grid-cols-4">
                       <Metric label="Cost" value={formatUsd(merged.costUsd)} />
                       <Metric label="Processed tokens" value={formatTokens(merged.totalTokens)} />
                       <Metric
@@ -625,7 +625,9 @@ function Metric({ label, value }: { readonly label: string; readonly value: stri
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
       <span className="text-xs text-muted-foreground">{label}</span>
-      <span className="text-2xl font-semibold text-foreground tabular-nums">{value}</span>
+      <span className="text-2xl font-semibold text-foreground tabular-nums wrap-anywhere">
+        {value}
+      </span>
     </div>
   );
 }
