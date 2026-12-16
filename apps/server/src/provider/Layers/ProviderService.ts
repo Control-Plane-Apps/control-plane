@@ -54,7 +54,9 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import { verifiedRemoteManager } from "../../agentMachines/remoteManager.ts";
 import { appendUserInputAttachmentPaths } from "../userInputAttachments.ts";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import * as ServerConfig from "../../config.ts";
@@ -488,6 +490,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   const directory = yield* ProviderSessionDirectory.ProviderSessionDirectory;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const lineage = Option.getOrUndefined(yield* Effect.serviceOption(AgentLineage));
+  const sql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
   const projectionQuery = yield* Effect.serviceOption(
     ProjectionSnapshotQuery.ProjectionSnapshotQuery,
   );
@@ -974,6 +977,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             threadId,
             projection: projectionQuery.value,
             lineage,
+            verifyPlacedManager: sql ? (id) => verifiedRemoteManager(sql, id) : undefined,
             readFile: readFileOrEmpty,
             listFiles: listFilesOrEmpty,
             // The Memory Ledger's pinned indexes: global, then this Project's scope.

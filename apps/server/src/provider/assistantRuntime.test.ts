@@ -193,6 +193,10 @@ describe("buildAssistantRuntimeBlock", () => {
       expect(coordinator?.[format]).toContain("Independently verify consolidated evidence");
       expect(coordinator?.[format]).toContain("Resolve cross-team priorities");
       expect(coordinator?.[format]).toContain("use managers as soon as");
+      expect(coordinator?.[format]).toContain("Pass both manager: true and standing: true");
+      expect(coordinator?.[format]).toContain("standing: true alone for legacy pinned roles");
+      expect(standing?.[format]).not.toContain("Pass both manager: true and standing: true");
+      expect(worker?.[format]).not.toContain("Pass both manager: true and standing: true");
       expect(coordinator?.[format]).toContain('Title new manager threads "manager: "');
       expect(coordinator?.[format]).toContain("within available capacity");
       expect(coordinator?.[format]).toContain("only to the owning manager");

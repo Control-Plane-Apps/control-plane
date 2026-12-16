@@ -5373,13 +5373,14 @@ describe("agents capability", () => {
     readonly threadId: ThreadId;
     readonly pinnedAt?: string;
     readonly assistant: boolean;
+    readonly placement?: "verified" | "pin-only";
   }) =>
     Effect.gen(function* () {
       const thread = {
         ...(yield* decodeBrowserAccessThreadShell({
           id: options.threadId,
           projectId,
-          title: "Agents capability",
+          title: options.placement ? "manager: Reports" : "Agents capability",
           modelSelection: createModelSelection(codexInstanceId, "gpt-5.4"),
           runtimeMode: "full-access",
           branch: null,
@@ -5404,6 +5405,17 @@ describe("agents capability", () => {
         scripts: [],
         createdAt: "2026-01-01T00:00:00.000Z",
         updatedAt: "2026-01-01T00:00:00.000Z",
+      };
+      const placementHome = { machineId: "home", projectId: ProjectId.make("home-project") };
+      const first = {
+        id: MessageId.make(`cp-agent-message:${coordinatorId}:reports`),
+        role: "user" as const,
+        source: { kind: "agent" as const, threadId: coordinatorId, placementHome },
+        text: "Coordinate reports",
+        turnId: null,
+        streaming: false,
+        createdAt: thread.createdAt,
+        updatedAt: thread.createdAt,
       };
       const issued: Array<ReadonlyArray<string>> = [];
       const codex = makeFakeCodexAdapter();
@@ -5431,6 +5443,15 @@ describe("agents capability", () => {
           Layer.mock(ProjectionSnapshotQuery.ProjectionSnapshotQuery)({
             getThreadShellById: () => Effect.succeedSome(thread),
             getProjectShellById: () => Effect.succeedSome(project),
+            getThreadDetailById: () =>
+              Effect.succeedSome({
+                ...thread,
+                deletedAt: null,
+                messages: options.placement ? [first] : [],
+                activities: [],
+                checkpoints: [],
+                proposedPlans: [],
+              }),
           }),
         ),
         Layer.provide(defaultServerSettingsLayer),
@@ -5442,21 +5463,73 @@ describe("agents capability", () => {
             ProviderEventLoggers.NoOpProviderEventLoggers,
           ),
         ),
+        Layer.provideMerge(SqlitePersistenceMemory),
       );
       yield* Effect.gen(function* () {
         const provider = yield* ProviderService.ProviderService;
+        const sql = yield* SqlClient.SqlClient;
+        if (options.placement) {
+          const identity = { ...placementHome, creatorThreadId: coordinatorId };
+          const metadata = options.placement === "verified" ? { remoteManager: identity } : {};
+          yield* sql`INSERT INTO projection_projects
+            (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+            VALUES (${projectId}, 'Acme', '/fixture', '[]', ${thread.createdAt}, ${thread.createdAt})`;
+          yield* sql`INSERT INTO projection_threads
+            (thread_id, project_id, title, model_selection_json, created_at, updated_at, pinned_at)
+            VALUES (${thread.id}, ${projectId}, ${thread.title}, ${encodeJson(thread.modelSelection)},
+              ${thread.createdAt}, ${thread.createdAt}, ${thread.pinnedAt})`;
+          yield* sql`INSERT INTO orchestration_events
+            (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, command_id,
+             actor_kind, payload_json, metadata_json)
+            VALUES ('creation', 'thread', ${thread.id}, 1, 'thread.created', ${thread.createdAt},
+              ${`cp-agent-create:${coordinatorId}:reports`}, 'system',
+              ${encodeJson({ projectId, createdAt: thread.createdAt })}, ${encodeJson(metadata)})`;
+          yield* sql`INSERT INTO projection_thread_messages
+            (message_id, thread_id, role, text, is_streaming, created_at, updated_at, source_json)
+            VALUES (${first.id}, ${thread.id}, 'user', ${first.text}, 0, ${first.createdAt},
+              ${first.updatedAt}, ${encodeJson(first.source)})`;
+        }
         yield* provider.startSession(options.threadId, {
           provider: CODEX_DRIVER,
           providerInstanceId: codexInstanceId,
           threadId: options.threadId,
           runtimeMode: "full-access",
         });
+        if (options.placement === "verified") {
+          // Recover a lost adapter twice. The second recovery must consult
+          // durable evidence even if the mocked shell still has the old pin.
+          yield* codex.stopAll();
+          yield* provider.sendTurn({ threadId: thread.id, input: "resume", attachments: [] });
+          yield* sql`UPDATE projection_threads SET pinned_at = NULL WHERE thread_id = ${thread.id}`;
+          yield* codex.stopAll();
+          yield* provider.sendTurn({ threadId: thread.id, input: "recheck", attachments: [] });
+        }
         yield* provider.stopSession({ threadId: options.threadId });
       }).pipe(Effect.provide(providerLayer));
       return issued;
     });
 
-  it.effect("grants agents to the coordinator and standing agents only", () =>
+  it.effect("rechecks a linked manager's durable grant before each credential", () =>
+    Effect.gen(function* () {
+      const options = {
+        threadId: asThreadId("linked-manager"),
+        assistant: false,
+        pinnedAt: "2026-01-02T00:00:00.000Z",
+      };
+      const verified = yield* capabilitiesFor({ ...options, placement: "verified" });
+      assert.deepEqual(
+        verified.map((caps) => caps.includes("agents")),
+        [true, true, false],
+      );
+      const ordinary = yield* capabilitiesFor({ ...options, placement: "pin-only" });
+      assert.deepEqual(
+        ordinary.map((caps) => caps.includes("agents")),
+        [false],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("grants local agents capability only to coordinators and standing agents", () =>
     Effect.gen(function* () {
       const coordinator = yield* capabilitiesFor({ threadId: coordinatorId, assistant: true });
       const standing = yield* capabilitiesFor({

@@ -28,6 +28,7 @@ export interface PlacedAgentContextInput {
   readonly title: string;
   readonly message: string;
   readonly homeLabel: string;
+  readonly manager?: boolean | undefined;
 }
 
 /**
@@ -68,6 +69,7 @@ export const makePlacedAgentContextLoader = Effect.gen(function* () {
         title: input.title,
         message: input.message,
         homeLabel: input.homeLabel,
+        manager: input.manager,
         readFile,
         listFiles,
         extraMemoryDirs: ledgerMemoryDirs(
