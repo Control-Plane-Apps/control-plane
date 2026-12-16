@@ -1461,6 +1461,44 @@ describe("AgentCompletionReactor", () => {
   );
 
   test(
+    "retries the only failed push on idle after Move to Tasks without restarting",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.createProject;
+      const worker = A("markerless-worker");
+      const request = M("markerless-request");
+      const messageId = pushIdOf(worker, request);
+      yield* f.createThread(worker, "Worker", { createdBy: COORDINATOR });
+      yield* f.request(worker, request, COORDINATOR);
+      yield* f.finishTurn(worker, T("worker-turn"), "Needs review.");
+      yield* f.withReactor((drain) =>
+        Effect.gen(function* () {
+          assert.strictEqual(yield* f.turnStartsOf(messageId), 1);
+          yield* f.dispatch({
+            type: "project.meta.update",
+            commandId: CommandId.make(f.nextId("move-to-tasks")),
+            projectId: PROJECT,
+            assistant: null,
+          });
+          yield* f.setSession(COORDINATOR, "starting", null);
+          yield* f.appendActivity(COORDINATOR, "provider.turn.start.failed", {
+            requestId: messageId,
+            detail: "Temporary provider failure",
+          });
+          yield* drain;
+          assert.isEmpty(yield* f.receipts("cp-retry:"));
+          yield* f.setSession(COORDINATOR, "ready", null);
+          yield* drain;
+          assert.strictEqual(yield* f.turnStartsOf(messageId), 2);
+          assert.deepStrictEqual(yield* f.receipts("cp-retry:"), [
+            `accepted cp-retry:${messageId}`,
+          ]);
+        }),
+      );
+    }),
+  );
+
+  test(
     "still starts held deliveries after Move to Tasks, across a restart",
     Effect.gen(function* () {
       const f = yield* makeFixture;

@@ -99,7 +99,7 @@ import {
 } from "../../textGeneration/ThreadTitleContext.ts";
 import { canReplaceThreadTitle, DEFAULT_THREAD_TITLE } from "../threadTitles.ts";
 import { resultBatch } from "../../persistence/Layers/ProjectionThreadMessages.ts";
-import { agentPushId, agentStopId } from "../agentProtocol.ts";
+import { AGENT_PUSH_MESSAGE_PREFIX, agentPushId, agentStopId } from "../agentProtocol.ts";
 import { openStatusesForAgent } from "../statusFreshness.ts";
 import { AGENT_PEER_FYI_KIND, peerFyiDigest } from "../agentPeers.ts";
 import {
@@ -2408,7 +2408,8 @@ const make = Effect.gen(function* () {
         else {
           // Stop may have committed while an ordinary session was spawning,
           // before its queued shutdown runs. Match only this managed request
-          // or a shutdown after this start. Human steers need no pending slot.
+          // or a shutdown after this start. For results, the same untargeted
+          // interrupt that bars retry also cancels the entire pending send.
           const owner = message.source?.kind === "agent" ? message.source.replyTo : undefined;
           if (owner || isAgentPushMessageId(event.payload.messageId)) {
             const stopId = owner ? agentStopId(owner, thread.id, event.payload.messageId) : null;
@@ -2418,7 +2419,11 @@ const make = Effect.gen(function* () {
               UNION ALL
               SELECT 1 FROM orchestration_events
               WHERE aggregate_kind = 'thread' AND stream_id = ${thread.id}
-                AND sequence > ${event.sequence} AND event_type = 'thread.session-stop-requested'
+                AND sequence > ${event.sequence}
+                AND (event_type = 'thread.session-stop-requested'
+                  OR (${isAgentPushMessageId(event.payload.messageId) ? 1 : 0} = 1
+                    AND event_type = 'thread.turn-interrupt-requested'
+                    AND json_extract(payload_json, '$.turnId') IS NULL))
               LIMIT 1`;
             // Skip success hooks and failure retries. Stop owns the transition.
             if (canceled.length) return yield* Effect.interrupt;
@@ -2472,6 +2477,21 @@ const make = Effect.gen(function* () {
   const processTurnInterruptRequested = Effect.fn("processTurnInterruptRequested")(function* (
     event: Extract<ProviderIntentEvent, { type: "thread.turn-interrupt-requested" }>,
   ) {
+    // Native interrupts act on the whole session. A delayed interrupt for
+    // an older turn must leave a pending result alone.
+    if (event.payload.turnId !== undefined) {
+      const pending = yield* sql`
+        SELECT 1 FROM projection_turns
+        WHERE thread_id = ${event.payload.threadId} AND state = 'pending' AND turn_id IS NULL
+          AND pending_message_id GLOB ${AGENT_PUSH_MESSAGE_PREFIX + "*"}
+          AND checkpoint_turn_count IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM projection_thread_sessions
+            WHERE thread_id = ${event.payload.threadId} AND active_turn_id = ${event.payload.turnId}
+          )
+        LIMIT 1`;
+      if (pending.length) return;
+    }
     yield* cancelTurnsAfterCompaction(
       event.payload.threadId,
       "Context compaction was interrupted. Send this message again to continue.",

@@ -1759,6 +1759,86 @@ describe("ProviderCommandReactor", () => {
       }),
   );
 
+  effectIt.effect.each(["untargeted", "older turn"] as const)(
+    "handles an interrupt during an ordinary result batch spawn (%s)",
+    (target) =>
+      Effect.gen(function* () {
+        const spawning = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const harness = yield* Effect.promise(() =>
+          createHarness({
+            startSessionEffect: (session) =>
+              Deferred.succeed(spawning, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.as(session),
+              ),
+          }),
+        );
+        const threadId = ThreadId.make("thread-1");
+        const worker = ThreadId.make("worker");
+        const createdAt = "2026-01-01T00:00:00.000Z";
+        const append = (id: string) => {
+          const messageId = asMessageId(agentPushId(worker, id));
+          return harness.engine.dispatch({
+            type: "thread.message.user.append",
+            commandId: CommandId.make(messageId),
+            threadId,
+            message: {
+              messageId,
+              text: "Result " + id,
+              attachments: [],
+              source: { kind: "agent", threadId: worker, replyPath: [threadId, worker] },
+            },
+            createdAt,
+          });
+        };
+        const deliver = () =>
+          harness.runEffect(
+            Effect.gen(function* () {
+              const reactor = yield* AgentCompletionReactor.AgentCompletionReactor;
+              yield* reactor.start();
+              yield* reactor.drain;
+            }).pipe(
+              Effect.scoped,
+              Effect.provide(AgentCompletionReactor.layer),
+              Effect.provideService(OrchestrationEngineService, harness.engine),
+            ),
+          );
+        yield* append("one");
+        yield* append("two");
+        yield* Effect.promise(deliver);
+        yield* Deferred.await(spawning);
+        yield* harness.engine.dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("interrupt-in-spawn"),
+          threadId,
+          ...(target === "older turn" ? { turnId: asTurnId("old") } : {}),
+          createdAt,
+        });
+        yield* Deferred.succeed(release, undefined);
+        yield* Effect.promise(harness.drain);
+        const pending = yield* Effect.promise(harness.readPendingTurnStarts);
+        if (target === "older turn") {
+          expect(pending).toEqual([{ threadId }]);
+          expect(harness.interruptTurn).not.toHaveBeenCalled();
+          expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+          expect(harness.sendTurn).toHaveBeenCalledWith(
+            expect.objectContaining({ input: expect.stringContaining("Result two") }),
+          );
+          return;
+        }
+        expect(pending).toEqual([]);
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        yield* append("independent");
+        yield* Effect.promise(deliver);
+        yield* Effect.promise(harness.drain);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        expect(harness.sendTurn).toHaveBeenCalledWith(
+          expect.objectContaining({ input: expect.stringContaining("Result independent") }),
+        );
+      }),
+  );
+
   effectIt.effect("projects starting before a slow provider session finishes", () =>
     Effect.gen(function* () {
       const releaseStart = yield* Deferred.make<void>();

@@ -564,6 +564,18 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     `,
   });
 
+  // A failed push already has its start receipt. It can be the only
+  // remaining work when the recipient next becomes idle without a marker.
+  const hasFailedPush = sql`EXISTS (
+    SELECT 1 FROM projection_thread_activities a
+    WHERE a.thread_id = r.thread_id AND a.kind = 'provider.turn.start.failed'
+      AND json_extract(a.payload_json, '$.requestId') GLOB ${pushPattern}
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_command_receipts retry
+        WHERE retry.command_id = ${AGENT_DELIVERY_RETRY_PREFIX} || json_extract(a.payload_json, '$.requestId')
+      )
+  )`;
+
   // Held deliveries outlive a Project's marker (Move to Tasks), so these find
   // them without one: per thread on a turn end, and across Projects at startup.
   const findThreadHasHeldDelivery = SqlSchema.findOne({
@@ -573,6 +585,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       SELECT EXISTS (
         SELECT 1 FROM projection_thread_messages m
         WHERE m.thread_id = ${threadId} AND ${isDelivery} AND ${notStarted}
+      ) OR EXISTS (
+        SELECT 1 FROM projection_threads r WHERE r.thread_id = ${threadId} AND ${hasFailedPush}
       ) AS "held"
     `,
   });
@@ -589,15 +603,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       -- Include markerless Projects too. findDeliveries still verifies the
       -- precise adoption, Stop and retry boundaries before starting anything.
       SELECT r.project_id FROM projection_threads r
-      WHERE r.deleted_at IS NULL AND r.archived_at IS NULL AND EXISTS (
-        SELECT 1 FROM projection_thread_activities a
-        WHERE a.thread_id = r.thread_id AND a.kind = 'provider.turn.start.failed'
-          AND json_extract(a.payload_json, '$.requestId') GLOB ${pushPattern}
-          AND NOT EXISTS (
-            SELECT 1 FROM orchestration_command_receipts retry
-            WHERE retry.command_id = ${AGENT_DELIVERY_RETRY_PREFIX} || json_extract(a.payload_json, '$.requestId')
-          )
-      )
+      WHERE r.deleted_at IS NULL AND r.archived_at IS NULL AND ${hasFailedPush}
     `,
   });
 
