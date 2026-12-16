@@ -77,7 +77,7 @@ function extraReceipts(row: TurnoverRow | undefined, kind: "started" | "complete
   return Math.max(0, count - 1);
 }
 
-/** Supply canonical UTC timestamps and globally unique event IDs from the native journal.
+/** Supply one scoped native journal with canonical UTC timestamps and journal-local event IDs.
  * Without a timestamped completion there is no reportable completedAt. */
 export function buildTurnoverEvidence(
   rows: readonly TurnoverRow[],

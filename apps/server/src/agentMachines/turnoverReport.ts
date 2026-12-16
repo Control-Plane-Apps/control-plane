@@ -57,26 +57,31 @@ export function turnoverForReport(
         return undefined;
 
       const peers = new Map(projects.map((p) => [p.projectId, p.peerProjectId]));
-      const owners = new Set<string>();
-      for (const scope of sample.owners) {
-        if (!peers.has(scope.projectId) || peers.get(scope.projectId) !== scope.peerProjectId)
-          continue;
-        owners.add(JSON.stringify([scope.projectId, scope.owner]));
-      }
-      const inScope = (row: Pick<TurnoverRow, "projectId" | "owner" | "destinationId">) =>
-        row.destinationId === destinationId &&
-        owners.has(JSON.stringify([row.projectId, row.owner]));
-      const completions = sample.completions.filter(inScope);
-      if (sample.completions.length && !completions.length) return undefined;
-      // Filtering must not turn a conflicting foreign event into unique proof.
-      const starts = sample.starts.filter(inScope);
-      const ids = new Set([...completions, ...starts].map((event) => event.eventId));
-      if (
-        sample.completions.some((c) => !inScope(c) && ids.has(c.eventId)) ||
-        sample.starts.some((s) => !inScope(s) && (ids.has(s.eventId) || ids.has(s.completionId)))
-      )
-        return undefined;
-      const evidence = buildTurnoverEvidence(sample.rows.filter(inScope), completions, starts);
+      // Event IDs are local to one owner's Project journal on this destination.
+      const journal = (row: Pick<TurnoverRow, "projectId" | "owner">) =>
+        JSON.stringify([row.projectId, row.owner]);
+      const owners = new Set(
+        sample.owners
+          .filter(
+            (scope) =>
+              peers.has(scope.projectId) && peers.get(scope.projectId) === scope.peerProjectId,
+          )
+          .map(journal),
+      );
+      const partition = <T extends Pick<TurnoverRow, "projectId" | "owner" | "destinationId">>(
+        entries: readonly T[],
+      ) =>
+        Map.groupBy<string, T>(
+          entries.filter((row) => row.destinationId === destinationId && owners.has(journal(row))),
+          journal,
+        );
+      const completions = partition(sample.completions);
+      if (sample.completions.length && !completions.size) return undefined;
+      const rows = partition(sample.rows);
+      const starts = partition(sample.starts);
+      const evidence = Array.from(completions, ([key, events]) =>
+        buildTurnoverEvidence(rows.get(key) ?? [], events, starts.get(key) ?? []),
+      ).flat();
       // Never advance the journal clock to the time of the check.
       if (
         evidence.some(

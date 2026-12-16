@@ -259,6 +259,7 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
 
 interface HarnessInput {
   readonly turnover?: typeof TurnoverReader.Service;
+  readonly additionalProjects?: readonly OrchestrationProjectShell[];
   readonly placement?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly peer?: ReturnType<typeof makePeer>;
   readonly homeProject?: OrchestrationProjectShell;
@@ -292,7 +293,7 @@ const harness = (input: HarnessInput = {}) => {
         getShellSnapshot: () =>
           Effect.succeed({
             snapshotSequence: 1,
-            projects: [input.homeProject ?? homeProject],
+            projects: [input.homeProject ?? homeProject, ...(input.additionalProjects ?? [])],
             threads: [...(input.homeThreads ?? [])],
             updatedAt: TEST_NOW,
           }),
@@ -621,6 +622,99 @@ describe("AgentMachines.manage unlink and check", () => {
     );
   });
 
+  it.effect("retains both matched Projects when their turnover journals reuse event IDs", () => {
+    const otherHome = {
+      ...homeProject,
+      id: ProjectId.make("second"),
+      title: "Second",
+      workspaceRoot: "/home/second",
+    };
+    const otherPeer = {
+      ...peerProject,
+      id: ProjectId.make("other-peer"),
+      title: "Second",
+      workspaceRoot: "/peer/second",
+    };
+    function events(projectId: string, destinationId: string, delay: number) {
+      const source = {
+        projectId,
+        destinationId,
+        owner: "manager",
+        assignmentId: "job",
+        phaseId: "first",
+        attempt: 1,
+        decisionId: "one",
+      };
+      const next = { ...source, phaseId: "second", decisionId: "two" };
+      return {
+        rows: [
+          { ...source, receipts: [] },
+          { ...next, receipts: [] },
+        ],
+        completion: {
+          ...source,
+          eventId: "done",
+          delivery: "original",
+          completedAt: iso(DAY_MS - 5000),
+          next,
+        },
+        start: {
+          ...next,
+          eventId: "start",
+          delivery: "original",
+          completionId: "done",
+          kind: "native-start",
+          startedAt: iso(DAY_MS - 5000 + delay),
+        },
+      } as const;
+    }
+    const first = events(HOME_PROJECT_ID, "env-mini", 100);
+    const second = events(otherHome.id, "env-mini", 300);
+    const foreign = events(HOME_PROJECT_ID, "elsewhere", 700);
+    const all = [first, second, foreign];
+    let starts = [second.start];
+    const h = harness({
+      placement: linkedMini,
+      additionalProjects: [otherHome],
+      peer: makePeer({ projects: [peerProject, otherPeer] }),
+      turnover: {
+        read: () =>
+          Effect.succeed({
+            destinationId: "env-mini",
+            sampledAt: DAY_MS,
+            owners: [
+              { projectId: HOME_PROJECT_ID, peerProjectId: peerProject.id, owner: "manager" },
+              { projectId: otherHome.id, peerProjectId: otherPeer.id, owner: "manager" },
+            ],
+            rows: all.flatMap((entry) => entry.rows),
+            completions: all.map((entry) => entry.completion),
+            starts,
+          }),
+      },
+    });
+    return h.run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DAY_MS);
+        yield* storeToken();
+        const machines = yield* AgentMachines;
+        const check = machines
+          .manage({ action: "check" })
+          .pipe(
+            Effect.map((result) => decodeMachineResult(result).machines[0]?.activity?.turnover),
+          );
+        expect(yield* check).toMatchObject([
+          { projectId: HOME_PROJECT_ID, state: "unknown" },
+          { projectId: otherHome.id, state: "started", elapsedMs: 300 },
+        ]);
+        starts = [foreign.start, second.start, first.start];
+        expect(yield* check).toMatchObject([
+          { projectId: HOME_PROJECT_ID, state: "started", elapsedMs: 100, duplicateReceipts: 0 },
+          { projectId: otherHome.id, state: "started", elapsedMs: 300, duplicateReceipts: 0 },
+        ]);
+      }),
+    );
+  });
+
   it.effect("reports turnover only from the matched destination's fresh journal", () => {
     const project = { projectId: HOME_PROJECT_ID, peerProjectId: peerProject.id };
     const source = {
@@ -706,6 +800,9 @@ describe("AgentMachines.manage unlink and check", () => {
           },
         ]);
         for (const mismatch of [
+          { destinationId: "elsewhere" },
+          { projectId: "another" },
+          { owner: "former" },
           { decisionId: "wrong" },
           { assignmentId: "wrong" },
           { phaseId: "wrong" },
@@ -717,9 +814,6 @@ describe("AgentMachines.manage unlink and check", () => {
         }
         for (const invalid of [
           { ...snapshot, destinationId: "elsewhere" },
-          { ...snapshot, starts: [{ ...start, destinationId: "elsewhere" }] },
-          { ...snapshot, starts: [{ ...start, projectId: "another" }] },
-          { ...snapshot, starts: [start, { ...start, owner: "former" }] },
           { ...snapshot, owners: [{ ...project, peerProjectId: "wrong", owner: source.owner }] },
           { ...snapshot, sampledAt: DAY_MS - 60001 },
           { ...snapshot, sampledAt: DAY_MS + 1 },
