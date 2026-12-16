@@ -1,4 +1,5 @@
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import * as NodePath from "node:path";
 import * as NodeCrypto from "node:crypto";
 import {
   HostProcessEnvironment,
@@ -6,7 +7,12 @@ import {
   HostProcessPlatform,
 } from "@t3tools/shared/hostProcess";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
-import { ProjectId, type OrchestrationProjectShell } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  type OrchestrationProjectShell,
+} from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 
@@ -22,6 +28,10 @@ import * as HttpClient from "effect/unstable/http/HttpClient";
 import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { ClaudePlanChoiceStore } from "../claudePlans/choiceStore.ts";
+import { CLAUDE_PLAN_PEER_PATH } from "../claudePlans/peer.ts";
+import { LINK_SCOPE_DENIED_HEADER } from "./linkToken.ts";
+import { placeAgent } from "./placement.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -70,6 +80,10 @@ interface PeerState {
   reachable: boolean;
   workspace: { root: string; branch: string; commit: string };
   idle: boolean;
+  planStatus: 200 | 401 | 403;
+  codexReady: boolean;
+  scopeDenied: boolean;
+  shellDenied: boolean;
   tokenStatus: number;
   renewStatus: number;
   renewRefusal: string | null;
@@ -90,6 +104,10 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
     reachable: true,
     workspace: { root: "/original", branch: "feature", commit: "a".repeat(40) },
     idle: true,
+    planStatus: 403,
+    codexReady: false,
+    scopeDenied: false,
+    shellDenied: false,
     tokenStatus: 200,
     renewStatus: 200,
     renewRefusal: null,
@@ -143,6 +161,20 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
               message: "no",
             });
       }
+      if (url.pathname === CLAUDE_PLAN_PEER_PATH) {
+        if (state.planStatus === 200) {
+          return answer(200, { status: "needsSignIn", revision: 1, running: null });
+        }
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response("Refused", {
+              status: state.planStatus,
+              headers: state.scopeDenied ? { [LINK_SCOPE_DENIED_HEADER]: "1" } : {},
+            }),
+          ),
+        );
+      }
       if (url.pathname === "/api/agent-machine/renew") {
         if (state.renewRefusal !== null) return answer(409, { error: state.renewRefusal });
         if (state.renewStatus !== 200) return answer(state.renewStatus, {});
@@ -179,7 +211,35 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
       if (url.pathname === "/api/orchestration/projects/peer-project/agents/remote-1/workspace") {
         return answer(200, { workspace: state.workspace, idle: state.idle });
       }
+      if (
+        state.codexReady &&
+        url.pathname === "/api/orchestration/projects/peer-project/readiness"
+      ) {
+        const ready =
+          url.searchParams.get("instanceId") === "codex" &&
+          url.searchParams.get("model") === "gpt-6.3-astra";
+        return answer(200, {
+          checkout: true,
+          provider: ready,
+          gh: false,
+          sentry: false,
+          readReplica: false,
+          eas: false,
+          vercel: false,
+          posthog: false,
+          mcp: false,
+          ...(ready ? { modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" } } : {}),
+        });
+      }
       if (url.pathname === "/api/orchestration/shell") {
+        if (state.shellDenied) {
+          return answer(403, {
+            _tag: "EnvironmentScopeRequiredError",
+            code: "insufficient_scope",
+            requiredScope: "orchestration:read",
+            traceId: "synthetic",
+          });
+        }
         return answer(200, {
           snapshotSequence: 1,
           projects: state.projects,
@@ -238,6 +298,7 @@ const harness = (input: HarnessInput = {}) => {
       A,
       E,
       | AgentMachines
+      | ServerConfig.ServerConfig
       | RemoteAgentStore
       | ServerSettings.ServerSettingsService
       | ServerSecretStore.ServerSecretStore
@@ -893,6 +954,125 @@ describe("AgentMachines.manage unlink and check", () => {
 
 describe("AgentMachines.placementInputs", () => {
   const project = { id: HOME_PROJECT_ID, title: "Acme", workspaceRoot: "/work/acme" };
+
+  const planHarness = (overrides: Partial<PeerState>) =>
+    harness({
+      placement: {
+        claudePlanOwnerEnvironmentId: EnvironmentId.make("env-home"),
+        agentPlacement: { mode: "balanced", machines: linkedMini.agentPlacement.machines },
+      },
+      peer: makePeer({ codexReady: true, ...overrides }),
+    });
+
+  const syncPlan = Effect.gen(function* () {
+    const machines = yield* AgentMachines;
+    if (!machines.syncClaudePlans) throw new Error("Missing plan sync");
+    yield* machines.syncClaudePlans;
+  });
+
+  const seedAndSyncPlan = Effect.gen(function* () {
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const db = new ClaudePlanChoiceStore(NodePath.join(stateDir, "claude-plan-choices.sqlite"));
+    try {
+      db.set("env-home", "claudeAgent", "projects", 0, "work", "1".repeat(64));
+      yield* syncPlan;
+      return db.receipt("env-home", "env-mini", "claudeAgent", "projects", 1);
+    } finally {
+      db.close();
+    }
+  });
+
+  const codex = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" };
+  const placeCodex = Effect.gen(function* () {
+    const machines = yield* AgentMachines;
+    const requested = "Mac Mini";
+    const inputs = yield* machines.placementInputs({ ...project, baseModel: codex }, { requested });
+    const decision = placeAgent({ ...inputs, requested });
+    if (decision.kind === "placed") {
+      const id = inputs.peerProjectIds.get(decision.machineId);
+      if (!id) throw new Error("Expected a matched remote Project");
+      expect(yield* machines.resolveModel(decision.machineId, id, codex, undefined)).toEqual(codex);
+    }
+    return decision;
+  });
+
+  for (const [scenario, planStatus, receipt, health] of [
+    ["a plan-only refusal", 403, "waiting", "unknown"],
+    ["Claude needs sign-in", 200, "needsSignIn", "unknown"],
+  ] as const) {
+    it.effect("places and resolves Codex from a cold cache after " + scenario, () => {
+      const h = planHarness({ planStatus });
+      return h.run(
+        Effect.gen(function* () {
+          const machines = yield* AgentMachines;
+          yield* storeToken();
+          expect((yield* machines.healthOf("env-mini")).status).toBe("unknown");
+          expect(yield* seedAndSyncPlan).toBe(receipt);
+          expect((yield* machines.healthOf("env-mini")).status).toBe(health);
+          expect(yield* placeCodex).toMatchObject({ kind: "placed", machineId: "env-mini" });
+          expect(h.peer.requests.map((r) => r.path)).toEqual([
+            "/.well-known/t3/environment",
+            CLAUDE_PLAN_PEER_PATH,
+            "/api/orchestration/shell",
+            "/api/orchestration/projects/peer-project/readiness",
+          ]);
+          expect((yield* machines.healthOf("env-mini")).status).toBe("connected");
+        }),
+      );
+    });
+  }
+
+  it.effect("keeps a refused shell blocked across successful Claude sign-in receipts", () => {
+    const h = planHarness({ planStatus: 200 });
+    return h.run(
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        yield* storeToken();
+        yield* machines.shell("env-mini");
+        h.peer.state.shellDenied = true;
+        expect((yield* Effect.result(machines.shell("env-mini", { fresh: true })))._tag).toBe(
+          "Failure",
+        );
+        expect(yield* seedAndSyncPlan).toBe("needsSignIn");
+        expect((yield* machines.healthOf("env-mini")).status).toBe("needs-relink");
+        expect((yield* placeCodex).kind).toBe("rejected");
+        h.peer.state.shellDenied = false;
+        yield* machines.shell("env-mini", { fresh: true });
+        expect((yield* placeCodex).kind).toBe("placed");
+      }),
+    );
+  });
+
+  for (const [reason, overrides, status] of [
+    ["wrong identity", { descriptor: descriptorBody("other") }, "wrong-environment"],
+    ["offline peer", { reachable: false }, "offline"],
+    ["missing link", {}, "needs-relink"],
+    ["invalid token", { planStatus: 401 }, "needs-relink"],
+    ["invalid link scopes", { scopeDenied: true }, "needs-relink"],
+    ["shell refusal", { shellDenied: true }, "needs-relink"],
+  ] as const) {
+    it.effect("rejects placement after plan sync with " + reason, () => {
+      const h = planHarness(overrides);
+      return h.run(
+        Effect.gen(function* () {
+          const machines = yield* AgentMachines;
+          if (reason !== "missing link") yield* storeToken();
+          expect(yield* seedAndSyncPlan).toBe("waiting");
+          expect((yield* placeCodex).kind).toBe("rejected");
+          expect((yield* machines.healthOf("env-mini")).status).toBe(status);
+          const shells = () => h.peer.requests.filter((r) => r.path === "/api/orchestration/shell");
+          expect(shells()).toHaveLength(reason === "shell refusal" ? 1 : 0);
+          if (reason === "shell refusal") {
+            yield* syncPlan;
+            expect(h.peer.requests.filter((r) => r.path === CLAUDE_PLAN_PEER_PATH)).toHaveLength(2);
+            expect((yield* machines.healthOf("env-mini")).status).toBe("needs-relink");
+            expect((yield* placeCodex).kind).toBe("rejected");
+            expect(shells()).toHaveLength(1);
+          }
+        }),
+      );
+    });
+  }
 
   it.effect("stays local without probing when every agent runs here", () => {
     const h = harness({ placement: linkedMini });

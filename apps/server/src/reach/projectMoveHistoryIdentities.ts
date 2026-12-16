@@ -96,19 +96,24 @@ export const reserveHistoryIdentities = (
             message: cause instanceof Error ? cause.message : "Invalid history identity.",
           }),
       });
-      yield* releaseReturnIdentities(sql, projectId, moveId);
+      // A retry must keep earlier pages protected, including after a restart.
+      // Repeated updates to the same identity must agree across page boundaries.
+      if (!claims.length) return;
       const json = yield* encodeClaims(claims);
       const busy = yield* sql`SELECT 1 FROM json_each(${json}) j JOIN project_move_history_claims c
-      ON c.kind=j.value->>'kind' AND c.identity=j.value->>'id' LIMIT 1`;
+      ON c.kind=j.value->>'kind' AND c.identity=j.value->>'id'
+      WHERE c.project_id<> ${projectId} OR c.move_id<> ${moveId}
+        OR c.owner<>j.value->>'owner' OR c.proof IS NOT j.value->>'proof' LIMIT 1`;
       if (busy.length)
         return yield* new HistoryIdentityError({
-          message: "Another Project move has reserved a returning history identity.",
+          message: "A history identity has a conflicting reservation.",
         });
-      yield* sql`INSERT INTO project_move_history_claims (kind,identity,owner,proof,project_id,move_id)
+      yield* sql`INSERT OR IGNORE INTO project_move_history_claims (kind,identity,owner,proof,project_id,move_id)
       SELECT value->>'kind',value->>'id',value->>'owner',value->>'proof',${projectId},${moveId} FROM json_each(${json})`;
       const [collision] = yield* sql<{
         kind: string;
-      }>`SELECT c.kind FROM project_move_history_claims c WHERE c.project_id=${projectId}
+      }>`SELECT c.kind FROM json_each(${json}) j JOIN project_move_history_claims c
+      ON c.kind=j.value->>'kind' AND c.identity=j.value->>'id' WHERE c.project_id=${projectId}
       AND c.move_id=${moveId} AND (
       (c.kind='thread' AND EXISTS(SELECT 1 FROM projection_threads p WHERE p.thread_id=c.identity AND 'local:'||p.project_id<>c.owner))
       OR (c.kind='message' AND EXISTS(SELECT 1 FROM projection_thread_messages p WHERE p.message_id=c.identity AND p.thread_id<>c.owner))

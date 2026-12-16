@@ -7,6 +7,7 @@ import * as HttpServerRequest from "effect/unstable/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import { LINK_SCOPE_DENIED_HEADER } from "./linkToken.ts";
 import { renew, retire } from "./linkTokenRoute.ts";
 
 const LINK_SCOPES = ["orchestration:read", "orchestration:operate"] as const;
@@ -166,6 +167,7 @@ describe("link token routes", () => {
       const auth = makeAuth({ scopes: [...LINK_SCOPES, "access:write"] });
       const response = yield* call(renew, auth, { authorization: "Bearer admin" });
       expect(response.status).toBe(403);
+      expect(response.headers[LINK_SCOPE_DENIED_HEADER]).toBe("1");
       expect(auth.state.renewals).toEqual([]);
     }),
   );

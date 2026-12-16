@@ -336,6 +336,7 @@ const make = Effect.gen(function* () {
       config: AgentMachineConfig;
     }) => Effect.Effect<A, PeerError, HttpClient.HttpClient>,
     freshIdentity = false,
+    operation: "machine" | "plan" = "machine",
   ): Effect.Effect<A, PeerError> =>
     Effect.gen(function* () {
       const config = yield* machineConfig(machineId);
@@ -358,13 +359,18 @@ const make = Effect.gen(function* () {
         });
       }
       const result = yield* use({ baseUrl: config.baseUrl, token: stored.value.token, config });
-      yield* record(machineId, { status: "connected" });
-      lastSeen.set(machineId, yield* nowMs);
+      // A plan receipt only confirms the plan endpoint. It cannot clear a
+      // shell refusal or establish placement readiness.
+      if (operation === "machine") {
+        yield* record(machineId, { status: "connected" });
+        lastSeen.set(machineId, yield* nowMs);
+      }
       return result;
     }).pipe(
       withHttp,
-      Effect.tapError((error) =>
-        record(machineId, {
+      Effect.tapError((error) => {
+        if (error.kind === "plan-forbidden") return Effect.void;
+        return record(machineId, {
           status:
             error.kind === "unauthorized"
               ? "needs-relink"
@@ -375,8 +381,16 @@ const make = Effect.gen(function* () {
                   : "offline",
           detail: error.detail,
           ...(error.kind === "timeout" ? { timedOut: true } : {}),
-        }).pipe(Effect.tap(() => Effect.sync(() => identities.delete(machineId)))),
-      ),
+        }).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              identities.delete(machineId);
+              shells.delete(machineId);
+            }),
+          ),
+          Effect.asVoid,
+        );
+      }),
     );
 
   const shell: AgentMachinesShape["shell"] = (machineId, options) =>
@@ -1677,8 +1691,11 @@ const make = Effect.gen(function* () {
       owner,
       peers,
       (peer, assignment) =>
-        withPeer(peer, ({ baseUrl, token }) =>
-          sendClaudePlanAssignment(baseUrl, token, assignment),
+        withPeer(
+          peer,
+          ({ baseUrl, token }) => sendClaudePlanAssignment(baseUrl, token, assignment),
+          false,
+          "plan",
         ).pipe(
           Effect.catch((error) =>
             Effect.succeed({

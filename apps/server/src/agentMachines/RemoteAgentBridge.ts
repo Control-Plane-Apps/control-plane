@@ -154,6 +154,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     record: RemoteAgentRecord,
     waitId: string,
   ) {
+    if (record.preservedMoveWaitId === waitId) return;
     const project = Option.getOrNull(
       yield* snapshots.getProjectShellById(ProjectId.make(record.homeProjectId)),
     );

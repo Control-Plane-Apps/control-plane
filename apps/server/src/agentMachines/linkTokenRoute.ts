@@ -1,5 +1,5 @@
 import { runningOnPreviousAccount } from "../claudePlans/running.ts";
-import { join } from "node:path";
+import * as NodePath from "node:path";
 import { ClaudePlanAssignment, CLAUDE_PLAN_PEER_PATH } from "../claudePlans/peer.ts";
 import { claudeAccountIdentity, probeClaudeAccounts } from "../claudePlans/accounts.ts";
 import { ClaudePlanChoiceStore } from "../claudePlans/choiceStore.ts";
@@ -30,6 +30,7 @@ import {
   linkSubjectHolder,
   isLinkTokenScopes,
   LINK_HOLDER_ID_PATTERN,
+  LINK_SCOPE_DENIED_HEADER,
   LINK_RENEW_ROUTE_PATH,
   LINK_RETIRE_ROUTE_PATH,
 } from "./linkToken.ts";
@@ -65,7 +66,12 @@ const authenticateLinkToken = Effect.gen(function* () {
     return { reject: HttpServerResponse.text("Unauthorized", { status: 401 }) } as const;
   }
   if (session.method !== "bearer-access-token" || !isLinkTokenScopes(session.scopes)) {
-    return { reject: HttpServerResponse.text("Forbidden", { status: 403 }) } as const;
+    return {
+      reject: HttpServerResponse.text("Forbidden", {
+        status: 403,
+        headers: { [LINK_SCOPE_DENIED_HEADER]: "1" },
+      }),
+    } as const;
   }
   return { auth, request, session } as const;
 });
@@ -128,7 +134,7 @@ const receivePlan = Effect.gen(function* () {
   const { instanceId, role, revision, identity } = body.value;
   const stateDir = (yield* ServerConfig).stateDir;
   const appliedAccount = yield* Effect.sync(() => {
-    const store = new ClaudePlanChoiceStore(join(stateDir, "claude-plan-choices.sqlite"));
+    const store = new ClaudePlanChoiceStore(NodePath.join(stateDir, "claude-plan-choices.sqlite"));
     try {
       return store.appliedAccount(owner, self, instanceId, role, revision, identity);
     } finally {
@@ -147,7 +153,7 @@ const receivePlan = Effect.gen(function* () {
     (entry) => entry.email && claudeAccountIdentity(entry.email) === identity,
   );
   const result = yield* Effect.try(() => {
-    const store = new ClaudePlanChoiceStore(join(stateDir, "claude-plan-choices.sqlite"));
+    const store = new ClaudePlanChoiceStore(NodePath.join(stateDir, "claude-plan-choices.sqlite"));
     try {
       return store.receive(
         owner,

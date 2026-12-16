@@ -32,7 +32,11 @@ import * as HttpClient from "effect/unstable/http/HttpClient";
 import * as HttpClientRequest from "effect/unstable/http/HttpClientRequest";
 import * as HttpApiClient from "effect/unstable/httpapi/HttpApiClient";
 
-import { LINK_RENEW_ROUTE_PATH, LINK_RETIRE_ROUTE_PATH } from "./linkToken.ts";
+import {
+  LINK_RENEW_ROUTE_PATH,
+  LINK_RETIRE_ROUTE_PATH,
+  LINK_SCOPE_DENIED_HEADER,
+} from "./linkToken.ts";
 
 /** Orchestration protocol this build speaks; a peer that differs is refused. */
 export const AGENT_MACHINE_PROTOCOL_VERSION = 1;
@@ -48,6 +52,7 @@ export class PeerError extends Schema.TaggedError<PeerError>()("PeerError", {
     "unauthorized",
     "incompatible",
     "wrong-environment",
+    "plan-forbidden",
     "rejected",
     "turn-refused",
   ]),
@@ -454,6 +459,18 @@ const postLinkToken = (
       HttpClientRequest.bodyJsonUnsafe(body),
     );
     const response = yield* client.execute(request);
+    // Older peers return the same 403 for a plan owner mismatch and invalid scopes.
+    // Leave ambiguous refusals to the authenticated shell check during placement.
+    if (
+      path === CLAUDE_PLAN_PEER_PATH &&
+      response.status === 403 &&
+      response.headers[LINK_SCOPE_DENIED_HEADER] !== "1"
+    ) {
+      return yield* new PeerError({
+        kind: "plan-forbidden",
+        detail: "The linked machine refused the Claude plan assignment.",
+      });
+    }
     if (response.status === 401 || response.status === 403) {
       return yield* new PeerError({
         kind: "unauthorized",

@@ -26,6 +26,7 @@ export const recoverOutageHold = Effect.fn("recoverOutageHold")(function* (
   const prefix = record.threadId + ":";
   const root = originalRoot(record);
   if (
+    record.preservedMoveWaitId === waitId ||
     !waitId?.startsWith(prefix) ||
     !/^\d+$/.test(waitId.slice(prefix.length)) ||
     !root ||
@@ -46,6 +47,7 @@ export const recoverOutageHold = Effect.fn("recoverOutageHold")(function* (
       if (
         current.state !== "open" ||
         current.waitId !== waitId ||
+        current.preservedMoveWaitId === waitId ||
         current.handoff ||
         current.stoppingAt ||
         current.machineId !== record.machineId ||

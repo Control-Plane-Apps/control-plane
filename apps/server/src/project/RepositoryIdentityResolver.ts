@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 
+import { moveOriginKey } from "./moveOriginKey.ts";
 import * as ProcessRunner from "../processRunner.ts";
 
 const DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY = 512;
@@ -136,8 +137,15 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
     return null;
   }
 
-  const remote = pickPrimaryRemote(parseRemoteFetchUrls(remoteResult.value.stdout));
-  return remote ? buildRepositoryIdentity({ ...remote, rootPath: cacheKey }) : null;
+  const remotes = parseRemoteFetchUrls(remoteResult.value.stdout);
+  const remote = pickPrimaryRemote(remotes);
+  if (!remote) return null;
+  const identity = buildRepositoryIdentity({ ...remote, rootPath: cacheKey });
+  const origin = remotes.get("origin");
+  if (remote.remoteName !== "upstream" || !origin) return identity;
+  // Never include a second raw URL (local paths and credentials may be present).
+  const key = moveOriginKey(origin);
+  return { ...identity, moveOriginKey: key };
 });
 
 export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (

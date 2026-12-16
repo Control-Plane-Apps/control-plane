@@ -106,6 +106,8 @@ export const RemoteAgentRecord = Schema.Struct({
   notifiedCoordinatorId: Schema.optionalKey(Schema.String),
   notifiedWaitId: Schema.optionalKey(Schema.String),
   waitId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  /** A transported outage hold requires explicit resolution, even after reconnect. */
+  preservedMoveWaitId: Schema.optionalKey(Schema.String),
   resumeCheckpoint: Schema.optionalKey(Schema.NullOr(AgentWorkspaceCheckpoint)),
   abandonedHolds: Schema.optionalKey(
     Schema.Array(

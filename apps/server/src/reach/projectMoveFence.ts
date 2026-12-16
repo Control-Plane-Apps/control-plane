@@ -228,6 +228,23 @@ const projectWriters = (sql: SqlClient.SqlClient, projectId: string) =>
     );
   });
 
+// A completion probe is read-only. Never reconcile a writer or infer an
+// external outcome from a process exit while inspecting a linked wait.
+export const hasUnresolvedWorkerWrites = (
+  sql: SqlClient.SqlClient,
+  projectId: string,
+  threadId: string,
+) =>
+  Effect.gen(function* () {
+    if ((yield* projectWriters(sql, projectId)).length) return true;
+    const [project] = yield* sql<{ workspace_root: string }>`
+      SELECT workspace_root FROM projection_projects WHERE project_id = ${projectId} AND deleted_at IS NULL
+    `;
+    if (!project) return true;
+    const check = terminalChecks.get(sql);
+    return check ? yield* check(new Set([threadId]), project.workspace_root) : false;
+  });
+
 // Operator-only recovery, intentionally absent from RPC. Stable operator evidence
 // records who checked the surviving peer, child processes and durable results.
 export const reconcileAbandonedProjectWriter = Effect.fn(

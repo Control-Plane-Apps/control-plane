@@ -35,6 +35,11 @@ it.effect(
             side === "source" ? "other" : undefined,
           );
           expect((yield* Effect.flip(verify)).message).toMatch(/overlaps/);
+          // Using the coordinator's own repo root must still protect other
+          // registered Projects, including aliases of a nested role folder.
+          expect(
+            (yield* Effect.flip(checkCheckoutRoots(sql, "checkout", "checkout"))).message,
+          ).toMatch(/overlaps/);
           yield* sql`UPDATE projection_projects SET workspace_root = ${path.join(root, "sibling")} WHERE project_id = 'other'`;
           yield* verify;
         }).pipe(Effect.provide(SqlitePersistenceMemory));
