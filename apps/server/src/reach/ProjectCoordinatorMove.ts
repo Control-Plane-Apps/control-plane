@@ -37,6 +37,7 @@ import { HostTimeZoneSource } from "../schedules/hostZone.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { Reach } from "./Reach.ts";
 import { reserveProjectReturn } from "./projectMoveReturnFence.ts";
+import { makeMoveProgress } from "./projectMoveProgress.ts";
 import { makeProjectMoveData } from "./projectMoveData.ts";
 import {
   acquireProjectMoveFence,
@@ -381,7 +382,10 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
         AND move_id=${moveId} AND checkout_for_project=${id}`;
       if (owned) yield* releaseProjectMoveFence(selection.sourceProjectId, moveId, id);
     });
-  const step: Service["step"] = (peer, input) =>
+  const runStep = (
+    peer: string,
+    input: Exclude<ProjectMoveStep, { action: "poll" }>,
+  ): ReturnType<Service["step"]> =>
     serialize(
       Effect.gen(function* () {
         if (input.action === "checkoutOptions") {
@@ -749,6 +753,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
         return { phase: "rolled-back" };
       }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.mapError(safeError)),
     );
+  const step = yield* makeMoveProgress(runStep, () => NodeCrypto.randomUUID());
 
   const status = (r?: Receipt): Status => ({
     phase: r?.phase === "finishing-rollback" ? "rolling-back" : (r?.phase ?? "idle"),
@@ -800,7 +805,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
             const peer = (yield* reach.machines).find((p) => p.id === destination);
             if (!peer || peer.id === (yield* reach.self).environmentId)
               return yield* refusal("Choose a linked destination.");
-            const call = (body: ProjectMoveStep) =>
+            const send = (body: ProjectMoveStep) =>
               reach.call(
                 peer,
                 "project.moveStep",
@@ -809,6 +814,14 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                 ProjectMoveReply,
                 { fresh: true, timeout: Duration.minutes(2) },
               );
+            const call = Effect.fnUntraced(function* (body: ProjectMoveStep) {
+              let reply = yield* send(body);
+              while (reply.phase === "working") {
+                if (!reply.token) return yield* refusal("Missing move progress token.");
+                reply = yield* send({ action: "poll", token: reply.token });
+              }
+              return reply;
+            });
             if (!r) {
               if (!["move", "preflight", "options"].includes(input.operation))
                 return yield* refusal("There is no move to recover.");
@@ -1003,7 +1016,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                 if (
                   r.phase !== "fenced" &&
                   r.phase !== "rolling-back" &&
-                  data.digest(yield* data.capture(id)) !== r.digest
+                  data.digest(yield* data.captureFrozenSource(id, r.move_id)) !== r.digest
                 )
                   return yield* refusal("The fenced source no longer matches its recovery copy.");
                 const proposed = yield* call({ ...binding, action: "reversePreflight" });

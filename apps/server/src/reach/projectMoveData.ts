@@ -231,7 +231,11 @@ export const makeProjectMoveData = Effect.gen(function* () {
       return project;
     });
 
-  const capture = Effect.fn("projectMove.capture")(function* (id: string, emit?: EmitHistory) {
+  const capture = Effect.fn("projectMove.capture")(function* (
+    id: string,
+    emit?: EmitHistory,
+    frozenMove?: string,
+  ) {
     const project = yield* projectOf(id);
     const self = yield* reach.self;
     const agents = (yield* remoteStore.listForMove)
@@ -258,7 +262,14 @@ export const makeProjectMoveData = Effect.gen(function* () {
       if (!record.placementOrigin.machineId)
         return yield* fail("The agent's original coordinator machine is unavailable.");
     }
-    yield* verifyMoveWaits(reach, agents, self.environmentId, id);
+    // A frozen source is historical evidence only. Its worker may have since
+    // settled on the active owner. Recheck the current owner's waits separately.
+    if (frozenMove !== undefined) {
+      const [owner] = yield* sql`SELECT 1 FROM project_move_receipts WHERE project_id=${id}
+        AND move_id=${frozenMove} AND role='source' AND phase IN ('staging','active')`;
+      if (!owner || (yield* projectMoveFenceOwner(sql, id)) !== frozenMove)
+        return yield* fail("The frozen source receipt is unavailable.");
+    } else yield* verifyMoveWaits(reach, agents, self.environmentId, id);
     const head = yield* engine.latestSequence;
     const ids = yield* sql<{ thread_id: string; deleted_at: string | null }>`
       SELECT thread_id, deleted_at FROM projection_threads WHERE project_id = ${id} ORDER BY thread_id
@@ -816,7 +827,8 @@ export const makeProjectMoveData = Effect.gen(function* () {
   const verifyReturn = (id: string, moveId: string, bundle: MoveManifest, read?: ReadHistory) =>
     install(id, moveId, bundle, undefined, false, true, undefined, read);
   return {
-    capture,
+    capture: (id: string, emit?: EmitHistory) => capture(id, emit),
+    captureFrozenSource: (id: string, moveId: string) => capture(id, undefined, moveId),
     partialDigest,
     install,
     verifyReturn,

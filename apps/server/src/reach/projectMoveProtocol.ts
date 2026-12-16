@@ -46,6 +46,7 @@ export const MoveSnapshot = Schema.Struct({
 export type MoveSnapshot = typeof MoveSnapshot.Type;
 export const ProjectMoveStep = Schema.Union([
   Schema.Struct({ action: Schema.Literal("checkoutOptions") }),
+  Schema.Struct({ action: Schema.Literal("poll"), token: Schema.NonEmptyString }),
   Schema.Struct({
     ...binding,
     action: Schema.Literal("preflight"),
@@ -79,6 +80,7 @@ export const ProjectMoveStep = Schema.Union([
 export type ProjectMoveStep = typeof ProjectMoveStep.Type;
 export const ProjectMoveReply = Schema.Struct({
   phase: Schema.String,
+  token: Schema.optionalKey(Schema.NonEmptyString),
   checkoutSelectionVerified: Schema.optionalKey(Schema.Literal(true)),
   destinationProjects: Schema.optionalKey(Schema.Array(CoordinatorCheckoutOption)),
   detail: Schema.optionalKey(Schema.String),
