@@ -1641,6 +1641,7 @@ const make = Effect.gen(function* () {
                     machineId: destinationId,
                     machineLabel: destination.label,
                     peerProjectId: targetProject,
+                    peerCreatedAt: landed.createdAt,
                     handoff: { ...latest.handoff, phase: "committed" },
                     abandonedHolds:
                       latest.abandonedHolds?.filter(

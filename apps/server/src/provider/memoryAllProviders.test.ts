@@ -194,7 +194,14 @@ describe("agents placed on another machine", () => {
         ),
       getProjectShellById: () => Effect.succeed(Option.some(remoteProject)),
       getThreadDetailById: () =>
-        Effect.succeed(Option.some({ messages: [{ role: "user", text: "Do the thing", source }] })),
+        Effect.succeed(
+          Option.some({
+            messages: [
+              { id: "initial-request", role: "user", text: "Do the thing", source },
+              { id: "follow-up", role: "user", source: { kind: "agent", threadId: "peer" } },
+            ],
+          }),
+        ),
     }) as unknown as Parameters<typeof prepareAssistantRuntime>[0]["projection"];
 
   const homeContext = loadPlacedAgentContext({
@@ -241,6 +248,32 @@ describe("agents placed on another machine", () => {
       expect(
         buildRuntimeInstructions({ harness: "Antigravity", threadId, projectForm: "pointer" }),
       ).toContain("memory_recall");
+    }),
+  );
+
+  effectIt.effect("linked workers keep the assigning thread on resume even with an older home", () =>
+    Effect.gen(function* () {
+      for (const placementContext of [yield* homeContext, undefined]) {
+        yield* prepareAssistantRuntime({
+          threadId,
+          projection: projectionWith({
+            kind: "agent",
+            threadId: ThreadId.make("home-manager"),
+            placementHome: { machineId: "home", projectId: ProjectId.make("cp") },
+            placementContext,
+          }),
+          readFile: () => Effect.succeed(""),
+        });
+        const block = readAssistantRuntime(threadId);
+        expect(block?.agents).toBe(false);
+        for (const form of ["inline", "pointer"] as const) {
+          expect(block?.[form]).toContain("Recorded assigning thread ID: home-manager.");
+          expect(block?.[form]).toContain("Original request ID: initial-request.");
+          expect(block?.[form]).toContain("Report results, evidence and blockers");
+          expect(block?.[form]).toContain("Only the owning Project's current top-level coordinator");
+          expect(block?.[form]).not.toContain("Recorded assigning thread ID: peer");
+        }
+      }
     }),
   );
 

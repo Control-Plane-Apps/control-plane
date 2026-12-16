@@ -14,8 +14,14 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { agentCreateIds, agentPeerMessageId } from "../orchestration/agentProtocol.ts";
+import { PeerError } from "./AgentMachineClient.ts";
 import { AgentMachines } from "./AgentMachines.ts";
-import { RemoteAgents, RemoteAgentsLive, type CreateRemoteInput } from "./RemoteAgents.ts";
+import {
+  RemoteAgentError,
+  RemoteAgents,
+  RemoteAgentsLive,
+  type CreateRemoteInput,
+} from "./RemoteAgents.ts";
 import { RemoteAgentStore } from "./RemoteAgentStore.ts";
 import {
   MemoryRemoteAgentStore,
@@ -465,6 +471,14 @@ describe("RemoteAgents.stop", () => {
           expect(saved.queuedSends).toEqual(record.queuedSends);
           expect(saved.inFlight).toEqual(inFlight);
           expect(saved.stoppingAt).toBeTruthy();
+          let checks = 0;
+          const authorize = Effect.suspend(() =>
+            ++checks === 1
+              ? Effect.void
+              : Effect.fail(new RemoteAgentError({ detail: "transferred" })),
+          );
+          yield* Effect.flip(remote.stop(saved, { archive: false, authorize }));
+          expect(Option.getOrThrow(yield* store.get(record.threadId))).toEqual(saved);
         }),
       );
     }),
@@ -483,6 +497,72 @@ describe("RemoteAgents.stop", () => {
       );
       expect(stopped.stopped).toBe(false);
       expect(peer.commands.map((command) => command.type)).toEqual(["thread.session.stop"]);
+    }),
+  );
+
+  it.effect("reconciles a lost archive response after restart without restarting the queue", () =>
+    Effect.gen(function* () {
+      const peer = makeFakePeer();
+      const record = makeRecord({
+        creatorThreadId: "manager",
+        inFlight,
+        queuedSends: [{ messageId: "held", text: "later", replyTo: "manager", queuedAt: TEST_NOW }],
+      });
+      peer.threads.set(record.threadId, makePeerThread(record.threadId));
+      const options = { archive: true, oneOffOnly: true };
+      let accepted: string | undefined;
+      const restart = () =>
+        RemoteAgentsLive.pipe(
+          Layer.provideMerge(SqlitePersistenceMemory),
+          Layer.provideMerge(MemoryRemoteAgentStore),
+          Layer.provideMerge(
+            Layer.succeed(AgentMachines, {
+              ...peer.service,
+              dispatch: (machine, command) =>
+                Effect.gen(function* () {
+                  yield* peer.service.dispatch(machine, command);
+                  if (command.type !== "thread.archive") return;
+                  if (command.archiveReceiptOnly && command.commandId === accepted) return;
+                  accepted = command.commandId;
+                  peer.threads.delete(record.threadId);
+                  return yield* new PeerError({ kind: "timeout", detail: "Lost archive response" });
+                }),
+            }),
+          ),
+        );
+      const persisted = yield* Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const remote = yield* RemoteAgents;
+        yield* store.put(record);
+        yield* Effect.flip(remote.stop(record, options));
+        return Option.getOrThrow(yield* store.get(record.threadId));
+      }).pipe(Effect.provide(restart()));
+      expect(persisted.stoppingAt).toBeTruthy();
+      expect(persisted.queuedSends).toEqual(record.queuedSends);
+      expect(accepted).toBe(`cp-remote-archive:${record.threadId}:${persisted.stoppingAt}`);
+      yield* Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const remote = yield* RemoteAgents;
+        yield* store.put(persisted);
+        yield* Effect.flip(remote.stop({ ...persisted, creatorThreadId: "other" }, options));
+        expect(yield* remote.stop(persisted, options)).toEqual({ stopped: true, archived: true });
+        expect(Option.getOrThrow(yield* store.get(record.threadId))).toMatchObject({
+          state: "settled",
+          stoppingAt: null,
+          inFlight: null,
+          queuedSends: [],
+        });
+        expect(peer.commands.map((c) => c.type)).toEqual([
+          "thread.turn.interrupt",
+          "thread.session.stop",
+          "thread.archive",
+          "thread.archive",
+        ]);
+        expect(peer.commands.at(-1)).toMatchObject({
+          archiveReceiptOnly: true,
+          commandId: accepted,
+        });
+      }).pipe(Effect.provide(restart()));
     }),
   );
 
@@ -1178,6 +1258,134 @@ describe("RemoteAgents.send and startQueued", () => {
         }),
       );
       expect(peer.commands).toEqual([]);
+    }),
+  );
+});
+
+describe("RemoteAgents.settle", () => {
+  const stale = makeRecord({ creatorThreadId: "sales", lastPhase: "completed" });
+  const changed = {
+    creator: { creatorThreadId: "research" },
+    project: { homeProjectId: "other" },
+    stop: { stoppingAt: TEST_NOW },
+    approval: { lastPhase: "waiting_for_approval" },
+    input: { lastPhase: "waiting_for_input" },
+    queued: {
+      queuedSends: [{ messageId: "q", text: "Review", replyTo: "sales", queuedAt: TEST_NOW }],
+    },
+    active: {
+      inFlight: {
+        messageId: "new",
+        replyTo: "sales",
+        sentAt: TEST_NOW,
+        baselineTurnId: null,
+        suppressed: false,
+      },
+    },
+  } satisfies Record<string, Partial<typeof stale>>;
+
+  for (const [name, change] of Object.entries(changed)) {
+    it.effect(`rejects a stale idle snapshot when the locked record changed (${name})`, () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness();
+        peer.threads.set(stale.threadId, makePeerThread(stale.threadId));
+        yield* run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            yield* store.put(stale);
+            const snapshot = Option.getOrThrow(yield* store.get(stale.threadId));
+            const current = { ...stale, ...change };
+            yield* store.put(current);
+            yield* Effect.flip(remote.settle(snapshot, { archive: true }));
+            if (name === "creator" || name === "project") {
+              yield* Effect.flip(remote.stop(snapshot, { archive: true }));
+            }
+            expect(peer.commands).toEqual([]);
+            expect(Option.getOrThrow(yield* store.get(stale.threadId))).toEqual(current);
+          }),
+        );
+      }),
+    );
+  }
+});
+
+describe("remote lifecycle identity", () => {
+  it.effect("uses the verified handoff identity and clears a refused Stop before retry", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const peerCreatedAt = "2026-11-22T11:22:33.000Z";
+          const record = makeRecord({ peerCreatedAt });
+          yield* store.put(record);
+          peer.threads.set(
+            record.threadId,
+            makePeerThread(record.threadId, { createdAt: peerCreatedAt }),
+          );
+          let checks = 0;
+          const authorize = Effect.suspend(() =>
+            ++checks === 1
+              ? Effect.void
+              : Effect.fail(new RemoteAgentError({ detail: "transferred" })),
+          );
+          yield* Effect.flip(remote.stop(record, { archive: false, oneOffOnly: true, authorize }));
+          expect(Option.getOrThrow(yield* store.get(record.threadId)).stoppingAt).toBeNull();
+          expect(peer.commands).toEqual([]);
+          yield* remote.settle(record, { archive: false, oneOffOnly: true });
+          expect(peer.commands).toMatchObject([
+            { type: "thread.settle", agentLifecycle: { createdAt: peerCreatedAt } },
+          ]);
+        }),
+      );
+    }),
+  );
+
+  for (const attempted of [false, true]) {
+    it.effect(`does not retry stopped pending work (attempted: ${attempted})`, () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness();
+        yield* run(
+          Effect.gen(function* () {
+            const remote = yield* RemoteAgents;
+            const store = yield* RemoteAgentStore;
+            const record = makeRecord({ state: "pending", createAttempted: attempted });
+            yield* store.put(record);
+            if (attempted) peer.threads.set(record.threadId, makePeerThread(record.threadId));
+            expect((yield* remote.stop(record, { archive: false, oneOffOnly: true })).stopped).toBe(
+              true,
+            );
+            yield* Effect.flip(remote.start(createInput(), record));
+            expect(peer.commands.map((c) => c.type)).toEqual(
+              attempted ? ["thread.session.stop"] : [],
+            );
+            expect(Option.getOrThrow(yield* store.get(record.threadId)).state).toBe("settled");
+          }),
+        );
+      }),
+    );
+  }
+  it.effect("refuses a recreated linked worker before issuing a command", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const record = makeRecord();
+          yield* store.put(record);
+          peer.threads.set(
+            record.threadId,
+            makePeerThread(record.threadId, { createdAt: "2026-11-22T11:22:33.000Z" }),
+          );
+          const options = { archive: true, oneOffOnly: true };
+          yield* Effect.flip(remote.stop(record, options));
+          yield* Effect.flip(remote.settle(record, options));
+          expect(peer.commands).toEqual([]);
+        }),
+      );
     }),
   );
 });

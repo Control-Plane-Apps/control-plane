@@ -1204,6 +1204,140 @@ describe("OrchestrationEngine", () => {
     await runtime.dispose();
   });
 
+  effectIt.effect(
+    "rechecks agent settlement at dispatch and permits retry after approval clears",
+    () =>
+      Effect.gen(function* () {
+        const engine = yield* OrchestrationEngineService;
+        const receipts = yield* OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository;
+        const projectId = ProjectId.make("project-blocked-settle");
+        const threadId = ThreadId.make("thread-blocked-settle");
+        const sql = yield* SqlClient.SqlClient;
+        const createdAt = now();
+
+        yield* engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("cmd-blocked-settle-project-create"),
+          projectId,
+          title: "Project",
+          workspaceRoot: "/tmp/project-blocked-settle",
+          createdAt,
+        });
+        yield* engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd-blocked-settle-thread-create"),
+          threadId,
+          projectId,
+          title: "Thread",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5-codex",
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "full-access",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        });
+        yield* sql`UPDATE projection_threads SET pending_approval_count = 1 WHERE thread_id = ${threadId}`;
+        const sequence = yield* engine.latestSequence;
+        for (const prefix of ["mcp-agent-settle:", "cp-remote-settle:"]) {
+          const commandId = CommandId.make(prefix + "blocked");
+          const error = yield* engine
+            .dispatch({ type: "thread.settle", commandId, threadId })
+            .pipe(Effect.flip);
+          expect(error).toMatchObject({ _tag: "OrchestrationThreadSettleBlockedError", threadId });
+          expect(Option.getOrNull(yield* receipts.getByCommandId({ commandId }))).toMatchObject({
+            status: "rejected",
+          });
+          expect(yield* engine.latestSequence).toBe(sequence);
+        }
+        yield* sql`UPDATE projection_threads SET pending_approval_count = 0 WHERE thread_id = ${threadId}`;
+        const guard = { projectId, createdAt, oneOffOnly: true };
+        yield* engine.dispatch({
+          type: "thread.pin",
+          commandId: CommandId.make("pin-after-read"),
+          threadId,
+        });
+        const dropId = CommandId.make("agent-delivery-start:preserved");
+        yield* engine
+          .dispatch({
+            type: "thread.activity.append",
+            threadId,
+            commandId: dropId,
+            agentLifecycle: guard,
+            createdAt,
+            activity: {
+              id: EventId.make("drop"),
+              kind: "agent-send.dropped",
+              tone: "info",
+              summary: "Dropped",
+              payload: {},
+              turnId: null,
+              createdAt,
+            },
+          })
+          .pipe(Effect.flip);
+        expect(Option.isNone(yield* receipts.getByCommandId({ commandId: dropId }))).toBe(true);
+        for (const type of ["thread.session.stop", "thread.settle", "thread.archive"] as const) {
+          const error = yield* engine
+            .dispatch({
+              type,
+              commandId: CommandId.make("stale-" + type),
+              threadId,
+              createdAt,
+              agentLifecycle: guard,
+            })
+            .pipe(Effect.flip);
+          expect(error).toMatchObject({ _tag: "OrchestrationCommandInvariantError" });
+        }
+        yield* engine.dispatch({
+          type: "thread.unpin",
+          commandId: CommandId.make("unpin-after-read"),
+          threadId,
+        });
+        const stale = yield* engine
+          .dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make("former-coordinator"),
+            threadId,
+            agentLifecycle: {
+              ...guard,
+              oneOffOnly: false,
+              localCaller: { id: ThreadId.make("former"), createdAt },
+            },
+          })
+          .pipe(Effect.flip);
+        expect(stale).toMatchObject({ _tag: "OrchestrationCommandInvariantError" });
+        yield* engine.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make("cp-remote-settle:cleared"),
+          threadId,
+        });
+        expect(yield* engine.latestSequence).toBeGreaterThan(sequence);
+        const archive = {
+          type: "thread.archive" as const,
+          commandId: CommandId.make("cp-remote-archive:worker:attempt"),
+          threadId,
+          agentLifecycle: guard,
+        };
+        const probe = { ...archive, archiveReceiptOnly: true as const };
+        yield* Effect.flip(engine.dispatch(probe));
+        expect(
+          Option.isNone(yield* receipts.getByCommandId({ commandId: archive.commandId })),
+        ).toBe(true);
+        const accepted = yield* engine.dispatch(archive);
+        expect(yield* engine.dispatch(probe)).toEqual(accepted);
+        yield* Effect.flip(
+          engine.dispatch({
+            ...probe,
+            agentLifecycle: { ...guard, createdAt: "2000-01-01T00:00:00.000Z" },
+          }),
+        );
+        expect(yield* engine.latestSequence).toBe(accepted.sequence);
+      }).pipe(Effect.provide(makeOrchestrationLayer())),
+  );
+
   effectIt.effect("preserves the blocked-settle error and persists its rejected receipt", () =>
     Effect.gen(function* () {
       const engine = yield* OrchestrationEngineService;

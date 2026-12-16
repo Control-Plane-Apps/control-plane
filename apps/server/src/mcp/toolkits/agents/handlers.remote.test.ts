@@ -991,12 +991,14 @@ describe("cp_agent_list, cp_agent_read and cp_agent_stop with remote agents", ()
     }),
   );
 
-  it.effect("leaves settling to the coordinator", () =>
+  it.effect("lets a standing manager settle its own linked one-off agent", () =>
     Effect.gen(function* () {
       const h = yield* seededHarness(STANDING_ID);
       yield* h.seedRecord({ creatorThreadId: "standing" });
-      const error = yield* Effect.flip(h.settle({ agent: "Pricing" }));
-      expect(error._tag).toBe("SettleCoordinatorOnlyError");
+      h.peer.threads.set("remote-1", makePeerThread("remote-1"));
+      const result = yield* h.settle({ agent: "Pricing" });
+      expect(result).toEqual({ threadId: "remote-1", settled: true, archived: false });
+      expect(types(h.peer.commands)).toEqual(["thread.settle"]);
     }),
   );
 
@@ -1005,6 +1007,173 @@ describe("cp_agent_list, cp_agent_read and cp_agent_stop with remote agents", ()
       const h = yield* seededHarness();
       const error = yield* Effect.flip(h.read({ agent: "Nobody" }));
       expect(error._tag).toBe("AgentNotFoundError");
+    }),
+  );
+});
+
+describe("linked settlement authority", () => {
+  const sales = homeThread("sales", { pinnedAt: LONG_AGO });
+  const research = homeThread("research", { pinnedAt: LONG_AGO });
+  const next = homeThread("next");
+  const setup = (caller: ThreadId, coordinatorThreadId = COORDINATOR_ID) =>
+    makeHarness({
+      caller,
+      project: { ...defaultProject, assistant: { coordinatorThreadId } },
+      threads: [homeThread("coordinator", { pinnedAt: LONG_AGO }), sales, research, next],
+      placement: placement({ mode: "balanced", machines: { mini } }, [
+        localCandidate(),
+        miniCandidate(),
+      ]),
+    });
+
+  it.effect("restores exact creator authority and transfers Project-wide settlement", () =>
+    Effect.gen(function* () {
+      const completed: Array<ReturnType<typeof makeRecord>> = [];
+      for (const caller of [sales.id, research.id]) {
+        const h = yield* setup(caller);
+        const { threadId } = yield* h.create({
+          title: caller + " worker",
+          message: "Review",
+          machine: "mini",
+        });
+        const [record] = yield* h.records;
+        if (!record) throw new Error("Missing linked worker");
+        expect(record).toMatchObject({
+          creatorThreadId: caller,
+          threadId,
+          homeProjectId: PROJECT_ID,
+        });
+        expect((yield* Effect.flip(h.settle({ agent: threadId })))._tag).toBe("AgentBusyError");
+        expect(types(h.peer.commands)).toEqual(["thread.create", "thread.turn.start"]);
+        completed.push({ ...record, inFlight: null, lastPhase: "completed" });
+      }
+
+      // The former coordinator remains pinned and can still invoke manager tools.
+      for (const caller of [sales.id, research.id, COORDINATOR_ID, next.id]) {
+        const h = yield* setup(caller, next.id);
+        for (const record of completed) {
+          yield* h.seedRecord(record);
+          h.peer.threads.set(record.threadId, makePeerThread(record.threadId));
+        }
+        for (const { threadId, creatorThreadId, title } of completed) {
+          if (caller === creatorThreadId || caller === next.id) {
+            expect(yield* h.settle({ agent: title })).toEqual({
+              threadId,
+              settled: true,
+              archived: false,
+            });
+          } else {
+            const denied = yield* Effect.flip(h.settle({ agent: threadId }));
+            expect(denied._tag).toBe("NotYourAgentError");
+            expect((yield* Effect.flip(h.stop({ agent: title })))._tag).toBe("NotYourAgentError");
+          }
+        }
+        const expected = completed.filter(
+          (r) => caller === next.id || r.creatorThreadId === caller,
+        );
+        expect(h.peer.commands).toMatchObject(
+          expected.map(({ threadId }) => ({ type: "thread.settle", threadId })),
+        );
+        expect(h.commands).toEqual([]);
+      }
+    }),
+  );
+
+  it.effect("settles only the completed linked worker while its manager has busy siblings", () =>
+    Effect.gen(function* () {
+      const h = yield* setup(sales.id);
+      const owned = { creatorThreadId: sales.id };
+      const siblings = [
+        makeRecord({
+          ...owned,
+          threadId: "busy",
+          lastPhase: "running",
+          inFlight: {
+            messageId: "m",
+            replyTo: sales.id,
+            sentAt: TEST_NOW,
+            baselineTurnId: null,
+            suppressed: false,
+          },
+        }),
+        makeRecord({ ...owned, threadId: "stopping", stoppingAt: TEST_NOW }),
+        makeRecord({ ...owned, threadId: "approval", lastPhase: "waiting_for_approval" }),
+        makeRecord({
+          ...owned,
+          threadId: "queued",
+          queuedSends: [{ messageId: "q", text: "Review", replyTo: sales.id, queuedAt: TEST_NOW }],
+        }),
+      ];
+      const done = makeRecord({ ...owned, threadId: "done", lastPhase: "completed" });
+      for (const record of [...siblings, done]) {
+        yield* h.seedRecord({ ...record, title: record.threadId });
+        h.peer.threads.set(
+          record.threadId,
+          makePeerThread(record.threadId, { hasPendingApprovals: record.threadId === "approval" }),
+        );
+      }
+      const before = structuredClone(yield* h.records);
+      expect(yield* h.settle({ agent: "done" })).toMatchObject({ threadId: "done", settled: true });
+      expect(h.peer.commands).toMatchObject([{ type: "thread.settle", threadId: "done" }]);
+      const settled = yield* h.records;
+      expect(settled).toEqual(
+        before.map((record) =>
+          record.threadId === "done" ? { ...record, state: "settled", endedAt: TEST_NOW } : record,
+        ),
+      );
+      expect(yield* h.stop({ agent: "queued" })).toMatchObject({ stopped: true });
+      expect(h.peer.commands.slice(1)).toMatchObject([
+        { type: "thread.session.stop", threadId: "queued" },
+      ]);
+      expect(yield* h.records).toEqual(
+        settled.map((record) =>
+          record.threadId === "queued" ? { ...record, stoppingAt: null, queuedSends: [] } : record,
+        ),
+      );
+      expect(h.peer.threads.get("approval")?.hasPendingApprovals).toBe(true);
+      expect(h.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("checks live peer decisions and pins even when the registry says idle", () =>
+    Effect.gen(function* () {
+      const h = yield* setup(sales.id);
+      yield* h.seedRecord({ creatorThreadId: sales.id });
+      const agent = "remote-1";
+      for (const state of [
+        { hasPendingApprovals: true },
+        { hasPendingUserInput: true },
+        { pinnedAt: LONG_AGO },
+      ]) {
+        h.peer.threads.set(agent, makePeerThread(agent, state));
+        yield* Effect.flip(h.settle({ agent }));
+      }
+      yield* Effect.flip(h.stop({ agent }));
+      expect(h.peer.commands).toEqual([]);
+      expect((yield* h.records)[0]?.state).toBe("open");
+      h.peer.threads.set(agent, makePeerThread(agent));
+      yield* h.settle({ agent });
+      expect(types(h.peer.commands)).toEqual(["thread.settle"]);
+    }),
+  );
+
+  it.effect("rejects foreign records and leaves queued work for an explicit Stop", () =>
+    Effect.gen(function* () {
+      const h = yield* setup(sales.id);
+      yield* h.seedRecord({ creatorThreadId: sales.id, homeProjectId: "other" });
+      expect((yield* Effect.flip(h.settle({ agent: "remote-1" })))._tag).toBe("NotYourAgentError");
+      const queuedSends = [
+        { messageId: "q", text: "Review", replyTo: sales.id, queuedAt: TEST_NOW },
+      ];
+      yield* h.seedRecord({ creatorThreadId: sales.id, queuedSends });
+      h.peer.threads.set("remote-1", makePeerThread("remote-1"));
+      yield* Effect.flip(h.settle({ agent: "remote-1", archive: true }));
+      expect(h.peer.commands).toEqual([]);
+      expect((yield* h.records)[0]?.queuedSends).toEqual(queuedSends);
+      const stopped = yield* h.stop({ agent: "remote-1" });
+      expect(stopped).toMatchObject({ stopped: true, archived: false });
+      expect(types(h.peer.commands)).toEqual(["thread.session.stop"]);
+      expect((yield* h.records)[0]?.queuedSends).toEqual([]);
     }),
   );
 });

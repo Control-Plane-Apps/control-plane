@@ -87,6 +87,13 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           !payload.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX))
       )
         return yield* failEnvironmentInvalidRequest("invalid_command");
+      if (
+        endpoint === "agentLifecycle" &&
+        (!("agentLifecycle" in payload) ||
+          !payload.agentLifecycle ||
+          payload.agentLifecycle.localCaller)
+      )
+        return yield* failEnvironmentInvalidRequest("invalid_command");
       if (endpoint === "handoffDispatch" && !isGuardedHandoffCommand(payload))
         return yield* failEnvironmentInvalidRequest("invalid_command");
       yield* ProjectCloneTracker.rejectCommandsDuringClone(projectCloneTracker, payload).pipe(
@@ -113,8 +120,11 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
               });
             }
             if (
-              normalizedCommand.type === "thread.turn.start" &&
-              isPeerDelivery(normalizedCommand.message.messageId) &&
+              ((normalizedCommand.type === "thread.turn.start" &&
+                isPeerDelivery(normalizedCommand.message.messageId)) ||
+                (endpoint === "agentLifecycle" &&
+                  "agentLifecycle" in normalizedCommand &&
+                  normalizedCommand.agentLifecycle)) &&
               (isOrchestrationCommandRejection(cause) ||
                 cause._tag === "OrchestrationCommandPreviouslyRejectedError")
             ) {
@@ -404,6 +414,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
       )
       .handle("agentStart", (args) => dispatch(args.endpoint.name, args.payload))
       .handle("dispatch", (args) => dispatch(args.endpoint.name, args.payload))
+      .handle("agentLifecycle", (args) => dispatch(args.endpoint.name, args.payload))
       .handle("handoffDispatch", (args) => dispatch(args.endpoint.name, args.payload));
   }),
 ).pipe(Layer.provide([ProjectionTurnRepositoryLive, OrchestrationCommandReceiptRepositoryLive]));

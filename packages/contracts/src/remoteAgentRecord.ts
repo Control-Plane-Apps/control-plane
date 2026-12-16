@@ -52,6 +52,8 @@ export const RemoteAgentRecord = Schema.Struct({
     Schema.Struct({ machineId: Schema.String, projectId: Schema.String }),
   ),
   peerProjectId: Schema.String,
+  /** Actual destination creation time after a verified worker handoff. */
+  peerCreatedAt: Schema.optionalKey(Schema.String),
   homeProjectId: Schema.String,
   title: Schema.String,
   /** The home thread that started it; ownership follows this. */

@@ -160,6 +160,12 @@ export function classifyPeerFailure(error: unknown): PeerError {
       detail: "The linked machine refused the token's access.",
     });
   }
+  if (status === 404)
+    return new PeerError({
+      kind: "rejected",
+      code: "missing-route",
+      detail: "The linked server does not support this operation.",
+    });
   if (tag === "TimeoutError") {
     return new PeerError({
       kind: "timeout",
@@ -432,11 +438,14 @@ export const dispatchPeerCommand = (
               kind: "rejected",
               detail: "Only an agent first turn accepts a workload estimate.",
             });
-          const dispatch = firstTurn
-            ? client.orchestration.agentStart
-            : isGuardedHandoffCommand(command)
-              ? client.orchestration.handoffDispatch
-              : client.orchestration.dispatch;
+          const dispatch =
+            "agentLifecycle" in command && command.agentLifecycle
+              ? client.orchestration.agentLifecycle
+              : firstTurn
+                ? client.orchestration.agentStart
+                : isGuardedHandoffCommand(command)
+                  ? client.orchestration.handoffDispatch
+                  : client.orchestration.dispatch;
           const request = { headers: bearer(token), payload: command } as Parameters<
             typeof client.orchestration.dispatch
           >[0];
@@ -459,7 +468,8 @@ export const dispatchPeerCommand = (
             ),
             Effect.catchTag("EnvironmentTurnRefusedError", (refusal) =>
               Effect.fail(
-                command.type === "thread.turn.start" &&
+                (command.type === "thread.turn.start" ||
+                  ("agentLifecycle" in command && command.agentLifecycle)) &&
                   refusal.commandId === command.commandId &&
                   refusal.threadId === command.threadId
                   ? new PeerError({ kind: "turn-refused", detail: refusal.detail })

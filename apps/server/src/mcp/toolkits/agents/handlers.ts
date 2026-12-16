@@ -24,12 +24,18 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { McpServer } from "effect/unstable/ai";
 
 import { AgentAdmission } from "../../../agentMachines/admission.ts";
 import { isCapacityShortage } from "../../../agentMachines/admissionRefill.ts";
 import { type RemoteAgentRecord } from "../../../agentMachines/RemoteAgentStore.ts";
-import { RemoteAgentError, RemoteAgents } from "../../../agentMachines/RemoteAgents.ts";
+import {
+  RemoteAgentError,
+  RemoteAgents,
+  remoteSettlementBlocked,
+} from "../../../agentMachines/RemoteAgents.ts";
+import { makeAgentPushQueries } from "../../../orchestration/agentPushes.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
 import {
   agentCreateIds,
@@ -80,7 +86,6 @@ import {
   AgentToolFailedError,
   ClientRequestIdConflictError,
   NotYourAgentError,
-  SettleCoordinatorOnlyError,
   StandingAgentNotAllowedError,
   UnknownModelError,
   type AgentPhase,
@@ -127,6 +132,9 @@ const make = Effect.gen(function* () {
   const lineage = yield* AgentLineage;
   const turnRows = yield* ProjectionTurnRepository;
   const messageRows = yield* ProjectionThreadMessageRepository;
+  const deliveries = Option.getOrNull(
+    Option.map(yield* Effect.serviceOption(SqlClient.SqlClient), makeAgentPushQueries),
+  );
   const crypto = yield* Crypto.Crypto;
   // Protect clientRequestId lookups and their durable placement records.
   const createLock = yield* Semaphore.make(1);
@@ -172,6 +180,7 @@ const make = Effect.gen(function* () {
       const current = yield* requireManager();
       if (current.project.id !== manager.project.id || current.role !== manager.role)
         return yield* new AgentsUnavailableError();
+      return current;
     });
 
   /**
@@ -183,7 +192,8 @@ const make = Effect.gen(function* () {
     const caller = yield* snapshots
       .getThreadShellById(invocation.threadId)
       .pipe(Effect.mapError(readFailed));
-    if (Option.isNone(caller)) return yield* new AgentsUnavailableError();
+    if (Option.isNone(caller) || caller.value.archivedAt != null)
+      return yield* new AgentsUnavailableError();
     const project = yield* snapshots
       .getProjectShellById(caller.value.projectId)
       .pipe(Effect.mapError(readFailed));
@@ -280,6 +290,41 @@ const make = Effect.gen(function* () {
         }
         return yield* new AgentNotFoundError({ agent: ref });
     }
+  });
+
+  const lifecycleGuard = (manager: Manager, agent: OrchestrationThreadShell) => ({
+    projectId: manager.project.id,
+    createdAt: agent.createdAt,
+    oneOffOnly: manager.role === "standing",
+    localCaller: { id: manager.caller.id, createdAt: manager.caller.createdAt },
+  });
+
+  const lifecycleOptions = (manager: Manager, archive: boolean) => ({
+    archive,
+    oneOffOnly: manager.role === "standing",
+    authorize: requireCurrentManager(manager).pipe(
+      Effect.asVoid,
+      Effect.provideService(McpInvocationContext.McpInvocationContext, manager.invocation),
+      Effect.mapError((error) => new RemoteAgentError({ detail: error.message })),
+    ),
+  });
+
+  const currentLocalTarget = Effect.fn("AgentsToolkit.currentLocalTarget")(function* (
+    manager: Manager,
+    agent: OrchestrationThreadShell,
+  ) {
+    const current = yield* requireCurrentManager(manager);
+    const thread = Option.getOrNull(
+      yield* snapshots.getThreadShellById(agent.id).pipe(Effect.mapError(readFailed)),
+    );
+    if (
+      !thread ||
+      thread.archivedAt != null ||
+      thread.createdAt !== agent.createdAt ||
+      !(yield* managesThread(current, [thread]))(thread)
+    )
+      return yield* new NotYourAgentError({ agent: agent.id });
+    return thread;
   });
 
   const toolFailed = (error: RemoteAgentError) =>
@@ -915,7 +960,7 @@ const make = Effect.gen(function* () {
         const target = yield* requireTarget(manager, input.agent);
         if (target.kind === "remote") {
           const stopped = yield* remote
-            .stop(target.record, { archive: input.archive === true })
+            .stop(target.record, lifecycleOptions(manager, input.archive === true))
             .pipe(Effect.mapError(toolFailed));
           return {
             threadId: ThreadId.make(target.record.threadId),
@@ -923,7 +968,7 @@ const make = Effect.gen(function* () {
             ...statusReminderFor(manager, target.record.threadId, "stopped"),
           };
         }
-        const agent = target.thread;
+        const agent = yield* currentLocalTarget(manager, target.thread);
         const createdAt = yield* nowIso;
         const turns = yield* turnRows
           .listByThreadId({ threadId: agent.id })
@@ -945,6 +990,7 @@ const make = Effect.gen(function* () {
               type: "thread.activity.append",
               commandId: CommandId.make(agentDeliveryStartId(messageId)),
               threadId: agent.id,
+              agentLifecycle: lifecycleGuard(manager, agent),
               activity: {
                 id: EventId.make(yield* randomUuid),
                 tone: "info",
@@ -987,6 +1033,7 @@ const make = Effect.gen(function* () {
           yield* dispatch(
             {
               type: "thread.turn.interrupt",
+              agentLifecycle: lifecycleGuard(manager, agent),
               commandId: CommandId.make(
                 Option.isSome(ownRequest)
                   ? agentStopId(manager.caller.id, agent.id, ownRequest.value.messageId)
@@ -1001,6 +1048,7 @@ const make = Effect.gen(function* () {
         yield* dispatch(
           {
             type: "thread.session.stop",
+            agentLifecycle: lifecycleGuard(manager, agent),
             commandId: CommandId.make(`mcp-agent-session-stop:${agent.id}:${yield* randomUuid}`),
             threadId: agent.id,
             createdAt,
@@ -1011,6 +1059,7 @@ const make = Effect.gen(function* () {
           yield* dispatch(
             {
               type: "thread.archive",
+              agentLifecycle: lifecycleGuard(manager, agent),
               commandId: CommandId.make(`mcp-agent-archive:${agent.id}:${yield* randomUuid}`),
               threadId: agent.id,
             },
@@ -1028,18 +1077,13 @@ const make = Effect.gen(function* () {
     cp_agent_settle: (input) =>
       Effect.gen(function* () {
         const manager = yield* requireManager();
-        // Settling is the coordinator's call: a standing agent manages one-offs
-        // it started, but does not decide when their work is done.
-        if (manager.role !== "coordinator") return yield* new SettleCoordinatorOnlyError();
         const target = yield* requireTarget(manager, input.agent);
         if (target.kind === "remote") {
           const { record } = target;
-          // A request in flight is the peer's agent still working.
-          if (record.inFlight !== null && !record.inFlight.suppressed) {
-            return yield* new AgentBusyError({ agent: input.agent, phase: record.lastPhase });
-          }
+          if (remoteSettlementBlocked(record))
+            return yield* new AgentBusyError({ agent: input.agent, phase: "busy or on hold" });
           const settled = yield* remote
-            .settle(record, { archive: input.archive === true })
+            .settle(record, lifecycleOptions(manager, input.archive === true))
             .pipe(Effect.mapError(toolFailed));
           return {
             threadId: ThreadId.make(record.threadId),
@@ -1048,20 +1092,35 @@ const make = Effect.gen(function* () {
             ...statusReminderFor(manager, record.threadId, "settled"),
           };
         }
-        const agent = target.thread;
+        const threadId = target.thread.id;
         const turns = yield* turnRows
-          .listByThreadId({ threadId: agent.id })
+          .listByThreadId({ threadId })
           .pipe(Effect.mapError(readFailed));
+        // A held send can predate the short adoption window. Live receipts
+        // distinguish it from a message already dropped by Stop.
+        const held = deliveries
+          ? yield* deliveries.hasHeldDelivery(threadId).pipe(Effect.mapError(readFailed))
+          : heldRequestIds({
+              agentId: threadId,
+              managerId: manager.caller.id,
+              messages: yield* messageRows
+                .listByThreadId({ threadId })
+                .pipe(Effect.mapError(readFailed)),
+              turns,
+            }).length > 0;
+        const agent = yield* currentLocalTarget(manager, target.thread);
         const phase = phaseOf(manager, agent, yield* nowIso);
-        const busy =
+        const pending = held || hasPendingTurnStart(turns);
+        if (
+          pending ||
+          isRunningAgent(agent) ||
+          agent.backgroundLiveness != null ||
           phase === "starting" ||
-          phase === "running" ||
-          phase === "waiting_for_approval" ||
-          phase === "waiting_for_input";
-        if (busy || hasPendingTurnStart(turns)) {
+          phase === "running"
+        ) {
           return yield* new AgentBusyError({
             agent: input.agent,
-            phase: busy ? phase : "starting",
+            phase: pending ? "starting" : phase,
           });
         }
         // The same command the Settle button sends. The decider re-checks that
@@ -1069,6 +1128,7 @@ const make = Effect.gen(function* () {
         yield* engine
           .dispatch({
             type: "thread.settle",
+            agentLifecycle: lifecycleGuard(manager, agent),
             commandId: CommandId.make(`mcp-agent-settle:${agent.id}:${yield* randomUuid}`),
             threadId: agent.id,
           })
@@ -1086,7 +1146,10 @@ const make = Effect.gen(function* () {
           yield* dispatch(
             {
               type: "thread.archive",
-              commandId: CommandId.make(`mcp-agent-archive:${agent.id}:${yield* randomUuid}`),
+              agentLifecycle: lifecycleGuard(manager, agent),
+              commandId: CommandId.make(
+                `mcp-agent-settle:archive:${agent.id}:${yield* randomUuid}`,
+              ),
               threadId: agent.id,
             },
             "Settled the agent, but could not archive it.",

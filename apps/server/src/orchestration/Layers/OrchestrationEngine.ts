@@ -9,7 +9,7 @@ import type {
   TaskId,
   ThreadId,
 } from "@t3tools/contracts";
-import { OrchestrationCommand, taskIntentKey } from "@t3tools/contracts";
+import { agentManagerRole, OrchestrationCommand, taskIntentKey } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
@@ -46,6 +46,7 @@ import {
   AgentCapacityDeferred,
   isOrchestrationCommandRejection,
   OrchestrationProjectMoveFencedError,
+  OrchestrationThreadSettleBlockedError,
   OrchestrationCommandIdConflictError,
   OrchestrationCommandInvariantError,
   OrchestrationCommandPreviouslyRejectedError,
@@ -54,6 +55,7 @@ import {
 } from "../Errors.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX, AGENT_DELIVERY_START_PREFIX } from "../agentProtocol.ts";
 import { makeStatusOwnership } from "../statusOwnership.ts";
+import { makeAgentPushQueries } from "../agentPushes.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
@@ -134,6 +136,7 @@ function commandToAggregateRef(command: OrchestrationCommand): {
 
 const makeOrchestrationEngine = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const deliveries = makeAgentPushQueries(sql);
   const admission = Option.getOrNull(yield* Effect.serviceOption(AgentAdmission));
   const eventStore = yield* OrchestrationEventStore;
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
@@ -233,6 +236,31 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           return null;
         });
         const receipt = yield* replay;
+        const probe = envelope.command;
+        if (probe.type === "thread.archive" && probe.archiveReceiptOnly) {
+          const guard = probe.agentLifecycle;
+          const target = commandReadModel.threads.find((t) => t.id === probe.threadId);
+          const project = commandReadModel.projects.find((p) => p.id === guard?.projectId);
+          if (
+            !receipt ||
+            !guard ||
+            !probe.commandId.startsWith("cp-remote-archive:") ||
+            !target ||
+            target.deletedAt != null ||
+            target.archivedAt == null ||
+            target.createdAt !== guard.createdAt ||
+            target.projectId !== guard.projectId ||
+            !project ||
+            project.deletedAt != null ||
+            project.assistant?.coordinatorThreadId === target.id ||
+            (guard.oneOffOnly && target.pinnedAt != null)
+          ) {
+            return yield* new OrchestrationCommandInvariantError({
+              commandType: probe.type,
+              detail: "The original linked archive could not be confirmed.",
+            });
+          }
+        }
         if (receipt) return receipt;
 
         if (
@@ -398,6 +426,67 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           .withTransaction(
             Effect.gen(function* () {
               const command = envelope.command;
+              if ("agentLifecycle" in command && command.agentLifecycle) {
+                const guard = command.agentLifecycle;
+                const project = commandReadModel.projects.find((p) => p.id === guard.projectId);
+                const target = commandReadModel.threads.find((t) => t.id === command.threadId);
+                const caller = guard.localCaller;
+                const actor = caller && commandReadModel.threads.find((t) => t.id === caller.id);
+                if (
+                  !project ||
+                  project.deletedAt != null ||
+                  !target ||
+                  target.projectId !== guard.projectId ||
+                  target.deletedAt != null ||
+                  target.archivedAt != null ||
+                  target.createdAt !== guard.createdAt ||
+                  project.assistant?.coordinatorThreadId === target.id ||
+                  (guard.oneOffOnly && target.pinnedAt != null) ||
+                  (caller &&
+                    (!actor ||
+                      actor.deletedAt != null ||
+                      actor.archivedAt != null ||
+                      actor.createdAt !== caller.createdAt ||
+                      agentManagerRole(project, actor) !==
+                        (guard.oneOffOnly ? "standing" : "coordinator")))
+                ) {
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The agent or its management authority changed before dispatch.",
+                  });
+                }
+              }
+              // Only agent-driven settlement needs this stricter check. The user's
+              // Settle button can still dismiss an asynchronous question. Compact
+              // command snapshots may omit approvals and held deliveries.
+              if (
+                (command.type === "thread.settle" || command.type === "thread.archive") &&
+                (command.commandId.startsWith("mcp-agent-settle:") ||
+                  command.commandId.startsWith("cp-remote-settle:"))
+              ) {
+                const pending = yield* sql`
+                  SELECT 1 FROM projection_threads t WHERE t.thread_id = ${command.threadId}
+                    AND (t.pending_approval_count > 0 OR t.pending_user_input_count > 0
+                      OR (${command.type} = 'thread.archive' AND t.settled_at IS NULL)
+                      OR EXISTS (
+                        SELECT 1 FROM projection_thread_sessions s WHERE s.thread_id = t.thread_id
+                          AND s.status IN ('starting', 'running')
+                      )
+                      OR EXISTS (
+                        SELECT 1 FROM projection_turns p WHERE p.thread_id = t.thread_id
+                          AND p.turn_id IS NULL AND p.pending_message_id IS NOT NULL
+                          AND p.state = 'pending'
+                      ))
+                `;
+                if (
+                  pending.length ||
+                  threadBackgroundLiveness.getThreadBackgroundLiveness(command.threadId) !== null ||
+                  (yield* deliveries.hasHeldDelivery(command.threadId))
+                )
+                  return yield* new OrchestrationThreadSettleBlockedError({
+                    threadId: command.threadId,
+                  });
+              }
               const firstAgentTurn =
                 command.type === "thread.turn.start" &&
                 command.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX);
@@ -693,7 +782,14 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               ),
             );
 
-            if (isOrchestrationCommandRejection(error)) {
+            // A refused cancellation must not consume the queued delivery's start ID.
+            const refusedDrop =
+              envelope.command.type === "thread.activity.append" &&
+              envelope.command.agentLifecycle &&
+              envelope.command.activity.kind === "agent-send.dropped";
+            const receiptProbe =
+              envelope.command.type === "thread.archive" && envelope.command.archiveReceiptOnly;
+            if (isOrchestrationCommandRejection(error) && !refusedDrop && !receiptProbe) {
               yield* sql
                 .withTransaction(
                   Effect.gen(function* () {
