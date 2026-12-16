@@ -46,10 +46,9 @@ it.effect("rechecks external capacity and propagates a lost authorization", () =
     const refill = yield* makeAdmissionRefill;
     let calls = 0;
     const attempt = Effect.suspend(() => Effect.fail(++calls === 1 ? "busy" : "unauthorized"));
-    const fiber = yield* refill.retry(attempt, (e) => e === "busy").pipe(
-      Effect.flip,
-      Effect.forkChild,
-    );
+    const fiber = yield* refill
+      .retry(attempt, (e) => e === "busy")
+      .pipe(Effect.flip, Effect.forkChild);
     yield* TestClock.adjust("1 second");
     expect(yield* Fiber.join(fiber)).toBe("unauthorized");
     expect(calls).toBe(2);

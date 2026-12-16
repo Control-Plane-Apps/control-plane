@@ -356,7 +356,7 @@ describe("OrchestrationEngine", () => {
     const db = NodePath.join(dir, "state.sqlite");
     let system = await createOrchestrationSystem(db);
     const dispatch = (command: OrchestrationCommand) => system.run(system.engine.dispatch(command));
-    const manager = ThreadId.make("manager");
+    const manager = (id: string) => ThreadId.make("manager-" + id);
     const demand = { bytes: 1024, millicores: 250 };
     const publish = () => {
       const sampledAt = Date.now();
@@ -382,7 +382,7 @@ describe("OrchestrationEngine", () => {
         role: "user",
         text: "Synthetic",
         attachments: [],
-        source: { kind: "agent", threadId: manager, replyTo: manager },
+        source: { kind: "agent", threadId: manager(id), replyTo: manager(id) },
       },
       runtimeMode: "approval-required",
       interactionMode: "default",
@@ -412,6 +412,25 @@ describe("OrchestrationEngine", () => {
           branch: null,
           worktreePath: null,
         });
+        await dispatch({
+          type: "thread.create",
+          threadId: manager(id),
+          projectId,
+          commandId: CommandId.make("manager-create-" + id),
+          title: id,
+          createdAt: now(),
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        await dispatch({
+          type: "project.meta.update",
+          projectId,
+          commandId: CommandId.make("assistant-" + id),
+          assistant: { coordinatorThreadId: manager(id) },
+        });
       }
       await publish();
       const first = await dispatch(start("a"));
@@ -426,30 +445,35 @@ describe("OrchestrationEngine", () => {
       system = await createOrchestrationSystem(db);
       await publish();
       await expect(dispatch(start("c"))).rejects.toThrow(/stopped before/);
-      const stop = (owner: string) => dispatch({
-        type: "thread.turn.interrupt",
-        threadId: ThreadId.make("a"),
-        commandId: CommandId.make(agentStopId(owner, "a", "cp-agent-message:a")),
-        createdAt: now(),
-      });
+      const stop = (owner: string) =>
+        dispatch({
+          type: "thread.turn.interrupt",
+          threadId: ThreadId.make("a"),
+          commandId: CommandId.make(agentStopId(owner, "a", "cp-agent-message:a")),
+          createdAt: now(),
+        });
       await stop("other");
       await expect(dispatch(start("b"))).rejects.toThrow(/insufficient/);
       const refused = Promise.withResolvers<void>();
-      const waiting = system.run(system.admission.refill.retry(
-        system.engine.dispatch(start("b")).pipe(
-          Effect.tapError(() => Effect.sync(() => refused.resolve())),
+      const waiting = system.run(
+        system.admission.refill.retry(
+          system.engine
+            .dispatch(start("b"))
+            .pipe(Effect.tapError(() => Effect.sync(() => refused.resolve()))),
+          (error) => error._tag === "AgentCapacityDeferred",
         ),
-        (error) => error._tag === "AgentCapacityDeferred",
-      ));
+      );
       await refused.promise;
-      await stop(manager);
+      await stop(manager("a"));
       const second = await waiting;
       expect(await dispatch(start("b"))).toEqual(second);
       expect(await dispatch(start("a"))).toEqual(first);
-      await system.run(Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        expect(yield* sql`SELECT thread_id FROM agent_admission`).toEqual([{ thread_id: "b" }]);
-      }));
+      await system.run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          expect(yield* sql`SELECT thread_id FROM agent_admission`).toEqual([{ thread_id: "b" }]);
+        }),
+      );
     } finally {
       await system.dispose();
       await NodeFSP.rm(dir, { recursive: true, force: true });

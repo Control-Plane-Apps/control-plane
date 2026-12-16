@@ -149,7 +149,8 @@ export const makeAdmission = Effect.gen(function* () {
       } else if (event.type === "thread.activity-appended") {
         const { kind, payload } = event.payload.activity;
         if (!isFailure(payload)) return false;
-        const dropped = kind === "agent-send.dropped" &&
+        const dropped =
+          kind === "agent-send.dropped" &&
           event.commandId === "cp-stopped-start:" + payload.requestId;
         if (!dropped && kind !== "provider.turn.start.failed" && kind !== "context-compaction")
           return false;
