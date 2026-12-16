@@ -13,6 +13,9 @@ const positive = Schema.Int.check(Schema.isGreaterThan(0));
 const id = Schema.NonEmptyString;
 const pair = Schema.Tuple([positive, positive]);
 const resources = Schema.Struct({ bytes: n, millicores: n });
+const readTimes = Schema.decodeUnknownSync(
+  Schema.Struct({ sampledAt: positive, expiresAt: positive }),
+);
 const decode = Schema.decodeUnknownSync(
   Schema.Struct({
     machine: id,
@@ -157,9 +160,7 @@ export function buildCapacity(target: Destination, raw: unknown, now: number) {
   let snapshot = raw;
   if (typeof raw === "object" && raw !== null && "demand" in raw) {
     requireSafe(!("forecasts" in raw || "attributed" in raw), "ambiguous demand sources");
-    const at = Schema.decodeUnknownSync(
-      Schema.Struct({ sampledAt: positive, expiresAt: positive }),
-    )(raw);
+    const at = readTimes(raw);
     const measured = buildAgentDemand(target, raw.demand, at.sampledAt);
     snapshot = { ...raw, ...measured, expiresAt: Math.min(at.expiresAt, measured.expiresAt) };
   }

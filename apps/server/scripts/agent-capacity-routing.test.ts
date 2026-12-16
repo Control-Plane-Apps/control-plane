@@ -76,7 +76,13 @@ describe("routing from a controller publication", () => {
         const read = (): Publication =>
           JSON.parse(NodeFS.readFileSync(NodePath.join(dir, "agent-capacity.json"), "utf8"));
         const input = office(now);
-        const publish = (raw: unknown) => publishCapacity(dir, target, () => raw, () => now);
+        const publish = (raw: unknown) =>
+          publishCapacity(
+            dir,
+            target,
+            () => raw,
+            () => now,
+          );
         publish(input);
         // Windows has only 32 MiB free. The larger Linux offer should win.
         expect(route(candidate(read(), now), now)).toMatchObject({

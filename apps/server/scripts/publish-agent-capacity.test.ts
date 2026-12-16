@@ -30,7 +30,12 @@ describe("controller publication", () => {
         processes: [row, { ...row, pid: 2, parent: provider }],
       };
       const history = [
-        { ...current, sampledAt: now - 10000, measurement: "provider + child", expiresAt: now + 500 },
+        {
+          ...current,
+          sampledAt: now - 10000,
+          measurement: "provider + child",
+          expiresAt: now + 500,
+        },
       ];
       const demand = { history, current };
       const envelope = { bytes: (G * 3) / 4, millicores: 1000 };
