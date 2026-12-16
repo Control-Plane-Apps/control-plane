@@ -1,0 +1,75 @@
+import type { AgentMachineStatus } from "@t3tools/contracts";
+import { describe, expect, it } from "vite-plus/test";
+import { activityPresentation } from "./MachineActivityView";
+
+const reportedAt = "2026-12-16T12:00:00Z";
+const now = Date.parse(reportedAt);
+const manager = {
+  projectId: "a",
+  projectName: "Project",
+  threadId: "m",
+  title: "Build",
+  role: "manager",
+} as const;
+const worker = { ...manager, threadId: "w", role: "worker" } as const;
+const job = { id: "job", ownerThreadId: "w", projectId: "a", title: "Tests" };
+const status: AgentMachineStatus = {
+  id: "peer",
+  status: "connected",
+  matchedProjectCount: 1,
+  projectCount: 2,
+  activity: {
+    reportedAt,
+    agents: [manager, worker, { ...worker, projectId: "b", threadId: "w2" }],
+    jobs: [job],
+    reservedBytes: 0,
+    reason: "Release in progress",
+  },
+};
+
+describe("Active work", () => {
+  it("groups by Project ID even when names match and excludes jobs from role totals", () => {
+    const view = activityPresentation(status, now, false);
+    expect(view.summary).toBe("1 manager · 2 workers");
+    expect(view.projects.get("a")).toEqual([manager, worker]);
+    expect(view.projects.get("b")).toHaveLength(1);
+    expect(view.jobs).toEqual([job]);
+    expect(view.resources).toBe("0.0 GiB reserved");
+    expect(view.reason).toBe("Release in progress");
+  });
+
+  it("only says idle when both agents and supervised jobs are known empty", () => {
+    const empty = { ...status, activity: { reportedAt, agents: [] } };
+    expect(activityPresentation(empty, now, false).summary).toBe("No active agents");
+    expect(
+      activityPresentation({ ...empty, activity: { ...empty.activity, jobs: [] } }, now, false)
+        .summary,
+    ).toBe("Idle");
+    expect(
+      activityPresentation({ ...empty, activity: { ...empty.activity, jobs: [job] } }, now, false)
+        .summary,
+    ).toBe("0 managers · 0 workers");
+  });
+
+  it("keeps the report time but drops old counts and measurements after expiry or failure", () => {
+    for (const view of [
+      activityPresentation(status, now + 120_000, false),
+      activityPresentation(status, now, true),
+      activityPresentation({ ...status, status: "offline" }, now, false),
+    ]) {
+      expect(view.summary).toContain("Activity unknown");
+      expect(view.lastReport).toBe(new Date(now).toLocaleString());
+      expect(view.projects.size).toBe(0);
+      expect(view.jobs).toBeUndefined();
+      expect(view.resources).toBe("");
+      expect(view.reason).toBeUndefined();
+    }
+  });
+
+  it("shows the last contact for a peer without activity support", () => {
+    const { activity: _, ...legacy } = status;
+    const view = activityPresentation({ ...legacy, lastReportedAt: reportedAt }, now, false);
+    expect(view.summary).toBe("Activity unknown");
+    expect(view.lastReport).toBe(new Date(now).toLocaleString());
+  });
+});

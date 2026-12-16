@@ -68,6 +68,7 @@ import { FoldedSettingsSection } from "./FoldedSettingsSection";
 import { loadPreferences } from "./LoadBalancingSettings";
 import { useOptionalSettingsScope } from "./SettingsScopeContext";
 import { searchableSetting } from "./settingsSearch";
+import { MachineActivityView } from "./MachineActivityView";
 import { WaitingAgentsSettings } from "./WaitingAgentsSettings";
 
 /**
@@ -309,10 +310,12 @@ function AgentMachinesBody({
   });
   const selfAddress = useSelfAddress(environmentId, true);
 
-  // Starts in "checking"; the caller sets that phase for a manual refresh.
+  const pendingCheck = useRef<number | null>(null);
   const requestCheck = useCallback(async () => {
     const generation = ++latestCheck.current;
+    pendingCheck.current = generation;
     const result = await agentMachines({ environmentId, input: { action: "check" } });
+    if (pendingCheck.current === generation) pendingCheck.current = null;
     if (generation !== latestCheck.current) return;
     if (result._tag === "Success") {
       setCheck(checkedState(result.value));
@@ -326,9 +329,18 @@ function AgentMachinesBody({
   }, [agentMachines, environmentId]);
 
   useEffect(() => {
-    // oxlint-disable-next-line react/set-state-in-effect -- The check RPC is the external system; its state lands only after the await.
-    void requestCheck();
-  }, [requestCheck]);
+    if (resumingId || unlinking || relinking) return;
+    const poll = () => {
+      if (!document.hidden && pendingCheck.current === null) void requestCheck();
+    };
+    poll();
+    const timer = window.setInterval(poll, 15_000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
+  }, [requestCheck, resumingId, unlinking, relinking]);
 
   const refresh = () => {
     setCheck((previous) => ({ ...previous, phase: "checking" }));
@@ -611,6 +623,7 @@ export function AgentMachinesView({
           Could not check machines: {check.error}
         </p>
       ) : null}
+      <MachineActivityView machines={machines} check={check} />
       {check.waitingAgents?.length ? (
         <WaitingAgentsSettings
           agents={check.waitingAgents}
