@@ -1030,6 +1030,62 @@ describe("linked settlement authority", () => {
     }),
   );
 
+  it.effect("settles only the completed linked worker while its manager has busy siblings", () =>
+    Effect.gen(function* () {
+      const h = yield* setup(sales.id);
+      const owned = { creatorThreadId: sales.id };
+      const siblings = [
+        makeRecord({
+          ...owned,
+          threadId: "busy",
+          lastPhase: "running",
+          inFlight: {
+            messageId: "m",
+            replyTo: sales.id,
+            sentAt: TEST_NOW,
+            baselineTurnId: null,
+            suppressed: false,
+          },
+        }),
+        makeRecord({ ...owned, threadId: "stopping", stoppingAt: TEST_NOW }),
+        makeRecord({ ...owned, threadId: "approval", lastPhase: "waiting_for_approval" }),
+        makeRecord({
+          ...owned,
+          threadId: "queued",
+          queuedSends: [{ messageId: "q", text: "Review", replyTo: sales.id, queuedAt: TEST_NOW }],
+        }),
+      ];
+      const done = makeRecord({ ...owned, threadId: "done", lastPhase: "completed" });
+      for (const record of [...siblings, done]) {
+        yield* h.seedRecord({ ...record, title: record.threadId });
+        h.peer.threads.set(
+          record.threadId,
+          makePeerThread(record.threadId, { hasPendingApprovals: record.threadId === "approval" }),
+        );
+      }
+      const before = structuredClone(yield* h.records);
+      expect(yield* h.settle({ agent: "done" })).toMatchObject({ threadId: "done", settled: true });
+      expect(h.peer.commands).toMatchObject([{ type: "thread.settle", threadId: "done" }]);
+      const settled = yield* h.records;
+      expect(settled).toEqual(
+        before.map((record) =>
+          record.threadId === "done" ? { ...record, state: "settled", endedAt: TEST_NOW } : record,
+        ),
+      );
+      expect(yield* h.stop({ agent: "queued" })).toMatchObject({ stopped: true });
+      expect(h.peer.commands.slice(1)).toMatchObject([
+        { type: "thread.session.stop", threadId: "queued" },
+      ]);
+      expect(yield* h.records).toEqual(
+        settled.map((record) =>
+          record.threadId === "queued" ? { ...record, stoppingAt: null, queuedSends: [] } : record,
+        ),
+      );
+      expect(h.peer.threads.get("approval")?.hasPendingApprovals).toBe(true);
+      expect(h.commands).toEqual([]);
+    }),
+  );
+
   it.effect("checks live peer decisions and pins even when the registry says idle", () =>
     Effect.gen(function* () {
       const h = yield* setup(sales.id);

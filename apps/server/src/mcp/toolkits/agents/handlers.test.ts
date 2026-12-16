@@ -1469,6 +1469,58 @@ describe("local settlement authority", () => {
     }),
   );
 
+  it.effect("settles a completed worker while its manager still has busy siblings", () =>
+    Effect.gen(function* () {
+      const siblings = [running("busy"), makeThread("approval", { hasPendingApprovals: true })];
+      const h = yield* makeHarness({
+        caller: research.id,
+        threads: [...managers, ...siblings, makeThread("queued"), makeThread("done")],
+        creators: {
+          busy: research.id,
+          approval: research.id,
+          queued: research.id,
+          done: research.id,
+        },
+        messages: {
+          done: [makeMessage("q", "user", "Review"), makeMessage("a", "assistant", "Ready")],
+          queued: [
+            makeMessage("cp-send:queued:held", "user", "Follow up", {
+              kind: "agent",
+              threadId: research.id,
+              threadTitle: research.title,
+              replyTo: research.id,
+            }),
+          ],
+        },
+        turns: {
+          done: [
+            { turnId: "t", request: "q", result: "a", state: "completed", requestedAt: LONG_AGO },
+          ],
+        },
+      });
+
+      const untouched = structuredClone(siblings);
+      expect(yield* h.settle({ agent: "done" })).toMatchObject({ threadId: "done", settled: true });
+      expect(h.commands).toMatchObject([{ type: "thread.settle", threadId: "done" }]);
+      expect((yield* h.list()).agents.map((agent) => agent.threadId).sort()).toEqual([
+        "approval",
+        "busy",
+        "queued",
+      ]);
+      expect((yield* Effect.flip(h.settle({ agent: "queued" })))._tag).toBe("AgentBusyError");
+      expect(yield* h.stop({ agent: "queued" })).toMatchObject({ stopped: true });
+      expect(h.commands.slice(1)).toMatchObject([
+        {
+          type: "thread.activity.append",
+          threadId: "queued",
+          commandId: "cp-start:cp-send:queued:held",
+        },
+        { type: "thread.session.stop", threadId: "queued" },
+      ]);
+      for (const sibling of untouched) expect(h.threads.get(sibling.id)).toEqual(sibling);
+    }),
+  );
+
   it.effect("preserves completed work for the manager after settlement", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness({
