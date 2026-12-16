@@ -28,7 +28,6 @@ import {
 } from "./projectMoveAgentRoutes.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { ServerConfig } from "../config.ts";
-import { matchPeerProject } from "../agentMachines/projectMatch.ts";
 import { makeProjectReadiness, missingReadiness } from "../agentMachines/projectReadiness.ts";
 import { workspaceFingerprint } from "../agentMachines/workspaceFingerprint.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -51,7 +50,12 @@ import {
   ProjectMoveReply,
   type ProjectMoveStep,
 } from "./projectMoveProtocol.ts";
-import { checkoutOptions, checkCheckoutRoots } from "./projectCheckoutSelection.ts";
+import {
+  checkoutOptions,
+  checkCheckoutRoots,
+  moveRepositoryKey,
+  matchMoveProject,
+} from "./projectCheckoutSelection.ts";
 import { verifyProjectIntegrations } from "./projectMoveReadiness.ts";
 
 type Input = Extract<AgentMachinesInput, { action: "coordinatorMove" }>;
@@ -222,11 +226,17 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
       const identity = p.repositoryIdentity;
       const fp = yield* Effect.tryPromise({
         try: () =>
-          workspaceFingerprint(p.workspaceRoot, identity, excludeProjectFiles, splitProjectFiles),
+          workspaceFingerprint(
+            p.workspaceRoot,
+            identity,
+            excludeProjectFiles,
+            splitProjectFiles,
+            true,
+          ),
         catch: () => refusal("Could not verify the Project checkout."),
       });
       return {
-        repository: identity.canonicalKey,
+        repository: moveRepositoryKey(identity),
         branch: fp.branch,
         commit: fp.commit,
         digest: fp.digest,
@@ -825,7 +835,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
               const remote = (yield* machines.shell(peer.id, { fresh: true })).projects;
               const match = input.destinationProjectId
                 ? { kind: "matched" as const, projectId: input.destinationProjectId }
-                : matchPeerProject(verification, remote, true);
+                : matchMoveProject(verification, remote);
               if (match.kind !== "matched")
                 return yield* refusal("Register an unambiguous matching destination Project.");
               const destinationProject = remote.find(
@@ -837,8 +847,10 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
               if (
                 !destinationProject ||
                 !verification.repositoryIdentity ||
-                destinationProject.repositoryIdentity?.canonicalKey !==
-                  verification.repositoryIdentity.canonicalKey
+                !destinationProject.repositoryIdentity ||
+                !moveRepositoryKey(verification.repositoryIdentity) ||
+                moveRepositoryKey(destinationProject.repositoryIdentity) !==
+                  moveRepositoryKey(verification.repositoryIdentity)
               )
                 return yield* refusal(
                   "Select registered source and destination checkouts for the same repository.",

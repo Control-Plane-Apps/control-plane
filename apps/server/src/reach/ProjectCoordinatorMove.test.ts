@@ -279,6 +279,8 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     for (const repo of [targetRoot, populatedRoot, wrongRoot])
       git(root, "clone", "--local", verifyRoot, repo);
     git(verifyRoot, "remote", "add", "origin", "https://example.invalid/demo/project.git");
+    // The source fork tracks upstream, while the destination only has origin.
+    git(verifyRoot, "remote", "add", "upstream", "https://example.invalid/parent/project.git");
     git(targetRoot, "remote", "set-url", "origin", "https://example.invalid/demo/project.git");
     git(populatedRoot, "remote", "set-url", "origin", "https://example.invalid/demo/project.git");
     git(wrongRoot, "remote", "set-url", "origin", "https://example.invalid/demo/other.git");
