@@ -552,8 +552,12 @@ const make = Effect.gen(function* () {
               const linked = yield* remote.get(threadId);
               if (Option.isSome(linked)) {
                 estimate ??= linked.value.estimate;
-                if (!retrying) return { kind: "remote-retry" } as const;
+
                 const record = linked.value;
+                // Historical open records may predate firstMessageAccepted.
+                // RemoteAgents.start only returns the record for these states.
+                if (!retrying && (record.firstMessageAccepted || record.state !== "pending"))
+                  return { kind: "remote-retry" } as const;
                 if (
                   record.firstMessageAccepted &&
                   record.state === "open" &&
@@ -572,7 +576,12 @@ const make = Effect.gen(function* () {
                   .getThreadShellById(threadId)
                   .pipe(Effect.mapError(readFailed));
                 if (Option.isSome(local)) {
-                  if (!retrying) return { kind: "local", note: undefined } as const;
+                  if (!retrying && local.value.latestUserMessageAt !== null)
+                    return { kind: "local", note: undefined } as const;
+                  if (admission && !estimate)
+                    estimate = yield* admission
+                      .creationEstimate(threadId)
+                      .pipe(Effect.mapError(readFailed));
                   recorded = LOCAL_AGENT_MACHINE;
                 } else if (
                   retrying &&
@@ -589,7 +598,7 @@ const make = Effect.gen(function* () {
                 detail: "The original capacity reservation destination is no longer available.",
               });
             if (input.standing === true) {
-              if (named !== undefined && !asksForLocal) {
+              if (recordedProject !== undefined || (named !== undefined && !asksForLocal)) {
                 return yield* new AgentToolFailedError({
                   detail: 'A standing agent runs on this machine. Omit machine, or use "local".',
                 });
@@ -704,8 +713,8 @@ const make = Effect.gen(function* () {
                   }
                   if (retrying || Option.isNone(found)) yield* requireCurrentManager(manager);
                   if (
-                    retrying &&
                     Option.isSome(found) &&
+                    found.value.state === "pending" &&
                     (found.value.machineId !== target.machineId ||
                       found.value.peerProjectId !== target.peerProjectId ||
                       found.value.stoppingAt ||

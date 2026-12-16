@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import { publishCapacity } from "../../../scripts/publish-agent-capacity.ts";
+import { publishCapacity, replaceDecision } from "../../../scripts/publish-agent-capacity.ts";
 import { G, office, mac, target as destination } from "../../../scripts/agent-capacity.fixtures.ts";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -165,17 +166,21 @@ describe("OrchestrationEngine", () => {
       const demand = { bytes: 1024, millicores: 250 };
       const publish = (state = "admit", age = 0) => {
         const sampledAt = Date.now() - age;
-        return NodeFSP.writeFile(
-          NodePath.join(system.stateDir, "agent-capacity.json"),
-          JSON.stringify({
-            environmentId: "test-host",
-            state,
-            sampledAt,
-            expiresAt: sampledAt + 15000,
-            available: demand,
-            projects: { alpha: demand, beta: demand },
-            accounted: {},
-          }),
+        return Promise.resolve().then(() =>
+          replaceDecision(
+            NodePath.join(system.stateDir, "agent-capacity.json"),
+            JSON.stringify({
+              boot: "fixture",
+              generation: "test",
+              environmentId: "test-host",
+              state,
+              sampledAt,
+              expiresAt: sampledAt + 15000,
+              available: demand,
+              projects: { alpha: demand, beta: demand },
+              accounted: {},
+            }),
+          ),
         );
       };
       const start = (id: string): OrchestrationCommand => ({
@@ -395,17 +400,21 @@ describe("OrchestrationEngine", () => {
     const estimate = { workload: "review", bytes: 2048, millicores: 100 };
     const publish = (bytes: number) => {
       const sampledAt = Date.now();
-      return NodeFSP.writeFile(
-        NodePath.join(system.stateDir, "agent-capacity.json"),
-        JSON.stringify({
-          environmentId: "test-host",
-          sampledAt,
-          expiresAt: sampledAt + 15000,
-          state: "admit",
-          available: { bytes, millicores: 500 },
-          projects: { project: { bytes: 1024, millicores: 500 } },
-          accounted: {},
-        }),
+      return Promise.resolve().then(() =>
+        replaceDecision(
+          NodePath.join(system.stateDir, "agent-capacity.json"),
+          JSON.stringify({
+            boot: "fixture",
+            generation: "test",
+            environmentId: "test-host",
+            sampledAt,
+            expiresAt: sampledAt + 15000,
+            state: "admit",
+            available: { bytes, millicores: 500 },
+            projects: { project: { bytes: 1024, millicores: 500 } },
+            accounted: {},
+          }),
+        ),
       );
     };
     const start: OrchestrationCommand = {
@@ -439,7 +448,7 @@ describe("OrchestrationEngine", () => {
             type: "thread.create",
             threadId,
             projectId,
-            commandId: CommandId.make("worker"),
+            commandId: CommandId.make("cp-agent-create:worker"),
             title: "Worker",
             createdAt: now(),
             modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
@@ -462,7 +471,69 @@ describe("OrchestrationEngine", () => {
         /insufficient memory/,
       );
       await publish(2048);
-      const receipt = await system.run(system.engine.dispatch(start));
+      for (const id of ["cp-remote-send:worker", "cp-send:worker", "cp-agent-message:other"]) {
+        await expect(
+          system.run(
+            system.engine.dispatch({
+              ...start,
+              commandId: CommandId.make(id),
+              message: { ...start.message, messageId: MessageId.make(id) },
+            }),
+          ),
+        ).rejects.toThrow(/original admitted first turn/);
+      }
+      // A mismatched JSON file cannot stand in for the owner's committed generation.
+      const file = NodePath.join(system.stateDir, "agent-capacity.json");
+      const raw = await NodeFSP.readFile(file, "utf8");
+      await NodeFSP.writeFile(file, raw.replace('"generation":"test"', '"generation":"other"'));
+      await expect(system.run(system.engine.dispatch(start))).rejects.toThrow(/authority changed/);
+      await publish(2048);
+      const reserve = system.admission.reserve;
+      const change = vi
+        .spyOn(system.admission, "reserve")
+        .mockImplementationOnce((...args) =>
+          reserve(...args).pipe(
+            Effect.tap(() =>
+              Effect.sync(() =>
+                replaceDecision(file, raw.replace('"generation":"test"', '"generation":"new"')),
+              ),
+            ),
+          ),
+        );
+      try {
+        await expect(system.run(system.engine.dispatch(start))).rejects.toThrow(
+          /authority changed/,
+        );
+      } finally {
+        change.mockRestore();
+      }
+      const writer = new NodeSqlite.DatabaseSync(file + ".sqlite");
+      let held = false;
+      const spy = vi.spyOn(system.admission, "reserve").mockImplementationOnce((...args) =>
+        reserve(...args).pipe(
+          Effect.map((check) => {
+            if (typeof check === "string") return check;
+            return (pin: Parameters<typeof check>[0]) =>
+              check(pin).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    expect(() => writer.exec("BEGIN EXCLUSIVE")).toThrow(/locked/);
+                    held = true;
+                  }),
+                ),
+              );
+          }),
+        ),
+      );
+      const receipt = await system.run(system.engine.dispatch(start)).finally(() => {
+        spy.mockRestore();
+        try {
+          writer.exec("BEGIN EXCLUSIVE; ROLLBACK");
+        } finally {
+          writer.close();
+        }
+      });
+      expect(held).toBe(true);
       expect(await system.run(system.engine.dispatch(start))).toEqual(receipt);
       await system.run(
         Effect.gen(function* () {
@@ -487,17 +558,21 @@ describe("OrchestrationEngine", () => {
     const demand = { bytes: 1024, millicores: 250 };
     const publish = () => {
       const sampledAt = Date.now();
-      return NodeFSP.writeFile(
-        NodePath.join(system.stateDir, "agent-capacity.json"),
-        JSON.stringify({
-          environmentId: "test-host",
-          state: "admit",
-          sampledAt,
-          expiresAt: sampledAt + 15000,
-          available: demand,
-          projects: { a: demand, b: demand, c: demand },
-          accounted: {},
-        }),
+      return Promise.resolve().then(() =>
+        replaceDecision(
+          NodePath.join(system.stateDir, "agent-capacity.json"),
+          JSON.stringify({
+            boot: "fixture",
+            generation: "test",
+            environmentId: "test-host",
+            state: "admit",
+            sampledAt,
+            expiresAt: sampledAt + 15000,
+            available: demand,
+            projects: { a: demand, b: demand, c: demand },
+            accounted: {},
+          }),
+        ),
       );
     };
     const start = (id: string): OrchestrationCommand => ({

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -72,7 +73,26 @@ def replace(directory, decision):
             output.write(payload)
             output.flush()
             os.fsync(output.fileno())
-        os.replace(name, directory / "agent-capacity.json")
+        # A destination read transaction holds this exact revision through
+        # its admission commit. Never unlink the gate or use WAL on it.
+        gate = directory / "agent-capacity.json.sqlite"
+        handle = os.open(gate, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            meta = os.fstat(handle)
+            require(stat.S_ISREG(meta.st_mode) and private(meta) and meta.st_nlink == 1,
+                    "untrusted publication gate")
+            if os.geteuid() == 0 and directory.stat().st_gid != 0:
+                os.fchown(handle, 0, directory.stat().st_gid)
+                os.fchmod(handle, 0o640)
+        finally:
+            os.close(handle)
+        with contextlib.closing(sqlite3.connect(gate, timeout=1)) as db:
+            require(db.execute("PRAGMA journal_mode").fetchone()[0] == "delete", "invalid journal")
+            db.execute("BEGIN EXCLUSIVE")
+            db.execute("CREATE TABLE IF NOT EXISTS authority(id INTEGER PRIMARY KEY, decision TEXT)")
+            db.execute("INSERT OR REPLACE INTO authority VALUES(1, ?)", (payload.decode(),))
+            os.replace(name, directory / "agent-capacity.json")
+            db.commit()
     finally:
         Path(name).unlink(missing_ok=True)
 

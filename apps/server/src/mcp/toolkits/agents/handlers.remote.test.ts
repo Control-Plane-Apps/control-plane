@@ -777,6 +777,25 @@ describe("cp_agent_create placement", () => {
       }),
   );
 
+  it.effect("rechecks a deferred request on resubmission without changing its target", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(3), miniCandidate()];
+      const request = { title: "Bound", message: "go", clientRequestId: "retry-held" };
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        peerHold: true,
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      yield* Effect.flip(h.create({ ...request, machine: "mini" }));
+      yield* Effect.flip(h.create({ ...request, machine: "local" }));
+      candidates[1] = miniCandidate(0, "capacity controller: hold");
+      yield* Effect.flip(h.create({ ...request, machine: "mini" }));
+      expect(h.commands).toEqual([]);
+      expect(h.attempts).toHaveLength(1);
+      expect(types(h.peer.commands)).toEqual(["thread.create"]);
+    }),
+  );
+
   it.effect("stays on the machine it started on when the settings change before a retry", () =>
     Effect.gen(function* () {
       const remoteSettings = placement(
