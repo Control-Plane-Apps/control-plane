@@ -34,6 +34,7 @@ import { PeerError, type PeerCommand } from "./AgentMachineClient.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
+import { isCapacityShortage } from "./admissionRefill.ts";
 import { placeAgent, type PlacementDecision } from "./placement.ts";
 import {
   isThreadBusy,
@@ -52,12 +53,13 @@ import { agentPeerMessageId, type agentCreateIds } from "../orchestration/agentP
 
 export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("RemoteAgentError", {
   detail: Schema.String,
+  capacityDeferred: Schema.optionalKey(Schema.Literal(true)),
+  turnRefused: Schema.optionalKey(Schema.Literal(true)),
   /**
    * `create`: nothing reached the peer and the record is gone, so the caller may
    * place the agent elsewhere. `start`: the peer thread may exist; only a retry
    * with the same ids is safe.
    */
-  turnRefused: Schema.optionalKey(Schema.Literal(true)),
   stage: Schema.optional(Schema.Literals(["create", "start"])),
 }) {
   override get message(): string {
@@ -76,6 +78,9 @@ export function isRemotePeerRequestId(messageId: string): boolean {
 
 const unavailable = (label: string, error: PeerError) =>
   new RemoteAgentError({
+    ...(error.kind === "deferred" && isCapacityShortage(error.detail)
+      ? { capacityDeferred: true as const }
+      : {}),
     ...(error.kind === "turn-refused" ? { turnRefused: true as const } : {}),
     detail:
       error.kind === "turn-refused" || error.kind === "deferred"
@@ -126,7 +131,7 @@ export interface RemoteAgentsShape {
   /**
    * Writes the `pending` record, or returns the one a retry with the same ids
    * left. Cheap and local, so the caller does it under its create lock and
-   * the record counts toward the running cap at once.
+   * the record pins retries to the same destination.
    */
   readonly reserve: (
     input: CreateRemoteInput,
@@ -600,7 +605,14 @@ const make = Effect.gen(function* () {
         baselineTurnId: null,
         createdAt: input.createdAt,
       }).pipe(
-        Effect.mapError((error) => new RemoteAgentError({ detail: error.detail, stage: "start" })),
+        Effect.mapError(
+          (error) =>
+            new RemoteAgentError({
+              detail: error.detail,
+              stage: "start",
+              ...(error.capacityDeferred ? { capacityDeferred: true as const } : {}),
+            }),
+        ),
       );
       return (yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed))).pipe(
         Option.getOrElse(() => record),

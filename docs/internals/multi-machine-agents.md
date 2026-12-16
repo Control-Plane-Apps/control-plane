@@ -214,7 +214,18 @@ A capacity deferral is retryable using the same request ID. Replay of an accepte
 returns its receipt even after restart. Initial provider readiness leaves the reservation in
 place. A terminal session, matching failed start, archive or deletion releases the claim.
 Uncertain delivery retains its original destination. No time-based expiry discards pending
-demand. Refill occurs when a new request or retry sees released headroom.
+demand.
+
+**Automatic refill.** A live `cp_agent_create` can wait for a CPU or memory shortage at
+placement or at final admission. A committed release wakes local waiters immediately.
+They recheck linked or external publications once per second. The wait lasts up to one
+six-second controller window. It never interrupts an in-progress dispatch. Each retry
+keeps the same IDs, verifies manager authority and rechecks the allowed destinations.
+A recorded shell cannot move to another host. A hold, Stop, missing evidence, uncertain
+delivery or lost authority ends the attempt. Cancellation removes the waiter and the
+server does not replay timed-out callers in the background. After restart an accepted
+request has its durable receipt. A caller can resubmit a deferred request with the same
+`clientRequestId`.
 
 **Offline.** Probes time out at 3 seconds. A failed
 probe makes the machine ineligible for 30 seconds and shows offline in settings.

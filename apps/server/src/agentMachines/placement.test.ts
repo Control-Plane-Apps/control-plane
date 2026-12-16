@@ -1,6 +1,7 @@
 import { LOCAL_AGENT_MACHINE, type AgentMachinePreference } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 
+import { CPU_SHORTAGE, MEMORY_SHORTAGE } from "./admissionRefill.ts";
 import { placeAgent, type PlacementCandidate } from "./placement.ts";
 
 type Settings = Parameters<typeof placeAgent>[0]["settings"];
@@ -321,5 +322,34 @@ describe("priority order", () => {
         "local",
       ),
     ).toMatchObject({ kind: "rejected" });
+  });
+});
+
+describe("placement deferral", () => {
+  it("only waits for shortages within the allowed destinations", () => {
+    const busy = { ...local(), ineligibleReason: CPU_SHORTAGE, capacity: null };
+    const unsafe = { ...local(), ineligibleReason: "capacity controller: unsafe", capacity: null };
+    const peer = mini(0, MEMORY_SHORTAGE);
+    for (const decision of [
+      place({ mode: "local" }, [busy]),
+      place({ mode: "balanced" }, [unsafe, peer]),
+      place({ mode: "single", singleMachineId: "mini", allowLocalFallback: false }, [unsafe, peer]),
+      place({ mode: "priority", machineOrder: ["mini"] }, [unsafe, peer]),
+      place({ mode: "balanced" }, [local(), peer], "mini"),
+    ])
+      expect(decision).toMatchObject({ kind: "rejected", capacityDeferred: true });
+    for (const decision of [
+      place({ mode: "local" }, [unsafe, peer]),
+      place({ mode: "balanced", machines: { mini: machine("Mac Mini", 0) } }, [unsafe, peer]),
+      place({ mode: "priority", machineOrder: ["local"] }, [unsafe, peer]),
+      place({ mode: "single", singleMachineId: "mini", allowLocalFallback: false }, [
+        busy,
+        mini(0, "offline"),
+      ]),
+      place({ mode: "balanced" }, [busy, mini(0, "offline")], "mini"),
+    ]) {
+      expect(decision.kind).toBe("rejected");
+      expect(decision).not.toHaveProperty("capacityDeferred");
+    }
   });
 });

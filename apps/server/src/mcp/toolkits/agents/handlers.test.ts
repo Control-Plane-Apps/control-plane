@@ -115,7 +115,7 @@ const running = (id: string, overrides: Partial<OrchestrationThreadShell> = {}) 
     ...overrides,
   });
 
-/** `count` running agents with distinct ids, for filling the Project's running cap. */
+/** `count` running agents with distinct ids, to verify that existing agents do not consume fixed slots. */
 const runningAgents = (count: number) =>
   Array.from({ length: count }, (_, index) => running(`agent-${index + 1}`));
 

@@ -1,3 +1,4 @@
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 
@@ -21,6 +22,9 @@ export const makeAdmissionRefill = Effect.gen(function* () {
     deferred: (error: E) => boolean,
   ): Effect.Effect<A, E, R> =>
     Effect.gen(function* () {
+      // Bound parking to one controller refresh window. Never time out or
+      // interrupt a dispatch that may already have committed.
+      const deadline = (yield* Clock.currentTimeNanos) + 6_000_000_000n;
       while (true) {
         const signal = changed;
         const result = yield* attempt.pipe(
@@ -33,7 +37,12 @@ export const makeAdmissionRefill = Effect.gen(function* () {
         if (!deferred(result.error)) return yield* Effect.fail(result.error);
         // A linked host or external publisher cannot signal this process.
         // Only a live, interruptible caller waits for the next publication.
-        yield* Deferred.await(signal).pipe(Effect.timeoutOption("1 second"));
+        const left = deadline - (yield* Clock.currentTimeNanos);
+        if (left <= 0n) return yield* Effect.fail(result.error);
+        yield* Deferred.await(signal).pipe(
+          Effect.timeoutOption(Math.min(1000, Math.ceil(Number(left) / 1e6))),
+        );
+        if ((yield* Clock.currentTimeNanos) >= deadline) return yield* Effect.fail(result.error);
       }
     });
   return { notify, retry };
