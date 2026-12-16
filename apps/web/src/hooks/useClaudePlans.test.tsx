@@ -99,7 +99,11 @@ afterEach(async () => {
 });
 
 it("shares one pending switch across controls and sends the owner's exact Undo input", async () => {
+  const split = { ...state, assistant: { accountId: "Second", revision: 1 } };
+  fixture.read.mockResolvedValue(AsyncResult.success(split));
   await mount();
+  expect(fixture.write).not.toHaveBeenCalled();
+  expect(views[0]!.selectedAccountIds).toEqual({ assistant: "Second", projects: "First" });
   let complete!: (result: unknown) => void;
   fixture.write.mockImplementationOnce(
     () =>
@@ -108,8 +112,8 @@ it("shares one pending switch across controls and sends the owner's exact Undo i
       }),
   );
   await act(async () => {
-    void views[0]!.select("projects", "Second");
-    void views[1]!.select("projects", "Second");
+    void views[0]!.select("Second");
+    void views[1]!.select("Second");
   });
   expect(views[1]!.pending).toBe(true);
   expect(fixture.write).toHaveBeenCalledTimes(1);
@@ -119,15 +123,15 @@ it("shares one pending switch across controls and sends the owner's exact Undo i
     accountId: "Second",
     expectedRevision: 8,
   });
-  await act(async () => complete(AsyncResult.success({ state: changed, undo })));
-  expect(views[0]!.state).toEqual(changed);
+  await act(async () =>
+    complete(AsyncResult.success({ state: { ...changed, assistant: split.assistant }, undo })),
+  );
+  expect(views[0]!.state).toEqual({ ...changed, assistant: split.assistant });
   expect(fixture.notice.mock.calls[0]?.[0]).toMatchObject({
     id: "claude-plan-selection",
-    fullText: "Projects now use Second. Assistant stays on First · 1 of 1 machine switched",
-    title: "Projects now use Second",
-    description: "Assistant stays on First · 1 of 1 machine switched",
+    title: "Assistant and Projects now use Second",
   });
-  fixture.write.mockResolvedValue(AsyncResult.success({ state, undo }));
+  fixture.write.mockResolvedValue(AsyncResult.success({ state: split, undo }));
   fixture.notice.mock.calls[0]?.[0].onOpen();
   expect(fixture.navigate).toHaveBeenCalledWith({
     to: "/settings/providers",
@@ -137,7 +141,7 @@ it("shares one pending switch across controls and sends the owner's exact Undo i
   expect(fixture.notice).toHaveBeenCalledTimes(1);
   expect(fixture.add).not.toHaveBeenCalled();
   expect(fixture.write.mock.calls[1]?.[0].change).toBe(undo);
-  expect(views[1]!.state).toEqual(state);
+  expect(views[1]!.state).toEqual(split);
 });
 
 it("reloads a conflicting revision before asking to try again", async () => {
@@ -147,7 +151,7 @@ it("reloads a conflicting revision before asking to try again", async () => {
     AsyncResult.failure(Cause.fail(new Error("The choice changed. Refresh and try again."))),
   );
   await act(async () => {
-    await views[0]!.select("projects", "Second");
+    await views[0]!.select("Second");
   });
   expect(views[0]!.state).toEqual(changed);
   expect(views[1]!.pending).toBe(false);
@@ -157,7 +161,7 @@ it("reloads a conflicting revision before asking to try again", async () => {
 it("does not contact a server without the capability", async () => {
   fixture.environment.capabilities.claudePlanSelection = false;
   await mount();
-  await views[0]!.select("projects", "Second");
+  await views[0]!.select("Second");
   expect(views[0]!.supported).toBe(false);
   expect(fixture.read).not.toHaveBeenCalled();
   expect(fixture.write).not.toHaveBeenCalled();
@@ -169,7 +173,7 @@ it("reports an offline owner without changing the choice", async () => {
     AsyncResult.failure(Cause.fail(new Error("The Claude plan owner is offline."))),
   );
   await act(async () => {
-    await views[0]!.select("projects", "Second");
+    await views[0]!.select("Second");
   });
   expect(views[0]!.state).toEqual(state);
   expect(fixture.add.mock.calls[0]?.[0].title).toMatch(/offline/);
@@ -192,4 +196,29 @@ it("routes the request to a newly saved owner before reconnecting", async () => 
   expect(fixture.read.mock.calls[0]?.[0].environment.claudePlanOwnerEnvironmentId).toBe(
     "new-owner",
   );
+});
+
+it("restores the first role and rereads the owner if the second write fails", async () => {
+  await mount();
+  const reverse = { ...undo, role: "assistant", expectedRevision: 2 };
+  fixture.write
+    .mockResolvedValueOnce(
+      AsyncResult.success({
+        state: { ...state, assistant: { accountId: "Second", revision: 2 } },
+        undo: reverse,
+      }),
+    )
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Conflict"))))
+    .mockResolvedValueOnce(AsyncResult.success({ state, undo }));
+  await act(async () => {
+    await views[0]!.select("Second");
+  });
+  expect(fixture.write.mock.calls.map((call) => call[0].change)).toEqual([
+    { instanceId, role: "assistant", accountId: "Second", expectedRevision: 1 },
+    { instanceId, role: "projects", accountId: "Second", expectedRevision: 8 },
+    reverse,
+  ]);
+  expect(fixture.notice).not.toHaveBeenCalled();
+  expect(views[1]!.state).toEqual(state);
+  expect(views[1]!.error).toContain("Conflict");
 });

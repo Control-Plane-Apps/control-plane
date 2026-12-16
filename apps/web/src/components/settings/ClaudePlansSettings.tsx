@@ -1,31 +1,26 @@
-import { claudePlanStatusText, claudePlanUsageText } from "@t3tools/client-runtime/claude-plans";
+import { claudePlanStatusText } from "@t3tools/client-runtime/claude-plans";
 import {
   ClaudeAccountList,
   EnvironmentId,
-  type ClaudeAccount,
   type ClaudeAccountConfig,
-  type ClaudePlanState,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
 } from "@t3tools/contracts";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
 import { useState } from "react";
-import type { useClaudePlans } from "~/hooks/useClaudePlans";
+import { quotaWindows, selectedAccounts } from "../usage/providerQuota";
+import { useClaudePlans } from "~/hooks/useClaudePlans";
 import { useEnvironmentSettings } from "~/hooks/useSettings";
 import { randomUUID } from "~/lib/utils";
 import { useEnvironments } from "~/state/environments";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
-import { useAssistantHomeStatus } from "../assistant/AssistantHomeSection";
-import { useGlobalAssistantProject } from "../assistant/useAssistant";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "../ui/select";
-import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { agentMachinesErrorMessage } from "./AgentMachinesSettings.logic";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
-import { SettingsSection, SettingsRow } from "./settingsLayout";
 
 const isAccountList = Schema.is(ClaudeAccountList);
 
@@ -38,159 +33,64 @@ type SettingsProps = {
   readOnly: boolean;
 };
 
-function AccountLabel({ account }: { account: ClaudeAccount }) {
-  const usage = claudePlanUsageText(account);
+export function ClaudeAccountChoice({
+  plans,
+  readOnly,
+}: Pick<SettingsProps, "plans" | "readOnly">) {
+  const accounts = plans.state?.accounts;
+  if (!accounts || accounts.length < 2) return null;
+  const choices = selectedAccounts(accounts, plans.selectedAccountIds);
+  const current = choices.length === 1 ? choices[0]?.account : undefined;
   return (
-    <span className="block min-w-0 text-left">
-      <span className="block truncate">{account.label}</span>
-      {usage && <span className="block text-xs font-normal text-muted-foreground">{usage}</span>}
-    </span>
-  );
-}
-
-function PlanChoice({
-  title,
-  accounts,
-  current,
-  disabled,
-  select,
-}: {
-  title: string;
-  accounts: readonly ClaudeAccount[];
-  current: string | null;
-  disabled: boolean;
-  select: (id: string) => void;
-}) {
-  if (accounts.length > 2) {
-    const selected = accounts.find((account) => account.id === current);
-    return (
-      <Select
-        value={current}
-        disabled={disabled}
-        onValueChange={(id) => {
-          if (id) select(id);
+    <div className="min-w-0">
+      {!current && (
+        <p className="mb-1 text-xs [overflow-wrap:anywhere]">
+          {choices
+            .map(({ role, account }) => role + ": " + (account?.label ?? "Default"))
+            .join(" · ")}
+        </p>
+      )}
+      <select
+        value={current?.id ?? ""}
+        disabled={readOnly || plans.pending}
+        aria-label="Claude account for all work"
+        className="h-[42px] w-full min-w-0 cursor-pointer truncate rounded-lg border border-input bg-background px-2 text-[13px] font-medium tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 @min-[671px]/providers:h-[34px]"
+        onChange={(event) => {
+          void plans.select(event.currentTarget.value);
         }}
       >
-        <SelectTrigger size="sm" aria-label={title + " plan"}>
-          {selected ? <AccountLabel account={selected} /> : "Choose a plan"}
-        </SelectTrigger>
-        <SelectPopup>
-          {accounts.map((account) => (
-            <SelectItem key={account.id} value={account.id}>
-              <AccountLabel account={account} />
-            </SelectItem>
-          ))}
-        </SelectPopup>
-      </Select>
-    );
-  }
-  return (
-    <ToggleGroup
-      aria-label={title + " plan"}
-      disabled={disabled}
-      value={current ? [current] : []}
-      onValueChange={([id]) => {
-        if (id) select(id);
-      }}
-    >
-      {accounts.map((account) => (
-        <Toggle
-          key={account.id}
-          value={account.id}
-          className="h-auto min-w-0 flex-1 justify-start px-3 py-1 sm:w-36"
-        >
-          <AccountLabel account={account} />
-        </Toggle>
-      ))}
-    </ToggleGroup>
+        {!current && (
+          <option value="" disabled>
+            Choose for Assistant and Projects
+          </option>
+        )}
+        {accounts.map((account) => {
+          const remaining = quotaWindows(account.usageLimits)[0]?.remaining;
+          const signedOut = account.signInState === "signedOut";
+          return (
+            <option key={account.id} value={account.id} disabled={signedOut}>
+              {account.label +
+                " · " +
+                (signedOut
+                  ? "Sign in required"
+                  : remaining === undefined
+                    ? "Usage unavailable"
+                    : remaining + "% left")}
+            </option>
+          );
+        })}
+      </select>
+    </div>
   );
 }
 
-function Machines({
-  state,
+export function ClaudeAccountRow({
   environmentId,
-  names,
-}: {
-  state: ClaudePlanState;
-  environmentId: EnvironmentId;
-  names: Map<string, string>;
-}) {
-  const { state: home } = useAssistantHomeStatus(environmentId, true);
-  const project = useGlobalAssistantProject();
-  const { environments } = useEnvironments();
-  const homeId =
-    home.phase === "ready"
-      ? home.status.here
-        ? environmentId
-        : home.status.elsewhere?.id
-      : project?.environmentId;
-  const ids = Array.from(new Set(state.machines.map((machine) => machine.environmentId)));
-  return (
-    <div>
-      <SettingsSection title="Machines">
-        <table className="w-full table-fixed text-left text-sm [&_th]:font-medium [&_td]:px-4 [&_th]:px-4 [&_td]:py-2 [&_th]:py-2">
-          <thead className="text-xs text-muted-foreground">
-            <tr>
-              <th className="w-1/2">
-                <span className="sr-only">Machine</span>
-              </th>
-              <th>Assistant</th>
-              <th>Projects</th>
-            </tr>
-          </thead>
-          <tbody>
-            {ids.map((id) => {
-              const environment = environments.find((entry) => entry.environmentId === id);
-              const offline =
-                (home.phase === "ready" &&
-                  home.status.machines.some(
-                    (machine) => machine.id === id && machine.state === "offline",
-                  )) ||
-                environment?.connection.phase === "offline";
-              return (
-                <tr key={id} className="border-t border-border/50">
-                  <th className="break-words" scope="row">
-                    {names.get(id) ?? id}
-                  </th>
-                  {(["assistant", "projects"] as const).map((role) => {
-                    const receipt = state.machines.find(
-                      (entry) => entry.environmentId === id && entry.role === role,
-                    );
-                    const notHere =
-                      role === "assistant" &&
-                      (home.phase === "ready" || homeId !== undefined) &&
-                      homeId !== id;
-                    const label = notHere
-                      ? "Not here"
-                      : !receipt
-                        ? "Waiting"
-                        : receipt.status === "waiting" && offline
-                          ? "Waiting (offline)"
-                          : claudePlanStatusText(receipt.status);
-                    return (
-                      <td
-                        key={role}
-                        className={
-                          label === "Needs sign-in" || label === "Update required"
-                            ? "text-warning"
-                            : undefined
-                        }
-                      >
-                        {label}
-                      </td>
-                    );
-                  })}
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </SettingsSection>
-      <p className="mt-2 px-4 text-xs text-muted-foreground">
-        A machine that hasn't switched keeps using the previous plan.
-      </p>
-    </div>
-  );
+  instanceId,
+  readOnly,
+}: Pick<SettingsProps, "environmentId" | "instanceId" | "readOnly">) {
+  const plans = useClaudePlans(environmentId, instanceId);
+  return <ClaudeAccountChoice plans={plans} readOnly={readOnly} />;
 }
 
 function AccountForm({
@@ -357,36 +257,17 @@ export function ClaudePlansSettings({
   const state = plans.state;
   return (
     <div className="space-y-4">
-      {state && state.accounts.length >= 2 && (
-        <>
-          <SettingsSection title="Claude plans">
-            {(["assistant", "projects"] as const).map((role) => {
-              const title = role === "assistant" ? "Assistant" : "Projects";
-              return (
-                <SettingsRow
-                  key={role}
-                  title={title}
-                  description={
-                    role === "assistant"
-                      ? "Stays here until you change it in Settings"
-                      : "Coordinators, their agents and your other threads"
-                  }
-                  control={
-                    <PlanChoice
-                      title={title}
-                      accounts={state.accounts}
-                      current={plans.selectedAccountIds[role]}
-                      disabled={readOnly || plans.pending}
-                      select={(id) => void plans.select(role, id)}
-                    />
-                  }
-                />
-              );
-            })}
-          </SettingsSection>
-          <Machines state={state} environmentId={environmentId} names={names} />
-        </>
-      )}
+      {state?.machines
+        .filter((machine) => machine.status !== "switched" || machine.runningOnPreviousAccount)
+        .map((machine) => (
+          <p className="text-xs text-muted-foreground" key={machine.environmentId + machine.role}>
+            {names.get(machine.environmentId) ?? machine.environmentId} · {machine.role} ·{" "}
+            {claudePlanStatusText(machine.status)}
+            {machine.runningOnPreviousAccount
+              ? " · " + machine.runningOnPreviousAccount + " running on the previous account"
+              : null}
+          </p>
+        ))}
       {plans.error && (
         <p role="alert" className="px-4 text-sm text-muted-foreground">
           {plans.error}
