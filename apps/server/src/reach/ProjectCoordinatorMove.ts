@@ -615,6 +615,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
           if (r.phase === "staging") {
             if (!r.requirements) return yield* refusal("Missing destination readiness record.");
             yield* checkTarget(projectId, yield* decodeRequirements(r.requirements), "staged");
+            yield* data.verifyLocalFiles(projectId, moveId);
             if (data.digest(yield* data.capture(projectId)) !== input.digest)
               return yield* refusal("Destination verification failed.");
             yield* sql.withTransaction(
@@ -686,6 +687,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                   return yield* refusal(
                     "The active Project changed during rollback preflight. Retry.",
                   );
+                yield* data.bindReturnFiles(projectId, moveId, bundle);
                 return { bundle, digest, req, encoded: yield* encodeBackup(bundle) };
               }),
             );
@@ -758,6 +760,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
           cleanupDigest,
           yield* reader(original, backup),
         );
+        yield* data.verifyLocalFiles(projectId, moveId);
         if (data.digest(yield* data.capture(projectId)) !== data.digest(portable(backup)))
           return yield* refusal("Destination recovery copy differs.");
         yield* sql.withTransaction(
@@ -1139,6 +1142,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                     data.digest(yield* data.capture(id)) !== recovered.digest
                   )
                     return yield* refusal("Source recovery verification failed.");
+                  yield* data.verifyLocalFiles(id, recovered.move_id);
                   yield* checkTarget(
                     id,
                     yield* decodeRequirements(recovered.requirements),
@@ -1240,6 +1244,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                 return yield* refusal("Destination staging is unverified.");
               yield* phase(r, "staging");
             }
+            yield* data.verifyLocalFiles(id, r.move_id);
             if (data.digest(yield* data.capture(id)) !== r.digest)
               return yield* refusal("Source changed before ownership was confirmed.");
             if (
