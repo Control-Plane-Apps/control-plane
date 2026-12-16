@@ -557,7 +557,11 @@ it.effect(
           total: number;
         }>`SELECT count(*) AS total FROM orchestration_events
       WHERE stream_id=${threadId} AND event_type='thread.history-restored'`;
-        expect(row?.total).toBe(100003);
+        const [sourceCount] = yield* sql<{ total: number }>`SELECT count(*) AS total
+          FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=${threadId}`;
+        expect(sourceCount?.total).toBeGreaterThan(100000);
+        expect(row?.total).toBe(sourceCount?.total);
+        expect(dst.data.digest(yield* dst.data.capture(destination))).toBe(src.data.digest(manifest));
         yield* dst.data.install(destination, moveId, backup, src.data.digest(manifest));
         expect(dst.data.digest(yield* dst.data.capture(destination))).toBe(dst.data.digest(backup));
         expect(src.data.digest(yield* src.data.capture(original))).toBe(src.data.digest(manifest));
