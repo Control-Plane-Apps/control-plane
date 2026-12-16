@@ -56,6 +56,7 @@ import { agentPeerMessageId, type agentCreateIds } from "../orchestration/agentP
 export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("RemoteAgentError", {
   detail: Schema.String,
   capacityDeferred: Schema.optionalKey(Schema.Literal(true)),
+  lifecycleRefused: Schema.optionalKey(Schema.Literal(true)),
   turnRefused: Schema.optionalKey(Schema.Literal(true)),
   /**
    * `create`: nothing reached the peer and the record is gone, so the caller may
@@ -82,6 +83,11 @@ const unavailable = (label: string, error: PeerError) =>
   new RemoteAgentError({
     ...(error.kind === "deferred" && isCapacityShortage(error.detail)
       ? { capacityDeferred: true as const }
+      : {}),
+    ...(error.kind === "unauthorized" ||
+    error.code === "missing-route" ||
+    error.kind === "turn-refused"
+      ? { lifecycleRefused: true as const }
       : {}),
     ...(error.kind === "turn-refused" ? { turnRefused: true as const } : {}),
     detail:
@@ -728,7 +734,7 @@ const make = Effect.gen(function* () {
       const project = shell.projects.find((p) => p.id === record.peerProjectId);
       if (
         !thread ||
-        thread.createdAt !== record.createdAt ||
+        thread.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
         !project ||
         thread.archivedAt !== null ||
         thread.pinnedAt != null ||
@@ -757,6 +763,7 @@ const make = Effect.gen(function* () {
       current.threadId !== record.threadId ||
       current.machineId !== record.machineId ||
       current.peerProjectId !== record.peerProjectId ||
+      current.peerCreatedAt !== record.peerCreatedAt ||
       current.homeProjectId !== record.homeProjectId ||
       current.creatorThreadId !== record.creatorThreadId ||
       current.createdAt !== record.createdAt ||
@@ -778,13 +785,18 @@ const make = Effect.gen(function* () {
     record: RemoteAgentRecord,
   ) =>
     Effect.gen(function* () {
-      if (options.authorize) yield* options.authorize;
+      if (options.authorize)
+        yield* options.authorize.pipe(
+          Effect.mapError(
+            (error) => new RemoteAgentError({ detail: error.detail, lifecycleRefused: true }),
+          ),
+        );
       yield* send(
         {
           ...command,
           agentLifecycle: {
             projectId: ProjectId.make(record.peerProjectId),
-            createdAt: record.createdAt,
+            createdAt: record.peerCreatedAt ?? record.createdAt,
             oneOffOnly: options.oneOffOnly === true,
           },
         },
@@ -1260,7 +1272,19 @@ const make = Effect.gen(function* () {
         withRemoteAgentLock(
           record.threadId,
           lifecycleTarget(record, options, false).pipe(
-            Effect.flatMap((current) => stop(current, options)),
+            Effect.flatMap((current) =>
+              stop(current, options).pipe(
+                // A matched refusal is terminal for this attempt. A lost response
+                // keeps the marker so the same command can be reconciled.
+                Effect.tapError((error) =>
+                  error.lifecycleRefused
+                    ? store
+                        .update(current.threadId, (latest) => ({ ...latest, stoppingAt: null }))
+                        .pipe(Effect.mapError(storeFailed))
+                    : Effect.void,
+                ),
+              ),
+            ),
           ),
         ),
       ),

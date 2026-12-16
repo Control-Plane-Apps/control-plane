@@ -708,7 +708,12 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               ),
             );
 
-            if (isOrchestrationCommandRejection(error)) {
+            // A refused cancellation must not consume the queued delivery's start ID.
+            const refusedDrop =
+              envelope.command.type === "thread.activity.append" &&
+              envelope.command.agentLifecycle &&
+              envelope.command.activity.kind === "agent-send.dropped";
+            if (isOrchestrationCommandRejection(error) && !refusedDrop) {
               yield* sql
                 .withTransaction(
                   Effect.gen(function* () {

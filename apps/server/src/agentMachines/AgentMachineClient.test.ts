@@ -4,6 +4,7 @@ import {
   AuthTokenExchangeGrantType,
   CommandId,
   MessageId,
+  ProjectId,
   ProviderInstanceId,
   ThreadId,
   type ClientOrchestrationCommand,
@@ -471,6 +472,27 @@ describe("fetchPeerShell", () => {
 });
 
 describe("dispatchPeerCommand", () => {
+  it.effect("never downgrades a guarded lifecycle command on an older peer", () => {
+    const peer = fakePeer(() => ({ status: 404, body: {} }));
+    return Effect.gen(function* () {
+      yield* failureOf(
+        dispatchPeerCommand(BASE_URL, "token", {
+          type: "thread.settle",
+          commandId: CommandId.make("cp-remote-settle:test"),
+          threadId: ThreadId.make("agent"),
+          agentLifecycle: {
+            projectId: ProjectId.make("peer"),
+            createdAt: "2026-09-29T12:00:00.000Z",
+            oneOffOnly: true,
+          },
+        }),
+      );
+      expect(peer.requests.map((r) => r.url)).toEqual([
+        BASE_URL + "/api/orchestration/agent-lifecycle",
+      ]);
+    }).pipe(Effect.provide(peer.layer));
+  });
+
   it.effect("refuses a command outside the allowlist without any HTTP call", () => {
     const peer = fakePeer(() => ({ status: 200, body: { sequence: 1 } }));
     return Effect.gen(function* () {

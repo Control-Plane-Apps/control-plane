@@ -1158,6 +1158,26 @@ describe("OrchestrationEngine", () => {
           commandId: CommandId.make("pin-after-read"),
           threadId,
         });
+        const dropId = CommandId.make("agent-delivery-start:preserved");
+        yield* engine
+          .dispatch({
+            type: "thread.activity.append",
+            threadId,
+            commandId: dropId,
+            agentLifecycle: guard,
+            createdAt,
+            activity: {
+              id: EventId.make("drop"),
+              kind: "agent-send.dropped",
+              tone: "info",
+              summary: "Dropped",
+              payload: {},
+              turnId: null,
+              createdAt,
+            },
+          })
+          .pipe(Effect.flip);
+        expect(Option.isNone(yield* receipts.getByCommandId({ commandId: dropId }))).toBe(true);
         for (const type of ["thread.session.stop", "thread.settle", "thread.archive"] as const) {
           const error = yield* engine
             .dispatch({

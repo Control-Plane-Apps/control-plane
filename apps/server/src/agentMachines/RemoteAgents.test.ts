@@ -15,7 +15,12 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { agentCreateIds, agentPeerMessageId } from "../orchestration/agentProtocol.ts";
 import { AgentMachines } from "./AgentMachines.ts";
-import { RemoteAgents, RemoteAgentsLive, type CreateRemoteInput } from "./RemoteAgents.ts";
+import {
+  RemoteAgentError,
+  RemoteAgents,
+  RemoteAgentsLive,
+  type CreateRemoteInput,
+} from "./RemoteAgents.ts";
 import { RemoteAgentStore } from "./RemoteAgentStore.ts";
 import {
   MemoryRemoteAgentStore,
@@ -1231,6 +1236,38 @@ describe("RemoteAgents.settle", () => {
 });
 
 describe("remote lifecycle identity", () => {
+  it.effect("uses the verified handoff identity and clears a refused Stop before retry", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const peerCreatedAt = "2026-11-22T11:22:33.000Z";
+          const record = makeRecord({ peerCreatedAt });
+          yield* store.put(record);
+          peer.threads.set(
+            record.threadId,
+            makePeerThread(record.threadId, { createdAt: peerCreatedAt }),
+          );
+          let checks = 0;
+          const authorize = Effect.suspend(() =>
+            ++checks === 1
+              ? Effect.void
+              : Effect.fail(new RemoteAgentError({ detail: "transferred" })),
+          );
+          yield* Effect.flip(remote.stop(record, { archive: false, oneOffOnly: true, authorize }));
+          expect(Option.getOrThrow(yield* store.get(record.threadId)).stoppingAt).toBeNull();
+          expect(peer.commands).toEqual([]);
+          yield* remote.settle(record, { archive: false, oneOffOnly: true });
+          expect(peer.commands).toMatchObject([
+            { type: "thread.settle", agentLifecycle: { createdAt: peerCreatedAt } },
+          ]);
+        }),
+      );
+    }),
+  );
+
   for (const attempted of [false, true]) {
     it.effect(`does not retry stopped pending work (attempted: ${attempted})`, () =>
       Effect.gen(function* () {
