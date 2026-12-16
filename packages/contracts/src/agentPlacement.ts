@@ -211,8 +211,13 @@ export type AgentMachinePairingInput = typeof AgentMachinePairingInput.Type;
 export const AgentMachinePairingResult = Schema.Struct({ pairingUrl: Schema.String });
 export type AgentMachinePairingResult = typeof AgentMachinePairingResult.Type;
 
+const JobText = TrimmedNonEmptyString.check(Schema.isMaxLength(512));
+
 export const AgentMachineActivity = Schema.Struct({
-  reportedAt: IsoDateTime,
+  reportedAt: IsoDateTime.check(
+    Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/),
+    Schema.makeFilter((value) => Number.isFinite(Date.parse(value))),
+  ),
   agents: Schema.Array(
     Schema.Struct({
       projectId: Schema.String,
@@ -223,14 +228,15 @@ export const AgentMachineActivity = Schema.Struct({
       role: Schema.Literals(["manager", "worker"]),
     }),
   ),
+  /** Omitted when the host cannot report supervised jobs. */
   jobs: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({
-        id: Schema.String,
-        ownerThreadId: Schema.String,
-        projectId: Schema.String,
-        peerProjectId: Schema.optionalKey(Schema.String),
-        title: Schema.String,
+        id: JobText,
+        ownerThreadId: JobText,
+        projectId: JobText,
+        peerProjectId: Schema.optionalKey(JobText),
+        title: JobText,
       }),
     ),
   ),
