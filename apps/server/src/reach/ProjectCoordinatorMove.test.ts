@@ -514,6 +514,35 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     expect(await memoryAt(targetRoot)).toBe("Synthetic memory");
     await expect(NodeFSP.stat(targetRole)).rejects.toMatchObject({ code: "ENOENT" });
     await assertVerificationPaused();
+    // Simulate an upgrade with both sides fenced on an inline v1 backup.
+    // Status remains readable. Neither side may advance or clean up the move.
+    const staged = await restoreState(abortId);
+    const swapBackup = (backup: string) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const [row] = yield* sql<{ backup: string }>`SELECT backup FROM project_move_receipts
+          WHERE move_id=${abortId}`;
+        yield* sql`UPDATE project_move_receipts SET backup=${backup} WHERE move_id=${abortId}`;
+        return row!.backup;
+      });
+    const legacy = JSON.stringify({ version: 1, threads: [], attachments: [], receipts: [] });
+    const sourceBackup = await source.runPromise(swapBackup(legacy));
+    const targetBackup = await dest.runPromise(swapBackup(legacy));
+    expect((await request("status")).coordinatorMove?.moveId).toBe(abortId);
+    for (const operation of ["retry", "rollback"] as const)
+      await expect(request(operation, abortId)).rejects.toThrow("original version");
+    await expect(
+      peerStep("origin", {
+        action: "reverse",
+        projectId: targetId,
+        peerProjectId: sourceId,
+        moveId: abortId,
+      }),
+    ).rejects.toThrow("original version");
+    expect(await restoreState(abortId)).toEqual(staged);
+    await assertVerificationPaused();
+    expect(await source.runPromise(swapBackup(sourceBackup))).toBe(legacy);
+    expect(await dest.runPromise(swapBackup(targetBackup))).toBe(legacy);
     // Fail the final receipt commit once. The stage was never active, so the
     // source has no returned digest to present when it resumes the cleanup.
     await dest.runPromise(

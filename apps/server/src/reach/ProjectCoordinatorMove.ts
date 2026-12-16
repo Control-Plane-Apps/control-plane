@@ -188,9 +188,27 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
   const hostZone = yield* HostTimeZoneSource;
   const providers = yield* ProviderRegistry;
   const readiness = yield* makeProjectReadiness;
-  const latest = (project: string) =>
-    sql<Receipt>`SELECT * FROM project_move_receipts
-    WHERE project_id = ${project} ORDER BY rowid DESC LIMIT 1`.pipe(Effect.map((rows) => rows[0]));
+  // Older receipts can contain inline histories. Never send them to the JS
+  // reader or advance a fence before checking the local backup format.
+  const latest = (project: string, statusOnly = false) =>
+    sql<Receipt>`SELECT project_id, move_id, peer_id, peer_project_id, role, phase,
+      digest, target_digest, requirements,
+      CASE WHEN ${statusOnly ? 1 : 0} OR phase='rolled-back' THEN NULL
+           WHEN json_valid(backup) THEN
+             CASE WHEN json_type(backup,'$.archive')='object'
+                       AND json_type(backup,'$.historyDigest')='text'
+                       AND json_type(backup,'$.historyCount')='integer' THEN backup END
+      END AS backup
+    FROM project_move_receipts
+    WHERE project_id = ${project} ORDER BY rowid DESC LIMIT 1`.pipe(
+      Effect.flatMap(([receipt]) =>
+        !statusOnly && receipt && receipt.phase !== "rolled-back" && !receipt.backup
+          ? Effect.fail(
+              refusal("Incompatible move receipt. Recover this move with its original version."),
+            )
+          : Effect.succeed(receipt),
+      ),
+    );
   const insert = (r: Receipt) => sql`INSERT INTO project_move_receipts
     (project_id,move_id,peer_id,peer_project_id,role,phase,digest,backup,target_digest,requirements) VALUES
     (${r.project_id},${r.move_id},${r.peer_id},${r.peer_project_id},${r.role},${r.phase},${r.digest},${r.backup},${r.target_digest},${r.requirements})`;
@@ -787,7 +805,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
   });
   const manage: Service["manage"] = (input) =>
     input.operation === "status"
-      ? latest(input.projectId).pipe(
+      ? latest(input.projectId, true).pipe(
           Effect.map((r) => ({ machines: [], coordinatorMove: status(r) })),
           Effect.mapError(safeError),
         )
