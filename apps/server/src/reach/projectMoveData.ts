@@ -15,6 +15,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { verifyMoveWaits } from "./projectMoveAgentRoutes.ts";
 import { exportAttachment, importAttachment } from "./projectMoveAttachments.ts";
 import { pageBytes, projectionDigest, readMovePage, retiredThrough } from "./projectMoveRead.ts";
 import {
@@ -236,6 +237,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
       .sort((a, b) => a.threadId.localeCompare(b.threadId))
       .map((record) => ({
         ...record,
+        ...(record.waitId != null ? { preservedMoveWaitId: record.waitId } : {}),
         placementOrigin: record.placementOrigin ?? { machineId: self.environmentId, projectId: id },
       }));
     for (const record of agents) {
@@ -245,7 +247,6 @@ export const makeProjectMoveData = Effect.gen(function* () {
         record.queuedSends.length ||
         record.handoff ||
         record.stoppingAt ||
-        record.waitId ||
         record.abandonedHolds?.length ||
         record.resumeCheckpoint
       )
@@ -255,6 +256,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
       if (!record.placementOrigin.machineId)
         return yield* fail("The agent's original coordinator machine is unavailable.");
     }
+    yield* verifyMoveWaits(reach, agents, self.environmentId, id);
     const head = yield* engine.latestSequence;
     const ids = yield* sql<{ thread_id: string; deleted_at: string | null }>`
       SELECT thread_id, deleted_at FROM projection_threads WHERE project_id = ${id} ORDER BY thread_id
@@ -485,7 +487,10 @@ export const makeProjectMoveData = Effect.gen(function* () {
     if (targetIds.size !== bundle.threads.length)
       return yield* fail("Duplicate Project thread id.");
     const agentRecords = bundle.agents.map((record) => ({ ...record, homeProjectId: id }));
+    yield* verifyMoveWaits(reach, agentRecords, (yield* reach.self).environmentId, id);
     for (const record of bundle.agents) {
+      if (record.waitId != null && record.preservedMoveWaitId !== record.waitId)
+        return yield* fail("The transfer must preserve the linked agent hold.");
       if (
         record.homeProjectId !== bundle.project.projectId ||
         !record.placementOrigin ||
