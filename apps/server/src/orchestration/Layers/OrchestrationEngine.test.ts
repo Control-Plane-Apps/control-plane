@@ -549,6 +549,179 @@ describe("OrchestrationEngine", () => {
     }
   });
 
+  for (const { bytes, millicores, accepted, shortage } of [
+    { bytes: G / 2, millicores: 1000, accepted: 0, shortage: "memory" },
+    { bytes: G * 2, millicores: 250, accepted: 0, shortage: "CPU" },
+    { bytes: (3 * G) / 4, millicores: 1000, accepted: 1, shortage: "memory" },
+    { bytes: G * 2, millicores: 375, accepted: 1, shortage: "CPU" },
+    { bytes: (7 * G) / 4, millicores: 875, accepted: 3, shortage: "none" },
+  ]) {
+    effectIt.effect(
+      `one running to idle transition admits ${accepted} waiting Projects (binding resource: ${shortage})`,
+      () =>
+        Effect.gen(function* () {
+          const sampledAt = Date.parse(now());
+          yield* TestClock.setTime(sampledAt);
+          const engine = yield* OrchestrationEngineService;
+          const admission = yield* AgentAdmission;
+          const sql = yield* SqlClient.SqlClient;
+          const { stateDir } = yield* ServerConfig;
+          const waiting = ["alpha", "beta", "gamma"];
+          const projects = ["done", "resident", ...waiting];
+          const sample = office(sampledAt);
+          const peak = sample.forecasts.alpha;
+          const request = (id: string) => MessageId.make("cp-agent-message:" + id);
+          const publish = (memory: number, cpu: number, running = true) =>
+            publishCapacity(
+              stateDir,
+              destination,
+              () => ({
+                ...sample,
+                envelope: { bytes: memory, millicores: cpu },
+                forecasts: Object.fromEntries(projects.map((id) => [id, peak])),
+                attributed: running
+                  ? {
+                      resident: { requestId: request("resident"), bytes: G / 4, millicores: 125 },
+                    }
+                  : {},
+              }),
+              () => sampledAt,
+            );
+          const start = (id: string) =>
+            engine.dispatch({
+              type: "thread.turn.start",
+              threadId: ThreadId.make(id),
+              commandId: CommandId.make("cp-agent-start:" + id),
+              message: { messageId: request(id), role: "user", text: "Synthetic", attachments: [] },
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              createdAt: now(),
+            });
+          const session = (id: string, status: "running" | "idle") => {
+            const threadId = ThreadId.make(id);
+            return engine.dispatch({
+              type: "thread.session.set",
+              threadId,
+              commandId: CommandId.make(status + id),
+              createdAt: now(),
+              session: {
+                threadId,
+                status,
+                providerName: "codex",
+                runtimeMode: "approval-required",
+                activeTurnId: status === "running" ? TurnId.make("turn-" + id) : null,
+                lastError: null,
+                updatedAt: now(),
+              },
+            });
+          };
+          for (const id of projects) {
+            const projectId = ProjectId.make(id);
+            yield* engine.dispatch({
+              type: "project.create",
+              projectId,
+              commandId: CommandId.make("project-" + id),
+              title: id,
+              workspaceRoot: NodePath.join(stateDir, id),
+              createdAt: now(),
+            });
+            yield* engine.dispatch({
+              type: "thread.create",
+              projectId,
+              threadId: ThreadId.make(id),
+              commandId: CommandId.make("create-" + id),
+              title: id,
+              createdAt: now(),
+              modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            });
+          }
+
+          const sequences = new Map<string, number>();
+          const verify = Effect.gen(function* () {
+            const ids = [...sequences.keys()].sort();
+            for (const id of ids) {
+              expect(yield* start(id)).toEqual({ sequence: sequences.get(id) });
+            }
+            expect(
+              yield* sql`SELECT command_id, aggregate_id, result_sequence, status, error
+              FROM orchestration_command_receipts WHERE command_id LIKE 'cp-agent-start:%'
+              ORDER BY aggregate_id`,
+            ).toEqual(
+              ids.map((id) => ({
+                command_id: "cp-agent-start:" + id,
+                aggregate_id: id,
+                result_sequence: sequences.get(id),
+                status: "accepted",
+                error: null,
+              })),
+            );
+            expect(yield* sql`SELECT * FROM agent_admission ORDER BY thread_id`).toEqual(
+              ids
+                .filter((id) => id !== "done")
+                .map((id) => ({
+                  thread_id: id,
+                  request_id: request(id),
+                  peak_bytes: peak.bytes,
+                  peak_millicores: peak.millicores,
+                  running: id === "resident" ? 1 : 0,
+                })),
+            );
+          });
+
+          publish(G, 500, false);
+          for (const id of ["done", "resident"]) {
+            sequences.set(id, (yield* start(id)).sequence);
+            yield* session(id, "running");
+          }
+          const attempts = yield* Queue.unbounded<{ id: string; result: number | string }>();
+          for (const id of waiting) {
+            yield* admission.refill
+              .retry(
+                start(id).pipe(
+                  Effect.tap(({ sequence }) => Queue.offer(attempts, { id, result: sequence })),
+                  Effect.tapError((error) => Queue.offer(attempts, { id, result: error.message })),
+                ),
+                (error) => error._tag === "AgentCapacityDeferred",
+              )
+              .pipe(Effect.forkChild);
+          }
+          const checkRound = (ids: string[], count: number, reason: string) =>
+            Effect.gen(function* () {
+              const round = yield* Queue.takeN(attempts, ids.length);
+              expect(round.map(({ id }) => id).sort()).toEqual([...ids].sort());
+              expect(round.filter(({ result }) => typeof result === "number")).toHaveLength(count);
+              for (const { id, result } of round) {
+                if (typeof result === "number") sequences.set(id, result);
+                else expect(result).toContain("insufficient " + reason);
+              }
+            });
+          yield* checkRound(waiting, 0, "memory");
+          expect(yield* sql`SELECT running FROM agent_admission WHERE thread_id = 'done'`).toEqual([
+            { running: 1 },
+          ]);
+
+          // The clock stays frozen. Only the committed release can wake these callers.
+          publish(bytes, millicores);
+          yield* session("done", "idle");
+          yield* checkRound(waiting, accepted, shortage);
+          yield* verify;
+
+          const pending = waiting.filter((id) => !sequences.has(id));
+          if (pending.length) {
+            // The resident still needs half its peak. The new decision fits everyone exactly.
+            publish((7 * G) / 4, 875);
+            yield* TestClock.adjust("1 second");
+            yield* checkRound(pending, pending.length, "none");
+            yield* verify;
+          }
+        }).pipe(Effect.provide(makeOrchestrationLayer())),
+    );
+  }
+
   it("refills a different Project after an owned pending Stop and fences a stopped shell across restart", async () => {
     const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "admission-stop-"));
     const db = NodePath.join(dir, "state.sqlite");
