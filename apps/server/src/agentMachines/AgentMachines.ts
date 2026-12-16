@@ -54,6 +54,7 @@ import {
   exchangePairingCredential,
   fetchPeerDescriptor,
   fetchPeerShell,
+  fetchPeerHostResources,
   fetchPeerReadiness,
   fetchHandoffWorkspace,
   fetchHandoffThread,
@@ -77,6 +78,7 @@ import {
   tokenLifetimeMs,
 } from "./linkToken.ts";
 import { normalizeMachineLabel, type PlacementCandidate } from "./placement.ts";
+import { buildNativeActivity } from "./nativeActivity.ts";
 import { matchPeerProject, type ProjectMatch } from "./projectMatch.ts";
 import { PLACEMENT_GRACE_MS, machineLoad, isThreadBusy } from "./remoteAgentState.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
@@ -585,7 +587,18 @@ const make = Effect.gen(function* () {
       // A check always probes, so a machine that came back shows as connected.
       health.delete(machineId);
       shells.delete(machineId);
-      const outcome = yield* Effect.result(shell(machineId));
+      const outcome = yield* Effect.result(
+        withPeer(machineId, ({ baseUrl, token }) =>
+          Effect.gen(function* () {
+            const snapshot = yield* fetchPeerShell(baseUrl, token);
+            // updatedAt is the last mutation. A quiet Project can still have a live turn.
+            const atMs = yield* nowMs;
+            const activity = buildNativeActivity(homeProjects, snapshot);
+            const resources = activity ? yield* fetchPeerHostResources(baseUrl, token) : undefined;
+            return { snapshot, atMs, activity, resources };
+          }),
+        ),
+      );
       const stored = yield* readToken(machineId).pipe(
         Effect.catch(() => Effect.succeed(Option.none())),
       );
@@ -613,8 +626,12 @@ const make = Effect.gen(function* () {
       };
       if (outcome._tag === "Failure") {
         const known = health.get(machineId);
+        const seen = lastSeen.get(machineId);
         return {
           id: machineId,
+          ...(seen === undefined
+            ? {}
+            : { lastReportedAt: DateTime.formatIso(DateTime.makeUnsafe(seen)) }),
           status: known?.status ?? "offline",
           detail: outcome.failure.detail,
           ...token,
@@ -622,12 +639,17 @@ const make = Effect.gen(function* () {
           projectCount: homeProjects.length,
         } satisfies AgentMachineStatus;
       }
+      const { snapshot, atMs, activity, resources } = outcome.success;
+      shells.set(machineId, { snapshot, atMs });
+      const reportedAt = DateTime.formatIso(DateTime.makeUnsafe(atMs));
       const matched = homeProjects.filter(
-        (project) => matchPeerProject(project, outcome.success.projects).kind === "matched",
+        (project) => matchPeerProject(project, snapshot.projects).kind === "matched",
       ).length;
       return {
         id: machineId,
         status: "connected",
+        lastReportedAt: reportedAt,
+        ...(activity ? { activity: { ...activity, reportedAt, ...resources } } : {}),
         ...token,
         matchedProjectCount: matched,
         projectCount: homeProjects.length,
@@ -640,7 +662,10 @@ const make = Effect.gen(function* () {
       .getShellSnapshot()
       .pipe(Effect.mapError(() => new AgentMachinesError({ detail: "Could not read Projects." })));
     const homeProjects = local.projects.filter(
-      (project) => project.assistant?.archivedAt == null && project.assistant != null,
+      (project) =>
+        project.assistant != null &&
+        project.assistant.archivedAt == null &&
+        project.assistant.retiredAt == null,
     );
     return yield* Effect.forEach(
       Object.keys(settings.machines),

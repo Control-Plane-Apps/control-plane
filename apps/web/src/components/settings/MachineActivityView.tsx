@@ -11,7 +11,7 @@ import {
   agentMachineStatusPresentation,
   type LinkedAgentMachine,
 } from "./AgentMachinesSettings.logic";
-import { machineActivityState } from "./machineActivity.logic";
+import { isFreshMachineSample, machineActivityState } from "./machineActivity.logic";
 
 type Activity = NonNullable<AgentMachineStatus["activity"]>;
 
@@ -36,11 +36,14 @@ export function activityPresentation(
     else projects.set(agent.projectId, [agent]);
   }
   const resources: string[] = [];
-  if (activity?.availableBytes !== undefined)
+  const freshResources =
+    activity?.resourcesSampledAt === undefined ||
+    isFreshMachineSample(activity.resourcesSampledAt, now);
+  if (freshResources && activity?.availableBytes !== undefined)
     resources.push(`${(activity.availableBytes / 2 ** 30).toFixed(1)} GiB available`);
   if (activity?.reservedBytes !== undefined)
     resources.push(`${(activity.reservedBytes / 2 ** 30).toFixed(1)} GiB reserved`);
-  if (activity?.cpuCount !== undefined) resources.push(`${activity.cpuCount} logical CPUs`);
+  if (freshResources && activity?.cpuCount !== undefined) resources.push(`${activity.cpuCount} logical CPUs`);
   return {
     lastReport:
       lastReport && Number.isFinite(Date.parse(lastReport))
@@ -64,12 +67,12 @@ export function activityPresentation(
 
 function ThreadTitle({
   machineId,
-  projectId,
+  peerProjectId,
   threadId,
   title,
 }: {
   machineId: string;
-  projectId: string;
+  peerProjectId?: string | undefined;
   threadId: string;
   title: string;
 }) {
@@ -78,7 +81,8 @@ function ThreadTitle({
   const shell = useThreadShell(ref);
   if (
     environment?.connection.phase !== "connected" ||
-    shell?.projectId !== projectId ||
+    !peerProjectId ||
+    shell?.projectId !== peerProjectId ||
     shell.archivedAt !== null
   ) {
     return <span>{title}</span>;
@@ -170,7 +174,7 @@ export function MachineActivityView({
                     <li key={job.id}>
                       <ThreadTitle
                         machineId={machine.id}
-                        projectId={job.projectId}
+                        peerProjectId={job.peerProjectId}
                         threadId={job.ownerThreadId}
                         title={job.title}
                       />

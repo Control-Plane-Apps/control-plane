@@ -425,10 +425,10 @@ describe("fetchPeerHostResources", () => {
       totalMemoryBytes: 1024,
       cpuUtilization: null,
     };
-    expect(freshPeerResources(sample, 101)).toEqual({ availableBytes: 0, cpuCount: 8 });
+    expect(freshPeerResources(sample, 101)).toEqual({ availableBytes: 0, cpuCount: 8, resourcesSampledAt: 100 });
     expect(freshPeerResources(sample, 99)).toBeUndefined();
     expect(freshPeerResources(sample, 60_101)).toBeUndefined();
-    expect(freshPeerResources({ ...sample, cpuCount: 0 }, 100)).toEqual({ availableBytes: 0 });
+    expect(freshPeerResources({ ...sample, cpuCount: 0 }, 100)).toEqual({ availableBytes: 0, resourcesSampledAt: 100 });
   });
 
   it.effect("keeps older peers without ticket support usable", () => {

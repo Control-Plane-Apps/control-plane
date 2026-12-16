@@ -47,6 +47,7 @@ describe("buildNativeActivity", () => {
         {
           projectId: "local",
           projectName: "ACME",
+          peerProjectId: peerProject.id,
           threadId: "lead",
           title: "lead",
           role: "manager",
@@ -54,6 +55,7 @@ describe("buildNativeActivity", () => {
         {
           projectId: "local",
           projectName: "ACME",
+          peerProjectId: peerProject.id,
           threadId: "worker",
           title: "worker",
           role: "worker",

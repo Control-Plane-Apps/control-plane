@@ -253,7 +253,12 @@ function AgentMachinesSection({
   const { id, title } = searchableSetting("agent-machines");
   return (
     <FoldedSettingsSection id={id} title={title} summary={summarizeAgentPlacement(placement)}>
-      <AgentMachinesBody environment={environment} placement={placement} update={update} />
+      <AgentMachinesBody
+        key={environment.environmentId}
+        environment={environment}
+        placement={placement}
+        update={update}
+      />
     </FoldedSettingsSection>
   );
 }
@@ -276,7 +281,7 @@ function checkedState(result: AgentMachinesResult): AgentMachinesCheckState {
   };
 }
 
-/** Mounts when the fold opens, so each opening checks the machines once. */
+/** Poll only while the machine settings for this environment are visible. */
 function AgentMachinesBody({
   environment,
   placement,
@@ -310,6 +315,7 @@ function AgentMachinesBody({
   });
   const selfAddress = useSelfAddress(environmentId, true);
 
+  const hasMachines = Object.keys(placement.machines).length > 0;
   const pendingCheck = useRef<number | null>(null);
   const requestCheck = useCallback(async () => {
     const generation = ++latestCheck.current;
@@ -334,13 +340,14 @@ function AgentMachinesBody({
       if (!document.hidden && pendingCheck.current === null) void requestCheck();
     };
     poll();
+    if (!hasMachines) return;
     const timer = window.setInterval(poll, 15_000);
     document.addEventListener("visibilitychange", poll);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", poll);
     };
-  }, [requestCheck, resumingId, unlinking, relinking]);
+  }, [hasMachines, requestCheck, resumingId, unlinking, relinking]);
 
   const refresh = () => {
     setCheck((previous) => ({ ...previous, phase: "checking" }));

@@ -320,6 +320,7 @@ export function freshPeerResources(sample: HostResourcesSnapshot, now: number) {
   }
   return {
     availableBytes: sample.availableMemoryBytes,
+    resourcesSampledAt: sample.sampledAt,
     ...(sample.cpuCount > 0 ? { cpuCount: sample.cpuCount } : {}),
   };
 }
@@ -334,7 +335,9 @@ export const fetchPeerHostResources = (baseUrl: string, token: string) =>
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
       url.searchParams.set("wsTicket", ticket);
       const protocol = RpcClient.layerProtocolSocket().pipe(
-        Layer.provide(Socket.layerWebSocket(url.href).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))),
+        Layer.provide(
+          Socket.layerWebSocket(url.href).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor)),
+        ),
         Layer.provide(RpcSerialization.layerJson),
       );
       const sample = yield* RpcClient.make(WsRpcGroup).pipe(

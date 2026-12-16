@@ -66,6 +66,23 @@ describe("Active work", () => {
     }
   });
 
+  it("expires older host measurements independently of the activity report", () => {
+    const activity = {
+      reportedAt,
+      agents: [worker],
+      availableBytes: 2 ** 30,
+      cpuCount: 4,
+      resourcesSampledAt: now - 59_000,
+    };
+    const current = { ...status, activity };
+    expect(activityPresentation(current, now, false).resources).toBe(
+      "1.0 GiB available · 4 logical CPUs",
+    );
+    const later = activityPresentation(current, now + 2_000, false);
+    expect(later.resources).toBe("");
+    expect(later.projects.get("a")).toEqual([worker]);
+  });
+
   it("shows the last contact for a peer without activity support", () => {
     const { activity: _, ...legacy } = status;
     const view = activityPresentation({ ...legacy, lastReportedAt: reportedAt }, now, false);

@@ -5,6 +5,7 @@ import { matchPeerProject } from "./projectMatch.ts";
 
 interface NativeAgent {
   readonly projectId: string;
+  readonly peerProjectId: string;
   readonly projectName: string;
   readonly threadId: string;
   readonly title: string;
@@ -18,7 +19,7 @@ export function buildNativeActivity(
 ) {
   const homes = new Map<string, HomeProject | null>();
   for (const home of homeProjects) {
-    const match = matchPeerProject(home, peerSnapshot.projects);
+    const match = matchPeerProject(home, peerSnapshot.projects, true);
     if (match.kind !== "matched") continue;
     // Two local Projects can resolve to the same peer. Neither owns it unambiguously.
     homes.set(match.projectId, homes.has(match.projectId) ? null : home);
@@ -58,6 +59,7 @@ export function buildNativeActivity(
     agents.push({
       projectId: home.id,
       projectName: home.title,
+      peerProjectId: thread.projectId,
       threadId: thread.id,
       title: thread.title,
       role: thread.pinnedAt != null ? "manager" : "worker",
