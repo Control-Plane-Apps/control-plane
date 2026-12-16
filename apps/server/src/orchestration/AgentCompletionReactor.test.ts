@@ -74,7 +74,7 @@ import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
 // A fresh in-memory database per test.
 const BaseEngineLayer = OrchestrationEngineLive.pipe(
   Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
-  Layer.provide(ThreadBackgroundLiveness.layer),
+  Layer.provideMerge(ThreadBackgroundLiveness.layer),
   Layer.provide(ThreadPlanProgress.layer),
   Layer.provideMerge(OrchestrationProjectionPipelineLive),
   Layer.provide(OrchestrationEventStoreLive),
@@ -445,6 +445,7 @@ describe("AgentCompletionReactor", () => {
         const f = yield* makeFixture;
         const sql = yield* SqlClient.SqlClient;
         const phases = managerPhases(sql);
+        const background = yield* ThreadBackgroundLiveness.ThreadBackgroundLivenessService;
         const manager = A("manager"),
           worker = A("worker"),
           requestId = M("request-1");
@@ -526,6 +527,21 @@ describe("AgentCompletionReactor", () => {
         yield* f.withReactor((drain) =>
           Effect.gen(function* () {
             available = true;
+            background.recordTaskLiveness({
+              threadId: manager,
+              taskId: "still-running",
+              taskType: undefined,
+              status: "running",
+              kind: "started",
+            });
+            yield* TestClock.adjust("5 seconds");
+            yield* drain;
+            assert.strictEqual(yield* f.turnStartsOf(id), 0);
+            assert.strictEqual(
+              (yield* phases.waiting(PROJECT))[0]?.blocker,
+              "Manager has live background work",
+            );
+            background.clearThreadLiveness(manager);
             yield* TestClock.adjust("5 seconds");
             yield* drain;
             assert.strictEqual(yield* f.turnStartsOf(id), 0);
@@ -566,6 +582,11 @@ describe("AgentCompletionReactor", () => {
         const stopped = yield* phases.approve({ ...grant, phaseId: "interrupt" });
         assert.ok(stopped);
         yield* phases.bind(stopped, PROJECT, manager, grant.action, source);
+        yield* f.holdSend(manager, M("cp-send:manager:late"), COORDINATOR, "Late request");
+        assert.strictEqual(
+          yield* phases.reason(stopped),
+          "Manager has an earlier pending delivery",
+        );
         yield* f.dispatch({
           type: "thread.session.stop",
           threadId: manager,

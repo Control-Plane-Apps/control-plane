@@ -7,6 +7,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import { makeAgentPushQueries } from "./agentPushes.ts";
 import {
   agentStopId,
   agentPushId,
@@ -154,7 +155,10 @@ export function managerPhases(sql: SqlClient.SqlClient) {
     sql`UPDATE manager_phases SET stopped=${reason},blocker=${reason} WHERE request_id=${id} AND accepted=0 AND stopped IS NULL`;
   const reason = (id: string) =>
     Effect.gen(function* () {
-      const [row] = yield* sql<{ reason: string | null }>`SELECT CASE
+      const [row] = yield* sql<{
+        manager_id: ThreadId;
+        reason: string | null;
+      }>`SELECT q.manager_id, CASE
    WHEN q.stopped IS NOT NULL THEN q.stopped
    WHEN q.accepted=1 THEN 'Start already accepted'
    WHEN EXISTS(SELECT 1 FROM projection_thread_messages m WHERE m.message_id=q.request_id)
@@ -194,7 +198,16 @@ export function managerPhases(sql: SqlClient.SqlClient) {
    ELSE NULL END AS reason FROM manager_phases q
    LEFT JOIN projection_projects p ON p.project_id=q.project_id LEFT JOIN projection_threads t ON t.thread_id=q.manager_id
    WHERE q.request_id=${id}`;
-      return row ? row.reason : "Missing phase approval";
+      if (!row) return "Missing phase approval";
+      if (row.reason !== null) return row.reason;
+      // A newer held send or failed result takes precedence, including when
+      // it arrived between the reactor pass and the engine writer lock.
+      return yield* makeAgentPushQueries(sql)
+        .hasHeldDelivery(row.manager_id)
+        .pipe(
+          Effect.map((held) => (held ? "Manager has an earlier pending delivery" : null)),
+          Effect.orElseSucceed(() => "Could not verify pending manager deliveries"),
+        );
     });
   return { approve, bind, evidence, waiting, projects, block, hold, stop, reason };
 }

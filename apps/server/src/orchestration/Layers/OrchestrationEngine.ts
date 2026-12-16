@@ -559,6 +559,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   return yield* new AgentCapacityDeferred({
                     detail: "Reserved manager phase request",
                   });
+                if (threadBackgroundLiveness.getThreadBackgroundLiveness(command.threadId) !== null)
+                  return yield* new AgentCapacityDeferred({
+                    detail: "Manager has live background work",
+                  });
                 const id = command.message.messageId;
                 const phases = managerPhases(sql);
                 const reason = yield* phases.reason(id);
