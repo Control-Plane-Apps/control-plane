@@ -25,6 +25,7 @@ import {
   openWorkerRoutes,
   verifyWorkers,
   rememberWorkerRoutes,
+  bindWorkerReturns,
 } from "./projectMoveAgentRoutes.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { ServerConfig } from "../config.ts";
@@ -1270,6 +1271,11 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
               r.requirements
             )
               return yield* refusal("The selected source checkout changed before activation.");
+            yield* bindWorkerReturns(reach, (yield* decodeRequirements(r.requirements)).workers, {
+              destination: peer.id,
+              target: binding.projectId,
+              moveId: binding.moveId,
+            });
             const activated = yield* call({ ...binding, action: "activate", digest: r.digest });
             if (activated.phase !== "active" || activated.digest !== r.digest)
               return yield* refusal("Destination activation is unconfirmed.");

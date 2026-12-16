@@ -22,6 +22,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import { admissionLayer } from "../agentMachines/admission.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { ServerConfig } from "../config.ts";
 import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "../orchestration/Layers/ProjectionPipeline.ts";
@@ -36,7 +38,10 @@ import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 
 /** A fresh in-memory database, and a temp home, per test. */
-export const makeScheduleEngineLayer = (prefix: string) =>
+export const makeScheduleEngineLayer = (
+  prefix: string,
+  environment?: typeof ServerEnvironment.Service,
+) =>
   OrchestrationEngineLive.pipe(
     Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
     Layer.provide(ThreadBackgroundLiveness.layer),
@@ -45,6 +50,11 @@ export const makeScheduleEngineLayer = (prefix: string) =>
     Layer.provide(OrchestrationEventStoreLive),
     Layer.provide(OrchestrationCommandReceiptRepositoryLive),
     Layer.provide(RepositoryIdentityResolver.layer),
+    Layer.provide(
+      environment
+        ? admissionLayer.pipe(Layer.provide(Layer.succeed(ServerEnvironment, environment)))
+        : Layer.empty,
+    ),
     Layer.provideMerge(SqlitePersistenceMemory),
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix })),
     Layer.provideMerge(NodeServices.layer),
