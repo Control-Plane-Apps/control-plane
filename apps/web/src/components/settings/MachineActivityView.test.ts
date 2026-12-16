@@ -1,6 +1,6 @@
 import type { AgentMachineStatus } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { activityPresentation } from "./MachineActivityView";
+import { activityForCheck, activityPresentation } from "./MachineActivityView";
 
 const reportedAt = "2026-12-16T12:00:00Z";
 const now = Date.parse(reportedAt);
@@ -13,7 +13,7 @@ const manager = {
 } as const;
 const worker = { ...manager, threadId: "w", role: "worker" } as const;
 const job = { id: "job", ownerThreadId: "w", projectId: "a", title: "Tests" };
-const status: AgentMachineStatus = {
+const status = {
   id: "peer",
   status: "connected",
   matchedProjectCount: 1,
@@ -25,7 +25,7 @@ const status: AgentMachineStatus = {
     reservedBytes: 0,
     reason: "Release in progress",
   },
-};
+} satisfies AgentMachineStatus;
 
 describe("Active work", () => {
   it("groups by Project ID even when names match and excludes jobs from role totals", () => {
@@ -67,6 +67,48 @@ describe("Active work", () => {
       expect(view.jobs).toBeUndefined();
       expect(view.resources).toBe("");
       expect(view.reason).toBeUndefined();
+    }
+  });
+
+  it("keeps failed activity unavailable through retries until a fresh result arrives", () => {
+    const idle = { ...status, activity: { reportedAt, agents: [], jobs: [] } };
+    for (const peer of [status, idle]) {
+      const success = {
+        phase: "done",
+        statuses: new Map([[peer.id, peer]]),
+        checkedAt: now,
+      } as const;
+      const failed = { ...success, phase: "failed", error: "Disconnected" } as const;
+      const retry = { ...failed, phase: "checking" } as const;
+      const repeated = { ...retry, phase: "failed", error: "Timed out" } as const;
+      // Automatic polls leave the previous phase intact, manual refresh marks it checking.
+      for (const check of [failed, retry, repeated, { ...repeated, phase: "checking" } as const]) {
+        const view = activityForCheck(check, peer.id, now + 1);
+        expect(view.summary).toContain("Activity unknown");
+        expect(view.lastReport).toBe(new Date(now).toLocaleString());
+        expect(view.idle).toBe(false);
+        expect(view.projects.size).toBe(0);
+        expect(view.jobs).toBeUndefined();
+        expect(view.resources).toBe("");
+        expect(view.reason).toBeUndefined();
+      }
+      const expired = { ...success, checkedAt: now + 60_001 };
+      expect(activityForCheck(expired, peer.id, now).summary).toContain("Activity unknown");
+      const recovered = {
+        ...expired,
+        statuses: new Map([
+          [
+            peer.id,
+            {
+              ...peer,
+              activity: { ...peer.activity, reportedAt: new Date(expired.checkedAt).toISOString() },
+            },
+          ],
+        ]),
+      };
+      expect(activityForCheck(recovered, peer.id, expired.checkedAt).summary).toBe(
+        peer === idle ? "Idle" : "1 manager · 2 workers",
+      );
     }
   });
 

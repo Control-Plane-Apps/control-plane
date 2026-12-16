@@ -93,6 +93,15 @@ export function activityPresentation(
   };
 }
 
+export function activityForCheck(check: AgentMachinesCheckState, machineId: string, now: number) {
+  // Manual retries change the phase, but only a successful observation clears the error.
+  return activityPresentation(
+    check.statuses.get(machineId),
+    Math.max(now, check.checkedAt),
+    check.phase === "failed" || check.error !== undefined,
+  );
+}
+
 function ThreadTitle({
   machineId,
   peerProjectId,
@@ -153,7 +162,7 @@ export function MachineActivityView({
       {machines.map((machine) => {
         const status = check.statuses.get(machine.id);
         const time = Math.max(now, check.checkedAt);
-        const report = activityPresentation(status, time, check.phase === "failed");
+        const report = activityForCheck(check, machine.id, now);
         const constraints = [
           dispatchConstraint(placement, machine.id),
           status && status.status !== "connected"
