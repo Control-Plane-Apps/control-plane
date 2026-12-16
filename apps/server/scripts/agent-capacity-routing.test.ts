@@ -89,8 +89,8 @@ describe("routing from a controller publication", () => {
         const source = { ...input.source, before: report, after: structuredClone(report) };
         expect(() => publish({ ...input, source })).toThrow();
         const revoked = read();
-        expect(revoked.state).toBe("unsafe");
-        expectRefusal(candidate(revoked, revoked.sampledAt), revoked.sampledAt, "unsafe");
+        expect(revoked).toMatchObject({ state: "unsafe", sampledAt: now });
+        expectRefusal(candidate(revoked, now), now, "unsafe");
       } finally {
         NodeFS.rmSync(dir, { recursive: true, force: true });
       }
