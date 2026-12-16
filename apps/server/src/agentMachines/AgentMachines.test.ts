@@ -998,7 +998,7 @@ describe("AgentMachines.placementInputs", () => {
 
   for (const [scenario, planStatus, receipt, health] of [
     ["a plan-only refusal", 403, "waiting", "unknown"],
-    ["Claude needs sign-in", 200, "needsSignIn", "connected"],
+    ["Claude needs sign-in", 200, "needsSignIn", "unknown"],
   ] as const) {
     it.effect("places and resolves Codex from a cold cache after " + scenario, () => {
       const h = planHarness({ planStatus });
@@ -1021,6 +1021,27 @@ describe("AgentMachines.placementInputs", () => {
       );
     });
   }
+
+  it.effect("keeps a refused shell blocked across successful Claude sign-in receipts", () => {
+    const h = planHarness({ planStatus: 200 });
+    return h.run(
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        yield* storeToken();
+        yield* machines.shell("env-mini");
+        h.peer.state.shellDenied = true;
+        expect((yield* Effect.result(machines.shell("env-mini", { fresh: true })))._tag).toBe(
+          "Failure",
+        );
+        expect(yield* seedAndSyncPlan).toBe("needsSignIn");
+        expect((yield* machines.healthOf("env-mini")).status).toBe("needs-relink");
+        expect((yield* placeCodex).kind).toBe("rejected");
+        h.peer.state.shellDenied = false;
+        yield* machines.shell("env-mini", { fresh: true });
+        expect((yield* placeCodex).kind).toBe("placed");
+      }),
+    );
+  });
 
   for (const [reason, overrides, status] of [
     ["wrong identity", { descriptor: descriptorBody("other") }, "wrong-environment"],
