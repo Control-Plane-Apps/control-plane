@@ -634,7 +634,7 @@ export function ProviderInstanceCard({
           </span>
         </div>
         {accountChoice && (
-          <div className="col-span-full row-start-2 min-w-0 empty:hidden @min-[671px]/providers:col-span-1 @min-[671px]/providers:col-start-2 @min-[671px]/providers:row-start-1 @min-[671px]/providers:max-w-64">
+          <div className="col-span-full row-start-2 min-w-0 empty:hidden @min-[671px]/providers:col-span-1 @min-[671px]/providers:col-start-2 @min-[671px]/providers:row-start-1 @min-[671px]/providers:max-w-[21rem]">
             {accountChoice}
           </div>
         )}

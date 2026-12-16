@@ -76,7 +76,8 @@ export function ClaudeAccountChoice({
                 </option>
               )}
               {accounts.map((account) => {
-                const label = account.label + " · " + quotaLabel(account, Boolean(plans.error));
+                const label =
+                  account.label + " · " + quotaLabel(account, Boolean(plans.error), "compact");
                 return (
                   <option
                     key={account.id}
