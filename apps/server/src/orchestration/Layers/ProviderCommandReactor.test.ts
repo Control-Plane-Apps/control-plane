@@ -1825,6 +1825,37 @@ describe("ProviderCommandReactor", () => {
           expect(harness.sendTurn).toHaveBeenCalledWith(
             expect.objectContaining({ input: expect.stringContaining("Result two") }),
           );
+          // The provider may also publish adoption before the queued
+          // interrupt runs. The pending row no longer protects the batch.
+          const adopted = asTurnId("adopted-batch");
+          yield* harness.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("adopt-batch"),
+            threadId,
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "approval-required",
+              activeTurnId: adopted,
+              lastError: null,
+              updatedAt: createdAt,
+            },
+            createdAt,
+          });
+          expect(yield* Effect.promise(harness.readPendingTurnStarts)).toEqual([]);
+          for (const turnId of [asTurnId("stale"), adopted]) {
+            yield* harness.engine.dispatch({
+              type: "thread.turn.interrupt",
+              commandId: CommandId.make("interrupt-" + turnId),
+              threadId,
+              turnId,
+              createdAt,
+            });
+            yield* Effect.promise(harness.drain);
+            expect(harness.interruptTurn).toHaveBeenCalledTimes(turnId === adopted ? 1 : 0);
+          }
           return;
         }
         expect(pending).toEqual([]);

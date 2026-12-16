@@ -2501,6 +2501,15 @@ const make = Effect.gen(function* () {
       return;
     }
     const session = thread.session;
+    // Adoption replaces the pending row. A targeted Stop can only act
+    // on the same running turn, even if the send won the race above.
+    if (
+      event.payload.turnId !== undefined &&
+      session?.activeTurnId != null &&
+      session.activeTurnId !== event.payload.turnId
+    ) {
+      return;
+    }
     if (!session || session.status === "stopped") {
       return yield* appendProviderFailureActivity({
         threadId: event.payload.threadId,
