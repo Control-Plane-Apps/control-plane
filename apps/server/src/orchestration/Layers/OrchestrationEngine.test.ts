@@ -222,6 +222,15 @@ describe("OrchestrationEngine", () => {
         await expect(dispatch(start("alpha"))).rejects.toThrow(/stale/);
         await publish("hold");
         await expect(dispatch(start("alpha"))).rejects.toThrow(/hold/);
+        await publish();
+        // A linked shell has no local creation estimate. Enforce the forecast on the start itself.
+        await expect(
+          system.run(
+            system.engine.dispatch(start("beta"), {
+              agentEstimate: { workload: "review", bytes: 1, millicores: 501 },
+            }),
+          ),
+        ).rejects.toThrow(/insufficient CPU/);
         const publishHost = () =>
           publishCapacity(
             system.stateDir,
@@ -350,6 +359,98 @@ describe("OrchestrationEngine", () => {
       }
     },
   );
+
+  it("restores a deferred shell's forecast and reserves the higher demand per resource once", async () => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "estimated-agent-"));
+    const db = NodePath.join(dir, "state.sqlite");
+    let system = await createOrchestrationSystem(db);
+    const projectId = ProjectId.make("project");
+    const threadId = ThreadId.make("worker");
+    const estimate = { workload: "review", bytes: 2048, millicores: 100 };
+    const publish = (bytes: number) => {
+      const sampledAt = Date.now();
+      return NodeFSP.writeFile(
+        NodePath.join(system.stateDir, "agent-capacity.json"),
+        JSON.stringify({
+          environmentId: "test-host",
+          sampledAt,
+          expiresAt: sampledAt + 15000,
+          state: "admit",
+          available: { bytes, millicores: 500 },
+          projects: { project: { bytes: 1024, millicores: 500 } },
+          accounted: {},
+        }),
+      );
+    };
+    const start: OrchestrationCommand = {
+      type: "thread.turn.start",
+      threadId,
+      commandId: CommandId.make("cp-agent-start:worker"),
+      message: {
+        messageId: MessageId.make("cp-agent-message:worker"),
+        role: "user",
+        text: "Synthetic",
+        attachments: [],
+      },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      createdAt: now(),
+    };
+    try {
+      await system.run(
+        system.engine.dispatch({
+          type: "project.create",
+          projectId,
+          commandId: CommandId.make("project"),
+          title: "Project",
+          workspaceRoot: dir,
+          createdAt: now(),
+        }),
+      );
+      await system.run(
+        system.engine.dispatch(
+          {
+            type: "thread.create",
+            threadId,
+            projectId,
+            commandId: CommandId.make("worker"),
+            title: "Worker",
+            createdAt: now(),
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          },
+          { agentEstimate: estimate },
+        ),
+      );
+      await publish(1024);
+      await expect(
+        system.run(system.engine.dispatch(start, { agentEstimate: estimate })),
+      ).rejects.toThrow(/insufficient memory/);
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      await publish(1024);
+      await expect(system.run(system.engine.dispatch(start))).rejects.toThrow(
+        /insufficient memory/,
+      );
+      await publish(2048);
+      const receipt = await system.run(system.engine.dispatch(start));
+      expect(await system.run(system.engine.dispatch(start))).toEqual(receipt);
+      await system.run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          expect(yield* sql`SELECT peak_bytes, peak_millicores FROM agent_admission`).toEqual([
+            { peak_bytes: 2048, peak_millicores: 500 },
+          ]);
+        }),
+      );
+    } finally {
+      await system.dispose();
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
 
   it("refills a different Project after an owned pending Stop and fences a stopped shell across restart", async () => {
     const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "admission-stop-"));

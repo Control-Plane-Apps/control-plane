@@ -1,4 +1,5 @@
 import {
+  type AgentWorkloadEstimate,
   agentManagerRole,
   canManageAgent,
   CommandId,
@@ -145,8 +146,8 @@ const make = Effect.gen(function* () {
    * Dispatches a create step. With a clientRequestId the ids repeat, so a step
    * the engine rejected once is rejected on every retry: the caller needs a new id.
    */
-  const dispatchCreateStep = (command: OrchestrationCommand) =>
-    engine.dispatch(command).pipe(
+  const dispatchCreateStep = (command: OrchestrationCommand, estimate?: AgentWorkloadEstimate) =>
+    engine.dispatch(command, estimate ? { agentEstimate: estimate } : undefined).pipe(
       Effect.catchCause((cause) => {
         const error = Cause.findErrorOption(cause);
         if (Option.isSome(error) && error.value._tag === "AgentCapacityDeferred")
@@ -324,6 +325,7 @@ const make = Effect.gen(function* () {
     readonly ids: ReturnType<typeof agentCreateIds>;
     readonly threadId: ThreadId;
     readonly pin: boolean;
+    readonly estimate: AgentWorkloadEstimate | undefined;
     readonly message: string;
     readonly runtimeMode: RuntimeMode;
     readonly createdAt: string;
@@ -337,26 +339,29 @@ const make = Effect.gen(function* () {
           threadId: input.threadId,
         });
       }
-      yield* dispatchCreateStep({
-        type: "thread.turn.start",
-        commandId: CommandId.make(input.ids.startCommandId),
-        threadId: input.threadId,
-        message: {
-          messageId: MessageId.make(input.ids.messageId),
-          role: "user",
-          text: input.message,
-          attachments: [],
-          source: {
-            kind: "agent",
-            threadId: caller.id,
-            threadTitle: caller.title,
-            replyTo: caller.id,
+      yield* dispatchCreateStep(
+        {
+          type: "thread.turn.start",
+          commandId: CommandId.make(input.ids.startCommandId),
+          threadId: input.threadId,
+          message: {
+            messageId: MessageId.make(input.ids.messageId),
+            role: "user",
+            text: input.message,
+            attachments: [],
+            source: {
+              kind: "agent",
+              threadId: caller.id,
+              threadTitle: caller.title,
+              replyTo: caller.id,
+            },
           },
+          runtimeMode: input.runtimeMode,
+          interactionMode: "default",
+          createdAt: input.createdAt,
         },
-        runtimeMode: input.runtimeMode,
-        interactionMode: "default",
-        createdAt: input.createdAt,
-      });
+        input.estimate,
+      );
     });
 
   return AgentsToolkit.of({
@@ -378,6 +383,7 @@ const make = Effect.gen(function* () {
               ),
         );
 
+        let estimate = input.estimate;
         let retrying = false;
         let createdHere = false;
         let dispatchedTo: string | undefined;
@@ -423,6 +429,10 @@ const make = Effect.gen(function* () {
                       // The earlier call stopped after creating the thread (a cancel
                       // or a crash): finish it, or the agent never gets its message.
                       if (existing.value.latestUserMessageAt === null) {
+                        if (admission && !estimate)
+                          estimate = yield* admission
+                            .creationEstimate(threadId)
+                            .pipe(Effect.mapError(readFailed));
                         const createdAt = yield* nowIso;
                         yield* requireCurrentManager(manager);
                         yield* Effect.uninterruptible(
@@ -430,6 +440,7 @@ const make = Effect.gen(function* () {
                             manager,
                             ids,
                             threadId,
+                            estimate,
                             pin: input.standing === true && existing.value.pinnedAt == null,
                             message: input.message,
                             runtimeMode: existing.value.runtimeMode,
@@ -482,25 +493,29 @@ const make = Effect.gen(function* () {
                   // first message, so the three dispatches run to the end.
                   yield* Effect.uninterruptible(
                     Effect.gen(function* () {
-                      yield* dispatchCreateStep({
-                        type: "thread.create",
-                        commandId: CommandId.make(ids.createCommandId),
-                        threadId,
-                        projectId: project.id,
-                        title: input.title,
-                        modelSelection: model.modelSelection,
-                        runtimeMode,
-                        interactionMode: "default",
-                        branch: null,
-                        worktreePath: null,
-                        createdAt,
-                        createdByThreadId: caller.id,
-                      });
+                      yield* dispatchCreateStep(
+                        {
+                          type: "thread.create",
+                          commandId: CommandId.make(ids.createCommandId),
+                          threadId,
+                          projectId: project.id,
+                          title: input.title,
+                          modelSelection: model.modelSelection,
+                          runtimeMode,
+                          interactionMode: "default",
+                          branch: null,
+                          worktreePath: null,
+                          createdAt,
+                          createdByThreadId: caller.id,
+                        },
+                        estimate,
+                      );
                       createdHere = true;
                       yield* pinAndStart({
                         manager,
                         ids,
                         threadId,
+                        estimate,
                         pin: input.standing === true,
                         message: input.message,
                         runtimeMode,
@@ -536,6 +551,7 @@ const make = Effect.gen(function* () {
             if (input.clientRequestId !== undefined || retrying) {
               const linked = yield* remote.get(threadId);
               if (Option.isSome(linked)) {
+                estimate ??= linked.value.estimate;
                 if (!retrying) return { kind: "remote-retry" } as const;
                 const record = linked.value;
                 if (
@@ -590,6 +606,7 @@ const make = Effect.gen(function* () {
                   workspaceRoot: project.workspaceRoot,
                   baseModel,
                   requestedModel: input.model,
+                  estimate,
                   repositoryIdentity: project.repositoryIdentity,
                 },
                 requested: named,
@@ -672,6 +689,7 @@ const make = Effect.gen(function* () {
                 runtimeMode,
                 baseModel: project.defaultModelSelection ?? coordinator.modelSelection,
                 requestedModel: input.model,
+                estimate,
                 createdAt,
               };
               // Only the authorization check and the record are under the lock: the peer calls are slow.

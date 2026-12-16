@@ -1,4 +1,8 @@
-import type { OrchestrationEvent } from "@t3tools/contracts";
+import {
+  AgentWorkloadEstimate,
+  matchesAgentEstimate,
+  type OrchestrationEvent,
+} from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -44,6 +48,7 @@ export function evaluateCapacity(
   projectId: string,
   now: number,
   claims: readonly Claim[],
+  estimate?: AgentWorkloadEstimate,
 ): Decision {
   if (sample.environmentId !== environmentId) return { reason: "wrong capacity controller" };
   if (
@@ -53,8 +58,14 @@ export function evaluateCapacity(
   )
     return { reason: "stale capacity decision" };
   if (sample.state !== "admit") return { reason: "capacity controller: " + sample.state };
-  const peak = Object.hasOwn(sample.projects, projectId) ? sample.projects[projectId] : undefined;
-  if (!peak?.bytes || !peak.millicores) return { reason: "no approved Project demand" };
+  const approved = Object.hasOwn(sample.projects, projectId)
+    ? sample.projects[projectId]
+    : undefined;
+  if (!approved?.bytes || !approved.millicores) return { reason: "no approved Project demand" };
+  const peak = {
+    bytes: Math.max(approved.bytes, estimate?.bytes ?? 0),
+    millicores: Math.max(approved.millicores, estimate?.millicores ?? 0),
+  };
   let { bytes, millicores } = sample.available;
   for (const claim of claims) {
     const entry = sample.accounted[claim.thread_id];
@@ -82,7 +93,7 @@ export const makeAdmission = Effect.gen(function* () {
   const file = path.join((yield* ServerConfig).stateDir, "agent-capacity.json");
   const environmentId = yield* (yield* ServerEnvironment).getEnvironmentId;
 
-  const inspect = (projectId: string) =>
+  const inspect = (projectId: string, estimate?: AgentWorkloadEstimate) =>
     Effect.gen(function* () {
       const info = yield* fs.stat(file);
       if (info.type !== "File" || info.size > 1048576n)
@@ -96,17 +107,42 @@ export const makeAdmission = Effect.gen(function* () {
         projectId,
         yield* Clock.currentTimeMillis,
         claims,
+        estimate,
       );
     }).pipe(
       Effect.timeout("1 second"),
       Effect.orElseSucceed((): Decision => ({ reason: "capacity controller unavailable" })),
     );
 
+  // A deferred local create can resume after a restart without its original arguments.
+  const decodeEstimate = Schema.decodeUnknownEffect(Schema.fromJsonString(AgentWorkloadEstimate));
+  const creationEstimate = (threadId: string) =>
+    Effect.gen(function* () {
+      const [creation] = yield* sql<{ estimate: string | null }>`
+      SELECT json_extract(metadata_json, '$.agentEstimate') AS estimate
+      FROM orchestration_events
+      WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
+        AND event_type = 'thread.created' ORDER BY sequence DESC LIMIT 1
+    `;
+      if (creation?.estimate == null) return undefined;
+      return yield* decodeEstimate(creation.estimate);
+    });
+
   // The engine calls this inside the same write transaction as the turn and
   // its receipt. A rollback releases the claim. Receipt replay skips it.
-  const reserve = (projectId: string, threadId: string, requestId: string) =>
+  const reserve = (
+    projectId: string,
+    threadId: string,
+    requestId: string,
+    estimate?: AgentWorkloadEstimate,
+  ) =>
     Effect.gen(function* () {
-      const decision = yield* inspect(projectId);
+      const stored = yield* creationEstimate(threadId).pipe(Effect.result);
+      if (stored._tag === "Failure") return "Could not verify the original workload estimate.";
+      const original = stored.success;
+      if (original && estimate && !matchesAgentEstimate(original, estimate))
+        return "Retry with the original workload estimate.";
+      const decision = yield* inspect(projectId, original ?? estimate);
       if ("reason" in decision) return decision.reason;
       yield* sql`INSERT INTO agent_admission (thread_id, request_id, peak_bytes, peak_millicores)
       VALUES (${threadId}, ${requestId}, ${decision.peak.bytes}, ${decision.peak.millicores})`;
@@ -163,7 +199,7 @@ export const makeAdmission = Effect.gen(function* () {
         WHERE thread_id = ${event.aggregateId} RETURNING thread_id`;
       return released.length > 0;
     });
-  return { inspect, reserve, reconcile, refill };
+  return { inspect, creationEstimate, reserve, reconcile, refill };
 });
 
 export class AgentAdmission extends Context.Service<
@@ -173,8 +209,8 @@ export class AgentAdmission extends Context.Service<
 export const admissionLayer = Layer.effect(AgentAdmission, makeAdmission);
 export const inspectAdmission = Effect.gen(function* () {
   const service = yield* Effect.serviceOption(AgentAdmission);
-  return (projectId: string) =>
+  return (projectId: string, estimate?: AgentWorkloadEstimate) =>
     Option.isSome(service)
-      ? service.value.inspect(projectId)
+      ? service.value.inspect(projectId, estimate)
       : Effect.succeed<Decision>({ reason: "capacity controller unavailable" });
 });

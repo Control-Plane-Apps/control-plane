@@ -12,6 +12,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import * as NodeCrypto from "node:crypto";
 import {
+  type AgentWorkloadEstimate,
   supportsAssistantStatusActions,
   CommandId,
   HANDOFF_TRANSCRIPT_MAX_CHARS,
@@ -118,6 +119,7 @@ export const agentMachineSecretName = (machineId: string): string =>
 
 export interface HomeProject {
   readonly baseModel?: ModelSelection;
+  readonly estimate?: AgentWorkloadEstimate | undefined;
   readonly requestedModel?: string | undefined;
   readonly id: string;
   readonly title: string;
@@ -162,6 +164,7 @@ export interface AgentMachinesShape {
     projectId: string,
     base: ModelSelection,
     requested: string | undefined,
+    estimate?: AgentWorkloadEstimate,
   ) => Effect.Effect<ModelSelection, PeerError>;
   readonly workspace: (
     machineId: string,
@@ -170,7 +173,11 @@ export interface AgentMachinesShape {
     freshIdentity?: boolean,
     fingerprint?: boolean,
   ) => Effect.Effect<AgentWorkspaceProbe, PeerError>;
-  readonly dispatch: (machineId: string, command: PeerCommand) => Effect.Effect<void, PeerError>;
+  readonly dispatch: (
+    machineId: string,
+    command: PeerCommand,
+    estimate?: AgentWorkloadEstimate,
+  ) => Effect.Effect<void, PeerError>;
   /** Marks a machine as needing a fresh link after the peer refused its token. */
   readonly markNeedsRelink: (machineId: string) => Effect.Effect<void>;
   readonly isReachable: (machineId: string) => Effect.Effect<boolean>;
@@ -448,7 +455,7 @@ const make = Effect.gen(function* () {
       });
       const localCandidate = Effect.gen(function* () {
         const descriptor = yield* environment.getDescriptor;
-        const decision = yield* inspect(project.id);
+        const decision = yield* inspect(project.id, project.estimate);
         return {
           id: LOCAL_AGENT_MACHINE,
           label: descriptor.label,
@@ -509,6 +516,7 @@ const make = Effect.gen(function* () {
                         project.requestedModel ??
                           peer?.defaultModelSelection?.model ??
                           project.baseModel?.model,
+                        project.estimate,
                       ),
                     ),
                   );
@@ -1696,7 +1704,7 @@ const make = Effect.gen(function* () {
           Effect.ignoreCause,
         )
       : Effect.void,
-    resolveModel: (id, projectId, base, requested) =>
+    resolveModel: (id, projectId, base, requested, estimate) =>
       withPeer(id, ({ baseUrl, token }) =>
         fetchPeerReadiness(
           baseUrl,
@@ -1704,6 +1712,7 @@ const make = Effect.gen(function* () {
           projectId,
           base.instanceId,
           requested ?? base.model,
+          estimate,
         ).pipe(
           Effect.flatMap(({ modelSelection }) =>
             modelSelection
@@ -1730,8 +1739,10 @@ const make = Effect.gen(function* () {
       withPeer(machineId, ({ baseUrl, token }) =>
         fetchPeerThread(baseUrl, token, threadId, turnLimit, beforeCursor),
       ),
-    dispatch: (machineId, command) =>
-      withPeer(machineId, ({ baseUrl, token }) => dispatchPeerCommand(baseUrl, token, command)),
+    dispatch: (machineId, command, estimate) =>
+      withPeer(machineId, ({ baseUrl, token }) =>
+        dispatchPeerCommand(baseUrl, token, command, estimate),
+      ),
     markNeedsRelink: (machineId) =>
       record(machineId, {
         status: "needs-relink",

@@ -226,13 +226,16 @@ describe("RemoteAgents.reserve and start", () => {
     "keeps the record pending when only the first message failed, and a retry finishes it",
     () =>
       Effect.gen(function* () {
+        const estimate = { workload: "review", bytes: 2048, millicores: 500 };
         const { peer, run } = harness({ failOn: ["thread.turn.start"] });
         const result = yield* run(
           Effect.gen(function* () {
             const remote = yield* RemoteAgents;
             const store = yield* RemoteAgentStore;
-            const reserved = yield* remote.reserve(createInput());
-            const failure = yield* Effect.flip(remote.start(createInput(), reserved.record));
+            const reserved = yield* remote.reserve(createInput({ estimate }));
+            const failure = yield* Effect.flip(
+              remote.start(createInput({ estimate }), reserved.record),
+            );
             const pending = yield* store.get("remote-1");
             return { failure, pending };
           }),
@@ -247,7 +250,12 @@ describe("RemoteAgents.reserve and start", () => {
             const remote = yield* RemoteAgents;
             const store = yield* RemoteAgentStore;
             yield* store.put(Option.getOrThrow(result.pending));
+            const conflict = yield* Effect.flip(
+              remote.reserve(createInput({ estimate: { ...estimate, bytes: 1 } })),
+            );
+            expect(conflict.detail).toContain("original workload estimate");
             const again = yield* remote.reserve(createInput());
+            expect(again.record.estimate).toEqual(estimate);
             expect(again.existed).toBe(true);
             return yield* remote.start(createInput(), again.record);
           }),

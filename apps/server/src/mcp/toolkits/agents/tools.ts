@@ -1,4 +1,5 @@
 import {
+  AgentWorkloadEstimate,
   IsoDateTime,
   McpCapabilityUnavailableError,
   PROJECT_STATUS_ANSWER_MAX,
@@ -246,6 +247,12 @@ const AgentRef = TrimmedNonEmptyString.annotate({
 export { AgentPhase };
 
 export const AgentCreateInput = Schema.Struct({
+  estimate: Schema.optional(
+    AgentWorkloadEstimate.annotate({
+      description:
+        "Workload name and estimated additional peak bytes and millicores. Can only increase the destination's approved Project demand. Reuse on retry.",
+    }),
+  ),
   title: TrimmedNonEmptyString.annotate({ description: "A short name for the agent." }),
   message: TrimmedNonEmptyString.annotate({ description: "The agent's first message: its task." }),
   standing: Schema.optional(

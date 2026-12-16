@@ -1,5 +1,6 @@
 import { AgentAdmission } from "../../agentMachines/admission.ts";
 import type {
+  AgentWorkloadEstimate,
   MessageId,
   OrchestrationClientOrigin,
   OrchestrationEvent,
@@ -70,6 +71,7 @@ const isOrchestrationCommandIdConflictError = Schema.is(OrchestrationCommandIdCo
 const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 interface CommandEnvelope {
+  agentEstimate: AgentWorkloadEstimate | undefined;
   command: OrchestrationCommand;
   additionalAgentResults: readonly MessageId[];
   canceledPushSequence: number | undefined;
@@ -370,11 +372,17 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         // Stamp the dispatching client's origin onto every event the command
         // produced. The decider stays pure; attribution is an engine concern.
         const eventBases =
-          envelope.origin === undefined
+          envelope.origin === undefined && !envelope.agentEstimate
             ? plannedEvents
             : plannedEvents.map((planned) => ({
                 ...planned,
-                metadata: { ...planned.metadata, origin: envelope.origin },
+                metadata: {
+                  ...planned.metadata,
+                  ...(envelope.origin ? { origin: envelope.origin } : {}),
+                  ...(planned.type === "thread.created" && envelope.agentEstimate
+                    ? { agentEstimate: envelope.agentEstimate }
+                    : {}),
+                },
               }));
         let releasedCapacity = false;
         const committedCommand = yield* sql
@@ -499,6 +507,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                         thread.projectId,
                         thread.id,
                         command.message.messageId,
+                        envelope.agentEstimate,
                       )
                     : "capacity controller unavailable";
                 if (reason) return yield* new AgentCapacityDeferred({ detail: reason });
@@ -702,6 +711,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       const result = yield* Deferred.make<{ sequence: number }, OrchestrationDispatchError>();
       yield* Queue.offer(commandQueue, {
         command,
+        agentEstimate: options?.agentEstimate,
         origin: options?.origin,
         additionalAgentResults: options?.additionalAgentResults ?? [],
         canceledPushSequence: options?.canceledPushSequence,

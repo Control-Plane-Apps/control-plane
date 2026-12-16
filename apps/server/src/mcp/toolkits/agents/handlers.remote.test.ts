@@ -52,6 +52,7 @@ import { makeProviderRegistryLayer } from "../../../provider/testUtils/providerR
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AgentsToolkitHandlers } from "./handlers.ts";
 import {
+  AgentCreateInput,
   AgentCreateResult,
   AgentListResult,
   AgentReadResult,
@@ -148,19 +149,23 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
   const refill = yield* makeAdmissionRefill;
   const blocked = yield* Deferred.make<void>();
   const attempts: string[] = [];
+  const planned: unknown[] = [];
+  const started: unknown[] = [];
   let plans = 0;
   const machines = Layer.succeed(AgentMachines, {
     ...peer.service,
-    placementInputs: () =>
+    placementInputs: (home) =>
       Effect.gen(function* () {
+        planned.push(home.estimate);
         plans++;
         const snapshot = { ...input.placement, candidates: [...input.placement.candidates] };
         if (snapshot.candidates.some((c) => c.ineligibleReason === MEMORY_SHORTAGE))
           yield* Deferred.succeed(blocked, undefined);
         return snapshot;
       }),
-    dispatch: (machine, command) => {
+    dispatch: (machine, command, estimate) => {
       if (command.type === "thread.turn.start") {
+        started.push(estimate);
         attempts.push(command.commandId);
         if (input.firstShortage === "peer" && attempts.length === 1)
           return Deferred.succeed(blocked, undefined).pipe(
@@ -188,7 +193,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
   );
 
   const dependencies = Layer.mergeAll(
-    Layer.mock(AgentAdmission)({ refill }),
+    Layer.mock(AgentAdmission)({ refill, creationEstimate: () => Effect.succeed(undefined) }),
     Layer.mock(ProjectionSnapshotQuery)({
       getThreadShellById: (threadId) => Effect.succeed(Option.fromNullishOr(threads.get(threadId))),
       getProjectShellById: (projectId) =>
@@ -209,8 +214,9 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
     }),
     Layer.mock(OrchestrationEngineService)({
       readEvents: () => Stream.empty,
-      dispatch: (command) => {
+      dispatch: (command, options) => {
         if (command.type === "thread.turn.start") {
+          started.push(options?.agentEstimate);
           attempts.push(command.commandId);
           if (input.firstShortage === "local" && attempts.length === 1)
             return Deferred.succeed(blocked, undefined).pipe(
@@ -272,6 +278,8 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
   return {
     commands,
     attempts,
+    planned,
+    started,
     plans: () => plans,
     blocked: Deferred.await(blocked),
     notify: refill.notify,
@@ -319,6 +327,22 @@ const types = (commands: ReadonlyArray<{ readonly type: string }>) =>
   commands.map((command) => command.type);
 
 describe("cp_agent_create placement", () => {
+  it("accepts only complete positive integer forecasts with a workload", () => {
+    const valid = Schema.is(AgentCreateInput);
+    const request = { title: "Review", message: "go" };
+    const estimate = { workload: "review", bytes: 2048, millicores: 500 };
+    expect(valid(request)).toBe(true);
+    expect(valid({ ...request, estimate })).toBe(true);
+    for (const invalid of [
+      { workload: "" },
+      { bytes: 0 },
+      { millicores: -1 },
+      { bytes: 1.5 },
+      { millicores: undefined },
+    ])
+      expect(valid({ ...request, estimate: { ...estimate, ...invalid } })).toBe(false);
+  });
+
   it.effect(
     "replans a named shortfall on release without falling back or waiting for a timer",
     () =>
@@ -351,8 +375,14 @@ describe("cp_agent_create placement", () => {
             miniCandidate(),
           ]),
         });
+        const estimate = { workload: "review", bytes: 2048, millicores: 500 };
         const waiting = yield* h
-          .create({ title: "Pricing", message: "go", machine: where === "peer" ? "mini" : "local" })
+          .create({
+            title: "Pricing",
+            message: "go",
+            estimate,
+            machine: where === "peer" ? "mini" : "local",
+          })
           .pipe(Effect.forkChild);
         yield* h.blocked;
         yield* h.notify;
@@ -360,6 +390,8 @@ describe("cp_agent_create placement", () => {
         expect(result.machineLabel).toBe(where === "peer" ? "Mac Mini" : null);
         expect(result.created).toBe(true);
         expect(h.attempts).toHaveLength(2);
+        expect(h.planned).toEqual([estimate, estimate]);
+        expect(h.started).toEqual([estimate, estimate]);
         expect(new Set(h.attempts).size).toBe(1);
         expect(
           [...h.commands, ...h.peer.commands].filter((c) => c.type === "thread.turn.start"),

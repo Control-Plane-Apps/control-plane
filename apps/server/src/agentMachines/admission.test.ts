@@ -29,6 +29,21 @@ describe("host controller", () => {
       );
     }
   });
+  it("uses the higher demand on each axis without granting authority or capacity", () => {
+    const estimate = { workload: "review", bytes: 2048, millicores: 1 };
+    const inspect = (data: Parameters<typeof evaluateCapacity>[0], forecast = estimate) =>
+      evaluateCapacity(data, "host", "project", 150, [], forecast);
+    expect(inspect(sample)).toHaveProperty("reason");
+    expect(inspect(sample, { ...estimate, bytes: 1, millicores: 501 })).toHaveProperty("reason");
+    const ample = { ...sample, available: { bytes: 4096, millicores: 1500 } };
+    expect(inspect(ample)).toMatchObject({
+      peak: { bytes: 2048, millicores: 500 },
+      offer: { headroom: 2 },
+    });
+    expect(inspect({ ...ample, projects: {} })).toHaveProperty("reason");
+    expect(inspect({ ...ample, state: "hold" })).toHaveProperty("reason");
+  });
+
   it("charges only the outstanding increment of each claim and never credits surplus", () => {
     const partial = {
       ...sample,

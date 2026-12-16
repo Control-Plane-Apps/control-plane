@@ -1,6 +1,7 @@
 import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
 import { inspectAdmission } from "../agentMachines/admission.ts";
 import {
+  type AgentWorkloadEstimate,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
@@ -76,11 +77,12 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
     const dispatch = Effect.fn("environment.orchestration.dispatch")(function* (
       endpoint: string,
       payload: ClientOrchestrationCommand,
+      estimate?: AgentWorkloadEstimate,
     ) {
       yield* annotateEnvironmentRequest(endpoint);
       yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
       if (
-        endpoint === "agentStart" &&
+        (endpoint === "agentStart" || endpoint === "estimatedAgentStart") &&
         (payload.type !== "thread.turn.start" ||
           !payload.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX))
       )
@@ -95,7 +97,8 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           Effect.catch(() => failEnvironmentInvalidRequest("invalid_command")),
         ),
       );
-      const result = yield* orchestrationEngine.dispatch(normalizedCommand).pipe(
+      const options = estimate ? { agentEstimate: estimate } : undefined;
+      const result = yield* orchestrationEngine.dispatch(normalizedCommand, options).pipe(
         Effect.tapError(() => cleanupFailedUploadedAttachments(payload, normalizedCommand)),
         Effect.catch((cause) =>
           Effect.gen(function* () {
@@ -307,7 +310,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             );
           if (Option.isNone(project)) return yield* failEnvironmentNotFound("project_not_found");
           const instances = yield* providers.getProviders;
-          const { instanceId, model } = args.payload;
+          const { instanceId, model, estimate } = args.payload;
           const resolved =
             model &&
             resolveAgentModel({
@@ -321,9 +324,10 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             (entry) => entry.instanceId === (model ? selection?.instanceId : instanceId),
           );
           const readiness = yield* projectReadiness(project.value, provider);
-          const capacity = yield* inspect(project.value.id);
+          const capacity = yield* inspect(project.value.id, estimate);
           return {
             ...readiness,
+            ...(estimate ? { estimate } : {}),
             ...("offer" in capacity
               ? { capacity: capacity.offer }
               : { capacityReason: capacity.reason }),
@@ -394,6 +398,9 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             args.payload.reasoningMessages === "true",
           );
         }),
+      )
+      .handle("estimatedAgentStart", (args) =>
+        dispatch(args.endpoint.name, args.payload.command, args.payload.estimate),
       )
       .handle("agentStart", (args) => dispatch(args.endpoint.name, args.payload))
       .handle("dispatch", (args) => dispatch(args.endpoint.name, args.payload))

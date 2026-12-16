@@ -32,10 +32,15 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { AgentWorkspaceProbe, HandoffFingerprint } from "./agentPlacement.ts";
+import {
+  AgentWorkloadEstimate,
+  AgentWorkspaceProbe,
+  HandoffFingerprint,
+} from "./agentPlacement.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
 import {
   ClientOrchestrationCommand,
+  ClientThreadTurnStartCommand,
   DispatchResult,
   ModelSelection,
   OrchestrationReadModel,
@@ -595,9 +600,14 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
     HttpApiEndpoint.get("projectReadiness", "/api/orchestration/projects/:projectId/readiness", {
       headers: OptionalBearerHeaders,
       params: { projectId: ProjectId },
-      payload: { instanceId: TrimmedNonEmptyString, model: Schema.optional(TrimmedNonEmptyString) },
+      payload: {
+        instanceId: TrimmedNonEmptyString,
+        model: Schema.optional(TrimmedNonEmptyString),
+        estimate: Schema.optional(Schema.fromJsonString(AgentWorkloadEstimate)),
+      },
       success: Schema.Struct({
         ...AgentProjectReadiness.fields,
+        estimate: Schema.optionalKey(AgentWorkloadEstimate),
         capacity: Schema.optionalKey(
           Schema.Struct({
             environmentId: Schema.String,
@@ -632,6 +642,17 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
       payload: EnvironmentOrchestrationThreadSnapshotQuery,
       success: OrchestrationThreadDetailSnapshot,
       error: EnvironmentOrchestrationThreadSnapshotErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("estimatedAgentStart", "/api/orchestration/estimated-agent-start", {
+      headers: OptionalBearerHeaders,
+      payload: Schema.Struct({
+        command: ClientThreadTurnStartCommand,
+        estimate: AgentWorkloadEstimate,
+      }),
+      success: DispatchResult,
+      error: EnvironmentOrchestrationDispatchErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(

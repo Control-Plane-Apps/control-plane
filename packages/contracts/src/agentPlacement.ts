@@ -3,6 +3,25 @@ import * as Schema from "effect/Schema";
 
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 
+const positiveDemand = Schema.Int.check(Schema.isGreaterThan(0));
+export const AgentWorkloadEstimate = Schema.Struct({
+  workload: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+  bytes: positiveDemand,
+  millicores: positiveDemand,
+});
+export type AgentWorkloadEstimate = typeof AgentWorkloadEstimate.Type;
+
+export function matchesAgentEstimate(
+  stored: AgentWorkloadEstimate | undefined,
+  supplied: AgentWorkloadEstimate,
+): boolean {
+  return (
+    stored?.workload === supplied.workload &&
+    stored.bytes === supplied.bytes &&
+    stored.millicores === supplied.millicores
+  );
+}
+
 // Fork-owned. Where a coordinator's new agents run. See
 // docs/internals/multi-machine-agents.md. Imports only baseSchemas so
 // settings.ts and rpc.ts can import this module without a cycle.
