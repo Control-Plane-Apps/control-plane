@@ -115,7 +115,10 @@ export const verifyMoveWaits = (
 
 export const checkWorkerRoute = (
   reach: ReachShape,
-  snapshots: ProjectionSnapshotQuery["Service"],
+  snapshots: Pick<
+    ProjectionSnapshotQuery["Service"],
+    "getThreadShellById" | "getHandoffActivities"
+  >,
   request: Request,
   sql: SqlClient.SqlClient,
 ) =>
@@ -126,51 +129,65 @@ export const checkWorkerRoute = (
       !(yield* reach.machines).some((machine) => machine.id === input.origin.machineId)
     )
       return yield* opFailed("The worker's return link cannot be verified.");
-    const wait = input.wait;
-    if (wait) {
-      // Read a consistent worker snapshot without loading the conversation.
-      return yield* sql.withTransaction(
-        Effect.gen(function* () {
-          const id = ThreadId.make(input.threadId);
-          const shell = Option.getOrNull(yield* snapshots.getThreadShellById(id));
-          const turn = shell?.latestTurn;
-          const refused = () => opFailed("The linked worker has no verified completed outcome.");
-          if (
-            !wait.id.startsWith(id + ":") ||
-            !/^\d+$/.test(wait.id.slice(id.length + 1)) ||
-            !shell ||
-            shell.id !== id ||
-            shell.projectId !== input.projectId ||
-            shell.archivedAt ||
-            (shell.settledAt !== null) !== wait.settled ||
-            shell.hasPendingApprovals ||
-            shell.hasPendingUserInput ||
-            shell.hasActionableProposedPlan ||
-            shell.backgroundLiveness ||
-            shell.session?.activeTurnId ||
-            shell.session?.lastError ||
-            (shell.session && !["idle", "ready", "stopped"].includes(shell.session.status)) ||
-            turn?.state !== "completed" ||
-            !turn.completedAt ||
-            !turn.assistantMessageId ||
-            !shell.latestUserMessageAt ||
-            shell.latestUserMessageAt > turn.completedAt ||
-            (yield* snapshots.getHandoffActivities(id)).some(
-              (a) => a.kind === "agent.handoff.held",
-            ) ||
-            (yield* hasUnresolvedWorkerWrites(sql, input.projectId, id))
-          )
-            return yield* refused();
-          const rows = yield* sql`
-          WITH first_prompt AS (
-            SELECT source_json FROM projection_thread_messages
+    // Read the shell and the first user prompt in one snapshot. Select the
+    // prompt before checking its provenance so a later agent cannot qualify it.
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const id = ThreadId.make(input.threadId);
+        const shell = Option.getOrNull(yield* snapshots.getThreadShellById(id));
+        const wait = input.wait;
+        const unverified = () =>
+          opFailed(
+            "The linked agent's original Project, return route or idle state could not be verified.",
+          );
+        if (
+          !shell ||
+          shell.id !== id ||
+          shell.projectId !== input.projectId ||
+          shell.archivedAt ||
+          (shell.settledAt !== null) !== (wait?.settled ?? false) ||
+          shell.hasPendingApprovals ||
+          shell.hasPendingUserInput ||
+          shell.latestTurn?.state === "running" ||
+          shell.session?.activeTurnId ||
+          shell.session?.status === "starting" ||
+          shell.session?.status === "running" ||
+          (yield* snapshots.getHandoffActivities(id)).some((a) => a.kind === "agent.handoff.held")
+        )
+          return yield* unverified();
+
+        const first = yield* sql`
+          SELECT 1 FROM projection_thread_messages
+          WHERE message_id = (
+            SELECT message_id FROM projection_thread_messages
             WHERE thread_id = ${id} AND role = 'user' ORDER BY created_at, message_id LIMIT 1
           )
-          SELECT 1 FROM first_prompt
-          WHERE json_extract(source_json, '$.kind') = 'agent'
-            AND json_extract(source_json, '$.placementHome.machineId') = ${input.origin.machineId}
-            AND json_extract(source_json, '$.placementHome.projectId') = ${input.origin.projectId}
-            AND EXISTS (
+          AND thread_id = ${id}
+          AND json_extract(source_json, '$.kind') = 'agent'
+          AND json_extract(source_json, '$.placementHome.machineId') = ${input.origin.machineId}
+          AND json_extract(source_json, '$.placementHome.projectId') = ${input.origin.projectId}`;
+        if (!first.length) return yield* unverified();
+        if (!wait) return { verified: true };
+
+        const turn = shell.latestTurn;
+        const refused = () => opFailed("The linked worker has no verified completed outcome.");
+        if (
+          !wait.id.startsWith(id + ":") ||
+          !/^\d+$/.test(wait.id.slice(id.length + 1)) ||
+          shell.hasActionableProposedPlan ||
+          shell.backgroundLiveness ||
+          shell.session?.lastError ||
+          (shell.session && !["idle", "ready", "stopped"].includes(shell.session.status)) ||
+          turn?.state !== "completed" ||
+          !turn.completedAt ||
+          !turn.assistantMessageId ||
+          !shell.latestUserMessageAt ||
+          shell.latestUserMessageAt > turn.completedAt ||
+          (yield* hasUnresolvedWorkerWrites(sql, input.projectId, id))
+        )
+          return yield* refused();
+        const rows = yield* sql`
+          SELECT 1 WHERE EXISTS (
               SELECT 1 FROM projection_turns t
               WHERE t.thread_id = ${id} AND t.turn_id = ${turn.turnId}
                 AND t.pending_message_id = (
@@ -190,41 +207,10 @@ export const checkWorkerRoute = (
             AND NOT EXISTS (
               SELECT 1 FROM projection_thread_messages WHERE thread_id = ${id} AND is_streaming = 1
             )`;
-          if (!rows.length) return yield* refused();
-          return { verified: true, completedWaitId: wait.id };
-        }),
-      );
-    }
-    const thread = Option.getOrNull(
-      yield* snapshots.getThreadDetailById(ThreadId.make(input.threadId)),
+        if (!rows.length) return yield* refused();
+        return { verified: true, completedWaitId: wait.id };
+      }),
     );
-    const shell = Option.getOrNull(
-      yield* snapshots.getThreadShellById(ThreadId.make(input.threadId)),
-    );
-    const first = thread?.messages.find((message) => message.role === "user")?.source;
-    if (
-      !thread ||
-      thread.projectId !== input.projectId ||
-      thread.archivedAt ||
-      thread.settledAt ||
-      !shell ||
-      shell.hasPendingApprovals ||
-      shell.hasPendingUserInput ||
-      thread.latestTurn?.state === "running" ||
-      thread.session?.activeTurnId ||
-      thread.session?.status === "starting" ||
-      thread.session?.status === "running" ||
-      first?.kind !== "agent" ||
-      first.placementHome?.machineId !== input.origin.machineId ||
-      first.placementHome.projectId !== input.origin.projectId ||
-      (yield* snapshots.getHandoffActivities(thread.id)).some(
-        (activity) => activity.kind === "agent.handoff.held",
-      )
-    )
-      return yield* opFailed(
-        "The linked agent's original Project, return route or idle state could not be verified.",
-      );
-    return { verified: true };
   });
 
 /** Save only the identity needed to authenticate a callback that still arrives at a former home.
