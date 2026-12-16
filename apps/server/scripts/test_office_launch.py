@@ -131,3 +131,55 @@ class Boundary(unittest.TestCase):
             with patch.object(d, "decide", return_value=("unsafe", 0)), self.assertRaises(ValueError):
                 check()
             self.assertEqual(check()["generation"], GEN)
+
+    def test_process_exec_requires_a_live_broker(self):
+        import socket
+        import sys
+        import threading
+        import time
+
+        # Use the real socket client and exec. Only host readings, helper and
+        # parent identity are fixtures. No access to Office state or commands.
+        program = """
+import sys, office_launch as client
+from test_office_launch import SAMPLE, GEN
+client.socket.gethostname = lambda: 'office-1'
+client.observe = lambda: SAMPLE
+client.helper = lambda: None
+client.verify_parent = lambda args: None
+client.BROKER = sys.argv[1]
+sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
+    sys.executable, '-B', '-c', 'import sys; open(sys.argv[1], "a").write("x")', sys.argv[3]]))
+"""
+        with tempfile.TemporaryDirectory() as temp, socket.socket(socket.AF_UNIX) as listener:
+            root = Path(temp)
+            address = str(root / "broker")
+            listener.bind(address)
+            listener.listen()
+            listener.settimeout(3)
+            (root / "admit.lock").touch()
+            for phase in ("checkout", "test"):
+                marker = root / phase
+                for allowed in (False, True):
+                    errors = []
+
+                    def serve():
+                        try:
+                            with listener.accept()[0] as peer:
+                                request = json.loads(peer.recv(256))
+                                self.assertEqual(request, {"launchGeneration": GEN})
+                                proof = dict(generation=GEN, deadline=time.monotonic() + (.5 if allowed else -1))
+                                with patch.object(broker, "authorize", return_value=proof):
+                                    broker.guard(peer, 10, 1, request, Mock(STATE=root), Mock())
+                        except Exception as error:
+                            errors.append(error)
+
+                    thread = threading.Thread(target=serve)
+                    thread.start()
+                    result = subprocess.run([sys.executable, "-B", "-c", program, address, phase,
+                                             str(marker)], cwd=Path(__file__).parent,
+                                            capture_output=True, timeout=5)
+                    thread.join()
+                    self.assertFalse(errors, errors)
+                    self.assertEqual(result.returncode, 0 if allowed else 75, result.stderr)
+                    self.assertEqual(marker.read_text() if marker.exists() else "", "x" if allowed else "")
