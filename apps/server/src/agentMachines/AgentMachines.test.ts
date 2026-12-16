@@ -80,7 +80,8 @@ interface PeerState {
   reachable: boolean;
   workspace: { root: string; branch: string; commit: string };
   idle: boolean;
-  planStatus: 401 | 403;
+  planStatus: 200 | 401 | 403;
+  codexReady: boolean;
   scopeDenied: boolean;
   shellDenied: boolean;
   tokenStatus: number;
@@ -104,6 +105,7 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
     workspace: { root: "/original", branch: "feature", commit: "a".repeat(40) },
     idle: true,
     planStatus: 403,
+    codexReady: false,
     scopeDenied: false,
     shellDenied: false,
     tokenStatus: 200,
@@ -160,6 +162,9 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
             });
       }
       if (url.pathname === CLAUDE_PLAN_PEER_PATH) {
+        if (state.planStatus === 200) {
+          return answer(200, { status: "needsSignIn", revision: 1, running: null });
+        }
         return Effect.succeed(
           HttpClientResponse.fromWeb(
             request,
@@ -205,6 +210,26 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
       if (url.pathname === "/api/agent-machine/retire") return answer(200, { revoked: true });
       if (url.pathname === "/api/orchestration/projects/peer-project/agents/remote-1/workspace") {
         return answer(200, { workspace: state.workspace, idle: state.idle });
+      }
+      if (
+        state.codexReady &&
+        url.pathname === "/api/orchestration/projects/peer-project/readiness"
+      ) {
+        const ready =
+          url.searchParams.get("instanceId") === "codex" &&
+          url.searchParams.get("model") === "gpt-6.3-astra";
+        return answer(200, {
+          checkout: true,
+          provider: ready,
+          gh: false,
+          sentry: false,
+          readReplica: false,
+          eas: false,
+          vercel: false,
+          posthog: false,
+          mcp: false,
+          ...(ready ? { modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" } } : {}),
+        });
       }
       if (url.pathname === "/api/orchestration/shell") {
         if (state.shellDenied) {
@@ -936,7 +961,7 @@ describe("AgentMachines.placementInputs", () => {
         claudePlanOwnerEnvironmentId: EnvironmentId.make("env-home"),
         agentPlacement: { mode: "balanced", machines: linkedMini.agentPlacement.machines },
       },
-      peer: makePeer(overrides),
+      peer: makePeer({ codexReady: true, ...overrides }),
     });
 
   const syncPlan = Effect.gen(function* () {
@@ -951,43 +976,51 @@ describe("AgentMachines.placementInputs", () => {
     try {
       db.set("env-home", "claudeAgent", "projects", 0, "work", "1".repeat(64));
       yield* syncPlan;
-      expect(db.receipt("env-home", "env-mini", "claudeAgent", "projects", 1)).toBe("waiting");
+      return db.receipt("env-home", "env-mini", "claudeAgent", "projects", 1);
     } finally {
       db.close();
     }
   });
 
+  const codex = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" };
   const placeCodex = Effect.gen(function* () {
     const machines = yield* AgentMachines;
     const requested = "Mac Mini";
-    const inputs = yield* machines.placementInputs(
-      {
-        ...project,
-        baseModel: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
-      },
-      { requested },
-    );
-    return placeAgent({ ...inputs, requested });
+    const inputs = yield* machines.placementInputs({ ...project, baseModel: codex }, { requested });
+    const decision = placeAgent({ ...inputs, requested });
+    if (decision.kind === "placed") {
+      const id = inputs.peerProjectIds.get(decision.machineId);
+      if (!id) throw new Error("Expected a matched remote Project");
+      expect(yield* machines.resolveModel(decision.machineId, id, codex, undefined)).toEqual(codex);
+    }
+    return decision;
   });
 
-  it.effect("places Codex after a refused background plan sync with a cold cache", () => {
-    const h = planHarness({});
-    return h.run(
-      Effect.gen(function* () {
-        const machines = yield* AgentMachines;
-        yield* storeToken();
-        yield* seedAndSyncPlan;
-        expect((yield* machines.healthOf("env-mini")).status).toBe("unknown");
-        expect(yield* placeCodex).toMatchObject({ kind: "placed", machineId: "env-mini" });
-        expect(h.peer.requests.map((r) => r.path)).toEqual([
-          "/.well-known/t3/environment",
-          CLAUDE_PLAN_PEER_PATH,
-          "/api/orchestration/shell",
-        ]);
-        expect((yield* machines.healthOf("env-mini")).status).toBe("connected");
-      }),
-    );
-  });
+  for (const [scenario, planStatus, receipt, health] of [
+    ["a plan-only refusal", 403, "waiting", "unknown"],
+    ["Claude needs sign-in", 200, "needsSignIn", "connected"],
+  ] as const) {
+    it.effect("places and resolves Codex from a cold cache after " + scenario, () => {
+      const h = planHarness({ planStatus });
+      return h.run(
+        Effect.gen(function* () {
+          const machines = yield* AgentMachines;
+          yield* storeToken();
+          expect((yield* machines.healthOf("env-mini")).status).toBe("unknown");
+          expect(yield* seedAndSyncPlan).toBe(receipt);
+          expect((yield* machines.healthOf("env-mini")).status).toBe(health);
+          expect(yield* placeCodex).toMatchObject({ kind: "placed", machineId: "env-mini" });
+          expect(h.peer.requests.map((r) => r.path)).toEqual([
+            "/.well-known/t3/environment",
+            CLAUDE_PLAN_PEER_PATH,
+            "/api/orchestration/shell",
+            "/api/orchestration/projects/peer-project/readiness",
+          ]);
+          expect((yield* machines.healthOf("env-mini")).status).toBe("connected");
+        }),
+      );
+    });
+  }
 
   for (const [reason, overrides, status] of [
     ["wrong identity", { descriptor: descriptorBody("other") }, "wrong-environment"],
@@ -1003,7 +1036,7 @@ describe("AgentMachines.placementInputs", () => {
         Effect.gen(function* () {
           const machines = yield* AgentMachines;
           if (reason !== "missing link") yield* storeToken();
-          yield* seedAndSyncPlan;
+          expect(yield* seedAndSyncPlan).toBe("waiting");
           expect((yield* placeCodex).kind).toBe("rejected");
           expect((yield* machines.healthOf("env-mini")).status).toBe(status);
           const shells = () => h.peer.requests.filter((r) => r.path === "/api/orchestration/shell");
