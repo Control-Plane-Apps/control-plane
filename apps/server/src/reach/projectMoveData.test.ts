@@ -64,6 +64,85 @@ const create = (id: ProjectId) =>
   });
 
 it.effect(
+  "fences edits before staging, during a partial move and across interrupted file cleanup",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const source = yield* setup("file-source");
+        const target = yield* setup("file-target");
+        const original = ProjectId.make("file-source");
+        const destination = ProjectId.make("file-target");
+        const moveId = "file-move";
+        const src = yield* Effect.provide(create(original), source);
+        const dst = yield* Effect.provide(create(destination), target);
+        const memory = dst.root + "/MEMORY.md";
+        const role = dst.root + "/AGENTS.md";
+        const worker = dst.root + "/worker";
+        yield* dst.fs.makeDirectory(worker);
+        yield* dst.fs.writeFileString(worker + "/AGENTS.md", "original worker");
+        yield* dst.fs.writeFileString(role, "original role");
+        yield* dst.fs.writeFileString(memory, "original memory");
+        yield* src.fs.writeFileString(src.root + "/AGENTS.md", "incoming role");
+        yield* src.fs.writeFileString(src.root + "/MEMORY.md", "incoming memory");
+        const backup = yield* dst.data.capture(destination);
+        const incoming = yield* src.data.capture(original);
+        const sql = yield* Effect.provide(SqlClient.SqlClient, target);
+        yield* Effect.provide(acquireProjectMoveFence(destination, moveId), target);
+        yield* sql`INSERT INTO project_move_receipts
+      (project_id,move_id,peer_id,peer_project_id,role,phase,backup)
+      VALUES(${destination},${moveId},'peer',${original},'target','staging',${JSON.stringify(backup)})`;
+        const stage = () => dst.data.install(destination, moveId, incoming, undefined, true);
+        // The first install must compare against the receipt, not adopt an edit
+        // made while the archive was arriving as the original state.
+        yield* dst.fs.writeFileString(memory, "independent");
+        expect((yield* Effect.result(stage()))._tag).toBe("Failure");
+        expect(yield* dst.fs.readFileString(memory)).toBe("independent");
+        yield* dst.fs.writeFileString(memory, "original memory");
+        yield* stage();
+        const partial = () => dst.data.partialDigest(destination, moveId);
+        const authorized = yield* partial();
+        yield* dst.fs.makeDirectory(dst.root + "/new-role");
+        const undo = () => dst.data.install(destination, moveId, backup, authorized);
+        for (const [path, restore] of [
+          [memory, "incoming memory"],
+          [role, "incoming role"],
+          [worker + "/AGENTS.md", null],
+          [dst.root + "/new-role/AGENTS.md", null],
+        ] as const) {
+          yield* dst.fs.writeFileString(path, "independent");
+          expect((yield* Effect.result(partial()))._tag).toBe("Failure");
+          expect((yield* Effect.result(stage()))._tag).toBe("Failure");
+          expect((yield* Effect.result(undo()))._tag).toBe("Failure");
+          expect(yield* dst.fs.readFileString(path)).toBe("independent");
+          if (restore === null) yield* dst.fs.remove(path);
+          else yield* dst.fs.writeFileString(path, restore);
+        }
+        yield* dst.fs.remove(memory);
+        expect((yield* Effect.result(partial()))._tag).toBe("Failure");
+        expect(yield* dst.fs.exists(memory)).toBe(false);
+        yield* dst.fs.writeFileString(memory, "incoming memory");
+        // Block the second role after the first one is restored. The cleanup
+        // authorization must survive a restart without approving further edits.
+        yield* dst.fs.remove(worker, { recursive: true });
+        yield* dst.fs.writeFileString(worker, "blocked");
+        expect((yield* Effect.result(undo()))._tag).toBe("Failure");
+        expect(yield* dst.fs.readFileString(role)).toBe("original role");
+        yield* dst.fs.remove(worker);
+        yield* dst.fs.writeFileString(memory, "post-crash edit");
+        const restarted = yield* Effect.provide(makeProjectMoveData, target);
+        const resume = () => restarted.install(destination, moveId, backup, authorized);
+        expect((yield* Effect.result(resume()))._tag).toBe("Failure");
+        expect(yield* dst.fs.readFileString(memory)).toBe("post-crash edit");
+        expect(yield* dst.fs.exists(worker)).toBe(false);
+        yield* dst.fs.writeFileString(memory, "incoming memory");
+        yield* resume();
+        expect(yield* dst.fs.readFileString(memory)).toBe("original memory");
+        expect(yield* dst.fs.readFileString(worker + "/AGENTS.md")).toBe("original worker");
+      }),
+    ),
+);
+
+it.effect(
   "round trips a fenced Project through separate SQLite environments and verifies destination writes before cleanup",
   () =>
     Effect.scoped(

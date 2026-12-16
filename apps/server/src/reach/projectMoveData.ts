@@ -92,8 +92,14 @@ async function readFile(file: string): Promise<Buffer | null> {
   return (await readFileRecord(file))?.bytes ?? null;
 }
 
-async function replaceFile(file: string, bytes: Buffer | null, restoreMode?: number) {
+async function replaceFile(
+  file: string,
+  bytes: Buffer | null,
+  expected: string | undefined,
+  restoreMode?: number,
+) {
   const before = await readFileRecord(file);
+  if ((before ? sha256Hex(before.bytes) : undefined) !== expected) throw changedFiles();
   if (
     before === null
       ? bytes === null
@@ -115,7 +121,10 @@ async function replaceFile(file: string, bytes: Buffer | null, restoreMode?: num
     } finally {
       await handle.close();
     }
-    await NodeFSP.rename(temp, file);
+    const latest = await readFile(file);
+    if ((latest ? sha256Hex(latest) : undefined) !== expected) throw changedFiles();
+    if (!latest) await NodeFSP.link(temp, file);
+    else await NodeFSP.rename(temp, file);
   } finally {
     await NodeFSP.rm(temp, { force: true });
   }
@@ -202,6 +211,55 @@ async function readRoles(root: string) {
     if (content) roles[key] = content.toString("base64");
   }
   return roles;
+}
+
+const fileHashes = Schema.Record(Schema.String, Schema.String);
+const filePlan = Schema.Struct({
+  before: fileHashes,
+  after: fileHashes,
+  authorization: Schema.String,
+});
+type FilePlan = typeof filePlan.Type;
+type FileHashes = typeof fileHashes.Type;
+const decodePlan = Schema.decodeUnknownEffect(Schema.fromJsonString(filePlan));
+const decodeOriginal = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      roles: ProjectMoveBundle.fields.roles,
+      memory: ProjectMoveBundle.fields.memory,
+    }),
+  ),
+);
+const fingerprints = (files: Pick<ProjectMoveBundle, "roles" | "memory">): FileHashes => {
+  const result: Record<string, string> = {};
+  for (const [name, text] of Object.entries(files.roles))
+    result[name] = sha256Hex(Buffer.from(text, "base64"));
+  if (files.memory !== null) result["MEMORY.md"] = sha256Hex(Buffer.from(files.memory, "base64"));
+  return result;
+};
+const currentFiles = (root: string) =>
+  io(async () => {
+    const memory = await readFile(NodePath.join(root, "MEMORY.md"));
+    return fingerprints({
+      roles: await readRoles(root),
+      memory: memory?.toString("base64") ?? null,
+    });
+  });
+const changedFiles = () =>
+  fail(
+    "The Project role or memory files changed outside the move. Reconcile them before retrying.",
+  );
+// Absence is also evidence. This covers new roles, deleted files and crashes
+// partway through a series of atomic file replacements.
+function matchesPlan(current: FileHashes, plan: FilePlan) {
+  const keys = new Set([
+    ...Object.keys(current),
+    ...Object.keys(plan.before),
+    ...Object.keys(plan.after),
+  ]);
+  for (const key of keys)
+    if (current[key] !== plan.before[key] && current[key] !== plan.after[key]) return false;
+  return true;
 }
 
 export const makeProjectMoveData = Effect.gen(function* () {
@@ -444,6 +502,42 @@ export const makeProjectMoveData = Effect.gen(function* () {
     WHERE t.project_id=${id} AND (e.sequence IS NULL OR NOT (e.event_type='thread.deleted'
       AND coalesce(substr(e.command_id,1,19),'')='cp-project-cleanup:')) ORDER BY t.thread_id`;
 
+  const savedPlan = Effect.fnUntraced(function* (
+    id: string,
+    moveId: string,
+    root: string,
+    cleanup: boolean,
+  ) {
+    const [row] = yield* sql<{
+      owner: string;
+      proof: string;
+    }>`SELECT owner,proof FROM project_move_history_claims
+      WHERE kind='move-files' AND identity=${hash([id, moveId, cleanup])} AND project_id=${id} AND move_id=${moveId}`;
+    if (!row) return undefined;
+    if (row.owner !== root) return yield* changedFiles();
+    return yield* decodePlan(row.proof);
+  });
+  const originalFiles = Effect.fnUntraced(function* (id: string, moveId: string) {
+    const [receipt] = yield* sql<{ backup: string | null }>`SELECT backup FROM project_move_receipts
+      WHERE project_id=${id} AND move_id=${moveId}`;
+    if (!receipt) return undefined;
+    if (!receipt.backup) return yield* fail("The original Project file evidence is missing.");
+    return fingerprints(yield* decodeOriginal(receipt.backup));
+  });
+  const checkPartialFiles = Effect.fnUntraced(function* (
+    id: string,
+    moveId: string,
+    root: string,
+    current: FileHashes,
+    backup?: FileHashes,
+  ) {
+    const staged = yield* savedPlan(id, moveId, root, false);
+    const original = (yield* originalFiles(id, moveId)) ?? backup;
+    if (staged) {
+      if ((original && hash(original) !== hash(staged.before)) || !matchesPlan(current, staged))
+        return yield* changedFiles();
+    } else if (!original || hash(current) !== hash(original)) return yield* changedFiles();
+  });
   // Interrupted imports can end on an active session or a worktree change. They
   // must never pass ordinary capture. Bind abort only to this fenced prefix.
   const partialDigest = Effect.fn("projectMove.partialDigest")(function* (
@@ -452,7 +546,10 @@ export const makeProjectMoveData = Effect.gen(function* () {
   ) {
     if ((yield* projectMoveFenceOwner(sql, id)) !== moveId)
       return yield* fail("The Project move fence is missing.");
-    return hash([id, moveId, yield* inventory(id), yield* projectOf(id)]);
+    const project = yield* projectOf(id);
+    const current = yield* currentFiles(project.workspaceRoot);
+    yield* checkPartialFiles(id, moveId, project.workspaceRoot, current);
+    return hash([id, moveId, yield* inventory(id), project, current]);
   });
 
   const install = Effect.fn("projectMove.install")(function* (
@@ -490,7 +587,6 @@ export const makeProjectMoveData = Effect.gen(function* () {
       ".cp-project-move-" + hash([id, moveId]),
     );
     const project = yield* projectOf(id);
-    const beforeRoles = yield* io(() => readRoles(project.workspaceRoot));
     const projectId = project.projectId;
     if (
       bundle.project.assistant?.scope === "global" ||
@@ -528,25 +624,43 @@ export const makeProjectMoveData = Effect.gen(function* () {
       return yield* fail("The two thread histories diverged.");
     const digest = projectMoveDigest(bundle);
     const key = `${cleanupDigest ? "cp-project-cleanup" : "cp-project-restore"}:${moveId}:${digest}`;
-    if (cleanupDigest) {
-      if (bundle.coordinator || targetIds.size || bundle.agents.length)
-        return yield* fail("Cleanup requires the original empty destination.");
-      // Record the authorized cleanup before retiring its first page. A retry
-      // after a crash can then continue without re-authorizing a changed prefix.
-      const [started] = yield* sql`SELECT 1 FROM project_move_history_claims WHERE kind='cleanup'
-        AND identity=${key} AND project_id=${id} AND move_id=${moveId} AND proof=${cleanupDigest}`;
-      if (!started) {
+    if (cleanupDigest && (bundle.coordinator || targetIds.size || bundle.agents.length))
+      return yield* fail("Cleanup requires the original empty destination.");
+    const root = project.workspaceRoot;
+    const current = yield* currentFiles(root);
+    const intended = fingerprints(bundle);
+    const prior = yield* savedPlan(id, moveId, root, !!cleanupDigest);
+    const authorization = hash([digest, cleanupDigest ?? null]);
+    if (prior) {
+      if (
+        prior.authorization !== authorization ||
+        hash(prior.after) !== hash(intended) ||
+        !matchesPlan(current, prior)
+      )
+        return yield* changedFiles();
+    } else if (cleanupDigest) {
+      // A partial stage may contain only the original or intended bytes. A
+      // return after activation may include new work, verified by the source.
+      const original = yield* originalFiles(id, moveId);
+      if (original && hash(original) !== hash(intended)) return yield* changedFiles();
+      const partial = hash([id, moveId, existing, project, current]);
+      if (cleanupDigest === partial) {
+        yield* checkPartialFiles(id, moveId, root, current, intended);
+      } else {
+        const returned = yield* capture(id);
         if (
-          cleanupDigest !== (yield* partialDigest(id, moveId)) &&
-          cleanupDigest !== projectMoveDigest(yield* capture(id))
+          cleanupDigest !== projectMoveDigest(returned) ||
+          hash(current) !== hash(fingerprints(returned))
         )
           return yield* fail(
             "The destination cleanup manifest differs from the reconciled snapshot.",
           );
-        yield* sql`INSERT INTO project_move_history_claims(kind,identity,owner,proof,project_id,move_id)
-          VALUES('cleanup',${key},${id},${cleanupDigest},${id},${moveId})`;
       }
+    } else {
+      const original = yield* originalFiles(id, moveId);
+      if (original && hash(current) !== hash(original)) return yield* changedFiles();
     }
+    const plan = prior ?? { before: current, after: intended, authorization };
     const dispatch = (
       suffix: string,
       events: readonly HistoricalOrchestrationEvent[],
@@ -753,6 +867,11 @@ export const makeProjectMoveData = Effect.gen(function* () {
     if (verifyOnly)
       return yield* validate.pipe(Effect.tapError(() => releaseReturnIdentities(sql, id, moveId)));
     yield* validate;
+    // The fence owns this evidence through retries and drops it on release.
+    if (!prior)
+      yield* sql`INSERT INTO project_move_history_claims(kind,identity,owner,proof,project_id,move_id)
+      VALUES('move-files',${hash([id, moveId, !!cleanupDigest])},${root},${canonicalJson(plan)},${id},${moveId})`;
+    if (!matchesPlan(yield* currentFiles(root), plan)) return yield* changedFiles();
     yield* replay(true);
     for (let i = 0; i < removeThreads.length; i += 128) {
       const group = removeThreads.slice(i, i + 128);
@@ -788,8 +907,11 @@ export const makeProjectMoveData = Effect.gen(function* () {
         yield* sql`INSERT INTO project_move_provider_restarts(thread_id,move_id)
           VALUES (${thread.id},${moveId}) ON CONFLICT(thread_id) DO UPDATE SET move_id=excluded.move_id`;
     }
+    const expected = yield* currentFiles(root);
+    if (!matchesPlan(expected, plan)) return yield* changedFiles();
     yield* io(async () => {
-      for (const key of new Set([...Object.keys(beforeRoles), ...Object.keys(bundle.roles)])) {
+      for (const key of new Set([...Object.keys(expected), ...Object.keys(bundle.roles)])) {
+        if (key === "MEMORY.md") continue;
         const target = rolePath(project.workspaceRoot, key);
         if (key.includes("/")) {
           const dir = NodePath.dirname(target);
@@ -800,12 +922,14 @@ export const makeProjectMoveData = Effect.gen(function* () {
         await replaceFile(
           target,
           bundle.roles[key] === undefined ? null : Buffer.from(bundle.roles[key], "base64"),
+          expected[key],
           restoreModes?.[key],
         );
       }
       await replaceFile(
         NodePath.join(project.workspaceRoot, "MEMORY.md"),
         bundle.memory === null ? null : Buffer.from(bundle.memory, "base64"),
+        expected["MEMORY.md"],
         restoreModes?.["MEMORY.md"],
       );
     });
