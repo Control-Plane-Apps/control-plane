@@ -1,3 +1,4 @@
+import { AGENT_FIRST_MESSAGE_PREFIX } from "../orchestration/agentProtocol.ts";
 import { CLAUDE_PLAN_PEER_PATH, type ClaudePlanAssignment } from "../claudePlans/peer.ts";
 /**
  * The home server's HTTP client for a linked machine. It uses only the
@@ -50,6 +51,7 @@ export class PeerError extends Schema.TaggedError<PeerError>()("PeerError", {
     "wrong-environment",
     "rejected",
     "turn-refused",
+    "deferred",
   ]),
   detail: Schema.String,
   /** A machine-readable reason the peer gave, such as a link renewal refusal. */
@@ -348,9 +350,8 @@ export const fetchPeerThread = (
   >;
 
 /**
- * Sends one allowlisted command. The peer answers every failure with an opaque
- * 500, so a failure here means "unknown": read the thread to learn what
- * happened, and retry with the same command id.
+ * A matched capacity deferral can retry the same command. A matched durable
+ * refusal is terminal. Opaque delivery failures retain the original command ID.
  */
 export const dispatchPeerCommand = (baseUrl: string, token: string, command: PeerCommand) =>
   isPeerCommand(command)
@@ -359,13 +360,26 @@ export const dispatchPeerCommand = (baseUrl: string, token: string, command: Pee
           const client = yield* makeClient(baseUrl);
           // Older servers strip unknown optional fields. A distinct route makes a
           // downgrade fail closed instead of creating a runnable destination.
-          const dispatch = isGuardedHandoffCommand(command)
-            ? client.orchestration.handoffDispatch
-            : client.orchestration.dispatch;
+          const dispatch =
+            command.type === "thread.turn.start" &&
+            command.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX)
+              ? client.orchestration.agentStart
+              : isGuardedHandoffCommand(command)
+                ? client.orchestration.handoffDispatch
+                : client.orchestration.dispatch;
           yield* dispatch({
             headers: bearer(token),
             payload: command,
           } as Parameters<typeof client.orchestration.dispatch>[0]).pipe(
+            Effect.catchTag("EnvironmentCapacityDeferredError", (error) =>
+              Effect.fail(
+                command.type === "thread.turn.start" &&
+                  error.commandId === command.commandId &&
+                  error.threadId === command.threadId
+                  ? new PeerError({ kind: "deferred", detail: error.detail })
+                  : new PeerError({ kind: "unreachable", detail: "Mismatched capacity response." }),
+              ),
+            ),
             Effect.catchTag("EnvironmentTurnRefusedError", (refusal) =>
               Effect.fail(
                 command.type === "thread.turn.start" &&

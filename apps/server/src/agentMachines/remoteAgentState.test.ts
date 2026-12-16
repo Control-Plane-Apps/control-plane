@@ -3,15 +3,12 @@ import {
   TurnId,
   type OrchestrationLatestTurn,
   type OrchestrationSession,
-  type OrchestrationThreadShell,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
-import * as DateTime from "effect/DateTime";
 
 import {
   REMOTE_START_GRACE_MS,
   judgeRequest,
-  machineLoad,
   remotePhase,
   remoteReadTurns,
   remoteResultText,
@@ -20,7 +17,6 @@ import {
 } from "./remoteAgentState.ts";
 
 const T0 = "2026-01-01T12:00:00.000Z";
-const at = (offsetMs: number) => DateTime.formatIso(DateTime.makeUnsafe(Date.parse(T0) + offsetMs));
 
 const session = (
   status: OrchestrationSession["status"],
@@ -188,72 +184,6 @@ describe("remotePhase", () => {
     expect(phase(view({ latestTurn: turn("t", "completed") }))).toBe("completed");
     expect(phase(view({ latestTurn: turn("t", "interrupted") }))).toBe("idle");
     expect(phase(view({ session: null }))).toBe("idle");
-  });
-});
-
-const shellThread = (
-  id: string,
-  overrides: Partial<OrchestrationThreadShell> = {},
-): OrchestrationThreadShell =>
-  ({
-    id: ThreadId.make(id),
-    archivedAt: null,
-    latestTurn: null,
-    session: null,
-    hasPendingApprovals: false,
-    hasPendingUserInput: false,
-    latestUserMessageAt: null,
-    ...overrides,
-  }) as OrchestrationThreadShell;
-
-describe("machineLoad", () => {
-  const snapshot = {
-    updatedAt: T0,
-    threads: [
-      shellThread("running", { session: session("running") }),
-      shellThread("approval", { hasPendingApprovals: true }),
-      // A first message 30 seconds before the snapshot, no turn yet: counted as starting.
-      shellThread("queued", { latestUserMessageAt: at(-30_000) }),
-      // The same shape ten minutes before the snapshot: not counted.
-      shellThread("old-queued", { latestUserMessageAt: at(-10 * 60_000) }),
-      shellThread("idle", {
-        session: session("ready"),
-        latestTurn: turn("t", "completed", at(-60_000)),
-        latestUserMessageAt: at(-61_000),
-      }),
-      shellThread("archived", {
-        session: session("running"),
-        archivedAt: at(-1_000),
-      }),
-    ],
-  };
-
-  it("counts running threads judged at the snapshot's own time, ignoring archived ones", () => {
-    // The home clock (today) is months after T0, far past any grace; the
-    // queued thread still counts because it is judged at the snapshot's time.
-    expect(machineLoad({ snapshot, recentPlacements: [] })).toBe(3);
-  });
-
-  it("adds recent placements the snapshot does not show running yet", () => {
-    expect(
-      machineLoad({
-        snapshot,
-        recentPlacements: [{ threadId: "new-1" }, { threadId: "new-2" }, { threadId: "idle" }],
-      }),
-    ).toBe(6);
-  });
-
-  it("does not double count a placement the snapshot already shows running", () => {
-    expect(
-      machineLoad({
-        snapshot,
-        recentPlacements: [{ threadId: "running" }, { threadId: "queued" }, { threadId: "new" }],
-      }),
-    ).toBe(4);
-  });
-
-  it("is zero for an empty machine", () => {
-    expect(machineLoad({ snapshot: { updatedAt: T0, threads: [] }, recentPlacements: [] })).toBe(0);
   });
 });
 

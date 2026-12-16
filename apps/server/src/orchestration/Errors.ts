@@ -122,7 +122,17 @@ export class OrchestrationListenerCallbackError extends Schema.TaggedError<Orche
   }
 }
 
+export class AgentCapacityDeferred extends Schema.TaggedError<AgentCapacityDeferred>()(
+  "AgentCapacityDeferred",
+  { detail: Schema.String },
+) {
+  override get message() {
+    return this.detail;
+  }
+}
+
 export type OrchestrationDispatchError =
+  | AgentCapacityDeferred
   | ProjectionRepositoryError
   | OrchestrationCommandRejection
   | OrchestrationProjectMoveFencedError

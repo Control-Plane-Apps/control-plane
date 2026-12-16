@@ -505,6 +505,42 @@ describe("dispatchPeerCommand", () => {
     }).pipe(Effect.provide(peer.layer));
   });
 
+  it.effect("uses the guarded first-turn route and keeps capacity deferrals retryable", () => {
+    const commandId = CommandId.make("cp-agent-message:home:request");
+    const threadId = ThreadId.make("agent");
+    const peer = fakePeer(() => ({
+      status: 409,
+      body: {
+        _tag: "EnvironmentCapacityDeferredError",
+        commandId,
+        threadId,
+        detail: "insufficient CPU after pending demand",
+      },
+    }));
+    return Effect.gen(function* () {
+      const error = yield* failureOf(
+        dispatchPeerCommand(BASE_URL, "token", {
+          type: "thread.turn.start",
+          commandId,
+          threadId,
+          message: {
+            messageId: MessageId.make(commandId),
+            role: "user",
+            text: "test",
+            attachments: [],
+          },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdAt: "2026-09-29T12:00:00.000Z",
+        }),
+      );
+      expect(error.kind).toBe("deferred");
+      expect(peer.requests.map((r) => r.url)).toEqual([
+        BASE_URL + "/api/orchestration/agent-start",
+      ]);
+    }).pipe(Effect.provide(peer.layer));
+  });
+
   it.effect("only a typed refusal of the same command and thread is terminal", () =>
     Effect.gen(function* () {
       const commandId = CommandId.make("cp-remote-send:agent:peer:r");

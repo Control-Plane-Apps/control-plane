@@ -6,7 +6,6 @@ import { it as effectIt } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vite-plus/test";
 
-import { AGENT_RUNNING_CAP } from "../orchestration/agentProtocol.ts";
 import {
   assistantRoleKey,
   AGENT_PEER_RULE,
@@ -60,7 +59,7 @@ describe("buildAssistantRuntimeBlock", () => {
         expect(text).toContain("40 peer messages total, up to 12 per sender");
     }
   });
-  it("matches both prompt forms to the home Project and refreshes roles when the cap changes", () => {
+  it("ignores obsolete running counts in both prompt forms", () => {
     const original = makeProject();
     const configured = {
       ...original,
@@ -70,21 +69,13 @@ describe("buildAssistantRuntimeBlock", () => {
       makeThread("coordinator"),
       makeThread("agent", { pinnedAt: PINNED_AT }),
     ]) {
-      expect(assistantRoleKey({ project: configured, thread })).not.toBe(
+      expect(assistantRoleKey({ project: configured, thread })).toBe(
         assistantRoleKey({ project: original, thread }),
       );
-      for (const [project, limit] of [
-        [configured, 20],
-        [original, 10],
-      ] as const) {
+      for (const project of [configured, original]) {
         const block = buildAssistantRuntimeBlock({ project, thread, memory: "", roleFile: "" });
         for (const text of [block?.inline, block?.pointer]) {
-          expect(text).toContain(
-            thread.id === coordinatorId ? `At most ${limit} agents` : `${limit} running agents`,
-          );
-          expect(text).toContain(
-            "Local and linked agents share this limit. The coordinator does not count.",
-          );
+          expect(text).toContain("fresh capacity and pending demand");
         }
       }
     }
@@ -123,7 +114,7 @@ describe("buildAssistantRuntimeBlock", () => {
     for (const format of ["inline", "pointer"] as const) {
       expect(coordinator?.[format]).toContain("use managers as soon as");
       expect(coordinator?.[format]).toContain('Title new manager threads "manager: "');
-      expect(coordinator?.[format]).toContain("within the shared Project limit");
+      expect(coordinator?.[format]).toContain("within available capacity");
       expect(coordinator?.[format]).toContain("only to the owning manager");
       expect(coordinator?.[format]).toContain("after compaction, rotation or restart");
       expect(coordinator?.[format]).toContain("recover that manager or escalate");
@@ -149,9 +140,7 @@ describe("buildAssistantRuntimeBlock", () => {
     expect(coordinator?.inline).toContain(
       `first write its role to \`${NodePath.join(project.workspaceRoot, "<slug>", "AGENTS.md")}\``,
     );
-    expect(coordinator?.inline).toContain(
-      `At most ${AGENT_RUNNING_CAP} agents run at once in this Project.`,
-    );
+    expect(coordinator?.inline).toContain("fresh capacity and pending demand");
     expect(coordinator?.pointer).toContain(
       "Delegate with cp_agent_create; results arrive as messages, so end your turn after delegating.",
     );
@@ -168,9 +157,7 @@ describe("buildAssistantRuntimeBlock", () => {
       "send the combined result to the coordinator (threadId coordinator) with cp_thread_send.";
     expect(standing?.inline).toContain(`After your agents report back, ${sendCombined}`);
     expect(standing?.inline).not.toMatch(/cp_agent_(list|read|stop)/);
-    expect(standing?.pointer).toContain(
-      `You may start one-off agents with cp_agent_create; you count toward the Project's ${AGENT_RUNNING_CAP} running agents.`,
-    );
+    expect(standing?.pointer).toContain("You may start one-off agents with cp_agent_create.");
     expect(standing?.pointer).toContain(
       `Only turns the coordinator asked for report back automatically; after your agents report, ${sendCombined}`,
     );

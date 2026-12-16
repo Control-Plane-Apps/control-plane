@@ -67,15 +67,6 @@ export class StandingAgentNotAllowedError extends Schema.TaggedError<StandingAge
   }
 }
 
-export class ConcurrencyLimitError extends Schema.TaggedError<ConcurrencyLimitError>()(
-  "ConcurrencyLimitError",
-  { limit: Schema.Int, running: Schema.Int },
-) {
-  override get message(): string {
-    return `${this.running} agents are already running in this Project (limit ${this.limit}). Wait for one to finish, or stop one with cp_agent_stop.`;
-  }
-}
-
 export class UnknownModelError extends Schema.TaggedError<UnknownModelError>()(
   "UnknownModelError",
   { model: Schema.String, available: Schema.Array(Schema.String) },
@@ -154,7 +145,6 @@ export const AgentToolError = Schema.Union([
   McpCapabilityUnavailableError,
   AgentsUnavailableError,
   StandingAgentNotAllowedError,
-  ConcurrencyLimitError,
   UnknownModelError,
   ClientRequestIdConflictError,
   AgentNotFoundError,

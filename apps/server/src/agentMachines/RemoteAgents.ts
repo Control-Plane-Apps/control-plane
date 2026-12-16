@@ -78,7 +78,7 @@ const unavailable = (label: string, error: PeerError) =>
   new RemoteAgentError({
     ...(error.kind === "turn-refused" ? { turnRefused: true as const } : {}),
     detail:
-      error.kind === "turn-refused"
+      error.kind === "turn-refused" || error.kind === "deferred"
         ? error.detail
         : error.kind === "unauthorized"
           ? `${label} refused this machine's token. Link it again in Settings > Connections > Agent machines.`
@@ -151,8 +151,6 @@ export interface RemoteAgentsShape {
   ) => Effect.Effect<
     ReadonlyArray<{ readonly record: RemoteAgentRecord; readonly phase: AgentPhase }>
   >;
-  /** Remote agents in the Project that count toward its running cap. */
-  readonly openCount: (projectId: string) => Effect.Effect<number>;
   readonly read: (
     record: RemoteAgentRecord,
     turns: number,
@@ -205,9 +203,6 @@ export interface RemoteAgentsShape {
 export class RemoteAgents extends Context.Service<RemoteAgents, RemoteAgentsShape>()(
   "t3/agentMachines/RemoteAgents",
 ) {}
-
-const isCounted = (record: RemoteAgentRecord): boolean =>
-  record.state === "pending" || (record.state === "open" && record.inFlight !== null);
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -459,6 +454,7 @@ const make = Effect.gen(function* () {
         .placementInputs(project, { requested })
         .pipe(Effect.mapError((error) => new RemoteAgentError({ detail: error.detail })));
       const decision = placeAgent({
+        now: DateTime.toEpochMillis(yield* DateTime.now),
         settings: inputs.settings,
         requested,
         candidates: inputs.candidates,
@@ -470,7 +466,11 @@ const make = Effect.gen(function* () {
             ? (inputs.peerProjectIds.get(decision.machineId) ?? null)
             : null,
         allowLocalFallback:
-          inputs.settings.mode !== "priority" && inputs.settings.allowLocalFallback,
+          inputs.settings.mode !== "priority" &&
+          inputs.settings.allowLocalFallback &&
+          inputs.candidates.some(
+            (c) => c.id === "local" && c.ineligibleReason === null && c.capacity !== null,
+          ),
         localOnly: inputs.localOnly,
       } satisfies PlanResult;
     });
@@ -1058,14 +1058,6 @@ const make = Effect.gen(function* () {
           ),
         );
       }),
-    openCount: (projectId) =>
-      list.pipe(
-        Effect.map(
-          (records) =>
-            records.filter((record) => record.homeProjectId === projectId && isCounted(record))
-              .length,
-        ),
-      ),
     read,
     verifyRevision: (record, binding) =>
       Effect.gen(function* () {

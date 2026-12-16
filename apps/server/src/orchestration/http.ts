@@ -1,8 +1,11 @@
+import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
+import { inspectAdmission } from "../agentMachines/admission.ts";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
   EnvironmentTurnRefusedError,
+  EnvironmentCapacityDeferredError,
   ProviderInstanceId,
   isGuardedHandoffCommand,
   type ClientOrchestrationCommand,
@@ -64,6 +67,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
     const projectCloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
 
     const projectReadiness = yield* makeProjectReadiness;
+    const inspect = yield* inspectAdmission;
     const providers = yield* ProviderRegistry;
     const turns = yield* ProjectionTurnRepository;
     const receipts = yield* OrchestrationCommandReceiptRepository;
@@ -75,6 +79,12 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
     ) {
       yield* annotateEnvironmentRequest(endpoint);
       yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+      if (
+        endpoint === "agentStart" &&
+        (payload.type !== "thread.turn.start" ||
+          !payload.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX))
+      )
+        return yield* failEnvironmentInvalidRequest("invalid_command");
       if (endpoint === "handoffDispatch" && !isGuardedHandoffCommand(payload))
         return yield* failEnvironmentInvalidRequest("invalid_command");
       yield* ProjectCloneTracker.rejectCommandsDuringClone(projectCloneTracker, payload).pipe(
@@ -89,6 +99,16 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         Effect.tapError(() => cleanupFailedUploadedAttachments(payload, normalizedCommand)),
         Effect.catch((cause) =>
           Effect.gen(function* () {
+            if (
+              normalizedCommand.type === "thread.turn.start" &&
+              cause._tag === "AgentCapacityDeferred"
+            ) {
+              return yield* new EnvironmentCapacityDeferredError({
+                commandId: normalizedCommand.commandId,
+                threadId: normalizedCommand.threadId,
+                detail: cause.detail,
+              });
+            }
             if (
               normalizedCommand.type === "thread.turn.start" &&
               isPeerDelivery(normalizedCommand.message.messageId) &&
@@ -301,8 +321,12 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             (entry) => entry.instanceId === (model ? selection?.instanceId : instanceId),
           );
           const readiness = yield* projectReadiness(project.value, provider);
+          const capacity = yield* inspect(project.value.id);
           return {
             ...readiness,
+            ...("offer" in capacity
+              ? { capacity: capacity.offer }
+              : { capacityReason: capacity.reason }),
             ...(selection && readiness.provider ? { modelSelection: selection } : {}),
           };
         }),
@@ -371,6 +395,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           );
         }),
       )
+      .handle("agentStart", (args) => dispatch(args.endpoint.name, args.payload))
       .handle("dispatch", (args) => dispatch(args.endpoint.name, args.payload))
       .handle("handoffDispatch", (args) => dispatch(args.endpoint.name, args.payload));
   }),

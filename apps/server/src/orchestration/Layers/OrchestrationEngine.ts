@@ -1,3 +1,4 @@
+import { AgentAdmission } from "../../agentMachines/admission.ts";
 import type {
   MessageId,
   OrchestrationClientOrigin,
@@ -41,6 +42,7 @@ import {
 } from "../../reach/projectMoveFence.ts";
 import { OrchestrationCommandReceiptRepository } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
 import {
+  AgentCapacityDeferred,
   isOrchestrationCommandRejection,
   OrchestrationProjectMoveFencedError,
   OrchestrationCommandIdConflictError,
@@ -50,7 +52,7 @@ import {
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
 import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
-import { AGENT_DELIVERY_START_PREFIX } from "../agentProtocol.ts";
+import { AGENT_FIRST_MESSAGE_PREFIX, AGENT_DELIVERY_START_PREFIX } from "../agentProtocol.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
@@ -130,6 +132,7 @@ function commandToAggregateRef(command: OrchestrationCommand): {
 
 const makeOrchestrationEngine = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const admission = Option.getOrNull(yield* Effect.serviceOption(AgentAdmission));
   const eventStore = yield* OrchestrationEventStore;
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
   const projectionPipeline = yield* OrchestrationProjectionPipeline;
@@ -446,6 +449,22 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   return yield* new OrchestrationProjectMoveFencedError({ projectId });
                 }
               }
+              const command = envelope.command;
+              if (
+                command.type === "thread.turn.start" &&
+                command.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX)
+              ) {
+                const thread = commandReadModel.threads.find((t) => t.id === command.threadId);
+                const reason =
+                  admission && thread
+                    ? yield* admission.reserve(
+                        thread.projectId,
+                        thread.id,
+                        command.message.messageId,
+                      )
+                    : "capacity controller unavailable";
+                if (reason) return yield* new AgentCapacityDeferred({ detail: reason });
+              }
               const committedEvents: OrchestrationEvent[] = [];
               const attachmentCleanups: Effect.Effect<void>[] = [];
               let nextCommandReadModel = commandReadModel;
@@ -456,6 +475,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
+                if (admission) yield* admission.reconcile(savedEvent);
                 committedEvents.push(savedEvent);
               }
 

@@ -34,7 +34,6 @@ import {
   OrchestrationCommandPreviouslyRejectedError,
   OrchestrationThreadSettleBlockedError,
 } from "../../../orchestration/Errors.ts";
-import { AGENT_RUNNING_CAP } from "../../../orchestration/agentProtocol.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
@@ -485,81 +484,11 @@ describe("cp_agent_create", () => {
     }),
   );
 
-  it.effect(
-    "counts a delegating standing agent but excludes the running coordinator at both limits",
-    () =>
-      Effect.gen(function* () {
-        for (const limit of [10, 20]) {
-          const h = yield* makeHarness({
-            caller: RESEARCH_ID,
-            project:
-              limit === 10
-                ? project
-                : {
-                    ...project,
-                    assistant: { coordinatorThreadId: COORDINATOR_ID, maxConcurrentAgents: limit },
-                  },
-            threads: [
-              running("coordinator"),
-              running("research", { pinnedAt: LONG_AGO }),
-              ...runningAgents(limit - 2),
-            ],
-          });
-          yield* h.create({ title: "Last", message: "Go." });
-          const error = yield* Effect.flip(h.create({ title: "Extra", message: "Go." }));
-          expect(error).toMatchObject({ _tag: "ConcurrencyLimitError", limit, running: limit });
-          expect(error.message).toContain(`(limit ${limit})`);
-        }
-      }),
-  );
-
-  it.effect("blocks starts above a reduced limit without stopping existing agents", () =>
-    Effect.gen(function* () {
-      const h = yield* makeHarness({
-        caller: COORDINATOR_ID,
-        project: {
-          ...project,
-          assistant: { coordinatorThreadId: COORDINATOR_ID, maxConcurrentAgents: 1 },
-        },
-        threads: [coordinator, ...runningAgents(3)],
-      });
-      const error = yield* Effect.flip(h.create({ title: "Wait", message: "Go." }));
-      expect(error).toMatchObject({ _tag: "ConcurrencyLimitError", limit: 1, running: 3 });
-      expect(h.commands).toEqual([]);
-    }),
-  );
-
-  it.effect("fails at the running cap, counting a first message no turn adopted yet", () =>
-    Effect.gen(function* () {
-      const busy = runningAgents(AGENT_RUNNING_CAP - 1);
-      const atCap = yield* makeHarness({
-        caller: COORDINATOR_ID,
-        threads: [running("coordinator", { title: "Acme" }), ...busy, running("last")],
-      });
-      const justCreated = yield* makeHarness({
-        caller: COORDINATOR_ID,
-        threads: [coordinator, ...busy, makeThread("fresh", { latestUserMessageAt: NOW })],
-      });
-
-      for (const harness of [atCap, justCreated]) {
-        const error = yield* harness
-          .create({ title: "Over the cap", message: "Go." })
-          .pipe(Effect.flip);
-        expect(error).toMatchObject({
-          _tag: "ConcurrencyLimitError",
-          limit: AGENT_RUNNING_CAP,
-          running: AGENT_RUNNING_CAP,
-        });
-        expect(harness.commands).toEqual([]);
-      }
-    }),
-  );
-
-  it.effect("lets exactly one of two concurrent creates past the last slot", () =>
+  it.effect("does not reject concurrent creates based on the legacy running count", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         caller: COORDINATOR_ID,
-        threads: [coordinator, ...runningAgents(AGENT_RUNNING_CAP - 1)],
+        threads: [coordinator, ...runningAgents(10 - 1)],
       });
 
       const exits = yield* Effect.all(
@@ -570,9 +499,9 @@ describe("cp_agent_create", () => {
         { concurrency: "unbounded" },
       );
 
-      expect(exits.filter(Exit.isSuccess)).toHaveLength(1);
+      expect(exits.filter(Exit.isSuccess)).toHaveLength(2);
       expect(harness.commands.filter((command) => command.type === "thread.create")).toHaveLength(
-        1,
+        2,
       );
     }),
   );
@@ -581,7 +510,7 @@ describe("cp_agent_create", () => {
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         caller: COORDINATOR_ID,
-        threads: [coordinator, ...runningAgents(AGENT_RUNNING_CAP - 1)],
+        threads: [coordinator, ...runningAgents(10 - 1)],
       });
       const params = { title: "Pricing", message: "Compare plans.", clientRequestId: "req-1" };
 
@@ -650,22 +579,19 @@ describe("cp_agent_create", () => {
     }),
   );
 
-  it.effect("a retry that still owes the first message waits for a free slot", () =>
+  it.effect("a retry that still owes the first message ignores legacy slots", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         caller: COORDINATOR_ID,
-        threads: [coordinator, ...runningAgents(AGENT_RUNNING_CAP - 1)],
+        threads: [coordinator, ...runningAgents(10 - 1)],
         failOnce: "thread.turn.start",
       });
       const params = { title: "Pricing", message: "Compare plans.", clientRequestId: "req-4" };
 
       yield* harness.create(params).pipe(Effect.flip);
       harness.threads.set(ThreadId.make("last"), running("last"));
-      const atCap = yield* harness.create(params).pipe(Effect.flip);
-      harness.threads.delete(ThreadId.make("last"));
       const retried = yield* harness.create(params);
 
-      expect(atCap).toMatchObject({ _tag: "ConcurrencyLimitError", running: AGENT_RUNNING_CAP });
       expect(retried.created).toBe(false);
       expect(commandTypes(harness.commands)).toEqual(["thread.create", "thread.turn.start"]);
     }),

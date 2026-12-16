@@ -36,7 +36,6 @@ import {
   makeRecord,
 } from "../../../agentMachines/testFixtures.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
-import { AGENT_RUNNING_CAP } from "../../../orchestration/agentProtocol.ts";
 import { OrchestrationEngineService } from "../../../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ProjectionProjectRepository } from "../../../persistence/Services/ProjectionProjects.ts";
@@ -253,13 +252,13 @@ const localCandidate = (load = 0) => ({
   id: "local",
   label: "This Mac",
   ineligibleReason: null,
-  load,
+  capacity: { environmentId: "home", expiresAt: 15000, headroom: 10 - load },
 });
 const miniCandidate = (load = 0, ineligibleReason: string | null = null) => ({
   id: "mini",
   label: "Mac Mini",
   ineligibleReason,
-  load,
+  capacity: { environmentId: "mini", expiresAt: 15000, headroom: 10 - load },
 });
 
 const placement = (
@@ -303,7 +302,7 @@ describe("cp_agent_create placement", () => {
     }),
   );
 
-  it.effect("balances by load across this machine and a linked one", () =>
+  it.effect("balances by remaining headroom across this machine and a linked one", () =>
     Effect.gen(function* () {
       const busyHome = yield* makeHarness({
         caller: COORDINATOR_ID,
@@ -455,10 +454,10 @@ describe("cp_agent_create placement", () => {
     }),
   );
 
-  it.effect("counts remote agents toward the Project's cap", () =>
+  it.effect("admits local and remote starts beyond the former count", () =>
     Effect.gen(function* () {
       for (const [project, limit] of [
-        [defaultProject, AGENT_RUNNING_CAP],
+        [defaultProject, 10],
         [
           {
             ...defaultProject,
@@ -479,15 +478,11 @@ describe("cp_agent_create placement", () => {
             miniCandidate(),
           ]),
         });
-        // The last free slot goes to a remote agent...
         yield* h.create({ title: "One", message: "go" });
-        // ...so the next one, anywhere, is over the cap.
-        const error = yield* Effect.flip(h.create({ title: "Two", message: "go" }));
-        expect(error).toMatchObject({ _tag: "ConcurrencyLimitError", limit, running: limit });
-        const localError = yield* Effect.flip(
-          h.create({ title: "Local", message: "go", standing: true }),
+        expect((yield* h.create({ title: "Two", message: "go" })).created).toBe(true);
+        expect((yield* h.create({ title: "Local", message: "go", standing: true })).created).toBe(
+          true,
         );
-        expect(localError).toMatchObject({ _tag: "ConcurrencyLimitError", limit, running: limit });
       }
     }),
   );

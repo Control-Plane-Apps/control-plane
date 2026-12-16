@@ -293,6 +293,16 @@ export class EnvironmentTurnRefusedError extends Schema.TaggedError<EnvironmentT
   }
 }
 
+export class EnvironmentCapacityDeferredError extends Schema.TaggedError<EnvironmentCapacityDeferredError>()(
+  "EnvironmentCapacityDeferredError",
+  { commandId: CommandId, threadId: ThreadId, detail: Schema.String },
+  { httpApiStatus: 409 },
+) {
+  [HttpServerRespondable.symbol]() {
+    return HttpServerResponse.schemaJson(EnvironmentCapacityDeferredError)(this, { status: 409 });
+  }
+}
+
 export class EnvironmentHttpConflictError extends Schema.TaggedError<EnvironmentHttpConflictError>()(
   "EnvironmentHttpConflictError",
   {
@@ -352,6 +362,7 @@ const EnvironmentOrchestrationThreadSnapshotErrors = [
 ] as const;
 const EnvironmentOrchestrationDispatchErrors = [
   EnvironmentTurnRefusedError,
+  EnvironmentCapacityDeferredError,
   EnvironmentRequestInvalidError,
   EnvironmentScopeRequiredError,
   EnvironmentInternalError,
@@ -587,6 +598,14 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
       payload: { instanceId: TrimmedNonEmptyString, model: Schema.optional(TrimmedNonEmptyString) },
       success: Schema.Struct({
         ...AgentProjectReadiness.fields,
+        capacity: Schema.optionalKey(
+          Schema.Struct({
+            environmentId: Schema.String,
+            expiresAt: Schema.Int,
+            headroom: Schema.Number,
+          }),
+        ),
+        capacityReason: Schema.optionalKey(Schema.String),
         modelSelection: Schema.optionalKey(ModelSelection),
       }),
       error: EnvironmentOrchestrationThreadSnapshotErrors,
@@ -613,6 +632,14 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
       payload: EnvironmentOrchestrationThreadSnapshotQuery,
       success: OrchestrationThreadDetailSnapshot,
       error: EnvironmentOrchestrationThreadSnapshotErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("agentStart", "/api/orchestration/agent-start", {
+      headers: OptionalBearerHeaders,
+      payload: ClientOrchestrationCommand,
+      success: DispatchResult,
+      error: EnvironmentOrchestrationDispatchErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(

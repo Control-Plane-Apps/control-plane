@@ -29,7 +29,6 @@ import { type RemoteAgentRecord } from "../../../agentMachines/RemoteAgentStore.
 import { RemoteAgentError, RemoteAgents } from "../../../agentMachines/RemoteAgents.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
 import {
-  agentRunningCap,
   agentCreateIds,
   agentDeliveryStartId,
   agentStopId,
@@ -57,7 +56,6 @@ import {
   hasPendingTurnStart,
   heldRequestIds,
   inFlightRequestId,
-  isAgentCountedRunning,
   resolveAgentModel,
   resolveAgentRef,
   stricterRuntimeMode,
@@ -78,7 +76,6 @@ import {
   AgentsUnavailableError,
   AgentToolFailedError,
   ClientRequestIdConflictError,
-  ConcurrencyLimitError,
   NotYourAgentError,
   SettleCoordinatorOnlyError,
   StandingAgentNotAllowedError,
@@ -123,7 +120,7 @@ const make = Effect.gen(function* () {
   const turnRows = yield* ProjectionTurnRepository;
   const messageRows = yield* ProjectionThreadMessageRepository;
   const crypto = yield* Crypto.Crypto;
-  // Serializes creates so two calls cannot both pass the running cap.
+  // Protect clientRequestId lookups and their durable placement records.
   const createLock = yield* Semaphore.make(1);
   const scheduleHandlers = yield* makeScheduleHandlers;
   const statusHandlers = yield* makeStatusHandlers;
@@ -145,6 +142,8 @@ const make = Effect.gen(function* () {
     engine.dispatch(command).pipe(
       Effect.catchCause((cause) => {
         const error = Cause.findErrorOption(cause);
+        if (Option.isSome(error) && error.value._tag === "AgentCapacityDeferred")
+          return Effect.fail(new AgentToolFailedError({ detail: error.value.detail }));
         return Option.isSome(error) && isPreviouslyRejected(error.value)
           ? Effect.fail(
               new AgentToolFailedError({
@@ -156,28 +155,12 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  /** Fails when the Project's agents, the coordinator aside, already fill the running cap. */
-  const requireFreeSlot = Effect.fn("AgentsToolkit.requireFreeSlot")(function* (
-    manager: Manager,
-    now: string,
-  ) {
-    const snapshot = yield* snapshots.getShellSnapshot().pipe(Effect.mapError(readFailed));
-    // Placement can wait on a peer. Read the limit and running count together under the create lock.
-    const project = snapshot.projects.find((entry) => entry.id === manager.project.id);
-    if (!project?.assistant) return yield* new AgentsUnavailableError();
-    const running = snapshot.threads.filter(
-      (thread) =>
-        thread.projectId === manager.project.id &&
-        thread.id !== project.assistant?.coordinatorThreadId &&
-        isAgentCountedRunning(thread, now),
-    ).length;
-    // Agents on linked machines share the Project's cap.
-    const total = running + (yield* remote.openCount(manager.project.id));
-    const limit = agentRunningCap(project);
-    if (total >= limit) {
-      return yield* new ConcurrencyLimitError({ limit, running: total });
-    }
-  });
+  const requireCurrentManager = (manager: Manager) =>
+    Effect.gen(function* () {
+      const current = yield* requireManager();
+      if (current.project.id !== manager.project.id || current.role !== manager.role)
+        return yield* new AgentsUnavailableError();
+    });
 
   /**
    * The capability is minted at session start; the role is checked live, so a
@@ -390,6 +373,13 @@ const make = Effect.gen(function* () {
             .withPermits(1)(
               Effect.gen(function* () {
                 if (input.clientRequestId !== undefined) {
+                  // Another invocation can finish planning against a different offer.
+                  // Once a destination is recorded, a retry must follow that record.
+                  if (Option.isSome(yield* remote.get(threadId)))
+                    return yield* new AgentToolFailedError({
+                      detail:
+                        "This request already has a linked destination. Retry with the same clientRequestId.",
+                    });
                   const existing = yield* snapshots
                     .getThreadShellById(threadId)
                     .pipe(Effect.mapError(readFailed));
@@ -402,10 +392,9 @@ const make = Effect.gen(function* () {
                     }
                     // The earlier call stopped after creating the thread (a cancel
                     // or a crash): finish it, or the agent never gets its message.
-                    // Its first message starts it running, so the cap applies.
                     if (existing.value.latestUserMessageAt === null) {
                       const createdAt = yield* nowIso;
-                      yield* requireFreeSlot(manager, createdAt);
+                      yield* requireCurrentManager(manager);
                       yield* Effect.uninterruptible(
                         pinAndStart({
                           manager,
@@ -456,7 +445,7 @@ const make = Effect.gen(function* () {
                 );
 
                 const createdAt = yield* nowIso;
-                yield* requireFreeSlot(manager, createdAt);
+                yield* requireCurrentManager(manager);
 
                 // A cancelled call must not leave an agent created without its
                 // first message, so the three dispatches run to the end.
@@ -602,7 +591,7 @@ const make = Effect.gen(function* () {
               requestedModel: input.model,
               createdAt,
             };
-            // Only the cap check and the record are under the lock: the peer calls are slow.
+            // Only the authorization check and the record are under the lock: the peer calls are slow.
             const reserved = yield* createLock.withPermits(1)(
               Effect.gen(function* () {
                 const found = yield* remote.get(threadId);
@@ -612,7 +601,21 @@ const make = Effect.gen(function* () {
                     threadId,
                   });
                 }
-                if (Option.isNone(found)) yield* requireFreeSlot(manager, createdAt);
+                if (Option.isNone(found)) {
+                  yield* requireCurrentManager(manager);
+                  if (
+                    input.clientRequestId !== undefined &&
+                    Option.isSome(
+                      yield* snapshots
+                        .getThreadShellById(threadId)
+                        .pipe(Effect.mapError(readFailed)),
+                    )
+                  )
+                    return yield* new AgentToolFailedError({
+                      detail:
+                        "This request already has a local destination. Retry with the same clientRequestId.",
+                    });
+                }
                 return yield* remote
                   .reserve(request)
                   .pipe(
