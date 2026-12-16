@@ -540,6 +540,17 @@ describe("AgentCompletionReactor", () => {
           (yield* phases.waiting(PROJECT)).map((p) => p.blocker),
           ["Approval outstanding"],
         );
+        // A previously appended message would otherwise replace the approved turn text.
+        const collision = yield* phases.approve({ ...grant, phaseId: "collision" });
+        assert.ok(collision);
+        yield* phases.bind(collision, PROJECT, manager, grant.action, source);
+        yield* f.holdSend(manager, collision, COORDINATOR, "Different message");
+        yield* f.withReactor((drain) => drain);
+        assert.strictEqual(
+          yield* phases.reason(collision),
+          "Phase identity already in use. Reconcile before continuing.",
+        );
+        assert.strictEqual(yield* f.turnStartsOf(collision), 0);
         const stopped = yield* phases.approve({ ...grant, phaseId: "interrupt" });
         assert.ok(stopped);
         yield* phases.bind(stopped, PROJECT, manager, grant.action, source);

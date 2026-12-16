@@ -157,6 +157,9 @@ export function managerPhases(sql: SqlClient.SqlClient) {
       const [row] = yield* sql<{ reason: string | null }>`SELECT CASE
    WHEN q.stopped IS NOT NULL THEN q.stopped
    WHEN q.accepted=1 THEN 'Start already accepted'
+   WHEN EXISTS(SELECT 1 FROM projection_thread_messages m WHERE m.message_id=q.request_id)
+     OR EXISTS(SELECT 1 FROM orchestration_command_receipts c WHERE c.command_id=q.request_id)
+     THEN 'Phase identity already in use. Reconcile before continuing.'
    WHEN q.hold IS NOT NULL THEN q.hold
    WHEN q.source_json IS NULL THEN 'Waiting for guarded coordinator request'
    WHEN p.project_id IS NULL OR p.deleted_at IS NOT NULL OR json_extract(p.assistant_json,'$.coordinatorThreadId') IS NOT q.coordinator_id
@@ -165,7 +168,9 @@ export function managerPhases(sql: SqlClient.SqlClient) {
      OR t.settled_at IS NOT NULL OR t.settled_override='settled' THEN 'Manager unavailable or settled'
    WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id IN (q.manager_id,q.coordinator_id)
      AND e.sequence>q.approved_sequence AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested')) THEN 'Stopped after approval'
-   WHEN EXISTS(SELECT 1 FROM projection_threads owner WHERE owner.thread_id=q.coordinator_id AND (owner.pending_approval_count>0 OR owner.pending_user_input_count>0 OR owner.deleted_at IS NOT NULL OR owner.archived_at IS NOT NULL)) THEN 'Coordinator unavailable or awaiting input'
+   WHEN NOT EXISTS(SELECT 1 FROM projection_threads owner WHERE owner.thread_id=q.coordinator_id
+     AND owner.project_id=q.project_id AND owner.pending_approval_count=0 AND owner.pending_user_input_count=0
+     AND owner.deleted_at IS NULL AND owner.archived_at IS NULL) THEN 'Coordinator unavailable or awaiting input'
    WHEN t.pending_approval_count>0 OR t.pending_user_input_count>0 THEN 'Manager awaiting approval or input'
    WHEN EXISTS(SELECT 1 FROM projection_thread_sessions s WHERE s.thread_id=q.manager_id AND (s.status IN ('starting','running','interrupted','error','stopped') OR s.active_turn_id IS NOT NULL))
     OR EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=q.manager_id AND v.state='pending' AND v.turn_id IS NULL) THEN 'Manager not idle'
