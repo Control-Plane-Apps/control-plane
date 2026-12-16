@@ -70,7 +70,7 @@ describe("measured agent demand", () => {
 
   it("deduplicates repeated readings and applies credit once to the matching claim", () => {
     const input = fixture();
-    input.current.processes.push(...structuredClone(input.current.processes));
+    input.current.processes = input.current.processes.concat(structuredClone(input.current.processes));
     const demand = buildAgentDemand(target, input, now);
     const sample = buildCapacity(target, { ...input.host, ...demand }, now);
     const available = { bytes: 570, millicores: 1008 };
@@ -119,6 +119,12 @@ describe("measured agent demand", () => {
     expect(demand.attributed.thread?.bytes).toBe(190);
   });
 
+  it("caps validity at the earliest measurement expiry", () => {
+    const input = fixture();
+    input.history.push({ ...input.past, expiresAt: now + 150 }, { ...input.past });
+    expect(buildAgentDemand(target, input, now).expiresAt).toBe(now + 150);
+  });
+
   it("keeps measured forecasts when no providers are resident", () => {
     const input = fixture();
     input.current.processes = [];
@@ -156,7 +162,7 @@ describe("measured agent demand", () => {
     for (const history of [
       [],
       [{ ...past, sampledAt: now + 1 }],
-      [{ ...past, expiresAt: now + 5999 }],
+      [{ ...past, expiresAt: now }],
       [{ ...past, ticksPerSecond: 1 }],
       [{ ...past, complete: false }],
     ]) {

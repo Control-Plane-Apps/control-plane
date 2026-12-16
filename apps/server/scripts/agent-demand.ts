@@ -145,11 +145,13 @@ export function buildAgentDemand(target: Target, raw: unknown, sampledAt: number
   const forecasts = new Map<string, Forecast>();
   const evidence = new Map<string, Set<string>>();
   const attributed = new Map<string, Credit>();
+  let expiresAt = Number.MAX_SAFE_INTEGER;
   for (const sample of history) {
     requireEvidence(
-      sample.sampledAt <= sampledAt && sample.expiresAt - sampledAt >= 6000,
+      sample.sampledAt <= sampledAt && sample.expiresAt > sampledAt,
       "expired or future forecast",
     );
+    expiresAt = Math.min(expiresAt, sample.expiresAt);
     requireEvidence(sample.ticksPerSecond === current.ticksPerSecond, "counter units changed");
     for (const { owner, bytes, millicores } of measure(target, sample)) {
       const sources = evidence.get(owner.projectId) ?? new Set<string>();
@@ -179,5 +181,9 @@ export function buildAgentDemand(target: Target, raw: unknown, sampledAt: number
     const sources = evidence.get(project);
     if (sources && sources.size > 1) peak.measurement = JSON.stringify([...sources].sort());
   }
-  return { forecasts: Object.fromEntries(forecasts), attributed: Object.fromEntries(attributed) };
+  return {
+    forecasts: Object.fromEntries(forecasts),
+    attributed: Object.fromEntries(attributed),
+    expiresAt,
+  };
 }
