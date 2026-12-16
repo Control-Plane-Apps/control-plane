@@ -1,3 +1,4 @@
+import { managerPhases } from "../../../orchestration/managerPhases.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import {
   CommandId,
@@ -123,6 +124,7 @@ const make = Effect.gen(function* () {
   const remote = yield* RemoteAgents;
   const reach = yield* Reach;
   const workerSql = yield* Effect.serviceOption(SqlClient.SqlClient);
+  const phaseDb = Option.getOrNull(workerSql);
 
   const randomUuid = crypto.randomUUIDv4.pipe(Effect.orDie);
   const mintId = (tag: string, threadId: ThreadId) =>
@@ -1137,6 +1139,60 @@ const make = Effect.gen(function* () {
             cause: new Error("Sender thread was not found."),
           });
         }
+        if (input.approvedPhaseId !== undefined) {
+          const denied = () =>
+            new ThreadSendFailedError({
+              detail: "No matching approved local manager phase",
+              cause: new Error("Phase unavailable"),
+            });
+          if (
+            !phaseDb ||
+            !input.threadId ||
+            input.threadTitle ||
+            (yield* placementHomeOf(sender.value))
+          )
+            return yield* denied();
+          const target = Option.getOrNull(
+            yield* toSendFailure(snapshots.getThreadShellById(input.threadId)),
+          );
+          const project = Option.getOrUndefined(
+            yield* toSendFailure(snapshots.getProjectShellById(sender.value.projectId)),
+          );
+          if (
+            !target ||
+            target.id === sender.value.id ||
+            target.projectId !== sender.value.projectId ||
+            !target.pinnedAt ||
+            project?.assistant?.coordinatorThreadId !== sender.value.id ||
+            (yield* placementHomeOf(target))
+          )
+            return yield* denied();
+          const route = yield* toSendFailure(
+            routeInProject(sender.value, target, project, DateTime.formatIso(yield* DateTime.now)),
+          );
+          if (route?.replyTo !== sender.value.id) return yield* denied();
+          const source: OrchestrationAgentMessageSource = {
+            kind: "agent",
+            threadId: sender.value.id,
+            threadTitle: sender.value.title,
+            replyPath: [sender.value.id],
+            ...(yield* replyRoute(sender.value, target.id, target.title, "local")),
+            replyTo: sender.value.id,
+          };
+          if (
+            !(yield* toSendFailure(
+              managerPhases(phaseDb).bind(
+                input.approvedPhaseId,
+                project.id,
+                target.id,
+                input.message,
+                source,
+              ),
+            ))
+          )
+            return yield* denied();
+          return { threadId: target.id, threadTitle: target.title, queued: true };
+        }
         if (yield* placementHomeOf(sender.value)) {
           const ref = input.threadId ?? input.threadTitle;
           if (!ref) return yield* new ThreadSendTargetMissingError({});
@@ -1340,7 +1396,11 @@ const make = Effect.gen(function* () {
             phase,
             machine: record.machineLabel,
           }));
+        const phases = phaseDb
+          ? yield* toSendFailure(managerPhases(phaseDb).evidence(scope.project.id, scope.sender.id))
+          : [];
         return {
+          ...(phases.length ? { managerPhases: phases } : {}),
           self: {
             threadId: scope.sender.id,
             title: scope.sender.title,

@@ -1,3 +1,5 @@
+import type { ManagerPhaseApproval } from "@t3tools/contracts";
+import { managerPhases, phasePrefix, encodePhaseValue } from "../managerPhases.ts";
 import { AgentAdmission } from "../../agentMachines/admission.ts";
 import type {
   AgentWorkloadEstimate,
@@ -71,6 +73,8 @@ const isOrchestrationCommandIdConflictError = Schema.is(OrchestrationCommandIdCo
 const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 interface CommandEnvelope {
+  managerPhaseApproval: ManagerPhaseApproval | undefined;
+  managerPhaseStart: boolean;
   agentEstimate: AgentWorkloadEstimate | undefined;
   command: OrchestrationCommand;
   additionalAgentResults: readonly MessageId[];
@@ -401,7 +405,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               const firstAgentTurn =
                 command.type === "thread.turn.start" &&
                 command.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX);
-              if (admission && firstAgentTurn) {
+              const phaseTurn =
+                command.type === "thread.turn.start" &&
+                command.message.messageId.startsWith(phasePrefix);
+              if (admission && (firstAgentTurn || phaseTurn)) {
                 // Take SQLite's writer lock before establishing a read snapshot.
                 // The local command queue cannot serialize a second connection.
                 yield* sql`UPDATE agent_admission SET running = running WHERE 0`;
@@ -521,7 +528,65 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   });
               }
               let finalCheck: Effect.Effect<string | null> | undefined;
-              if (firstAgentTurn) {
+              if (envelope.managerPhaseApproval) {
+                const approval = envelope.managerPhaseApproval;
+                const owner =
+                  command.type === "thread.turn.start" &&
+                  !command.message.source &&
+                  (yield* sql`
+                  SELECT 1 FROM projection_projects p JOIN projection_threads t ON t.project_id=p.project_id
+                  WHERE p.project_id=${approval.projectId} AND p.deleted_at IS NULL
+                    AND json_extract(p.assistant_json,'$.coordinatorThreadId')=${command.threadId}
+                    AND json_extract(p.assistant_json,'$.archivedAt') IS NULL
+                    AND t.thread_id=${approval.managerId} AND t.pinned_at IS NOT NULL
+                    AND t.deleted_at IS NULL AND t.archived_at IS NULL`).length > 0;
+                if (
+                  !owner ||
+                  command.type !== "thread.turn.start" ||
+                  !(yield* managerPhases(sql).approve({
+                    ...approval,
+                    coordinatorId: command.threadId,
+                    decisionId: command.commandId,
+                  }))
+                )
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "Invalid or conflicting manager phase approval.",
+                  });
+              }
+              if (phaseTurn) {
+                if (!envelope.managerPhaseStart)
+                  return yield* new AgentCapacityDeferred({
+                    detail: "Reserved manager phase request",
+                  });
+                const id = command.message.messageId;
+                const phases = managerPhases(sql);
+                const reason = yield* phases.reason(id);
+                if (reason !== null) return yield* new AgentCapacityDeferred({ detail: reason });
+                const [grant] = yield* sql<{
+                  project_id: string;
+                  destination_id: string;
+                }>`SELECT project_id,destination_id FROM manager_phases
+                  WHERE request_id=${id} AND manager_id=${command.threadId} AND action=${command.message.text}
+                    AND source_json=${yield* encodePhaseValue(command.message.source ?? null)}`;
+                if (
+                  !grant ||
+                  String(command.commandId) !== String(id) ||
+                  command.message.attachments.length ||
+                  !admission
+                )
+                  return yield* new AgentCapacityDeferred({
+                    detail: "Unverified phase route or admission",
+                  });
+                const decision = yield* admission.inspect(grant.project_id);
+                if ("reason" in decision || decision.offer.environmentId !== grant.destination_id)
+                  return yield* new AgentCapacityDeferred({
+                    detail:
+                      "reason" in decision ? decision.reason : "Approved destination unavailable",
+                  });
+                yield* sql`UPDATE manager_phases SET accepted=1,blocker='Awaiting manager start proof' WHERE request_id=${id}`;
+              }
+              if (firstAgentTurn || phaseTurn) {
                 const thread = commandReadModel.threads.find((t) => t.id === command.threadId);
                 // A deferred create can leave an empty shell visible to Stop.
                 // Receipt replay above still acknowledges an already accepted turn.
@@ -536,7 +601,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     )
                   LIMIT 1
                 `;
-                if (stopped.length)
+                if (firstAgentTurn && stopped.length)
                   return yield* new OrchestrationCommandInvariantError({
                     commandType: command.type,
                     detail: "The agent was stopped before its first turn.",
@@ -760,6 +825,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       const result = yield* Deferred.make<{ sequence: number }, OrchestrationDispatchError>();
       yield* Queue.offer(commandQueue, {
         command,
+        managerPhaseApproval: options?.managerPhaseApproval,
+        managerPhaseStart: options?.managerPhaseStart === true,
         agentEstimate: options?.agentEstimate,
         origin: options?.origin,
         additionalAgentResults: options?.additionalAgentResults ?? [],

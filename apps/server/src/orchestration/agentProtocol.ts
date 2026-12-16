@@ -26,6 +26,7 @@ export const AGENT_QUEUED_START_GRACE_MS = 120_000;
 export const AGENT_FIRST_MESSAGE_PREFIX = "cp-agent-message:";
 /** Message id prefix of a `cp_thread_send` held until its busy target goes idle. */
 export const AGENT_SEND_MESSAGE_PREFIX = "cp-send:";
+export const MANAGER_PHASE_PREFIX = "cp-manager-phase:";
 /** Command id prefix of the turn start of an appended delivery. */
 export const AGENT_DELIVERY_START_PREFIX = "cp-start:";
 /** Command id prefix of the single retry of a pushed delivery whose start failed. */

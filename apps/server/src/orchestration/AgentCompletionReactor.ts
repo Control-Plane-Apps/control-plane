@@ -1,3 +1,5 @@
+import { managerPhases, decodeRoute } from "./managerPhases.ts";
+import { inspectAdmission } from "../agentMachines/admission.ts";
 /**
  * AgentCompletionReactor - delivers each agent request's result to the thread
  * that asked for it. Fork-owned.
@@ -11,8 +13,8 @@
  *    `cp_thread_send` that was held for it, or a Project schedule's prompt.
  *
  * Receipts are the ledger (see `agentProtocol.ts`), so a pass is idempotent
- * and a restart recomputes what is owed. There are no timers: a pass runs when
- * an event can change the answer.
+ * and a restart recomputes what is owed. Worker results are event-driven. Bound phases also
+ * recheck capacity because external publications have no domain event.
  *
  * @module AgentCompletionReactor
  */
@@ -300,6 +302,8 @@ export const make = Effect.gen(function* () {
   const remoteStore = yield* Effect.serviceOption(RemoteAgentStore);
   const queries = makeAgentPushQueries(yield* SqlClient.SqlClient);
 
+  const phases = managerPhases(yield* SqlClient.SqlClient);
+  const inspect = yield* inspectAdmission;
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const getThread = (threadId: ThreadId) =>
     threads.getById({ threadId }).pipe(Effect.map(Option.getOrNull));
@@ -737,6 +741,38 @@ export const make = Effect.gen(function* () {
         pending,
       ).pipe(warnOnFailure("agent delivery not started", { threadId: recipientId }));
     }
+    for (const phase of yield* phases.waiting(projectId)) {
+      const id = phase.request_id;
+      yield* Effect.gen(function* () {
+        const reason = yield* phases.reason(id);
+        if (reason !== null) return yield* phases.block(id, reason);
+        const decision = yield* inspect(projectId);
+        if ("reason" in decision) return yield* phases.block(id, decision.reason);
+        if (decision.offer.environmentId !== phase.destination_id)
+          return yield* phases.block(id, "Approved destination unavailable");
+        const target = yield* getThread(phase.manager_id);
+        if (!target || !phase.source_json)
+          return yield* phases.block(id, "Manager or route unavailable");
+        const source = yield* decodeRoute(phase.source_json);
+        yield* engine.dispatch(
+          {
+            type: "thread.turn.start",
+            commandId: CommandId.make(id),
+            threadId: phase.manager_id,
+            message: { messageId: id, role: "user", text: phase.action, attachments: [], source },
+            runtimeMode: target.runtimeMode,
+            interactionMode: target.interactionMode,
+            createdAt: yield* nowIso,
+          },
+          { managerPhaseStart: true },
+        );
+      }).pipe(
+        Effect.catch((error) =>
+          phases.block(id, error._tag === "AgentCapacityDeferred" ? error.detail : error._tag),
+        ),
+        warnOnFailure("manager phase blocked", { projectId }),
+      );
+    }
   });
 
   // Project ids with a pass queued but not begun. That pass reads everything
@@ -814,6 +850,17 @@ export const make = Effect.gen(function* () {
     "AgentCompletionReactor.start",
   )(function* () {
     const events = yield* engine.subscribeDomainEvents;
+    // External controller publications do not produce domain events.
+    yield* forkParked(
+      Effect.sleep("5 seconds").pipe(
+        Effect.andThen(phases.projects),
+        Effect.flatMap((rows) =>
+          Effect.forEach(rows, (row) => enqueue(row.project_id), { discard: true }),
+        ),
+        warnOnFailure("manager capacity refresh skipped", {}),
+        Effect.forever,
+      ),
+    );
     // After activation, so startup has settled orphaned sessions before the
     // first pass. Events that arrive meanwhile wait in the subscription.
     yield* forkParked(
