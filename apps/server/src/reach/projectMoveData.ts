@@ -153,6 +153,8 @@ async function finishAttachments(
   await NodeFSP.rmdir(directory);
 }
 
+export type ProjectMoveSnapshot = MoveManifest;
+
 export const projectMoveDigest = (bundle: MoveManifest) =>
   hash({
     version: bundle.version,
@@ -467,6 +469,11 @@ export const makeProjectMoveData = Effect.gen(function* () {
       bundle.threads.some((t) => t.events.length)
     )
       return yield* fail("Expected a bounded history manifest.");
+    // Reject a corrupt archive before recording any identity or cleanup claims.
+    // Later passes recheck the digest and pin every block before applying it.
+    const integrity = historyReader(bundle, read);
+    while (integrity.more()) yield* integrity.next();
+    yield* integrity.verify();
     const stagingDirectory = NodePath.join(
       config.attachmentsDir,
       ".cp-project-move-" + hash([id, moveId]),

@@ -203,11 +203,15 @@ it.effect(
           expect(result._tag).toBe("Failure");
           expect(yield* dst.fs.exists(targetFile)).toBe(false);
         }
+        const targetSql = yield* Effect.provide(SqlClient.SqlClient, target);
+        expect(
+          yield* targetSql`SELECT 1 FROM project_move_history_claims WHERE project_id=${destination} LIMIT 1`,
+        ).toHaveLength(0);
         // A swapped block must fail before a destination file is linked.
         let verificationPass = 0;
         const swapped: ReadHistory = (index) => {
           if (index === 0) verificationPass++;
-          return verificationPass === 2 && index === 1 ? Effect.succeed("d3Jvbmc=") : read(index);
+          return verificationPass === 3 && index === 1 ? Effect.succeed("d3Jvbmc=") : read(index);
         };
         expect(
           (yield* Effect.result(
@@ -228,7 +232,7 @@ it.effect(
         let passes = 0;
         const interrupted: ReadHistory = (index) => {
           if (index === 0) passes++;
-          return passes === 2 && index === 2 ? Effect.fail(new Error("interrupted")) : read(index);
+          return passes === 3 && index === 2 ? Effect.fail(new Error("interrupted")) : read(index);
         };
         const refused = yield* Effect.result(
           dst.data.install(
