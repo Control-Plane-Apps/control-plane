@@ -11,6 +11,8 @@ import type { RepositoryIdentity } from "@t3tools/contracts";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
+import { moveOriginKey } from "../project/moveOriginKey.ts";
+
 const git = NodeUtil.promisify(NodeChildProcess.execFile);
 const decode = new TextDecoder("utf-8", { fatal: true });
 
@@ -21,6 +23,7 @@ export async function workspaceFingerprint(
   repository?: RepositoryIdentity,
   excludeProjectFiles = false,
   splitProjectFiles = false,
+  verifyMoveOrigin = false,
 ) {
   const root = await NodeFSP.realpath(directory);
   const run = async (...args: string[]) =>
@@ -38,6 +41,27 @@ export async function workspaceFingerprint(
       .trimEnd();
     if (normalizeGitRemoteUrl(url) !== repository.canonicalKey)
       throw new Error("The checkout belongs to a different repository.");
+  }
+  if (repository && verifyMoveOrigin) {
+    const names = decode
+      .decode(await run("remote"))
+      .trimEnd()
+      .split("\n");
+    const origin = names.includes("origin");
+    const primary = names.includes("upstream") ? "upstream" : origin ? "origin" : null;
+    if (primary && primary !== repository.locator.remoteName)
+      throw new Error("The checkout remote changed.");
+    if (origin) {
+      const urls = decode
+        .decode(await run("remote", "get-url", "--all", "origin"))
+        .trimEnd()
+        .split("\n");
+      const expected = primary === "upstream" ? repository.moveOriginKey : repository.canonicalKey;
+      if (!expected || urls.length !== 1 || moveOriginKey(urls[0]!) !== expected)
+        throw new Error("The fork origin is ambiguous or changed.");
+    } else if (repository.moveOriginKey !== undefined) {
+      throw new Error("The fork origin disappeared.");
+    }
   }
   const branch = decode.decode(await run("symbolic-ref", "--short", "HEAD")).trimEnd();
   const commit = decode.decode(await run("rev-parse", "--verify", "HEAD")).trimEnd();

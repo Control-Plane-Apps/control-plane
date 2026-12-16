@@ -129,6 +129,7 @@ const make = Effect.gen(function* () {
     records.filter(
       (record) =>
         fenced.has(record.homeProjectId) ||
+        record.waitId != null ||
         record.endedAt === null ||
         nowMs - DateTime.toEpochMillis(DateTime.makeUnsafe(record.endedAt)) <
           REMOTE_AGENT_RETENTION_MS,

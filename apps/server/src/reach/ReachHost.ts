@@ -467,7 +467,7 @@ export const make = Effect.gen(function* () {
           Effect.flatMap((input) => move.step(request.caller.environmentId, input)),
         );
       case "agent.routeCheck":
-        return checkWorkerRoute(reach, snapshots, request);
+        return checkWorkerRoute(reach, snapshots, request, sql);
       case "agent.peers":
       case "agent.peerRelay":
         return routePlacedPeer(sql, reach, placedPeers, request, remoteStore?.listForMove);

@@ -6,32 +6,72 @@ import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import type { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import type { ReachShape } from "./Reach.ts";
 import { ReachRequest, opFailed, type ReachRequest as Request } from "./reachProtocol.ts";
-import { projectMoveFenceOwner } from "./projectMoveFence.ts";
+import { projectMoveFenceOwner, hasUnresolvedWorkerWrites } from "./projectMoveFence.ts";
 
 export const WorkerRoute = Schema.Struct({
   threadId: Schema.String,
   machineId: Schema.String,
   projectId: Schema.String,
+  wait: Schema.optionalKey(
+    Schema.Struct({
+      id: Schema.NonEmptyString,
+      settled: Schema.Boolean,
+    }),
+  ),
   origin: Schema.Struct({ machineId: Schema.String, projectId: Schema.String }),
 });
 type WorkerRoute = typeof WorkerRoute.Type;
+// Only the bridge's outage IDs can be stale. Checkpoint and recovery holds
+// require their own explicit resolution. This predicate alone proves nothing.
+export function isMoveWaitCandidate(record: RemoteAgentRecord) {
+  const prefix = record.threadId + ":";
+  return (
+    !!record.threadId &&
+    record.waitId != null &&
+    record.waitId.startsWith(prefix) &&
+    /^\d+$/.test(record.waitId.slice(prefix.length)) &&
+    (record.state === "open"
+      ? record.endedAt === null
+      : record.state === "settled" && !!record.endedAt) &&
+    !record.inFlight &&
+    !record.queuedSends.length &&
+    record.stoppingAt == null &&
+    !record.handoff &&
+    !record.resumeCheckpoint &&
+    record.lastResumedWaitId !== record.waitId &&
+    record.lastRecoveredWaitId !== record.waitId &&
+    !record.abandonedHolds?.length &&
+    record.firstMessageAccepted !== false &&
+    record.createAttempted !== false
+  );
+}
+
 export function openWorkerRoutes(
   records: readonly RemoteAgentRecord[],
   machineId: string,
   projectId: string,
 ) {
   return records
-    .filter((record) => record.homeProjectId === projectId && record.state === "open")
+    .filter(
+      (record) =>
+        record.homeProjectId === projectId && (record.state === "open" || record.waitId != null),
+    )
     .map((record) => ({
       threadId: record.threadId,
       machineId: record.machineId,
       projectId: record.peerProjectId,
+      ...(record.waitId != null
+        ? { wait: { id: record.waitId, settled: record.state === "settled" } }
+        : {}),
       origin: record.placementOrigin ?? { machineId, projectId },
     }))
     .sort((a, b) => a.threadId.localeCompare(b.threadId));
 }
 
-const verified = Schema.Struct({ verified: Schema.Literal(true) });
+const verified = Schema.Struct({
+  verified: Schema.Literal(true),
+  completedWaitId: Schema.optionalKey(Schema.NonEmptyString),
+});
 const decodeWorker = Schema.decodeUnknownEffect(WorkerRoute);
 
 /** Probe the actual worker's execution Project and immutable first prompt on its pinned link. */
@@ -45,7 +85,7 @@ export const verifyWorkers = (reach: ReachShape, routes: readonly WorkerRoute[])
           return yield* opFailed(
             "The coordinator needs a direct link to the agent's original worker machine.",
           );
-        yield* reach.call(
+        const result = yield* reach.call(
           worker,
           "agent.routeCheck",
           route,
@@ -53,14 +93,31 @@ export const verifyWorkers = (reach: ReachShape, routes: readonly WorkerRoute[])
           verified,
           { fresh: true },
         );
+        // Older workers only attest to idleness, even for an unknown wait field.
+        if (route.wait && result.completedWaitId !== route.wait.id)
+          return yield* opFailed("The worker did not confirm completion for this hold.");
       }),
     { discard: true },
   );
+
+export const verifyMoveWaits = (
+  reach: ReachShape,
+  records: readonly RemoteAgentRecord[],
+  machineId: string,
+  projectId: string,
+) =>
+  Effect.gen(function* () {
+    const held = records.filter((record) => record.waitId != null);
+    if (held.some((record) => record.homeProjectId !== projectId || !isMoveWaitCandidate(record)))
+      return yield* opFailed("The linked agent hold is unresolved.");
+    yield* verifyWorkers(reach, openWorkerRoutes(held, machineId, projectId));
+  });
 
 export const checkWorkerRoute = (
   reach: ReachShape,
   snapshots: ProjectionSnapshotQuery["Service"],
   request: Request,
+  sql: SqlClient.SqlClient,
 ) =>
   Effect.gen(function* () {
     const input = yield* decodeWorker(request.input);
@@ -69,6 +126,75 @@ export const checkWorkerRoute = (
       !(yield* reach.machines).some((machine) => machine.id === input.origin.machineId)
     )
       return yield* opFailed("The worker's return link cannot be verified.");
+    const wait = input.wait;
+    if (wait) {
+      // Read a consistent worker snapshot without loading the conversation.
+      return yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const id = ThreadId.make(input.threadId);
+          const shell = Option.getOrNull(yield* snapshots.getThreadShellById(id));
+          const turn = shell?.latestTurn;
+          const refused = () => opFailed("The linked worker has no verified completed outcome.");
+          if (
+            !wait.id.startsWith(id + ":") ||
+            !/^\d+$/.test(wait.id.slice(id.length + 1)) ||
+            !shell ||
+            shell.id !== id ||
+            shell.projectId !== input.projectId ||
+            shell.archivedAt ||
+            (shell.settledAt !== null) !== wait.settled ||
+            shell.hasPendingApprovals ||
+            shell.hasPendingUserInput ||
+            shell.hasActionableProposedPlan ||
+            shell.backgroundLiveness ||
+            shell.session?.activeTurnId ||
+            shell.session?.lastError ||
+            (shell.session && !["idle", "ready", "stopped"].includes(shell.session.status)) ||
+            turn?.state !== "completed" ||
+            !turn.completedAt ||
+            !turn.assistantMessageId ||
+            !shell.latestUserMessageAt ||
+            shell.latestUserMessageAt > turn.completedAt ||
+            (yield* snapshots.getHandoffActivities(id)).some(
+              (a) => a.kind === "agent.handoff.held",
+            ) ||
+            (yield* hasUnresolvedWorkerWrites(sql, input.projectId, id))
+          )
+            return yield* refused();
+          const rows = yield* sql`
+          WITH first_prompt AS (
+            SELECT source_json FROM projection_thread_messages
+            WHERE thread_id = ${id} AND role = 'user' ORDER BY created_at, message_id LIMIT 1
+          )
+          SELECT 1 FROM first_prompt
+          WHERE json_extract(source_json, '$.kind') = 'agent'
+            AND json_extract(source_json, '$.placementHome.machineId') = ${input.origin.machineId}
+            AND json_extract(source_json, '$.placementHome.projectId') = ${input.origin.projectId}
+            AND EXISTS (
+              SELECT 1 FROM projection_turns t
+              WHERE t.thread_id = ${id} AND t.turn_id = ${turn.turnId}
+                AND t.pending_message_id = (
+                  SELECT message_id FROM projection_thread_messages
+                  WHERE thread_id = ${id} AND role = 'user' ORDER BY created_at DESC, rowid DESC LIMIT 1
+                )
+            )
+            AND EXISTS (
+              SELECT 1 FROM projection_thread_messages
+              WHERE thread_id = ${id} AND turn_id = ${turn.turnId}
+                AND message_id = ${turn.assistantMessageId} AND role = 'assistant'
+                AND is_streaming = 0 AND length(trim(text)) > 0
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM projection_turns WHERE thread_id = ${id} AND state IN ('pending', 'running')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM projection_thread_messages WHERE thread_id = ${id} AND is_streaming = 1
+            )`;
+          if (!rows.length) return yield* refused();
+          return { verified: true, completedWaitId: wait.id };
+        }),
+      );
+    }
     const thread = Option.getOrNull(
       yield* snapshots.getThreadDetailById(ThreadId.make(input.threadId)),
     );

@@ -39,6 +39,8 @@ import { makeProviderRegistryLayer } from "../provider/testUtils/providerRegistr
 import { reachRouteLayer } from "./route.ts";
 import { RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
 import { RemoteAgentStore, RemoteAgentStoreLive } from "../agentMachines/RemoteAgentStore.ts";
+import { registerProjectTerminalCheck } from "./projectMoveFence.ts";
+import { verifyMoveWaits, isMoveWaitCandidate } from "./projectMoveAgentRoutes.ts";
 import { makeRecord } from "../agentMachines/testFixtures.ts";
 import { ServerConfig } from "../config.ts";
 import { agentDeliveryStartId } from "../orchestration/agentProtocol.ts";
@@ -207,6 +209,13 @@ it.live(
                     "origin",
                     "https://example.invalid/synthetic/project.git",
                   );
+                  yield* git(
+                    root,
+                    "remote",
+                    "add",
+                    "upstream",
+                    "git@example.invalid:parent/project.git",
+                  );
                   originRoot = root;
                 }
                 yield* fixture.dispatch({
@@ -320,6 +329,7 @@ it.live(
           commandId: CommandId.make("mark"),
           assistant: { coordinatorThreadId: coordinator },
         });
+        const settled = ThreadId.make("settled-worker");
         const attachWorker = (host: typeof src, home: ProjectId, id: ThreadId) =>
           Effect.gen(function* () {
             yield* guest.fixture.createThread(workerProject, id, "Worker");
@@ -344,6 +354,37 @@ it.live(
               },
             });
             yield* guest.fixture.setSession(id, "running", TurnId.make("task-" + id));
+            if (id === worker || id === settled) {
+              const held = makeRecord({
+                threadId: id,
+                machineId: "worker",
+                peerProjectId: workerProject,
+                homeProjectId: home,
+                waitId: id + ":1234",
+              });
+              const verify = () => verifyMoveWaits(host.reach, [held], host.machine, home);
+              expect((yield* Effect.result(verify()))._tag).toBe("Failure");
+              const messageId = MessageId.make("answer-" + id);
+              const turnId = TurnId.make("task-" + id);
+              yield* guest.fixture.dispatch({
+                type: "thread.message.assistant.delta",
+                commandId: CommandId.make("delta-" + id),
+                threadId: id,
+                messageId,
+                turnId,
+                delta: "Finished",
+                createdAt: yield* guest.fixture.now,
+              });
+              expect((yield* Effect.result(verify()))._tag).toBe("Failure");
+              yield* guest.fixture.dispatch({
+                type: "thread.message.assistant.complete",
+                commandId: CommandId.make("complete-" + id),
+                threadId: id,
+                messageId,
+                turnId,
+                createdAt: yield* guest.fixture.now,
+              });
+            }
             // Moving a Project requires idle workers with their adopted task still in history.
             yield* guest.fixture.setSession(id, "ready");
             yield* host.store.put(
@@ -357,11 +398,61 @@ it.live(
             );
           });
         yield* attachWorker(src, origin, worker);
+        const held = {
+          ...Option.getOrThrow(yield* src.store.get(worker)),
+          waitId: worker + ":1234",
+        };
+        yield* verifyMoveWaits(src.reach, [held], src.machine, origin);
+        const unregister = registerProjectTerminalCheck(guest.sql, () => Effect.succeed(true));
+        expect(
+          (yield* Effect.result(verifyMoveWaits(src.reach, [held], src.machine, origin)))._tag,
+        ).toBe("Failure");
+        unregister();
+        for (const invalid of [
+          { ...held, state: "settled" as const, endedAt: yield* src.fixture.now },
+          { ...held, peerProjectId: "unrelated" },
+          { ...held, placementOrigin: { machineId: src.machine, projectId: "other" } },
+        ]) {
+          expect(
+            (yield* Effect.result(verifyMoveWaits(src.reach, [invalid], src.machine, origin)))._tag,
+          ).toBe("Failure");
+        }
+        expect(isMoveWaitCandidate({ ...held, waitId: worker + ":2026-01-01T00:00:00Z" })).toBe(
+          false,
+        );
+        expect(isMoveWaitCandidate({ ...held, waitId: "manual-recovery" })).toBe(false);
+        expect(isMoveWaitCandidate({ ...held, stoppingAt: yield* src.fixture.now })).toBe(false);
+        expect(isMoveWaitCandidate({ ...held, state: "lost" })).toBe(false);
+        yield* attachWorker(src, origin, settled);
+        yield* guest.fixture.dispatch({
+          type: "thread.settle",
+          threadId: settled,
+          commandId: CommandId.make("settle-guest"),
+        });
+        const waitId = settled + ":1234";
+        const settledRecord = {
+          ...Option.getOrThrow(yield* src.store.get(settled)),
+          state: "settled" as const,
+          endedAt: yield* src.fixture.now,
+          waitId,
+        };
+        yield* src.store.put(settledRecord);
+        yield* verifyMoveWaits(src.reach, [settledRecord], src.machine, origin);
         const checked = (yield* src.manage("preflight")).coordinatorMove;
         expect(checked?.ready, checked?.detail).toBe(true);
         const activated = (yield* src.manage("move", checked?.approvalDigest)).coordinatorMove;
         expect(activated?.phase, activated?.detail).toBe("active");
-        expect((yield* dst.store.listForMove).map((record) => record.threadId)).toEqual([worker]);
+        expect((yield* dst.store.listForMove).map((record) => record.threadId).sort()).toEqual([
+          settled,
+          worker,
+        ]);
+        expect(Option.getOrThrow(yield* dst.store.get(settled))).toMatchObject({
+          state: "settled",
+          waitId,
+          preservedMoveWaitId: waitId,
+          inFlight: null,
+          queuedSends: [],
+        });
         const reply = {
           threadId: worker,
           projectId: workerProject,
@@ -447,6 +538,13 @@ it.live(
         const rolledBack = (yield* src.manage("rollback")).coordinatorMove;
         expect(rolledBack?.phase, rolledBack?.detail).toBe("rolled-back");
         expect(yield* dst.store.listForMove).toHaveLength(0);
+        expect(Option.getOrThrow(yield* src.store.get(settled))).toMatchObject({
+          state: "settled",
+          waitId,
+          preservedMoveWaitId: waitId,
+          inFlight: null,
+          queuedSends: [],
+        });
         yield* guest.message(worker, "Synthetic reply after return");
         expect(yield* messages(src.query)).toHaveLength(2);
         yield* guest.message(laterWorker, "Reply from agent placed at destination");

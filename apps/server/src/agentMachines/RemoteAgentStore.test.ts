@@ -243,6 +243,7 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
       const expired = iso(NOW - REMOTE_AGENT_RETENTION_MS - 1);
       const recent = iso(NOW - REMOTE_AGENT_RETENTION_MS + 60_000);
       const seeded = [
+        record("held", { state: "settled", endedAt: expired, waitId: "held:1234" }),
         record("old-settled", { state: "settled", endedAt: expired }),
         record("old-lost", { state: "lost", endedAt: iso(NOW - 30 * DAY_MS) }),
         record("new-settled", { state: "settled", endedAt: recent }),
@@ -253,17 +254,17 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
       yield* withStore(baseDir, (store) =>
         Effect.gen(function* () {
           // Reading does not prune; the next write does.
-          assert.strictEqual((yield* store.list).length, 4);
+          assert.strictEqual((yield* store.list).length, 5);
           yield* store.put(record("fresh"));
           assert.deepEqual(
             (yield* store.list).map((r) => r.threadId),
-            ["new-settled", "open", "fresh"],
+            ["held", "new-settled", "open", "fresh"],
           );
         }),
       );
       assert.deepEqual(
         decodeFile(yield* fs.readFileString(filePath)).agents.map((r) => r.threadId),
-        ["new-settled", "open", "fresh"],
+        ["held", "new-settled", "open", "fresh"],
       );
     }),
   );
