@@ -1,3 +1,5 @@
+import { reconsiderProjects, type BacklogEvent } from "./approvedBacklogEvents.ts";
+import { idleGaps } from "./approvedBacklogGaps.ts";
 import { openPhaseStore } from "./approvedBacklogStore.ts";
 
 type PhaseId = { projectId: string; assignmentId: string; phaseId: string };
@@ -117,7 +119,7 @@ function blocked(row: Row, rows: Map<string, Row>, gates: Gates) {
 // Offline only. The caller supplies an isolated store and trusted decisions.
 // Nothing here sends work. A claim is a durable intent, never proof of a start.
 export function openBacklog(path: string) {
-  const { read, write, close } = openPhaseStore<Row>(required(path), key, decodeRow);
+  const { read, write, recordGaps, close } = openPhaseStore<Row>(required(path), key, decodeRow);
 
   function update(id: PhaseId, change: (row: Row) => void) {
     return write((rows) => {
@@ -128,15 +130,37 @@ export function openBacklog(path: string) {
     });
   }
 
+  function claim(gates: Gates, events?: readonly BacklogEvent[]) {
+    return write((rows) => {
+      if (events) {
+        const hasPending = [...rows.values()].some(
+          (row) => row.projectId === gates.projectId && row.status === "pending",
+        );
+        if (
+          !reconsiderProjects(events, [
+            { projectId: gates.projectId, hasPending, stopped: gates.hold !== null },
+          ]).length
+        )
+          return null;
+      }
+      for (const row of rows.values()) {
+        if (blocked(row, rows, gates) !== null) continue;
+        row.status = "claimed";
+        row.attempt++;
+        return row;
+      }
+      return null;
+    });
+  }
+  function inspect(rows: Map<string, Row>, gates: Gates) {
+    return [...rows.values()]
+      .filter((row) => row.projectId === gates.projectId)
+      .map((row) => ({ ...row, reason: blocked(row, rows, gates) }));
+  }
   return {
     close,
     list: () => [...read().values()],
-    inspect(gates: Gates) {
-      const rows = read();
-      return [...rows.values()]
-        .filter((row) => row.projectId === gates.projectId)
-        .map((row) => ({ ...row, reason: blocked(row, rows, gates) }));
-    },
+    inspect: (gates: Gates) => inspect(read(), gates),
     add(item: Item) {
       return write((rows) => {
         const id = key(item);
@@ -182,16 +206,15 @@ export function openBacklog(path: string) {
         row.status = "stopped";
       });
     },
-    claim(gates: Gates) {
-      return write((rows) => {
-        for (const row of rows.values()) {
-          if (blocked(row, rows, gates) !== null) continue;
-          row.status = "claimed";
-          row.attempt++;
-          return row;
-        }
-        return null;
-      });
+    claim: (gates: Gates) => claim(gates),
+    reconsider: (events: readonly BacklogEvent[], gates: Gates) => claim(gates, events),
+    newIdleGaps(gates: Gates) {
+      return recordGaps((rows) =>
+        idleGaps(
+          inspect(rows, gates).filter((row) => row.owner === gates.owner),
+          new Set(),
+        ),
+      );
     },
     receipt(
       id: PhaseId & { attempt: number },

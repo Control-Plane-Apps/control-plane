@@ -174,3 +174,93 @@ test("failure preserves the reason and blocks only dependent work after recovery
   recovered.approve(unrelated, "allow-independent");
   expectClaim(recovered, unrelated);
 });
+
+const boot = [{ kind: "restart", projectId: null }] as const;
+const result = { kind: "receipt", projectId } as const;
+
+test("replayed results and restarts advance one approved phase only once", (t) => {
+  const { db, restart } = fixture(t);
+  office(db);
+  db.approve(agent, "agent-decision");
+  const first = db.reconsider(boot, ready);
+  NodeAssert.ok(first);
+  NodeAssert.equal(first.phaseId, controller.phaseId);
+  db.receipt(first, owner, "started", "running");
+  db.receipt(first, owner, "completed", "passed");
+  const recovered = restart();
+  recovered.receipt(first, owner, "completed", "passed");
+  NodeAssert.equal(recovered.reconsider([{ ...result, projectId: "elsewhere" }], ready), null);
+  NodeAssert.equal(recovered.reconsider([result, result], { ...ready, available: false }), null);
+  NodeAssert.equal(recovered.reconsider(boot, { ...ready, hold: "release" }), null);
+  const second = recovered.reconsider([{ kind: "capacity-released", projectId: null }], ready);
+  NodeAssert.ok(second);
+  NodeAssert.equal(second.phaseId, agent.phaseId);
+  NodeAssert.equal(second.attempt, 1);
+  NodeAssert.equal(recovered.reconsider([result], ready), null);
+  recovered.receipt(second, owner, "sent", "queued");
+  const reopened = restart();
+  NodeAssert.equal(reopened.reconsider(boot, ready), null);
+  NodeAssert.deepEqual(reopened.newIdleGaps({ ...ready, owner: "other" }), []);
+  NodeAssert.deepEqual(
+    reopened.newIdleGaps(ready).map((g) => g.reason),
+    ["Start unconfirmed"],
+  );
+  const again = restart();
+  NodeAssert.deepEqual(again.newIdleGaps(ready), []);
+  again.receipt(second, owner, "started", "observed");
+  NodeAssert.deepEqual(again.newIdleGaps(ready), []);
+});
+
+test("unblock never supplies approval or overrides Stop, and independent work continues", (t) => {
+  const { db, restart } = fixture(t);
+  office(db);
+  const first = expectClaim(db, controller);
+  db.receipt(first, owner, "started", "running");
+  db.receipt(first, owner, "completed", "passed");
+  add(db, unrelated);
+  db.approve(unrelated, "other-decision");
+  db.hold(unrelated, "waiting");
+  const recovered = restart();
+  NodeAssert.equal(recovered.reconsider([result], ready), null);
+  NodeAssert.deepEqual(recovered.newIdleGaps(ready), []);
+  recovered.hold(unrelated, null);
+  const unblock = [{ kind: "unblocked", projectId }] as const;
+  NodeAssert.equal(recovered.reconsider(unblock, ready)?.assignmentId, unrelated.assignmentId);
+  NodeAssert.equal(recovered.reconsider(unblock, ready), null);
+  recovered.approve(agent, "later");
+  recovered.stop(agent, "cancelled");
+  const again = restart();
+  NodeAssert.equal(again.reconsider(boot, ready), null);
+  NodeAssert.equal(again.reconsider(unblock, ready), null);
+  NodeAssert.equal(
+    again
+      .inspect(ready)
+      .find((row) => row.assignmentId === agent.assignmentId && row.phaseId === agent.phaseId)
+      ?.reason,
+    "cancelled",
+  );
+});
+
+test("a controller result alone advances its approved follow-up once without a reminder", (t) => {
+  const { db, restart } = fixture(t);
+  office(db);
+  db.approve(agent, "approved-before-controller");
+  const first = expectClaim(db, controller);
+  db.receipt(first, owner, "started", "controller running");
+  NodeAssert.equal(db.reconsider([result], ready), null);
+  db.receipt(first, owner, "completed", "controller passed");
+  const next = db.reconsider([result], ready);
+  NodeAssert.ok(next);
+  NodeAssert.equal(next.phaseId, agent.phaseId);
+  NodeAssert.equal(next.decisionId, "approved-before-controller");
+  NodeAssert.deepEqual(
+    db.newIdleGaps(ready).map((gap) => gap.reason),
+    ["Delivery unconfirmed"],
+  );
+  const recovered = restart();
+  NodeAssert.equal(recovered.reconsider([result, result], ready), null);
+  NodeAssert.deepEqual(recovered.newIdleGaps(ready), []);
+  recovered.receipt(next, owner, "started", "agent started");
+  recovered.receipt(next, owner, "completed", "agent passed");
+  NodeAssert.equal(restart().reconsider(boot, ready), null);
+});

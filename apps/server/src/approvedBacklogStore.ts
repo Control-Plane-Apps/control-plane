@@ -14,7 +14,8 @@ export function openPhaseStore<Row extends object>(
       PRAGMA synchronous=FULL;
     CREATE TABLE IF NOT EXISTS approved_phases (
       id TEXT PRIMARY KEY, body TEXT NOT NULL
-    ) STRICT`);
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS observed_gaps (id TEXT PRIMARY KEY) STRICT`);
   } catch (error) {
     db.close();
     throw error;
@@ -31,11 +32,10 @@ export function openPhaseStore<Row extends object>(
   }
 
   // Serialize selection with the durable write, including across two open handles.
-  function write<T extends Row | null>(change: (rows: Map<string, Row>) => T) {
+  function transaction<T>(change: (rows: Map<string, Row>) => T) {
     db.exec("BEGIN IMMEDIATE");
     try {
       const result = change(read());
-      if (result !== null) save(result);
       db.exec("COMMIT");
       return result;
     } catch (error) {
@@ -44,10 +44,25 @@ export function openPhaseStore<Row extends object>(
     }
   }
 
+  function write<T extends Row | null>(change: (rows: Map<string, Row>) => T) {
+    return transaction((rows) => {
+      const result = change(rows);
+      if (result !== null) save(result);
+      return result;
+    });
+  }
+
+  function recordGaps<T extends { key: string }>(select: (rows: Map<string, Row>) => T[]) {
+    return transaction((rows) => {
+      const insert = db.prepare("INSERT INTO observed_gaps VALUES (?) ON CONFLICT(id) DO NOTHING");
+      return select(rows).filter((gap) => insert.run(gap.key).changes === 1);
+    });
+  }
+
   function save(row: Row) {
     db.prepare(`INSERT INTO approved_phases VALUES (?, ?)
       ON CONFLICT(id) DO UPDATE SET body=excluded.body`).run(key(row), JSON.stringify(row));
   }
 
-  return { read, write, close: () => db.close() };
+  return { read, write, recordGaps, close: () => db.close() };
 }
