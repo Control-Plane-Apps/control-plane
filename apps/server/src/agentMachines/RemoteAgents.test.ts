@@ -1229,3 +1229,51 @@ describe("RemoteAgents.settle", () => {
     );
   }
 });
+
+describe("remote lifecycle identity", () => {
+  for (const attempted of [false, true]) {
+    it.effect(`does not retry stopped pending work (attempted: ${attempted})`, () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness();
+        yield* run(
+          Effect.gen(function* () {
+            const remote = yield* RemoteAgents;
+            const store = yield* RemoteAgentStore;
+            const record = makeRecord({ state: "pending", createAttempted: attempted });
+            yield* store.put(record);
+            if (attempted) peer.threads.set(record.threadId, makePeerThread(record.threadId));
+            expect((yield* remote.stop(record, { archive: false, oneOffOnly: true })).stopped).toBe(
+              true,
+            );
+            yield* Effect.flip(remote.start(createInput(), record));
+            expect(peer.commands.map((c) => c.type)).toEqual(
+              attempted ? ["thread.session.stop"] : [],
+            );
+            expect(Option.getOrThrow(yield* store.get(record.threadId)).state).toBe("settled");
+          }),
+        );
+      }),
+    );
+  }
+  it.effect("refuses a recreated linked worker before issuing a command", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const record = makeRecord();
+          yield* store.put(record);
+          peer.threads.set(
+            record.threadId,
+            makePeerThread(record.threadId, { createdAt: "2026-11-22T11:22:33.000Z" }),
+          );
+          const options = { archive: true, oneOffOnly: true };
+          yield* Effect.flip(remote.stop(record, options));
+          yield* Effect.flip(remote.settle(record, options));
+          expect(peer.commands).toEqual([]);
+        }),
+      );
+    }),
+  );
+});

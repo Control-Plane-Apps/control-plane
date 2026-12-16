@@ -292,6 +292,13 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const lifecycleGuard = (manager: Manager, agent: OrchestrationThreadShell) => ({
+    projectId: manager.project.id,
+    createdAt: agent.createdAt,
+    oneOffOnly: manager.role === "standing",
+    localCaller: { id: manager.caller.id, createdAt: manager.caller.createdAt },
+  });
+
   const lifecycleOptions = (manager: Manager, archive: boolean) => ({
     archive,
     oneOffOnly: manager.role === "standing",
@@ -974,6 +981,7 @@ const make = Effect.gen(function* () {
               type: "thread.activity.append",
               commandId: CommandId.make(agentDeliveryStartId(messageId)),
               threadId: agent.id,
+              agentLifecycle: lifecycleGuard(manager, agent),
               activity: {
                 id: EventId.make(yield* randomUuid),
                 tone: "info",
@@ -1016,6 +1024,7 @@ const make = Effect.gen(function* () {
           yield* dispatch(
             {
               type: "thread.turn.interrupt",
+              agentLifecycle: lifecycleGuard(manager, agent),
               commandId: CommandId.make(
                 Option.isSome(ownRequest)
                   ? agentStopId(manager.caller.id, agent.id, ownRequest.value.messageId)
@@ -1030,6 +1039,7 @@ const make = Effect.gen(function* () {
         yield* dispatch(
           {
             type: "thread.session.stop",
+            agentLifecycle: lifecycleGuard(manager, agent),
             commandId: CommandId.make(`mcp-agent-session-stop:${agent.id}:${yield* randomUuid}`),
             threadId: agent.id,
             createdAt,
@@ -1040,6 +1050,7 @@ const make = Effect.gen(function* () {
           yield* dispatch(
             {
               type: "thread.archive",
+              agentLifecycle: lifecycleGuard(manager, agent),
               commandId: CommandId.make(`mcp-agent-archive:${agent.id}:${yield* randomUuid}`),
               threadId: agent.id,
             },
@@ -1073,7 +1084,9 @@ const make = Effect.gen(function* () {
           };
         }
         const threadId = target.thread.id;
-        const turns = yield* turnRows.listByThreadId({ threadId }).pipe(Effect.mapError(readFailed));
+        const turns = yield* turnRows
+          .listByThreadId({ threadId })
+          .pipe(Effect.mapError(readFailed));
         // A held send can predate the short adoption window. Live receipts
         // distinguish it from a message already dropped by Stop.
         const held = deliveries
@@ -1106,6 +1119,7 @@ const make = Effect.gen(function* () {
         yield* engine
           .dispatch({
             type: "thread.settle",
+            agentLifecycle: lifecycleGuard(manager, agent),
             commandId: CommandId.make(`mcp-agent-settle:${agent.id}:${yield* randomUuid}`),
             threadId: agent.id,
           })
@@ -1123,7 +1137,10 @@ const make = Effect.gen(function* () {
           yield* dispatch(
             {
               type: "thread.archive",
-              commandId: CommandId.make(`mcp-agent-settle:archive:${agent.id}:${yield* randomUuid}`),
+              agentLifecycle: lifecycleGuard(manager, agent),
+              commandId: CommandId.make(
+                `mcp-agent-settle:archive:${agent.id}:${yield* randomUuid}`,
+              ),
               threadId: agent.id,
             },
             "Settled the agent, but could not archive it.",

@@ -9,7 +9,7 @@ import type {
   TaskId,
   ThreadId,
 } from "@t3tools/contracts";
-import { OrchestrationCommand, taskIntentKey } from "@t3tools/contracts";
+import { agentManagerRole, OrchestrationCommand, taskIntentKey } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
@@ -392,6 +392,36 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           .withTransaction(
             Effect.gen(function* () {
               const command = envelope.command;
+              if ("agentLifecycle" in command && command.agentLifecycle) {
+                const guard = command.agentLifecycle;
+                const project = commandReadModel.projects.find((p) => p.id === guard.projectId);
+                const target = commandReadModel.threads.find((t) => t.id === command.threadId);
+                const caller = guard.localCaller;
+                const actor = caller && commandReadModel.threads.find((t) => t.id === caller.id);
+                if (
+                  !project ||
+                  project.deletedAt != null ||
+                  !target ||
+                  target.projectId !== guard.projectId ||
+                  target.deletedAt != null ||
+                  target.archivedAt != null ||
+                  target.createdAt !== guard.createdAt ||
+                  project.assistant?.coordinatorThreadId === target.id ||
+                  (guard.oneOffOnly && target.pinnedAt != null) ||
+                  (caller &&
+                    (!actor ||
+                      actor.deletedAt != null ||
+                      actor.archivedAt != null ||
+                      actor.createdAt !== caller.createdAt ||
+                      agentManagerRole(project, actor) !==
+                        (guard.oneOffOnly ? "standing" : "coordinator")))
+                ) {
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The agent or its management authority changed before dispatch.",
+                  });
+                }
+              }
               // Only agent-driven settlement needs this stricter check. The user's
               // Settle button can still dismiss an asynchronous question. Compact
               // command snapshots may omit approvals and held deliveries.

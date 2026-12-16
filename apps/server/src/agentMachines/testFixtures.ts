@@ -111,7 +111,7 @@ export function makePeerThread(
     worktreePath: null,
     pullRequests: [],
     latestTurn: null,
-    createdAt: LONG_AGO,
+    createdAt: TEST_NOW,
     updatedAt: LONG_AGO,
     archivedAt: null,
     settledOverride: null,
@@ -214,6 +214,7 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
                   command.threadId,
                   makePeerThread(command.threadId, {
                     projectId: command.projectId,
+                    createdAt: command.createdAt,
                     title: command.title,
                     runtimeMode: command.runtimeMode,
                     modelSelection: command.modelSelection,

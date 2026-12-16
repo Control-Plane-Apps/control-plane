@@ -1402,7 +1402,19 @@ const ThreadDeleteCommand = Schema.Struct({
   threadId: ThreadId,
 });
 
+// A lifecycle command may only narrow its target. The destination checks
+// these preconditions against the serialized command model before committing.
+const AgentLifecycleGuard = Schema.optionalKey(
+  Schema.Struct({
+    projectId: ProjectId,
+    createdAt: IsoDateTime,
+    oneOffOnly: Schema.Boolean,
+    localCaller: Schema.optionalKey(Schema.Struct({ id: ThreadId, createdAt: IsoDateTime })),
+  }),
+);
+
 const ThreadArchiveCommand = Schema.Struct({
+  agentLifecycle: AgentLifecycleGuard,
   handoff: Schema.optional(
     Schema.Struct({
       waitId: TrimmedNonEmptyString,
@@ -1429,6 +1441,7 @@ const ThreadUnarchiveCommand = Schema.Struct({
 });
 
 const ThreadSettleCommand = Schema.Struct({
+  agentLifecycle: AgentLifecycleGuard,
   type: Schema.Literal("thread.settle"),
   commandId: CommandId,
   threadId: ThreadId,
@@ -1633,6 +1646,7 @@ export const ClientThreadTurnStartCommand = Schema.Struct({
 });
 
 const ThreadTurnInterruptCommand = Schema.Struct({
+  agentLifecycle: AgentLifecycleGuard,
   type: Schema.Literal("thread.turn.interrupt"),
   commandId: CommandId,
   threadId: ThreadId,
@@ -1686,6 +1700,7 @@ const ThreadConversationRevertCommand = Schema.Struct({
 });
 
 const ThreadSessionStopCommand = Schema.Struct({
+  agentLifecycle: AgentLifecycleGuard,
   handoffWaitId: Schema.optionalKey(TrimmedNonEmptyString),
   type: Schema.Literal("thread.session.stop"),
   commandId: CommandId,
@@ -2024,6 +2039,7 @@ const ThreadTurnDiffCompleteCommand = Schema.Struct({
 });
 
 const ThreadActivityAppendCommand = Schema.Struct({
+  agentLifecycle: AgentLifecycleGuard,
   type: Schema.Literal("thread.activity.append"),
   commandId: CommandId,
   threadId: ThreadId,
