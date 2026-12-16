@@ -39,6 +39,7 @@ import {
   AGENT_DELIVERY_RETRY_PREFIX,
   AGENT_DELIVERY_START_PREFIX,
   AGENT_PUSH_MESSAGE_PREFIX,
+  MANAGER_PHASE_PREFIX,
   AGENT_QUEUED_START_GRACE_MS,
   AGENT_RESULT_CAP_BYTES,
   AGENT_SEND_MESSAGE_PREFIX,
@@ -812,6 +813,7 @@ export function isDeliveryIdle(
   // start failure. Replacing it on age alone misattributes the next reply.
   if (
     pendingStart.owesResult ||
+    pendingStart.messageId?.startsWith(MANAGER_PHASE_PREFIX) ||
     pendingStart.messageId?.startsWith(AGENT_PUSH_MESSAGE_PREFIX) ||
     (pendingStart.messageId?.startsWith(AGENT_SEND_MESSAGE_PREFIX) &&
       assistantAskIdOf(pendingStart.messageId) !== null)

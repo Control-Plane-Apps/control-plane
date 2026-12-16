@@ -1,3 +1,6 @@
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { SqlitePersistenceMemory } from "../../../persistence/Layers/Sqlite.ts";
+import { managerPhases } from "../../../orchestration/managerPhases.ts";
 import {
   EventId,
   EnvironmentId,
@@ -411,6 +414,40 @@ const onlyCommand = (commands: Ref.Ref<ReadonlyArray<OrchestrationCommand>>) =>
   );
 
 describe("threads toolkit handlers", () => {
+  it.effect(
+    "binds an approved manager phase only on a guarded coordinator route without sending work",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const phases = managerPhases(sql);
+        const id = yield* phases.approve({
+          projectId: PROJECT_ID,
+          coordinatorId: COORDINATOR,
+          managerId: STANDING,
+          decisionId: "explicit",
+          assignmentId: "assignment",
+          phaseId: "verify",
+          destinationId: "local",
+          action: "Verify",
+          results: [{ workerId: OWN_HELPER, requestId: MessageId.make("request") }],
+        });
+        if (!id) return yield* Effect.die("Missing synthetic approval");
+        const input = { approvedPhaseId: id, threadId: STANDING, message: "Verify" };
+        const blocked = yield* projectHarness({ pendingStarts: new Map([[COORDINATOR, NOW]]) });
+        expect((yield* blocked.send(input, COORDINATOR).pipe(Effect.flip))._tag).toBe(
+          "ThreadSendFailedError",
+        );
+        expect(yield* phases.waiting(PROJECT_ID)).toHaveLength(0);
+        const h = yield* projectHarness();
+        expect((yield* h.send(input, PEER_STANDING).pipe(Effect.flip))._tag).toBe(
+          "ThreadSendFailedError",
+        );
+        expect((yield* h.send(input, COORDINATOR)).queued).toBe(true);
+        expect(yield* phases.waiting(PROJECT_ID)).toHaveLength(1);
+        expect(yield* Ref.get(h.commands)).toHaveLength(0);
+      }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+
   it.effect("sends a tagged agent message by thread title", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();

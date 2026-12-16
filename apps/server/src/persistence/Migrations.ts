@@ -77,6 +77,7 @@ import Migration0063 from "./Migrations/063_ProjectStatusKinds.ts";
 import Migration0062 from "./Migrations/062_ProjectionProjectMark.ts";
 import Migration0064 from "./Migrations/064_ThreadWindowAndRequestIndexes.ts";
 import Migration0065 from "./Migrations/065_ProviderSessionRotation.ts";
+import Migration0067 from "./Migrations/067_ManagerPhases.ts";
 import Migration0066 from "./Migrations/066_AgentAdmission.ts";
 import Migration0070 from "./Migrations/070_WorkerReturnRoutes.ts";
 
@@ -157,6 +158,7 @@ const migrationEntries = [
   [64, "ThreadWindowAndRequestIndexes", Migration0064],
   [65, "ProviderSessionRotation", Migration0065],
   [66, "AgentAdmission", Migration0066],
+  [67, "ManagerPhases", Migration0067],
   [70, "WorkerReturnRoutes", Migration0070],
 ] as const;
 

@@ -1624,7 +1624,21 @@ export const ThreadTurnStartCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+// An explicit administrative client decision. Never decoded from message text,
+// tool arguments, history imports or ordinary server turn commands.
+export const ManagerPhaseApproval = Schema.Struct({
+  projectId: ProjectId,
+  assignmentId: TrimmedNonEmptyString,
+  phaseId: TrimmedNonEmptyString,
+  managerId: ThreadId,
+  destinationId: TrimmedNonEmptyString,
+  action: TrimmedNonEmptyString,
+  results: Schema.NonEmptyArray(Schema.Struct({ workerId: ThreadId, requestId: MessageId })),
+});
+export type ManagerPhaseApproval = typeof ManagerPhaseApproval.Type;
+
 export const ClientThreadTurnStartCommand = Schema.Struct({
+  managerPhaseApproval: Schema.optionalKey(ManagerPhaseApproval),
   type: Schema.Literal("thread.turn.start"),
   remotePeerLimits: Schema.optionalKey(PeerMessageLimits),
   commandId: CommandId,

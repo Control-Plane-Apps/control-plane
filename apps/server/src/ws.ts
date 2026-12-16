@@ -40,6 +40,8 @@ import {
   type EditorId,
   type FileManagerRevealKind,
   type OrchestrationClientOrigin,
+  AuthAccessWriteScope,
+  type ManagerPhaseApproval,
   type OrchestrationCommand,
   type GitActionProgressEvent,
   VcsRepositoryDetectionError,
@@ -551,11 +553,12 @@ const makeWsRpcLayer = (
         clientOrigin.surface !== undefined || clientOrigin.appVersion !== undefined;
       const dispatchFromClient: OrchestrationEngine.OrchestrationEngineShape["dispatch"] = (
         command,
+        options,
       ) =>
-        orchestrationEngine.dispatch(
-          command,
-          hasClientOrigin ? { origin: clientOrigin } : undefined,
-        );
+        orchestrationEngine.dispatch(command, {
+          ...options,
+          ...(hasClientOrigin ? { origin: clientOrigin } : {}),
+        });
       const recordClientCommandAnalytics = (command: OrchestrationCommand) => {
         switch (command.type) {
           case "thread.create":
@@ -1826,11 +1829,15 @@ const makeWsRpcLayer = (
 
       const dispatchNormalizedCommand = (
         normalizedCommand: OrchestrationCommand,
+        approval?: ManagerPhaseApproval,
       ): Effect.Effect<{ readonly sequence: number }, OrchestrationDispatchCommandError> => {
         const dispatchEffect =
           normalizedCommand.type === "thread.turn.start" && normalizedCommand.bootstrap
             ? dispatchBootstrapTurnStart(normalizedCommand)
-            : dispatchFromClient(normalizedCommand).pipe(
+            : dispatchFromClient(
+                normalizedCommand,
+                approval ? { managerPhaseApproval: approval } : undefined,
+              ).pipe(
                 Effect.tap(({ sequence }) =>
                   // Returning from thread.create is the handoff point at which
                   // clients may start resources for the new incarnation. Use
@@ -1929,6 +1936,19 @@ const makeWsRpcLayer = (
             ORCHESTRATION_WS_METHODS.dispatchCommand,
             Effect.gen(function* () {
               yield* ProjectCloneTracker.rejectCommandsDuringClone(projectCloneTracker, command);
+              const approval =
+                command.type === "thread.turn.start" ? command.managerPhaseApproval : undefined;
+              if (
+                approval &&
+                (!currentSession.scopes.includes(AuthAccessWriteScope) ||
+                  command.type !== "thread.turn.start" ||
+                  command.bootstrap ||
+                  command.message.source)
+              ) {
+                return yield* new OrchestrationDispatchCommandError({
+                  message: "Phase approval requires a direct administrative coordinator turn.",
+                });
+              }
               const normalizedCommand = yield* normalizeDispatchCommand(command);
               // Archive removes the thread from the client, so this transport
               // closes its session and terminals after the command lands.
@@ -1956,7 +1976,7 @@ const makeWsRpcLayer = (
                     ),
                   )
                 : false;
-              const result = yield* dispatchNormalizedCommand(normalizedCommand).pipe(
+              const result = yield* dispatchNormalizedCommand(normalizedCommand, approval).pipe(
                 Effect.tapError(() => cleanupFailedUploadedAttachments(command, normalizedCommand)),
               );
               yield* recordClientCommandAnalytics(normalizedCommand);

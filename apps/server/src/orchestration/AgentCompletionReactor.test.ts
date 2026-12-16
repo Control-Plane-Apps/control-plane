@@ -1,3 +1,5 @@
+import { managerPhases } from "./managerPhases.ts";
+import { AgentAdmission } from "../agentMachines/admission.ts";
 import {
   REACH_RESULT_ACTIVITY_KIND,
   CheckpointRef,
@@ -408,6 +410,152 @@ const M = (id: string) => MessageId.make(id);
 const A = (id: string) => ThreadId.make(id);
 
 describe("AgentCompletionReactor", () => {
+  it.effect(
+    "advances an approved manager phase once after capacity returns without another prompt",
+    () => {
+      let available = false;
+      let finalRefusal: string | null = "Capacity changed before commit";
+      const admission = Layer.mock(AgentAdmission)({
+        refill: { notify: Effect.void, retry: (attempt) => attempt },
+        inspect: () =>
+          Effect.sync(() =>
+            available
+              ? {
+                  offer: { environmentId: "local", expiresAt: 9999999999999, headroom: 1 },
+                  peak: { bytes: 1, millicores: 1 },
+                }
+              : { reason: "Capacity held" },
+          ),
+        reserve: () => Effect.succeed(() => Effect.sync(() => finalRefusal)),
+        reconcile: () => Effect.succeed(false),
+      });
+      return Effect.gen(function* () {
+        const f = yield* makeFixture;
+        const sql = yield* SqlClient.SqlClient;
+        const phases = managerPhases(sql);
+        const manager = A("manager"),
+          worker = A("worker"),
+          requestId = M("request-1");
+        yield* f.createProject;
+        yield* f.createThread(manager, "Manager", { pinned: true, createdBy: COORDINATOR });
+        yield* f.createThread(worker, "Worker", { createdBy: manager });
+        yield* f.request(worker, requestId, manager);
+        const second = A("second"),
+          secondId = M("second-request");
+        yield* f.createThread(second, "Second", { createdBy: manager });
+        yield* f.request(second, secondId, manager);
+        const grant = {
+          projectId: PROJECT,
+          managerId: manager,
+          coordinatorId: COORDINATOR,
+          destinationId: "local",
+          decisionId: "decision",
+          assignmentId: "assignment",
+          phaseId: "verify",
+          action: "Verify",
+          results: [{ workerId: worker, requestId }],
+        };
+        const source = {
+          kind: "agent" as const,
+          threadId: COORDINATOR,
+          threadTitle: "Personal",
+          replyPath: [COORDINATOR],
+          replyTo: COORDINATOR,
+        };
+        yield* f.engine.dispatch(
+          {
+            type: "thread.turn.start",
+            commandId: CommandId.make("decision"),
+            threadId: COORDINATOR,
+            message: { messageId: M("approval"), role: "user", text: "Continue", attachments: [] },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdAt: yield* f.now,
+          },
+          {
+            managerPhaseApproval: {
+              ...grant,
+              results: [
+                { workerId: worker, requestId },
+                { workerId: second, requestId: secondId },
+              ],
+            },
+          },
+        );
+        yield* f.finishTurn(COORDINATOR, T("approval-turn"), "Approved");
+        const [entry] = yield* phases.evidence(PROJECT, COORDINATOR);
+        assert.ok(entry);
+        const id = entry.requestId;
+        assert.deepStrictEqual(yield* phases.evidence(PROJECT, worker), []);
+        assert.strictEqual(yield* phases.bind(id, PROJECT, manager, "different", source), false);
+        assert.strictEqual(yield* phases.bind(id, PROJECT, manager, grant.action, source), true);
+        for (const phaseId of ["held", "stopped"]) {
+          const other = yield* phases.approve({ ...grant, phaseId });
+          assert.ok(other);
+          yield* phases.bind(other, PROJECT, manager, grant.action, source);
+          if (phaseId === "held") yield* phases.hold(other, "Approval outstanding");
+          else yield* phases.stop(other, "Stop");
+        }
+        yield* f.withReactor((drain) =>
+          Effect.gen(function* () {
+            yield* f.finishTurn(worker, T("worker-turn"), "Finished");
+            yield* drain;
+            yield* f.finishTurn(manager, T("first-turn"), "First result");
+            yield* drain;
+            assert.strictEqual(yield* phases.reason(id), "Waiting for verified worker results");
+            yield* f.finishTurn(second, T("late-worker"), "Second result");
+            yield* drain;
+            yield* f.finishTurn(manager, T("manager-turn"), "Batch finished");
+            yield* drain;
+            assert.strictEqual(yield* f.turnStartsOf(id), 0);
+            assert.strictEqual((yield* phases.waiting(PROJECT))[0]?.blocker, "Capacity held");
+          }),
+        );
+        yield* f.withReactor((drain) =>
+          Effect.gen(function* () {
+            available = true;
+            yield* TestClock.adjust("5 seconds");
+            yield* drain;
+            assert.strictEqual(yield* f.turnStartsOf(id), 0);
+            assert.strictEqual(
+              (yield* phases.waiting(PROJECT))[0]?.blocker,
+              "Capacity changed before commit",
+            );
+            finalRefusal = null;
+            yield* TestClock.adjust("5 seconds");
+            yield* drain;
+            assert.strictEqual(yield* f.turnStartsOf(id), 1);
+            assert.strictEqual(
+              (yield* phases.evidence(PROJECT, manager))[0]?.blocker,
+              "Start accepted. Awaiting proof of adoption.",
+            );
+            yield* f.finishTurn(manager, T("verify-turn"), "Verified");
+            yield* drain;
+          }),
+        );
+        yield* f.withReactor((drain) => drain);
+        assert.strictEqual(yield* f.turnStartsOf(id), 1);
+        assert.strictEqual(yield* phases.approve(grant), null);
+        assert.deepStrictEqual(
+          (yield* phases.waiting(PROJECT)).map((p) => p.blocker),
+          ["Approval outstanding"],
+        );
+        const stopped = yield* phases.approve({ ...grant, phaseId: "interrupt" });
+        assert.ok(stopped);
+        yield* phases.bind(stopped, PROJECT, manager, grant.action, source);
+        yield* f.dispatch({
+          type: "thread.session.stop",
+          threadId: manager,
+          commandId: CommandId.make("stop-manager"),
+          createdAt: yield* f.now,
+        });
+        yield* f.withReactor((drain) => drain);
+        assert.strictEqual(yield* phases.reason(stopped), "Stopped after approval");
+        assert.strictEqual(yield* f.turnStartsOf(stopped), 0);
+      }).pipe(Effect.provide(EngineLayer.pipe(Layer.provideMerge(admission))));
+    },
+  );
+
   test(
     "keeps a coordinator's answer to the Assistant on another server instead of appending it",
     Effect.gen(function* () {
