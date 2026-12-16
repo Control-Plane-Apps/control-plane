@@ -1,3 +1,4 @@
+import { makeStatusOwnership } from "./statusOwnership.ts";
 /**
  * Handles a Status decision's deadline once it passes without a reply.
  * Fork-owned. (A user's `Re:` reply is recorded by the decider with the
@@ -59,11 +60,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
-import {
-  makeStatusPlacements,
-  projectRemoteAgent,
-  withStatusPlacements,
-} from "../agentMachines/statusPlacements.ts";
+import { projectRemoteAgent, withStatusPlacements } from "../agentMachines/statusPlacements.ts";
 import { statusDecisionNudgeAt } from "./statusFreshness.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -275,7 +272,7 @@ export function statusStallText(status: ProjectStatus, stall: StatusStall): stri
 }
 
 export const make = Effect.gen(function* () {
-  const placements = yield* makeStatusPlacements;
+  const placements = yield* makeStatusOwnership;
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const sql = yield* SqlClient.SqlClient;
   const projects = yield* ProjectionProjectRepository;
@@ -485,13 +482,17 @@ export const make = Effect.gen(function* () {
     );
     const stallMinutes = statusStallMinutesOf((yield* settings.getSettings).statusStallMinutes);
     const records = stallCandidates(rows).some((entry) => entry.status.agents?.length)
-      ? yield* placements
+      ? yield* placements(rows)
       : [];
     const recordsByProject = Map.groupBy(records, (record) => record.homeProjectId);
     const stallRows = records.length
       ? rows.map((row) => {
           if (!row.assistant?.statuses) return row;
-          const agents = recordsByProject.get(row.projectId)?.map(projectRemoteAgent) ?? [];
+          const agents =
+            recordsByProject
+              .get(row.projectId)
+              ?.filter((record) => record.statusOwnerId)
+              .map(projectRemoteAgent) ?? [];
           return {
             ...row,
             assistant: {

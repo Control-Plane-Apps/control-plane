@@ -176,7 +176,7 @@ function nextStatusVersion(prior: string | undefined, now: string): string {
 export type StatusPlacement = {
   readonly threadId: string;
   readonly homeProjectId: string;
-  readonly creatorThreadId: string;
+  readonly statusOwnerId: string | null;
 };
 export function applyStatusUpsert(input: {
   readonly readModel: OrchestrationReadModel;
@@ -233,9 +233,12 @@ export function applyStatusUpsert(input: {
               (record) =>
                 record.threadId === threadId &&
                 record.homeProjectId === input.projectId &&
-                record.creatorThreadId === project?.assistant?.coordinatorThreadId,
+                record.statusOwnerId != null &&
+                record.statusOwnerId === project?.assistant?.coordinatorThreadId,
             )
-          : thread.projectId !== input.projectId || thread.deletedAt !== null
+          : thread.projectId !== input.projectId ||
+            thread.deletedAt !== null ||
+            input.placements?.some((record) => record.threadId === threadId)
       ) {
         return `'${threadId}' is not a thread in this Project.`;
       }
