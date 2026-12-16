@@ -1,5 +1,5 @@
 import { runningOnPreviousAccount } from "../claudePlans/running.ts";
-import { join } from "node:path";
+import * as NodePath from "node:path";
 import { ClaudePlanAssignment, CLAUDE_PLAN_PEER_PATH } from "../claudePlans/peer.ts";
 import { claudeAccountIdentity, probeClaudeAccounts } from "../claudePlans/accounts.ts";
 import { ClaudePlanChoiceStore } from "../claudePlans/choiceStore.ts";
@@ -134,7 +134,7 @@ const receivePlan = Effect.gen(function* () {
   const { instanceId, role, revision, identity } = body.value;
   const stateDir = (yield* ServerConfig).stateDir;
   const appliedAccount = yield* Effect.sync(() => {
-    const store = new ClaudePlanChoiceStore(join(stateDir, "claude-plan-choices.sqlite"));
+    const store = new ClaudePlanChoiceStore(NodePath.join(stateDir, "claude-plan-choices.sqlite"));
     try {
       return store.appliedAccount(owner, self, instanceId, role, revision, identity);
     } finally {
@@ -153,7 +153,7 @@ const receivePlan = Effect.gen(function* () {
     (entry) => entry.email && claudeAccountIdentity(entry.email) === identity,
   );
   const result = yield* Effect.try(() => {
-    const store = new ClaudePlanChoiceStore(join(stateDir, "claude-plan-choices.sqlite"));
+    const store = new ClaudePlanChoiceStore(NodePath.join(stateDir, "claude-plan-choices.sqlite"));
     try {
       return store.receive(
         owner,
