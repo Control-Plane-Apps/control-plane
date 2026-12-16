@@ -48,7 +48,7 @@ export function evaluateCapacity(
   projectId: string,
   now: number,
   claims: readonly Claim[],
-  estimate?: AgentWorkloadEstimate,
+  estimate?: AgentWorkloadEstimate | typeof resources.Type,
 ): Decision {
   if (sample.environmentId !== environmentId) return { reason: "wrong capacity controller" };
   if (
@@ -93,26 +93,41 @@ export const makeAdmission = Effect.gen(function* () {
   const file = path.join((yield* ServerConfig).stateDir, "agent-capacity.json");
   const environmentId = yield* (yield* ServerEnvironment).getEnvironmentId;
 
-  const inspect = (projectId: string, estimate?: AgentWorkloadEstimate) =>
+  const checkCapacity = (
+    projectId: string,
+    estimate?: AgentWorkloadEstimate | typeof resources.Type,
+    reserved?: { threadId: string; requestId: string },
+  ) =>
     Effect.gen(function* () {
+      const claims =
+        yield* sql<Claim>`SELECT thread_id, request_id, peak_bytes, peak_millicores FROM agent_admission`;
+      // Only the reservation inserted in this transaction may be excluded.
+      const otherClaims = reserved
+        ? claims.filter(
+            (c) => c.thread_id !== reserved.threadId || c.request_id !== reserved.requestId,
+          )
+        : claims;
+      if (reserved && otherClaims.length !== claims.length - 1)
+        return { reason: "missing destination reservation" } as const;
       const info = yield* fs.stat(file);
       if (info.type !== "File" || info.size > 1048576n)
         return { reason: "invalid capacity publication" } as const;
       const sample = yield* fs.readFileString(file).pipe(Effect.flatMap(decode));
-      const claims =
-        yield* sql<Claim>`SELECT thread_id, request_id, peak_bytes, peak_millicores FROM agent_admission`;
       return evaluateCapacity(
         sample,
         environmentId,
         projectId,
         yield* Clock.currentTimeMillis,
-        claims,
+        otherClaims,
         estimate,
       );
     }).pipe(
       Effect.timeout("1 second"),
       Effect.orElseSucceed((): Decision => ({ reason: "capacity controller unavailable" })),
     );
+
+  const inspect = (projectId: string, estimate?: AgentWorkloadEstimate) =>
+    checkCapacity(projectId, estimate);
 
   // A deferred local create can resume after a restart without its original arguments.
   const decodeEstimate = Schema.decodeUnknownEffect(Schema.fromJsonString(AgentWorkloadEstimate));
@@ -146,7 +161,20 @@ export const makeAdmission = Effect.gen(function* () {
       if ("reason" in decision) return decision.reason;
       yield* sql`INSERT INTO agent_admission (thread_id, request_id, peak_bytes, peak_millicores)
       VALUES (${threadId}, ${requestId}, ${decision.peak.bytes}, ${decision.peak.millicores})`;
-      return null;
+      // Re-read the destination publication as the final operation under
+      // SQLite's writer lock. Roll back the whole turn on a new hold, an
+      // expired offer, or an increase beyond the amount actually reserved.
+      return checkCapacity(projectId, decision.peak, { threadId, requestId }).pipe(
+        Effect.map((latest) => {
+          if ("reason" in latest) return latest.reason;
+          if (
+            latest.peak.bytes > decision.peak.bytes ||
+            latest.peak.millicores > decision.peak.millicores
+          )
+            return "destination demand changed during admission";
+          return null;
+        }),
+      );
     });
 
   // Called after projection, in the event transaction. A Stop request by

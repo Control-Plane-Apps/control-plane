@@ -223,6 +223,32 @@ describe("OrchestrationEngine", () => {
         await publish("hold");
         await expect(dispatch(start("alpha"))).rejects.toThrow(/hold/);
         await publish();
+        // Readiness is advisory. Revoke the destination after the claim
+        // is inserted but before the transaction can release a provider turn.
+        const reserve = system.admission.reserve;
+        const gate = vi
+          .spyOn(system.admission, "reserve")
+          .mockImplementationOnce((...args) =>
+            reserve(...args).pipe(Effect.tap(() => Effect.promise(() => publish("hold")))),
+          );
+        try {
+          await expect(dispatch(start("beta"))).rejects.toThrow(/hold/);
+          await system.run(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              expect(yield* sql`SELECT thread_id FROM agent_admission`).toEqual([]);
+              expect(
+                yield* sql`SELECT command_id FROM orchestration_command_receipts WHERE command_id = 'cp-agent-message:beta'`,
+              ).toEqual([]);
+              expect(
+                yield* sql`SELECT event_type FROM orchestration_events WHERE command_id = 'cp-agent-message:beta'`,
+              ).toEqual([]);
+            }),
+          );
+        } finally {
+          gate.mockRestore();
+        }
+        await publish();
         // A linked shell has no local creation estimate. Enforce the forecast on the start itself.
         await expect(
           system.run(

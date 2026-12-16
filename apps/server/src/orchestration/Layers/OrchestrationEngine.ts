@@ -481,6 +481,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   return yield* new OrchestrationProjectMoveFencedError({ projectId });
                 }
               }
+              let finalCheck: Effect.Effect<string | null> | undefined;
               if (firstAgentTurn) {
                 const thread = commandReadModel.threads.find((t) => t.id === command.threadId);
                 // A deferred create can leave an empty shell visible to Stop.
@@ -501,7 +502,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     commandType: command.type,
                     detail: "The agent was stopped before its first turn.",
                   });
-                const reason =
+                const reservation =
                   admission && thread
                     ? yield* admission.reserve(
                         thread.projectId,
@@ -510,7 +511,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                         envelope.agentEstimate,
                       )
                     : "capacity controller unavailable";
-                if (reason) return yield* new AgentCapacityDeferred({ detail: reason });
+                if (typeof reservation === "string")
+                  return yield* new AgentCapacityDeferred({ detail: reservation });
+                finalCheck = reservation;
               }
               const committedEvents: OrchestrationEvent[] = [];
               const attachmentCleanups: Effect.Effect<void>[] = [];
@@ -557,6 +560,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 `;
               }
 
+              if (finalCheck) {
+                const refusal = yield* finalCheck;
+                if (refusal) return yield* new AgentCapacityDeferred({ detail: refusal });
+              }
               return {
                 committedEvents,
                 attachmentCleanups,

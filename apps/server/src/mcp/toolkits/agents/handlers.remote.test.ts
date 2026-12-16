@@ -132,6 +132,7 @@ interface HarnessInput {
   readonly caller: ThreadId;
   readonly threads?: ReadonlyArray<OrchestrationThreadShell>;
   readonly placement: PlacementInputs;
+  readonly peerHold?: boolean;
   readonly firstShortage?: "local" | "peer";
   readonly failPeerOn?: ReadonlyArray<"thread.create" | "thread.turn.start">;
 }
@@ -167,6 +168,10 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
       if (command.type === "thread.turn.start") {
         started.push(estimate);
         attempts.push(command.commandId);
+        if (input.peerHold)
+          return Effect.fail(
+            new PeerError({ kind: "deferred", detail: "capacity controller: hold" }),
+          );
         if (input.firstShortage === "peer" && attempts.length === 1)
           return Deferred.succeed(blocked, undefined).pipe(
             Effect.andThen(
@@ -615,6 +620,31 @@ describe("cp_agent_create placement", () => {
       expect(error.message).toContain("Could not reach");
       expect(types(h.commands)).toEqual([]);
     }),
+  );
+
+  it.effect(
+    "isolates a final host hold without moving a bound request or blocking other work",
+    () =>
+      Effect.gen(function* () {
+        const candidates = [localCandidate(3), miniCandidate()];
+        const h = yield* makeHarness({
+          caller: COORDINATOR_ID,
+          peerHold: true,
+          placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+        });
+        const result = yield* h
+          .create({ title: "Bound", message: "go", machine: "mini" })
+          .pipe(Effect.flip);
+        expect(result.message).toContain("hold");
+        expect(types(h.peer.commands)).toEqual(["thread.create"]);
+        expect(h.commands).toEqual([]);
+        expect(h.attempts).toHaveLength(1);
+        candidates[1] = miniCandidate(0, "capacity controller: hold");
+        const independent = yield* h.create({ title: "Other", message: "go" });
+        expect(independent.machineLabel).toBeNull();
+        expect(types(h.commands).filter((t) => t === "thread.turn.start")).toHaveLength(1);
+        expect(types(h.peer.commands)).toEqual(["thread.create"]);
+      }),
   );
 
   it.effect("never falls back for an explicit machine", () =>
