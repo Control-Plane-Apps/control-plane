@@ -204,6 +204,27 @@ it.effect(
           expect(result._tag).toBe("Failure");
           expect(yield* dst.fs.exists(targetFile)).toBe(false);
         }
+        // A swapped block must fail before a destination file is linked.
+        let verificationPass = 0;
+        const swapped: ReadHistory = (index) => {
+          if (index === 0) verificationPass++;
+          return verificationPass === 2 && index === 1 ? Effect.succeed("d3Jvbmc=") : read(index);
+        };
+        expect(
+          (yield* Effect.result(
+            dst.data.install(
+              destination,
+              "aborted-staging",
+              bundle,
+              undefined,
+              true,
+              false,
+              undefined,
+              swapped,
+            ),
+          ))._tag,
+        ).toBe("Failure");
+        expect(yield* dst.fs.exists(targetFile)).toBe(false);
         // Refuse the next page after the first restore transaction commits.
         let passes = 0;
         const interrupted: ReadHistory = (index) => {

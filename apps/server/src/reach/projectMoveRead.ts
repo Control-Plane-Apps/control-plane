@@ -66,7 +66,21 @@ export const projectionDigest = Effect.fnUntraced(function* (
   canonical: (value: unknown) => string,
 ) {
   const digest = NodeCrypto.createHash("sha256");
-  const add = (value: unknown) => digest.update(canonical(value)).update("\n");
+  // The replay schema can reorder object keys inside stored JSON. Compare
+  // their values while keeping plain text columns byte-sensitive.
+  const add = (value: Record<string, unknown> | string | null) => {
+    if (value && typeof value === "object") {
+      const fields = Object.entries(value).map(([name, field]) => {
+        if (!name.endsWith("_json") || typeof field !== "string") return [name, field];
+        try {
+          return [name, JSON.parse(field) as unknown];
+        } catch {
+          return [name, field];
+        }
+      });
+      digest.update(canonical(Object.fromEntries(fields))).update("\n");
+    } else digest.update(canonical(value)).update("\n");
+  };
   const [thread] = yield* sql<{ project_id: string; worktree_path: string | null }>`
     SELECT * FROM projection_threads WHERE thread_id=${threadId}`;
   const [session] = yield* sql<{ status: string; active_turn_id: string | null }>`

@@ -43,9 +43,15 @@ export const exportAttachment = (
         const digest = NodeCrypto.createHash("sha256");
         for (let position = 0; position < size; position += blockSize) {
           const bytes = Buffer.allocUnsafe(Math.min(size - position, blockSize));
-          const { bytesRead } = yield* io(() => handle.read(bytes, 0, bytes.length, position));
-          if (bytesRead !== bytes.length)
-            return yield* new AttachmentError({ message: "Short attachment read." });
+          let offset = 0;
+          while (offset < bytes.length) {
+            const { bytesRead } = yield* io(() =>
+              handle.read(bytes, offset, bytes.length - offset, position + offset),
+            );
+            if (!bytesRead)
+              return yield* new AttachmentError({ message: "Short attachment read." });
+            offset += bytesRead;
+          }
           digest.update(bytes);
           if (send) yield* send(bytes.toString("base64"));
         }
@@ -99,6 +105,10 @@ export const importAttachment = Effect.fnUntraced(function* (
         return digest.digest("hex");
       }),
     (handle) => (handle ? close(handle) : Effect.void),
+  ).pipe(
+    Effect.onError(() =>
+      stage ? Effect.promise(() => NodeFSP.rm(temp, { force: true })) : Effect.void,
+    ),
   );
   if (existing && (yield* exportAttachment(target, size)) !== hash)
     return yield* new AttachmentError({

@@ -212,7 +212,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
   type Receipt = ProjectMoveBundle["receipts"][number];
   const executionReceipts = (id: string, after: string) => sql<Receipt>`
     SELECT command_id AS commandId, aggregate_kind AS aggregateKind, aggregate_id AS aggregateId,
-      accepted_at AS acceptedAt, status, error FROM orchestration_command_receipts
+      accepted_at AS acceptedAt, status, error FROM orchestration_command_receipts INDEXED BY sqlite_autoindex_orchestration_command_receipts_1
     WHERE command_id > ${after} AND ((aggregate_kind='project' AND aggregate_id=${id}
         AND (command_id GLOB 'cp-schedule-run:*' OR command_id GLOB 'cp-status:*'))
        OR (aggregate_kind='thread' AND aggregate_id IN (
@@ -549,7 +549,28 @@ export const makeProjectMoveData = Effect.gen(function* () {
     const head = yield* engine.latestSequence;
     const deletedIds = new Set<ThreadId>();
     const replay = Effect.fnUntraced(function* (apply: boolean) {
-      const reader = historyReader(bundle, read);
+      // Check each block before applying it, even if a staged file was
+      // replaced after the validation pass. Claims expire with the fence.
+      const checkedRead =
+        read &&
+        Effect.fnUntraced(function* (index: number) {
+          const text = yield* read(index);
+          const identity = hash([id, moveId, digest, index]);
+          const proof = sha256Hex(Buffer.from(text));
+          if (!apply)
+            yield* sql`INSERT INTO project_move_history_claims(kind,identity,owner,proof,project_id,move_id)
+          VALUES('archive-block',${identity},${id},${proof},${id},${moveId})
+          ON CONFLICT(kind,identity) DO UPDATE SET proof=excluded.proof
+          WHERE project_id=excluded.project_id AND move_id=excluded.move_id`;
+          else {
+            const [verified] = yield* sql`SELECT 1 FROM project_move_history_claims
+            WHERE kind='archive-block' AND identity=${identity} AND project_id=${id}
+            AND move_id=${moveId} AND proof=${proof}`;
+            if (!verified) return yield* fail("A staged history block changed after verification.");
+          }
+          return text;
+        });
+      const reader = historyReader(bundle, checkedRead);
       let threadIndex = -1;
       let current: ThreadId | undefined;
       let cursor = 0;
