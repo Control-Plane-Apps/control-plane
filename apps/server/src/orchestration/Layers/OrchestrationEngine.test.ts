@@ -62,7 +62,8 @@ import {
   type OrchestrationProjectionPipelineShape,
 } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
-import { admissionLayer } from "../../agentMachines/admission.ts";
+import { agentStopId } from "../agentProtocol.ts";
+import { AgentAdmission, admissionLayer } from "../../agentMachines/admission.ts";
 import { ServerEnvironment } from "../../environment/ServerEnvironment.ts";
 import { ServerConfig } from "../../config.ts";
 
@@ -126,6 +127,7 @@ async function createOrchestrationSystem(
   const snapshotQuery = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
   return {
     engine,
+    admission: await runtime.runPromise(Effect.service(AgentAdmission)),
     stateDir: (await runtime.runPromise(Effect.service(ServerConfig))).stateDir,
     readModel: () => runtime.runPromise(snapshotQuery.getSnapshot()),
     readThread: (threadId: ThreadId) =>
@@ -348,6 +350,111 @@ describe("OrchestrationEngine", () => {
       }
     },
   );
+
+  it("refills a different Project after an owned pending Stop and fences a stopped shell across restart", async () => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "admission-stop-"));
+    const db = NodePath.join(dir, "state.sqlite");
+    let system = await createOrchestrationSystem(db);
+    const dispatch = (command: OrchestrationCommand) => system.run(system.engine.dispatch(command));
+    const manager = ThreadId.make("manager");
+    const demand = { bytes: 1024, millicores: 250 };
+    const publish = () => {
+      const sampledAt = Date.now();
+      return NodeFSP.writeFile(
+        NodePath.join(system.stateDir, "agent-capacity.json"),
+        JSON.stringify({
+          environmentId: "test-host",
+          state: "admit",
+          sampledAt,
+          expiresAt: sampledAt + 15000,
+          available: demand,
+          projects: { a: demand, b: demand, c: demand },
+          accounted: {},
+        }),
+      );
+    };
+    const start = (id: string): OrchestrationCommand => ({
+      type: "thread.turn.start",
+      threadId: ThreadId.make(id),
+      commandId: CommandId.make("cp-agent-start:" + id),
+      message: {
+        messageId: MessageId.make("cp-agent-message:" + id),
+        role: "user",
+        text: "Synthetic",
+        attachments: [],
+        source: { kind: "agent", threadId: manager, replyTo: manager },
+      },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      createdAt: now(),
+    });
+    try {
+      for (const id of ["a", "b", "c"]) {
+        const projectId = ProjectId.make(id);
+        await dispatch({
+          type: "project.create",
+          projectId,
+          commandId: CommandId.make("project-" + id),
+          title: id,
+          workspaceRoot: NodePath.join(dir, id),
+          createdAt: now(),
+        });
+        await dispatch({
+          type: "thread.create",
+          threadId: ThreadId.make(id),
+          projectId,
+          commandId: CommandId.make("create-" + id),
+          title: id,
+          createdAt: now(),
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+      }
+      await publish();
+      const first = await dispatch(start("a"));
+      await expect(dispatch(start("c"))).rejects.toThrow(/insufficient/);
+      await dispatch({
+        type: "thread.session.stop",
+        threadId: ThreadId.make("c"),
+        commandId: CommandId.make("stop-c"),
+        createdAt: now(),
+      });
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      await publish();
+      await expect(dispatch(start("c"))).rejects.toThrow(/stopped before/);
+      const stop = (owner: string) => dispatch({
+        type: "thread.turn.interrupt",
+        threadId: ThreadId.make("a"),
+        commandId: CommandId.make(agentStopId(owner, "a", "cp-agent-message:a")),
+        createdAt: now(),
+      });
+      await stop("other");
+      await expect(dispatch(start("b"))).rejects.toThrow(/insufficient/);
+      const refused = Promise.withResolvers<void>();
+      const waiting = system.run(system.admission.refill.retry(
+        system.engine.dispatch(start("b")).pipe(
+          Effect.tapError(() => Effect.sync(() => refused.resolve())),
+        ),
+        (error) => error._tag === "AgentCapacityDeferred",
+      ));
+      await refused.promise;
+      await stop(manager);
+      const second = await waiting;
+      expect(await dispatch(start("b"))).toEqual(second);
+      expect(await dispatch(start("a"))).toEqual(first);
+      await system.run(Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        expect(yield* sql`SELECT thread_id FROM agent_admission`).toEqual([{ thread_id: "b" }]);
+      }));
+    } finally {
+      await system.dispose();
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
 
   it("keeps a Project fenced across restart and retries the same command after rollback", async () => {
     const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "coordinator-fence-"));

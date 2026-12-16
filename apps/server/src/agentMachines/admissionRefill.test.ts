@@ -1,0 +1,57 @@
+import { it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import { TestClock } from "effect/testing";
+import { expect } from "vite-plus/test";
+import { makeAdmissionRefill } from "./admissionRefill.ts";
+
+it.effect("does not lose a release between a refused attempt and parking", () =>
+  Effect.gen(function* () {
+    const refill = yield* makeAdmissionRefill;
+    let calls = 0;
+    const attempt = Effect.gen(function* () {
+      if (++calls === 1) {
+        yield* refill.notify;
+        return yield* Effect.fail("busy");
+      }
+      return "accepted";
+    });
+    expect(yield* refill.retry(attempt, (e) => e === "busy")).toBe("accepted");
+    expect(calls).toBe(2);
+  }),
+);
+
+it.effect("cancellation removes a waiter even when another Project refills", () =>
+  Effect.gen(function* () {
+    const refill = yield* makeAdmissionRefill;
+    const attempted = yield* Deferred.make<void>();
+    let calls = 0;
+    const attempt = Effect.gen(function* () {
+      calls++;
+      yield* Deferred.succeed(attempted, undefined);
+      return yield* Effect.fail("busy");
+    });
+    const fiber = yield* refill.retry(attempt, () => true).pipe(Effect.forkChild);
+    yield* Deferred.await(attempted);
+    yield* Fiber.interrupt(fiber);
+    yield* refill.notify;
+    yield* TestClock.adjust("2 seconds");
+    expect(calls).toBe(1);
+  }),
+);
+
+it.effect("rechecks external capacity and propagates a lost authorization", () =>
+  Effect.gen(function* () {
+    const refill = yield* makeAdmissionRefill;
+    let calls = 0;
+    const attempt = Effect.suspend(() => Effect.fail(++calls === 1 ? "busy" : "unauthorized"));
+    const fiber = yield* refill.retry(attempt, (e) => e === "busy").pipe(
+      Effect.flip,
+      Effect.forkChild,
+    );
+    yield* TestClock.adjust("1 second");
+    expect(yield* Fiber.join(fiber)).toBe("unauthorized");
+    expect(calls).toBe(2);
+  }),
+);

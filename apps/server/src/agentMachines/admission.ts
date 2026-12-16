@@ -8,6 +8,8 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { AGENT_STOP_PREFIX } from "../orchestration/agentProtocol.ts";
+import { CPU_SHORTAGE, MEMORY_SHORTAGE, makeAdmissionRefill } from "./admissionRefill.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 
@@ -60,8 +62,8 @@ export function evaluateCapacity(
     bytes -= Math.max(0, claim.peak_bytes - (credit?.bytes ?? 0));
     millicores -= Math.max(0, claim.peak_millicores - (credit?.millicores ?? 0));
   }
-  if (bytes < peak.bytes) return { reason: "insufficient memory after pending demand" };
-  if (millicores < peak.millicores) return { reason: "insufficient CPU after pending demand" };
+  if (bytes < peak.bytes) return { reason: MEMORY_SHORTAGE };
+  if (millicores < peak.millicores) return { reason: CPU_SHORTAGE };
   return {
     peak,
     offer: {
@@ -74,6 +76,7 @@ export function evaluateCapacity(
 
 export const makeAdmission = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const refill = yield* makeAdmissionRefill;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const file = path.join((yield* ServerConfig).stateDir, "agent-capacity.json");
@@ -110,30 +113,56 @@ export const makeAdmission = Effect.gen(function* () {
       return null;
     });
 
+  // Called after projection, in the event transaction. A Stop request by
+  // itself is not proof that a running provider has relinquished capacity.
   const reconcile = (event: OrchestrationEvent) =>
     Effect.gen(function* () {
       if (event.type === "thread.session-set") {
         const status = event.payload.session.status;
         if (status === "running") {
           yield* sql`UPDATE agent_admission SET running = 1 WHERE thread_id = ${event.aggregateId}`;
-          return;
+          return false;
         }
-        if (status === "starting") return;
-        // Provider setup can publish ready before it adopts the first turn.
+        if (status === "starting") return false;
         if (status === "ready" || status === "idle") {
-          yield* sql`DELETE FROM agent_admission WHERE thread_id = ${event.aggregateId} AND running = 1`;
-          return;
+          const released = yield* sql`DELETE FROM agent_admission
+            WHERE thread_id = ${event.aggregateId} AND running = 1 RETURNING thread_id`;
+          return released.length > 0;
         }
+      } else if (event.type === "thread.turn-interrupt-requested") {
+        if (event.payload.turnId !== undefined || !event.commandId?.startsWith(AGENT_STOP_PREFIX))
+          return false;
+        const released = yield* sql`DELETE FROM agent_admission
+          WHERE thread_id = ${event.aggregateId} AND running = 0
+          AND EXISTS (
+            SELECT 1 FROM projection_thread_messages m
+            WHERE m.thread_id = agent_admission.thread_id AND m.message_id = agent_admission.request_id
+              AND json_extract(m.source_json, '$.kind') = 'agent'
+              AND ${event.commandId} = ${AGENT_STOP_PREFIX} || json_extract(m.source_json, '$.replyTo')
+                || ':' || m.thread_id || ':' || m.message_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM projection_turns p WHERE p.thread_id = agent_admission.thread_id
+              AND p.pending_message_id = agent_admission.request_id AND p.state = 'pending'
+          ) RETURNING thread_id`;
+        return released.length > 0;
       } else if (event.type === "thread.activity-appended") {
         const { kind, payload } = event.payload.activity;
-        if (kind === "provider.turn.start.failed" && isFailure(payload))
-          yield* sql`DELETE FROM agent_admission WHERE thread_id = ${event.aggregateId}
-            AND request_id = ${payload.requestId}`;
-        return;
-      } else if (event.type !== "thread.deleted" && event.type !== "thread.archived") return;
-      yield* sql`DELETE FROM agent_admission WHERE thread_id = ${event.aggregateId}`;
+        if (!isFailure(payload)) return false;
+        const dropped = kind === "agent-send.dropped" &&
+          event.commandId === "cp-stopped-start:" + payload.requestId;
+        if (!dropped && kind !== "provider.turn.start.failed" && kind !== "context-compaction")
+          return false;
+        const released = yield* sql`DELETE FROM agent_admission
+          WHERE thread_id = ${event.aggregateId} AND request_id = ${payload.requestId}
+            AND running = 0 RETURNING thread_id`;
+        return released.length > 0;
+      } else if (event.type !== "thread.deleted" && event.type !== "thread.archived") return false;
+      const released = yield* sql`DELETE FROM agent_admission
+        WHERE thread_id = ${event.aggregateId} RETURNING thread_id`;
+      return released.length > 0;
     });
-  return { inspect, reserve, reconcile };
+  return { inspect, reserve, reconcile, refill };
 });
 
 export class AgentAdmission extends Context.Service<
