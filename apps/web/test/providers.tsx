@@ -8,7 +8,7 @@ import {
   type ServerProvider,
   type ServerProviderUsageLimits,
 } from "@t3tools/contracts";
-import { ClaudeAccountChoice } from "../src/components/settings/ClaudePlansSettings";
+import { accountStatus, ClaudeAccountChoice } from "../src/components/settings/ClaudePlansSettings";
 import { ProviderInstanceCard } from "../src/components/settings/ProviderInstanceCard";
 import { getDriverOption } from "../src/components/settings/providerDriverMeta";
 import {
@@ -125,6 +125,7 @@ function Fixture() {
                 mode="list"
                 selected={expanded === instanceId}
                 onSelect={() => setExpanded(expanded === instanceId ? "" : instanceId)}
+                accountStatus={driver === "claudeAgent" ? accountStatus(plans) : undefined}
                 accountChoice={
                   enabled && driver === "claudeAgent" ? (
                     <ClaudeAccountChoice plans={plans} readOnly={false} />

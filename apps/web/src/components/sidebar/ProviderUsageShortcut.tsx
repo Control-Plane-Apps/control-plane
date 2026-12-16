@@ -99,19 +99,45 @@ function Track({ driver, remaining }: { driver?: string; remaining?: number | un
   );
 }
 
+export function usageLabel(readings: readonly Reading[]) {
+  const summary = readings.map(({ title, role, identity, windows }) => {
+    const first = windows[0];
+    return [
+      title,
+      role,
+      identity,
+      first ? first.label + " " + first.remaining + "% left" : "Usage unavailable",
+    ]
+      .filter(Boolean)
+      .join(", ");
+  });
+  return "Provider usage. " + (summary.join(". ") || "No providers enabled.");
+}
+
 export function ProviderUsageButton({ readings }: { readings: readonly Reading[] }) {
   const tracks = readings.filter(
     (entry, index) => index === 0 || readings[index - 1]?.key !== entry.key,
   );
   return (
     <SidebarMenuItem className="shrink-0">
-      <Popover>
+      <Popover
+        onOpenChange={(open, details) => {
+          if (open || (details.reason !== "outside-press" && details.reason !== "focus-out"))
+            return;
+          const target =
+            details.event instanceof FocusEvent
+              ? details.event.relatedTarget
+              : details.event.target;
+          if (target instanceof Element && target.closest("[data-provider-usage-control]"))
+            details.cancel();
+        }}
+      >
         <PopoverTrigger
           render={
             <SidebarMenuButton
               size="icon"
               className="h-9 w-8 justify-center rounded-[7px] p-0"
-              aria-label="Provider usage"
+              aria-label={usageLabel(readings)}
             />
           }
         >
@@ -136,7 +162,7 @@ export function ProviderUsageButton({ readings }: { readings: readonly Reading[]
         >
           <PopoverTitle className="text-sm font-semibold">Provider usage</PopoverTitle>
           {!readings.length && (
-            <p className="mt-3 text-xs text-muted-foreground">No enabled providers</p>
+            <p className="mt-3 text-xs text-muted-foreground">No providers enabled.</p>
           )}
           <div className="divide-y divide-border/60">
             {readings.map(({ key, driver, title, role, identity, windows }) => (

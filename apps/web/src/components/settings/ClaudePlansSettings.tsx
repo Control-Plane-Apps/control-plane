@@ -8,7 +8,7 @@ import {
 } from "@t3tools/contracts";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { quotaWindows, selectedAccounts } from "../usage/providerQuota";
 import { useClaudePlans } from "~/hooks/useClaudePlans";
 import { useEnvironmentSettings } from "~/hooks/useSettings";
@@ -53,6 +53,7 @@ export function ClaudeAccountChoice({
       <select
         value={current?.id ?? ""}
         disabled={readOnly || plans.pending}
+        data-provider-usage-control=""
         aria-label="Claude account for all work"
         className="h-[42px] w-full min-w-0 cursor-pointer truncate rounded-lg border border-input bg-background px-2 text-[13px] font-medium tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 @min-[671px]/providers:h-[34px]"
         onChange={(event) => {
@@ -84,13 +85,24 @@ export function ClaudeAccountChoice({
   );
 }
 
+export function accountStatus(plans: SettingsProps["plans"]) {
+  const accounts = plans.state?.accounts;
+  if (!accounts || accounts.length < 2) return undefined;
+  const choices = selectedAccounts(accounts, plans.selectedAccountIds);
+  const current = choices.length === 1 ? choices[0]?.account : undefined;
+  return current ? current.label + " for all work" : "Separate accounts";
+}
+
 export function ClaudeAccountRow({
   environmentId,
   instanceId,
   readOnly,
-}: Pick<SettingsProps, "environmentId" | "instanceId" | "readOnly">) {
+  children,
+}: Pick<SettingsProps, "environmentId" | "instanceId" | "readOnly"> & {
+  children: (choice: ReactNode, status: string | undefined) => ReactNode;
+}) {
   const plans = useClaudePlans(environmentId, instanceId);
-  return <ClaudeAccountChoice plans={plans} readOnly={readOnly} />;
+  return children(<ClaudeAccountChoice plans={plans} readOnly={readOnly} />, accountStatus(plans));
 }
 
 function AccountForm({

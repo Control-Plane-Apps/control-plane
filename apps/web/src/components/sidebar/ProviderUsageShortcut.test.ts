@@ -7,7 +7,7 @@ import {
   type ClaudePlanState,
 } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
-import { enabledProviders, providerReadings } from "./ProviderUsageShortcut";
+import { enabledProviders, providerReadings, usageLabel } from "./ProviderUsageShortcut";
 
 const checkedAt = "2026-12-16T01:00:00Z";
 const limits = {
@@ -86,4 +86,18 @@ it("follows both selected accounts without substituting another account's cached
   expect(
     providerReadings(claude, { state, selectedAccountIds: { assistant: "b", projects: "b" } }),
   ).toMatchObject([{ identity: "Two", windows: [] }]);
+});
+
+it("names the first quota window and distinguishes exhaustion from missing usage for screen readers", () => {
+  expect(usageLabel(providerReadings(provider))).toContain("ChatGPT / Codex, 5 hours 0% left");
+  expect(
+    usageLabel(
+      providerReadings({
+        ...provider,
+        auth: { status: "authenticated", label: "Studio" },
+        usageLimits: { checkedAt, windows: [] },
+      }),
+    ),
+  ).toContain("Studio, Usage unavailable");
+  expect(usageLabel([])).toContain("No providers enabled.");
 });

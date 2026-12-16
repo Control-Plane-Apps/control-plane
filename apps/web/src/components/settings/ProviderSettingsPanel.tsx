@@ -932,7 +932,7 @@ export function EnvironmentProviderSettings({
     );
     const resetLabel = driverOption?.label ?? String(row.driver);
 
-    return (
+    const card = (accountChoice?: ReactNode, accountStatus?: string) => (
       <ProviderInstanceCard
         key={row.instanceId}
         instanceId={row.instanceId}
@@ -946,18 +946,8 @@ export function EnvironmentProviderSettings({
             ? () => setSelectedInstanceId(selectedRow === row ? null : row.instanceId)
             : undefined
         }
-        accountChoice={
-          mode === "list" &&
-          row.driver === "claudeAgent" &&
-          claudePlanSelection &&
-          resolveProviderInstanceEnabled(row.instance) ? (
-            <ClaudeAccountRow
-              environmentId={environmentId}
-              instanceId={row.instanceId}
-              readOnly={readOnly}
-            />
-          ) : null
-        }
+        accountChoice={accountChoice}
+        accountStatus={accountStatus}
         readOnly={readOnly}
         afterRuntime={mode === "editor" && row === claudeRow ? planSettings : null}
         setup={
@@ -1031,6 +1021,18 @@ export function EnvironmentProviderSettings({
         }
       />
     );
+    if (mode === "list" && row.driver === "claudeAgent" && claudePlanSelection) {
+      return (
+        <ClaudeAccountRow
+          environmentId={environmentId}
+          instanceId={row.instanceId}
+          readOnly={readOnly}
+        >
+          {card}
+        </ClaudeAccountRow>
+      );
+    }
+    return card();
   };
 
   return (

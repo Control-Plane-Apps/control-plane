@@ -352,6 +352,7 @@ interface ProviderInstanceCardProps {
   readonly liveProvider: ServerProvider | undefined;
   readonly mode: "list" | "editor";
   readonly accountChoice?: ReactNode;
+  readonly accountStatus?: string | undefined;
   readonly selected?: boolean | undefined;
   readonly onSelect?: (() => void) | undefined;
   readonly readOnly?: boolean | undefined;
@@ -409,6 +410,7 @@ export function ProviderInstanceCard({
   liveProvider,
   mode,
   accountChoice,
+  accountStatus,
   selected = false,
   onSelect,
   readOnly = false,
@@ -589,7 +591,7 @@ export function ProviderInstanceCard({
       <div
         data-slot="settings-row"
         className={cn(
-          "group grid min-h-[78px] grid-cols-[minmax(0,1fr)_34px_28px] @min-[671px]/providers:grid-cols-[minmax(0,1fr)_auto_34px_28px] items-center gap-x-4 gap-y-2 px-3 py-3 transition-colors sm:px-4",
+          "group grid min-h-[78px] grid-cols-[minmax(0,1fr)_34px_28px] @min-[671px]/providers:grid-cols-[minmax(0,1fr)_auto_34px_28px] items-center gap-x-2.5 gap-y-2 px-3 py-3 transition-colors @min-[671px]/providers:gap-x-4 @min-[671px]/providers:pr-3.5 @min-[671px]/providers:pl-5",
           selected ? "bg-muted/45" : "hover:bg-muted/25",
         )}
       >
@@ -619,11 +621,13 @@ export function ProviderInstanceCard({
               ) : null}
             </span>
             <span className="mt-0.5 flex items-start gap-1.5 text-[13px] leading-[1.45] text-muted-foreground/80">
-              {statusDotNode ? (
-                <span className="flex h-[1.45em] shrink-0 items-center">{statusDotNode}</span>
-              ) : null}
+              <span className="flex h-[1.45em] shrink-0 items-center">
+                <span aria-hidden className={cn("size-1.5 rounded-full", statusStyle.dot)} />
+              </span>
               <span className="line-clamp-2 [overflow-wrap:anywhere]">
-                {summary.headline}
+                {isAuthenticated && statusKey === "ready"
+                  ? (accountStatus ?? "Signed in")
+                  : summary.headline}
                 {needsAttention && summary.detail ? ` · ${summary.detail}` : null}
               </span>
             </span>
@@ -636,6 +640,7 @@ export function ProviderInstanceCard({
         )}
         <span className="col-start-2 row-start-1 flex h-5 shrink-0 items-center @min-[671px]/providers:col-start-3">
           <Switch
+            data-provider-usage-control=""
             checked={enabled}
             disabled={readOnly}
             onCheckedChange={(checked) => updateEnabled(Boolean(checked))}
