@@ -2,7 +2,6 @@
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
   ProjectId,
@@ -65,7 +64,12 @@ const io = <A>(fn: () => Promise<A>) =>
   });
 const hash = (value: unknown) => sha256Hex(Buffer.from(canonicalJson(value)));
 
-async function readFileRecord(file: string) {
+type LocalModes = Readonly<Record<string, number>>;
+const evidence = (entry: { bytes: Buffer; mode: number }) =>
+  entry.mode + ":" + sha256Hex(entry.bytes);
+const modeOf = (value: string) => Number(value.slice(0, value.indexOf(":")));
+
+async function readFileRecord(file: string, expectedSize?: number) {
   const handle = await NodeFSP.open(
     file,
     NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
@@ -76,13 +80,26 @@ async function readFileRecord(file: string) {
   if (!handle) return null;
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > LIMIT)
-      throw fail("Unsupported or oversized Project move file.");
-    const content = await handle.readFile();
-    if (content.length > LIMIT) throw fail("Project move file exceeds the transfer limit.");
-    if ((await handle.stat()).ctimeMs !== stat.ctimeMs)
-      throw fail("A Project file changed during verification.");
-    return { bytes: content, mode: stat.mode & 0o777 };
+    if (
+      !stat.isFile() ||
+      stat.size > LIMIT ||
+      (expectedSize !== undefined && stat.size !== expectedSize)
+    )
+      throw fail("Unsupported, changed or oversized Project move file.");
+    // A concurrent append must not grow this allocation past the inventory.
+    const bytes = Buffer.allocUnsafe(stat.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) throw changedFiles();
+      offset += bytesRead;
+    }
+    const after = await handle.stat();
+    if (after.ctimeMs !== stat.ctimeMs || after.size !== stat.size || after.mode !== stat.mode)
+      throw changedFiles();
+    if (expectedSize !== undefined && (stat.mode & 0o7000) !== 0)
+      throw fail("Unsupported special permissions on a Project move file.");
+    return { bytes, mode: stat.mode & 0o777 };
   } finally {
     await handle.close();
   }
@@ -92,49 +109,87 @@ async function readFile(file: string): Promise<Buffer | null> {
   return (await readFileRecord(file))?.bytes ?? null;
 }
 
+// Keep replacement bytes outside the Git worktree, including during a crash.
+// The private state directory is preferred. For another volume use a private
+// directory beside the root so the final rename remains atomic.
+async function stagingBase(root: string, stateDir: string) {
+  const workspace = await NodeFSP.realpath(root);
+  const state = await NodeFSP.realpath(stateDir);
+  const device = (await NodeFSP.stat(workspace)).dev;
+  if (
+    state !== workspace &&
+    !state.startsWith(workspace + NodePath.sep) &&
+    (await NodeFSP.stat(state)).dev === device
+  )
+    return state;
+  const parent = NodePath.dirname(workspace);
+  if (parent === workspace || (await NodeFSP.stat(parent)).dev !== device)
+    throw fail("No same-volume file staging location outside the Project.");
+  return parent;
+}
+const tempProof = Schema.Struct({
+  dir: Schema.String,
+  device: Schema.String,
+  inode: Schema.String,
+});
+type TempProof = typeof tempProof.Type;
+const decodeTemp = Schema.decodeUnknownEffect(Schema.fromJsonString(tempProof));
+async function createTemp(root: string, stateDir: string) {
+  const dir = await NodeFSP.mkdtemp(NodePath.join(await stagingBase(root, stateDir), ".cp-move-"));
+  const stat = await NodeFSP.lstat(dir, { bigint: true });
+  return { dir, device: String(stat.dev), inode: String(stat.ino) };
+}
+async function removeTemp(root: string, stateDir: string, proof: TempProof) {
+  if (
+    NodePath.dirname(proof.dir) !== (await stagingBase(root, stateDir)) ||
+    !/^\.cp-move-[a-zA-Z0-9]{6}$/.test(NodePath.basename(proof.dir))
+  )
+    throw changedFiles();
+  const stat = await NodeFSP.lstat(proof.dir, { bigint: true }).catch(
+    (cause: NodeJS.ErrnoException) => {
+      if (cause.code === "ENOENT") return null;
+      throw cause;
+    },
+  );
+  if (!stat) return;
+  if (!stat.isDirectory() || String(stat.dev) !== proof.device || String(stat.ino) !== proof.inode)
+    throw changedFiles();
+  await NodeFSP.rm(NodePath.join(proof.dir, "replacement"), { force: true });
+  await NodeFSP.rmdir(proof.dir);
+}
+
 async function replaceFile(
+  temp: string,
   file: string,
   bytes: Buffer | null,
   expected: string | undefined,
-  restoreMode?: number,
+  intended: string | undefined,
 ) {
   const before = await readFileRecord(file);
-  if ((before ? sha256Hex(before.bytes) : undefined) !== expected) throw changedFiles();
-  if (
-    before === null
-      ? bytes === null
-      : bytes !== null &&
-        bytes.equals(before.bytes) &&
-        (restoreMode === undefined || restoreMode === before.mode)
-  )
-    return;
+  if ((before ? evidence(before) : undefined) !== expected) throw changedFiles();
+  if (expected === intended) return;
   if (bytes === null) {
     await NodeFSP.unlink(file);
     return;
   }
-  const temp = NodePath.join(NodePath.dirname(file), `.cp-move-${NodeCrypto.randomUUID()}`);
+  if (!intended) throw changedFiles();
+  const handle = await NodeFSP.open(temp, "wx", 0o600);
   try {
-    const handle = await NodeFSP.open(temp, "wx", 0o600);
-    try {
-      await handle.writeFile(bytes);
-      if (restoreMode !== undefined) await handle.chmod(restoreMode);
-    } finally {
-      await handle.close();
-    }
-    const latest = await readFile(file);
-    if ((latest ? sha256Hex(latest) : undefined) !== expected) throw changedFiles();
-    if (!latest) await NodeFSP.link(temp, file);
-    else await NodeFSP.rename(temp, file);
+    await handle.writeFile(bytes);
+    await handle.chmod(modeOf(intended));
+    await handle.sync();
   } finally {
-    await NodeFSP.rm(temp, { force: true });
+    await handle.close();
   }
+  const latest = await readFileRecord(file);
+  if ((latest ? evidence(latest) : undefined) !== expected) throw changedFiles();
+  if (!latest) {
+    await NodeFSP.link(temp, file);
+    await NodeFSP.unlink(temp);
+  } else await NodeFSP.rename(temp, file);
 }
 
-async function finishAttachments(
-  directory: string,
-
-  cleanup: boolean,
-) {
+async function finishAttachments(directory: string, cleanup: boolean) {
   let entries;
   try {
     if (!(await NodeFSP.lstat(directory)).isDirectory())
@@ -199,18 +254,43 @@ function rolePath(root: string, key: string) {
   return NodePath.join(root, key);
 }
 
-async function readRoles(root: string) {
-  const roles: Record<string, string> = {};
-  const keys = ["AGENTS.md"];
-  for (const entry of await NodeFSP.readdir(root, { withFileTypes: true })) {
+// Inventory all supported files before collecting any contents. Include ignored
+// roles and the base64 expansion in the same budget as the encoded manifest.
+async function readProjectFiles(root: string, collect: boolean) {
+  let remaining = LIMIT;
+  const sizes = new Map<string, number>();
+  const inspect = async (key: string) => {
+    const stat = await NodeFSP.lstat(NodePath.join(root, key)).catch(
+      (cause: NodeJS.ErrnoException) => {
+        if (cause.code === "ENOENT") return null;
+        throw cause;
+      },
+    );
+    if (!stat) return;
+    if (!stat.isFile()) throw fail("Unsupported Project move file.");
+    remaining -= 4 * Math.ceil(stat.size / 3) + Buffer.byteLength(key) + 6;
+    if (remaining < 0) throw fail("Project role and memory files exceed the transfer limit.");
+    sizes.set(key, stat.size);
+  };
+  await inspect("MEMORY.md");
+  await inspect("AGENTS.md");
+  for await (const entry of await NodeFSP.opendir(root)) {
     if (/^[a-z0-9-]+$/.test(entry.name) && entry.isDirectory())
-      keys.push(`${entry.name}/AGENTS.md`);
+      await inspect(entry.name + "/AGENTS.md");
   }
-  for (const key of keys.sort()) {
-    const content = await readFile(rolePath(root, key));
-    if (content) roles[key] = content.toString("base64");
+  const roles: Record<string, string> = {};
+  let memory: string | null = null;
+  const hashes: Record<string, string> = {};
+  for (const key of [...sizes.keys()].sort()) {
+    const entry = await readFileRecord(NodePath.join(root, key), sizes.get(key));
+    if (!entry) throw changedFiles();
+    hashes[key] = evidence(entry);
+    if (collect) {
+      if (key === "MEMORY.md") memory = entry.bytes.toString("base64");
+      else roles[key] = entry.bytes.toString("base64");
+    }
   }
-  return roles;
+  return { roles, memory, hashes };
 }
 
 const fileHashes = Schema.Record(Schema.String, Schema.String);
@@ -227,24 +307,30 @@ const decodeOriginal = Schema.decodeUnknownEffect(
     Schema.Struct({
       roles: ProjectMoveBundle.fields.roles,
       memory: ProjectMoveBundle.fields.memory,
+      localFileModes: Schema.Record(
+        Schema.String,
+        Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 0o777 })),
+      ),
     }),
   ),
 );
-const fingerprints = (files: Pick<ProjectMoveBundle, "roles" | "memory">): FileHashes => {
+const fingerprints = (
+  files: Pick<ProjectMoveBundle, "roles" | "memory">,
+  modes: LocalModes | undefined,
+  before: FileHashes,
+): FileHashes => {
   const result: Record<string, string> = {};
-  for (const [name, text] of Object.entries(files.roles))
-    result[name] = sha256Hex(Buffer.from(text, "base64"));
-  if (files.memory !== null) result["MEMORY.md"] = sha256Hex(Buffer.from(files.memory, "base64"));
+  const add = (key: string, text: string) => {
+    const digest = sha256Hex(Buffer.from(text, "base64"));
+    const previous = before[key];
+    const mode = modes?.[key] ?? (previous?.endsWith(":" + digest) ? modeOf(previous) : 0o600);
+    result[key] = mode + ":" + digest;
+  };
+  for (const [key, text] of Object.entries(files.roles)) add(key, text);
+  if (files.memory !== null) add("MEMORY.md", files.memory);
   return result;
 };
-const currentFiles = (root: string) =>
-  io(async () => {
-    const memory = await readFile(NodePath.join(root, "MEMORY.md"));
-    return fingerprints({
-      roles: await readRoles(root),
-      memory: memory?.toString("base64") ?? null,
-    });
-  });
+const currentFiles = (root: string) => io(async () => (await readProjectFiles(root, false)).hashes);
 const changedFiles = () =>
   fail(
     "The Project role or memory files changed outside the move. Reconcile them before retrying.",
@@ -438,7 +524,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
       scripts,
       updatedAt,
     } = project;
-    const memory = yield* io(() => readFile(NodePath.join(project.workspaceRoot, "MEMORY.md")));
+    const { roles, memory } = yield* io(() => readProjectFiles(project.workspaceRoot, true));
     const bundle: ProjectMoveBundle = {
       version: 1,
       coordinator: project.assistant?.coordinatorThreadId ?? null,
@@ -462,8 +548,8 @@ export const makeProjectMoveData = Effect.gen(function* () {
       receipts: [],
       agents,
       attachments: [],
-      memory: memory?.toString("base64") ?? null,
-      roles: yield* io(() => readRoles(project.workspaceRoot)),
+      memory,
+      roles,
       zone: timeZone().zone,
     };
     if (Buffer.byteLength(yield* encodeBundleJson(bundle)) > LIMIT)
@@ -522,7 +608,52 @@ export const makeProjectMoveData = Effect.gen(function* () {
       WHERE project_id=${id} AND move_id=${moveId}`;
     if (!receipt) return undefined;
     if (!receipt.backup) return yield* fail("The original Project file evidence is missing.");
-    return fingerprints(yield* decodeOriginal(receipt.backup));
+    const original = yield* decodeOriginal(receipt.backup);
+    return fingerprints(original, original.localFileModes, {});
+  });
+  const verifyLocalFiles = Effect.fn("projectMove.verifyLocalFiles")(function* (
+    id: string,
+    moveId: string,
+  ) {
+    if ((yield* projectMoveFenceOwner(sql, id)) !== moveId)
+      return yield* fail("The Project move fence is missing.");
+    const root = (yield* projectOf(id)).workspaceRoot;
+    const plan =
+      (yield* savedPlan(id, moveId, root, true)) ?? (yield* savedPlan(id, moveId, root, false));
+    const expected = plan?.after ?? (yield* originalFiles(id, moveId));
+    if (!expected || hash(yield* currentFiles(root)) !== hash(expected))
+      return yield* changedFiles();
+  });
+  const bindReturnFiles = Effect.fn("projectMove.bindReturnFiles")(function* (
+    id: string,
+    moveId: string,
+    bundle: ProjectMoveBundle,
+  ) {
+    if ((yield* projectMoveFenceOwner(sql, id)) !== moveId)
+      return yield* fail("The Project move fence is missing.");
+    const root = (yield* projectOf(id)).workspaceRoot;
+    const files = yield* currentFiles(root);
+    if (hash(files) !== hash(fingerprints(bundle, undefined, files))) return yield* changedFiles();
+    yield* sql`INSERT INTO project_move_history_claims(kind,identity,owner,proof,project_id,move_id)
+      VALUES('return-files',${hash([id, moveId])},${root},${hash(files)},${id},${moveId})
+      ON CONFLICT(kind,identity) DO NOTHING`;
+    const [bound] = yield* sql`SELECT 1 FROM project_move_history_claims
+      WHERE kind='return-files' AND identity=${hash([id, moveId])} AND project_id=${id} AND move_id=${moveId}
+        AND owner=${root} AND proof=${hash(files)}`;
+    if (!bound) return yield* changedFiles();
+  });
+  const recoverTemp = Effect.fnUntraced(function* (id: string, moveId: string, root: string) {
+    const [record] = yield* sql<{
+      owner: string;
+      proof: string;
+    }>`SELECT owner,proof FROM project_move_history_claims
+      WHERE kind='move-temp' AND identity=${hash([id, moveId])} AND project_id=${id} AND move_id=${moveId}`;
+    if (!record) return;
+    if (record.owner !== root) return yield* changedFiles();
+    const proof = yield* decodeTemp(record.proof);
+    yield* io(() => removeTemp(root, config.stateDir, proof));
+    yield* sql`DELETE FROM project_move_history_claims WHERE kind='move-temp' AND identity=${hash([id, moveId])}
+      AND project_id=${id} AND move_id=${moveId} AND proof=${record.proof}`;
   });
   const checkPartialFiles = Effect.fnUntraced(function* (
     id: string,
@@ -628,8 +759,8 @@ export const makeProjectMoveData = Effect.gen(function* () {
       return yield* fail("Cleanup requires the original empty destination.");
     const root = project.workspaceRoot;
     const current = yield* currentFiles(root);
-    const intended = fingerprints(bundle);
     const prior = yield* savedPlan(id, moveId, root, !!cleanupDigest);
+    const intended = fingerprints(bundle, restoreModes, prior?.before ?? current);
     const authorization = hash([digest, cleanupDigest ?? null]);
     if (prior) {
       if (
@@ -647,10 +778,20 @@ export const makeProjectMoveData = Effect.gen(function* () {
       if (cleanupDigest === partial) {
         yield* checkPartialFiles(id, moveId, root, current, intended);
       } else {
+        const [bound] = yield* sql<{
+          owner: string;
+          proof: string;
+        }>`SELECT owner,proof FROM project_move_history_claims
+          WHERE kind='return-files' AND identity=${hash([id, moveId])} AND project_id=${id} AND move_id=${moveId}`;
+        if (
+          (original && !bound) ||
+          (bound && (bound.owner !== root || bound.proof !== hash(current)))
+        )
+          return yield* changedFiles();
         const returned = yield* capture(id);
         if (
           cleanupDigest !== projectMoveDigest(returned) ||
-          hash(current) !== hash(fingerprints(returned))
+          hash(current) !== hash(fingerprints(returned, undefined, current))
         )
           return yield* fail(
             "The destination cleanup manifest differs from the reconciled snapshot.",
@@ -867,6 +1008,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
     if (verifyOnly)
       return yield* validate.pipe(Effect.tapError(() => releaseReturnIdentities(sql, id, moveId)));
     yield* validate;
+    yield* recoverTemp(id, moveId, root);
     // The fence owns this evidence through retries and drops it on release.
     if (!prior)
       yield* sql`INSERT INTO project_move_history_claims(kind,identity,owner,proof,project_id,move_id)
@@ -909,30 +1051,40 @@ export const makeProjectMoveData = Effect.gen(function* () {
     }
     const expected = yield* currentFiles(root);
     if (!matchesPlan(expected, plan)) return yield* changedFiles();
-    yield* io(async () => {
-      for (const key of new Set([...Object.keys(expected), ...Object.keys(bundle.roles)])) {
-        if (key === "MEMORY.md") continue;
-        const target = rolePath(project.workspaceRoot, key);
-        if (key.includes("/")) {
-          const dir = NodePath.dirname(target);
-          await NodeFSP.mkdir(dir, { recursive: true });
-          if (!(await NodeFSP.lstat(dir)).isDirectory())
-            throw fail("The Project role directory is not a directory.");
+    if (hash(expected) !== hash(intended)) {
+      const proof = yield* io(() => createTemp(root, config.stateDir));
+      yield* sql`INSERT INTO project_move_history_claims(kind,identity,owner,proof,project_id,move_id)
+      VALUES('move-temp',${hash([id, moveId])},${root},${canonicalJson(proof)},${id},${moveId})`;
+      const temp = NodePath.join(proof.dir, "replacement");
+      yield* io(async () => {
+        for (const key of new Set([...Object.keys(expected), ...Object.keys(bundle.roles)])) {
+          if (key === "MEMORY.md") continue;
+          const target = rolePath(project.workspaceRoot, key);
+          if (key.includes("/")) {
+            const dir = NodePath.dirname(target);
+            await NodeFSP.mkdir(dir, { recursive: true });
+            if (!(await NodeFSP.lstat(dir)).isDirectory())
+              throw fail("The Project role directory is not a directory.");
+          }
+          await replaceFile(
+            temp,
+            target,
+            bundle.roles[key] === undefined ? null : Buffer.from(bundle.roles[key], "base64"),
+            expected[key],
+            intended[key],
+          );
         }
         await replaceFile(
-          target,
-          bundle.roles[key] === undefined ? null : Buffer.from(bundle.roles[key], "base64"),
-          expected[key],
-          restoreModes?.[key],
+          temp,
+          NodePath.join(project.workspaceRoot, "MEMORY.md"),
+          bundle.memory === null ? null : Buffer.from(bundle.memory, "base64"),
+          expected["MEMORY.md"],
+          intended["MEMORY.md"],
         );
-      }
-      await replaceFile(
-        NodePath.join(project.workspaceRoot, "MEMORY.md"),
-        bundle.memory === null ? null : Buffer.from(bundle.memory, "base64"),
-        expected["MEMORY.md"],
-        restoreModes?.["MEMORY.md"],
-      );
-    });
+      });
+      yield* recoverTemp(id, moveId, root);
+    }
+    yield* verifyLocalFiles(id, moveId);
     yield* remoteStore.replaceForMove(id, moveId, agentRecords, false);
     const actual = yield* capture(id);
     if (projectMoveDigest(actual) !== projectMoveDigest(bundle))
@@ -954,6 +1106,8 @@ export const makeProjectMoveData = Effect.gen(function* () {
     capture: (id: string, emit?: EmitHistory) => capture(id, emit),
     captureFrozenSource: (id: string, moveId: string) => capture(id, undefined, moveId),
     partialDigest,
+    verifyLocalFiles,
+    bindReturnFiles,
     install,
     verifyReturn,
     fileModes,

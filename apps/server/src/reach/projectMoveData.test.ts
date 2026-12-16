@@ -63,6 +63,26 @@ const create = (id: ProjectId) =>
     };
   });
 
+it.effect("rejects aggregate encoded role and memory sizes before collection", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const source = yield* setup("file-budget");
+      const original = ProjectId.make("file-budget");
+      const src = yield* Effect.provide(create(original), source);
+      yield* src.fs.makeDirectory(src.root + "/worker");
+      for (const name of ["AGENTS.md", "MEMORY.md", "worker/AGENTS.md"]) {
+        const path = src.root + "/" + name;
+        yield* src.fs.writeFileString(path, "");
+        yield* src.fs.truncate(path, 16 * 1024 * 1024);
+      }
+      const result = yield* Effect.result(src.data.capture(original));
+      expect(result._tag === "Failure" && result.failure.message).toMatch(
+        /role and memory files exceed/,
+      );
+    }),
+  ),
+);
+
 it.effect(
   "fences edits before staging, during a partial move and across interrupted file cleanup",
   () =>
@@ -85,12 +105,13 @@ it.effect(
         yield* src.fs.writeFileString(src.root + "/AGENTS.md", "incoming role");
         yield* src.fs.writeFileString(src.root + "/MEMORY.md", "incoming memory");
         const backup = yield* dst.data.capture(destination);
+        const localFileModes = yield* dst.data.fileModes(destination, backup);
         const incoming = yield* src.data.capture(original);
         const sql = yield* Effect.provide(SqlClient.SqlClient, target);
         yield* Effect.provide(acquireProjectMoveFence(destination, moveId), target);
         yield* sql`INSERT INTO project_move_receipts
       (project_id,move_id,peer_id,peer_project_id,role,phase,backup)
-      VALUES(${destination},${moveId},'peer',${original},'target','staging',${JSON.stringify(backup)})`;
+      VALUES(${destination},${moveId},'peer',${original},'target','staging',${JSON.stringify({ ...backup, localFileModes })})`;
         const stage = () => dst.data.install(destination, moveId, incoming, undefined, true);
         // The first install must compare against the receipt, not adopt an edit
         // made while the archive was arriving as the original state.
@@ -98,11 +119,25 @@ it.effect(
         expect((yield* Effect.result(stage()))._tag).toBe("Failure");
         expect(yield* dst.fs.readFileString(memory)).toBe("independent");
         yield* dst.fs.writeFileString(memory, "original memory");
+        yield* dst.fs.chmod(role, 0o700);
+        expect((yield* Effect.result(stage()))._tag).toBe("Failure");
+        yield* dst.fs.chmod(role, localFileModes["AGENTS.md"]!);
         yield* stage();
+        yield* dst.data.verifyLocalFiles(destination, moveId);
         const partial = () => dst.data.partialDigest(destination, moveId);
         const authorized = yield* partial();
         yield* dst.fs.makeDirectory(dst.root + "/new-role");
-        const undo = () => dst.data.install(destination, moveId, backup, authorized);
+        const undo = () =>
+          dst.data.recover(destination, moveId, backup, localFileModes, authorized);
+        yield* dst.fs.chmod(memory, 0o640);
+        expect((yield* Effect.result(partial()))._tag).toBe("Failure");
+        expect((yield* Effect.result(stage()))._tag).toBe("Failure");
+        expect((yield* Effect.result(undo()))._tag).toBe("Failure");
+        expect((yield* Effect.result(dst.data.verifyLocalFiles(destination, moveId)))._tag).toBe(
+          "Failure",
+        );
+        expect((yield* dst.fs.stat(memory)).mode & 0o777).toBe(0o640);
+        yield* dst.fs.chmod(memory, 0o600);
         for (const [path, restore] of [
           [memory, "incoming memory"],
           [role, "incoming role"],
@@ -121,21 +156,37 @@ it.effect(
         expect((yield* Effect.result(partial()))._tag).toBe("Failure");
         expect(yield* dst.fs.exists(memory)).toBe(false);
         yield* dst.fs.writeFileString(memory, "incoming memory");
+        yield* dst.fs.chmod(memory, 0o600);
+        const independent = dst.root + "/.cp-move-unrelated";
+        yield* dst.fs.writeFileString(independent, "keep");
         // Block the second role after the first one is restored. The cleanup
         // authorization must survive a restart without approving further edits.
         yield* dst.fs.remove(worker, { recursive: true });
         yield* dst.fs.writeFileString(worker, "blocked");
         expect((yield* Effect.result(undo()))._tag).toBe("Failure");
         expect(yield* dst.fs.readFileString(role)).toBe("original role");
+        const [staged] = yield* sql<{
+          dir: string;
+        }>`SELECT json_extract(proof,'$.dir') AS dir FROM project_move_history_claims
+          WHERE kind='move-temp' AND project_id=${destination} AND move_id=${moveId}`;
+        expect(staged?.dir.startsWith(dst.root + "/")).toBe(false);
+        yield* dst.fs.writeFileString(staged!.dir + "/replacement", "partial");
         yield* dst.fs.remove(worker);
         yield* dst.fs.writeFileString(memory, "post-crash edit");
         const restarted = yield* Effect.provide(makeProjectMoveData, target);
-        const resume = () => restarted.install(destination, moveId, backup, authorized);
+        const resume = () =>
+          restarted.recover(destination, moveId, backup, localFileModes, authorized);
         expect((yield* Effect.result(resume()))._tag).toBe("Failure");
         expect(yield* dst.fs.readFileString(memory)).toBe("post-crash edit");
         expect(yield* dst.fs.exists(worker)).toBe(false);
         yield* dst.fs.writeFileString(memory, "incoming memory");
+        yield* dst.fs.chmod(memory, 0o604);
+        expect((yield* Effect.result(resume()))._tag).toBe("Failure");
+        expect((yield* dst.fs.stat(memory)).mode & 0o777).toBe(0o604);
+        yield* dst.fs.chmod(memory, 0o600);
         yield* resume();
+        expect(yield* dst.fs.exists(staged!.dir)).toBe(false);
+        expect(yield* dst.fs.readFileString(independent)).toBe("keep");
         expect(yield* dst.fs.readFileString(memory)).toBe("original memory");
         expect(yield* dst.fs.readFileString(worker + "/AGENTS.md")).toBe("original worker");
       }),
@@ -545,6 +596,21 @@ it.effect(
         expect(yield* src.fs.readFileString(receivedPath)).toBe("reply");
         expect(src.data.digest(yield* src.data.capture(original))).toBe(dst.data.digest(back));
         expect(yield* src.fs.readFileString(src.root + "/MEMORY.md")).toBe("Destination memory\n");
+        yield* dst.data.bindReturnFiles(destination, moveId, back);
+        yield* dst.data.bindReturnFiles(destination, moveId, back);
+        const returningMemory = dst.root + "/MEMORY.md";
+        const saved = (yield* dst.fs.stat(returningMemory)).mode & 0o777;
+        yield* dst.fs.chmod(returningMemory, saved ^ 0o040);
+        expect(
+          (yield* Effect.result(dst.data.bindReturnFiles(destination, moveId, back)))._tag,
+        ).toBe("Failure");
+        expect(
+          (yield* Effect.result(
+            dst.data.install(destination, moveId, backup, dst.data.digest(back)),
+          ))._tag,
+        ).toBe("Failure");
+        expect((yield* dst.fs.stat(returningMemory)).mode & 0o777).toBe(saved ^ 0o040);
+        yield* dst.fs.chmod(returningMemory, saved);
         yield* dst.data.install(destination, moveId, backup, dst.data.digest(back));
         expect(yield* dst.fs.exists(targetFile)).toBe(false);
         expect(dst.data.digest(yield* dst.data.capture(destination))).toBe(dst.data.digest(backup));
