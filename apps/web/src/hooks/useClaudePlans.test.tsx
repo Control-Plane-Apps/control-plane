@@ -18,7 +18,7 @@ const fixture = vi.hoisted(() => ({
   settings: {
     claudePlanOwnerEnvironmentId: null as string | null,
     providers: { claudeAgent: { homePath: "legacy" } },
-    providerInstances: {} as Record<string, { config: { homePath: string } }>,
+    providerInstances: {} as Record<string, { enabled?: boolean; config: { homePath: string } }>,
   },
   environment: { environmentId: "local", capabilities: { claudePlanSelection: true } },
 }));
@@ -67,8 +67,8 @@ const changed = { ...state, projects: { accountId: "Second", revision: 9 } };
 const undo = { instanceId, role: "projects", expectedRevision: 9, accountId: "First" };
 let views: ReturnType<typeof useClaudePlans>[];
 let renderer: ReactTestRenderer;
-function Consumer({ index }: { index: number }) {
-  views[index] = useClaudePlans();
+function Consumer({ index, surface }: { index: number; surface?: "settings" | "usage" }) {
+  views[index] = useClaudePlans(undefined, instanceId, surface);
   return null;
 }
 async function mount() {
@@ -296,4 +296,39 @@ it("refreshes settled plans when another view opens and clears a stale read on r
   });
   expect(views[1]!.error).toBeNull();
   expect(views[1]!.state).toEqual(changed);
+});
+
+it("keeps disabled Claude configurable in Settings and absent from usage", async () => {
+  fixture.settings.providerInstances = {
+    claudeAgent: { enabled: false, config: { homePath: "First" } },
+  };
+  fixture.read.mockResolvedValue(AsyncResult.success(changed));
+  const registry = AtomRegistry.make();
+  await act(async () => {
+    renderer = create(
+      <RegistryContext.Provider value={registry}>
+        <Consumer index={0} surface="settings" />
+        <Consumer index={1} surface="usage" />
+      </RegistryContext.Provider>,
+    );
+  });
+  expect(views[0]!.supported).toBe(true);
+  expect(views[0]!.selectedAccountIds).toEqual({ assistant: "First", projects: "Second" });
+  expect(views[1]!.supported).toBe(false);
+  expect(views[1]!.state).toBeUndefined();
+  expect(fixture.write).not.toHaveBeenCalled();
+  fixture.write.mockResolvedValue(AsyncResult.success({ state, undo }));
+  await act(async () => {
+    await views[0]!.select("First");
+  });
+  expect(fixture.write).toHaveBeenCalledTimes(1);
+  expect(fixture.write.mock.calls[0]?.[0].change).toEqual({
+    instanceId,
+    role: "projects",
+    accountId: "First",
+    expectedRevision: 9,
+  });
+  expect(views[0]!.selectedAccountIds).toEqual({ assistant: "First", projects: "First" });
+  expect(views[1]!.state).toBeUndefined();
+  expect(fixture.settings.providerInstances.claudeAgent?.enabled).toBe(false);
 });

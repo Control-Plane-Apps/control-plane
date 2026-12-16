@@ -71,7 +71,7 @@ function Fixture() {
     assistant: "Personal",
     projects: query.has("split") ? "Studio" : "Personal",
   });
-  const [disabled, setDisabled] = useState<string[]>([]);
+  const [disabled, setDisabled] = useState<string[]>(query.has("disabled") ? ["claudeAgent"] : []);
   const [expanded, setExpanded] = useState("");
   const state: ClaudePlanState = {
     accounts,
@@ -128,7 +128,7 @@ function Fixture() {
                 onSelect={() => setExpanded(expanded === instanceId ? "" : instanceId)}
                 accountStatus={driver === "claudeAgent" ? accountStatus(plans) : undefined}
                 accountChoice={
-                  enabled && driver === "claudeAgent" ? (
+                  driver === "claudeAgent" ? (
                     <ClaudeAccountChoice plans={plans} readOnly={false} />
                   ) : null
                 }

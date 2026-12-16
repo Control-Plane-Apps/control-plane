@@ -130,7 +130,7 @@ export function ClaudeAccountRow({
 }: Pick<SettingsProps, "environmentId" | "instanceId" | "readOnly"> & {
   children: (choice: ReactNode, status: string | undefined) => ReactNode;
 }) {
-  const plans = useClaudePlans(environmentId, instanceId);
+  const plans = useClaudePlans(environmentId, instanceId, "settings");
   return children(
     <>
       <ClaudeAccountChoice plans={plans} readOnly={readOnly} />

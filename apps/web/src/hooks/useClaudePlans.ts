@@ -74,7 +74,11 @@ function selectedAccountId(
   return matches.length === 1 ? matches[0]!.id : null;
 }
 
-export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId = defaultInstance) {
+export function useClaudePlans(
+  environmentId?: EnvironmentId | null,
+  instanceId = defaultInstance,
+  surface: "usage" | "settings" = "usage",
+) {
   const navigate = useNavigate();
   const primaryId = usePrimaryEnvironmentId();
   const configs = useServerConfigs();
@@ -101,7 +105,7 @@ export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId 
     ? resolveProviderInstanceEnabled(localInstance)
     : instanceId === defaultInstance && config?.settings.providers.claudeAgent.enabled !== false;
   const supported =
-    enabled &&
+    (enabled || surface === "settings") &&
     environment?.capabilities.claudePlanSelection === true &&
     (!owner?.serverConfig ||
       owner.serverConfig.environment.capabilities.claudePlanSelection === true);

@@ -638,9 +638,12 @@ export function ProviderInstanceCard({
             {accountChoice}
           </div>
         )}
-        <span className="col-start-2 row-start-1 flex h-5 shrink-0 items-center @min-[671px]/providers:col-start-3">
+        {/* Base UI forwards a switch click to a sibling checkbox. Keep both inside the usage control. */}
+        <span
+          data-provider-usage-control=""
+          className="col-start-2 row-start-1 flex h-5 shrink-0 items-center @min-[671px]/providers:col-start-3"
+        >
           <Switch
-            data-provider-usage-control=""
             checked={enabled}
             disabled={readOnly}
             onCheckedChange={(checked) => updateEnabled(Boolean(checked))}

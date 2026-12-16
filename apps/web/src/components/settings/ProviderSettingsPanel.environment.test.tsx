@@ -211,7 +211,7 @@ describe("EnvironmentProviderSettings routing", () => {
     expect(placement(1)).toBe("details");
     expect(placement(1, codexId)).toBe("hidden");
     expect(placement(2, codexId)).toBe("hidden");
-    expect(placement(2, claude, false)).toBe("hidden");
+    expect(placement(2, claude, false)).toBe("details");
     expect(placement(1, claude, true, false)).toBe("hidden");
   });
 

@@ -885,21 +885,14 @@ export function EnvironmentProviderSettings({
     });
   };
 
-  const claudeRow =
-    selectedRow?.driver === "claudeAgent"
-      ? selectedRow
-      : rows.find((row) => row.driver === "claudeAgent" && row.isDefault);
-
+  const claudeRow = selectedRow?.driver === "claudeAgent" ? selectedRow : null;
   const plans = useClaudePlans(
     claudePlanSelection && claudeRow ? environmentId : null,
     claudeRow?.instanceId,
+    "settings",
   );
-
   const planSettings =
-    claudePlanSelection &&
-    plans.supported &&
-    claudeRow &&
-    resolveProviderInstanceEnabled(claudeRow.instance) ? (
+    claudePlanSelection && plans.supported && claudeRow ? (
       <ClaudePlansSettings
         key={environmentId + ":" + claudeRow.instanceId}
         environmentId={environmentId}
