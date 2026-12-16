@@ -17,6 +17,13 @@ export function buildNativeActivity(
   homeProjects: readonly HomeProject[],
   peerSnapshot: OrchestrationShellSnapshot,
 ) {
+  return buildNativeReport(homeProjects, peerSnapshot)?.activity;
+}
+
+export function buildNativeReport(
+  homeProjects: readonly HomeProject[],
+  peerSnapshot: OrchestrationShellSnapshot,
+) {
   const homes = new Map<string, HomeProject | null>();
   for (const home of homeProjects) {
     const match = matchPeerProject(home, peerSnapshot.projects, true);
@@ -65,5 +72,11 @@ export function buildNativeActivity(
       role: thread.pinnedAt != null ? "manager" : "worker",
     });
   }
-  return { reportedAt: peerSnapshot.updatedAt, agents };
+  return {
+    activity: { reportedAt: peerSnapshot.updatedAt, agents },
+    projects: Array.from(visible, ([peerProjectId, home]) => ({
+      projectId: home.id,
+      peerProjectId,
+    })),
+  };
 }

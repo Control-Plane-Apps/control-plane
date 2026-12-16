@@ -8,6 +8,7 @@ import {
 } from "@t3tools/shared/hostProcess";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import {
+  AgentMachinesResult,
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
@@ -32,6 +33,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { ClaudePlanChoiceStore } from "../claudePlans/choiceStore.ts";
 import { CLAUDE_PLAN_PEER_PATH } from "../claudePlans/peer.ts";
 import { LINK_SCOPE_DENIED_HEADER } from "./linkToken.ts";
+import { TurnoverReader, type TurnoverSnapshot } from "./turnoverReport.ts";
 import { placeAgent } from "./placement.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -48,6 +50,7 @@ import {
   peerProject,
 } from "./testFixtures.ts";
 
+const decodeMachineResult = Schema.decodeUnknownSync(AgentMachinesResult);
 const JsonString = Schema.fromJsonString(Schema.Unknown);
 const encodeJson = Schema.encodeSync(JsonString);
 
@@ -255,6 +258,7 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
 };
 
 interface HarnessInput {
+  readonly turnover?: typeof TurnoverReader.Service;
   readonly placement?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly peer?: ReturnType<typeof makePeer>;
   readonly homeProject?: OrchestrationProjectShell;
@@ -263,7 +267,10 @@ interface HarnessInput {
 
 const harness = (input: HarnessInput = {}) => {
   const peer = input.peer ?? makePeer();
-  const layer = AgentMachinesLive.pipe(
+  const live = input.turnover
+    ? AgentMachinesLive.pipe(Layer.provide(Layer.succeed(TurnoverReader, input.turnover)))
+    : AgentMachinesLive;
+  const layer = live.pipe(
     Layer.provide(SqlitePersistenceMemory),
     Layer.provide(Layer.succeed(HostProcessPlatform, "linux")),
     Layer.provide(Layer.succeed(HostProcessEnvironment, {})),
@@ -574,7 +581,9 @@ describe("AgentMachines.manage unlink and check", () => {
         yield* TestClock.setTime(DAY_MS);
         const first = (yield* check).machines;
         expect(first.map((machine) => machine.id).sort()).toEqual(["env-mini", "env-studio"]);
-        expect(first.find((machine) => machine.id === "env-studio")?.lastReportedAt).toBeUndefined();
+        expect(
+          first.find((machine) => machine.id === "env-studio")?.lastReportedAt,
+        ).toBeUndefined();
         expect(first.find((machine) => machine.id === "env-mini")?.activity?.reportedAt).toBe(
           iso(DAY_MS),
         );
@@ -608,6 +617,122 @@ describe("AgentMachines.manage unlink and check", () => {
         expect(replacement?.status).toBe("needs-relink");
         expect(replacement?.lastReportedAt).toBeUndefined();
         expect(replacement?.activity).toBeUndefined();
+      }),
+    );
+  });
+
+  it.effect("reports turnover only from the matched destination's fresh journal", () => {
+    const project = { projectId: HOME_PROJECT_ID, peerProjectId: peerProject.id };
+    const source = {
+      projectId: HOME_PROJECT_ID,
+      owner: "lead",
+      assignmentId: "build",
+      phaseId: "compile",
+      attempt: 1,
+      decisionId: "one",
+      destinationId: "env-mini",
+    };
+    const next = { ...source, phaseId: "verify", decisionId: "two" };
+    const completion = {
+      ...source,
+      eventId: "completion",
+      delivery: "original",
+      completedAt: iso(DAY_MS - 2500),
+      next,
+    } as const;
+    const start = {
+      ...next,
+      eventId: "start",
+      delivery: "original",
+      completionId: completion.eventId,
+      kind: "native-start",
+      startedAt: iso(DAY_MS - 500),
+    } as const;
+    const snapshot: TurnoverSnapshot = {
+      destinationId: source.destinationId,
+      sampledAt: DAY_MS,
+      owners: [{ ...project, owner: source.owner }],
+      rows: [
+        { ...source, receipts: [] },
+        { ...next, receipts: [] },
+      ],
+      completions: [
+        completion,
+        { ...completion, eventId: "foreign", projectId: "another" },
+        { ...completion, eventId: "old", owner: "former" },
+        { ...completion, eventId: "elsewhere", destinationId: "other" },
+      ],
+      starts: [],
+    };
+    let current: TurnoverSnapshot | undefined = snapshot;
+    const requests: unknown[] = [];
+    const h = harness({
+      placement: linkedMini,
+      turnover: {
+        read(query) {
+          requests.push(query);
+          return current ? Effect.succeed(current) : Effect.fail("unavailable");
+        },
+      },
+    });
+    return h.run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DAY_MS);
+        yield* storeToken();
+        const machines = yield* AgentMachines;
+        const check = machines
+          .manage({ action: "check" })
+          .pipe(Effect.map((result) => decodeMachineResult(result).machines[0]?.activity));
+        expect((yield* check)?.turnover).toMatchObject([
+          { state: "unknown", assignmentId: "build" },
+        ]);
+        expect(requests).toEqual([
+          { destinationId: "env-mini", projects: [project], asOf: DAY_MS },
+        ]);
+        current = { ...snapshot, starts: [start] };
+        expect((yield* check)?.turnover).toEqual([
+          {
+            projectId: HOME_PROJECT_ID,
+            owner: "lead",
+            assignmentId: "build",
+            phaseId: "compile",
+            attempt: 1,
+            completedAt: completion.completedAt,
+            state: "started",
+            startedAt: start.startedAt,
+            elapsedMs: 2000,
+            delayedReceipts: 0,
+            duplicateReceipts: 0,
+          },
+        ]);
+        for (const mismatch of [
+          { decisionId: "wrong" },
+          { assignmentId: "wrong" },
+          { phaseId: "wrong" },
+          { attempt: 2 },
+          { completionId: "different" },
+        ]) {
+          current = { ...snapshot, starts: [{ ...start, ...mismatch }] };
+          expect((yield* check)?.turnover).toMatchObject([{ state: "unknown" }]);
+        }
+        for (const invalid of [
+          { ...snapshot, destinationId: "elsewhere" },
+          { ...snapshot, starts: [{ ...start, destinationId: "elsewhere" }] },
+          { ...snapshot, starts: [{ ...start, projectId: "another" }] },
+          { ...snapshot, starts: [start, { ...start, owner: "former" }] },
+          { ...snapshot, owners: [{ ...project, peerProjectId: "wrong", owner: source.owner }] },
+          { ...snapshot, sampledAt: DAY_MS - 60001 },
+          { ...snapshot, sampledAt: DAY_MS + 1 },
+          { ...snapshot, starts: [{ ...start, startedAt: iso(DAY_MS + 1) }] },
+          undefined,
+        ]) {
+          current = invalid;
+          expect(yield* check).toEqual({ agents: [], reportedAt: iso(DAY_MS) });
+        }
+        const reads = requests.length;
+        h.peer.state.projects = [];
+        expect(yield* check).toBeUndefined();
+        expect(requests).toHaveLength(reads);
       }),
     );
   });
