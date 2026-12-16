@@ -24,6 +24,12 @@ import {
   makeScheduleFixture,
 } from "../schedules/schedules.testFixtures.ts";
 import { acquireProjectMoveFence, releaseProjectMoveFence } from "./projectMoveFence.ts";
+import {
+  historyReader,
+  historyWriter,
+  type MoveManifest,
+  type ReadHistory,
+} from "./projectMoveRecords.ts";
 import { makeProjectMoveData } from "./projectMoveData.ts";
 
 it.effect(
@@ -152,20 +158,69 @@ it.effect(
           message: { ...message.message, attachments: [attachment] },
         });
         yield* src.fs.writeFileString(src.root + "/MEMORY.md", "Source memory\n");
+        const concurrent = yield* Effect.result(
+          src.data.capture(original, (index) =>
+            index === 0
+              ? src.fixture.dispatch(append("concurrent", "Concurrent write")).pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+        );
+        expect(concurrent._tag).toBe("Failure");
         yield* Effect.provide(acquireProjectMoveFence(original, moveId), source);
         yield* Effect.provide(acquireProjectMoveFence(destination, "aborted-staging"), target);
-        const bundle = yield* src.data.capture(original);
+        // Only this small fixture keeps emitted records in memory.
+        const records: string[] = [];
+        const read: ReadHistory = (index) => Effect.succeed(records[index]!);
+        const bundle = yield* src.data.capture(original, (index, text) =>
+          Effect.sync(() => {
+            records[index] = text;
+          }),
+        );
+        expect(bundle.threads.every((t) => !t.events.length)).toBe(true);
+        expect(bundle.attachments).toEqual([]);
+        expect(bundle.receipts).toEqual([]);
+        expect(bundle.historyCount).toBe(records.length);
         expect(bundle.project.assistant?.maxConcurrentAgents).toBe(20);
         expect(bundle.project.assistant?.scheduleRuns?.daily?.slot).toBe(stamp);
         expect(src.config.attachmentsDir).not.toBe(dst.config.attachmentsDir);
         const targetFile = dst.config.attachmentsDir + "/" + attachment.id + ".txt";
         expect(yield* dst.fs.exists(targetFile)).toBe(false);
-        // Simulate refusal after the attachment lands but before projections commit.
+        for (const bad of [
+          { ...bundle, historyCount: bundle.historyCount - 1 },
+          { ...bundle, historyDigest: "wrong" },
+        ]) {
+          const result = yield* Effect.result(
+            dst.data.install(
+              destination,
+              "aborted-staging",
+              bad,
+              undefined,
+              true,
+              false,
+              undefined,
+              read,
+            ),
+          );
+          expect(result._tag).toBe("Failure");
+          expect(yield* dst.fs.exists(targetFile)).toBe(false);
+        }
+        // Refuse the next page after the first restore transaction commits.
+        let passes = 0;
+        const interrupted: ReadHistory = (index) => {
+          if (index === 0) passes++;
+          return passes === 2 && index === 2 ? Effect.fail(new Error("interrupted")) : read(index);
+        };
         const refused = yield* Effect.result(
-          dst.data.install(destination, "aborted-staging", {
-            ...bundle,
-            receipts: [...bundle.receipts, ...bundle.receipts],
-          }),
+          dst.data.install(
+            destination,
+            "aborted-staging",
+            bundle,
+            undefined,
+            true,
+            false,
+            undefined,
+            interrupted,
+          ),
         );
         expect(refused._tag).toBe("Failure");
         const staging = (yield* dst.fs.readDirectory(dst.config.attachmentsDir)).filter((name) =>
@@ -176,12 +231,35 @@ it.effect(
           attachment.id + ".txt",
         ]);
         expect(yield* dst.fs.readFileString(targetFile)).toBe("proof");
-        yield* dst.data.install(destination, "aborted-staging", backup, dst.data.digest(backup));
+        yield* dst.data.install(
+          destination,
+          "aborted-staging",
+          backup,
+          yield* dst.data.partialDigest(destination, "aborted-staging"),
+        );
         expect(yield* dst.fs.exists(targetFile)).toBe(false);
         yield* Effect.provide(releaseProjectMoveFence(destination, "aborted-staging"), target);
         yield* Effect.provide(acquireProjectMoveFence(destination, moveId), target);
-        yield* dst.data.install(destination, moveId, bundle, undefined, true);
-        yield* dst.data.install(destination, moveId, bundle, undefined, true);
+        yield* dst.data.install(
+          destination,
+          moveId,
+          bundle,
+          undefined,
+          true,
+          false,
+          undefined,
+          read,
+        );
+        yield* dst.data.install(
+          destination,
+          moveId,
+          bundle,
+          undefined,
+          true,
+          false,
+          undefined,
+          read,
+        );
         expect((yield* dst.data.capture(destination)).project.assistant?.maxConcurrentAgents).toBe(
           20,
         );
@@ -259,36 +337,57 @@ it.effect(
         });
         yield* dst.fs.writeFileString(dst.root + "/MEMORY.md", "Destination memory\n");
         yield* Effect.provide(acquireProjectMoveFence(destination, moveId), target);
-        const back = yield* dst.data.capture(destination);
+        const returned: string[] = [];
+        const readBack: ReadHistory = (index) => Effect.succeed(returned[index]!);
+        const back = yield* dst.data.capture(destination, (index, text) =>
+          Effect.sync(() => {
+            returned[index] = text;
+          }),
+        );
         const receivedPath = src.config.attachmentsDir + "/" + responseFile.id + ".txt";
         yield* src.fs.writeFileString(receivedPath, "wrong");
-        expect((yield* Effect.result(src.data.verifyReturn(original, moveId, back)))._tag).toBe(
-          "Failure",
-        );
+        expect(
+          (yield* Effect.result(src.data.verifyReturn(original, moveId, back, readBack)))._tag,
+        ).toBe("Failure");
         expect(yield* src.fs.readFileString(receivedPath)).toBe("wrong");
         expect(src.data.digest(yield* src.data.capture(original))).toBe(src.data.digest(bundle));
         yield* src.fs.remove(receivedPath);
         // A single transfer can carry conflicting ownership even on an otherwise empty source.
-        const from = back.threads.find((t) => t.id === coordinator)!;
-        const other = back.threads.find((t) => t.id === agent)!;
-        for (const event of from.events) {
+        for (const type of ["thread.proposed-plan-upserted", "thread.activity-appended"]) {
+          const reader = historyReader(back, readBack);
+          const edited: string[] = [];
+          const writer = historyWriter((index, text) =>
+            Effect.sync(() => {
+              edited[index] = text;
+            }),
+          );
+          const from = yield* reader.page();
+          if (!("events" in from)) return yield* Effect.die("Missing coordinator events");
+          const event = from.events.find((e) => e.type === type);
           if (
-            event.type !== "thread.proposed-plan-upserted" &&
-            event.type !== "thread.activity-appended"
+            !event ||
+            (event.type !== "thread.proposed-plan-upserted" &&
+              event.type !== "thread.activity-appended")
           )
-            continue;
+            return yield* Effect.die("Missing test event");
+          yield* writer.page(from);
+          // Both small files are each one block.
+          yield* writer.append(yield* reader.next());
+          yield* writer.append(yield* reader.next());
+          yield* writer.page(yield* reader.page());
+          const other = yield* reader.page();
+          if (!("events" in other)) return yield* Effect.die("Missing agent events");
           const conflicting =
             event.type === "thread.proposed-plan-upserted"
               ? { ...event, aggregateId: agent, payload: { ...event.payload, threadId: agent } }
               : { ...event, aggregateId: agent, payload: { ...event.payload, threadId: agent } };
-          const invalid = {
-            ...back,
-            threads: back.threads.map((t) =>
-              t.id === agent ? { ...other, events: [...other.events, conflicting] } : t,
-            ),
-          };
+          yield* writer.page({ ...other, events: [...other.events, conflicting] });
+          while (reader.more()) yield* writer.append(yield* reader.next());
+          const invalid: MoveManifest = { ...back, ...writer.finish() };
           expect(
-            (yield* Effect.result(src.data.verifyReturn(original, moveId, invalid)))._tag,
+            (yield* Effect.result(
+              src.data.verifyReturn(original, moveId, invalid, (i) => Effect.succeed(edited[i]!)),
+            ))._tag,
           ).toBe("Failure");
         }
         const sql = yield* Effect.provide(SqlClient.SqlClient, source);
@@ -310,9 +409,9 @@ it.effect(
           ],
         ] as const) {
           yield* insert;
-          expect((yield* Effect.result(src.data.verifyReturn(original, moveId, back)))._tag).toBe(
-            "Failure",
-          );
+          expect(
+            (yield* Effect.result(src.data.verifyReturn(original, moveId, back, readBack)))._tag,
+          ).toBe("Failure");
           yield* remove;
         }
         // The file-registry check occurs after the cross-Project SQL reservation.
@@ -321,16 +420,25 @@ it.effect(
         yield* registry.put(
           makeRecord({ threadId: temporary, homeProjectId: "unrelated-registry-owner" }),
         );
-        expect((yield* Effect.result(src.data.verifyReturn(original, moveId, back)))._tag).toBe(
-          "Failure",
-        );
+        expect(
+          (yield* Effect.result(src.data.verifyReturn(original, moveId, back, readBack)))._tag,
+        ).toBe("Failure");
         expect(
           yield* sql`SELECT identity FROM project_move_history_claims WHERE project_id=${original}`,
         ).toHaveLength(0);
         yield* registry.remove(temporary);
-        yield* src.data.verifyReturn(original, moveId, back);
+        yield* src.data.verifyReturn(original, moveId, back, readBack);
         expect(yield* src.fs.exists(receivedPath)).toBe(false);
-        yield* src.data.install(original, moveId, back);
+        yield* src.data.install(
+          original,
+          moveId,
+          back,
+          undefined,
+          false,
+          false,
+          undefined,
+          readBack,
+        );
         expect(yield* src.fs.readFileString(receivedPath)).toBe("reply");
         expect(src.data.digest(yield* src.data.capture(original))).toBe(dst.data.digest(back));
         expect(yield* src.fs.readFileString(src.root + "/MEMORY.md")).toBe("Destination memory\n");
@@ -342,7 +450,16 @@ it.effect(
         // This matching file belongs to the destination independently of the
         // second move. Neither staging nor rollback may claim or remove it.
         yield* dst.fs.writeFileString(targetFile, "proof");
-        yield* dst.data.install(destination, "second-move", back, undefined, true);
+        yield* dst.data.install(
+          destination,
+          "second-move",
+          back,
+          undefined,
+          true,
+          false,
+          undefined,
+          readBack,
+        );
         expect(dst.data.digest(yield* dst.data.capture(destination))).toBe(dst.data.digest(back));
         yield* dst.data.install(destination, "second-move", backup, dst.data.digest(back));
         expect(yield* dst.fs.readFileString(targetFile)).toBe("proof");
@@ -358,4 +475,53 @@ it.effect(
         expect(yield* dst.fs.readFileString(targetFile)).toBe("proof");
       }),
     ),
+);
+
+it.effect(
+  "streams over 100,000 events and 60 MiB without retaining previous batches",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("large-coordinator");
+      const stamp = "2026-12-16T00:00:00.000Z";
+      const event = (index: number) => ({
+        sequence: 0,
+        eventId: EventId.make("pin-" + index),
+        aggregateKind: "thread" as const,
+        aggregateId: threadId,
+        occurredAt: stamp,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: { providerTurnId: "x".repeat(768) },
+        type: "thread.pinned" as const,
+        payload: { threadId, pinnedAt: stamp, updatedAt: stamp },
+      });
+      const count = 100_001;
+      let next = 0;
+      let encodedBytes = 0;
+      const writer = historyWriter((index, text) =>
+        Effect.gen(function* () {
+          if (Buffer.byteLength(text) > 1024 * 1024)
+            return yield* Effect.die("Unbounded history write");
+          encodedBytes += Buffer.byteLength(text);
+          const page = yield* historyReader({ historyCount: 1, historyDigest: "" }, () =>
+            Effect.succeed(text),
+          ).page();
+          if (!("events" in page) || index * 128 !== next) return yield* Effect.die("Missing page");
+          for (const row of page.events) {
+            if (row.eventId !== "pin-" + next++) return yield* Effect.die("Changed event order");
+          }
+        }),
+      );
+      for (let start = 0; start < count; start += 128) {
+        yield* writer.page({
+          deleted: false,
+          events: Array.from({ length: Math.min(128, count - start) }, (_, i) => event(start + i)),
+        });
+      }
+      expect(next).toBe(count);
+      expect(encodedBytes).toBeGreaterThan(60 * 1024 * 1024);
+      expect(writer.finish().historyCount).toBe(Math.ceil(count / 128));
+    }),
+  60_000,
 );
