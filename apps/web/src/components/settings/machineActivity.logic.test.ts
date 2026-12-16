@@ -1,7 +1,11 @@
 import type { AgentMachineStatus } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { canLinkActivityThread, machineActivityState } from "./machineActivity.logic";
+import {
+  canLinkActivityThread,
+  dispatchConstraint,
+  machineActivityState,
+} from "./machineActivity.logic";
 
 const now = Date.parse("2026-12-16T12:00:00Z");
 const reportedAt = new Date(now).toISOString();
@@ -88,5 +92,46 @@ describe("machine activity", () => {
     expect(machineActivityState({ ...connected, activity: { reportedAt, agents: [] } }, now)).toBe(
       "fresh",
     );
+  });
+});
+
+describe("dispatch constraints", () => {
+  const office = {
+    enabled: true,
+    preference: 0,
+    baseUrl: "https://office.test",
+    label: "Office",
+  } as const;
+  const placement = {
+    mode: "balanced",
+    machines: { office },
+    singleMachineId: null,
+    allowLocalFallback: true,
+    localPreference: 50,
+  } as const;
+
+  it("uses the active mode and gives disabled dispatch precedence", () => {
+    expect(dispatchConstraint(placement, "office")).toBe("Manual dispatch only");
+    expect(
+      dispatchConstraint(
+        { ...placement, machines: { office: { ...office, enabled: false } } },
+        "office",
+      ),
+    ).toBe("Dispatch disabled");
+    expect(dispatchConstraint({ ...placement, mode: "local" }, "office")).toBe(
+      "Local dispatch only",
+    );
+    const single = { ...placement, mode: "single" } as const;
+    expect(dispatchConstraint(single, "office")).toBe("Another machine is selected");
+    expect(dispatchConstraint({ ...single, singleMachineId: "office" }, "office")).toBeNull();
+  });
+
+  it("distinguishes exclusion from priority orders and Project-specific selection", () => {
+    const priority = { ...placement, mode: "priority" } as const;
+    expect(dispatchConstraint(priority, "office")).toBe("Outside all machine priority orders");
+    expect(
+      dispatchConstraint({ ...priority, projectMachineOrders: { p: ["office"] } }, "office"),
+    ).toBe("Only selected for specific Projects");
+    expect(dispatchConstraint({ ...priority, machineOrder: ["office"] }, "office")).toBeNull();
   });
 });

@@ -40,7 +40,11 @@ describe("Active work", () => {
 
   it("only says idle when both agents and supervised jobs are known empty", () => {
     const empty = { ...status, activity: { reportedAt, agents: [] } };
-    expect(activityPresentation(empty, now, false).summary).toBe("No active agents");
+    expect(activityPresentation(empty, now, false)).toMatchObject({
+      summary: "No active agents",
+      jobsUnknown: true,
+      idle: false,
+    });
     expect(
       activityPresentation({ ...empty, activity: { ...empty.activity, jobs: [] } }, now, false)
         .summary,
@@ -48,7 +52,7 @@ describe("Active work", () => {
     expect(
       activityPresentation({ ...empty, activity: { ...empty.activity, jobs: [job] } }, now, false)
         .summary,
-    ).toBe("0 managers · 0 workers");
+    ).toBe("Supervised jobs running");
   });
 
   it("keeps the report time but drops old counts and measurements after expiry or failure", () => {
@@ -86,7 +90,48 @@ describe("Active work", () => {
   it("shows the last contact for a peer without activity support", () => {
     const { activity: _, ...legacy } = status;
     const view = activityPresentation({ ...legacy, lastReportedAt: reportedAt }, now, false);
-    expect(view.summary).toBe("Activity unknown");
+    expect(view.summary).toBe("No activity report · Activity unknown");
     expect(view.lastReport).toBe(new Date(now).toLocaleString());
+  });
+
+  it("reports only current evidence when idle, preserving zero and an explicit reason", () => {
+    const activity = {
+      reportedAt,
+      agents: [],
+      jobs: [],
+      availableBytes: 0,
+      reservedBytes: 2 ** 30,
+      resourcesSampledAt: now - 60_000,
+    };
+    const peer = { ...status, matchedProjectCount: 0, activity };
+    expect(activityPresentation(peer, now, false)).toMatchObject({
+      idle: true,
+      jobsUnknown: false,
+      resources: "0.0 GiB available · 1.0 GiB reserved",
+      reason: "No matching Projects",
+    });
+    expect(
+      activityPresentation(
+        { ...peer, activity: { ...activity, reason: "Release in progress" } },
+        now + 1,
+        false,
+      ),
+    ).toMatchObject({
+      reason: "Release in progress",
+      resources: "",
+    });
+    expect(activityPresentation({ ...status, activity }, now, false).reason).toBeUndefined();
+    expect(
+      activityPresentation(
+        { ...status, activity: { ...activity, reservedBytes: 1024 } },
+        now,
+        false,
+      ).resources,
+    ).toContain("<0.1 GiB reserved");
+    expect(activityPresentation(peer, now, true)).toMatchObject({
+      idle: false,
+      jobsUnknown: false,
+      reason: undefined,
+    });
   });
 });

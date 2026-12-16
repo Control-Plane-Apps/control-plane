@@ -1,5 +1,10 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { AgentMachineStatus, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type {
+  AgentMachineStatus,
+  AgentPlacementSettings,
+  EnvironmentId,
+  ThreadId,
+} from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 
@@ -11,9 +16,19 @@ import {
   agentMachineStatusPresentation,
   type LinkedAgentMachine,
 } from "./AgentMachinesSettings.logic";
-import { canLinkActivityThread, isFreshMachineSample, machineActivityState } from "./machineActivity.logic";
+import {
+  canLinkActivityThread,
+  dispatchConstraint,
+  isFreshMachineSample,
+  machineActivityState,
+} from "./machineActivity.logic";
 
 type Activity = NonNullable<AgentMachineStatus["activity"]>;
+
+function memorySize(bytes: number) {
+  const gib = bytes / 2 ** 30;
+  return gib > 0 && gib < 0.1 ? "<0.1 GiB" : `${gib.toFixed(1)} GiB`;
+}
 
 function counts(agents: Activity["agents"]) {
   const managers = agents.filter((agent) => agent.role === "manager").length;
@@ -40,9 +55,9 @@ export function activityPresentation(
     activity?.resourcesSampledAt === undefined ||
     isFreshMachineSample(activity.resourcesSampledAt, now);
   if (freshResources && activity?.availableBytes !== undefined)
-    resources.push(`${(activity.availableBytes / 2 ** 30).toFixed(1)} GiB available`);
-  if (activity?.reservedBytes !== undefined)
-    resources.push(`${(activity.reservedBytes / 2 ** 30).toFixed(1)} GiB reserved`);
+    resources.push(`${memorySize(activity.availableBytes)} available`);
+  if (freshResources && activity?.reservedBytes !== undefined)
+    resources.push(`${memorySize(activity.reservedBytes)} reserved`);
   if (freshResources && activity?.cpuCount !== undefined)
     resources.push(`${activity.cpuCount} logical CPUs`);
   return {
@@ -51,17 +66,29 @@ export function activityPresentation(
         ? new Date(lastReport).toLocaleString()
         : "Unknown",
     summary: activity
-      ? activity.agents.length || activity.jobs?.length
+      ? activity.agents.length
         ? counts(activity.agents)
-        : activity.jobs
-          ? "Idle"
-          : "No active agents"
+        : activity.jobs === undefined
+          ? "No active agents"
+          : activity.jobs.length
+            ? "Supervised jobs running"
+            : "Idle"
       : state === "stale"
         ? "Stale report · Activity unknown"
-        : "Activity unknown",
+        : failed
+          ? "Check failed · Activity unknown"
+          : status?.status === "connected" && !status.activity
+            ? "No activity report · Activity unknown"
+            : "Activity unknown",
+    jobsUnknown: activity !== undefined && activity.jobs === undefined,
+    idle: activity?.agents.length === 0 && activity.jobs?.length === 0,
     projects,
     jobs: activity?.jobs,
-    reason: activity?.reason,
+    reason:
+      activity?.reason ||
+      (activity && status?.matchedProjectCount === 0 && status.projectCount > 0
+        ? "No matching Projects"
+        : undefined),
     resources: resources.join(" · "),
   };
 }
@@ -99,8 +126,10 @@ function ThreadTitle({
 
 export function MachineActivityView({
   machines,
+  placement,
   check,
 }: {
+  placement: AgentPlacementSettings;
   machines: readonly LinkedAgentMachine[];
   check: AgentMachinesCheckState;
 }) {
@@ -126,11 +155,7 @@ export function MachineActivityView({
         const time = Math.max(now, check.checkedAt);
         const report = activityPresentation(status, time, check.phase === "failed");
         const constraints = [
-          !machine.enabled
-            ? "Dispatch disabled"
-            : machine.preference === 0
-              ? "Manual dispatch only"
-              : null,
+          dispatchConstraint(placement, machine.id),
           status && status.status !== "connected"
             ? agentMachineStatusPresentation(status, time).label
             : null,
@@ -146,6 +171,10 @@ export function MachineActivityView({
             </div>
             <p className="text-muted-foreground">Last report: {report.lastReport}</p>
             {constraints && <p className="text-warning">{constraints}</p>}
+            {report.idle && !constraints && (
+              <p className="text-muted-foreground">No reason for inactivity reported.</p>
+            )}
+            {report.jobsUnknown && <p className="text-muted-foreground">Supervised jobs unknown</p>}
             {report.resources && <p className="text-muted-foreground">{report.resources}</p>}
             {Array.from(report.projects, ([id, agents]) => (
               <div key={id} className="pt-1">

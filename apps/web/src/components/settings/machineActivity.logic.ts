@@ -1,4 +1,4 @@
-import type { AgentMachineStatus } from "@t3tools/contracts";
+import type { AgentMachineStatus, AgentPlacementSettings } from "@t3tools/contracts";
 
 const MACHINE_ACTIVITY_MAX_AGE_MS = 60_000;
 
@@ -39,4 +39,25 @@ export function canLinkActivityThread(
     shell.archivedAt === null &&
     shell.remoteAgent == null
   );
+}
+
+export function dispatchConstraint(placement: AgentPlacementSettings, machineId: string) {
+  const machine = placement.machines[machineId];
+  if (!machine?.enabled) return "Dispatch disabled";
+  switch (placement.mode) {
+    case "local":
+      return "Local dispatch only";
+    case "single":
+      return placement.singleMachineId === machineId ? null : "Another machine is selected";
+    case "balanced":
+      return machine.preference === 0 ? "Manual dispatch only" : null;
+    case "priority": {
+      if (placement.machineOrder?.includes(machineId)) return null;
+      return Object.values(placement.projectMachineOrders ?? {}).some((order) =>
+        order.includes(machineId),
+      )
+        ? "Only selected for specific Projects"
+        : "Outside all machine priority orders";
+    }
+  }
 }

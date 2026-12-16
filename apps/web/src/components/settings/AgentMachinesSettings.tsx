@@ -630,7 +630,7 @@ export function AgentMachinesView({
           Could not check machines: {check.error}
         </p>
       ) : null}
-      <MachineActivityView machines={machines} check={check} />
+      <MachineActivityView machines={machines} placement={placement} check={check} />
       {check.waitingAgents?.length ? (
         <WaitingAgentsSettings
           agents={check.waitingAgents}
