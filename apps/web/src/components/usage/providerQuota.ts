@@ -23,3 +23,15 @@ export function selectedAccounts(
     { account: projects, role: "Projects" },
   ];
 }
+
+export function quotaLabel(account: ClaudeAccount, stale = false) {
+  if (account.signInState === "signedOut") return "Sign in required";
+  if (stale) return "Usage out of date";
+  const windows = quotaWindows(account.usageLimits);
+  if (!windows.length) return "Usage unavailable";
+  // Put exhausted limits first so even a narrow native select cannot imply the account is usable.
+  return windows
+    .sort((a, b) => Number(b.remaining === 0) - Number(a.remaining === 0))
+    .map((window) => window.label + " " + window.remaining + "% left")
+    .join(" · ");
+}

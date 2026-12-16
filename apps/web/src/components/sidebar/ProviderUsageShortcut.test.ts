@@ -101,3 +101,47 @@ it("names the first quota window and distinguishes exhaustion from missing usage
   ).toContain("Studio, Usage unavailable");
   expect(usageLabel([])).toContain("No providers enabled.");
 });
+
+it("uses the selected custom Claude instance and rejects another instance's plans or stale data", () => {
+  const custom = {
+    ...provider,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    instanceId: ProviderInstanceId.make("claude-work"),
+  };
+  const state: ClaudePlanState = {
+    instanceId: custom.instanceId,
+    ownerEnvironmentId: EnvironmentId.make("local"),
+    machines: [],
+    accounts: [
+      { id: "a", label: "Personal", configDir: "", signInState: "signedIn" },
+      {
+        id: "b",
+        label: "Studio",
+        configDir: "/studio",
+        signInState: "signedIn",
+        usageLimits: {
+          checkedAt,
+          windows: [{ id: "week", kind: "weekly", label: "Weekly", usedPercent: 12 }],
+        },
+      },
+    ],
+    assistant: { accountId: "b", revision: 2 },
+    projects: { accountId: "b", revision: 2 },
+  };
+  const plans = { state, selectedAccountIds: { assistant: "b", projects: "b" } };
+  expect(providerReadings(custom, plans)).toMatchObject([
+    { identity: "Studio", windows: [{ remaining: 88 }] },
+  ]);
+  expect(
+    providerReadings(custom, {
+      ...plans,
+      state: { ...state, instanceId: ProviderInstanceId.make("claudeAgent") },
+    })[0]?.windows,
+  ).toEqual([]);
+  expect(providerReadings(custom, { ...plans, error: "Offline" })).toMatchObject([
+    { identity: "Account data out of date", windows: [] },
+  ]);
+  expect(
+    providerReadings(custom, { ...plans, state: undefined, supported: true })[0]?.windows,
+  ).toEqual([]);
+});

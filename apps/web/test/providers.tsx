@@ -13,6 +13,7 @@ import { ProviderInstanceCard } from "../src/components/settings/ProviderInstanc
 import { getDriverOption } from "../src/components/settings/providerDriverMeta";
 import {
   ProviderUsageButton,
+  UsageReading,
   providerReadings,
 } from "../src/components/sidebar/ProviderUsageShortcut";
 import { SidebarMenu, SidebarProvider } from "../src/components/ui/sidebar";
@@ -91,7 +92,7 @@ function Fixture() {
   };
   const readings = providers
     .filter((provider) => !disabled.includes(provider.instanceId))
-    .flatMap((provider) =>
+    .map((provider) =>
       providerReadings(provider, provider.driver === "claudeAgent" ? plans : undefined),
     );
   return (
@@ -138,7 +139,13 @@ function Fixture() {
         })}
       </main>
       <SidebarMenu className="fixed bottom-1 left-[46px] w-8">
-        <ProviderUsageButton readings={readings} />
+        <ProviderUsageButton empty={!readings.length}>
+          {(compact) =>
+            readings.map((group) => (
+              <UsageReading key={group[0]?.key} compact={compact} readings={group} />
+            ))
+          }
+        </ProviderUsageButton>
       </SidebarMenu>
     </SidebarProvider>
   );

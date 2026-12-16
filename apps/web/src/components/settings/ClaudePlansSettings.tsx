@@ -1,3 +1,4 @@
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { claudePlanStatusText } from "@t3tools/client-runtime/claude-plans";
 import {
   ClaudeAccountList,
@@ -9,7 +10,7 @@ import {
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
 import { useState, type ReactNode } from "react";
-import { quotaWindows, selectedAccounts } from "../usage/providerQuota";
+import { quotaLabel, quotaWindows, selectedAccounts } from "../usage/providerQuota";
 import { useClaudePlans } from "~/hooks/useClaudePlans";
 import { useEnvironmentSettings } from "~/hooks/useSettings";
 import { randomUUID } from "~/lib/utils";
@@ -40,56 +41,84 @@ export function ClaudeAccountChoice({
   const accounts = plans.state?.accounts;
   if (!accounts || accounts.length < 2) return null;
   const choices = selectedAccounts(accounts, plans.selectedAccountIds);
-  const current = choices.length === 1 ? choices[0]?.account : undefined;
+  const current =
+    plans.state?.assistant.accountId && plans.state.projects.accountId && choices.length === 1
+      ? choices[0]?.account
+      : undefined;
   return (
     <div className="min-w-0">
       {!current && (
         <p className="mb-1 text-xs [overflow-wrap:anywhere]">
           {choices
-            .map(({ role, account }) => role + ": " + (account?.label ?? "Default"))
+            .map(
+              ({ role, account }) =>
+                (role || "Both default to") + ": " + (account?.label ?? "Default"),
+            )
             .join(" · ")}
         </p>
       )}
-      <select
-        value={current?.id ?? ""}
-        disabled={readOnly || plans.pending}
-        data-provider-usage-control=""
-        aria-label="Claude account for all work"
-        className="h-[42px] w-full min-w-0 cursor-pointer truncate rounded-lg border border-input bg-background px-2 text-[13px] font-medium tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 @min-[671px]/providers:h-[34px]"
-        onChange={(event) => {
-          void plans.select(event.currentTarget.value);
-        }}
-      >
-        {!current && (
-          <option value="" disabled>
-            Choose for Assistant and Projects
-          </option>
-        )}
-        {accounts.map((account) => {
-          const remaining = quotaWindows(account.usageLimits)[0]?.remaining;
-          const signedOut = account.signInState === "signedOut";
-          return (
-            <option key={account.id} value={account.id} disabled={signedOut}>
-              {account.label +
-                " · " +
-                (signedOut
-                  ? "Sign in required"
-                  : remaining === undefined
-                    ? "Usage unavailable"
-                    : remaining + "% left")}
-            </option>
-          );
-        })}
-      </select>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <select
+              value={current?.id ?? ""}
+              disabled={readOnly || plans.pending}
+              data-provider-usage-control=""
+              aria-label="Claude account for all work"
+              className="h-[42px] w-full min-w-0 cursor-pointer truncate rounded-lg border border-input bg-background px-2 text-[13px] font-medium tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 @min-[671px]/providers:h-[34px]"
+              onChange={(event) => {
+                void plans.select(event.currentTarget.value);
+              }}
+            >
+              {!current && (
+                <option value="" disabled>
+                  Choose for Assistant and Projects
+                </option>
+              )}
+              {accounts.map((account) => {
+                const label = account.label + " · " + quotaLabel(account, Boolean(plans.error));
+                return (
+                  <option
+                    key={account.id}
+                    value={account.id}
+                    disabled={account.signInState === "signedOut"}
+                  >
+                    {label}
+                  </option>
+                );
+              })}
+            </select>
+          }
+        />
+        <TooltipPopup className="max-w-80">
+          {accounts.map((account) => (
+            <div key={account.id}>
+              <strong>{account.label}</strong> · {quotaLabel(account, Boolean(plans.error))}
+              {!plans.error &&
+                quotaWindows(account.usageLimits).map(
+                  (window) =>
+                    window.reset && (
+                      <p key={window.id}>
+                        {window.label} resets {new Date(window.reset).toLocaleString()}
+                      </p>
+                    ),
+                )}
+            </div>
+          ))}
+        </TooltipPopup>
+      </Tooltip>
     </div>
   );
 }
 
 export function accountStatus(plans: SettingsProps["plans"]) {
+  if (plans.error) return "Check account status";
   const accounts = plans.state?.accounts;
   if (!accounts || accounts.length < 2) return undefined;
   const choices = selectedAccounts(accounts, plans.selectedAccountIds);
   const current = choices.length === 1 ? choices[0]?.account : undefined;
+  if (!plans.state?.assistant.accountId || !plans.state.projects.accountId)
+    return "Using account defaults";
   return current ? current.label + " for all work" : "Separate accounts";
 }
 
@@ -102,7 +131,20 @@ export function ClaudeAccountRow({
   children: (choice: ReactNode, status: string | undefined) => ReactNode;
 }) {
   const plans = useClaudePlans(environmentId, instanceId);
-  return children(<ClaudeAccountChoice plans={plans} readOnly={readOnly} />, accountStatus(plans));
+  return children(
+    <>
+      <ClaudeAccountChoice plans={plans} readOnly={readOnly} />
+      {plans.error && (
+        <div role="alert" className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+          {plans.error}{" "}
+          <button type="button" className="underline" onClick={() => void plans.refresh()}>
+            Refresh accounts
+          </button>
+        </div>
+      )}
+    </>,
+    accountStatus(plans),
+  );
 }
 
 function AccountForm({
@@ -280,11 +322,6 @@ export function ClaudePlansSettings({
               : null}
           </p>
         ))}
-      {plans.error && (
-        <p role="alert" className="px-4 text-sm text-muted-foreground">
-          {plans.error}
-        </p>
-      )}
       <FoldedSettingsSection id="claude-plan-setup" title="Set up accounts">
         <AccountForm
           key={JSON.stringify([accounts, owner])}

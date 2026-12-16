@@ -155,17 +155,23 @@ export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId 
       if (result._tag === "Failure") {
         // The owner accepts one role per request. Its revision-checked undo
         // cannot overwrite a concurrent choice made on another device.
+        let rollbackError: string | null = null;
         for (const reverse of rollback) {
           const restored = await write({ environment, change: reverse });
-          if (restored._tag === "Success") state = restored.value.state;
+          if (restored._tag === "Failure") rollbackError = errorMessage(restored);
         }
         const latest = await read({ environment, instanceId });
-        const title =
+        const title = [
+          errorMessage(result),
+          rollbackError && "Could not restore the previous account. " + rollbackError,
           latest._tag === "Success"
-            ? errorMessage(result) + " Check both accounts and try again."
-            : "Could not verify the Claude accounts. " + errorMessage(latest);
+            ? "Check both accounts and try again."
+            : "Account selection unknown. Refresh to verify. " + errorMessage(latest),
+        ]
+          .filter(Boolean)
+          .join(" ");
         store.setState({
-          state: latest._tag === "Success" ? latest.value : state,
+          state: latest._tag === "Success" ? latest.value : undefined,
           pending: false,
           error: title,
         });
@@ -179,7 +185,7 @@ export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId 
     if (!state || undoing) return;
     const label = state.accounts.find((account) => account.id === inputs[0]?.accountId)?.label;
     const aligned = (["assistant", "projects"] as const).every(
-      (role) => selectedAccountId(state, role, defaultFolder) === inputs[0]?.accountId,
+      (role) => state?.[role].accountId === inputs[0]?.accountId,
     );
     const title = aligned
       ? "Assistant and Projects now use " + label
@@ -211,7 +217,7 @@ export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId 
     const roles = ["assistant", "projects"] as const;
     return change(
       roles
-        .filter((role) => selectedAccountId(current, role, defaultFolder) !== accountId)
+        .filter((role) => current[role].accountId !== accountId)
         .map((role) => ({ instanceId, role, accountId, expectedRevision: current[role].revision })),
     );
   }
@@ -224,7 +230,7 @@ export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId 
     },
     state: supported ? view.state : undefined,
     pending: view.pending,
-    error: supported && offline ? "The Claude plan owner is offline." : view.error,
+    error: !supported ? null : offline ? "The Claude plan owner is offline." : view.error,
     refresh,
     select,
   };

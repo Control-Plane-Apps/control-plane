@@ -222,3 +222,78 @@ it("restores the first role and rereads the owner if the second write fails", as
   expect(views[1]!.state).toEqual(state);
   expect(views[1]!.error).toContain("Conflict");
 });
+
+it("persists an inherited default for both roles only after an explicit choice", async () => {
+  fixture.settings.providerInstances = { claudeAgent: { config: { homePath: "First" } } };
+  const split = { ...changed, assistant: { accountId: null, revision: 0 } };
+  fixture.read.mockResolvedValue(AsyncResult.success(split));
+  await mount();
+  expect(views[0]!.selectedAccountIds).toEqual({ assistant: "First", projects: "Second" });
+  expect(fixture.write).not.toHaveBeenCalled();
+  fixture.write
+    .mockResolvedValueOnce(
+      AsyncResult.success({
+        state: changed,
+        undo: { instanceId, role: "assistant", accountId: null, expectedRevision: 1 },
+      }),
+    )
+    .mockResolvedValueOnce(AsyncResult.success({ state, undo }));
+  await act(async () => {
+    await views[0]!.select("First");
+  });
+  expect(fixture.write.mock.calls.map((call) => call[0].change)).toEqual([
+    { instanceId, role: "assistant", accountId: "First", expectedRevision: 0 },
+    { instanceId, role: "projects", accountId: "First", expectedRevision: 9 },
+  ]);
+  expect(views[1]!.state).toEqual(state);
+});
+
+it("clears unverified choices after failed compensation and recovers on refresh", async () => {
+  await mount();
+  const failure = (message: string) => AsyncResult.failure(Cause.fail(new Error(message)));
+  fixture.write
+    .mockResolvedValueOnce(AsyncResult.success({ state: changed, undo }))
+    .mockResolvedValueOnce(failure("Write failed"))
+    .mockResolvedValueOnce(failure("Rollback refused"));
+  fixture.read.mockResolvedValueOnce(failure("Lost owner"));
+  await act(async () => {
+    await views[0]!.select("Second");
+  });
+  expect(views[1]!.state).toBeUndefined();
+  expect(views[1]!.error).toContain("Rollback refused");
+  expect(views[1]!.error).toContain("unknown");
+  expect(fixture.notice).not.toHaveBeenCalled();
+  await act(async () => {
+    await views[1]!.refresh();
+  });
+  expect(views[0]!.state).toEqual(state);
+  expect(views[0]!.error).toBeNull();
+});
+
+it("refreshes settled plans when another view opens and clears a stale read on recovery", async () => {
+  const registry = AtomRegistry.make();
+  const renderViews = (open: boolean) => (
+    <RegistryContext.Provider value={registry}>
+      <Consumer index={0} />
+      {open && <Consumer index={1} />}
+    </RegistryContext.Provider>
+  );
+  await act(async () => {
+    renderer = create(renderViews(false));
+  });
+  const initial = fixture.read.mock.calls.length;
+  fixture.read.mockResolvedValueOnce(
+    AsyncResult.failure(Cause.fail(new Error("Owner unavailable"))),
+  );
+  await act(async () => {
+    renderer.update(renderViews(true));
+  });
+  expect(fixture.read.mock.calls).toHaveLength(initial + 1);
+  expect(views[0]!.error).toContain("Owner unavailable");
+  fixture.read.mockResolvedValue(AsyncResult.success(changed));
+  await act(async () => {
+    await views[0]!.refresh();
+  });
+  expect(views[1]!.error).toBeNull();
+  expect(views[1]!.state).toEqual(changed);
+});
