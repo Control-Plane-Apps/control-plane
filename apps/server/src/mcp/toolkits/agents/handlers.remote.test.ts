@@ -942,12 +942,14 @@ describe("cp_agent_list, cp_agent_read and cp_agent_stop with remote agents", ()
     }),
   );
 
-  it.effect("leaves settling to the coordinator", () =>
+  it.effect("lets a standing manager settle its own linked one-off agent", () =>
     Effect.gen(function* () {
       const h = yield* seededHarness(STANDING_ID);
       yield* h.seedRecord({ creatorThreadId: "standing" });
-      const error = yield* Effect.flip(h.settle({ agent: "Pricing" }));
-      expect(error._tag).toBe("SettleCoordinatorOnlyError");
+      h.peer.threads.set("remote-1", makePeerThread("remote-1"));
+      const result = yield* h.settle({ agent: "Pricing" });
+      expect(result).toEqual({ threadId: "remote-1", settled: true, archived: false });
+      expect(types(h.peer.commands)).toEqual(["thread.settle"]);
     }),
   );
 

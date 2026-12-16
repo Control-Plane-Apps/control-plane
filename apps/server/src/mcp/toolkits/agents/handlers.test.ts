@@ -1325,7 +1325,7 @@ describe("cp_agent_settle", () => {
     }),
   );
 
-  it.effect("is coordinator only: a standing agent cannot settle its own one-off agents", () =>
+  it.effect("lets a standing manager settle its own one-off agent", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         caller: RESEARCH_ID,
@@ -1333,10 +1333,10 @@ describe("cp_agent_settle", () => {
         creators: { helper: RESEARCH_ID },
       });
 
-      const error = yield* harness.settle({ agent: "helper" }).pipe(Effect.flip);
+      const result = yield* harness.settle({ agent: "helper" });
 
-      expect(error._tag).toBe("SettleCoordinatorOnlyError");
-      expect(harness.commands).toEqual([]);
+      expect(result).toEqual({ threadId: helper.id, settled: true, archived: false });
+      expect(commandTypes(harness.commands)).toEqual(["thread.settle"]);
     }),
   );
 

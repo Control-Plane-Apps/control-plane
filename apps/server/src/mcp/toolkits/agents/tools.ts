@@ -115,15 +115,6 @@ export class NotYourAgentError extends Schema.TaggedError<NotYourAgentError>()(
   }
 }
 
-export class SettleCoordinatorOnlyError extends Schema.TaggedError<SettleCoordinatorOnlyError>()(
-  "SettleCoordinatorOnlyError",
-  {},
-) {
-  override get message(): string {
-    return "Only the Project's coordinator can settle agents.";
-  }
-}
-
 export class AgentBusyError extends Schema.TaggedError<AgentBusyError>()("AgentBusyError", {
   agent: Schema.String,
   phase: Schema.String,
@@ -151,7 +142,6 @@ export const AgentToolError = Schema.Union([
   AgentNotFoundError,
   AgentAmbiguousError,
   NotYourAgentError,
-  SettleCoordinatorOnlyError,
   AgentBusyError,
   AgentToolFailedError,
 ]);
@@ -1051,7 +1041,7 @@ export type TaskHandoffInput = typeof TaskHandoffInput.Type;
 
 const AgentCreateTool = Tool.make("cp_agent_create", {
   description:
-    "Start an agent in this Project with a first message. Its final message comes back to you, and it stays available for follow-ups. Only the coordinator settles an idle agent with cp_agent_settle once its work is complete and no follow-ups remain. It may run on another linked machine, per the user's settings.",
+    "Start an agent in this Project with a first message. Its final message comes back to you, and it stays available for follow-ups. Use cp_agent_settle when its work is complete and no follow-ups remain. It may run on another linked machine, per the user's settings.",
   parameters: AgentCreateInput,
   success: AgentCreateResult,
   failure: AgentToolError,
@@ -1090,7 +1080,7 @@ const AgentReadTool = Tool.make("cp_agent_read", {
   .annotate(Tool.OpenWorld, false);
 
 const AgentStopTool = Tool.make("cp_agent_stop", {
-  description: "Stop an agent. Its unfinished result is not sent to you.",
+  description: "Stop an agent. Coordinators can stop any Project agent. Standing managers can stop only one-off agents they created. Its unfinished result is not sent to you.",
   parameters: AgentStopInput,
   success: AgentStopResult,
   failure: AgentToolError,
@@ -1104,7 +1094,7 @@ const AgentStopTool = Tool.make("cp_agent_stop", {
 
 const AgentSettleTool = Tool.make("cp_agent_settle", {
   description:
-    "Settle an idle agent you manage once its work is done, as the Settle button does. Fails while the agent is working. A settled agent stays readable and keeps its standing role if pinned. A new message wakes it.",
+    "Settle an idle agent after receiving its result and handling follow-ups. Coordinators can settle any Project agent. Standing managers can settle only one-off agents they created. Pending work blocks settlement. A settled agent stays readable and keeps its standing role if pinned. A new message wakes it.",
   parameters: AgentSettleInput,
   success: AgentSettleResult,
   failure: AgentToolError,

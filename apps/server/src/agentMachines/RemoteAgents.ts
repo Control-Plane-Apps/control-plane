@@ -125,6 +125,30 @@ export interface CreateRemoteInput {
   readonly createdAt: string;
 }
 
+interface LifecycleOptions {
+  readonly archive: boolean;
+  /** Recheck the home caller after waiting for the per-agent lock. */
+  readonly authorize?: Effect.Effect<void, RemoteAgentError>;
+  readonly oneOffOnly?: boolean;
+}
+
+export function remoteSettlementBlocked(record: RemoteAgentRecord): boolean {
+  return (
+    record.state === "pending" ||
+    record.state === "lost" ||
+    record.inFlight !== null ||
+    record.queuedSends.length > 0 ||
+    record.stoppingAt != null ||
+    record.handoff != null ||
+    record.waitId != null ||
+    record.lastPhase === "running" ||
+    record.lastPhase === "starting" ||
+    record.lastPhase === "waiting_for_approval" ||
+    record.lastPhase === "waiting_for_input" ||
+    record.lastPhase === "stale"
+  );
+}
+
 export interface RemoteAgentsShape {
   /** Where the agent should run. Probes linked machines only when the settings could pick one. */
   readonly plan: (input: {
@@ -173,12 +197,12 @@ export interface RemoteAgentsShape {
   ) => Effect.Effect<boolean>;
   readonly stop: (
     record: RemoteAgentRecord,
-    options: { readonly archive: boolean },
+    options: LifecycleOptions,
   ) => Effect.Effect<{ readonly stopped: boolean; readonly archived: boolean }, RemoteAgentError>;
   /** Settles an idle remote agent on its machine, and archives it on request. */
   readonly settle: (
     record: RemoteAgentRecord,
-    options: { readonly archive: boolean },
+    options: LifecycleOptions,
   ) => Effect.Effect<{ readonly archived: boolean }, RemoteAgentError>;
   /** Starts the message when the agent is idle, else queues it for the bridge. */
   readonly send: (
@@ -686,6 +710,58 @@ const make = Effect.gen(function* () {
       };
     });
 
+  const lifecycleTarget = Effect.fn("RemoteAgents.lifecycleTarget")(function* (
+    record: RemoteAgentRecord,
+    options: LifecycleOptions,
+    settling: boolean,
+  ) {
+    // The registry owns lineage. The peer owns current pins and live requests.
+    if (options.oneOffOnly) {
+      const shell = yield* machines.shell(record.machineId, { fresh: true }).pipe(
+        Effect.mapError((error) => unavailable(record.machineLabel, error)),
+      );
+      const thread = shell.threads.find(
+        (t) => t.id === record.threadId && t.projectId === record.peerProjectId,
+      );
+      const project = shell.projects.find((p) => p.id === record.peerProjectId);
+      if (
+        !thread ||
+        !project ||
+        thread.archivedAt !== null ||
+        thread.pinnedAt != null ||
+        project.assistant?.coordinatorThreadId === thread.id
+      )
+        return yield* new RemoteAgentError({ detail: "This is no longer a managed one-off agent." });
+      if (
+        settling &&
+        (isThreadBusy(thread) ||
+          thread.latestTurn?.state === "running" ||
+          thread.backgroundLiveness != null)
+      )
+        return yield* new RemoteAgentError({ detail: "The linked agent still has work in flight." });
+    }
+    if (options.authorize) yield* options.authorize;
+    const current = Option.getOrNull(
+      yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
+    );
+    if (
+      !current ||
+      current.handoff ||
+      current.threadId !== record.threadId ||
+      current.machineId !== record.machineId ||
+      current.peerProjectId !== record.peerProjectId ||
+      current.homeProjectId !== record.homeProjectId ||
+      current.creatorThreadId !== record.creatorThreadId ||
+      current.createdAt !== record.createdAt ||
+      current.lastRecoveredWaitId !== record.lastRecoveredWaitId ||
+      current.lastResumedWaitId !== record.lastResumedWaitId
+    )
+      return yield* lostError(record);
+    if (settling && remoteSettlementBlocked(current))
+      return yield* new RemoteAgentError({ detail: "The linked agent is busy or on hold." });
+    return current;
+  });
+
   const stop: RemoteAgentsShape["stop"] = (record, options) =>
     Effect.gen(function* () {
       const createdAt = yield* nowIso;
@@ -767,7 +843,7 @@ const make = Effect.gen(function* () {
         yield* send(
           {
             type: "thread.archive",
-            commandId: CommandId.make(`cp-remote-archive:${key}`),
+            commandId: CommandId.make(`cp-remote-settle:archive:${key}`),
             threadId: ThreadId.make(record.threadId),
           },
           record,
@@ -778,8 +854,6 @@ const make = Effect.gen(function* () {
           ...current,
           state: "settled",
           endedAt: createdAt,
-          inFlight: null,
-          queuedSends: [],
         }))
         .pipe(Effect.mapError(storeFailed));
       return { archived: options.archive };
@@ -1131,16 +1205,9 @@ const make = Effect.gen(function* () {
         record.homeProjectId,
         withRemoteAgentLock(
           record.threadId,
-          Effect.gen(function* () {
-            const current = yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed));
-            if (
-              Option.isNone(current) ||
-              current.value.handoff ||
-              current.value.machineId !== record.machineId
-            )
-              return yield* lostError(record);
-            return yield* stop(current.value, options);
-          }),
+          lifecycleTarget(record, options, false).pipe(
+            Effect.flatMap((current) => stop(current, options)),
+          ),
         ),
       ),
     settle: (record, options) =>
@@ -1148,14 +1215,9 @@ const make = Effect.gen(function* () {
         record.homeProjectId,
         withRemoteAgentLock(
           record.threadId,
-          Effect.gen(function* () {
-            const current = Option.getOrNull(
-              yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
-            );
-            if (!current || current.handoff || current.machineId !== record.machineId)
-              return yield* lostError(record);
-            return yield* settle(current, options);
-          }),
+          lifecycleTarget(record, options, true).pipe(
+            Effect.flatMap((current) => settle(current, options)),
+          ),
         ),
       ),
     send: (record, input) =>

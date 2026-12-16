@@ -420,8 +420,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       const delivered = yield* deliver(record, request, outcome, text, "", resultTurnId);
       if (!delivered) return;
     }
-    // The agent stays open for follow-ups, as a local one does: only the
-    // coordinator settles it, with cp_agent_settle.
+    // Keep the agent open for follow-ups until its manager or coordinator settles it.
     yield* update(record, (current) => ({
       ...current,
       inFlight: null,

@@ -46,6 +46,7 @@ import {
   AgentCapacityDeferred,
   isOrchestrationCommandRejection,
   OrchestrationProjectMoveFencedError,
+  OrchestrationThreadSettleBlockedError,
   OrchestrationCommandIdConflictError,
   OrchestrationCommandInvariantError,
   OrchestrationCommandPreviouslyRejectedError,
@@ -54,6 +55,7 @@ import {
 } from "../Errors.ts";
 import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX, AGENT_DELIVERY_START_PREFIX } from "../agentProtocol.ts";
+import { makeAgentPushQueries } from "../agentPushes.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
@@ -134,6 +136,7 @@ function commandToAggregateRef(command: OrchestrationCommand): {
 
 const makeOrchestrationEngine = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const deliveries = makeAgentPushQueries(sql);
   const admission = Option.getOrNull(yield* Effect.serviceOption(AgentAdmission));
   const eventStore = yield* OrchestrationEventStore;
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
@@ -389,6 +392,37 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           .withTransaction(
             Effect.gen(function* () {
               const command = envelope.command;
+              // Only agent-driven settlement needs this stricter check. The user's
+              // Settle button can still dismiss an asynchronous question. Compact
+              // command snapshots may omit approvals and held deliveries.
+              if (
+                (command.type === "thread.settle" || command.type === "thread.archive") &&
+                (command.commandId.startsWith("mcp-agent-settle:") ||
+                  command.commandId.startsWith("cp-remote-settle:"))
+              ) {
+                const pending = yield* sql`
+                  SELECT 1 FROM projection_threads t WHERE t.thread_id = ${command.threadId}
+                    AND (t.pending_approval_count > 0 OR t.pending_user_input_count > 0
+                      OR (${command.type} = 'thread.archive' AND t.settled_at IS NULL)
+                      OR EXISTS (
+                        SELECT 1 FROM projection_thread_sessions s WHERE s.thread_id = t.thread_id
+                          AND s.status IN ('starting', 'running')
+                      )
+                      OR EXISTS (
+                        SELECT 1 FROM projection_turns p WHERE p.thread_id = t.thread_id
+                          AND p.turn_id IS NULL AND p.pending_message_id IS NOT NULL
+                          AND p.state = 'pending'
+                      ))
+                `;
+                if (
+                  pending.length ||
+                  threadBackgroundLiveness.getThreadBackgroundLiveness(command.threadId) !== null ||
+                  (yield* deliveries.hasHeldDelivery(command.threadId))
+                )
+                  return yield* new OrchestrationThreadSettleBlockedError({
+                    threadId: command.threadId,
+                  });
+              }
               const firstAgentTurn =
                 command.type === "thread.turn.start" &&
                 command.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX);
