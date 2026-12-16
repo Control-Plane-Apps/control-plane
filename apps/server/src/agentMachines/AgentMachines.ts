@@ -279,6 +279,8 @@ const make = Effect.gen(function* () {
 
   const health = new Map<string, Health>();
   const lastSeen = new Map<string, number>();
+  // Other peer calls and token renewals update lastSeen without observing inventory.
+  const lastReports = new Map<string, string>();
   const shells = new Map<string, { snapshot: OrchestrationShellSnapshot; atMs: number }>();
   const identities = new Map<
     string,
@@ -626,12 +628,10 @@ const make = Effect.gen(function* () {
       };
       if (outcome._tag === "Failure") {
         const known = health.get(machineId);
-        const seen = lastSeen.get(machineId);
+        const lastReportedAt = lastReports.get(machineId);
         return {
           id: machineId,
-          ...(seen === undefined
-            ? {}
-            : { lastReportedAt: DateTime.formatIso(DateTime.makeUnsafe(seen)) }),
+          ...(lastReportedAt === undefined ? {} : { lastReportedAt }),
           status: known?.status ?? "offline",
           detail: outcome.failure.detail,
           ...token,
@@ -642,6 +642,7 @@ const make = Effect.gen(function* () {
       const { snapshot, atMs, activity, resources } = outcome.success;
       shells.set(machineId, { snapshot, atMs });
       const reportedAt = DateTime.formatIso(DateTime.makeUnsafe(atMs));
+      lastReports.set(machineId, reportedAt);
       const matched = homeProjects.filter(
         (project) => matchPeerProject(project, snapshot.projects).kind === "matched",
       ).length;
@@ -733,6 +734,7 @@ const make = Effect.gen(function* () {
           Effect.tapError(() => secrets.remove(secretName).pipe(Effect.ignore)),
           Effect.mapError(() => fail("Could not save the machine.")),
         );
+      lastReports.delete(descriptor.environmentId);
       health.delete(descriptor.environmentId);
       shells.delete(descriptor.environmentId);
       identities.delete(descriptor.environmentId);
@@ -775,6 +777,7 @@ const make = Effect.gen(function* () {
             .update(agent.threadId, (current) => ({ ...current, state: "lost", endedAt: at }))
             .pipe(Effect.ignore);
         }
+        lastReports.delete(id);
         health.delete(id);
         shells.delete(id);
         identities.delete(id);
