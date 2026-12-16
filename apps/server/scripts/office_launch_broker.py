@@ -1,0 +1,65 @@
+"""Office-1 121C broker hook. Never executes commands or delegates the lock."""
+import fcntl
+import json
+import math
+from pathlib import Path
+import re
+import time
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("launch refused")
+
+
+def parent_watchdog(pid, uid):
+    proc = Path("/proc", str(pid))
+    parent = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[1])
+    watchdog = Path("/proc", str(parent))
+    for path in (proc, watchdog):
+        require(path.stat().st_uid == uid and (path / "cgroup").read_text().strip()
+                == "0::/system.slice/control-plane-agent.service")
+    args = (watchdog / "cmdline").read_bytes().split(b"\0")
+    require(args[1] == b"/usr/local/lib/office1-memory/memcap" and args[4] == b"--")
+    peak = math.ceil(float(args[2]) * (1 << 30))
+    require(peak > 0)
+    return parent, peak
+
+
+def authorize(d, c, pid, uid, generation):
+    require(uid == c.UID and re.fullmatch("[0-9a-f]{32}", generation))
+    report = d.read_json(d.STATUS)
+    require(report["generation"] == generation and report["protocol"] == 121
+            and report["mode"] == "idle" and "error" not in report and "intended" not in report
+            and not any(report[k] for k in ("pressure", "unknown", "pending", "hold", "busy", "active")))
+    watcher = parent_watchdog(pid, uid)
+    inventory = c.collect(watcher)
+    require(inventory["service"]["matched"] and inventory["boot"] == report["boot"])
+    sample = d.sample(other=inventory)
+    mode, cap = d.decide(sample)
+    high, hard = d.limits()
+    require(mode == "idle" and 0 < high <= hard and [high, hard] == report["limits"]
+            and sample["budget"] == report["budget"] and sample["host"] == report["host"]
+            and not inventory["unknown"] and not sample["pressure"]
+            and sample["dev"] + sample["protected"] <= min(high, cap)
+            and sample["used"] + sample["protected"] + sample["swap_charge"] + d.GUARD <= hard)
+    d.require_writer(report)
+    require(d.ACTIVE.is_file() and not d.HOLD.exists() and d.read_json(d.STATUS) == report
+            and parent_watchdog(pid, uid) == watcher and d.limits() == (high, hard))
+    # Do not keep a stalled client inside the global admission lock.
+    now = time.monotonic()
+    deadline = min(now + .5, report["mono"] + 6, now + 18 - (time.time() - sample["host"]["ts"]))
+    require(now < deadline)
+    return dict(generation=generation, deadline=deadline)
+
+
+def guard(sock, pid, uid, request, d, c):
+    require(set(request) == {"launchGeneration"})
+    with (d.STATE / "admit.lock").open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        proof = authorize(d, c, pid, uid, request["launchGeneration"])
+        sock.settimeout(1)
+        sock.sendall(json.dumps(proof).encode())
+        # The client never sends more input. Successful exec and failure both
+        # release the connection. Timeout also closes this one-shot handler.
+        sock.recv(1)

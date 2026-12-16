@@ -1,0 +1,164 @@
+"""Office-1 destination entry point for each checkout or test.
+
+Use office_launch.py checkout|test PEAK_GIB MINUTES -- executable [args...].
+Only a fresh invocation may try again. No shell, retry or fallback.
+"""
+import contextlib
+import select
+import json
+import math
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+
+# Load only the installed sibling when launched with Python isolated mode.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import agent_capacity_office as office
+
+HELPER = "/home/cpagent/.local/bin/office-1-capacity"
+MEMCAP = "/home/cpagent/tools/memcap"
+WATCHDOG = b"/usr/local/lib/office1-memory/memcap"
+BROKER = "/run/office1-reserve.sock"
+SERVICE = "0::/system.slice/control-plane-agent.service"
+
+
+def kernel():
+    return [int((office.DEV / name).read_text()) for name in ("memory.high", "memory.max")]
+
+
+def pressure():
+    values = {}
+    for kind in ("cpu", "memory", "io"):
+        for line in Path("/proc/pressure", kind).read_text().splitlines():
+            name, avg, *_ = line.split()
+            office.require(avg.startswith("avg10="), "missing pressure interval")
+            values[kind + "." + name] = float(avg[6:])
+    return values
+
+
+def helper():
+    subprocess.run([HELPER], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   timeout=5, env={"PATH": "/usr/bin:/bin", "HOME": "/home/cpagent"})
+
+
+def observe():
+    report = json.loads(office.read(Path("/run/office1-memory/status.json")))
+    safe = (report["protocol"] == 121 and report["boot"] == office.BOOT.read_text().strip()
+                   and not any(report[k] for k in ("hold", "pending", "pressure", "unknown", "busy", "active"))
+                   and "error" not in report and "intended" not in report)
+    return dict(safe=safe, timeMs=time.time_ns() // 1000000, monotonic=time.monotonic(),
+                generation=report.get("generation"), reportedLimits=report.get("limits"),
+                kernelLimits=kernel(), pressure=pressure(), mode=report.get("mode"),
+                controllerMono=report.get("mono"), writer=report.get("writer"))
+
+
+def check(sample):
+    import re
+    high, hard = sample["kernelLimits"]
+    office.require(sample["safe"] and re.fullmatch("[0-9a-f]{32}", sample["generation"])
+                   and sample["mode"] == "idle" and 0 < high <= hard
+                   and sample["reportedLimits"] == [high, hard]
+                   and 0 <= sample["monotonic"] - sample["controllerMono"] < 6,
+                   "stale, closed or inconsistent controller")
+    for key, limit in (("cpu.some", 35), ("memory.some", 2),
+                       ("memory.full", .5), ("io.full", 5)):
+        office.require(0 <= sample["pressure"][key] < limit, "unsafe " + key)
+
+
+def same(before, after):
+    check(after)
+    office.require(all(before[k] == after[k] for k in
+                       ("generation", "writer", "controllerMono", "kernelLimits")),
+                   "generation or kernel limits changed")
+
+
+def verify_parent(args):
+    parent = Path("/proc", str(os.getppid()))
+    command = (parent / "cmdline").read_bytes().split(b"\0")
+    office.require(command[1:5] == [WATCHDOG, os.fsencode(args[1]), os.fsencode(args[2]), b"--"]
+                   and (parent / "cgroup").read_text().strip() == SERVICE
+                   and Path("/proc/self/cgroup").read_text().strip() == SERVICE,
+                   "missing service memcap reservation")
+
+
+def run(args, log):
+    phase, peak, minutes, separator, *command = args
+    office.require(phase in ("checkout", "test") and command and separator == "--"
+                   and all(0 < float(x) < math.inf for x in (peak, minutes)), "invalid launch")
+    office.require(socket.gethostname().lower() == "office-1", "wrong destination")
+    log.update(machine="Office-1", phase=phase)
+    before = log["before"] = observe()
+    check(before)
+    try:
+        helper()
+    finally:
+        log["after"] = observe()
+    same(before, log["after"])
+    # The broker must take admit.lock itself. Never enter memcap holding it.
+    # The same generation must survive the reservation and the inner guard.
+    script = str(Path(__file__).resolve())
+    os.execv(MEMCAP, [MEMCAP, peak, minutes, "--", "/usr/bin/python3", "-IB", script,
+                      "--reserved", before["generation"], *args])
+
+
+@contextlib.contextmanager
+def broker_guard(generation):
+    # Stock 121C has no final gate and must never accept this as a legacy
+    # reservation. The connection closes on exec, releasing the broker lock.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(2)
+        sock.connect(BROKER)
+        sock.sendall(json.dumps({"launchGeneration": generation}).encode())
+        line = sock.recv(256)
+        proof = json.loads(line)
+        office.require(proof["generation"] == generation, "broker refused generation")
+        def still_held():
+            office.require(time.monotonic() < proof["deadline"]
+                           and not select.select([sock], [], [], 0)[0], "broker guard lost")
+        still_held()
+        yield still_held
+
+
+def launch(args, generation, log):
+    phase, _, _, separator, *command = args
+    office.require(phase in ("checkout", "test") and command and separator == "--"
+                   and socket.gethostname().lower() == "office-1", "invalid destination")
+    log.update(machine="Office-1", phase=phase, expected=generation)
+    verify_parent(args)
+    before = log["before"] = observe()
+    check(before)
+    office.require(before["generation"] == generation, "reservation generation changed")
+    try:
+        helper()
+    finally:
+        log["after"] = observe()
+    same(before, log["after"])
+    with broker_guard(generation) as still_held:
+        final = log["final"] = observe()
+        same(before, final)
+        verify_parent(args)
+        print(json.dumps({**log, "decision": "checked"}), file=sys.stderr, flush=True)
+        still_held()
+        os.execvp(command[0], command)
+
+
+def main(args):
+    log = {}
+    try:
+        if args[:1] == ["--reserved"]:
+            launch(args[2:], args[1], log)
+        else:
+            run(args, log)
+    except Exception as error:
+        print(json.dumps({**log, "decision": "refuse", "error": str(error)}),
+              file=sys.stderr, flush=True)
+    return 75
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
