@@ -1041,6 +1041,11 @@ export const StorageCleanupSettings = Schema.Struct({
 });
 export type StorageCleanupSettings = typeof StorageCleanupSettings.Type;
 
+const ModelReasoningEffortDefaults = Schema.Record(
+  ProviderInstanceId,
+  Schema.Record(TrimmedNonEmptyString, TrimmedString),
+);
+
 export const ServerSettings = Schema.Struct({
   worktreeCleanup: WorktreeCleanup.pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   storageCleanup: StorageCleanupSettings.pipe(
@@ -1212,6 +1217,9 @@ export const ServerSettings = Schema.Struct({
     antigravity: AntigravitySettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
     muse: MuseSettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   }).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  modelReasoningEffortDefaults: ModelReasoningEffortDefaults.pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
   // New driver-agnostic instance map. Keyed by `ProviderInstanceId`; values
   // are `ProviderInstanceConfig` envelopes. The driver-specific config blob
   // is `Schema.Unknown` at this layer so envelopes with unknown drivers
@@ -1519,6 +1527,8 @@ export const ServerSettingsPatch = Schema.Struct({
       muse: Schema.optionalKey(MuseSettingsPatch),
     }),
   ),
+  // Update one exact model on one instance. An empty effort clears its override.
+  modelReasoningEffortDefaults: Schema.optionalKey(ModelReasoningEffortDefaults),
   // Whole-map replacement for the new instance config. Patching individual
   // entries is intentionally out of scope: the map is small, and partial
   // patches risk leaving driver-specific config in a half-merged state.

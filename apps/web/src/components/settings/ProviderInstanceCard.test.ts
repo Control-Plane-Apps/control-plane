@@ -8,6 +8,7 @@ import {
   type ServerProviderModel,
 } from "@t3tools/contracts";
 
+import { DRIVER_OPTION_BY_VALUE } from "./providerDriverMeta";
 import { deriveProviderModelsForDisplay, ProviderInstanceCard } from "./ProviderInstanceCard";
 
 describe("deriveProviderModelsForDisplay", () => {
@@ -82,6 +83,75 @@ describe("deriveProviderModelsForDisplay", () => {
     });
   });
 
+  it("shows a model-specific effort selector only for favorites with effort choices", () => {
+    const renderInstance = (
+      kind: string,
+      slug: string,
+      favorite: boolean,
+      effort?: string,
+      hasChoices = true,
+    ) => {
+      const driver = ProviderDriverKind.make(kind);
+      const instanceId = ProviderInstanceId.make(`${kind}_work`);
+      return renderToStaticMarkup(
+        createElement(ProviderInstanceCard, {
+          instanceId,
+          instance: { driver },
+          driverOption: DRIVER_OPTION_BY_VALUE[driver],
+          liveProvider: {
+            instanceId,
+            driver,
+            enabled: true,
+            installed: true,
+            version: null,
+            status: "ready",
+            auth: { status: "unknown" },
+            checkedAt: "2026-08-27T12:00:00.000Z",
+            models: [
+              {
+                slug,
+                name: slug,
+                isCustom: false,
+                capabilities: {
+                  optionDescriptors: [
+                    {
+                      type: "select",
+                      id: kind === "codex" ? "reasoningEffort" : "effort",
+                      label: "Reasoning effort",
+                      options: hasChoices
+                        ? [{ id: "high", label: "High effort", isDefault: true }]
+                        : [],
+                    },
+                  ],
+                },
+              },
+            ],
+            slashCommands: [],
+            skills: [],
+          },
+          mode: "editor",
+          onUpdate: () => undefined,
+          hiddenModels: [],
+          favoriteModels: favorite ? [slug] : [],
+          getReasoningEffort: () => effort,
+          onReasoningEffortChange: () => undefined,
+          modelOrder: [],
+          onHiddenModelsChange: () => undefined,
+          onFavoriteModelsChange: () => undefined,
+          onModelOrderChange: () => undefined,
+        }),
+      );
+    };
+    expect(renderInstance("codex", "gpt-6-sol", true, "high")).toContain("High effort");
+    expect(renderInstance("claudeAgent", "claude-opus", true)).toContain("Automatic");
+    expect(renderInstance("codex", "gpt-6-astra", false, "high")).not.toContain(
+      "Default reasoning",
+    );
+    expect(renderInstance("claudeAgent", "basic", true, undefined, false)).not.toContain(
+      "Default reasoning",
+    );
+  });
+
   it("shows a redacted provider email in the editor header status line", () => {
     const instanceId = ProviderInstanceId.make("codex");
     const driver = ProviderDriverKind.make("codex");
@@ -109,6 +179,8 @@ describe("deriveProviderModelsForDisplay", () => {
         onUpdate: () => undefined,
         hiddenModels: [],
         favoriteModels: [],
+        getReasoningEffort: () => undefined,
+        onReasoningEffortChange: () => undefined,
         modelOrder: [],
         onHiddenModelsChange: () => undefined,
         onFavoriteModelsChange: () => undefined,
@@ -148,6 +220,8 @@ describe("deriveProviderModelsForDisplay", () => {
       onUpdate: () => undefined,
       hiddenModels: [],
       favoriteModels: [],
+      getReasoningEffort: () => undefined,
+      onReasoningEffortChange: () => undefined,
       modelOrder: [],
       onHiddenModelsChange: () => undefined,
       onFavoriteModelsChange: () => undefined,

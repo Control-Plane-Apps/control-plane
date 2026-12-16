@@ -573,6 +573,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
   // An unsent draft keeps its explicit pick. Fresh drafts resolve the project
   // default before the last manual app-wide selection and provider default.
   const selectedModel = resolveNewTaskModelSelection({
+    config: selectedEnvironmentServerConfig,
     draftSelection: draftModelSelection,
     projectDefaultSelection: projectDefaultModelSelection,
     stickySelection: stickyModelSelection,

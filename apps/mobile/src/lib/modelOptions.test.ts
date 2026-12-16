@@ -13,6 +13,53 @@ import {
 } from "./modelOptions";
 
 describe("mobile model options", () => {
+  it("uses the instance effort over sticky effort and honors a draft pick", () => {
+    const instanceId = ProviderInstanceId.make("work");
+    const selection = {
+      instanceId,
+      model: "claude-opus",
+      options: [{ id: "effort", value: "low" }],
+    };
+    const config = {
+      settings: {
+        modelReasoningEffortDefaults: { [instanceId]: { [selection.model]: "high" } },
+      },
+      providers: [
+        {
+          instanceId,
+          driver: "claudeAgent",
+          models: [
+            {
+              slug: selection.model,
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "effort",
+                    type: "select",
+                    options: [
+                      { id: "high", label: "High" },
+                      { id: "low", label: "Low" },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    } as unknown as ServerConfig;
+    const input = {
+      config,
+      projectDefaultSelection: null,
+      draftSelection: null,
+      stickySelection: selection,
+      modelOptions: [],
+    };
+    expect(resolveNewTaskModelSelection(input)?.options).toEqual([{ id: "effort", value: "high" }]);
+    expect(resolveNewTaskModelSelection({ ...input, draftSelection: selection })).toBe(selection);
+  });
+
   it("groups models by provider and flags legacy entries", () => {
     const config = {
       providers: [

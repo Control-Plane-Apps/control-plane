@@ -7,6 +7,7 @@ import {
   type ProjectScopedServerSettingKey,
   type ProjectSettingsOverrides,
   type ProviderDriverKind,
+  type ProviderInstanceId,
   type ServerProvider,
   ServerSettings,
   type ServerSettingsPatch,
@@ -65,6 +66,15 @@ const getLegacyProviderSettings = (
   provider: ProviderDriverKind,
 ): LegacyProviderSettings | undefined =>
   (settings.providers as Record<string, LegacyProviderSettings | undefined>)[provider];
+
+export function readModelReasoningEffort(
+  settings: Pick<ServerSettings, "modelReasoningEffortDefaults">,
+  instanceId: ProviderInstanceId,
+  model: string,
+): string | undefined {
+  const effort = settings.modelReasoningEffortDefaults?.[instanceId]?.[model];
+  return typeof effort === "string" && effort.length > 0 ? effort : undefined;
+}
 
 export function isModelSelectionProviderEnabled(
   settings: ServerSettings,
@@ -173,6 +183,23 @@ function mergeSettingsEntries<Value>(
   return Object.fromEntries(next);
 }
 
+function mergeModelReasoningEffortDefaults(
+  current: ServerSettings["modelReasoningEffortDefaults"],
+  patch: ServerSettings["modelReasoningEffortDefaults"],
+): ServerSettings["modelReasoningEffortDefaults"] {
+  const instances = new Map(Object.entries(current));
+  for (const [instance, changes] of Object.entries(patch)) {
+    const models = new Map(Object.entries(instances.get(instance) ?? {}));
+    for (const [model, effort] of Object.entries(changes)) {
+      if (effort) models.set(model, effort);
+      else models.delete(model);
+    }
+    if (models.size) instances.set(instance, Object.fromEntries(models));
+    else instances.delete(instance);
+  }
+  return Object.fromEntries(instances);
+}
+
 /**
  * Derived views of `projectSettingsOverrides` for clients that still read
  * the legacy per-key maps. Recomputed on every patch and load so they
@@ -271,6 +298,7 @@ export function applyServerSettingsPatch(
     backgroundActivityProfile,
     backgroundActivity,
     worktreeCleanup: worktreeCleanupPatch,
+    modelReasoningEffortDefaults,
     // Merged per entry below; its `null` removals must not reach deepMerge.
     usageLimitSources: usageLimitSourcesPatch,
     usagePriceOverrides: usagePriceOverridesPatch,
@@ -357,6 +385,14 @@ export function applyServerSettingsPatch(
       : { backgroundActivity: currentBackgroundActivity }),
     ...(backgroundActivity === undefined && backgroundActivityPatch !== undefined
       ? { backgroundActivity: backgroundActivityPatch }
+      : {}),
+    ...(modelReasoningEffortDefaults !== undefined
+      ? {
+          modelReasoningEffortDefaults: mergeModelReasoningEffortDefaults(
+            current.modelReasoningEffortDefaults ?? {},
+            modelReasoningEffortDefaults,
+          ),
+        }
       : {}),
     ...(patch.providerInstances !== undefined
       ? { providerInstances: patch.providerInstances }

@@ -1,3 +1,4 @@
+import { makeApplyNewChatModelDefaults } from "./newChatModelDefaults.ts";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -63,6 +64,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
     const orchestrationEngine = yield* OrchestrationEngineService;
     const projectCloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
 
+    const applyNewChatModelDefaults = yield* makeApplyNewChatModelDefaults;
     const projectReadiness = yield* makeProjectReadiness;
     const providers = yield* ProviderRegistry;
     const turns = yield* ProjectionTurnRepository;
@@ -82,6 +84,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
       );
       const normalizedCommand = withHttpAgentMessageSource(
         yield* normalizeDispatchCommand(payload).pipe(
+          Effect.flatMap(applyNewChatModelDefaults),
           Effect.catch(() => failEnvironmentInvalidRequest("invalid_command")),
         ),
       );

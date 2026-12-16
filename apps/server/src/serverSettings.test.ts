@@ -295,6 +295,28 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     ).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 
+  it.effect("persists per-model reasoning and clears only the model reset to Automatic", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const settings = yield* ServerSettingsModule.ServerSettingsService;
+      const id = ProviderInstanceId.make("work");
+      const astra = "gpt-6.2-astra";
+      const sol = "gpt-6-sol";
+      const readPersisted = fs.readFileString(config.settingsPath).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings))),
+        Effect.map((saved) => saved.modelReasoningEffortDefaults),
+      );
+      yield* settings.updateSettings({
+        modelReasoningEffortDefaults: { [id]: { [astra]: "high" } },
+      });
+      yield* settings.updateSettings({ modelReasoningEffortDefaults: { [id]: { [sol]: "low" } } });
+      assert.deepStrictEqual(yield* readPersisted, { [id]: { [astra]: "high", [sol]: "low" } });
+      yield* settings.updateSettings({ modelReasoningEffortDefaults: { [id]: { [astra]: "" } } });
+      assert.deepStrictEqual(yield* readPersisted, { [id]: { [sol]: "low" } });
+    }).pipe(Effect.provide(makeServerSettingsLayer())),
+  );
+
   it.effect("persists custom usage prices and removes them from the settings file", () =>
     Effect.scoped(
       Effect.gen(function* () {

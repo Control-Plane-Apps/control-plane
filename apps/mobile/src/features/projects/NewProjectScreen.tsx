@@ -387,6 +387,7 @@ export function NewProjectScreen({ route }: StaticScreenProps<NewProjectRoutePar
     [chosenModel, projectDefaultModel, serverConfig],
   );
   const modelSelection = resolveNewTaskModelSelection({
+    config: serverConfig,
     draftSelection: chosenModel,
     projectDefaultSelection: projectDefaultModel,
     stickySelection: null,

@@ -375,6 +375,8 @@ interface ProviderInstanceCardProps {
   readonly setup?: ReactNode;
   readonly afterRuntime?: ReactNode;
   readonly hiddenModels: ReadonlyArray<string>;
+  readonly getReasoningEffort: (slug: string) => string | undefined;
+  readonly onReasoningEffortChange: (slug: string, effort: string) => void;
   readonly favoriteModels: ReadonlyArray<string>;
   readonly modelOrder: ReadonlyArray<string>;
   readonly onHiddenModelsChange: (next: ReadonlyArray<string>) => void;
@@ -421,6 +423,8 @@ export function ProviderInstanceCard({
   afterRuntime,
   hiddenModels,
   favoriteModels,
+  getReasoningEffort,
+  onReasoningEffortChange,
   modelOrder,
   onHiddenModelsChange,
   onFavoriteModelsChange,
@@ -788,8 +792,8 @@ export function ProviderInstanceCard({
         >
           <div className="px-3 py-3 sm:px-4">
             <p className="mb-3 text-xs text-muted-foreground">
-              Favorites, visibility, and ordering are saved on this device. Custom models are saved
-              on the selected environment.
+              Favorites, visibility, and ordering are saved on this device. Custom models and
+              default reasoning efforts are saved on the selected environment.
             </p>
             <ProviderModelsSection
               instanceId={instanceId}
@@ -798,6 +802,8 @@ export function ProviderInstanceCard({
               customModels={customModels}
               hiddenModels={hiddenModels}
               favoriteModels={favoriteModels}
+              getReasoningEffort={getReasoningEffort}
+              onReasoningEffortChange={onReasoningEffortChange}
               modelOrder={modelOrder}
               onChange={updateCustomModels}
               onHiddenModelsChange={onHiddenModelsChange}

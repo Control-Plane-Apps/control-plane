@@ -4,9 +4,12 @@ import type {
   ServerConfig as T3ServerConfig,
 } from "@t3tools/contracts";
 import {
+  applyModelReasoningEffortDefault,
   buildExplicitProviderOptionSelectionsFromDescriptors,
   getProviderOptionDescriptors,
 } from "@t3tools/shared/model";
+
+import { readModelReasoningEffort } from "@t3tools/shared/serverSettings";
 
 export type ModelOption = {
   readonly key: string;
@@ -132,18 +135,27 @@ export function resolveDefaultableModelSelection(
 }
 
 export function resolveNewTaskModelSelection(input: {
+  readonly config?: T3ServerConfig | null | undefined;
   readonly draftSelection: ModelSelection | null;
   readonly projectDefaultSelection: ModelSelection | null;
   readonly stickySelection: ModelSelection | null;
   readonly modelOptions: ReadonlyArray<ModelOption>;
 }): ModelSelection | null {
-  return (
+  const selection =
     input.draftSelection ??
     input.projectDefaultSelection ??
     input.stickySelection ??
     input.modelOptions.find((option) => option.isDefault && !option.isUnavailable)?.selection ??
     input.modelOptions.find((option) => !option.isUnavailable)?.selection ??
-    null
+    null;
+  if (!selection || !input.config?.settings) return selection;
+  return applyModelReasoningEffortDefault(
+    selection,
+    input.config.providers.find((provider) => provider.instanceId === selection.instanceId),
+    readModelReasoningEffort(input.config.settings, selection.instanceId, selection.model),
+    {
+      replaceInheritedEffort: input.draftSelection == null && input.projectDefaultSelection == null,
+    },
   );
 }
 

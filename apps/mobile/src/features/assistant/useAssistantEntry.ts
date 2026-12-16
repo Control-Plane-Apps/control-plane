@@ -114,6 +114,7 @@ export function useOpenAssistant(input: {
       settings.defaultModelSelection,
     );
     const modelSelection = resolveNewTaskModelSelection({
+      config: serverConfig,
       draftSelection: null,
       projectDefaultSelection: projectDefault,
       stickySelection: null,

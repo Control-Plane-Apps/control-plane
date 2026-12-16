@@ -5,7 +5,10 @@ import {
   ProviderInstanceId,
   UsageLimitSourceId,
   type ServerProvider,
+  ServerSettings,
+  ServerSettingsPatch,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import * as Duration from "effect/Duration";
 import { describe, expect, it } from "vite-plus/test";
 import { resolveServerBackgroundActivitySettings } from "./backgroundActivitySettings.ts";
@@ -14,16 +17,55 @@ import { resolveProjectScripts, projectScriptsInheritDefaults } from "./projectS
 import {
   applyServerSettingsPatch,
   isModelSelectionProviderEnabled,
+  readModelReasoningEffort,
   parsePersistedServerObservabilitySettings,
   resolveSourceControlWriterModelSelection,
   resolveProjectAgentBrowserAccess,
   resolveProjectAutoPull,
 } from "./serverSettings.ts";
 
+const decodeServerSettingsPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
+const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
+const encodeServerSettings = Schema.encodeSync(ServerSettings);
+
 /** Settings after the server has folded legacy per-project fields into `projectSettingsOverrides`. */
 const FOLDED_SERVER_SETTINGS = { ...DEFAULT_SERVER_SETTINGS, projectSettingsFolded: true };
 
 describe("serverSettings helpers", () => {
+  it("round-trips exact instance and model preferences, merging and clearing individual edits", () => {
+    const work = ProviderInstanceId.make("work");
+    const codex = ProviderInstanceId.make("codex");
+    const next = applyServerSettingsPatch(
+      DEFAULT_SERVER_SETTINGS,
+      decodeServerSettingsPatch({
+        modelReasoningEffortDefaults: {
+          work: { astra: "high", sol: "low" },
+          codex: { astra: "low" },
+        },
+      }),
+    );
+    const updated = applyServerSettingsPatch(
+      next,
+      decodeServerSettingsPatch({
+        modelReasoningEffortDefaults: { work: { sol: "max" } },
+      }),
+    );
+    const reloaded = decodeServerSettings(
+      JSON.parse(JSON.stringify(encodeServerSettings(updated))),
+    );
+    expect(readModelReasoningEffort(reloaded, codex, "astra")).toBe("low");
+    expect(readModelReasoningEffort(reloaded, work, "astra")).toBe("high");
+    expect(readModelReasoningEffort(reloaded, work, "sol")).toBe("max");
+    expect(readModelReasoningEffort(reloaded, codex, "sol")).toBeUndefined();
+    const reset = applyServerSettingsPatch(
+      reloaded,
+      decodeServerSettingsPatch({
+        modelReasoningEffortDefaults: { work: { astra: "" }, codex: { astra: "" } },
+      }),
+    );
+    expect(reset.modelReasoningEffortDefaults).toEqual({ work: { sol: "max" } });
+  });
+
   it("changes a cleanup rule without replacing the machine's other rules", () => {
     const enabled = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
       storageCleanup: { worktreeAfterDays: 8, worktreeOnMerge: true, logsAfterDays: 30 },
