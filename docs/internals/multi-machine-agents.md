@@ -469,3 +469,29 @@ Built differently from the review's suggestions: a request is matched to its tur
 `baselineTurnId` (simpler than comparing peer timestamps and equivalent for one request in flight
 per agent); `machines` is a per-entry map rather than an array kept out of the patch; the reactor
 gets an `enqueueProject` method rather than a new event trigger, so local behaviour is unchanged.
+
+### Office-1 checkout and test boundary
+
+A Mac snapshot does not authorize a Linux command. The two reported cases
+continued from a failed recheck into worktree creation and a preliminary test.
+The old logs have no matched controller generations. They cannot establish
+whether the warning came from a concurrent change or sustained pressure.
+
+The proposed Office-1 service entry point is `office_launch.py PHASE GIB MINUTES -- ARGV...`.
+The phase is `checkout` or `test`. Invoke it separately for every job, including
+preliminary checks. Pass a direct argument vector and terminate the caller on
+any nonzero exit. The wrapper runs the native helper before calling the existing
+memcap reservation wrapper. Its monitored child rechecks the helper, waits for
+the broker's final decision, checks pressure and limits, then replaces itself
+with the command. The broker holds the existing admission lock until the
+close-on-exec connection closes, with a bounded timeout. The user process
+never opens the root lock. A refusal ends that invocation, without retrying
+or choosing a different machine. A new request starts from fresh evidence.
+
+The guard requires the reviewed 121C broker addition in
+`apps/server/scripts/office-121c-launch.patch` and `office_launch_broker.py`
+alongside the broker, and the client and `agent_capacity_office.py` installed
+together. The old broker cannot confirm a launch generation. Until these
+changes are installed and the service routes both operations through this
+entry point, arbitrary shell commands remain outside its enforcement.
+Do not enable it without a separate deployment approval and a host test.
