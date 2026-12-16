@@ -1,7 +1,7 @@
 import type { AgentMachineStatus } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { machineActivityState } from "./machineActivity.logic";
+import { canLinkActivityThread, machineActivityState } from "./machineActivity.logic";
 
 const now = Date.parse("2026-12-16T12:00:00Z");
 const reportedAt = new Date(now).toISOString();
@@ -31,6 +31,22 @@ const running: AgentMachineStatus = {
 };
 
 describe("machine activity", () => {
+  it("links only a native thread on the reporting peer in the matched peer Project", () => {
+    const shell = { environmentId: "office", projectId: "peer", id: "worker", archivedAt: null };
+    expect(canLinkActivityThread("office", "peer", "worker", shell)).toBe(true);
+    for (const candidate of [
+      null,
+      { ...shell, environmentId: "other" },
+      { ...shell, projectId: "home" },
+      { ...shell, id: "other" },
+      { ...shell, archivedAt: reportedAt },
+      { ...shell, remoteAgent: {} },
+    ]) {
+      expect(canLinkActivityThread("office", "peer", "worker", candidate)).toBe(false);
+    }
+    expect(canLinkActivityThread("office", undefined, "worker", shell)).toBe(false);
+  });
+
   it("shows ongoing work to both clients even if one disables dispatch", () => {
     const clients = [
       { enabled: false, status: running },

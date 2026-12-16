@@ -18,3 +18,25 @@ export function machineActivityState(
   if (!Number.isFinite(at)) return "unavailable";
   return isFreshMachineSample(at, nowMs) ? "fresh" : "stale";
 }
+
+export function canLinkActivityThread(
+  machineId: string,
+  peerProjectId: string | undefined,
+  threadId: string,
+  shell: {
+    readonly environmentId: string;
+    readonly projectId: string;
+    readonly id: string;
+    readonly archivedAt: string | null;
+    readonly remoteAgent?: unknown;
+  } | null,
+) {
+  return (
+    !!peerProjectId &&
+    shell?.environmentId === machineId &&
+    shell.projectId === peerProjectId &&
+    shell.id === threadId &&
+    shell.archivedAt === null &&
+    shell.remoteAgent == null
+  );
+}

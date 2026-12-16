@@ -11,7 +11,7 @@ import {
   agentMachineStatusPresentation,
   type LinkedAgentMachine,
 } from "./AgentMachinesSettings.logic";
-import { isFreshMachineSample, machineActivityState } from "./machineActivity.logic";
+import { canLinkActivityThread, isFreshMachineSample, machineActivityState } from "./machineActivity.logic";
 
 type Activity = NonNullable<AgentMachineStatus["activity"]>;
 
@@ -43,7 +43,8 @@ export function activityPresentation(
     resources.push(`${(activity.availableBytes / 2 ** 30).toFixed(1)} GiB available`);
   if (activity?.reservedBytes !== undefined)
     resources.push(`${(activity.reservedBytes / 2 ** 30).toFixed(1)} GiB reserved`);
-  if (freshResources && activity?.cpuCount !== undefined) resources.push(`${activity.cpuCount} logical CPUs`);
+  if (freshResources && activity?.cpuCount !== undefined)
+    resources.push(`${activity.cpuCount} logical CPUs`);
   return {
     lastReport:
       lastReport && Number.isFinite(Date.parse(lastReport))
@@ -81,9 +82,7 @@ function ThreadTitle({
   const shell = useThreadShell(ref);
   if (
     environment?.connection.phase !== "connected" ||
-    !peerProjectId ||
-    shell?.projectId !== peerProjectId ||
-    shell.archivedAt !== null
+    !canLinkActivityThread(machineId, peerProjectId, threadId, shell)
   ) {
     return <span>{title}</span>;
   }
