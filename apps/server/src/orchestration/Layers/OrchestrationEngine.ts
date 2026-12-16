@@ -1,5 +1,10 @@
 import type { ManagerPhaseApproval } from "@t3tools/contracts";
-import { managerPhases, phasePrefix, encodePhaseValue } from "../managerPhases.ts";
+import {
+  recordPhaseEvent,
+  managerPhases,
+  phasePrefix,
+  encodePhaseValue,
+} from "../managerPhases.ts";
 import { AgentAdmission } from "../../agentMachines/admission.ts";
 import type {
   AgentWorkloadEstimate,
@@ -571,7 +576,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   project_id: string;
                   destination_id: string;
                 }>`SELECT project_id,destination_id FROM manager_phases
-                  WHERE request_id=${id} AND manager_id=${command.threadId} AND action=${command.message.text}
+                  WHERE request_id=${id} AND COALESCE(next_worker_id,manager_id)=${command.threadId} AND action=${command.message.text}
                     AND source_json=${yield* encodePhaseValue(command.message.source ?? null)}`;
                 if (
                   !grant ||
@@ -635,6 +640,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
+                yield* recordPhaseEvent(sql, savedEvent);
                 if (admission && (yield* admission.reconcile(savedEvent))) releasedCapacity = true;
                 committedEvents.push(savedEvent);
               }

@@ -448,6 +448,33 @@ describe("threads toolkit handlers", () => {
       }).pipe(Effect.provide(SqlitePersistenceMemory)),
   );
 
+  it.effect("binds an independent approved manager phase only to an owned worker", () =>
+    Effect.gen(function* () {
+      const phases = managerPhases(yield* SqlClient.SqlClient);
+      const id = yield* phases.approve({
+        projectId: PROJECT_ID,
+        coordinatorId: COORDINATOR,
+        managerId: STANDING,
+        nextWorkerId: OWN_HELPER,
+        decisionId: "explicit",
+        assignmentId: "independent",
+        phaseId: "verify",
+        destinationId: "local",
+        action: "Verify",
+        results: [],
+      });
+      if (!id) return yield* Effect.die("Missing synthetic approval");
+      const h = yield* projectHarness();
+      const input = { approvedPhaseId: id, threadId: OWN_HELPER, message: "Verify" };
+      for (const sender of [PEER_STANDING, COORDINATOR]) {
+        expect((yield* h.send(input, sender).pipe(Effect.flip))._tag).toBe("ThreadSendFailedError");
+      }
+      expect((yield* h.send(input, STANDING)).queued).toBe(true);
+      expect((yield* phases.waiting(PROJECT_ID))[0]?.next_worker_id).toBe(OWN_HELPER);
+      expect(yield* Ref.get(h.commands)).toHaveLength(0);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+
   it.effect("sends a tagged agent message by thread title", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();

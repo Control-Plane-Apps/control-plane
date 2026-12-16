@@ -423,6 +423,87 @@ const A = (id: string) => ThreadId.make(id);
 
 describe("AgentCompletionReactor", () => {
   it.effect(
+    "retries a ready worker once after reactor restart and leaves a held sibling pending",
+    () => {
+      let available = false;
+      const reason = "Insufficient memory for the next worker";
+      const admission = Layer.mock(AgentAdmission)({
+        refill: { notify: Effect.void, retry: (attempt) => attempt },
+        inspect: () =>
+          Effect.sync(() =>
+            available
+              ? {
+                  offer: { environmentId: "local", expiresAt: 9999999999999, headroom: 1 },
+                  peak: { bytes: 1, millicores: 1 },
+                }
+              : { reason },
+          ),
+        reserve: () => Effect.succeed(() => Effect.succeed(null)),
+        reconcile: () => Effect.succeed(false),
+      });
+      return Effect.gen(function* () {
+        const f = yield* makeFixture;
+        const phases = managerPhases(yield* SqlClient.SqlClient);
+        const manager = A("manager");
+        yield* f.createProject;
+        yield* f.createThread(manager, "Manager", { pinned: true, createdBy: COORDINATOR });
+        const assign = (assignmentId: string, action: string) =>
+          Effect.gen(function* () {
+            const nextWorkerId = A(assignmentId);
+            yield* f.createThread(nextWorkerId, assignmentId, { createdBy: manager });
+            const id = yield* phases.approve({
+              projectId: PROJECT,
+              managerId: manager,
+              coordinatorId: COORDINATOR,
+              destinationId: "local",
+              decisionId: "decision",
+              assignmentId,
+              phaseId: "verify",
+              action,
+              nextWorkerId,
+              results: [],
+            });
+            assert.ok(id);
+            const bound = yield* phases.bind(id, PROJECT, nextWorkerId, action, {
+              kind: "agent",
+              threadId: manager,
+              threadTitle: "Manager",
+              replyPath: [manager],
+              replyTo: manager,
+            });
+            assert.strictEqual(bound, true);
+            return id;
+          });
+        const held = yield* assign("sibling", "Verify reports");
+        yield* phases.hold(held, "Awaiting approval");
+        const id = yield* assign("ready", "Verify exports");
+        const blocker = (requestId: MessageId) =>
+          phases
+            .waiting(PROJECT)
+            .pipe(Effect.map((rows) => rows.find((row) => row.request_id === requestId)?.blocker));
+
+        yield* f.withReactor((drain) => drain);
+        assert.strictEqual(yield* blocker(id), reason);
+        assert.strictEqual(yield* f.turnStartsOf(id), 0);
+        yield* f.withReactor((drain) =>
+          Effect.gen(function* () {
+            assert.strictEqual(yield* blocker(id), reason);
+            assert.strictEqual(yield* f.turnStartsOf(id), 0);
+            available = true;
+            yield* TestClock.adjust("5 seconds");
+            yield* drain;
+            assert.strictEqual(yield* f.turnStartsOf(id), 1);
+          }),
+        );
+        yield* f.withReactor((drain) => drain);
+        assert.strictEqual(yield* f.turnStartsOf(id), 1);
+        assert.strictEqual(yield* blocker(held), "Awaiting approval");
+        assert.strictEqual(yield* f.turnStartsOf(held), 0);
+      }).pipe(Effect.provide(BaseEngineLayer.pipe(Layer.provideMerge(admission))));
+    },
+  );
+
+  it.effect(
     "advances an approved manager phase once after capacity returns without another prompt",
     () => {
       let available = false;
@@ -596,6 +677,145 @@ describe("AgentCompletionReactor", () => {
         yield* f.withReactor((drain) => drain);
         assert.strictEqual(yield* phases.reason(stopped), "Stopped after approval");
         assert.strictEqual(yield* f.turnStartsOf(stopped), 0);
+      }).pipe(Effect.provide(BaseEngineLayer.pipe(Layer.provideMerge(admission))));
+    },
+  );
+
+  it.effect(
+    "refills each worker completion before a running sibling ends and records only adopted turns",
+    () => {
+      let free = 0;
+      const admission = Layer.mock(AgentAdmission)({
+        refill: { notify: Effect.void, retry: (attempt) => attempt },
+        inspect: () =>
+          Effect.sync(() =>
+            free > 0
+              ? {
+                  offer: { environmentId: "local", expiresAt: 9999999999999, headroom: free },
+                  peak: { bytes: 1, millicores: 1 },
+                }
+              : { reason: "No free worker capacity" },
+          ),
+        reserve: () =>
+          Effect.sync(() => {
+            free--;
+            return () => Effect.succeed(null);
+          }),
+        reconcile: (event) =>
+          Effect.sync(() => {
+            if (
+              event.type === "thread.session-set" &&
+              event.payload.session.status === "ready" &&
+              (event.aggregateId === A("first") || event.aggregateId === A("sibling"))
+            ) {
+              free += event.aggregateId === A("first") ? 2 : 1;
+              return true;
+            }
+            return false;
+          }),
+      });
+      return Effect.gen(function* () {
+        const f = yield* makeFixture;
+        const sql = yield* SqlClient.SqlClient;
+        const phases = managerPhases(sql);
+        const manager = A("responsible"),
+          first = A("first"),
+          sibling = A("sibling");
+        yield* f.createProject;
+        yield* f.createThread(manager, "Owner", { pinned: true, createdBy: COORDINATOR });
+        for (const worker of [first, sibling]) {
+          yield* f.createThread(worker, worker, { createdBy: manager });
+          yield* f.request(worker, M("req-" + worker), manager);
+          yield* f.beginTurn(worker, T("turn-" + worker));
+        }
+        const targets = [A("next-a"), A("next-b"), A("next-c")];
+        const ids: MessageId[] = [];
+        for (const target of targets) {
+          yield* f.createThread(target, target, { createdBy: manager });
+          const id = yield* phases.approve({
+            projectId: PROJECT,
+            managerId: manager,
+            coordinatorId: COORDINATOR,
+            assignmentId: target,
+            phaseId: "implement",
+            decisionId: "explicit-" + target,
+            destinationId: "local",
+            action: "Implement",
+            results: [],
+            nextWorkerId: target,
+          });
+          assert.ok(id);
+          assert.strictEqual(
+            yield* phases.bind(id, PROJECT, target, "Implement", {
+              kind: "agent",
+              threadId: manager,
+              threadTitle: "Owner",
+              replyPath: [manager],
+              replyTo: manager,
+            }),
+            true,
+          );
+          ids.push(id);
+        }
+        yield* f.withReactor((drain) =>
+          Effect.gen(function* () {
+            assert.deepStrictEqual(
+              (yield* phases.waiting(PROJECT)).map((row) => row.blocker),
+              targets.map(() => "No free worker capacity"),
+            );
+            yield* TestClock.adjust(100);
+            const endedAt = yield* f.now;
+            yield* f.endTurn(first, T("turn-first"), "Done");
+            yield* drain;
+            // The five-second capacity refresh has not fired. The manager has
+            // not even adopted the result, and its sibling is still working.
+            for (const id of ids.slice(0, 2)) assert.strictEqual(yield* f.turnStartsOf(id), 1);
+            assert.strictEqual(yield* f.turnStartsOf(ids[2]!), 0);
+            assert.strictEqual(
+              (yield* phases.waiting(PROJECT))[0]?.blocker,
+              "No free worker capacity",
+            );
+            assert.deepStrictEqual(
+              yield* sql`SELECT request_id FROM manager_phases WHERE adopted_at IS NOT NULL`,
+              [],
+            );
+            yield* TestClock.adjust(100);
+            const adoptedAt = yield* f.now;
+            for (const target of targets.slice(0, 2)) {
+              yield* f.beginTurn(target, T("running-" + target));
+              const [row] =
+                yield* sql`SELECT trigger_worker_id,trigger_request_id,trigger_turn_id,trigger_completed_at,adopted_at,adopted_turn_id,
+            trigger_sequence<adopted_sequence AS ordered FROM manager_phases WHERE next_worker_id=${target}`;
+              assert.deepStrictEqual(
+                { ...row },
+                {
+                  trigger_worker_id: first,
+                  trigger_request_id: "req-first",
+                  trigger_turn_id: "turn-first",
+                  trigger_completed_at: endedAt,
+                  adopted_at: adoptedAt,
+                  adopted_turn_id: "running-" + target,
+                  ordered: 1,
+                },
+              );
+            }
+            const [active] =
+              yield* sql`SELECT active_turn_id FROM projection_thread_sessions WHERE thread_id=${sibling} AND status='running'`;
+            assert.strictEqual(active?.active_turn_id, "turn-sibling");
+            yield* TestClock.adjust(100);
+            yield* f.endTurn(sibling, T("turn-sibling"), "Later");
+            yield* drain;
+            assert.strictEqual(yield* f.turnStartsOf(ids[2]!), 1);
+            yield* TestClock.adjust(100);
+            yield* f.beginTurn(targets[2]!, T("running-next-c"));
+            const [third] =
+              yield* sql`SELECT trigger_worker_id,adopted_turn_id FROM manager_phases WHERE request_id=${ids[2]!}`;
+            assert.strictEqual(third?.trigger_worker_id, sibling);
+            assert.strictEqual(third?.adopted_turn_id, "running-next-c");
+          }),
+        );
+        yield* f.withReactor((drain) => drain);
+        for (const id of ids) assert.strictEqual(yield* f.turnStartsOf(id), 1);
       }).pipe(Effect.provide(BaseEngineLayer.pipe(Layer.provideMerge(admission))));
     },
   );

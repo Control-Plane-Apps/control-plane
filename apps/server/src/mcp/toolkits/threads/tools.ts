@@ -70,7 +70,7 @@ export const ThreadSendInput = Schema.Struct({
   approvedPhaseId: Schema.optional(
     TrimmedNonEmptyString.annotate({
       description:
-        "Bind a previously approved manager phase by exact request id. Requires the approved message and local manager thread id.",
+        "Bind a previously approved manager phase by exact request id. Requires the approved message and exact local target thread id.",
     }),
   ),
   message: TrimmedNonEmptyString.annotate({
@@ -242,6 +242,7 @@ export const AgentPeersResult = Schema.Struct({
       Schema.Struct({
         requestId: Schema.String,
         managerId: ThreadId,
+        targetId: ThreadId,
         action: Schema.String,
         blocker: Schema.String,
         bound: Schema.Int,
@@ -255,7 +256,7 @@ export type AgentPeersResult = typeof AgentPeersResult.Type;
 
 const AgentPeersTool = Tool.make("cp_agent_peers", {
   description:
-    "List the active agents in your Control Plane Project (title, threadId, role, phase) so you can message them with cp_agent_message. Shows pending manager phases to their owners. Coordinators bind unbound phases with cp_thread_send using approvedPhaseId, managerId as threadId and the exact action as message.",
+    "List the active agents in your Control Plane Project (title, threadId, role, phase) so you can message them with cp_agent_message. Shows pending manager phases to their owners. Managers bind their worker assignments and coordinators bind manager phases with cp_thread_send using approvedPhaseId, targetId as threadId and the exact action as message.",
   // No parameters: an empty struct serializes as `anyOf [object, array]`, which MCP rejects.
   success: AgentPeersResult,
   failure: Schema.Union([
