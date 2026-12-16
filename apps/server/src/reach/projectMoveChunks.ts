@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
-import * as fs from "node:fs/promises";
-import { join } from "node:path";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 
 // Leave space for the Reach envelope and base64 expansion even on a relay.
 export const moveChunkBytes = 512 * 1024;
@@ -10,7 +10,8 @@ export type MoveChunk = {
   readonly bytes: string;
   readonly sha256: string;
 };
-const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+const hash = (bytes: Buffer | string) =>
+  NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 
 function validate(archive: MoveArchive) {
   if (
@@ -21,7 +22,7 @@ function validate(archive: MoveArchive) {
     throw new Error("Invalid move archive.");
 }
 
-async function readAt(file: fs.FileHandle, offset: number, size: number) {
+async function readAt(file: NodeFSP.FileHandle, offset: number, size: number) {
   const buffer = Buffer.allocUnsafe(size);
   let read = 0;
   while (read < size) {
@@ -45,7 +46,7 @@ export async function readMoveChunk(
     offset % moveChunkBytes !== 0
   )
     throw new Error("Invalid move offset.");
-  const file = await fs.open(path, "r");
+  const file = await NodeFSP.open(path, "r");
   try {
     if ((await file.stat()).size !== archive.bytes) throw new Error("Move archive size changed.");
     const bytes = await readAt(file, offset, Math.min(moveChunkBytes, archive.bytes - offset));
@@ -60,10 +61,10 @@ export async function readMoveChunk(
 export function incomingMove(root: string, binding: readonly string[], archive: MoveArchive) {
   validate(archive);
   const key = hash(JSON.stringify([...binding, archive.sha256, archive.bytes]));
-  const path = join(root, key + ".part");
+  const path = NodePath.join(root, key + ".part");
   const resume = async () => {
-    await fs.mkdir(root, { recursive: true, mode: 0o700 });
-    const file = await fs.open(path, "a+", 0o600);
+    await NodeFSP.mkdir(root, { recursive: true, mode: 0o700 });
+    const file = await NodeFSP.open(path, "a+", 0o600);
     try {
       const { size } = await file.stat();
       if (size > archive.bytes) throw new Error("Unexpected move archive length.");
@@ -93,7 +94,7 @@ export function incomingMove(root: string, binding: readonly string[], archive: 
       throw new Error("Move chunk checksum differs.");
     const cursor = await resume();
     if (offset > cursor) throw new Error("Missing move chunk.");
-    const file = await fs.open(path, "r+");
+    const file = await NodeFSP.open(path, "r+");
     try {
       if (offset < cursor) {
         if (!(await readAt(file, offset, buffer.length)).equals(buffer))
@@ -119,13 +120,14 @@ export function incomingMove(root: string, binding: readonly string[], archive: 
   };
   const verify = async () => {
     if ((await resume()) !== archive.bytes) throw new Error("Incomplete move archive.");
-    const digest = createHash("sha256");
-    for await (const bytes of (await fs.open(path, "r")).createReadStream()) digest.update(bytes);
+    const digest = NodeCrypto.createHash("sha256");
+    for await (const bytes of (await NodeFSP.open(path, "r")).createReadStream())
+      digest.update(bytes);
     if (digest.digest("hex") !== archive.sha256) {
-      await fs.unlink(path);
+      await NodeFSP.unlink(path);
       throw new Error("Move archive checksum differs. Restart the transfer.");
     }
     return path;
   };
-  return { resume, append, verify, discard: () => fs.rm(path, { force: true }) };
+  return { resume, append, verify, discard: () => NodeFSP.rm(path, { force: true }) };
 }

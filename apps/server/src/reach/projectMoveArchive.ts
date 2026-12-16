@@ -1,18 +1,21 @@
-import { createHash, randomUUID } from "node:crypto";
-import * as fs from "node:fs/promises";
-import { join } from "node:path";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 import type { MoveArchive } from "./projectMoveChunks.ts";
 
 const maxRecord = 1024 * 1024;
 const signature = Buffer.from("CPMOVE02");
 export const archivePath = (root: string, binding: readonly string[]) =>
-  join(root, createHash("sha256").update(JSON.stringify(binding)).digest("hex") + ".history");
+  NodePath.join(
+    root,
+    NodeCrypto.createHash("sha256").update(JSON.stringify(binding)).digest("hex") + ".history",
+  );
 
 export async function createMoveArchive(root: string, path: string) {
-  await fs.mkdir(root, { recursive: true, mode: 0o700 });
-  const tmp = join(root, randomUUID() + ".tmp");
-  const file = await fs.open(tmp, "wx", 0o600);
-  const hash = createHash("sha256");
+  await NodeFSP.mkdir(root, { recursive: true, mode: 0o700 });
+  const tmp = NodePath.join(root, NodeCrypto.randomUUID() + ".tmp");
+  const file = await NodeFSP.open(tmp, "wx", 0o600);
+  const hash = NodeCrypto.createHash("sha256");
   let bytes = 0;
   let count = 0;
   async function write(buffer: Buffer) {
@@ -22,7 +25,7 @@ export async function createMoveArchive(root: string, path: string) {
   }
   const close = async () => {
     await file.close();
-    await fs.rm(tmp, { force: true });
+    await NodeFSP.rm(tmp, { force: true });
   };
   try {
     await write(signature);
@@ -45,8 +48,8 @@ export async function createMoveArchive(root: string, path: string) {
       if (expected !== count) throw new Error("History record count differs.");
       await file.sync();
       await file.close();
-      await fs.rename(tmp, path);
-      const dir = await fs.open(root, "r");
+      await NodeFSP.rename(tmp, path);
+      const dir = await NodeFSP.open(root, "r");
       try {
         await dir.sync();
       } finally {
@@ -60,9 +63,9 @@ export async function createMoveArchive(root: string, path: string) {
 // A reader can restart at record zero for validation and application passes.
 // Only a byte cursor survives between reads, even for very long histories.
 export async function moveArchiveReader(path: string, archive: MoveArchive, count: number) {
-  const file = await fs.open(path, "r");
+  const file = await NodeFSP.open(path, "r");
   try {
-    const hash = createHash("sha256");
+    const hash = NodeCrypto.createHash("sha256");
     for await (const buffer of file.createReadStream({ autoClose: false })) hash.update(buffer);
     if (hash.digest("hex") !== archive.sha256 || (await file.stat()).size !== archive.bytes)
       throw new Error("History archive changed.");
@@ -78,7 +81,7 @@ export async function moveArchiveReader(path: string, archive: MoveArchive, coun
       next = 0;
       cursor = signature.length;
     }
-    const handle = await fs.open(path, "r");
+    const handle = await NodeFSP.open(path, "r");
     try {
       while (next <= index) {
         const header = Buffer.alloc(4);
@@ -102,7 +105,7 @@ export async function moveArchiveReader(path: string, archive: MoveArchive, coun
     }
   }
   const magic = Buffer.alloc(signature.length);
-  const handle = await fs.open(path, "r");
+  const handle = await NodeFSP.open(path, "r");
   try {
     await handle.read(magic, 0, magic.length, 0);
   } finally {

@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import * as NodePath from "node:path";
 import { archivePath, createMoveArchive, moveArchiveReader } from "./projectMoveArchive.ts";
 import { incomingMove, readMoveChunk } from "./projectMoveChunks.ts";
 import * as NodeSqlite from "node:sqlite";
@@ -155,7 +155,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
   // Archive hashes bind the wire representation, which includes local Project IDs.
   // Only the portable history digest participates in cross-machine verification.
   const portable = ({ archive: _archive, ...snapshot }: MoveSnapshot) => snapshot;
-  const root = join(config.stateDir, "project-move-archives");
+  const root = NodePath.join(config.stateDir, "project-move-archives");
   const io = <A>(run: () => Promise<A>) =>
     Effect.tryPromise({
       try: run,
