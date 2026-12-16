@@ -32,19 +32,42 @@ import {
 } from "./projectMoveRecords.ts";
 import { makeProjectMoveData } from "./projectMoveData.ts";
 
+const setup = (name: string) =>
+  Layer.build(
+    Layer.mergeAll(ProjectionProjectRepositoryLive, RemoteAgentStoreLive, AgentLineage.layer).pipe(
+      Layer.provideMerge(makeScheduleEngineLayer("project-move-" + name)),
+    ),
+  );
+const create = (id: ProjectId) =>
+  Effect.gen(function* () {
+    const fixture = yield* makeScheduleFixture;
+    const config = yield* ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    const root = config.stateDir + "/checkout";
+    yield* fs.makeDirectory(root, { recursive: true });
+    yield* fixture.dispatch({
+      type: "project.create",
+      projectId: id,
+      commandId: CommandId.make("init"),
+      title: "Synthetic",
+      workspaceRoot: root,
+      createdAt: yield* fixture.now,
+    });
+    return {
+      fixture,
+      root,
+      fs,
+      config,
+      lineage: yield* AgentLineage,
+      data: yield* makeProjectMoveData,
+    };
+  });
+
 it.effect(
   "round trips a fenced Project through separate SQLite environments and verifies destination writes before cleanup",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const setup = (name: string) =>
-          Layer.build(
-            Layer.mergeAll(
-              ProjectionProjectRepositoryLive,
-              RemoteAgentStoreLive,
-              AgentLineage.layer,
-            ).pipe(Layer.provideMerge(makeScheduleEngineLayer("project-move-" + name))),
-          );
         const source = yield* setup("source");
         const target = yield* setup("destination");
         const original = ProjectId.make("synthetic-origin");
@@ -52,30 +75,6 @@ it.effect(
         const coordinator = ThreadId.make("synthetic-manager");
         const agent = ThreadId.make("synthetic-worker");
         const moveId = "synthetic-transfer";
-        const create = (id: ProjectId) =>
-          Effect.gen(function* () {
-            const fixture = yield* makeScheduleFixture;
-            const config = yield* ServerConfig;
-            const fs = yield* FileSystem.FileSystem;
-            const root = config.stateDir + "/checkout";
-            yield* fs.makeDirectory(root, { recursive: true });
-            yield* fixture.dispatch({
-              type: "project.create",
-              projectId: id,
-              commandId: CommandId.make("init"),
-              title: "Synthetic",
-              workspaceRoot: root,
-              createdAt: yield* fixture.now,
-            });
-            return {
-              fixture,
-              root,
-              fs,
-              config,
-              lineage: yield* AgentLineage,
-              data: yield* makeProjectMoveData,
-            };
-          });
         const src = yield* Effect.provide(create(original), source);
         const dst = yield* Effect.provide(create(destination), target);
         const backup = yield* dst.data.capture(destination);
@@ -499,50 +498,70 @@ it.effect(
 );
 
 it.effect(
-  "streams over 100,000 events and 60 MiB without retaining previous batches",
+  "moves more than 100,000 events and 60 MiB through fenced SQLite projections and back",
   () =>
-    Effect.gen(function* () {
-      const threadId = ThreadId.make("large-coordinator");
-      const stamp = "2026-12-16T00:00:00.000Z";
-      const event = (index: number) => ({
-        sequence: 0,
-        eventId: EventId.make("pin-" + index),
-        aggregateKind: "thread" as const,
-        aggregateId: threadId,
-        occurredAt: stamp,
-        commandId: null,
-        causationEventId: null,
-        correlationId: null,
-        metadata: { providerTurnId: "x".repeat(768) },
-        type: "thread.pinned" as const,
-        payload: { threadId, pinnedAt: stamp, updatedAt: stamp },
-      });
-      const count = 100_001;
-      let next = 0;
-      let encodedBytes = 0;
-      const writer = historyWriter((index, text) =>
-        Effect.gen(function* () {
-          if (Buffer.byteLength(text) > 1024 * 1024)
-            return yield* Effect.die("Unbounded history write");
-          encodedBytes += Buffer.byteLength(text);
-          const page = yield* historyReader({ historyCount: 1, historyDigest: "" }, () =>
-            Effect.succeed(text),
-          ).page();
-          if (!("events" in page) || index * 128 !== next) return yield* Effect.die("Missing page");
-          for (const row of page.events) {
-            if (row.eventId !== "pin-" + next++) return yield* Effect.die("Changed event order");
-          }
-        }),
-      );
-      for (let start = 0; start < count; start += 128) {
-        yield* writer.page({
-          deleted: false,
-          events: Array.from({ length: Math.min(128, count - start) }, (_, i) => event(start + i)),
+    Effect.scoped(
+      Effect.gen(function* () {
+        const source = yield* setup("large-source");
+        const target = yield* setup("large-target");
+        const original = ProjectId.make("large-source");
+        const destination = ProjectId.make("large-target");
+        const threadId = ThreadId.make("large-coordinator");
+        const moveId = "large-move";
+        const src = yield* Effect.provide(create(original), source);
+        const dst = yield* Effect.provide(create(destination), target);
+        const backup = yield* dst.data.capture(destination);
+        yield* src.fixture.createThread(original, threadId, "Coordinator", { pinned: true });
+        const sql = yield* Effect.provide(SqlClient.SqlClient, source);
+        // Reapplying this pin leaves the synthetic projection unchanged. The next
+        // real dispatch advances the engine watermark past all the fixture rows.
+        yield* sql`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100001),
+      pin AS MATERIALIZED (SELECT * FROM orchestration_events WHERE stream_id=${threadId}
+        AND event_type='thread.pinned' LIMIT 1)
+      INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,
+        occurred_at,actor_kind,payload_json,metadata_json)
+      SELECT 'large-pin-'||n.i,aggregate_kind,stream_id,stream_version+n.i,event_type,
+        occurred_at,actor_kind,payload_json,json_object('providerTurnId',${"x".repeat(768)})
+        FROM n CROSS JOIN pin ORDER BY n.i`;
+        yield* src.fixture.dispatch({
+          type: "project.meta.update",
+          projectId: original,
+          commandId: CommandId.make("large-marker"),
+          assistant: { coordinatorThreadId: threadId },
         });
-      }
-      expect(next).toBe(count);
-      expect(encodedBytes).toBeGreaterThan(60 * 1024 * 1024);
-      expect(writer.finish().historyCount).toBe(Math.ceil(count / 128));
-    }),
-  60_000,
+        yield* Effect.provide(acquireProjectMoveFence(original, moveId), source);
+        yield* Effect.provide(acquireProjectMoveFence(destination, moveId), target);
+        const path = (index: number) => src.config.stateDir + "/record-" + index;
+        let bytes = 0;
+        const manifest = yield* src.data.capture(original, (index, text) => {
+          const length = Buffer.byteLength(text);
+          if (length > 1024 * 1024) return Effect.fail(new Error("Oversized history block."));
+          bytes += length;
+          return src.fs.writeFileString(path(index), text);
+        });
+        expect(bytes).toBeGreaterThan(60 * 1024 * 1024);
+        expect(manifest.historyCount).toBeGreaterThan(780);
+        const read: ReadHistory = (index) => src.fs.readFileString(path(index));
+        yield* dst.data.install(
+          destination,
+          moveId,
+          manifest,
+          undefined,
+          true,
+          false,
+          undefined,
+          read,
+        );
+        const destSql = yield* Effect.provide(SqlClient.SqlClient, target);
+        const [row] = yield* destSql<{
+          total: number;
+        }>`SELECT count(*) AS total FROM orchestration_events
+      WHERE stream_id=${threadId} AND event_type='thread.history-restored'`;
+        expect(row?.total).toBe(100003);
+        yield* dst.data.install(destination, moveId, backup, src.data.digest(manifest));
+        expect(dst.data.digest(yield* dst.data.capture(destination))).toBe(dst.data.digest(backup));
+        expect(src.data.digest(yield* src.data.capture(original))).toBe(src.data.digest(manifest));
+      }),
+    ),
+  900_000,
 );
