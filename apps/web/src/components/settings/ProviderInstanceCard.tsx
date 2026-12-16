@@ -4,6 +4,7 @@ import { Spinner } from "~/components/ui/spinner";
 
 import {
   ArrowUpCircleIcon,
+  ChevronRightIcon,
   CopyIcon,
   DownloadIcon,
   LockIcon,
@@ -350,6 +351,8 @@ interface ProviderInstanceCardProps {
   readonly driverOption: DriverOption | undefined;
   readonly liveProvider: ServerProvider | undefined;
   readonly mode: "list" | "editor";
+  readonly accountChoice?: ReactNode;
+  readonly accountStatus?: string | undefined;
   readonly selected?: boolean | undefined;
   readonly onSelect?: (() => void) | undefined;
   readonly readOnly?: boolean | undefined;
@@ -383,7 +386,7 @@ interface ProviderInstanceCardProps {
 
 /**
  * Renders one provider instance as either a compact selectable list row or
- * the full editor shown beside that list. Both modes use the same enabled
+ * the expanded editor below it. Both modes use the same enabled
  * state and provider metadata.
  *
  * Behavior notes:
@@ -406,6 +409,8 @@ export function ProviderInstanceCard({
   driverOption,
   liveProvider,
   mode,
+  accountChoice,
+  accountStatus,
   selected = false,
   onSelect,
   readOnly = false,
@@ -586,23 +591,11 @@ export function ProviderInstanceCard({
       <div
         data-slot="settings-row"
         className={cn(
-          "group flex min-h-18 items-center gap-3 px-3 py-3 transition-colors sm:px-4",
+          "group grid min-h-[78px] grid-cols-[minmax(0,1fr)_34px_28px] @min-[671px]/providers:grid-cols-[minmax(0,1fr)_auto_34px_28px] items-center gap-x-2.5 gap-y-2 px-3 py-3 transition-colors @min-[671px]/providers:gap-x-4 @min-[671px]/providers:pr-3.5 @min-[671px]/providers:pl-5",
           selected ? "bg-muted/45" : "hover:bg-muted/25",
         )}
       >
-        <div
-          className={cn(
-            "pointer-events-none relative flex min-w-0 flex-1 items-start gap-3 rounded-md text-left transition-opacity",
-            !enabled && !selected && "opacity-60 group-hover:opacity-100",
-          )}
-        >
-          <button
-            type="button"
-            className="pointer-events-auto absolute inset-0 cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={onSelect}
-            aria-label={`Select ${displayName}`}
-            aria-pressed={selected}
-          />
+        <div className={cn("flex min-w-0 items-start gap-3", !enabled && "opacity-60")}>
           {titleIconNode}
           <span className="min-w-0 flex-1">
             <span className="flex min-w-0 items-center gap-2">
@@ -628,17 +621,28 @@ export function ProviderInstanceCard({
               ) : null}
             </span>
             <span className="mt-0.5 flex items-start gap-1.5 text-[13px] leading-[1.45] text-muted-foreground/80">
-              {statusDotNode ? (
-                <span className="flex h-[1.45em] shrink-0 items-center">{statusDotNode}</span>
-              ) : null}
+              <span className="flex h-[1.45em] shrink-0 items-center">
+                <span aria-hidden className={cn("size-1.5 rounded-full", statusStyle.dot)} />
+              </span>
               <span className="line-clamp-2 [overflow-wrap:anywhere]">
-                {summary.headline}
+                {isAuthenticated && statusKey === "ready"
+                  ? (accountStatus ?? "Signed in")
+                  : summary.headline}
                 {needsAttention && summary.detail ? ` · ${summary.detail}` : null}
               </span>
             </span>
           </span>
         </div>
-        <span className="flex h-5 shrink-0 items-center">
+        {accountChoice && (
+          <div className="col-span-full row-start-2 min-w-0 empty:hidden @min-[671px]/providers:col-span-1 @min-[671px]/providers:col-start-2 @min-[671px]/providers:row-start-1 @min-[671px]/providers:max-w-[21rem]">
+            {accountChoice}
+          </div>
+        )}
+        {/* Base UI forwards a switch click to a sibling checkbox. Keep both inside the usage control. */}
+        <span
+          data-provider-usage-control=""
+          className="col-start-2 row-start-1 flex h-5 shrink-0 items-center @min-[671px]/providers:col-start-3"
+        >
           <Switch
             checked={enabled}
             disabled={readOnly}
@@ -646,6 +650,15 @@ export function ProviderInstanceCard({
             aria-label={`Enable ${displayName}`}
           />
         </span>
+        <button
+          type="button"
+          className="col-start-3 row-start-1 flex size-7 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring @min-[671px]/providers:col-start-4"
+          onClick={onSelect}
+          aria-label={`${displayName} details`}
+          aria-expanded={selected}
+        >
+          <ChevronRightIcon aria-hidden className={cn("size-4", selected && "rotate-90")} />
+        </button>
       </div>
     );
   }

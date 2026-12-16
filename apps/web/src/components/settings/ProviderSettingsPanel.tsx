@@ -1,5 +1,5 @@
 import { useClaudePlans } from "../../hooks/useClaudePlans";
-import { ClaudePlansSettings } from "./ClaudePlansSettings";
+import { ClaudeAccountRow, ClaudePlansSettings } from "./ClaudePlansSettings";
 import { SettingsGroup } from "./SettingsGroup";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { useAtomValue } from "@effect/atom-react";
@@ -794,9 +794,7 @@ export function EnvironmentProviderSettings({
     targetInstanceId !== undefined &&
     selectedInstanceId === targetInstanceId &&
     !rows.some((row) => row.instanceId === targetInstanceId);
-  const selectedRow =
-    rows.find((row) => row.instanceId === selectedInstanceId) ??
-    (targetInstanceMissing ? null : (rows[0] ?? null));
+  const selectedRow = rows.find((row) => row.instanceId === selectedInstanceId) ?? null;
 
   const updateProviderInstance = (
     row: InstanceRow,
@@ -887,21 +885,14 @@ export function EnvironmentProviderSettings({
     });
   };
 
-  const claudeRow =
-    selectedRow?.driver === "claudeAgent"
-      ? selectedRow
-      : rows.find((row) => row.driver === "claudeAgent" && row.isDefault);
-
+  const claudeRow = selectedRow?.driver === "claudeAgent" ? selectedRow : null;
   const plans = useClaudePlans(
     claudePlanSelection && claudeRow ? environmentId : null,
     claudeRow?.instanceId,
+    "settings",
   );
-  const multiplePlans = (plans.state?.accounts.length ?? 0) >= 2;
   const planSettings =
-    claudePlanSelection &&
-    plans.supported &&
-    claudeRow &&
-    resolveProviderInstanceEnabled(claudeRow.instance) ? (
+    claudePlanSelection && plans.supported && claudeRow ? (
       <ClaudePlansSettings
         key={environmentId + ":" + claudeRow.instanceId}
         environmentId={environmentId}
@@ -934,7 +925,7 @@ export function EnvironmentProviderSettings({
     );
     const resetLabel = driverOption?.label ?? String(row.driver);
 
-    return (
+    const card = (accountChoice?: ReactNode, accountStatus?: string) => (
       <ProviderInstanceCard
         key={row.instanceId}
         instanceId={row.instanceId}
@@ -943,11 +934,15 @@ export function EnvironmentProviderSettings({
         liveProvider={liveProvider}
         mode={mode}
         selected={mode === "list" && selectedRow?.instanceId === row.instanceId}
-        onSelect={mode === "list" ? () => setSelectedInstanceId(row.instanceId) : undefined}
-        readOnly={readOnly}
-        afterRuntime={
-          mode === "editor" && row === claudeRow && !multiplePlans ? planSettings : null
+        onSelect={
+          mode === "list"
+            ? () => setSelectedInstanceId(selectedRow === row ? null : row.instanceId)
+            : undefined
         }
+        accountChoice={accountChoice}
+        accountStatus={accountStatus}
+        readOnly={readOnly}
+        afterRuntime={mode === "editor" && row === claudeRow ? planSettings : null}
         setup={
           mode === "editor" && row.driver === "antigravity" ? (
             <ProviderSetupSection
@@ -1019,11 +1014,22 @@ export function EnvironmentProviderSettings({
         }
       />
     );
+    if (mode === "list" && row.driver === "claudeAgent" && claudePlanSelection) {
+      return (
+        <ClaudeAccountRow
+          environmentId={environmentId}
+          instanceId={row.instanceId}
+          readOnly={readOnly}
+        >
+          {card}
+        </ClaudeAccountRow>
+      );
+    }
+    return card();
   };
 
   return (
     <>
-      {multiplePlans && planSettings}
       <SettingsSection {...searchableSetting("providers")} hideTitle variant="plain">
         <div className="flex min-h-11 min-w-0 items-center gap-2 px-3 sm:px-4">
           {deviceTabs}
@@ -1085,38 +1091,23 @@ export function EnvironmentProviderSettings({
             />
           </SettingsGroup>
         ) : null}
-        <SettingsGroup
-          divided={false}
-          className={cn(
-            providerCardHeightClassName,
-            "overflow-hidden @min-[48rem]/providers:grid @min-[48rem]/providers:grid-cols-[17rem_minmax(0,1fr)]",
+        <SettingsGroup divided={false} className="divide-y divide-border/50">
+          {targetInstanceMissing && (
+            <p role="status" className="p-4 text-sm text-muted-foreground">
+              This provider instance is no longer available on this device.
+            </p>
           )}
-        >
-          <div className="border-b border-border/60 bg-muted/10 @min-[48rem]/providers:flex @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-col @min-[48rem]/providers:border-r @min-[48rem]/providers:border-b-0">
-            <ScrollArea
-              scrollFade
-              chainVerticalScroll
-              className="@min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-1"
-            >
-              <div className="divide-y divide-border/50">
-                {rows.map((row) => renderProviderInstance(row, "list"))}
-              </div>
-            </ScrollArea>
-          </div>
-
-          <div className="min-w-0 @min-[48rem]/providers:min-h-0">
-            {selectedRow ? (
-              <ScrollArea scrollFade chainVerticalScroll className="@min-[48rem]/providers:h-full">
-                <div className="space-y-6 p-4">{renderProviderInstance(selectedRow, "editor")}</div>
-              </ScrollArea>
-            ) : (
-              <div className="p-6 text-sm text-muted-foreground">
-                {targetInstanceMissing
-                  ? "This provider instance is no longer available on this device."
-                  : "No providers configured."}
-              </div>
-            )}
-          </div>
+          {rows.length === 0 && (
+            <p className="p-4 text-sm text-muted-foreground">No providers configured.</p>
+          )}
+          {rows.map((row) => (
+            <div key={row.instanceId} className="min-w-0">
+              {renderProviderInstance(row, "list")}
+              {row === selectedRow && (
+                <div className="space-y-6 p-4">{renderProviderInstance(row, "editor")}</div>
+              )}
+            </div>
+          ))}
         </SettingsGroup>
       </SettingsSection>
 

@@ -189,7 +189,7 @@ describe("EnvironmentProviderSettings routing", () => {
     commands.updateProvider.mockReset().mockResolvedValue({ _tag: "Success" });
   });
 
-  it("puts setup below Runtime only for the selected single-account Claude provider and promotes it for multiple accounts", () => {
+  it("keeps account setup in Claude details regardless of account count", () => {
     const claude = ProviderInstanceId.make("claudeAgent");
     function placement(count: number, selected = claude, enabled = true, capable = true) {
       hooks.reset();
@@ -210,8 +210,8 @@ describe("EnvironmentProviderSettings routing", () => {
     expect(placement(0)).toBe("details");
     expect(placement(1)).toBe("details");
     expect(placement(1, codexId)).toBe("hidden");
-    expect(placement(2, codexId)).toBe("top");
-    expect(placement(2, claude, false)).toBe("hidden");
+    expect(placement(2, codexId)).toBe("hidden");
+    expect(placement(2, claude, false)).toBe("details");
     expect(placement(1, claude, true, false)).toBe("hidden");
   });
 
@@ -222,7 +222,7 @@ describe("EnvironmentProviderSettings routing", () => {
 
   it("routes refresh and provider update commands to the selected environment", async () => {
     atoms.providers = [provider()];
-    const panel = renderPanel();
+    const panel = renderPanel({ targetInstanceId: codexId });
     const refreshButton = visitElements(panel, isRefreshButton);
     expect(refreshButton).not.toBeNull();
     (refreshButton?.props.onClick as (() => void) | undefined)?.();
@@ -273,7 +273,7 @@ describe("EnvironmentProviderSettings routing", () => {
     ],
   ])("saves %s on this device without changing the selected server", (action, expected) => {
     atoms.providers = [provider()];
-    const panel = renderPanel();
+    const panel = renderPanel({ targetInstanceId: codexId });
     const editor = visitElements(
       panel,
       (element) => element.props.instanceId === codexId && element.props.mode === "editor",

@@ -28,7 +28,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
 import { openCommandPalette } from "../../commandPaletteBus";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuShortcut, MenuTrigger } from "../ui/menu";
-import { ClaudePlanShortcut } from "./ClaudePlanShortcut";
+import { ProviderUsageShortcut } from "./ProviderUsageShortcut";
 import { SidebarNoticeStack } from "./SidebarNoticeStack";
 import { SidebarProviderUpdatePrompt } from "./SidebarProviderUpdatePrompt";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
@@ -172,7 +172,7 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
           onClick={handleSettingsClick}
         />
       )}
-      <ClaudePlanShortcut />
+      <ProviderUsageShortcut />
       <SidebarMenuItem>
         <Menu>
           <MenuTrigger
