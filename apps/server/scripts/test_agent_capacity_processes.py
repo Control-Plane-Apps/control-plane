@@ -91,6 +91,18 @@ class Samples(unittest.TestCase):
                                        before=dict(start="500", cpu=12, rssBytes=300)))
         self.assertFalse(any("chargedPrivateBytes" in row for row in rows))
 
+    def test_two_requests_on_one_server_keep_distinct_paired_trees(self):
+        second = dict(pid=60, start="600", projectId="other", threadId="u", requestId="s")
+        self.config["processRoots"].append(second)
+        current = self.collect()["current"]
+        self.assertCountEqual(current["roots"], [ROOT, second])
+        rows = {row["pid"]: row for row in current["processes"]}
+        self.assertEqual(set(rows), {30, 40, 50, 60})
+        self.assertIsNone(rows[60]["parent"])
+        self.assertEqual(rows[60]["before"], dict(start="600", cpu=1000, rssBytes=1000))
+        self.assertEqual(rows[60]["cpu"], 1002)
+        self.assertEqual(rows[50]["parent"], dict(pid=40, start="400"))
+
     def test_mac_units_and_idle_registry(self):
         self.target["machine"] = self.config["machine"] = "Mac16,1"
         self.reader.rate = 10**9
