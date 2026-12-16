@@ -63,6 +63,7 @@ export const ProjectMoveStep = Schema.Union([
   }),
   Schema.Struct({ ...binding, action: Schema.Literal("upload"), digest: Schema.String, chunk }),
   Schema.Struct({ ...binding, action: Schema.Literal("download"), archive, offset: Schema.Int }),
+  Schema.Struct({ ...binding, action: Schema.Literal("activationReceipt"), digest: Schema.String }),
   Schema.Struct({ ...binding, action: Schema.Literal("activate"), digest: Schema.String }),
   Schema.Struct({ ...binding, action: Schema.Literal("reversePreflight") }),
   Schema.Struct({

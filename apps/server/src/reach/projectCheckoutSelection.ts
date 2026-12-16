@@ -55,7 +55,10 @@ export const checkCheckoutRoots = (
       return yield* new AgentMachinesError({ detail: "The checkout registration is unavailable." });
     const root = yield* resolve(checkout.workspace_root);
     for (const row of rows) {
-      if (row.project_id === checkoutId || (coordinatorId && row.project_id !== coordinatorId))
+      if (
+        row.project_id === checkoutId ||
+        (coordinatorId && coordinatorId !== checkoutId && row.project_id !== coordinatorId)
+      )
         continue;
       if (workspaceRootsOverlap(root, yield* resolve(row.workspace_root)))
         return yield* new AgentMachinesError({ detail: overlapReason });
@@ -82,7 +85,7 @@ export const checkoutOptions = (
       const overlap = [...roots].some(
         ([id, other]) =>
           id !== p.id &&
-          (!coordinatorId || id === coordinatorId) &&
+          (!coordinatorId || coordinatorId === p.id || id === coordinatorId) &&
           workspaceRootsOverlap(root, other),
       );
       options.push({

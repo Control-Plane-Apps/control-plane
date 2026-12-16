@@ -257,11 +257,15 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
       const verification = returning
         ? yield* verificationProject(id, selection?.destinationRoot)
         : yield* verificationProject(selection?.sourceProjectId ?? id, selection?.sourceRoot);
-      if (selection) yield* checkCheckoutRoots(sql, verification.id, returning ? undefined : id);
+      yield* checkCheckoutRoots(sql, id);
+      if (verification.id !== id) yield* checkCheckoutRoots(sql, verification.id, id);
       const separateSource = !!selection && !returning && verification.id !== p.id;
+      // When the Project is the checkout, its role files and memory are
+      // independently bound by both snapshot digests and restored on rollback.
+      // The Git index and all other workspace bytes must still match.
       const { projectFilesDigest, ...proof } = yield* checkout(
         verification,
-        returning,
+        !separateSource,
         separateSource,
       );
       const boundSelection =
@@ -310,12 +314,16 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
               sourceSelection?.sourceRoot,
             )
           : yield* verificationProject(id, req.checkoutSelection?.destinationRoot);
-      if (mode === "source" ? sourceSelection : req.checkoutSelection)
-        yield* checkCheckoutRoots(sql, p.id, mode === "source" ? id : undefined);
+      yield* checkCheckoutRoots(sql, id);
+      if (p.id !== id) yield* checkCheckoutRoots(sql, p.id, id);
       const separateSource =
         mode === "source" && !!sourceSelection && sourceSelection.sourceProjectId !== id;
       const stagedDigest = mode === "staged" ? req.checkout.postInstallDigest : undefined;
-      const local = yield* checkout(p, mode === "source" || !!stagedDigest, separateSource);
+      const local = yield* checkout(
+        p,
+        mode === "source" || !!stagedDigest || !req.checkout.postInstallDigest,
+        separateSource,
+      );
       if (separateSource && local.projectFilesDigest !== sourceSelection.sourceProjectFilesDigest)
         return yield* refusal(
           "The Project files in the separate source verification checkout changed.",
@@ -596,6 +604,11 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
           (yield* projectMoveFenceOwner(sql, projectId)) !== moveId
         )
           return yield* refusal("The destination fence cannot be confirmed.");
+        if (input.action === "activationReceipt") {
+          if (r.digest !== input.digest || !["staging", "active"].includes(r.phase))
+            return yield* refusal("The activation receipt does not match this move.");
+          return { phase: r.phase, digest: r.digest };
+        }
         if (input.action === "activate") {
           if (r.digest !== input.digest || !["staging", "active"].includes(r.phase))
             return yield* refusal("The move is no longer available for activation.");
@@ -1115,6 +1128,26 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                   requirements: recoveryRequirements,
                 };
               }
+              // A restart can separate recovery from retirement. Verify both
+              // before asking the peer to retire and before releasing our fence.
+              const recovered = r;
+              const verifyRecovered = Effect.gen(function* () {
+                if (recovered.digest) {
+                  yield* confirmCheckout(id, recovered.move_id, selection);
+                  if (
+                    !recovered.requirements ||
+                    data.digest(yield* data.capture(id)) !== recovered.digest
+                  )
+                    return yield* refusal("Source recovery verification failed.");
+                  yield* checkTarget(
+                    id,
+                    yield* decodeRequirements(recovered.requirements),
+                    "source",
+                    selection,
+                  );
+                }
+              });
+              yield* verifyRecovered;
               if (
                 (yield* call({
                   ...binding,
@@ -1123,17 +1156,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                 })).phase !== "rolled-back"
               )
                 return yield* refusal("Destination recovery is pending.");
-              if (r.digest) {
-                yield* confirmCheckout(id, r.move_id, selection);
-                if (!r.requirements || data.digest(yield* data.capture(id)) !== r.digest)
-                  return yield* refusal("Source recovery verification failed.");
-                yield* checkTarget(
-                  id,
-                  yield* decodeRequirements(r.requirements),
-                  "source",
-                  selection,
-                );
-              }
+              yield* verifyRecovered;
               yield* sql.withTransaction(
                 phase(r, "rolled-back").pipe(
                   Effect.andThen(releaseCheckout(id, r.move_id, selection)),
@@ -1145,6 +1168,25 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
             if (r.phase === "active" || r.phase === "rolled-back") return result(status(r));
             if (!["retry", "move"].includes(input.operation) || !r.digest || !r.backup)
               return yield* refusal("Resume the current coordinator move.");
+            // Only read the authenticated receipt here. A lost acknowledgement
+            // can leave our frozen worker snapshot older than the active owner.
+            if (r.phase === "staging") {
+              const receipt = yield* call({
+                ...binding,
+                action: "activationReceipt",
+                digest: r.digest,
+              });
+              if (receipt.digest !== r.digest || !["active", "staging"].includes(receipt.phase))
+                return yield* refusal("Destination activation is unconfirmed.");
+              if (receipt.phase === "active") {
+                yield* sql.withTransaction(
+                  phase(r, "active").pipe(
+                    Effect.andThen(releaseCheckout(id, r.move_id, selection)),
+                  ),
+                );
+                return result(status({ ...r, phase: "active" }));
+              }
+            }
             const bundle = yield* decodeBackup(r.backup);
             yield* confirmCheckout(id, r.move_id, selection);
             if (
@@ -1201,10 +1243,8 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
             if (data.digest(yield* data.capture(id)) !== r.digest)
               return yield* refusal("Source changed before ownership was confirmed.");
             if (
-              selection &&
-              selection.sourceProjectId !== id &&
               (yield* encodeRequirements(yield* requirements(id, false, selection))) !==
-                r.requirements
+              r.requirements
             )
               return yield* refusal("The selected source checkout changed before activation.");
             const activated = yield* call({ ...binding, action: "activate", digest: r.digest });

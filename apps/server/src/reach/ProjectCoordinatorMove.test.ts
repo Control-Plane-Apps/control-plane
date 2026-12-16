@@ -561,7 +561,11 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     await expect(request("retry")).rejects.toThrow("Lost acknowledgement");
     await restart();
     await assertVerificationPaused();
+    // No fresh activation is allowed or needed after a lost acknowledgement.
+    drop = "activate";
     expect((await request("retry")).coordinatorMove?.phase).toBe("active");
+    expect(drop).toBe("activate");
+    drop = null;
     await writeVerificationRef();
     expect(await memoryAt(targetRoot)).toBe("Synthetic memory");
     expect(await memoryAt(verifyRoot)).toBe(checkoutMemory);
@@ -845,6 +849,12 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     const restoring = await restoreState("synthetic-move");
     expect(restoring).toMatchObject({ phase: "restoring", fence: "synthetic-move", returned: 1 });
     expect(restoring?.digest).toEqual(completions.at(-1)?.returnedDigest);
+    const callsBeforeDrift = completions.length;
+    await NodeFSP.writeFile(sourceMemory, "Independent change after recovery");
+    await expect(request("retry")).rejects.toThrow("Source recovery verification failed");
+    expect(completions).toHaveLength(callsBeforeDrift);
+    expect(await restoreState("synthetic-move")).toEqual(restoring);
+    await NodeFSP.writeFile(sourceMemory, "Destination memory");
     const finish = {
       action: "finishRollback" as const,
       projectId: targetId,
@@ -881,11 +891,11 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     // A distinct origin reuses the checkout before the original source
     // receives its acknowledgement. Each origin has its own database and history.
     git(root, "clone", "--local", targetRoot, secondRoot);
-    // Git clones preserve the executable bit. The readiness fingerprint also
-    // compares ordinary permission bits and working bytes of the restored file.
+    // This Project lives in the Git root itself. Its own memory differs
+    // from the checkout's tracked default, but ordinary code must still match.
     const targetMemory = NodePath.join(targetRoot, "MEMORY.md");
     const secondMemory = NodePath.join(secondRoot, "MEMORY.md");
-    await NodeFSP.copyFile(targetMemory, secondMemory);
+    await NodeFSP.writeFile(secondMemory, "Repository root memory");
     await NodeFSP.chmod(secondMemory, (await NodeFSP.stat(targetMemory)).mode & 0o777);
 
     git(secondRoot, "remote", "set-url", "origin", "https://example.invalid/demo/project.git");
@@ -933,7 +943,10 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
         message: { messageId: MessageId.make(text), text, attachments: [] },
       });
     await second.runPromise(appendToSecond("distinct-source-history"));
-    const secondRequest = (operation: "preflight" | "move", approved?: string) =>
+    const secondRequest = (
+      operation: "preflight" | "move" | "rollback" | "retry",
+      approved?: string,
+    ) =>
       second.runPromise(
         Effect.flatMap(ProjectCoordinatorMove, (service) =>
           service.manage({
@@ -947,12 +960,17 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
           }),
         ),
       );
+    const extraCode = NodePath.join(secondRoot, "unexpected.ts");
+    await NodeFSP.writeFile(extraCode, "unrelated code");
+    await expect(secondRequest("preflight")).rejects.toThrow("workspace contents differ");
+    await NodeFSP.unlink(extraCode);
     const secondReview = await secondRequest("preflight");
     expect(secondReview.coordinatorMove?.ready).toBe(true);
     expect(
       (await secondRequest("move", secondReview.coordinatorMove?.approvalDigest)).coordinatorMove
         ?.phase,
     ).toBe("active");
+    expect(await memoryAt(targetRoot)).toBe("Repository root memory");
     await dest.runPromise(appendToSecond("before-old-ack"));
     const oldFinish = completions.at(-1)!;
     expect(oldFinish.returnedDigest).toBeTruthy();
@@ -1018,10 +1036,20 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     expect(
       (await shell()).projects.find((p) => p.id === targetId)?.assistant?.coordinatorThreadId,
     ).toBe(secondCoordinator);
+    await NodeFSP.writeFile(targetMemory, "Updated at the destination");
+    await NodeFSP.writeFile(extraCode, "unrelated change during move");
+    await expect(secondRequest("rollback")).rejects.toThrow("workspace contents differ");
+    expect(await memoryAt(secondRoot)).toBe("Repository root memory");
+    await NodeFSP.unlink(extraCode);
+    expect((await secondRequest("rollback")).coordinatorMove?.phase).toBe("rolled-back");
+    expect(await memoryAt(secondRoot)).toBe("Updated at the destination");
+    expect(await memoryAt(targetRoot)).toBe(checkoutMemory);
+    await expectOriginalPermissions();
+    await second.runPromise(appendToSecond("after-return"));
   } finally {
     await second.dispose();
     await source.dispose();
     await dest.dispose();
     await NodeFSP.rm(root, { recursive: true, force: true });
   }
-}, 60000);
+}, 120000);
