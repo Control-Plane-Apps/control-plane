@@ -1,5 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - isolated offline SQLite adapter.
-import * as NodeSqlite from "node:sqlite";
+import { openPhaseStore } from "./approvedBacklogStore.ts";
 
 type PhaseId = { projectId: string; assignmentId: string; phaseId: string };
 type Item = PhaseId & {
@@ -32,6 +31,62 @@ function key(id: PhaseId) {
   return JSON.stringify([required(id.projectId), required(id.assignmentId), required(id.phaseId)]);
 }
 
+function advance(row: Row, kind: Receipt["kind"], evidence: string) {
+  const uncertain = row.status === "claimed" || row.status === "sent";
+  if (kind === "not-delivered" && uncertain) row.status = "pending";
+  else if (kind === "sent" && row.status === "claimed") row.status = "sent";
+  else if (kind === "started" && uncertain) row.status = "started";
+  else if (kind === "failed" && row.status === "started") {
+    row.status = "stopped";
+    row.stoppedBecause = evidence;
+  } else if (kind === "completed" && row.status === "started") row.status = "completed";
+  else throw new Error("Invalid receipt transition");
+}
+
+// Reject malformed or contradictory snapshots before they can unlock a dependent
+// phase. A missing delivery receipt never implies permission to retry.
+function decodeRow(value: unknown): Row {
+  const row = value as Row;
+  key(row);
+  required(row.action);
+  required(row.owner);
+  required(row.stopCondition);
+  if (row.decisionId !== null) required(row.decisionId);
+  if (row.hold !== null) required(row.hold);
+  if (
+    !Array.isArray(row.dependencies) ||
+    row.dependencies.some((dep) => dep.projectId !== row.projectId || key(dep) === key(row))
+  )
+    throw new Error("Invalid dependency");
+  if (
+    !Number.isSafeInteger(row.attempt) ||
+    row.attempt < 0 ||
+    (row.attempt > 0 && !row.decisionId) ||
+    !Array.isArray(row.receipts)
+  )
+    throw new Error("Invalid attempt history");
+
+  const replay: Row = { ...row, status: "pending", attempt: 0, stoppedBecause: null };
+  function claimAttempt(attempt: number) {
+    if (replay.status === "pending" && attempt === replay.attempt + 1) {
+      replay.status = "claimed";
+      replay.attempt++;
+    }
+    if (attempt !== replay.attempt) throw new Error("Invalid receipt attempt");
+  }
+  for (const receipt of row.receipts) {
+    claimAttempt(receipt.attempt);
+    advance(replay, receipt.kind, required(receipt.evidence));
+  }
+  claimAttempt(row.attempt);
+  if (row.status === "stopped" && replay.status !== "completed" && replay.status !== "stopped") {
+    required(row.stoppedBecause ?? "");
+  } else if (row.status !== replay.status || row.stoppedBecause !== replay.stoppedBecause) {
+    throw new Error("Inconsistent phase history");
+  }
+  return row;
+}
+
 function blocked(row: Row, rows: Map<string, Row>, gates: Gates) {
   switch (row.status) {
     case "stopped":
@@ -62,52 +117,19 @@ function blocked(row: Row, rows: Map<string, Row>, gates: Gates) {
 // Offline only. The caller supplies an isolated store and trusted decisions.
 // Nothing here sends work. A claim is a durable intent, never proof of a start.
 export function openBacklog(path: string) {
-  const db = new NodeSqlite.DatabaseSync(required(path));
-  db.exec(`PRAGMA busy_timeout=1000;
-    CREATE TABLE IF NOT EXISTS approved_phases (
-      id TEXT PRIMARY KEY, body TEXT NOT NULL
-    ) STRICT`);
-
-  function read() {
-    const rows = new Map<string, Row>();
-    for (const record of db.prepare("SELECT id, body FROM approved_phases ORDER BY rowid").all()) {
-      const row: Row = JSON.parse(String(record.body));
-      if (key(row) !== record.id) throw new Error("Invalid phase identity");
-      rows.set(record.id, row);
-    }
-    return rows;
-  }
-
-  // Serialize selection with the durable write, including across two open handles.
-  function write<T>(change: (rows: Map<string, Row>) => T) {
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const result = change(read());
-      db.exec("COMMIT");
-      return result;
-    } catch (error) {
-      db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  function save(row: Row) {
-    db.prepare(`INSERT INTO approved_phases VALUES (?, ?)
-      ON CONFLICT(id) DO UPDATE SET body=excluded.body`).run(key(row), JSON.stringify(row));
-    return row;
-  }
+  const { read, write, close } = openPhaseStore<Row>(required(path), key, decodeRow);
 
   function update(id: PhaseId, change: (row: Row) => void) {
     return write((rows) => {
       const row = rows.get(key(id));
       if (!row) throw new Error("Unknown phase");
       change(row);
-      return save(row);
+      return row;
     });
   }
 
   return {
-    close: () => db.close(),
+    close,
     list: () => [...read().values()],
     inspect(gates: Gates) {
       const rows = read();
@@ -124,7 +146,7 @@ export function openBacklog(path: string) {
             throw new Error("Invalid dependency");
           return { projectId: dep.projectId, assignmentId: dep.assignmentId, phaseId: dep.phaseId };
         });
-        return save({
+        return {
           projectId: item.projectId,
           assignmentId: item.assignmentId,
           phaseId: item.phaseId,
@@ -138,7 +160,7 @@ export function openBacklog(path: string) {
           hold: null,
           stoppedBecause: null,
           receipts: [],
-        });
+        };
       });
     },
     approve(id: PhaseId, decisionId: string) {
@@ -166,7 +188,7 @@ export function openBacklog(path: string) {
           if (blocked(row, rows, gates) !== null) continue;
           row.status = "claimed";
           row.attempt++;
-          return save(row);
+          return row;
         }
         return null;
       });
@@ -188,15 +210,7 @@ export function openBacklog(path: string) {
         )
           return;
         if (attempt !== row.attempt) throw new Error("Stale attempt");
-        const uncertain = row.status === "claimed" || row.status === "sent";
-        if (kind === "not-delivered" && uncertain) row.status = "pending";
-        else if (kind === "sent" && row.status === "claimed") row.status = "sent";
-        else if (kind === "started" && uncertain) row.status = "started";
-        else if (kind === "failed" && row.status === "started") {
-          row.status = "stopped";
-          row.stoppedBecause = evidence;
-        } else if (kind === "completed" && row.status === "started") row.status = "completed";
-        else throw new Error("Invalid receipt transition");
+        advance(row, kind, evidence);
         row.receipts.push({ attempt, kind, evidence });
       });
     },
