@@ -368,6 +368,24 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
         },
       }),
     );
+    // Exercise multi-page cleanup and recovery with more than one retirement batch.
+    for (let i = 0; i < 129; i++) {
+      await source.runPromise(
+        command({
+          type: "thread.create",
+          threadId: ThreadId.make("synthetic-worker-" + i),
+          projectId: sourceId,
+          commandId: cid(),
+          title: "Worker " + i,
+          modelSelection: model,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdAt: at,
+        }),
+      );
+    }
     const untouchedThread = ThreadId.make("already-running-here");
     await dest.runPromise(
       command({
