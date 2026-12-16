@@ -168,9 +168,36 @@ The controller identifies the environment, states its decision and supplies samp
 times in epoch milliseconds, valid for at most 15 seconds. `available` contains bytes and
 millicores after host protections, resident use, external commitments and applicable limits.
 `projects` maps destination Project IDs to approved incremental peaks for a new launch.
-`accounted` maps thread IDs to portions already reflected in the sample. The server deducts
+`accounted` maps thread IDs to the current request ID and portions already reflected in the sample. The server deducts
 only outstanding increments. Neither machine preferences nor the legacy Project running limit
 provide a forecast. The readiness response contains only the offer or a reason.
+
+**Owner publication.** From `apps/server`, the local owner can run
+`node scripts/publish-agent-capacity.ts STATE_DIR MACHINE ENVIRONMENT_ID BOOT_ID` with one
+JSON snapshot on standard input. Pin the destination arguments independently of the snapshot.
+The script is an offline adapter. No server endpoint accepts these inputs. The owner must hold
+the host admission lock through collection and replacement, secure the state directory and
+back the envelope against other schedulers until expiry. Retain backing for accepted claims
+through release, including across restarts. Renew before expiry. On a collection failure,
+supply empty input to invalidate the previous decision. On writer or disk failure the last
+file may remain readable until its deadline, at most six seconds from collection.
+
+- On WSL, read the 121C report twice around the live writer identity, kernel limits,
+  commitments inventory, monotonic clock, actual ancestor room and idle CPU sample.
+  Check trusted ownership, service identity, physical volume and the host helper gates
+  independently. Keep the reported external charge as a scope becomes resident. Additional
+  growth requires a new report. Windows free memory has no role in this calculation.
+- On Mac, supply the native `measure()` tuple and active locked peak tuples from
+  `mac-check-capacity.py`. Exclude this server's own envelope from peer reservations.
+  The owner must verify holds, disk demand, swap and responsiveness at launch on both paths.
+- Supply a measured incremental peak per destination Project, including provider children,
+  with a measurement reference. Use process group or cgroup accounting joined to the
+  thread and request to credit only resources already included in that same sample.
+  An empty attribution map charges all claims in full. Missing inputs close admission.
+  Include only additional untracked peer growth in `pending`.
+- The controller reports alone lack these demand profiles, process mappings and an
+  exclusive agent budget. The fixtures in `scripts/agent-capacity.fixtures.ts` illustrate
+  the required owner inputs. They cannot authorize a live launch.
 
 **Admission and recovery.** A readiness offer is advisory. A linked first turn uses the
 authenticated agent-start endpoint so older servers cannot silently skip admission. Inside

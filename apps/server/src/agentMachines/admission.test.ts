@@ -11,7 +11,7 @@ const sample = {
   projects: { project: demand },
   accounted: {},
 };
-const claim = { thread_id: "agent", peak_bytes: 1024, peak_millicores: 500 };
+const claim = { thread_id: "agent", request_id: "req", peak_bytes: 1024, peak_millicores: 500 };
 
 describe("host controller", () => {
   it("fails closed on invalid identity, time, authority and holds", () => {
@@ -30,7 +30,10 @@ describe("host controller", () => {
     }
   });
   it("charges only the outstanding increment of each claim and never credits surplus", () => {
-    const partial = { ...sample, accounted: { agent: { bytes: 512, millicores: 500 } } };
+    const partial = {
+      ...sample,
+      accounted: { agent: { requestId: "req", bytes: 512, millicores: 500 } },
+    };
     expect(evaluateCapacity(partial, "host", "project", 150, [claim])).toHaveProperty("reason");
     expect(
       evaluateCapacity(
@@ -43,7 +46,7 @@ describe("host controller", () => {
     ).toHaveProperty("offer.headroom", 1);
     expect(
       evaluateCapacity(
-        { ...sample, accounted: { agent: { bytes: 9999, millicores: 500 } } },
+        { ...sample, accounted: { agent: { requestId: "req", bytes: 9999, millicores: 500 } } },
         "host",
         "project",
         150,
@@ -52,7 +55,7 @@ describe("host controller", () => {
     ).toHaveProperty("offer.headroom", 1);
     expect(
       evaluateCapacity(
-        { ...sample, accounted: { agent: { bytes: 1024, millicores: 0 } } },
+        { ...sample, accounted: { agent: { requestId: "req", bytes: 1024, millicores: 0 } } },
         "host",
         "project",
         150,

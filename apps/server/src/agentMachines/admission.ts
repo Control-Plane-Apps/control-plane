@@ -25,11 +25,14 @@ const publication = Schema.fromJsonString(
     state: Schema.Literals(["admit", "hold", "unsafe", "drain"]),
     available: resources,
     projects: Schema.Record(Schema.String, resources),
-    accounted: Schema.Record(Schema.String, resources),
+    accounted: Schema.Record(
+      Schema.String,
+      Schema.Struct({ ...resources.fields, requestId: Schema.NonEmptyString }),
+    ),
   }),
 );
 const decode = Schema.decodeUnknownEffect(publication);
-type Claim = { thread_id: string; peak_bytes: number; peak_millicores: number };
+type Claim = { thread_id: string; request_id: string; peak_bytes: number; peak_millicores: number };
 export type Offer = { environmentId: string; expiresAt: number; headroom: number };
 type Decision = { reason: string } | { offer: Offer; peak: typeof resources.Type };
 
@@ -52,7 +55,8 @@ export function evaluateCapacity(
   if (!peak?.bytes || !peak.millicores) return { reason: "no approved Project demand" };
   let { bytes, millicores } = sample.available;
   for (const claim of claims) {
-    const credit = sample.accounted[claim.thread_id];
+    const entry = sample.accounted[claim.thread_id];
+    const credit = entry?.requestId === claim.request_id ? entry : undefined;
     bytes -= Math.max(0, claim.peak_bytes - (credit?.bytes ?? 0));
     millicores -= Math.max(0, claim.peak_millicores - (credit?.millicores ?? 0));
   }
@@ -82,7 +86,7 @@ export const makeAdmission = Effect.gen(function* () {
         return { reason: "invalid capacity publication" } as const;
       const sample = yield* fs.readFileString(file).pipe(Effect.flatMap(decode));
       const claims =
-        yield* sql<Claim>`SELECT thread_id, peak_bytes, peak_millicores FROM agent_admission`;
+        yield* sql<Claim>`SELECT thread_id, request_id, peak_bytes, peak_millicores FROM agent_admission`;
       return evaluateCapacity(
         sample,
         environmentId,
