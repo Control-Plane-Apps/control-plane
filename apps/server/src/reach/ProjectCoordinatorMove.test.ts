@@ -87,6 +87,8 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
   let send: (peerId: string, input: ProjectMoveStep) => Promise<unknown>;
   const completions: Extract<ProjectMoveStep, { action: "finishRollback" }>[] = [];
   let interruptFinish = false;
+  let legacyDestination = false;
+  const uploads: number[] = [];
   let beforeReverse: (() => Promise<unknown>) | undefined;
   let shell: () => Promise<OrchestrationShellSnapshot>;
   let drop: ProjectMoveStep["action"] | null = null;
@@ -173,6 +175,9 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
   const peerStep = (peerId: string, input: ProjectMoveStep) =>
     dest.runPromise(Effect.flatMap(ProjectCoordinatorMove, (s) => s.step(peerId, input)));
   send = async (peerId, input) => {
+    if (input.action === "preflight" && legacyDestination)
+      return { phase: "ready", digest: "legacy", checkoutSelectionVerified: true };
+    if (input.action === "upload") uploads.push(input.chunk.offset);
     if (input.action === "finishRollback") completions.push(input);
     if (input.action === "finishRollback" && interruptFinish) {
       interruptFinish = false;
@@ -416,6 +421,9 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
         destinationProjectId: targetId,
       }),
     ).rejects.toThrow();
+    legacyDestination = true;
+    await expect(request("preflight")).rejects.toThrow("Destination readiness");
+    legacyDestination = false;
     const reviewed = (await request("preflight")).coordinatorMove;
     expect(reviewed?.ready).toBe(true);
     await expect(request("move")).rejects.toThrow("proposal changed");
@@ -518,8 +526,15 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     await expectOriginalPermissions();
     await writeVerificationRef();
     approvalDigest = (await request("preflight")).coordinatorMove?.approvalDigest;
-    drop = "stage";
+    uploads.length = 0;
+    drop = "upload";
     await expect(request("move")).rejects.toThrow("Lost acknowledgement");
+    expect(uploads).toEqual([0]);
+    await restart();
+    await assertVerificationPaused();
+    drop = "stage";
+    await expect(request("retry")).rejects.toThrow("Lost acknowledgement");
+    expect(uploads.filter((offset) => offset === 0)).toHaveLength(1);
     await restart();
     await assertVerificationPaused();
     drop = "activate";
