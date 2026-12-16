@@ -8,8 +8,23 @@ type Item = PhaseId & {
   dependencies: PhaseId[];
   action: string;
   stopCondition: string;
+  destinationId?: string;
 };
-type Gates = { projectId: string; owner: string; available: boolean; hold: string | null };
+// An event only wakes the queue. The caller supplies the capacity owner's
+// current result for the next attempt, never a reusable grant from SQLite.
+type CapacityCheck = PhaseId & {
+  decisionId: string;
+  attempt: number;
+  destinationId: string;
+  result: { reason: string } | { offer: { environmentId: string; expiresAt: number } };
+};
+type Gates = {
+  projectId: string;
+  owner: string;
+  available: boolean;
+  hold: string | null;
+  capacity?: { now: number; checks: readonly CapacityCheck[] };
+};
 type Receipt = {
   attempt: number;
   kind: "sent" | "started" | "completed" | "failed" | "not-delivered";
@@ -51,6 +66,7 @@ function decodeRow(value: unknown): Row {
   const row = value as Row;
   key(row);
   required(row.action);
+  if (row.destinationId !== undefined) required(row.destinationId);
   required(row.owner);
   required(row.stopCondition);
   if (row.decisionId !== null) required(row.decisionId);
@@ -89,6 +105,31 @@ function decodeRow(value: unknown): Row {
   return row;
 }
 
+function capacityReason(row: Row, capacity: Gates["capacity"]) {
+  if (row.destinationId === undefined) return capacity ? "Explicit destination required" : null;
+  if (!capacity) return "Capacity check required";
+  const matches = capacity.checks.filter(
+    (check) =>
+      key(check) === key(row) &&
+      check.attempt === row.attempt + 1 &&
+      check.decisionId === row.decisionId &&
+      check.destinationId === row.destinationId,
+  );
+  const [check] = matches;
+  if (!check || matches.length !== 1) return "Unique capacity check required";
+  if ("reason" in check.result) return required(check.result.reason);
+  const { environmentId, expiresAt } = check.result.offer;
+  if (environmentId !== row.destinationId) return "Wrong capacity destination";
+  if (
+    !Number.isSafeInteger(capacity.now) ||
+    capacity.now < 0 ||
+    !Number.isSafeInteger(expiresAt) ||
+    expiresAt <= capacity.now
+  )
+    return "Stale capacity decision";
+  return null;
+}
+
 function blocked(row: Row, rows: Map<string, Row>, gates: Gates) {
   switch (row.status) {
     case "stopped":
@@ -113,7 +154,7 @@ function blocked(row: Row, rows: Map<string, Row>, gates: Gates) {
   if (gates.hold !== null) return required(gates.hold);
   if (gates.available !== true) return "Capacity unavailable";
   const waiting = row.dependencies.find((id) => rows.get(key(id))?.status !== "completed");
-  return waiting ? "Waiting for " + key(waiting) : null;
+  return waiting ? "Waiting for " + key(waiting) : capacityReason(row, gates.capacity);
 }
 
 // Offline only. The caller supplies an isolated store and trusted decisions.
@@ -175,6 +216,9 @@ export function openBacklog(path: string) {
           assignmentId: item.assignmentId,
           phaseId: item.phaseId,
           owner: required(item.owner),
+          ...(item.destinationId === undefined
+            ? {}
+            : { destinationId: required(item.destinationId) }),
           action: required(item.action),
           stopCondition: required(item.stopCondition),
           dependencies,
