@@ -35,21 +35,33 @@ const binding = {
   peerProjectId: Schema.NonEmptyString,
   moveId: Schema.NonEmptyString,
 };
+const archive = Schema.Struct({ sha256: Schema.String, bytes: Schema.Int });
+const chunk = Schema.Struct({ offset: Schema.Int, bytes: Schema.String, sha256: Schema.String });
+export const MoveSnapshot = Schema.Struct({
+  ...ProjectMoveBundle.fields,
+  historyDigest: Schema.String,
+  historyCount: Schema.Int,
+  archive,
+});
+export type MoveSnapshot = typeof MoveSnapshot.Type;
 export const ProjectMoveStep = Schema.Union([
   Schema.Struct({ action: Schema.Literal("checkoutOptions") }),
   Schema.Struct({
     ...binding,
     action: Schema.Literal("preflight"),
+    transferVersion: Schema.Literal(2),
     requirements: MoveRequirements,
   }),
   Schema.Struct({
     ...binding,
-    action: Schema.Literal("stage"),
+    action: Schema.Literals(["prepare", "stage"]),
     targetDigest: Schema.String,
     requirements: MoveRequirements,
     digest: Schema.String,
-    bundle: ProjectMoveBundle,
+    bundle: MoveSnapshot,
   }),
+  Schema.Struct({ ...binding, action: Schema.Literal("upload"), digest: Schema.String, chunk }),
+  Schema.Struct({ ...binding, action: Schema.Literal("download"), archive, offset: Schema.Int }),
   Schema.Struct({ ...binding, action: Schema.Literal("activate"), digest: Schema.String }),
   Schema.Struct({ ...binding, action: Schema.Literal("reversePreflight") }),
   Schema.Struct({
@@ -72,6 +84,9 @@ export const ProjectMoveReply = Schema.Struct({
   detail: Schema.optionalKey(Schema.String),
   requirements: Schema.optionalKey(MoveRequirements),
   digest: Schema.optionalKey(Schema.String),
-  bundle: Schema.optionalKey(ProjectMoveBundle),
+  bundle: Schema.optionalKey(MoveSnapshot),
+  transferVersion: Schema.optionalKey(Schema.Literal(2)),
+  offset: Schema.optionalKey(Schema.Int),
+  chunk: Schema.optionalKey(chunk),
 });
 export type ProjectMoveReply = typeof ProjectMoveReply.Type;
