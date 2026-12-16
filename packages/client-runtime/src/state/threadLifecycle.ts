@@ -11,7 +11,10 @@ import type { AtomCommand } from "./runtime.ts";
 
 interface PendingThreadUpdate {
   readonly threadId: ThreadId;
-  readonly apply: (thread: OrchestrationThreadShell) => OrchestrationThreadShell;
+  readonly apply: (
+    thread: OrchestrationThreadShell,
+    snapshot: OrchestrationShellSnapshot,
+  ) => OrchestrationThreadShell;
   sequence?: number;
 }
 
@@ -40,7 +43,7 @@ export function createOptimisticThreadLifecycle(
         ...snapshot,
         threads: snapshot.threads.map((thread) =>
           (byThread.get(thread.id) ?? []).reduce(
-            (current, update) => update.apply(current),
+            (current, update) => update.apply(current, snapshot),
             thread,
           ),
         ),
@@ -59,6 +62,7 @@ export function createOptimisticThreadLifecycle(
       input: Input,
       now: string,
       accepted: boolean,
+      snapshot: OrchestrationShellSnapshot,
     ) => OrchestrationThreadShell,
   ): typeof command {
     return {
@@ -69,7 +73,8 @@ export function createOptimisticThreadLifecycle(
         const source = sourceSnapshotAtom(target.environmentId);
         const update: PendingThreadUpdate = {
           threadId: target.input.threadId,
-          apply: (thread) => apply(thread, target.input, now, update.sequence !== undefined),
+          apply: (thread, snapshot) =>
+            apply(thread, target.input, now, update.sequence !== undefined, snapshot),
         };
         const remove = () =>
           registry.update(pending, (current) => current.filter((item) => item !== update));

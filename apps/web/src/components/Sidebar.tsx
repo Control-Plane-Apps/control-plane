@@ -44,7 +44,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import {
   isArchivedAssistant,
-  isAssistantSettlementExempt,
+  assistantThreadRole,
   resolveEnvironmentMachineKind,
   type EnvironmentMachineKind,
   type ProjectIconOverride,
@@ -240,6 +240,7 @@ import {
   type AgentOrderMove,
 } from "./sidebar/assistantAgentOrder.logic";
 import {
+  assistantChannelRows,
   assistantExpansionKey,
   flattenAssistantJumpOrder,
   selectableThreadKeys,
@@ -2759,6 +2760,13 @@ export default function Sidebar() {
   const settledViewOpen = useSidebarSettledViewStore((store) => store.open);
   const setSettledViewOpen = useSidebarSettledViewStore((store) => store.setOpen);
   const toggleSettledView = useSidebarSettledViewStore((store) => store.toggle);
+  const assistantChannels = useMemo(
+    () =>
+      assistantChannelRows(
+        showAssistantsSection ? (assistantPartition.globalAssistant?.agents ?? []) : [],
+      ),
+    [assistantPartition.globalAssistant, showAssistantsSection],
+  );
   // The settled view's Projects area: only Projects with settled agents.
   const settledAssistantModels = useMemo(
     () =>
@@ -2797,10 +2805,14 @@ export default function Sidebar() {
   const orderedThreads = useMemo(() => {
     if (isSearchingThreads) return threadSearchResults;
     if (settledViewOpen) {
-      return settledAssistantModels.flatMap((model) => model.sections.settled);
+      return [
+        ...assistantChannels.settled,
+        ...settledAssistantModels.flatMap((model) => model.sections.settled),
+      ];
     }
-    return assistantThreads;
+    return [...assistantChannels.active, ...assistantThreads];
   }, [
+    assistantChannels,
     assistantThreads,
     isSearchingThreads,
     settledAssistantModels,
@@ -2895,11 +2907,13 @@ export default function Sidebar() {
   const settledThreadKeys = useMemo(
     () =>
       new Set(
-        [...settledThreads, ...assistantModels.flatMap((model) => model.sections.settled)].map(
-          (thread) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-        ),
+        [
+          ...settledThreads,
+          ...assistantChannels.settled,
+          ...assistantModels.flatMap((model) => model.sections.settled),
+        ].map((thread) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))),
       ),
-    [assistantModels, settledThreads],
+    [assistantChannels, assistantModels, settledThreads],
   );
   const settledThreadKeysRef = useRef(settledThreadKeys);
   settledThreadKeysRef.current = settledThreadKeys;
@@ -3473,8 +3487,12 @@ export default function Sidebar() {
       const unpinMenuItem = buildBulkUnpinContextMenuItem({
         pinnedCount: pinnedSelectedThreads.length,
       });
-      // Standing agents never settle, so "Settle (k)" leaves them out.
-      const settleableThreads = settleableSelection(selectedThreads, projectByKey);
+      const settleableThreads = settleableSelection(selectedThreads, projectByKey).filter(
+        (thread) =>
+          thread.settledOverride !== "settled" &&
+          serverConfigs.get(thread.environmentId)?.environment.capabilities.threadSettlement ===
+            true,
+      );
       const snoozePresets = resolveSnoozePresets(new Date(), timestampFormat);
       const clicked = await settlePromise(() =>
         api.contextMenu.show(
@@ -3601,16 +3619,13 @@ export default function Sidebar() {
         // Post-settle navigation must skip threads settling in this same
         // batch — they are all leaving the card block together. Rows that
         // are already explicitly settled are skipped: nothing to do on a
-        // valid mixed selection. Pinned rows ARE included: the decider
-        // clears the pin as part of settling, so they park like the rest.
-        // Standing agents are the exception: they never settle.
+        // valid mixed selection. The server preserves standing agents' pins.
         const coSettlingKeys = new Set(
           settleableThreads.map((thread) =>
             scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
           ),
         );
         for (const thread of settleableThreads) {
-          if (thread.settledOverride === "settled") continue;
           attemptSettle(scopeThreadRef(thread.environmentId, thread.id), { coSettlingKeys });
         }
         clearSelection();
@@ -4231,10 +4246,6 @@ export default function Sidebar() {
   const newThreadLabel = sidebarActionTooltip("New Chat", newThreadShortcutLabel);
   // The Assistant and Tasks rows stay pinned above the scrolling list.
   const showPinnedRows = !settledViewOpen && !isSearchingThreads;
-  // The Assistant's pinned channels sit under its row, oldest pin first.
-  const assistantChannels = (assistantPartition.globalAssistant?.agents ?? [])
-    .filter((thread) => thread.pinnedAt != null && thread.archivedAt == null)
-    .toSorted((a, b) => (a.pinnedAt ?? "").localeCompare(b.pinnedAt ?? ""));
   return (
     <>
       <SidebarChromeHeader isElectron={isElectron} />
@@ -4435,15 +4446,14 @@ export default function Sidebar() {
                                 ? "unsettle"
                                 : "settle"
                           }
-                          // Coordinators and standing agents never settle.
                           settlementSupported={
                             !viewOnly &&
                             serverConfigs.get(thread.environmentId)?.environment.capabilities
                               .threadSettlement === true &&
-                            !isAssistantSettlementExempt(
+                            assistantThreadRole(
                               projectByKey.get(`${thread.environmentId}:${thread.projectId}`),
-                              thread,
-                            )
+                              thread.id,
+                            ) !== "coordinator"
                           }
                           snoozeSupported={
                             !viewOnly &&
@@ -4526,14 +4536,14 @@ export default function Sidebar() {
                     if (!settledViewOpen) {
                       // The Assistant and Tasks rows are pinned above. The Assistant's pinned
                       // channels lead the list, followed by Projects.
-                      if (showAssistantsSection && assistantChannels.length > 0) {
+                      if (assistantChannels.active.length > 0) {
                         items.push(
                           <ul
                             key="global-assistant-channels"
                             aria-label="Assistant channels"
                             className="ml-4 flex flex-col gap-px"
                           >
-                            {assistantChannels.map((thread) =>
+                            {assistantChannels.active.map((thread) =>
                               renderThreadRowInner(thread, "pinned"),
                             )}
                           </ul>,
@@ -4659,6 +4669,17 @@ export default function Sidebar() {
                           </div>
                         </li>,
                       );
+                      if (assistantChannels.settled.length > 0) {
+                        items.push(
+                          <SidebarSettledGroupLabel
+                            key="settled-channels"
+                            title="Assistant channels"
+                          />,
+                          ...assistantChannels.settled.map((thread) =>
+                            renderThreadRowInner(thread, "settled"),
+                          ),
+                        );
+                      }
                       if (settledAssistantModels.length > 0) {
                         items.push(
                           <SidebarSettledGroupLabel key="settled-projects" title="Projects" />,
@@ -4701,7 +4722,10 @@ export default function Sidebar() {
               </DndContext>
             </TooltipProvider>
           ) : null}
-          {!isSearchingThreads && settledViewOpen && settledAssistantModels.length === 0 ? (
+          {!isSearchingThreads &&
+          settledViewOpen &&
+          assistantChannels.settled.length === 0 &&
+          settledAssistantModels.length === 0 ? (
             <div className="px-2 py-6 text-center text-xs text-muted-foreground/60">
               No settled threads
             </div>

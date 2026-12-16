@@ -268,6 +268,18 @@ describe("resolveThreadListV2SwipeActions", () => {
     }
   });
 
+  it("wakes a settled standing agent without unpinning it", () => {
+    expect(
+      resolveThreadListV2SwipeActions({
+        variant: "slim",
+        settlementSupported: true,
+        snoozeSupported: false,
+        snoozable: false,
+        standing: true,
+      }),
+    ).toEqual({ primary: "unsettle", secondary: null });
+  });
+
   it("offers wake and no snooze on a snoozed row", () => {
     expect(
       resolveThreadListV2SwipeActions({

@@ -457,6 +457,24 @@ describe("threads toolkit handlers", () => {
     }),
   );
 
+  it.effect("lets the coordinator wake a settled standing manager directly", () =>
+    Effect.gen(function* () {
+      const harness = yield* projectHarness({
+        threads: projectThreads.map((thread) =>
+          thread.id === STANDING
+            ? { ...thread, settledAt: NOW, settledOverride: "settled" as const }
+            : thread,
+        ),
+      });
+      yield* harness.send({ message: "Resume", threadId: STANDING }, COORDINATOR);
+      expect(yield* onlyCommand(harness.commands)).toMatchObject({
+        type: "thread.turn.start",
+        threadId: STANDING,
+        message: { source: { replyTo: COORDINATOR } },
+      });
+    }),
+  );
+
   it.effect("asks for a result only when the sender manages the target", () =>
     Effect.gen(function* () {
       const cases: ReadonlyArray<{

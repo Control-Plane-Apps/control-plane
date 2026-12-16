@@ -160,6 +160,42 @@ describe("remote thread lifecycle commands", () => {
     );
   }
 
+  it.effect("keeps the standing pin during a pending settle and after a busy rejection", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const manager = { ...SNAPSHOT.threads[0]!, pinnedAt: NOW, pinOrderKey: "m" };
+      h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), {
+        ...SNAPSHOT,
+        projects: [
+          {
+            id: manager.projectId,
+            title: "Project",
+            workspaceRoot: "/work/project",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: NOW,
+            updatedAt: NOW,
+            assistant: { coordinatorThreadId: ThreadId.make("coordinator") },
+          },
+        ],
+        threads: [manager],
+      });
+      const result = h.commands.settle.run(h.registry, {
+        environmentId: ENVIRONMENT_ID,
+        input: { threadId: THREAD_ID },
+      });
+      const request = yield* Queue.take(h.requests);
+      expect(h.registry.get(h.visibleAtom)?.threads[0]).toMatchObject({
+        settledOverride: "settled",
+        pinnedAt: NOW,
+        pinOrderKey: "m",
+      });
+      yield* Deferred.fail(request.reply, new Error("Busy"));
+      expect((yield* Effect.promise(() => result))._tag).toBe("Failure");
+      expect(h.registry.get(h.visibleAtom)?.threads[0]).toEqual(manager);
+    }),
+  );
+
   it.effect("keeps the preview after acknowledgement until the matching shell update arrives", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness();

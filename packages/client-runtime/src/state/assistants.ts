@@ -264,7 +264,7 @@ export type AssistantAgentSectionInput = ThreadSnoozeShell &
   };
 
 export interface AssistantAgentSections<T> {
-  /** Pinned agents: reused roles that never settle until unpinned. */
+  /** Pinned agents: reusable roles that are currently awake. */
   readonly standing: readonly T[];
   readonly active: readonly T[];
   /** Soonest wake first. */

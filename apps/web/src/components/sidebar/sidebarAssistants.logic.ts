@@ -1,7 +1,8 @@
 import { visibleAssistantAgentRows } from "@t3tools/client-runtime/state/assistant-lists";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { AssistantAgentSections } from "@t3tools/client-runtime/state/assistants";
 import {
-  isAssistantSettlementExempt,
+  assistantThreadRole,
   type EnvironmentId,
   type ProjectAssistant,
   type ThreadId,
@@ -53,6 +54,17 @@ export function orderAssistantModels<
   return [...arranged, ...orderAssistantsByPreference(rest, legacyOrder)];
 }
 
+/** Assistant channels are pinned agents rendered separately from Project folders. */
+export function assistantChannelRows(agents: readonly EnvironmentThreadShell[]) {
+  const channels = agents
+    .filter((thread) => thread.pinnedAt != null && thread.archivedAt == null)
+    .toSorted((a, b) => (a.pinnedAt ?? "").localeCompare(b.pinnedAt ?? ""));
+  return {
+    active: channels.filter((thread) => thread.settledOverride !== "settled"),
+    settled: channels.filter((thread) => thread.settledOverride === "settled"),
+  };
+}
+
 interface ScopedThreadLike {
   readonly environmentId: EnvironmentId;
   readonly id: ThreadId;
@@ -101,13 +113,12 @@ export function selectableThreadKeys(
     : orderedKeys.filter((key) => !coordinatorKeys.has(key));
 }
 
-/** The part of a selection that "Settle (k)" acts on: never a coordinator or standing agent. */
+/** The part of a selection that "Settle (k)" acts on: all except coordinators. */
 export function settleableSelection<
   T extends {
     readonly environmentId: string;
     readonly projectId: string;
     readonly id: ThreadId;
-    readonly pinnedAt?: string | null | undefined;
   },
 >(
   threads: readonly T[],
@@ -118,9 +129,9 @@ export function settleableSelection<
 ): T[] {
   return threads.filter(
     (thread) =>
-      !isAssistantSettlementExempt(
+      assistantThreadRole(
         projectByKey.get(`${thread.environmentId}:${thread.projectId}`),
-        thread,
-      ),
+        thread.id,
+      ) !== "coordinator",
   );
 }

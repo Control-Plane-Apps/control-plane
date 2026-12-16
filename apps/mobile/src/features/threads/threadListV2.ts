@@ -74,7 +74,7 @@ export function resolveThreadListV2SwipeActions(input: {
   readonly snoozable: boolean;
   /** Row is on the snoozed shelf. */
   readonly snoozed?: boolean;
-  /** A standing agent (pinned in a Project) never settles; a full swipe unpins it. */
+  /** A full swipe unpins an active standing agent. Settled rows wake instead. */
   readonly standing?: boolean;
 }): {
   readonly primary: Exclude<ThreadListV2SwipeAction, "snooze">;
@@ -84,7 +84,7 @@ export function resolveThreadListV2SwipeActions(input: {
     return { primary: "unsnooze", secondary: null };
   }
   const primary =
-    input.standing === true
+    input.standing === true && input.variant === "card"
       ? "unpin"
       : input.settlementSupported
         ? input.variant === "slim"

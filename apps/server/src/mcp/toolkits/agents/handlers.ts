@@ -897,11 +897,6 @@ const make = Effect.gen(function* () {
           };
         }
         const agent = target.thread;
-        if (isStandingAgent(manager.project, agent)) {
-          return yield* new AgentToolFailedError({
-            detail: `'${input.agent}' is a standing agent, and standing agents do not settle.`,
-          });
-        }
         const turns = yield* turnRows
           .listByThreadId({ threadId: agent.id })
           .pipe(Effect.mapError(readFailed));

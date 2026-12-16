@@ -90,12 +90,12 @@ export function buildProjectRowMenu(canSchedule: boolean): MenuAction[] {
 }
 
 /**
- * An active agent card's long-press menu, in A4 order. Standing agents offer
- * Unpin and never Settle; one-off agents offer Pin and Settle. Snooze lists
+ * An active agent card's long-press menu, in A4 order. Snooze lists
  * the preset subactions and appears only while the thread can snooze.
  */
 export function buildAgentRowMenu(input: {
   readonly standing: boolean;
+  readonly settlementSupported: boolean;
   readonly snoozable: boolean;
   readonly snoozeSubactions: readonly MenuAction[];
   readonly canStop: boolean;
@@ -136,7 +136,7 @@ export function buildAgentRowMenu(input: {
           },
         ]
       : []),
-    ...(input.standing ? [] : [{ id: "settle", title: "Settle", image: "checkmark" }]),
+    ...(input.settlementSupported ? [{ id: "settle", title: "Settle", image: "checkmark" }] : []),
     {
       id: "stop-agent",
       title: "Stop agent",

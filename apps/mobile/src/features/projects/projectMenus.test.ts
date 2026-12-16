@@ -22,6 +22,7 @@ const PRESETS: MenuAction[] = [
 function agentMenu(overrides: Partial<Parameters<typeof buildAgentRowMenu>[0]> = {}) {
   return buildAgentRowMenu({
     standing: false,
+    settlementSupported: true,
     snoozable: true,
     snoozeSubactions: PRESETS,
     canStop: true,
@@ -103,18 +104,21 @@ describe("buildAgentRowMenu", () => {
     ]);
   });
 
-  it("offers a standing agent Unpin and never Settle", () => {
+  it("offers pinned agents both Unpin and Settle when supported", () => {
     const menu = agentMenu({ standing: true });
     expect(ids(menu)).toEqual([
       "unpin",
       "snooze",
+      "settle",
       "stop-agent",
       "set-coordinator",
       "rename",
       "archive",
       "delete",
     ]);
-    expect(find(menu, "settle")).toBeUndefined();
+    expect(
+      find(agentMenu({ standing: true, settlementSupported: false }), "settle"),
+    ).toBeUndefined();
   });
 
   it("lists the snooze presets only while the thread can snooze", () => {

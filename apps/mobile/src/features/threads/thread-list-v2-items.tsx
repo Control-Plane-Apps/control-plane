@@ -358,7 +358,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   /** Pinned-block row: offers Unpin. */
   readonly pinned?: boolean;
   /** Standing agent (pinned in a Project): pin glyph beside the title, a full
-      swipe unpins it, and Settle is never offered. Tasks rows stay title-only. */
+      swipe unpins it on an active card. Tasks rows stay title-only. */
   readonly standing?: boolean;
   /** Set on Project agent rows. An active agent card takes the agent menu
       (Stop agent, Set as coordinator, no branch or arrange items) and swipes
@@ -552,9 +552,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     ],
     [snoozePresets],
   );
-  // Pinned cards keep the full lifecycle menu; only the pin item flips to
-  // Unpin. (Settling a pinned thread clears the pin server-side; snoozing
-  // hides the card until wake with the pin intact.)
+  // Pinned cards keep the full lifecycle menu. Only the pin item flips to Unpin.
   const arrangementMenuItems = useMemo<MenuAction[]>(
     () => [
       ...(props.reorderSupported === true
@@ -645,6 +643,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       agentCard
         ? buildAgentRowMenu({
             standing,
+            settlementSupported: props.settlementSupported,
             snoozable,
             snoozeSubactions: snoozePresetActions,
             canStop: agentState.canStop,
@@ -664,6 +663,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       props.canMoveDown,
       props.canMoveUp,
       props.reorderSupported,
+      props.settlementSupported,
       props.titleRegenerationSupported,
       snoozable,
       snoozePresetActions,
@@ -1159,8 +1159,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
                       ? slimMenuActions
                       : swipeActions.secondary === "snooze"
                         ? snoozableCardMenuActions
-                        : cardMenuActions
-                ).filter((action) => !(standing && action.id === "settle")),
+                        : cardMenuActions),
               ]
             }
             onPressAction={handleMenuAction}
