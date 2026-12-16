@@ -2,6 +2,7 @@
 import * as NodePath from "node:path";
 
 import {
+  AGENT_PUSH_MESSAGE_PREFIX,
   DEFAULT_PEER_MESSAGE_LIMITS,
   assistantSlug,
   isStandingAgent,
@@ -14,7 +15,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import type { AgentLineageShape } from "../orchestration/agentLineage.ts";
-import { capUtf8 } from "../orchestration/agentProtocol.ts";
+import { agentSendId, capUtf8 } from "../orchestration/agentProtocol.ts";
 import type { ProjectionSnapshotQueryShape } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import {
   buildGlobalInstructionsBlock,
@@ -284,6 +285,20 @@ export function setAssistantRuntime(threadId: ThreadId, block: AssistantRuntimeB
 
 export function readAssistantRuntime(threadId: ThreadId): AssistantRuntimeBlock | undefined {
   return blocksByThread.get(threadId);
+}
+
+/** The same child can send a completion and a separate FYI in one provider session. */
+export function placedManagerTurnNote(threadId: ThreadId, messageId: string): string {
+  const block = readAssistantRuntime(threadId);
+  if (!block?.agents || !block.roleKey.startsWith("placed-manager:")) return "";
+  const prefix = `cp-remote-send:${threadId}:`;
+  if (messageId.startsWith(`${prefix}result:${encodeURIComponent(AGENT_PUSH_MESSAGE_PREFIX)}`)) {
+    return "This is a child result. Your final reply goes to the home coordinator automatically. Consolidate the evidence and include interim status if other workers are still running. Do not send a duplicate via cp_thread_send or cp_agent_message.";
+  }
+  if (messageId.startsWith(`${prefix}peer:${agentSendId(threadId, "peer:")}`)) {
+    return "This is a peer FYI. No result returns automatically. Use cp_agent_message only if a reply is needed.";
+  }
+  return "";
 }
 
 export function clearAssistantRuntime(threadId: ThreadId): void {
@@ -732,7 +747,7 @@ const placedManagerKey = (projectId: string, pinnedAt: string) =>
 const PLACED_MANAGER_OPEN = '<placed_agent defaults="manager-v1"';
 const PLACED_MANAGER_RULE = [
   MANAGER_WORK_RULE,
-  "Manage only your own one-off workers through the home Project. Reconcile them with cp_agent_list before dispatch and after recovery. Use cp_agent_create for one-off workers only and cp_thread_send by ID for their follow-ups. Never request standing or manager roles. Your final report returns to the home coordinator automatically. Do not send a duplicate. If the home is unavailable, preserve the assignment and report the blocked operation. You have no Status or Assistant authority.",
+  "Manage only your own one-off workers through the home Project. Reconcile them with cp_agent_list before dispatch and after recovery. Use cp_agent_create for one-off workers only and cp_thread_send by ID for their follow-ups. Never request standing or manager roles. For home assignments and child results, consolidate evidence and remaining work in your final reply. It returns to the home coordinator automatically. Do not send a duplicate. For peer messages, follow the return instructions on that turn. If the home is unavailable, preserve the assignment and report the blocked operation. You have no Status or Assistant authority.",
 ].join(" ");
 const PLACED_WORKER_OPEN = '<placed_agent defaults="worker-v2"';
 

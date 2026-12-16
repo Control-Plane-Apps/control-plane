@@ -14,6 +14,17 @@ const descriptor = {
 } as const;
 
 describe("ExecutionEnvironmentDescriptor", () => {
+  it("requires an explicit boolean for linked manager support", () => {
+    expect(decodeDescriptor(descriptor).capabilities.remoteManagerV1).toBeUndefined();
+    for (const remoteManagerV1 of [true, false]) {
+      const decoded = decodeDescriptor({ ...descriptor, capabilities: { remoteManagerV1 } });
+      expect(decoded.capabilities.remoteManagerV1).toBe(remoteManagerV1);
+    }
+    expect(() =>
+      decodeDescriptor({ ...descriptor, capabilities: { remoteManagerV1: "true" } }),
+    ).toThrow();
+  });
+
   it("uses the advertised status action capability and recognizes the original release", () => {
     for (const [serverVersion, expected] of [
       ["0.0.104", false],

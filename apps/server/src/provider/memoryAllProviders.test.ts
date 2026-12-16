@@ -8,12 +8,14 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
+import { agentPeerMessageId, agentPushId } from "../orchestration/agentProtocol.ts";
 import {
   assistantRoleKey,
   clearAssistantRuntime,
   loadAssistantRuntimeBlock,
   loadPlacedAgentContext,
   nativeInstructionHarnesses,
+  placedManagerTurnNote,
   prepareAssistantRuntime,
   readAssistantRuntime,
   REPOSITORY_INSTRUCTIONS_RULE,
@@ -310,6 +312,20 @@ describe("agents placed on another machine", () => {
       yield* prepare(identity);
       const block = readAssistantRuntime(threadId);
       expect(block?.agents).toBe(true);
+      const prefix = `cp-remote-send:${threadId}:`;
+      const result = `${prefix}result:${encodeURIComponent(agentPushId("child", "request"))}`;
+      const fyi = `${prefix}peer:${agentPeerMessageId(threadId, "child", "request")}`;
+      expect(placedManagerTurnNote(threadId, result)).toContain("home coordinator automatically");
+      expect(placedManagerTurnNote(threadId, result)).toContain("Do not send a duplicate");
+      expect(placedManagerTurnNote(threadId, fyi)).toContain("No result returns automatically");
+      for (const id of [
+        `${prefix}peer:request`,
+        `${prefix}result:unrelated`,
+        result.replace(prefix, "cp-remote-send:other:"),
+        "ordinary",
+      ]) {
+        expect(placedManagerTurnNote(threadId, id)).toBe("");
+      }
       const thread = { id: threadId, title: "Renamed", pinnedAt };
       expect(assistantRoleKey({ project: remoteProject, thread })).toBe(block?.roleKey);
       expect(
@@ -324,6 +340,7 @@ describe("agents placed on another machine", () => {
           buildRuntimeInstructions({ harness, threadId, projectForm: "pointer" }),
         ]) {
           expect(text).toContain("Reconcile them with cp_agent_list");
+          expect(text).toContain("For peer messages, follow the return instructions on that turn");
           expect(text).toContain("Delegate all hands-on work to workers");
           expect(text).toContain("Original request ID: initial-request.");
           expect(text).not.toContain("You are a worker.");
@@ -337,6 +354,8 @@ describe("agents placed on another machine", () => {
         { ...identity, creatorThreadId: ThreadId.make("peer") },
       ]) {
         yield* prepare(other);
+        expect(placedManagerTurnNote(threadId, result)).toBe("");
+        expect(placedManagerTurnNote(threadId, fyi)).toBe("");
         expect(readAssistantRuntime(threadId)?.agents).toBe(false);
         expect(startupContext("Codex")).not.toContain("REPORTS-ROLE-MARKER");
       }

@@ -1,6 +1,7 @@
 import { readClaudePlanOwner } from "../claudePlans/owner.ts";
 import {
   EnvironmentId,
+  EnvironmentOrchestrationHttpApi,
   ORCHESTRATION_PROTOCOL_VERSION,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   type ExecutionEnvironmentDescriptor,
@@ -250,6 +251,9 @@ export const make = Effect.gen(function* () {
       projectStatus: true,
       assistantStatusActions: true,
       assistantStatusQuestions: true,
+      ...("remoteManagerCreate" in EnvironmentOrchestrationHttpApi.endpoints
+        ? { remoteManagerV1: true }
+        : {}),
       tasks: true,
       threadTitleRegeneration: true,
       threadPullRequests: true,
