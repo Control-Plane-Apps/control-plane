@@ -70,6 +70,7 @@ const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(S
 interface CommandEnvelope {
   command: OrchestrationCommand;
   additionalAgentResults: readonly MessageId[];
+  canceledPushSequence: number | undefined;
   origin: OrchestrationClientOrigin | undefined;
   result: Deferred.Deferred<{ sequence: number }, OrchestrationDispatchError>;
   startedAtMs: number;
@@ -378,6 +379,33 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   projectId: envelope.command.projectId,
                 });
               }
+              // A forked send can observe Stop just before another turn starts.
+              // Recheck ownership in the transaction that would publish ready.
+              if (
+                envelope.canceledPushSequence !== undefined &&
+                envelope.command.type === "thread.session.set"
+              ) {
+                const { threadId, session } = envelope.command;
+                const owned = yield* sql`
+                  SELECT 1 FROM projection_thread_sessions
+                  WHERE thread_id = ${threadId} AND status = 'starting' AND active_turn_id IS NULL
+                    AND provider_instance_id = ${session.providerInstanceId ?? null}
+                    AND NOT EXISTS (
+                      SELECT 1 FROM orchestration_events
+                      WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
+                        AND sequence > ${envelope.canceledPushSequence}
+                        AND event_type IN ('thread.turn-start-requested', 'thread.session-stop-requested')
+                    )
+                `;
+                if (!owned.length) {
+                  return {
+                    committedEvents: [],
+                    attachmentCleanups: [],
+                    lastSequence: dispatchStartSequence,
+                    nextCommandReadModel: commandReadModel,
+                  } as const;
+                }
+              }
               // Check every affected Project inside the same write transaction as
               // the events. This includes new threads and multi-aggregate commands.
               const projectIds = new Set<string>();
@@ -617,6 +645,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         command,
         origin: options?.origin,
         additionalAgentResults: options?.additionalAgentResults ?? [],
+        canceledPushSequence: options?.canceledPushSequence,
         movePermit: yield* ProjectMovePermitRef,
         result,
         startedAtMs: yield* Clock.currentTimeMillis,

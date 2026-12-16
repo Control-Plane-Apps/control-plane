@@ -2425,8 +2425,43 @@ const make = Effect.gen(function* () {
                     AND event_type = 'thread.turn-interrupt-requested'
                     AND json_extract(payload_json, '$.turnId') IS NULL))
               LIMIT 1`;
-            // Skip success hooks and failure retries. Stop owns the transition.
-            if (canceled.length) return yield* Effect.interrupt;
+            if (canceled.length) {
+              // A ready adapter is projected as starting until adoption. An
+              // unsent result has no provider completion to release that slot.
+              if (isAgentPushMessageId(event.payload.messageId)) {
+                const release = Effect.gen(function* () {
+                  const session = (yield* resolveThreadShell(thread.id))?.session;
+                  if (session?.status !== "starting" || session.activeTurnId !== null) return;
+                  const live = (yield* providerService.listSessions()).find(
+                    (item) => item.threadId === thread.id,
+                  );
+                  if (
+                    live?.status !== "ready" ||
+                    live.activeTurnId != null ||
+                    live.providerInstanceId !== session.providerInstanceId ||
+                    stoppingThreadIds.has(thread.id)
+                  ) {
+                    return;
+                  }
+                  const createdAt = DateTime.formatIso(yield* DateTime.now);
+                  yield* orchestrationEngine.dispatch(
+                    {
+                      type: "thread.session.set",
+                      commandId: yield* serverCommandId("provider-session-set"),
+                      threadId: thread.id,
+                      session: { ...session, status: "ready", updatedAt: createdAt },
+                      createdAt,
+                    },
+                    { canceledPushSequence: event.sequence },
+                  );
+                });
+                yield* release.pipe(
+                  Effect.ignore({ log: true, message: "failed to release canceled result startup" }),
+                );
+              }
+              // Skip success hooks and failure retries. Stop owns the transition.
+              return yield* Effect.interrupt;
+            }
           }
         }
         // Dispatch and provider delivery are asynchronous. Never move an old

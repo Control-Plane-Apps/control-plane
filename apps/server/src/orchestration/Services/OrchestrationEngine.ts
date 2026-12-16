@@ -77,6 +77,8 @@ export interface OrchestrationEngineShape {
       readonly origin?: OrchestrationClientOrigin;
       /** Server-only. Commit these result deliveries in the head command's transaction. */
       readonly additionalAgentResults?: readonly MessageId[];
+      /** Server-only. Release a canceled startup only while it still owns the session. */
+      readonly canceledPushSequence?: number;
     },
   ) => Effect.Effect<{ sequence: number }, OrchestrationDispatchError, never>;
 

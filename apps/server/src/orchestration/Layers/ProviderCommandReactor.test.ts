@@ -211,6 +211,7 @@ describe("ProviderCommandReactor", () => {
     readonly titleRegenerationBeforeStart?: "one" | "two";
     readonly serverActivation?: Effect.Effect<void>;
     readonly beforeReadySessionDispatch?: () => Effect.Effect<void>;
+    readonly afterReadySessionDispatch?: () => Effect.Effect<void>;
     readonly beforeTurnStartDispatch?: () => Effect.Effect<void>;
     readonly afterTurnStartDispatch?: () => Effect.Effect<void>;
     readonly afterStartFailure?: () => Effect.Effect<void>;
@@ -484,6 +485,11 @@ describe("ProviderCommandReactor", () => {
                   : undefined;
             return (before?.() ?? Effect.void).pipe(
               Effect.andThen(engine.dispatch(command, options)),
+              Effect.tap(() =>
+                command.type === "thread.session.set" && command.session.status === "ready"
+                  ? (input?.afterReadySessionDispatch?.() ?? Effect.void)
+                  : Effect.void,
+              ),
               Effect.tap(() =>
                 command.type === "thread.activity.append" &&
                 command.activity.kind === "provider.turn.start.failed"
@@ -1759,14 +1765,19 @@ describe("ProviderCommandReactor", () => {
       }),
   );
 
-  effectIt.effect.each(["untargeted", "older turn"] as const)(
+  effectIt.effect.each(["untargeted", "older turn", "newer adoption"] as const)(
     "handles an interrupt during an ordinary result batch spawn (%s)",
     (target) =>
       Effect.gen(function* () {
         const spawning = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
+        const released = yield* Deferred.make<void>();
+        const sent = yield* Deferred.make<void>();
+        let beforeRelease: Effect.Effect<void> = Effect.void;
         const harness = yield* Effect.promise(() =>
           createHarness({
+            beforeReadySessionDispatch: () => beforeRelease,
+            afterReadySessionDispatch: () => Deferred.succeed(released, undefined).pipe(Effect.asVoid),
             startSessionEffect: (session) =>
               Deferred.succeed(spawning, undefined).pipe(
                 Effect.andThen(Deferred.await(release)),
@@ -1775,6 +1786,11 @@ describe("ProviderCommandReactor", () => {
           }),
         );
         const threadId = ThreadId.make("thread-1");
+        harness.sendTurn.mockImplementation(() =>
+          Effect.succeed({ threadId, turnId: asTurnId("turn-1") }).pipe(
+            Effect.tap(() => Deferred.succeed(sent, undefined)),
+          ),
+        );
         const worker = ThreadId.make("worker");
         const createdAt = "2026-01-01T00:00:00.000Z";
         const append = (id: string) => {
@@ -1815,7 +1831,30 @@ describe("ProviderCommandReactor", () => {
           ...(target === "older turn" ? { turnId: asTurnId("old") } : {}),
           createdAt,
         });
+        const newer = asTurnId("newer");
+        if (target === "newer adoption") {
+          // Adopt a different turn between the adapter check and the ready write.
+          beforeRelease = harness.engine
+            .dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("adopt-newer"),
+              threadId,
+              session: {
+                threadId,
+                status: "running",
+                providerName: "codex",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                runtimeMode: "approval-required",
+                activeTurnId: newer,
+                lastError: null,
+                updatedAt: createdAt,
+              },
+              createdAt,
+            })
+            .pipe(Effect.orDie, Effect.asVoid);
+        }
         yield* Deferred.succeed(release, undefined);
+        yield* Deferred.await(target === "older turn" ? sent : released);
         yield* Effect.promise(harness.drain);
         const pending = yield* Effect.promise(harness.readPendingTurnStarts);
         if (target === "older turn") {
@@ -1860,8 +1899,19 @@ describe("ProviderCommandReactor", () => {
         }
         expect(pending).toEqual([]);
         expect(harness.sendTurn).not.toHaveBeenCalled();
+        const current = yield* harness.snapshotQuery
+          .getThreadShellById(threadId)
+          .pipe(Effect.map(Option.getOrThrow));
+        if (target === "newer adoption") {
+          expect(current.session?.status).toBe("running");
+          expect(current.session?.activeTurnId).toBe(newer);
+          return;
+        }
+        expect(current.session?.status).toBe("ready");
         yield* append("independent");
         yield* Effect.promise(deliver);
+        expect(yield* Effect.promise(harness.readPendingTurnStarts)).toEqual([{ threadId }]);
+        yield* Deferred.await(sent);
         yield* Effect.promise(harness.drain);
         expect(harness.sendTurn).toHaveBeenCalledTimes(1);
         expect(harness.sendTurn).toHaveBeenCalledWith(
