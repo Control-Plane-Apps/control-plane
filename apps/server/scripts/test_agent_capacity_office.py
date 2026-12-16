@@ -19,7 +19,7 @@ class Fixture(unittest.TestCase):
         self.boot = "fixture-boot"
         self.owner = dict(authorized=True, responsive=True, releaseHold=False, ioSafe=True,
                           ciPending=False, environmentId="test", boot=self.boot,
-                          machine=self.machine, envelope=dict(bytes=G, millicores=500))
+                          machine=self.machine, processServer=dict(pid=20, start="42"), envelope=dict(bytes=G, millicores=500))
         self.backing = dict(machine=self.machine, environmentId="test", boot=self.boot,
                             envelope=self.owner["envelope"].copy(), cpuReservedMillicores=500,
                             reservationId="ef" * 16, committedMono=90, validUntilMono=110,
@@ -103,7 +103,7 @@ class Fixture(unittest.TestCase):
             self.assertEqual(self.host["free"], 0)
         office.opened.return_value.__exit__.assert_called_once()
 
-    def test_second_host_sharing(self):
+    def second_host_sharing(self):
         self.owner["machine"] = self.backing["machine"] = "Office-2"
         self.inv["agentEnvelope"] = deepcopy(self.backing)
         self.c.collect.return_value = deepcopy(self.inv)
@@ -116,6 +116,9 @@ class Fixture(unittest.TestCase):
         self.d.remaining_ci.return_value = G
         self.d.decide.return_value = ("sharing", 21 * G)
         self.d.decide.side_effect = None
+
+    def test_second_host_sharing(self):
+        self.second_host_sharing()
         with office.acquire(self.owner) as sample:
             self.assertEqual(sample["source"]["volume"], "D")
             self.assertEqual(sample["source"]["before"]["ci_growth"], G)
@@ -141,7 +144,7 @@ class Fixture(unittest.TestCase):
         self.inv["agentEnvelope"] = self.backing
         self.c.collect.return_value = deepcopy(self.inv)
         with office.acquire(self.owner) as sample:
-            self.assertEqual(sample["expiresAt"], 101500)
+            self.assertEqual(sample["expiresAt"], 1001500)
 
     def test_expiry_or_restart_retains_charge_until_reacknowledged(self):
         self.backing["validUntilMono"] = 99

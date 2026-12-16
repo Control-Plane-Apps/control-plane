@@ -56,6 +56,10 @@ const decode = Schema.decodeUnknownSync(
         monotonic: Schema.Number,
         ancestorHeadroom: Schema.Array(n),
         idleMillicores: n,
+        // The Office owner hook includes this server's reserved growth in
+        // service.growth. Peers see the full charge. Only this server can
+        // consume the matched portion of that reservation.
+        backedServiceBytes: Schema.optionalKey(n),
         inventory: Schema.Struct({
           boot: id,
           ts: Schema.Number,
@@ -261,7 +265,12 @@ export function buildCapacity(target: Destination, raw: unknown, now: number) {
       remainingCI(r) === r.ci_growth && hard <= cap,
       "inconsistent CI reserve or service limit",
     );
-    const protectedGrowth = r.protected + r.swap_charge;
+    const backed = source.backedServiceBytes ?? 0;
+    requireSafe(
+      backed <= r.protected && backed <= input.envelope.bytes,
+      "service backing exceeds the observed commitment",
+    );
+    const protectedGrowth = r.protected - backed + r.swap_charge;
     bytes =
       Math.min(cap - r.dev, high - r.used, hard - r.used - 2 * G, ...source.ancestorHeadroom) -
       protectedGrowth;
@@ -339,5 +348,13 @@ if (import.meta.main) {
   const [stateDir, machine, environmentId, boot] = process.argv.slice(2);
   if (!stateDir) throw new Error("capacity state directory required");
   const target = Schema.decodeUnknownSync(destination)({ machine, environmentId, boot });
-  publishCapacity(stateDir, target, () => JSON.parse(NodeFS.readFileSync(0, "utf8")), Date.now);
+  const collect = () => JSON.parse(NodeFS.readFileSync(0, "utf8"));
+  if (stateDir === "--evaluate") {
+    // The controller owner still holds its reservation lock. Only the owner
+    // may publish, after its final identity, authority and freshness checks.
+    const decision = buildCapacity(target, collect(), Date.now());
+    process.stdout.write(JSON.stringify(decision));
+  } else {
+    publishCapacity(stateDir, target, collect, Date.now);
+  }
 }

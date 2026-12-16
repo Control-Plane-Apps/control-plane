@@ -172,15 +172,38 @@ millicores after host protections, resident use, external commitments and applic
 only outstanding increments. Neither machine preferences nor the legacy Project running limit
 provide a forecast. The readiness response contains only the offer or a reason.
 
-**Owner publication.** From `apps/server`, the local owner can run
-`node scripts/publish-agent-capacity.ts STATE_DIR MACHINE ENVIRONMENT_ID BOOT_ID` with one
-JSON snapshot on standard input. Pin the destination arguments independently of the snapshot.
-The script is an offline adapter. No server endpoint accepts these inputs. The owner must hold
-the host admission lock through collection and replacement, secure the state directory and
-back the envelope against other schedulers until expiry. Retain backing for accepted claims
-through release, including across restarts. Renew before expiry. On a collection failure,
-supply empty input to invalidate the previous decision. On writer or disk failure the last
-file may remain readable until its deadline, at most six seconds from collection.
+**Manager estimates.** A manager can include `estimate` on `cp_agent_create`. Supply a
+workload name and positive integral `bytes` and `millicores` for the additional peak of the
+entire job, including nested workers. The destination takes the larger value in each
+dimension from the manager and the measured Project profile. Neither an estimate nor
+a successful readiness check grants permission. Use the same estimate on retries.
+The estimate travels with the local creation event or linked record. A peer that cannot
+echo it or lacks the estimated-start route cannot run that request.
+
+**Owner publication.** The owner loop is `apps/server/scripts/agent_capacity_owner.py`.
+Pin `--machine`, `--environment-id`, `--boot` and `--owner` independently of the inputs.
+Use absolute paths for `--directory`, `--config` and `--node` (Node 24). The loop holds a
+single-writer lock and runs the local TypeScript evaluator inside the host admission lock.
+It rereads authority before replacing the decision. Failures publish an unsafe decision.
+If the writer or disk fails, the last decision expires within six seconds of sampling.
+Use `--once` for one renewal. No server endpoint accepts these inputs. The raw JSON CLI
+in `publish-agent-capacity.ts` is for offline fixtures and separately trusted collectors.
+
+The owner must supply a fresh, atomic, private configuration for each renewal. It includes
+`machine`, `environmentId`, `boot`, epoch millisecond `sampledAt` and `expiresAt`
+(no more than six seconds apart), a null host `hold`, and `projects` entries with
+`projectId`, matching `owner`, `available: true` and `hold: null`. Any Project hold wins.
+Include explicit `authorized`, `responsive`, `ioSafe`, `ciPending` and `releaseHold`
+decisions, `diskBytes`, and `envelope` and `pending` in bytes and millicores. The envelope
+is a current host commitment to the server shared by all Projects. Never use a static
+Project share. The separate registry inputs are `processServer` (pid and decimal start),
+`processRoots` (dedicated provider identities plus projectId, threadId and requestId)
+and `processHistory` (absolute path and sha256 per approved representative process window).
+The registry must follow provider start and exit, including a verified empty list at idle.
+The collector walks descendants twice. It uses RSS for peak demand only. It gives no
+resident credit without private charge evidence, and the loop gives no CPU credit for
+a later, independent sample. The engine still applies same-sample credits from trusted
+collectors that prove those measurements.
 
 - On WSL, read the 121C report twice around the live writer identity, kernel limits,
   commitments inventory, monotonic clock, actual ancestor room and idle CPU sample.
@@ -204,6 +227,23 @@ file may remain readable until its deadline, at most six seconds from collection
 - The controller reports alone lack these demand profiles, process mappings and an
   exclusive agent budget. The fixtures in `scripts/agent-capacity.fixtures.ts` illustrate
   the required owner inputs. They cannot authorize a live launch.
+
+**Activation dependencies.** No helper is installed or changed by the application.
+On Mac, run as the server account on its workload volume with the actual state directory.
+The adapter holds the helper peak through expiry. Its keeper checks the same SQLite
+ledger under a writer barrier and retains backing while claims exist or drain cannot be
+verified. Changing a peak can require the prior reservation to drain. On Office, install
+only reviewed root-owned dependencies in a trusted path. Use a private root-owned
+publication directory with traverse access for the dedicated cpagent group and expose
+its decision at the server path through a service-managed link. Never run the owner
+in the service user's writable state directory. The owner reads the matching 121C
+helper, active writer, boot, service identity, cgroups and commitments under admit.lock.
+Stock 121C has no durable CPU allocation interface. Until the controller and all peer
+schedulers apply the service and CPU hooks described in `agent_capacity_office.py`
+and the owner provides a matching renewable receipt and fresh inventory, publication
+remains closed. An expired receipt stops new admissions but keeps its charge until
+explicit drain. No host should enable routing without an authoritative policy feed,
+measured history, process registry, and independently verified backing and recovery.
 
 **Admission and recovery.** A readiness offer is advisory. A linked first turn uses the
 authenticated agent-start endpoint so older servers cannot silently skip admission. Inside

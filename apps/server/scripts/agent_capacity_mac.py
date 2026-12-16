@@ -97,6 +97,14 @@ def _peaks(root, own):
 # Inherit only this lock, never the admission guard or the publisher's pipes.
 _KEEP = """
 import os, sys, time
+if len(sys.argv) > 3:
+    import sqlite3, fcntl
+    from pathlib import Path
+    path = Path(sys.argv[3])
+    expected = tuple(map(int, sys.argv[4:]))
+    # Keep election locks separate from flock on Darwin.
+    token = path.parent / (".agent-keeper-" + str(os.fstat(int(sys.argv[1])).st_ino))
+    lock = os.open(token, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
 os.fstat(int(sys.argv[1]))
 deadline = int(sys.argv[2])
 print('ready', flush=True)
@@ -108,9 +116,45 @@ while True:
 """
 
 
-def _keep(fd, deadline):
+# After expiry elect one keeper per peak to wait for outstanding claims.
+# BEGIN IMMEDIATE is a barrier with the engine's admission transaction.
+# Do not guess that an unreadable or replaced ledger means an idle host.
+_KEEP += """
+if len(sys.argv) > 3:
+    import fcntl, sqlite3
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+    while True:
+        try:
+            meta = path.lstat()
+            if (meta.st_dev, meta.st_ino) == expected:
+                db = sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=1)
+                try:
+                    db.execute('BEGIN IMMEDIATE')
+                    if db.execute('SELECT 1 FROM agent_admission LIMIT 1').fetchone() is None:
+                        # A successor must see the lock available before
+                        # another admission can commit.
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                        break
+                finally:
+                    db.close()
+        except (OSError, sqlite3.Error):
+            pass
+        time.sleep(0.5)
+"""
+
+
+def _keep(fd, deadline, ledger):
+    args = []
+    if ledger is not None:
+        meta = ledger.lstat()
+        _require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.geteuid(),
+                 "untrusted admission ledger")
+        args = [str(ledger), str(meta.st_dev), str(meta.st_ino)]
     child = subprocess.Popen(
-        [sys.executable, "-I", "-S", "-c", _KEEP, str(fd), str(deadline)],
+        [sys.executable, "-I", "-S", "-c", _KEEP, str(fd), str(deadline), *args],
         pass_fds=(fd,), start_new_session=True, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
@@ -128,7 +172,7 @@ def _swapouts(cmd):
 
 
 @contextmanager
-def acquire(config):
+def acquire(config, *, ledger=None):
     """Yield the publisher input subset while holding the shared admission guard."""
     _require(all(config.get(k) is v for k, v in _POLICY.items()),
              "missing or unsafe Mac authority")
@@ -180,7 +224,7 @@ def acquire(config):
             else:
                 backing.write(row)
                 backing.flush()
-            _keep(backing.fileno(), expires)
+            _keep(backing.fileno(), expires, ledger)
             _check_holds(_ROOT)
             _require(sampled <= _now() < expires, "expired Mac sample")
             yield dict(**identity, **_POLICY, sampledAt=sampled, expiresAt=expires,

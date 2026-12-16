@@ -307,6 +307,9 @@ def collect(config, d, c, key, volume):
     backing = receipt(machine)
     require(all(backing[k] == config[k] for k in ("environmentId", "boot", "envelope")),
             "destination or reservation mismatch")
+    pid, start = backing["server"]
+    require(config["processServer"] == {"pid": pid, "start": str(start)},
+            "wrong process registry")
     first = evidence(d, key)
     report, host, inventory, limits = first
     require(uint(host["disk"]) >= 10 * G + uint(config.get("diskBytes", 0))
