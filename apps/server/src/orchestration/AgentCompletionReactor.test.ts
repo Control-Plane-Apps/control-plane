@@ -72,7 +72,7 @@ import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
 
 // A fresh in-memory database per test.
-const EngineLayer = OrchestrationEngineLive.pipe(
+const BaseEngineLayer = OrchestrationEngineLive.pipe(
   Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
   Layer.provide(ThreadBackgroundLiveness.layer),
   Layer.provide(ThreadPlanProgress.layer),
@@ -85,6 +85,18 @@ const EngineLayer = OrchestrationEngineLive.pipe(
     ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-completion-reactor-" }),
   ),
   Layer.provideMerge(NodeServices.layer),
+);
+
+// The real engine requires admission even for a synthetic managed first turn.
+// Capacity recovery tests below supply their own changing controller instead.
+const EngineLayer = BaseEngineLayer.pipe(
+  Layer.provideMerge(
+    Layer.mock(AgentAdmission)({
+      refill: { notify: Effect.void, retry: (attempt) => attempt },
+      reserve: () => Effect.succeed(() => Effect.succeed(null)),
+      reconcile: () => Effect.succeed(false),
+    }),
+  ),
 );
 
 const NOW = "2026-09-28T12:00:00.000Z";
@@ -563,7 +575,7 @@ describe("AgentCompletionReactor", () => {
         yield* f.withReactor((drain) => drain);
         assert.strictEqual(yield* phases.reason(stopped), "Stopped after approval");
         assert.strictEqual(yield* f.turnStartsOf(stopped), 0);
-      }).pipe(Effect.provide(EngineLayer.pipe(Layer.provideMerge(admission))));
+      }).pipe(Effect.provide(BaseEngineLayer.pipe(Layer.provideMerge(admission))));
     },
   );
 
