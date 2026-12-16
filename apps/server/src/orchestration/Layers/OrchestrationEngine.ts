@@ -52,8 +52,8 @@ import {
   type OrchestrationDispatchError,
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
-import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX, AGENT_DELIVERY_START_PREFIX } from "../agentProtocol.ts";
+import { makeStatusOwnership } from "../statusOwnership.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
@@ -138,7 +138,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const eventStore = yield* OrchestrationEventStore;
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
   const projectionPipeline = yield* OrchestrationProjectionPipeline;
-  const statusPlacements = yield* makeStatusPlacements;
+  const statusPlacements = yield* makeStatusOwnership;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const threadBackgroundLiveness = yield* ThreadBackgroundLivenessService;
   const crypto = yield* Crypto.Crypto;
@@ -331,16 +331,24 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           envelope.command.type === "thread.user-input.dismiss"
             ? yield* projectionSnapshotQuery.getUserInputActivity(envelope.command)
             : Option.none();
+        const statusCommand =
+          envelope.command.type === "project.status.set" ? envelope.command : null;
         const eventBase = yield* decideOrchestrationCommand({
           command: envelope.command,
           readModel: commandReadModel,
-          ...(envelope.command.type === "project.status.set" &&
-          envelope.command.change.kind === "upsert" &&
-          envelope.command.change.agents?.some(
-            (id) => !commandReadModel.threads.some((thread) => thread.id === id),
-          )
+          ...(statusCommand?.change.kind === "upsert" && statusCommand.change.agents?.length
             ? {
-                placements: yield* statusPlacements.pipe(
+                placements: yield* statusPlacements(
+                  [
+                    {
+                      projectId: statusCommand.projectId,
+                      assistant: commandReadModel.projects.find(
+                        (project) => project.id === statusCommand.projectId,
+                      )?.assistant,
+                    },
+                  ],
+                  statusCommand.change.agents,
+                ).pipe(
                   Effect.mapError(
                     (cause) =>
                       new OrchestrationCommandInvariantError({

@@ -1,4 +1,5 @@
 import { AGENT_FIRST_MESSAGE_PREFIX } from "../orchestration/agentProtocol.ts";
+import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import { CLAUDE_PLAN_PEER_PATH, type ClaudePlanAssignment } from "../claudePlans/peer.ts";
 /**
  * The home server's HTTP client for a linked machine. It uses only the
@@ -19,6 +20,9 @@ import {
   EnvironmentHttpApi,
   ProjectId,
   ThreadId,
+  WS_METHODS,
+  WsRpcGroup,
+  type HostResourcesSnapshot,
   isGuardedHandoffCommand,
   type ClientOrchestrationCommand,
   type ExecutionEnvironmentDescriptor,
@@ -26,6 +30,10 @@ import {
   type OrchestrationThreadDetailSnapshot,
 } from "@t3tools/contracts";
 import { isLocalLoopbackHost, isPrivateNetworkHost } from "@t3tools/shared/hostClassification";
+import * as Clock from "effect/Clock";
+import * as Layer from "effect/Layer";
+import { RpcClient, RpcSerialization } from "effect/unstable/rpc";
+import * as Socket from "effect/unstable/socket/Socket";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -315,6 +323,43 @@ export const fetchPeerReadiness = (
       return result;
     }),
   );
+
+export function freshPeerResources(sample: HostResourcesSnapshot, now: number) {
+  const age = now - sample.sampledAt;
+  if (age < 0 || age > 60_000 || sample.availableMemoryBytes > sample.totalMemoryBytes) {
+    return undefined;
+  }
+  return {
+    availableBytes: sample.availableMemoryBytes,
+    resourcesSampledAt: sample.sampledAt,
+    ...(sample.cpuCount > 0 ? { cpuCount: sample.cpuCount } : {}),
+  };
+}
+
+/** Keep the ticket exchange and scoped socket inside one optional check budget. */
+export const fetchPeerHostResources = (baseUrl: string, token: string) =>
+  call(
+    Effect.gen(function* () {
+      const client = yield* makeClient(baseUrl);
+      const { ticket } = yield* client.auth.webSocketTicket({ headers: bearer(token) });
+      const url = new URL("/ws", baseUrl);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      url.searchParams.set("wsTicket", ticket);
+      const protocol = RpcClient.layerProtocolSocket().pipe(
+        Layer.provide(
+          Socket.layerWebSocket(url.href).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor)),
+        ),
+        Layer.provide(RpcSerialization.layerJson),
+      );
+      const sample = yield* RpcClient.make(WsRpcGroup).pipe(
+        Effect.flatMap((rpc) => rpc[WS_METHODS.serverGetHostResources]({})),
+        Effect.provide(protocol),
+        Effect.scoped,
+      );
+      return freshPeerResources(sample, yield* Clock.currentTimeMillis);
+    }),
+    Duration.seconds(1),
+  ).pipe(Effect.catch(() => Effect.succeed(undefined)));
 
 export const fetchPeerShell = (
   baseUrl: string,

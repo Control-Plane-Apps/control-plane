@@ -1,8 +1,5 @@
-import {
-  makeStatusPlacements,
-  projectRemoteAgent,
-  withStatusPlacements,
-} from "../../agentMachines/statusPlacements.ts";
+import { makeStatusOwnership, type StatusRecord } from "../statusOwnership.ts";
+import { projectRemoteAgent, withStatusPlacements } from "../../agentMachines/statusPlacements.ts";
 import {
   AgentSessionImportSource,
   ApprovalRequestId,
@@ -22,7 +19,6 @@ import {
   OrchestrationThreadDetailSnapshot,
   OrchestrationThreadDetailPage,
   ProjectAssistant,
-  type RemoteAgentRecord,
   ProjectScript,
   ProjectIconOverride,
   TurnId,
@@ -423,8 +419,12 @@ function mapSessionRow(
 function mapProjectShellRow(
   row: Schema.Schema.Type<typeof ProjectionProjectDbRowSchema>,
   repositoryIdentity: OrchestrationProject["repositoryIdentity"],
-  placements: ReadonlyMap<string, readonly RemoteAgentRecord[]>,
+  placements: ReadonlyMap<string, readonly StatusRecord[]>,
 ): OrchestrationProjectShell {
+  const statusAgents = placements
+    .get(row.projectId)
+    ?.filter((record) => record.statusOwnerId)
+    .map(projectRemoteAgent);
   const remoteAgents = row.assistant
     ? placements.get(row.projectId)?.map(projectRemoteAgent)
     : undefined;
@@ -450,7 +450,7 @@ function mapProjectShellRow(
             ...(row.assistant.statuses
               ? {
                   statuses: row.assistant.statuses.map((status) =>
-                    withStatusPlacements(status, remoteAgents ?? []),
+                    withStatusPlacements(status, statusAgents ?? []),
                   ),
                 }
               : {}),
@@ -543,16 +543,16 @@ function toPersistenceSqlOrDecodeError(sqlOperation: string, decodeOperation: st
 }
 
 const makeProjectionSnapshotQuery = Effect.gen(function* () {
-  const placements = yield* makeStatusPlacements;
+  const placements = yield* makeStatusOwnership;
   const placementsFor = (
     rows: readonly Schema.Schema.Type<typeof ProjectionProjectDbRowSchema>[],
   ) =>
     rows.some((row) => row.assistant)
-      ? placements.pipe(
+      ? placements(rows).pipe(
           Effect.map((records) => Map.groupBy(records, (record) => record.homeProjectId)),
-          Effect.orElseSucceed(() => new Map<string, RemoteAgentRecord[]>()),
+          Effect.orElseSucceed(() => new Map<string, StatusRecord[]>()),
         )
-      : Effect.succeed(new Map<string, RemoteAgentRecord[]>());
+      : Effect.succeed(new Map<string, StatusRecord[]>());
   const threadBackgroundLiveness = yield* ThreadBackgroundLivenessService;
   const threadPlanProgress = yield* ThreadPlanProgressService;
   const sql = yield* SqlClient.SqlClient;

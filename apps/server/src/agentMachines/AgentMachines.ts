@@ -55,6 +55,7 @@ import {
   exchangePairingCredential,
   fetchPeerDescriptor,
   fetchPeerShell,
+  fetchPeerHostResources,
   fetchPeerReadiness,
   fetchHandoffWorkspace,
   fetchHandoffThread,
@@ -78,6 +79,7 @@ import {
   tokenLifetimeMs,
 } from "./linkToken.ts";
 import { normalizeMachineLabel, type PlacementCandidate } from "./placement.ts";
+import { buildNativeActivity } from "./nativeActivity.ts";
 import { matchPeerProject, type ProjectMatch } from "./projectMatch.ts";
 import { inspectAdmission, type Offer } from "./admission.ts";
 import { isThreadBusy } from "./remoteAgentState.ts";
@@ -285,6 +287,8 @@ const make = Effect.gen(function* () {
 
   const health = new Map<string, Health>();
   const lastSeen = new Map<string, number>();
+  // Other peer calls and token renewals update lastSeen without observing inventory.
+  const lastReports = new Map<string, string>();
   const shells = new Map<string, { snapshot: OrchestrationShellSnapshot; atMs: number }>();
   const identities = new Map<
     string,
@@ -586,7 +590,18 @@ const make = Effect.gen(function* () {
       // A check always probes, so a machine that came back shows as connected.
       health.delete(machineId);
       shells.delete(machineId);
-      const outcome = yield* Effect.result(shell(machineId));
+      const outcome = yield* Effect.result(
+        withPeer(machineId, ({ baseUrl, token }) =>
+          Effect.gen(function* () {
+            const snapshot = yield* fetchPeerShell(baseUrl, token);
+            // updatedAt is the last mutation. A quiet Project can still have a live turn.
+            const atMs = yield* nowMs;
+            const activity = buildNativeActivity(homeProjects, snapshot);
+            const resources = activity ? yield* fetchPeerHostResources(baseUrl, token) : undefined;
+            return { snapshot, atMs, activity, resources };
+          }),
+        ),
+      );
       const stored = yield* readToken(machineId).pipe(
         Effect.catch(() => Effect.succeed(Option.none())),
       );
@@ -614,8 +629,10 @@ const make = Effect.gen(function* () {
       };
       if (outcome._tag === "Failure") {
         const known = health.get(machineId);
+        const lastReportedAt = lastReports.get(machineId);
         return {
           id: machineId,
+          ...(lastReportedAt === undefined ? {} : { lastReportedAt }),
           status: known?.status ?? "offline",
           detail: outcome.failure.detail,
           ...token,
@@ -623,12 +640,18 @@ const make = Effect.gen(function* () {
           projectCount: homeProjects.length,
         } satisfies AgentMachineStatus;
       }
+      const { snapshot, atMs, activity, resources } = outcome.success;
+      shells.set(machineId, { snapshot, atMs });
+      const reportedAt = DateTime.formatIso(DateTime.makeUnsafe(atMs));
+      lastReports.set(machineId, reportedAt);
       const matched = homeProjects.filter(
-        (project) => matchPeerProject(project, outcome.success.projects).kind === "matched",
+        (project) => matchPeerProject(project, snapshot.projects).kind === "matched",
       ).length;
       return {
         id: machineId,
         status: "connected",
+        lastReportedAt: reportedAt,
+        ...(activity ? { activity: { ...activity, reportedAt, ...resources } } : {}),
         ...token,
         matchedProjectCount: matched,
         projectCount: homeProjects.length,
@@ -641,7 +664,10 @@ const make = Effect.gen(function* () {
       .getShellSnapshot()
       .pipe(Effect.mapError(() => new AgentMachinesError({ detail: "Could not read Projects." })));
     const homeProjects = local.projects.filter(
-      (project) => project.assistant?.archivedAt == null && project.assistant != null,
+      (project) =>
+        project.assistant != null &&
+        project.assistant.archivedAt == null &&
+        project.assistant.retiredAt == null,
     );
     return yield* Effect.forEach(
       Object.keys(settings.machines),
@@ -709,6 +735,7 @@ const make = Effect.gen(function* () {
           Effect.tapError(() => secrets.remove(secretName).pipe(Effect.ignore)),
           Effect.mapError(() => fail("Could not save the machine.")),
         );
+      lastReports.delete(descriptor.environmentId);
       health.delete(descriptor.environmentId);
       shells.delete(descriptor.environmentId);
       identities.delete(descriptor.environmentId);
@@ -751,6 +778,7 @@ const make = Effect.gen(function* () {
             .update(agent.threadId, (current) => ({ ...current, state: "lost", endedAt: at }))
             .pipe(Effect.ignore);
         }
+        lastReports.delete(id);
         health.delete(id);
         shells.delete(id);
         identities.delete(id);

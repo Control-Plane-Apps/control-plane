@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { IsoDateTime, NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 const positiveDemand = Schema.Int.check(Schema.isGreaterThan(0));
 export const AgentWorkloadEstimate = Schema.Struct({
@@ -230,7 +230,46 @@ export type AgentMachinePairingInput = typeof AgentMachinePairingInput.Type;
 export const AgentMachinePairingResult = Schema.Struct({ pairingUrl: Schema.String });
 export type AgentMachinePairingResult = typeof AgentMachinePairingResult.Type;
 
+const JobText = TrimmedNonEmptyString.check(Schema.isMaxLength(512));
+
+export const AgentMachineActivity = Schema.Struct({
+  reportedAt: IsoDateTime.check(
+    Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/),
+    Schema.makeFilter((value) => Number.isFinite(Date.parse(value))),
+  ),
+  agents: Schema.Array(
+    Schema.Struct({
+      projectId: Schema.String,
+      projectName: Schema.String,
+      peerProjectId: Schema.optionalKey(Schema.String),
+      threadId: Schema.String,
+      title: Schema.String,
+      role: Schema.Literals(["manager", "worker"]),
+    }),
+  ),
+  /** Omitted when the host cannot report supervised jobs. */
+  jobs: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        id: JobText,
+        ownerThreadId: JobText,
+        projectId: JobText,
+        peerProjectId: Schema.optionalKey(JobText),
+        title: JobText,
+      }),
+    ),
+  ),
+  availableBytes: Schema.optionalKey(NonNegativeInt),
+  reservedBytes: Schema.optionalKey(NonNegativeInt),
+  cpuCount: Schema.optionalKey(PositiveInt),
+  resourcesSampledAt: Schema.optionalKey(NonNegativeInt),
+  reason: Schema.optionalKey(Schema.String),
+});
+export type AgentMachineActivity = typeof AgentMachineActivity.Type;
+
 export const AgentMachineStatus = Schema.Struct({
+  activity: Schema.optionalKey(AgentMachineActivity),
+  lastReportedAt: Schema.optionalKey(IsoDateTime),
   id: AgentMachineId,
   status: AgentMachineStatusKind,
   detail: Schema.optionalKey(Schema.String),

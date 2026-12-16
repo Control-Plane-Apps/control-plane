@@ -26,6 +26,7 @@ import {
   type OrchestrationThread,
   type OrchestrationMessageSource,
   type ProjectAssistant,
+  type RemoteAgentRecord,
   type ProjectStatus,
   type ProjectStatusDecision,
   isAutoAcceptArmed,
@@ -176,7 +177,8 @@ function nextStatusVersion(prior: string | undefined, now: string): string {
 export type StatusPlacement = {
   readonly threadId: string;
   readonly homeProjectId: string;
-  readonly creatorThreadId: string;
+  readonly statusOwnerId: string | null;
+  readonly state: RemoteAgentRecord["state"];
 };
 export function applyStatusUpsert(input: {
   readonly readModel: OrchestrationReadModel;
@@ -233,9 +235,14 @@ export function applyStatusUpsert(input: {
               (record) =>
                 record.threadId === threadId &&
                 record.homeProjectId === input.projectId &&
-                record.creatorThreadId === project?.assistant?.coordinatorThreadId,
+                // Lost placements remain on historical rows after unlink.
+                record.state !== "lost" &&
+                record.statusOwnerId != null &&
+                record.statusOwnerId === project?.assistant?.coordinatorThreadId,
             )
-          : thread.projectId !== input.projectId || thread.deletedAt !== null
+          : thread.projectId !== input.projectId ||
+            thread.deletedAt !== null ||
+            input.placements?.some((record) => record.threadId === threadId)
       ) {
         return `'${threadId}' is not a thread in this Project.`;
       }

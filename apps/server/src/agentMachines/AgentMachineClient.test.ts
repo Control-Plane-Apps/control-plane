@@ -29,6 +29,8 @@ import {
   exchangePairingCredential,
   fetchPeerDescriptor,
   fetchPeerReadiness,
+  fetchPeerHostResources,
+  freshPeerResources,
   fetchPeerShell,
   fetchPeerThread,
   isPeerCommand,
@@ -414,6 +416,43 @@ const emptyShell = {
   threads: [],
   updatedAt: "2026-09-29T12:00:00.000Z",
 };
+
+describe("fetchPeerHostResources", () => {
+  it("reports sampled free memory including zero and drops stale or future data", () => {
+    const sample = {
+      sampledAt: 100,
+      cpuCount: 8,
+      availableMemoryBytes: 0,
+      totalMemoryBytes: 1024,
+      cpuUtilization: null,
+    };
+    expect(freshPeerResources(sample, 101)).toEqual({ availableBytes: 0, cpuCount: 8, resourcesSampledAt: 100 });
+    expect(freshPeerResources(sample, 99)).toBeUndefined();
+    expect(freshPeerResources(sample, 60_101)).toBeUndefined();
+    expect(freshPeerResources({ ...sample, cpuCount: 0 }, 100)).toEqual({ availableBytes: 0, resourcesSampledAt: 100 });
+  });
+
+  it.effect("keeps older peers without ticket support usable", () => {
+    const peer = fakePeer(() => ({ status: 404, body: {} }));
+    return Effect.gen(function* () {
+      expect(yield* fetchPeerHostResources(BASE_URL, "token")).toBeUndefined();
+      expect(peer.requests.map((request) => request.url)).toEqual([
+        `${BASE_URL}/api/auth/websocket-ticket`,
+      ]);
+    }).pipe(Effect.provide(peer.layer));
+  });
+
+  it.effect("bounds an unresponsive resource probe independently of the shell", () =>
+    Effect.gen(function* () {
+      const fiber = yield* fetchPeerHostResources(BASE_URL, "token").pipe(
+        Effect.provideService(HttpClient.HttpClient, HttpClient.make(() => Effect.never)),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(fiber)).toBeUndefined();
+    }),
+  );
+});
 
 describe("fetchPeerShell", () => {
   it.effect("sends the bearer token to the shell route", () => {
