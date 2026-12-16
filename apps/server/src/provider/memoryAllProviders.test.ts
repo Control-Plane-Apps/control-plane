@@ -139,6 +139,29 @@ describe("startup context for every provider", () => {
     }
   }
 
+  effectIt.effect("managers delegate execution in provider startup and refreshed prompts", () =>
+    Effect.gen(function* () {
+      const block = yield* loadAssistantRuntimeBlock({
+        project: projectOf("control-plane"),
+        thread: { id: threadId, title: "Reports", pinnedAt: "2026-12-16T12:00:00Z" },
+        readFile: () => Effect.succeed(""),
+      });
+      if (!block) throw new Error("missing manager block");
+      setAssistantRuntime(threadId, block);
+      for (const harness of HARNESSES) {
+        for (const text of [
+          startupContext(harness),
+          buildRuntimeInstructions({ harness, threadId, projectForm: "pointer" }),
+        ]) {
+          expect(text).toContain("Delegate all hands-on work to workers");
+          expect(text).toContain("Assign one worker per combined branch as its sole writer");
+          expect(text).toContain("Managers may stop only their own one-off workers");
+          expect(text).not.toContain("Integrate changes, run checks, fix failures");
+        }
+      }
+    }),
+  );
+
   effectIt.effect("later prompts of resending harnesses point at the file instead", () =>
     Effect.gen(function* () {
       yield* loadAgent("hometrace");
@@ -251,30 +274,41 @@ describe("agents placed on another machine", () => {
     }),
   );
 
-  effectIt.effect("linked workers keep the assigning thread on resume even with an older home", () =>
-    Effect.gen(function* () {
-      for (const placementContext of [yield* homeContext, undefined]) {
-        yield* prepareAssistantRuntime({
-          threadId,
-          projection: projectionWith({
-            kind: "agent",
-            threadId: ThreadId.make("home-manager"),
-            placementHome: { machineId: "home", projectId: ProjectId.make("cp") },
-            placementContext,
-          }),
-          readFile: () => Effect.succeed(""),
-        });
-        const block = readAssistantRuntime(threadId);
-        expect(block?.agents).toBe(false);
-        for (const form of ["inline", "pointer"] as const) {
-          expect(block?.[form]).toContain("Recorded assigning thread ID: home-manager.");
-          expect(block?.[form]).toContain("Original request ID: initial-request.");
-          expect(block?.[form]).toContain("Report results, evidence and blockers");
-          expect(block?.[form]).toContain("Only the owning Project's current top-level coordinator");
-          expect(block?.[form]).not.toContain("Recorded assigning thread ID: peer");
+  effectIt.effect(
+    "linked workers keep the assigning thread on resume even with an older home",
+    () =>
+      Effect.gen(function* () {
+        const legacy =
+          '<placed_agent defaults="worker-v1" home="home">Legacy context</placed_agent>';
+        for (const placementContext of [yield* homeContext, legacy, undefined]) {
+          yield* prepareAssistantRuntime({
+            threadId,
+            projection: projectionWith({
+              kind: "agent",
+              threadId: ThreadId.make("home-manager"),
+              placementHome: { machineId: "home", projectId: ProjectId.make("cp") },
+              placementContext,
+            }),
+            readFile: () => Effect.succeed(""),
+          });
+          const block = readAssistantRuntime(threadId);
+          expect(block?.agents).toBe(false);
+          for (const form of ["inline", "pointer"] as const) {
+            const text = buildRuntimeInstructions({ harness: "Grok", threadId, projectForm: form });
+            expect(
+              occurrences(text, "Only the designated writer may change a combined branch"),
+            ).toBe(1);
+            expect(text).not.toContain("Assign one worker per combined branch");
+            expect(block?.[form]).toContain("Recorded assigning thread ID: home-manager.");
+            expect(block?.[form]).toContain("Original request ID: initial-request.");
+            expect(block?.[form]).toContain("Report results, evidence and blockers");
+            expect(block?.[form]).toContain(
+              "Only the owning Project's current top-level coordinator",
+            );
+            expect(block?.[form]).not.toContain("Recorded assigning thread ID: peer");
+          }
         }
-      }
-    }),
+      }),
   );
 
   effectIt.effect("a message without a placement home is not trusted as context", () =>

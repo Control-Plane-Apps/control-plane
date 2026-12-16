@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vite-plus/test";
 
+import { buildRuntimeInstructions } from "./RuntimeInstructions.ts";
 import {
   assistantRoleKey,
   AGENT_PEER_RULE,
@@ -43,62 +44,77 @@ function makeThread(id: string, overrides?: { title?: string; pinnedAt?: string 
 
 const PINNED_AT = "2026-09-28T10:00:00.000Z";
 
-effectIt.effect("restores the recorded assignment across refresh, role and coordinator changes", () =>
-  Effect.gen(function* () {
-    const project = makeProject();
-    const worker = makeThread("worker", { title: "manager: Misleading" });
-    const manager = ThreadId.make("original-manager");
-    const prepare = (thread: typeof worker, coordinator: ThreadId) =>
-      prepareAssistantRuntime({
-        threadId: worker.id,
-        lineage: { creatorOf: () => Effect.succeed(manager) },
-        projection: {
-          getProjectShellById: () =>
-            Effect.succeed(
-              Option.some({ ...project, assistant: { coordinatorThreadId: coordinator } }),
-            ),
-          getThreadShellById: () => Effect.succeed(Option.some({ ...thread, projectId: project.id })),
-          getThreadDetailById: () =>
-            Effect.succeed(
-              Option.some({
-                messages: [
-                  { id: "request-1", role: "user", text: "Review the change" },
-                  { id: "request-2", role: "user", source: { kind: "agent", threadId: "peer" } },
-                ],
-              }),
-            ),
-        } as unknown as Parameters<typeof prepareAssistantRuntime>[0]["projection"],
-        readFile: () => Effect.succeed(""),
-      });
-    try {
-      yield* prepare(worker, coordinatorId);
-      const original = readAssistantRuntime(worker.id);
-      expect(original?.agents).toBe(false);
-      for (const form of ["inline", "pointer"] as const) {
-        expect(original?.[form]).toContain("Recorded assigning thread ID: original-manager.");
-        expect(original?.[form]).toContain("Original request ID: request-1.");
-        expect(original?.[form]).not.toContain("request-2");
-        expect(original?.[form]).not.toContain("cp_agent_create");
+effectIt.effect(
+  "restores the recorded assignment across refresh, role and coordinator changes",
+  () =>
+    Effect.gen(function* () {
+      const project = makeProject();
+      const worker = makeThread("worker", { title: "manager: Misleading" });
+      const manager = ThreadId.make("original-manager");
+      const prepare = (thread: typeof worker, coordinator: ThreadId) =>
+        prepareAssistantRuntime({
+          threadId: worker.id,
+          lineage: { creatorOf: () => Effect.succeed(manager) },
+          projection: {
+            getProjectShellById: () =>
+              Effect.succeed(
+                Option.some({ ...project, assistant: { coordinatorThreadId: coordinator } }),
+              ),
+            getThreadShellById: () =>
+              Effect.succeed(Option.some({ ...thread, projectId: project.id })),
+            getThreadDetailById: () =>
+              Effect.succeed(
+                Option.some({
+                  messages: [
+                    { id: "request-1", role: "user", text: "Review the change" },
+                    { id: "request-2", role: "user", source: { kind: "agent", threadId: "peer" } },
+                  ],
+                }),
+              ),
+          } as unknown as Parameters<typeof prepareAssistantRuntime>[0]["projection"],
+          readFile: () => Effect.succeed(""),
+        });
+      try {
+        yield* prepare(worker, coordinatorId);
+        const original = readAssistantRuntime(worker.id);
+        expect(original?.agents).toBe(false);
+        for (const form of ["inline", "pointer"] as const) {
+          expect(original?.[form]).toContain("Recorded assigning thread ID: original-manager.");
+          expect(original?.[form]).toContain("Original request ID: request-1.");
+          expect(original?.[form]).not.toContain("request-2");
+          expect(original?.[form]).not.toContain("cp_agent_create");
+        }
+        const standing = { ...worker, pinnedAt: PINNED_AT, title: "Reports" };
+        yield* prepare(standing, coordinatorId);
+        const promoted = readAssistantRuntime(worker.id);
+        const runtime = (projectForm: "inline" | "pointer") =>
+          buildRuntimeInstructions({ harness: "Cursor", threadId: worker.id, projectForm });
+        expect(runtime("inline")).toContain("Assign one worker per combined branch");
+        clearAssistantRuntime(worker.id);
+        yield* prepare(standing, coordinatorId);
+        expect(runtime("pointer")).toContain("Delegate all hands-on work to workers");
+        expect(promoted?.agents).toBe(true);
+        expect(promoted?.roleKey).not.toBe(original?.roleKey);
+        yield* prepare(standing, ThreadId.make("successor"));
+        const transferred = readAssistantRuntime(worker.id);
+        expect(transferred?.roleKey).not.toBe(promoted?.roleKey);
+        for (const form of ["inline", "pointer"] as const) {
+          expect(runtime(form)).toContain("coordinator (threadId successor)");
+          expect(runtime(form)).toContain("resolve conflicts and run combined checks");
+          expect(runtime(form)).toContain("send corrections back to the responsible workers");
+          expect(transferred?.[form]).toContain("Original request ID: request-1.");
+          expect(transferred?.[form]).not.toContain("coordinator (threadId coordinator)");
+        }
+        yield* prepare(worker, coordinatorId);
+        expect(readAssistantRuntime(worker.id)).toEqual(original);
+        expect(runtime("pointer")).not.toContain("Assign one worker per combined branch");
+        expect(runtime("inline")).toContain(
+          "Only the designated writer may change a combined branch",
+        );
+      } finally {
+        clearAssistantRuntime(worker.id);
       }
-      const standing = { ...worker, pinnedAt: PINNED_AT, title: "Reports" };
-      yield* prepare(standing, coordinatorId);
-      const promoted = readAssistantRuntime(worker.id);
-      expect(promoted?.agents).toBe(true);
-      expect(promoted?.roleKey).not.toBe(original?.roleKey);
-      yield* prepare(standing, ThreadId.make("successor"));
-      const transferred = readAssistantRuntime(worker.id);
-      expect(transferred?.roleKey).not.toBe(promoted?.roleKey);
-      for (const form of ["inline", "pointer"] as const) {
-        expect(transferred?.[form]).toContain("coordinator (threadId successor)");
-        expect(transferred?.[form]).toContain("Original request ID: request-1.");
-        expect(transferred?.[form]).not.toContain("coordinator (threadId coordinator)");
-      }
-      yield* prepare(worker, coordinatorId);
-      expect(readAssistantRuntime(worker.id)).toEqual(original);
-    } finally {
-      clearAssistantRuntime(worker.id);
-    }
-  }),
+    }),
 );
 
 describe("buildAssistantRuntimeBlock", () => {
@@ -185,7 +201,20 @@ describe("buildAssistantRuntimeBlock", () => {
       expect(standing?.[format]).toContain("Own worker assignments, reviews, retries");
       expect(standing?.[format]).toContain("respect Stop and holds");
       expect(standing?.[format]).toContain("Request live capacity directly");
-      expect(standing?.[format]).toContain("Integrate changes, run checks, fix failures");
+      expect(standing?.[format]).toContain("Delegate all hands-on work to workers");
+      expect(standing?.[format]).toContain(
+        "coding, fixes, integration, test execution and packaging",
+      );
+      expect(standing?.[format]).toContain("routine and integration decisions");
+      expect(standing?.[format]).toContain(
+        "quality review, corrections and settlement through acceptance",
+      );
+      expect(standing?.[format]).toContain("Reuse suitable workers");
+      expect(standing?.[format]).toContain("Never target a worker ratio or automatically replace");
+      expect(standing?.[format]).toContain("Keep independent ready work moving");
+      expect(standing?.[format]).not.toContain("Integrate changes, run checks, fix failures");
+      expect(coordinator?.[format]).toContain("Have managers delegate all hands-on work");
+      expect(worker?.[format]).toContain("Only the designated writer may change a combined branch");
       expect(standing?.[format]).toContain("Report consolidated evidence");
       expect(standing?.[format]).not.toContain("use managers as soon as");
       expect(worker?.[format]).not.toContain("use managers as soon as");
@@ -312,7 +341,9 @@ describe("buildAssistantRuntimeBlock", () => {
     const manager = build(makeThread("agent", { title: "Research", pinnedAt: PINNED_AT }));
     const worker = build(makeThread("agent", { title: "manager: Research" }));
     for (const form of ["inline", "pointer"] as const) {
-      expect(manager?.[form]).toContain("cp_agent_settle only for your own finished one-off workers");
+      expect(manager?.[form]).toContain(
+        "cp_agent_settle only for your own finished one-off workers",
+      );
       expect(worker?.[form]).not.toContain("cp_agent_settle");
     }
   });
