@@ -1755,6 +1755,70 @@ describe("Stalled rows", () => {
       ),
   );
 
+  it.effect("keeps lost placement history but rejects linking it again", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const tools = yield* statusTools;
+        const record = makeRecord({ homeProjectId: PROJECT_ID, creatorThreadId: COORDINATOR });
+        const row = { ...PDF_ROW, agents: [record.threadId] };
+        yield* store.put(record);
+        yield* tools.set(COORDINATOR, row);
+        yield* store.put({ ...record, state: "lost", endedAt: NOW });
+        expect((yield* tools.set(COORDINATOR, row).pipe(Effect.flip)).message).toContain(
+          "is not a thread",
+        );
+        const saved = yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
+          id: row.id,
+          summary: "Recovering the export.",
+        });
+        expect(saved.status?.agents).toEqual(row.agents);
+        expect(saved.status?.remoteAgents).toMatchObject([{ state: "lost" }]);
+      }),
+    ),
+  );
+
+  for (const conflict of ["foreign", "deleted", "placement", "foreign placement"] as const) {
+    it.effect(`ignores a ${conflict} shell collision for warnings and stall nudges`, () =>
+      withSeededEngine(
+        Effect.gen(function* () {
+          const tools = yield* statusTools;
+          const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+          const sql = yield* SqlClient.SqlClient;
+          yield* tools.set(COORDINATOR, PDF_ROW);
+          // A pending approval would keep a valid local agent live indefinitely.
+          yield* sql`UPDATE projection_threads SET pending_approval_count = 1 WHERE thread_id = ${PDF}`;
+          if (conflict === "placement" || conflict === "foreign placement") {
+            const store = yield* RemoteAgentStore;
+            yield* store.put(
+              makeRecord({
+                homeProjectId: conflict === "placement" ? PROJECT_ID : OTHER_PROJECT_ID,
+                creatorThreadId: conflict === "placement" ? COORDINATOR : OTHER_COORDINATOR,
+                threadId: PDF,
+                lastPhase: "running",
+              }),
+            );
+          } else if (conflict === "foreign") {
+            yield* sql`UPDATE projection_threads SET project_id = ${OTHER_PROJECT_ID} WHERE thread_id = ${PDF}`;
+          } else {
+            yield* sql`UPDATE projection_threads SET deleted_at = ${NOW} WHERE thread_id = ${PDF}`;
+          }
+          const saved = yield* tools.set(COORDINATOR, {
+            kind: "in-progress",
+            id: PDF_ROW.id,
+            summary: "Checking the export.",
+          });
+          expect(saved.warning).toContain("none of its agents is running");
+          yield* at(16);
+          expect((yield* tools.list(COORDINATOR)).stalled?.[0]?.id).toBe(PDF_ROW.id);
+          yield* reactor.sweep;
+          expect(yield* nudges).toHaveLength(1);
+        }),
+      ),
+    );
+  }
+
   for (const managed of [false, true]) {
     it.effect(
       `follows a ${managed ? "managed" : "direct"} remote placement through work, disconnect and completion`,

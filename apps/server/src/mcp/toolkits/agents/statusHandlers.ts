@@ -42,6 +42,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Toolkit from "effect/unstable/ai/Toolkit";
 
+import { makeStatusPlacements } from "../../../agentMachines/statusPlacements.ts";
 import {
   statusStaleReason,
   STATUS_BOARD_SOFT_CAP,
@@ -197,6 +198,7 @@ export interface StatusWriter {
  * Assistant on a linked server.
  */
 export const makeStatusCore = Effect.gen(function* () {
+  const placements = yield* makeStatusPlacements;
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
   const crypto = yield* Crypto.Crypto;
@@ -208,12 +210,20 @@ export const makeStatusCore = Effect.gen(function* () {
   );
 
   /** Linked agents' shells; an unreadable one counts as gone. */
-  const agentShells = (status: ProjectStatus, nowMs: number) =>
+  const agentShells = (
+    projectId: ProjectId,
+    status: ProjectStatus,
+    nowMs: number,
+    placed: ReadonlySet<string>,
+  ) =>
     Effect.forEach(status.agents ?? [], (threadId) => {
       const remote = status.remoteAgents?.find((agent) => agent.threadId === threadId);
       if (remote) return Effect.succeed(remoteStatusAgentShell(remote, nowMs));
+      if (placed.has(threadId)) return Effect.succeed(null);
       return snapshots.getThreadShellById(threadId).pipe(
-        Effect.map(Option.getOrNull),
+        Effect.map((shell) =>
+          Option.isSome(shell) && shell.value.projectId === projectId ? shell.value : null,
+        ),
         Effect.orElseSucceed(() => null),
       );
     });
@@ -258,6 +268,7 @@ export const makeStatusCore = Effect.gen(function* () {
     );
 
   const inspectBoard = (
+    projectId: ProjectId,
     statuses: ReadonlyArray<ProjectStatus>,
     nowMs: number,
     includeHidden = false,
@@ -266,12 +277,18 @@ export const makeStatusCore = Effect.gen(function* () {
       const minutes = yield* stallMinutes;
       let visibleCount = 0;
       const scope = includeHidden ? statuses : statuses.filter(isStatusBoardVisible);
+      // A placement without proven ownership must not fall back to a local namesake.
+      const placed = new Set(
+        scope.some((row) => row.agents?.length)
+          ? (yield* placements.pipe(Effect.mapError(readFailed))).map((record) => record.threadId)
+          : [],
+      );
       return yield* Effect.forEach(sortProjectStatuses(scope), (raw) =>
         Effect.gen(function* () {
           const status = withStatusKind(raw);
           const hidden = !isStatusBoardVisible(status);
           if (!hidden) visibleCount++;
-          const agents = hidden ? [] : yield* agentShells(status, nowMs);
+          const agents = hidden ? [] : yield* agentShells(projectId, status, nowMs, placed);
           const stale = statusStaleReason(
             status,
             agents,
@@ -291,6 +308,7 @@ export const makeStatusCore = Effect.gen(function* () {
     Effect.gen(function* () {
       const nowMs = Date.parse(DateTime.formatIso(yield* DateTime.now));
       const rows = (yield* inspectBoard(
+        projectId,
         yield* readStatuses(projectId),
         nowMs,
         input.includeHidden,
@@ -328,7 +346,7 @@ export const makeStatusCore = Effect.gen(function* () {
         yield* noteCoordinator(writer, writer.note, change, createdAt);
       }
       const statuses = yield* readStatuses(projectId);
-      const rows = yield* inspectBoard(statuses, Date.parse(createdAt));
+      const rows = yield* inspectBoard(projectId, statuses, Date.parse(createdAt));
       const saved = rows.find((row) => row.status.id === input.id);
       const visibleCount = rows.length;
       const rawSaved = saved?.status ?? statuses.find((row) => row.id === input.id);

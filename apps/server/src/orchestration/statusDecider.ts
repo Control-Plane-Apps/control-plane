@@ -26,6 +26,7 @@ import {
   type OrchestrationThread,
   type OrchestrationMessageSource,
   type ProjectAssistant,
+  type RemoteAgentRecord,
   type ProjectStatus,
   type ProjectStatusDecision,
   isAutoAcceptArmed,
@@ -177,6 +178,7 @@ export type StatusPlacement = {
   readonly threadId: string;
   readonly homeProjectId: string;
   readonly statusOwnerId: string | null;
+  readonly state: RemoteAgentRecord["state"];
 };
 export function applyStatusUpsert(input: {
   readonly readModel: OrchestrationReadModel;
@@ -233,6 +235,8 @@ export function applyStatusUpsert(input: {
               (record) =>
                 record.threadId === threadId &&
                 record.homeProjectId === input.projectId &&
+                // Lost placements remain on historical rows after unlink.
+                record.state !== "lost" &&
                 record.statusOwnerId != null &&
                 record.statusOwnerId === project?.assistant?.coordinatorThreadId,
             )
