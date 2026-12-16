@@ -14,6 +14,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { agentCreateIds, agentPeerMessageId } from "../orchestration/agentProtocol.ts";
+import { PeerError } from "./AgentMachineClient.ts";
 import { AgentMachines } from "./AgentMachines.ts";
 import {
   RemoteAgentError,
@@ -470,6 +471,14 @@ describe("RemoteAgents.stop", () => {
           expect(saved.queuedSends).toEqual(record.queuedSends);
           expect(saved.inFlight).toEqual(inFlight);
           expect(saved.stoppingAt).toBeTruthy();
+          let checks = 0;
+          const authorize = Effect.suspend(() =>
+            ++checks === 1
+              ? Effect.void
+              : Effect.fail(new RemoteAgentError({ detail: "transferred" })),
+          );
+          yield* Effect.flip(remote.stop(saved, { archive: false, authorize }));
+          expect(Option.getOrThrow(yield* store.get(record.threadId))).toEqual(saved);
         }),
       );
     }),
@@ -488,6 +497,72 @@ describe("RemoteAgents.stop", () => {
       );
       expect(stopped.stopped).toBe(false);
       expect(peer.commands.map((command) => command.type)).toEqual(["thread.session.stop"]);
+    }),
+  );
+
+  it.effect("reconciles a lost archive response after restart without restarting the queue", () =>
+    Effect.gen(function* () {
+      const peer = makeFakePeer();
+      const record = makeRecord({
+        creatorThreadId: "manager",
+        inFlight,
+        queuedSends: [{ messageId: "held", text: "later", replyTo: "manager", queuedAt: TEST_NOW }],
+      });
+      peer.threads.set(record.threadId, makePeerThread(record.threadId));
+      const options = { archive: true, oneOffOnly: true };
+      let accepted: string | undefined;
+      const restart = () =>
+        RemoteAgentsLive.pipe(
+          Layer.provideMerge(SqlitePersistenceMemory),
+          Layer.provideMerge(MemoryRemoteAgentStore),
+          Layer.provideMerge(
+            Layer.succeed(AgentMachines, {
+              ...peer.service,
+              dispatch: (machine, command) =>
+                Effect.gen(function* () {
+                  yield* peer.service.dispatch(machine, command);
+                  if (command.type !== "thread.archive") return;
+                  if (command.archiveReceiptOnly && command.commandId === accepted) return;
+                  accepted = command.commandId;
+                  peer.threads.delete(record.threadId);
+                  return yield* new PeerError({ kind: "timeout", detail: "Lost archive response" });
+                }),
+            }),
+          ),
+        );
+      const persisted = yield* Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const remote = yield* RemoteAgents;
+        yield* store.put(record);
+        yield* Effect.flip(remote.stop(record, options));
+        return Option.getOrThrow(yield* store.get(record.threadId));
+      }).pipe(Effect.provide(restart()));
+      expect(persisted.stoppingAt).toBeTruthy();
+      expect(persisted.queuedSends).toEqual(record.queuedSends);
+      expect(accepted).toBe(`cp-remote-archive:${record.threadId}:${persisted.stoppingAt}`);
+      yield* Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const remote = yield* RemoteAgents;
+        yield* store.put(persisted);
+        yield* Effect.flip(remote.stop({ ...persisted, creatorThreadId: "other" }, options));
+        expect(yield* remote.stop(persisted, options)).toEqual({ stopped: true, archived: true });
+        expect(Option.getOrThrow(yield* store.get(record.threadId))).toMatchObject({
+          state: "settled",
+          stoppingAt: null,
+          inFlight: null,
+          queuedSends: [],
+        });
+        expect(peer.commands.map((c) => c.type)).toEqual([
+          "thread.turn.interrupt",
+          "thread.session.stop",
+          "thread.archive",
+          "thread.archive",
+        ]);
+        expect(peer.commands.at(-1)).toMatchObject({
+          archiveReceiptOnly: true,
+          commandId: accepted,
+        });
+      }).pipe(Effect.provide(restart()));
     }),
   );
 

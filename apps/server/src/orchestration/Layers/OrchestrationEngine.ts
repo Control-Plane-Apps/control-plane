@@ -236,6 +236,31 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           return null;
         });
         const receipt = yield* replay;
+        const probe = envelope.command;
+        if (probe.type === "thread.archive" && probe.archiveReceiptOnly) {
+          const guard = probe.agentLifecycle;
+          const target = commandReadModel.threads.find((t) => t.id === probe.threadId);
+          const project = commandReadModel.projects.find((p) => p.id === guard?.projectId);
+          if (
+            !receipt ||
+            !guard ||
+            !probe.commandId.startsWith("cp-remote-archive:") ||
+            !target ||
+            target.deletedAt != null ||
+            target.archivedAt == null ||
+            target.createdAt !== guard.createdAt ||
+            target.projectId !== guard.projectId ||
+            !project ||
+            project.deletedAt != null ||
+            project.assistant?.coordinatorThreadId === target.id ||
+            (guard.oneOffOnly && target.pinnedAt != null)
+          ) {
+            return yield* new OrchestrationCommandInvariantError({
+              commandType: probe.type,
+              detail: "The original linked archive could not be confirmed.",
+            });
+          }
+        }
         if (receipt) return receipt;
 
         if (
@@ -713,7 +738,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               envelope.command.type === "thread.activity.append" &&
               envelope.command.agentLifecycle &&
               envelope.command.activity.kind === "agent-send.dropped";
-            if (isOrchestrationCommandRejection(error) && !refusedDrop) {
+            const receiptProbe =
+              envelope.command.type === "thread.archive" && envelope.command.archiveReceiptOnly;
+            if (isOrchestrationCommandRejection(error) && !refusedDrop && !receiptProbe) {
               yield* sql
                 .withTransaction(
                   Effect.gen(function* () {

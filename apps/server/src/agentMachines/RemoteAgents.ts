@@ -723,6 +723,7 @@ const make = Effect.gen(function* () {
     options: LifecycleOptions,
     settling: boolean,
   ) {
+    let reconcileArchive = false;
     // The registry owns lineage. The peer owns current pins and live requests.
     if (options.oneOffOnly && !(record.state === "pending" && record.createAttempted === false)) {
       const shell = yield* machines
@@ -733,6 +734,15 @@ const make = Effect.gen(function* () {
       );
       const project = shell.projects.find((p) => p.id === record.peerProjectId);
       if (
+        !settling &&
+        options.archive &&
+        record.stoppingAt &&
+        (!thread || thread.archivedAt != null)
+      ) {
+        // The active shell omits archived threads. Only a matching receipt
+        // from the original destination can finish this attempt.
+        reconcileArchive = true;
+      } else if (
         !thread ||
         thread.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
         !project ||
@@ -745,6 +755,7 @@ const make = Effect.gen(function* () {
         });
       if (
         settling &&
+        thread &&
         (isThreadBusy(thread) ||
           thread.latestTurn?.state === "running" ||
           thread.backgroundLiveness != null)
@@ -773,7 +784,9 @@ const make = Effect.gen(function* () {
       return yield* lostError(record);
     if (settling && remoteSettlementBlocked(current))
       return yield* new RemoteAgentError({ detail: "The linked agent is busy or on hold." });
-    return current;
+    if (reconcileArchive && current.stoppingAt !== record.stoppingAt)
+      return yield* lostError(record);
+    return { current, reconcileArchive };
   });
 
   const sendLifecycle = (
@@ -1272,19 +1285,46 @@ const make = Effect.gen(function* () {
         withRemoteAgentLock(
           record.threadId,
           lifecycleTarget(record, options, false).pipe(
-            Effect.flatMap((current) =>
-              stop(current, options).pipe(
+            Effect.flatMap(({ current, reconcileArchive }) => {
+              if (reconcileArchive)
+                return Effect.gen(function* () {
+                  yield* sendLifecycle(
+                    options,
+                    {
+                      type: "thread.archive",
+                      archiveReceiptOnly: true,
+                      commandId: CommandId.make(
+                        `cp-remote-archive:${current.threadId}:${current.stoppingAt}`,
+                      ),
+                      threadId: ThreadId.make(current.threadId),
+                    },
+                    current,
+                  );
+                  const endedAt = yield* nowIso;
+                  yield* store
+                    .update(current.threadId, (latest) => ({
+                      ...latest,
+                      stoppingAt: null,
+                      queuedSends: [],
+                      state: "settled",
+                      endedAt,
+                      inFlight: null,
+                    }))
+                    .pipe(Effect.mapError(storeFailed));
+                  return { stopped: true, archived: true };
+                });
+              return stop(current, options).pipe(
                 // A matched refusal is terminal for this attempt. A lost response
                 // keeps the marker so the same command can be reconciled.
                 Effect.tapError((error) =>
-                  error.lifecycleRefused
+                  error.lifecycleRefused && (!current.stoppingAt || error.turnRefused)
                     ? store
                         .update(current.threadId, (latest) => ({ ...latest, stoppingAt: null }))
                         .pipe(Effect.mapError(storeFailed))
                     : Effect.void,
                 ),
-              ),
-            ),
+              );
+            }),
           ),
         ),
       ),
@@ -1294,7 +1334,7 @@ const make = Effect.gen(function* () {
         withRemoteAgentLock(
           record.threadId,
           lifecycleTarget(record, options, true).pipe(
-            Effect.flatMap((current) => settle(current, options)),
+            Effect.flatMap(({ current }) => settle(current, options)),
           ),
         ),
       ),

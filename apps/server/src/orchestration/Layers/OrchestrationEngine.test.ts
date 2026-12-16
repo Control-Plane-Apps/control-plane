@@ -1214,6 +1214,26 @@ describe("OrchestrationEngine", () => {
           threadId,
         });
         expect(yield* engine.latestSequence).toBeGreaterThan(sequence);
+        const archive = {
+          type: "thread.archive" as const,
+          commandId: CommandId.make("cp-remote-archive:worker:attempt"),
+          threadId,
+          agentLifecycle: guard,
+        };
+        const probe = { ...archive, archiveReceiptOnly: true as const };
+        yield* Effect.flip(engine.dispatch(probe));
+        expect(
+          Option.isNone(yield* receipts.getByCommandId({ commandId: archive.commandId })),
+        ).toBe(true);
+        const accepted = yield* engine.dispatch(archive);
+        expect(yield* engine.dispatch(probe)).toEqual(accepted);
+        yield* Effect.flip(
+          engine.dispatch({
+            ...probe,
+            agentLifecycle: { ...guard, createdAt: "2000-01-01T00:00:00.000Z" },
+          }),
+        );
+        expect(yield* engine.latestSequence).toBe(accepted.sequence);
       }).pipe(Effect.provide(makeOrchestrationLayer())),
   );
 

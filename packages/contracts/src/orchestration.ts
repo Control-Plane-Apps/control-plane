@@ -1414,6 +1414,8 @@ const AgentLifecycleGuard = Schema.optionalKey(
 );
 
 const ThreadArchiveCommand = Schema.Struct({
+  /** Verify an earlier linked archive without issuing a new archive. */
+  archiveReceiptOnly: Schema.optionalKey(Schema.Literal(true)),
   agentLifecycle: AgentLifecycleGuard,
   handoff: Schema.optional(
     Schema.Struct({
