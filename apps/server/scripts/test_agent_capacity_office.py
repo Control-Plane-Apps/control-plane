@@ -1,0 +1,216 @@
+"""Synthetic evidence only. No installed helper, systemd, host or live paths."""
+from contextlib import ExitStack
+from copy import deepcopy
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, patch
+
+import agent_capacity_office as office
+
+G = office.G
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.machine = "Office-1"
+        self.boot = "fixture-boot"
+        self.owner = dict(authorized=True, responsive=True, releaseHold=False, ioSafe=True,
+                          ciPending=False, environmentId="test", boot=self.boot,
+                          machine=self.machine, envelope=dict(bytes=G, millicores=500))
+        self.backing = dict(machine=self.machine, environmentId="test", boot=self.boot,
+                            envelope=self.owner["envelope"].copy(), cpuReservedMillicores=500,
+                            reservationId="ef" * 16, committedMono=90,
+                            writer=[10, 32], server=[20, 42])
+        self.host = dict(boot=self.boot, ts=998, game=0, disk=12 * G, free=0, vm=9 * G,
+                         physical=64 * G, running=True, volume="C", host="Office-1",
+                         logical=12, filesystem="NTFS", account="n")
+        self.inv = dict(boot=self.boot, ts=999, unknown=False, scopes=0, growth=0,
+                        service=dict(growth=G // 2), direct=dict(count=0))
+        self.r = dict(protocol=121, generation="ab" * 16, writer=[10, 32], boot=self.boot,
+                      host=self.host, mono=98, mode="idle", total=53 * G, budget=53 * G,
+                      available=50 * G, used=G, dev=G, swap_charge=0, swap=5 * G,
+                      protected=G + G // 2, external=0, scopes=0, direct=0, ci_growth=0,
+                      hold=False, active=[], busy=False, pending=False, pressure=False,
+                      unknown=False, peaks={}, charged={}, cap=48 * G, limits=[47 * G, 48 * G])
+        self.d = Mock(STATUS=Path("/fixture/status"), HOST=Path("/fixture/host"))
+        self.d.HOLD.lstat.side_effect = FileNotFoundError
+        self.d.limits.side_effect = lambda: self.r["limits"]
+        self.d.controller_identity.return_value = [10, 32]
+        self.d.pressure.return_value = dict(some=0, full=0)
+        self.d.value.side_effect = lambda p: G if p.name == "memory.current" else 60 * G
+        self.d.remaining_ci.return_value = 0
+        self.d.decide.side_effect = lambda s: ("idle", self.r["cap"])
+        self.d.sample.side_effect = lambda **kw: self.r.copy()
+        self.c = Mock()
+        self.mock(office, "BOOT", Mock(read_text=lambda: self.boot))
+        self.mock(office.socket, "gethostname", lambda: self.owner["machine"])
+        self.mock(office, "read", self.read)
+        self.mock(office, "trusted", Mock())
+        self.mock(office, "helper", Mock())
+        self.mock(office.time, "sleep", Mock())
+        self.mock(office.time, "time", lambda: 1000.)
+        self.mock(office.time, "monotonic", lambda: 100.)
+        self.mock(office.os, "geteuid", lambda: 0)
+        self.mock(office, "installed", lambda key, name, *args: self.d if name == "demand" else self.c)
+        self.mock(office, "opened", unittest.mock.MagicMock())
+        self.mock(office.os, "fstat", Mock())
+        self.mock(office.os.path, "samestat", lambda *args: True)
+        self.lock = self.mock(office.fcntl, "flock", Mock())
+        self.start = (99.75, {0: (100, 30)}, {0}, [("max", 100000, 0)], (1, 2))
+        self.end = (100., {0: (120, 45)}, {0}, [("max", 100000, 50000)], (1, 2))
+        self.mock(office, "counters", Mock(side_effect=[self.start, self.end]))
+        self.inv = office.protect(self.inv)
+        self.c.collect.return_value = deepcopy(self.inv)
+
+    def mock(self, obj, name, value):
+        return self.stack.enter_context(patch.object(obj, name, value))
+
+    def read(self, path):
+        if path.name.endswith("-agent-envelope.json"):
+            value = self.backing
+        elif path.name.endswith("-other.json"):
+            value = self.inv
+        elif path == self.d.STATUS:
+            value = self.r
+        elif path == self.d.HOST:
+            value = self.host
+        else:
+            raise AssertionError(path)
+        return json.dumps(value).encode()
+
+    def denied(self):
+        with self.assertRaises((ValueError, KeyError, OSError)):
+            with office.acquire(self.owner):
+                self.fail("unsafe publication")
+
+    def test_charge_once_and_keep_lock_through_publication(self):
+        with office.acquire(self.owner) as sample:
+            self.lock.assert_called_once()
+            office.opened.return_value.__exit__.assert_not_called()
+            self.assertEqual(sample["expiresAt"], 1004000)
+            s = sample["source"]
+            self.assertEqual(s["volume"], "C")
+            self.assertEqual(s["idleMillicores"], 750)
+            self.assertEqual(s["before"], s["after"])
+            self.assertEqual(s["before"]["protected"], G // 2)
+            self.assertEqual(s["inventory"]["service"]["growth"], G // 2)
+            self.assertEqual(office.peer_cpu(750, self.inv), 250)
+            self.assertEqual(self.inv["service"]["growth"], G + G // 2)
+            self.assertEqual(self.host["free"], 0)
+        office.opened.return_value.__exit__.assert_called_once()
+
+    def test_second_host_sharing(self):
+        self.owner["machine"] = self.backing["machine"] = "Office-2"
+        self.c.collect.return_value = deepcopy(self.inv)
+        for field in ("physical", "volume", "host", "running", "account", "filesystem"):
+            del self.host[field]
+        del self.r["budget"]
+        self.r.update(total=32 * G, available=30 * G, busy=True, mode="sharing",
+                      active=["light"], peaks={"light": 2 * G}, charged={"light": G},
+                      ci_growth=G, cap=21 * G, limits=[20 * G, 21 * G])
+        self.d.remaining_ci.return_value = G
+        self.d.decide.return_value = ("sharing", 21 * G)
+        self.d.decide.side_effect = None
+        with office.acquire(self.owner) as sample:
+            self.assertEqual(sample["source"]["volume"], "D")
+            self.assertEqual(sample["source"]["before"]["ci_growth"], G)
+
+    def test_no_authority_from_receipt_alone(self):
+        del self.c.collect.return_value["agentEnvelope"]
+        self.denied()
+
+    def test_handback_restores_peer_capacity_and_closes_publication(self):
+        self.backing = dict(machine=self.machine, boot=self.boot, released=True)
+        inv = office.protect(dict(boot=self.boot, service=dict(growth=200)))
+        self.assertEqual(inv["service"]["growth"], 200)
+        self.assertEqual(office.peer_cpu(700, inv), 700)
+        self.denied()
+
+    def test_precommit_heartbeat(self):
+        self.backing["committedMono"] = 99
+        self.denied()
+
+    def test_other_environment(self):
+        self.owner["environmentId"] = "elsewhere"
+        self.denied()
+
+    def test_disallow_missing_cpu_debit(self):
+        self.backing["cpuReservedMillicores"] = 0
+        self.denied()
+
+    def test_disallow_duplicate_backing(self):
+        with self.assertRaises(ValueError):
+            office.protect(self.inv)
+
+    def test_lock_contended(self):
+        self.lock.side_effect = BlockingIOError
+        self.denied()
+        office.helper.assert_not_called()
+
+    def test_changed_generation(self):
+        office.helper.side_effect = lambda _: self.r.update(generation="cc" * 16)
+        self.denied()
+
+    def test_drift(self):
+        self.d.limits.return_value = [47 * G, 48 * G - 4096]
+        self.d.limits.side_effect = None
+        self.denied()
+
+    def test_active_ci_changes(self):
+        self.d.sample.side_effect = lambda **kw: dict(self.r, active=["heavy"])
+        self.denied()
+
+    def test_live_scope_ahead_of_inventory(self):
+        self.c.collect.return_value["scopes"] += 1
+        self.denied()
+
+    def test_stale_inventory(self):
+        self.inv["ts"] -= 6
+        self.denied()
+
+    def test_reused_writer(self):
+        self.d.controller_identity.return_value = [10, 33]
+        self.denied()
+
+    def test_boot(self):
+        self.r["boot"] = "stale"
+        self.denied()
+
+    def test_hold_on_reread(self):
+        self.d.HOLD.lstat.side_effect = [FileNotFoundError(), Mock()]
+        self.denied()
+
+    def test_release_or_stop(self):
+        for key in ("releaseHold", "authorized", "ciPending", "responsive", "ioSafe"):
+            old = self.owner[key]
+            self.owner[key] = not old
+            self.denied()
+            self.owner[key] = old
+
+    def test_physical_disk(self):
+        self.owner["diskBytes"] = 3 * G
+        self.denied()
+
+    def test_gaming(self):
+        self.host["game"] = 1
+        self.denied()
+
+    def test_cpu_pressure(self):
+        self.d.pressure.return_value = dict(some=35, full=0)
+        self.denied()
+
+    def test_swap_churn(self):
+        with self.assertRaises(ValueError):
+            office.idle_cpu(self.start, (*self.end[:4], (1, 3)))
+
+    def test_quota_accounts_for_current_usage(self):
+        a = (*self.start[:3], [("50000", 100000, 0)], self.start[4])
+        b = (*self.end[:3], [("50000", 100000, 50000)], self.end[4])
+        self.assertEqual(office.idle_cpu(a, b), 300)
+
+
+if __name__ == "__main__":
+    unittest.main()
