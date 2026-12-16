@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { IsoDateTime, NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 // Fork-owned. Where a coordinator's new agents run. See
 // docs/internals/multi-machine-agents.md. Imports only baseSchemas so
@@ -211,7 +211,40 @@ export type AgentMachinePairingInput = typeof AgentMachinePairingInput.Type;
 export const AgentMachinePairingResult = Schema.Struct({ pairingUrl: Schema.String });
 export type AgentMachinePairingResult = typeof AgentMachinePairingResult.Type;
 
+export const AgentMachineActivity = Schema.Struct({
+  reportedAt: IsoDateTime,
+  agents: Schema.Array(
+    Schema.Struct({
+      projectId: Schema.String,
+      projectName: Schema.String,
+      peerProjectId: Schema.optionalKey(Schema.String),
+      threadId: Schema.String,
+      title: Schema.String,
+      role: Schema.Literals(["manager", "worker"]),
+    }),
+  ),
+  jobs: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        ownerThreadId: Schema.String,
+        projectId: Schema.String,
+        peerProjectId: Schema.optionalKey(Schema.String),
+        title: Schema.String,
+      }),
+    ),
+  ),
+  availableBytes: Schema.optionalKey(NonNegativeInt),
+  reservedBytes: Schema.optionalKey(NonNegativeInt),
+  cpuCount: Schema.optionalKey(PositiveInt),
+  resourcesSampledAt: Schema.optionalKey(NonNegativeInt),
+  reason: Schema.optionalKey(Schema.String),
+});
+export type AgentMachineActivity = typeof AgentMachineActivity.Type;
+
 export const AgentMachineStatus = Schema.Struct({
+  activity: Schema.optionalKey(AgentMachineActivity),
+  lastReportedAt: Schema.optionalKey(IsoDateTime),
   id: AgentMachineId,
   status: AgentMachineStatusKind,
   detail: Schema.optionalKey(Schema.String),
