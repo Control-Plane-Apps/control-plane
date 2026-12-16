@@ -222,6 +222,7 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
         return answer(200, {
           checkout: true,
           provider: ready,
+          capacity: { environmentId: "env-mini", expiresAt: 10000, headroom: 4 },
           gh: false,
           sentry: false,
           readReplica: false,
@@ -1003,7 +1004,7 @@ describe("AgentMachines.placementInputs", () => {
     const machines = yield* AgentMachines;
     const requested = "Mac Mini";
     const inputs = yield* machines.placementInputs({ ...project, baseModel: codex }, { requested });
-    const decision = placeAgent({ ...inputs, requested });
+    const decision = placeAgent({ ...inputs, requested, now: 0 });
     if (decision.kind === "placed") {
       const id = inputs.peerProjectIds.get(decision.machineId);
       if (!id) throw new Error("Expected a matched remote Project");
