@@ -86,7 +86,23 @@ describe("settled paging under a Project", () => {
     expect(all.hiddenSettledCount).toBe(0);
   });
 
-  it("never hides the open thread behind the settled button", () => {
+  it("hides even an open settled manager until it wakes into the standing section", () => {
+    const manager = thread("manager", { pinnedAt: "2026-09-01T00:00:00.000Z" });
+    const options = { settledCount: 0, routeThreadKey: keyOf(manager) };
+    const rowsFor = (row: EnvironmentThreadShell) =>
+      visibleAssistantAgentRows(
+        sectionAssistantAgents([row], {
+          now: "2026-09-02T00:00:00.000Z",
+          supportsSnooze: true,
+          supportsSettlement: true,
+        }),
+        options,
+      ).rows;
+    expect(rowsFor({ ...manager, settledOverride: "settled" })).toEqual([]);
+    expect(rowsFor(manager)).toEqual([{ thread: manager, section: "pinned" }]);
+  });
+
+  it("never hides the open one-off thread behind the settled button", () => {
     const routeThread = settledAgents[11]!;
     const visible = visibleAssistantAgentRows(agentSections, {
       settledCount: 0,

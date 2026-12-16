@@ -188,12 +188,29 @@ const make = Effect.gen(function* () {
           yield* toSendFailure(turns.getContinuationRequest({ threadId: sender.id, turnId })),
         )?.messageId;
     }
-    const trigger =
+    let trigger =
       messageId === undefined
         ? undefined
         : Option.getOrUndefined(yield* toSendFailure(messageRows.getByMessageId({ messageId })));
-    const source = trigger?.source;
     const push = messageId !== undefined && isAgentPushMessageId(messageId);
+    // Retain every prior edge for downstream cycle checks. For a revision,
+    // verify the matching worker's own request and linked proof, never the head's.
+    const otherEdges: ThreadId[] = [];
+    if (push && messageId) {
+      const batch = yield* toSendFailure(messageRows.resultBatch({ messageId }));
+      if (batch.length > 1) {
+        trigger =
+          batch.findLast(
+            (item) => item.source?.kind === "agent" && item.source.threadId === target,
+          ) ?? trigger;
+        messageId = trigger?.messageId;
+        for (const member of batch) {
+          if (member.messageId !== messageId && member.source?.kind === "agent")
+            otherEdges.push(...(member.source.replyPath ?? []));
+        }
+      }
+    }
+    const source = trigger?.source;
     if (
       trigger?.threadId === sender.id &&
       trigger.role === "user" &&
@@ -210,7 +227,7 @@ const make = Effect.gen(function* () {
 
     const agent = source?.kind === "agent" ? source : undefined;
     const from = agent?.threadId;
-    const path = agent?.replyPath ?? (from ? [from] : []);
+    const path = [...otherEdges, ...(agent?.replyPath ?? (from ? [from] : []))];
     const replyPath = [...path, sender.id];
     const valid =
       trigger?.threadId === sender.id &&

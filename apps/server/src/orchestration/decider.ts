@@ -57,7 +57,7 @@ import {
   requireAgentCreator,
   requireNotCoordinator,
   requireReplyTo,
-  requireSettleable,
+  resolveSettlementPinPolicy,
   resolveCoordinatorMetaUpdate,
 } from "./assistantDecider.ts";
 import { agentDeliveryStartId } from "./agentProtocol.ts";
@@ -972,7 +972,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
-      yield* requireSettleable(readModel, command.threadId, command.type);
+      const pinPolicy = yield* resolveSettlementPinPolicy(readModel, thread, command.type);
       if (command.type === "thread.auto-settle" && thread.settledOverride !== null) {
         return yield* Effect.fail(
           new OrchestrationCommandInvariantError({
@@ -1030,8 +1030,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           updatedAt: alreadySettled ? thread.updatedAt : occurredAt,
         },
       };
-      // Settling is "I'm done with this": clear states that would keep the
-      // row pinned or snoozed instead of showing the new settled state.
+      // A standing agent moves to Settled with its role and pin order intact.
       const companionEvents: Array<Omit<OrchestrationEvent, "sequence">> = [];
       for (const [requestId, request] of pendingRequests) {
         companionEvents.push({
@@ -1056,7 +1055,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           },
         });
       }
-      if (thread.pinnedAt != null) {
+      if (thread.pinnedAt != null && pinPolicy === "clear") {
         companionEvents.push({
           ...(yield* withEventBase({
             aggregateKind: "thread",

@@ -86,6 +86,7 @@ describe("isDeliveryIdle", () => {
     expect(isDeliveryIdle({ status: "running" }, null, now)).toBe(false);
     expect(isDeliveryIdle({ status: "starting" }, null, now)).toBe(false);
     expect(isDeliveryIdle(null, null, now)).toBe(true);
+    expect(isDeliveryIdle({ ...ready, activeTurnId: "live" }, null, now)).toBe(false);
     expect(isDeliveryIdle(ready, null, now)).toBe(true);
   });
 

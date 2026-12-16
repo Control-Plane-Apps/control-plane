@@ -260,7 +260,7 @@ export function isRetiredAssistant(project: AssistantProjectLike | null | undefi
   return project?.assistant?.retiredAt != null;
 }
 
-/** A pinned agent: a reused role that never settles until it is unpinned. */
+/** A pinned agent: a reusable role that survives manual settlement. */
 export function isStandingAgent(
   project: AssistantProjectLike | null | undefined,
   thread: AssistantThreadLike,
@@ -271,7 +271,7 @@ export function isStandingAgent(
   );
 }
 
-/** Coordinators and standing agents never settle, manually or automatically. */
+/** Automatic settlement excludes coordinators and standing agents. */
 export function isAssistantSettlementExempt(
   project: AssistantProjectLike | null | undefined,
   thread: AssistantThreadLike,

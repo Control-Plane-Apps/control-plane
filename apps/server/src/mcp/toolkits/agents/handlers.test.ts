@@ -310,6 +310,9 @@ const makeHarness = Effect.fn("makeAgentsToolkitHarness")(function* (input: Harn
           }),
         );
         if (command.createdByThreadId) creators.set(command.threadId, command.createdByThreadId);
+      } else if (command.type === "thread.settle") {
+        const thread = threads.get(command.threadId)!;
+        threads.set(command.threadId, { ...thread, settledAt: NOW, settledOverride: "settled" });
       } else if (command.type === "thread.pin") {
         const thread = threads.get(command.threadId)!;
         threads.set(command.threadId, { ...thread, pinnedAt: NOW });
@@ -1411,17 +1414,31 @@ describe("cp_agent_settle", () => {
     }),
   );
 
-  it.effect("refuses a standing agent, which never settles", () =>
+  it.effect("settles a standing manager without unpinning or settling its children", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         caller: COORDINATOR_ID,
-        threads: [coordinator, research],
+        threads: [coordinator, research, helper],
+        creators: { helper: RESEARCH_ID },
       });
+      yield* harness.settle({ agent: "Research" });
+      expect(commandTypes(harness.commands)).toEqual(["thread.settle"]);
+      expect((yield* harness.list()).agents.map((agent) => agent.threadId)).toEqual([helper.id]);
+      expect((yield* harness.list({ includeSettled: true })).agents).toContainEqual(
+        expect.objectContaining({ threadId: RESEARCH_ID, standing: true, settled: true }),
+      );
+      expect((yield* harness.read({ agent: RESEARCH_ID })).threadId).toBe(RESEARCH_ID);
+    }),
+  );
 
-      const error = yield* harness.settle({ agent: "Research" }).pipe(Effect.flip);
-
-      expect(error._tag).toBe("AgentToolFailedError");
-      expect(error.message).toContain("standing");
+  it.effect("rejects busy pinned managers without dispatching an unpin or archive", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        threads: [coordinator, running("research", { pinnedAt: LONG_AGO })],
+      });
+      const error = yield* harness.settle({ agent: RESEARCH_ID, archive: true }).pipe(Effect.flip);
+      expect(error._tag).toBe("AgentBusyError");
       expect(harness.commands).toEqual([]);
     }),
   );

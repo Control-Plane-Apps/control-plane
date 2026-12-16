@@ -260,7 +260,7 @@ export const AgentCreateInput = Schema.Struct({
   message: TrimmedNonEmptyString.annotate({ description: "The agent's first message: its task." }),
   standing: Schema.optional(
     Schema.Boolean.annotate({
-      description: "Keep the agent as a reusable role instead of settling it after it reports.",
+      description: "Pin the agent as a reusable role that survives manual settlement.",
     }),
   ),
   model: Schema.optional(
@@ -1054,7 +1054,7 @@ export type TaskHandoffInput = typeof TaskHandoffInput.Type;
 
 const AgentCreateTool = Tool.make("cp_agent_create", {
   description:
-    "Start an agent in this Project with a first message. Its final message comes back to you, and it stays available for follow-ups. Only the coordinator settles a one-off agent with cp_agent_settle once its work is complete and no follow-ups remain. It may run on another linked machine, per the user's settings.",
+    "Start an agent in this Project with a first message. Its final message comes back to you, and it stays available for follow-ups. Only the coordinator settles an idle agent with cp_agent_settle once its work is complete and no follow-ups remain. It may run on another linked machine, per the user's settings.",
   parameters: AgentCreateInput,
   success: AgentCreateResult,
   failure: AgentToolError,
@@ -1107,7 +1107,7 @@ const AgentStopTool = Tool.make("cp_agent_stop", {
 
 const AgentSettleTool = Tool.make("cp_agent_settle", {
   description:
-    "Settle an idle agent you manage once its work is done, as the Settle button does. Fails while the agent is working. A settled agent stays readable, and a new message wakes it.",
+    "Settle an idle agent you manage once its work is done, as the Settle button does. Fails while the agent is working. A settled agent stays readable and keeps its standing role if pinned. A new message wakes it.",
   parameters: AgentSettleInput,
   success: AgentSettleResult,
   failure: AgentToolError,

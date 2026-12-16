@@ -11,6 +11,10 @@ import {
   OrchestrationMessageContext,
 } from "@t3tools/contracts";
 
+import {
+  AGENT_DELIVERY_START_PREFIX,
+  AGENT_PUSH_MESSAGE_PREFIX,
+} from "../../orchestration/agentProtocol.ts";
 import { toPersistenceSqlError } from "../Errors.ts";
 import {
   AppendStreamingProjectionThreadMessage,
@@ -50,6 +54,42 @@ function toProjectionThreadMessage(
     ...(row.source !== null ? { source: row.source } : {}),
   };
 }
+
+// The original start owns the membership even when a retry starts later.
+// LEFT JOIN deliberately fails decoding if a member is missing. Never send
+// a partial batch or permit a reply on incomplete ancestry.
+export const resultBatch = (
+  sql: SqlClient.SqlClient,
+): ProjectionThreadMessageRepositoryShape["resultBatch"] => {
+  const rows = SqlSchema.findAll({
+    Request: GetProjectionThreadMessageInput,
+    Result: ProjectionThreadMessageDbRowSchema,
+    execute: ({ messageId }) => sql`
+      SELECT m.message_id AS "messageId", m.thread_id AS "threadId",
+             m.turn_id AS "turnId", m.role, m.text, m.attachments_json AS attachments,
+             m.context_json AS context, m.source_json AS source, m.is_streaming AS "isStreaming",
+             m.created_at AS "createdAt", m.updated_at AS "updatedAt"
+      FROM orchestration_command_receipts head
+      -- A Project import can assign one local sequence to many unrelated
+      -- receipts. Only an original start event can identify a local batch.
+      JOIN orchestration_events start ON start.sequence = head.result_sequence
+        AND start.command_id = head.command_id AND start.stream_id = head.aggregate_id
+        AND start.event_type = 'thread.turn-start-requested'
+      JOIN orchestration_command_receipts member ON member.result_sequence = head.result_sequence
+        AND member.aggregate_id = head.aggregate_id AND member.aggregate_kind = 'thread'
+        AND member.status = 'accepted' AND member.command_id GLOB ${AGENT_DELIVERY_START_PREFIX + AGENT_PUSH_MESSAGE_PREFIX + "*"}
+      LEFT JOIN projection_thread_messages m ON m.thread_id = head.aggregate_id
+        AND m.message_id = substr(member.command_id, ${AGENT_DELIVERY_START_PREFIX.length + 1})
+      WHERE head.command_id = ${AGENT_DELIVERY_START_PREFIX + messageId} AND head.status = 'accepted'
+      ORDER BY m.rowid
+    `,
+  });
+  return (input) =>
+    rows(input).pipe(
+      Effect.mapError(toPersistenceSqlError("ProjectionThreadMessageRepository.resultBatch:query")),
+      Effect.map((messages) => messages.map(toProjectionThreadMessage)),
+    );
+};
 
 const makeProjectionThreadMessageRepository = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -340,6 +380,7 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
     upsert,
     appendStreaming,
     getByMessageId,
+    resultBatch: resultBatch(sql),
     hasAssistantMessageForTurn,
     listByThreadId,
     getLatestUserMessageAt,

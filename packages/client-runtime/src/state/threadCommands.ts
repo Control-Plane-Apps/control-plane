@@ -2,6 +2,7 @@ import * as Crypto from "effect/Crypto";
 import { Atom } from "effect/unstable/reactivity";
 import {
   WS_METHODS,
+  isStandingAgent,
   type EnvironmentId,
   type OrchestrationShellSnapshot,
 } from "@t3tools/contracts";
@@ -259,7 +260,7 @@ export function createThreadEnvironmentAtoms<R, E>(
   return {
     ...commands,
     snapshotAtom: optimistic.snapshotAtom,
-    settle: optimistic.wrap(commands.settle, (thread, _input, now, accepted) =>
+    settle: optimistic.wrap(commands.settle, (thread, _input, now, accepted, snapshot) =>
       !accepted &&
       (!canSnooze(thread, { now }) ||
         thread.session?.status === "starting" ||
@@ -273,8 +274,13 @@ export function createThreadEnvironmentAtoms<R, E>(
             settledAt: thread.settledOverride === "settled" ? (thread.settledAt ?? now) : now,
             unsettledAt: null,
             activeOrderKey: null,
-            pinnedAt: null,
-            pinOrderKey: null,
+            ...(thread.pinnedAt != null &&
+            isStandingAgent(
+              snapshot.projects.find((project) => project.id === thread.projectId),
+              thread,
+            )
+              ? {}
+              : { pinnedAt: null, pinOrderKey: null }),
             snoozedAt: null,
             snoozedUntil: null,
           },

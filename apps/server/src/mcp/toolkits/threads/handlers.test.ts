@@ -265,6 +265,7 @@ const makeHarness = Effect.fn("makeThreadsToolkitHarness")(function* (
   );
   const repositories = Layer.mergeAll(
     Layer.mock(ProjectionThreadMessageRepository)({
+      resultBatch: () => Effect.succeed([]),
       getByMessageId: ({ messageId }) =>
         Effect.succeed(
           Option.some(
@@ -454,6 +455,24 @@ describe("threads toolkit handlers", () => {
       assertTrue(command?.type === "thread.turn.start");
       if (command?.type !== "thread.turn.start") return;
       expect(command.message.source).toMatchObject({ kind: "agent", threadTitle: "Coordinator" });
+    }),
+  );
+
+  it.effect("lets the coordinator wake a settled standing manager directly", () =>
+    Effect.gen(function* () {
+      const harness = yield* projectHarness({
+        threads: projectThreads.map((thread) =>
+          thread.id === STANDING
+            ? { ...thread, settledAt: NOW, settledOverride: "settled" as const }
+            : thread,
+        ),
+      });
+      yield* harness.send({ message: "Resume", threadId: STANDING }, COORDINATOR);
+      expect(yield* onlyCommand(harness.commands)).toMatchObject({
+        type: "thread.turn.start",
+        threadId: STANDING,
+        message: { source: { replyTo: COORDINATOR } },
+      });
     }),
   );
 

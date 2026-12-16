@@ -7,7 +7,7 @@
  *    recipient at once (frozen when the agent finished). A request that ended
  *    with no reply, and was answered by a later turn no message started, owes
  *    that reply once more.
- * 2. Each idle thread starts its oldest appended delivery: a pushed result, a
+ * 2. Each idle thread starts its oldest pending delivery: a batch of results, a
  *    `cp_thread_send` that was held for it, or a Project schedule's prompt.
  *
  * Receipts are the ledger (see `agentProtocol.ts`), so a pass is idempotent
@@ -62,6 +62,8 @@ import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurn
 import { forkParked } from "../serverActivation.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import {
+  AGENT_DELIVERY_START_PREFIX,
+  AGENT_DELIVERY_RETRY_PREFIX,
   AGENT_SEND_MESSAGE_PREFIX,
   AGENT_STOP_PREFIX,
   AGENT_PUSH_MESSAGE_PREFIX,
@@ -127,6 +129,47 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
         kind: "agent-send.dropped",
         summary: "Agent request stopped before it started",
         payload: { messageId: requestId, requestId },
+      },
+    });
+  }
+  // Only a cold process may release an unadopted push. Keep the original
+  // receipts so the normal bounded retry delivers exactly the same members.
+  // Its event-order Stop check applies here too.
+  const interrupted = yield* sql<{ threadId: string; requestId: string; attempt: string }>`
+    SELECT p.thread_id AS threadId, p.pending_message_id AS requestId, c.command_id AS attempt
+    FROM projection_turns p
+    JOIN projection_threads t ON t.thread_id = p.thread_id
+    LEFT JOIN projection_thread_sessions s ON s.thread_id = p.thread_id
+    JOIN orchestration_command_receipts c ON c.aggregate_id = p.thread_id AND c.status = 'accepted'
+      AND c.command_id = COALESCE(
+        (SELECT retry.command_id FROM orchestration_command_receipts retry
+          WHERE retry.command_id = ${AGENT_DELIVERY_RETRY_PREFIX} || p.pending_message_id),
+        ${AGENT_DELIVERY_START_PREFIX} || p.pending_message_id)
+    WHERE p.turn_id IS NULL AND p.state = 'pending' AND p.checkpoint_turn_count IS NULL AND p.pending_message_id GLOB ${AGENT_PUSH_MESSAGE_PREFIX + "*"}
+      AND t.deleted_at IS NULL AND t.archived_at IS NULL
+      AND (s.status IS NULL OR s.status IN ('ready', 'starting')) AND s.active_turn_id IS NULL
+  `;
+  for (const row of interrupted) {
+    const threadId = ThreadId.make(row.threadId);
+    if (protectedThreads.has(threadId)) continue;
+    const id = `cp-result-orphan:${row.attempt}`;
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    yield* engine.dispatch({
+      type: "thread.activity.append",
+      threadId,
+      commandId: CommandId.make(id),
+      createdAt,
+      activity: {
+        id: EventId.make(id),
+        turnId: null,
+        createdAt,
+        tone: "error",
+        kind: "provider.turn.start.failed",
+        summary: "Agent result delivery interrupted by restart",
+        payload: {
+          requestId: row.requestId,
+          detail: "The server exited before the provider adopted this result.",
+        },
       },
     });
   }
@@ -263,6 +306,7 @@ export const make = Effect.gen(function* () {
 
   const appendActivity = (input: {
     readonly id: string;
+    readonly additionalAgentResults?: readonly MessageId[];
     readonly threadId: ThreadId;
     readonly tone: OrchestrationThreadActivityTone;
     readonly kind: string;
@@ -271,24 +315,29 @@ export const make = Effect.gen(function* () {
     readonly messageId?: string;
     readonly createdAt: string;
   }) =>
-    engine.dispatch({
-      type: "thread.activity.append",
-      commandId: CommandId.make(input.id),
-      threadId: input.threadId,
-      activity: {
-        id: EventId.make(input.id),
-        tone: input.tone,
-        kind: input.kind,
-        summary: input.summary,
-        payload: {
-          detail: input.detail,
-          ...(input.messageId ? { messageId: input.messageId } : {}),
+    engine.dispatch(
+      {
+        type: "thread.activity.append",
+        commandId: CommandId.make(input.id),
+        threadId: input.threadId,
+        activity: {
+          id: EventId.make(input.id),
+          tone: input.tone,
+          kind: input.kind,
+          summary: input.summary,
+          payload: {
+            detail: input.detail,
+            ...(input.messageId ? { messageId: input.messageId } : {}),
+          },
+          turnId: null,
+          createdAt: input.createdAt,
         },
-        turnId: null,
         createdAt: input.createdAt,
       },
-      createdAt: input.createdAt,
-    });
+      input.additionalAgentResults
+        ? { additionalAgentResults: input.additionalAgentResults }
+        : undefined,
+    );
 
   // Set once `enqueue` exists below; a typed indirection keeps inference acyclic.
   let enqueueOther: (projectId: ProjectId) => Effect.Effect<void> = () => Effect.void;
@@ -485,23 +534,31 @@ export const make = Effect.gen(function* () {
       );
   });
 
-  const startDelivery = (delivery: AgentDelivery, commandId: string, createdAt: string) =>
-    engine.dispatch({
-      type: "thread.turn.start",
-      commandId: CommandId.make(commandId),
-      threadId: delivery.threadId,
-      // The decider reuses the appended message; this copy is not stored again.
-      message: {
-        messageId: delivery.messageId,
-        role: "user",
-        text: delivery.text,
-        attachments: [],
-        ...(delivery.source !== null ? { source: delivery.source } : {}),
+  const startDelivery = (
+    delivery: AgentDelivery,
+    commandId: string,
+    createdAt: string,
+    additionalAgentResults: readonly MessageId[],
+  ) =>
+    engine.dispatch(
+      {
+        type: "thread.turn.start",
+        commandId: CommandId.make(commandId),
+        threadId: delivery.threadId,
+        // The decider reuses the appended message; this copy is not stored again.
+        message: {
+          messageId: delivery.messageId,
+          role: "user",
+          text: delivery.text,
+          attachments: [],
+          ...(delivery.source !== null ? { source: delivery.source } : {}),
+        },
+        runtimeMode: delivery.runtimeMode,
+        interactionMode: delivery.interactionMode,
+        createdAt,
       },
-      runtimeMode: delivery.runtimeMode,
-      interactionMode: delivery.interactionMode,
-      createdAt,
-    });
+      { additionalAgentResults },
+    );
 
   // A held request may outlive a manager assignment or a coordinator change.
   // Consume an obsolete start like Stop so restart cannot replay it as work.
@@ -567,6 +624,17 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  const directResult = ({ started, source, messageId, threadId }: AgentDelivery) =>
+    !started &&
+    source?.kind === "agent" &&
+    !!source.threadId &&
+    !source.replyTo &&
+    !source.answerTurnId &&
+    messageId.startsWith(agentPushId(source.threadId, "")) &&
+    source.replyPath?.length === 2 &&
+    source.replyPath[0] === threadId &&
+    source.replyPath[1] === source.threadId;
+
   /** Starts at most one delivery, and only into an idle thread. */
   const startNextDelivery = Effect.fn("AgentCompletionReactor.startNextDelivery")(function* (
     project: ActiveProject | null,
@@ -581,11 +649,40 @@ export const make = Effect.gen(function* () {
     if (!isDeliveryIdle(Option.getOrNull(session), Option.getOrNull(pendingStart), createdAt)) {
       return;
     }
+    // Reconcile the whole recipient before selecting the FIFO prefix. A
+    // handled result between two new ones must not force a second wake.
+    const handled = deliveries.filter((delivery) => delivery.handled);
+    const first = handled[0];
+    if (first) {
+      yield* appendActivity({
+        id: agentDeliveryStartId(first.messageId),
+        threadId: recipientId,
+        additionalAgentResults: handled.slice(1).map((item) => item.messageId),
+        tone: "info",
+        kind: "agent-results.reconciled",
+        summary: "Previously handled agent results",
+        detail: `${handled.length} results already have completed turns in this thread.`,
+        messageId: first.messageId,
+        createdAt,
+      });
+    }
     // The query orders both first attempts and retries by append order.
-    for (const head of deliveries) {
+    const pending = deliveries.filter((delivery) => !delivery.handled);
+    for (const [index, head] of pending.entries()) {
       const commandId = head.started ? agentDeliveryRetryId : agentDeliveryStartId;
       if (!(yield* obsoleteRequest(project, head))) {
-        yield* startDelivery(head, commandId(head.messageId), createdAt);
+        const followers: MessageId[] = [];
+        let bytes = Buffer.byteLength(head.text);
+        // Keep retries, requests, schedules and nonstandard routes as FIFO
+        // boundaries. Direct returns can share a turn with all edges intact.
+        if (directResult(head)) {
+          for (const next of pending.slice(index + 1, index + 16)) {
+            bytes += Buffer.byteLength(next.text);
+            if (!directResult(next) || bytes > 32 * 1024) break;
+            followers.push(next.messageId);
+          }
+        }
+        yield* startDelivery(head, commandId(head.messageId), createdAt, followers);
         return;
       }
       yield* appendActivity({

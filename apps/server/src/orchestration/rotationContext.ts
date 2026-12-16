@@ -75,6 +75,7 @@ const snapshot = Effect.fnUntraced(function* (
   messageId?: string,
   assistantTasksEnabled = false,
   linkedWorkers: LinkedWorkers = [],
+  batch?: readonly string[],
 ) {
   const sql = yield* SqlClient.SqlClient;
   const [thread] = yield* sql<{
@@ -105,6 +106,9 @@ const snapshot = Effect.fnUntraced(function* (
   }
   const coordinator = assistant?.coordinatorThreadId === threadId;
   const event = messageId !== undefined;
+  const resultIds = batch ?? (messageId ? [messageId] : []);
+  const concerns = (worker: string) =>
+    resultIds.some((id) => id.startsWith(agentPushId(worker, "")));
   const namespace = assistant?.scheduleProjectId ?? thread.projectId;
   const statuses = (assistant?.statuses ?? []).filter((row) => {
     if (!isStatusBoardVisible(row) || (!coordinator && !row.agents?.includes(threadId)))
@@ -112,7 +116,7 @@ const snapshot = Effect.fnUntraced(function* (
     if (!event) return true;
     if (isStatusMessageId(messageId))
       return messageId.startsWith(`${STATUS_MESSAGE_PREFIX}${namespace}:${row.id}:`);
-    return row.agents?.some((id) => messageId.startsWith(agentPushId(id, "")));
+    return row.agents?.some((id) => concerns(id));
   });
   const approvals = yield* sql<{ requestId: string; turnId: string | null }>`
     SELECT request_id AS requestId, turn_id AS turnId FROM projection_pending_approvals
@@ -146,7 +150,7 @@ const snapshot = Effect.fnUntraced(function* (
     (p) =>
       !event ||
       p.workerId === threadId ||
-      messageId.startsWith(agentPushId(p.workerId, "")) ||
+      concerns(p.workerId) ||
       statuses.some((s) => s.agents?.some((id) => id === p.workerId)),
   );
   // A queued request does not lift a Stop. Only a later request from the same
@@ -181,7 +185,8 @@ const snapshot = Effect.fnUntraced(function* (
   const relevant = event
     ? requests.filter(
         (r) =>
-          (r.owner === threadId && r.stopped) || messageId === agentPushId(r.owner, r.requestId),
+          (r.owner === threadId && r.stopped) ||
+          resultIds.includes(agentPushId(r.owner, r.requestId)),
       )
     : requests;
   const stopped = relevant.filter((r) => r.stopped).map((r) => r.requestId);
@@ -205,25 +210,21 @@ const snapshot = Effect.fnUntraced(function* (
   const placements = linkedWorkers.filter(
     (w) => w.homeProjectId === thread.projectId && (coordinator || w.creatorThreadId === threadId),
   );
-  const [sender] =
+  const senders =
     event && isAgentPushMessageId(messageId)
       ? yield* sql<{ workerId: string | null }>`
       SELECT json_extract(source_json, '$.threadId') AS workerId
-      FROM projection_thread_messages WHERE message_id=${messageId} AND thread_id=${threadId}
+      FROM projection_thread_messages WHERE message_id IN (SELECT value FROM json_each(${yield* encode(resultIds)})) AND thread_id=${threadId}
     `
       : [];
   const linked = [
     ...new Set([
-      ...(sender?.workerId ? [sender.workerId] : []),
+      ...senders.flatMap((s) => (s.workerId ? [s.workerId] : [])),
       ...statuses.flatMap((row) => row.agents ?? []),
       ...relevant.map((r) => r.owner),
       ...awaiting.map((p) => p.workerId),
       ...placements
-        .filter((w) =>
-          event
-            ? messageId.startsWith(agentPushId(w.threadId, ""))
-            : w.state === "open" || w.state === "pending",
-        )
+        .filter((w) => (event ? concerns(w.threadId) : w.state === "open" || w.state === "pending"))
         .map((w) => w.threadId),
       ...(!coordinator && !event ? [threadId] : []),
     ]),
@@ -477,11 +478,12 @@ function readContext(
   messageId?: string,
   assistantTasksEnabled = false,
   linkedWorkers?: LinkedWorkers,
+  batch?: readonly string[],
 ) {
   return Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const { render, metrics } = yield* sql.withTransaction(
-      snapshot(threadId, messageId, assistantTasksEnabled, linkedWorkers),
+      snapshot(threadId, messageId, assistantTasksEnabled, linkedWorkers, batch),
     );
     const event = messageId !== undefined;
     const cap = event ? EVENT_BYTES : RECOVERY_BYTES;
@@ -531,10 +533,11 @@ export function buildRotationContext(input: {
 export function readyWorkContext(input: {
   threadId: ThreadId;
   messageId: string;
+  batch?: readonly string[] | undefined;
   linkedWorkers?: LinkedWorkers | undefined;
 }) {
   return isAgentPushMessageId(input.messageId) || isStatusMessageId(input.messageId)
-    ? readContext(input.threadId, input.messageId, false, input.linkedWorkers).pipe(
+    ? readContext(input.threadId, input.messageId, false, input.linkedWorkers, input.batch).pipe(
         Effect.catch(() => Effect.succeed(unavailable)),
       )
     : Effect.succeed("");

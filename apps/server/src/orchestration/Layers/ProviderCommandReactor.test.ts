@@ -1,3 +1,4 @@
+import * as AgentCompletionReactor from "../AgentCompletionReactor.ts";
 import { ledgerMemoryDirs } from "../../provider/projectMemory.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
 import {
@@ -210,6 +211,7 @@ describe("ProviderCommandReactor", () => {
     readonly titleRegenerationBeforeStart?: "one" | "two";
     readonly serverActivation?: Effect.Effect<void>;
     readonly beforeReadySessionDispatch?: () => Effect.Effect<void>;
+    readonly afterReadySessionDispatch?: () => Effect.Effect<void>;
     readonly beforeTurnStartDispatch?: () => Effect.Effect<void>;
     readonly afterTurnStartDispatch?: () => Effect.Effect<void>;
     readonly afterStartFailure?: () => Effect.Effect<void>;
@@ -462,7 +464,7 @@ describe("ProviderCommandReactor", () => {
           readEvents: engine.readEvents,
           readThreadEvents: engine.readThreadEvents,
           getThreadReplayStats: engine.getThreadReplayStats,
-          dispatch: (command) => {
+          dispatch: (command, options) => {
             if (command.type === "thread.title.regeneration.complete") {
               titleRegenerationCompletionDispatchAttempts += 1;
               if (
@@ -482,7 +484,12 @@ describe("ProviderCommandReactor", () => {
                   ? input?.beforeTurnStartDispatch
                   : undefined;
             return (before?.() ?? Effect.void).pipe(
-              Effect.andThen(engine.dispatch(command)),
+              Effect.andThen(engine.dispatch(command, options)),
+              Effect.tap(() =>
+                command.type === "thread.session.set" && command.session.status === "ready"
+                  ? (input?.afterReadySessionDispatch?.() ?? Effect.void)
+                  : Effect.void,
+              ),
               Effect.tap(() =>
                 command.type === "thread.activity.append" &&
                 command.activity.kind === "provider.turn.start.failed"
@@ -1754,6 +1761,161 @@ describe("ProviderCommandReactor", () => {
         expect(harness.sendTurn).toHaveBeenCalledTimes(1);
         expect(harness.sendTurn).toHaveBeenCalledWith(
           expect.objectContaining({ input: canceled ? "independent" : first }),
+        );
+      }),
+  );
+
+  effectIt.effect.each(["untargeted", "older turn", "newer adoption"] as const)(
+    "handles an interrupt during an ordinary result batch spawn (%s)",
+    (target) =>
+      Effect.gen(function* () {
+        const spawning = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const released = yield* Deferred.make<void>();
+        const sent = yield* Deferred.make<void>();
+        let beforeRelease: Effect.Effect<void> = Effect.void;
+        const harness = yield* Effect.promise(() =>
+          createHarness({
+            beforeReadySessionDispatch: () => beforeRelease,
+            afterReadySessionDispatch: () => Deferred.succeed(released, undefined).pipe(Effect.asVoid),
+            startSessionEffect: (session) =>
+              Deferred.succeed(spawning, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.as(session),
+              ),
+          }),
+        );
+        const threadId = ThreadId.make("thread-1");
+        harness.sendTurn.mockImplementation(() =>
+          Effect.succeed({ threadId, turnId: asTurnId("turn-1") }).pipe(
+            Effect.tap(() => Deferred.succeed(sent, undefined)),
+          ),
+        );
+        const worker = ThreadId.make("worker");
+        const createdAt = "2026-01-01T00:00:00.000Z";
+        const append = (id: string) => {
+          const messageId = asMessageId(agentPushId(worker, id));
+          return harness.engine.dispatch({
+            type: "thread.message.user.append",
+            commandId: CommandId.make(messageId),
+            threadId,
+            message: {
+              messageId,
+              text: "Result " + id,
+              attachments: [],
+              source: { kind: "agent", threadId: worker, replyPath: [threadId, worker] },
+            },
+            createdAt,
+          });
+        };
+        const deliver = () =>
+          harness.runEffect(
+            Effect.gen(function* () {
+              const reactor = yield* AgentCompletionReactor.AgentCompletionReactor;
+              yield* reactor.start();
+              yield* reactor.drain;
+            }).pipe(
+              Effect.scoped,
+              Effect.provide(AgentCompletionReactor.layer),
+              Effect.provideService(OrchestrationEngineService, harness.engine),
+            ),
+          );
+        yield* append("one");
+        yield* append("two");
+        yield* Effect.promise(deliver);
+        yield* Deferred.await(spawning);
+        yield* harness.engine.dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("interrupt-in-spawn"),
+          threadId,
+          ...(target === "older turn" ? { turnId: asTurnId("old") } : {}),
+          createdAt,
+        });
+        const newer = asTurnId("newer");
+        if (target === "newer adoption") {
+          // Adopt a different turn between the adapter check and the ready write.
+          beforeRelease = harness.engine
+            .dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("adopt-newer"),
+              threadId,
+              session: {
+                threadId,
+                status: "running",
+                providerName: "codex",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                runtimeMode: "approval-required",
+                activeTurnId: newer,
+                lastError: null,
+                updatedAt: createdAt,
+              },
+              createdAt,
+            })
+            .pipe(Effect.orDie, Effect.asVoid);
+        }
+        yield* Deferred.succeed(release, undefined);
+        yield* Deferred.await(target === "older turn" ? sent : released);
+        yield* Effect.promise(harness.drain);
+        const pending = yield* Effect.promise(harness.readPendingTurnStarts);
+        if (target === "older turn") {
+          expect(pending).toEqual([{ threadId }]);
+          expect(harness.interruptTurn).not.toHaveBeenCalled();
+          expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+          expect(harness.sendTurn).toHaveBeenCalledWith(
+            expect.objectContaining({ input: expect.stringContaining("Result two") }),
+          );
+          // The provider may also publish adoption before the queued
+          // interrupt runs. The pending row no longer protects the batch.
+          const adopted = asTurnId("adopted-batch");
+          yield* harness.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("adopt-batch"),
+            threadId,
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "approval-required",
+              activeTurnId: adopted,
+              lastError: null,
+              updatedAt: createdAt,
+            },
+            createdAt,
+          });
+          expect(yield* Effect.promise(harness.readPendingTurnStarts)).toEqual([]);
+          for (const turnId of [asTurnId("stale"), adopted]) {
+            yield* harness.engine.dispatch({
+              type: "thread.turn.interrupt",
+              commandId: CommandId.make("interrupt-" + turnId),
+              threadId,
+              turnId,
+              createdAt,
+            });
+            yield* Effect.promise(harness.drain);
+            expect(harness.interruptTurn).toHaveBeenCalledTimes(turnId === adopted ? 1 : 0);
+          }
+          return;
+        }
+        expect(pending).toEqual([]);
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        const current = yield* harness.snapshotQuery
+          .getThreadShellById(threadId)
+          .pipe(Effect.map(Option.getOrThrow));
+        if (target === "newer adoption") {
+          expect(current.session?.status).toBe("running");
+          expect(current.session?.activeTurnId).toBe(newer);
+          return;
+        }
+        expect(current.session?.status).toBe("ready");
+        yield* append("independent");
+        yield* Effect.promise(deliver);
+        expect(yield* Effect.promise(harness.readPendingTurnStarts)).toEqual([{ threadId }]);
+        yield* Deferred.await(sent);
+        yield* Effect.promise(harness.drain);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        expect(harness.sendTurn).toHaveBeenCalledWith(
+          expect.objectContaining({ input: expect.stringContaining("Result independent") }),
         );
       }),
   );
@@ -4052,6 +4214,108 @@ describe("ProviderCommandReactor", () => {
     Option.getOrUndefined(
       await harness.runEffect(harness.sessionDirectory.getBinding(ThreadId.make("thread-1"))),
     )?.runtimePayload;
+
+  it("reconciles 636 handled pushes and batches distinct pending asks across two recipients", async () => {
+    const h = await createHarness({ secondThread: true });
+    const sql = await h.runEffect(Effect.service(SqlClient.SqlClient));
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const recipients = [ThreadId.make("thread-1"), ThreadId.make("thread-2")];
+    // Old starts can have other command ids. The exact adopted, completed
+    // recipient turn survives in the projection even without a cp-start receipt.
+    for (const threadId of recipients) {
+      const worker = ThreadId.make("worker-" + threadId);
+      const source = { kind: "agent" as const, threadId: worker, replyPath: [threadId, worker] };
+      for (let i = 0; i < 321; i++) {
+        const messageId = MessageId.make(agentPushId(worker, "ask-" + i));
+        const text = formatAgentResult({
+          agentTitle: "Worker",
+          agentThreadId: worker,
+          outcome:
+            i === 320 ? { kind: "failed", lastError: "Build blocked" } : { kind: "finished" },
+          text: i < 318 ? "Already handled " + i : i === 320 ? "Need a decision." : "Same answer.",
+          questions: i === 320 ? ["Which build?"] : [],
+        });
+        await h.runEffect(
+          h.engine.dispatch({
+            type: "thread.message.user.append",
+            commandId: CommandId.make(messageId),
+            threadId,
+            message: { messageId, text, attachments: [], source },
+            createdAt,
+          }),
+        );
+      }
+      await h.runEffect(sql`
+        INSERT INTO projection_turns
+          (thread_id,turn_id,pending_message_id,state,requested_at,started_at,completed_at,checkpoint_files_json)
+        SELECT thread_id,'prior-' || message_id,message_id,'completed',${createdAt},${createdAt},${createdAt},'[]'
+        FROM projection_thread_messages WHERE thread_id = ${threadId}
+        ORDER BY rowid LIMIT 318
+      `);
+    }
+    // Drain every actual provider call through adoption and completion.
+    // Reconstructing the reactor then proves the receipts survive restart.
+    const drainResults = () =>
+      h.runEffect(
+        Effect.gen(function* () {
+          const reactor = yield* AgentCompletionReactor.AgentCompletionReactor;
+          yield* reactor.start();
+          let consumed = h.sendTurn.mock.calls.length;
+          while (true) {
+            yield* reactor.drain;
+            yield* Effect.promise(h.drain);
+            if (consumed === h.sendTurn.mock.calls.length) break;
+            const calls = h.sendTurn.mock.calls.slice(consumed);
+            for (const [input] of calls) {
+              const { threadId } = input as { threadId: ThreadId };
+              consumed++;
+              if (consumed > 642) throw new Error("A result was delivered twice");
+              for (const status of ["running", "ready"] as const) {
+                yield* h.engine.dispatch({
+                  type: "thread.session.set",
+                  commandId: CommandId.make("adopt-" + consumed + status),
+                  threadId,
+                  createdAt,
+                  session: {
+                    threadId,
+                    status,
+                    providerName: "codex",
+                    providerInstanceId: ProviderInstanceId.make("codex"),
+                    runtimeMode: "approval-required",
+                    activeTurnId: status === "running" ? asTurnId("adopt-" + consumed) : null,
+                    lastError: null,
+                    updatedAt: createdAt,
+                  },
+                });
+              }
+            }
+          }
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(AgentCompletionReactor.layer),
+          Effect.provideService(OrchestrationEngineService, h.engine),
+        ),
+      );
+    await drainResults();
+    await drainResults();
+    const requests = h.sendTurn.mock.calls.map(
+      ([value]) => value as { input: string; threadId: ThreadId },
+    );
+    expect(requests).toHaveLength(2);
+    expect(requests.map((request) => request.threadId).sort()).toEqual(recipients);
+    for (const request of requests) {
+      expect(request.input).not.toContain("Already handled");
+      expect(request.input.split("Same answer.")).toHaveLength(3);
+      expect(request.input).toContain("Build blocked");
+      expect(request.input).toContain("Which build?");
+      expect(request.input).toContain("Never reopen completed or unlinked work");
+    }
+    const receipts = await h.runEffect(sql`
+      SELECT COUNT(*) AS total FROM orchestration_command_receipts
+      WHERE command_id GLOB 'cp-start:cp-push:*' AND status = 'accepted'
+    `);
+    expect(receipts[0]?.total).toBe(642);
+  });
 
   async function checkQueuedResults(
     harness: Awaited<ReturnType<typeof createHarness>>,

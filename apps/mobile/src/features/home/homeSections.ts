@@ -110,7 +110,7 @@ export interface HomeAgentItem {
   readonly titleState: SidebarTitleState;
   readonly key: string;
   readonly item: ThreadListV2Item;
-  /** Pinned agents are standing agents: pin glyph, no Settle. */
+  /** Standing agents show a pin and offer Unpin separately from Settle. */
   readonly standing: boolean;
   readonly snoozeWakeLabelText: string | undefined;
   /** Move up/down within the Project's standing or active agents; null on parked rows and while searching. */

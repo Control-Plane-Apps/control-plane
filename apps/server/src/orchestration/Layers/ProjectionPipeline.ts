@@ -3,6 +3,7 @@ import {
   projectionEvent,
   ApprovalRequestId,
   isImportedAgentSessionMessageId,
+  isAgentPushMessageId,
   UserInputAttachmentAnswerPayload,
   type ChatAttachment,
   type OrchestrationEvent,
@@ -1512,7 +1513,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
                 event.payload.session.status === "ready"
                   ? yield* projectionTurnRepository.getPendingTurnStartByThreadId(event.payload)
                   : Option.none();
-              if (Option.isNone(pending) || !pending.value.owesResult) {
+              if (
+                Option.isNone(pending) ||
+                (!pending.value.owesResult && !isAgentPushMessageId(pending.value.messageId))
+              ) {
                 yield* projectionTurnRepository.deletePendingTurnStartByThreadId({
                   threadId: event.payload.threadId,
                 });
@@ -1704,14 +1708,19 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
 
         case "thread.turn-interrupt-requested": {
           if (event.payload.turnId === undefined) {
-            // A manager can cancel before provider adoption. Its Stop id
-            // identifies the exact request even without a native turn id.
-            if (!event.commandId?.startsWith(AGENT_STOP_PREFIX)) return;
             const pending = yield* projectionTurnRepository.getPendingTurnStartByThreadId(
               event.payload,
             );
             if (Option.isNone(pending)) return;
             const { messageId } = pending.value;
+            // In stream order this is the result waiting for adoption when
+            // Stop committed. A later start owns a different pending slot.
+            if (isAgentPushMessageId(messageId)) {
+              yield* projectionTurnRepository.deletePendingTurnStartByThreadId(event.payload);
+              return;
+            }
+            // Managed requests require the exact manager Stop id.
+            if (!event.commandId?.startsWith(AGENT_STOP_PREFIX)) return;
             const message = yield* projectionThreadMessageRepository.getByMessageId({ messageId });
             if (Option.isNone(message) || message.value.threadId !== event.payload.threadId) return;
             const source = message.value.source;

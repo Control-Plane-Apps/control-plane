@@ -416,6 +416,17 @@ it.effect("scopes linked creators to the home project and keeps absent owners bl
       state: "open",
       lastPhase: "completed",
     } as const;
+    // A linked result later in a batch must carry its own hold, even
+    // when the batch head has no placement or Status link.
+    const head = "cp-push:other:prior";
+    const mixed = yield* readyWorkContext({
+      threadId: coordinator,
+      messageId: head,
+      batch: [head, input.messageId],
+      linkedWorkers: [{ ...linked, unreachableSince: at }],
+    });
+    assert.include(mixed, '"blocked":"worker unavailable"');
+    assert.include(mixed, '"review":[]');
     const missing = yield* readyWorkContext({
       ...input,
       linkedWorkers: [{ ...linked, homeProjectId: "other", creatorThreadId: "secret" }],

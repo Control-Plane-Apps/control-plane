@@ -25,6 +25,7 @@ interface ScopedThreadLike {
   readonly environmentId: EnvironmentId;
   readonly id: ThreadId;
   readonly remoteAgent?: StatusRemoteAgent;
+  readonly pinnedAt?: string | null | undefined;
 }
 
 export type RollupThread = ScopedThreadLike &
@@ -56,8 +57,8 @@ export interface AssistantAgentRow<T> {
 
 /**
  * An expanded Project's agents in rendered order: standing, active, snoozed,
- * then the settled page. The open thread never hides behind the settled
- * button, the same exception the settled tail makes.
+ * then the settled page. Keep an open one-off visible, but an explicitly
+ * settled standing role leaves the active list even when it is open.
  */
 export function visibleAssistantAgentRows<T extends ScopedThreadLike>(
   sections: AssistantAgentSections<T>,
@@ -69,7 +70,7 @@ export function visibleAssistantAgentRows<T extends ScopedThreadLike>(
     const routeThread = localSettled
       .slice(settled.length)
       .find((thread) => threadKeyOf(thread) === options.routeThreadKey);
-    if (routeThread !== undefined) settled.push(routeThread);
+    if (routeThread !== undefined && routeThread.pinnedAt == null) settled.push(routeThread);
   }
   const rows: AssistantAgentRow<T>[] = [];
   for (const thread of sections.standing) rows.push({ thread, section: "pinned" });

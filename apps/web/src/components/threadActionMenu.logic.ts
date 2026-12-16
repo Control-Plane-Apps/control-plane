@@ -36,8 +36,6 @@ export type ThreadActionMenuId =
 
 /** Menu state for a Project agent (any thread in a Project other than its coordinator). */
 export interface ThreadActionMenuAgentState {
-  /** Pinned: a standing agent, which never settles until unpinned. */
-  readonly isStanding: boolean;
   /** The agent has a session to stop. */
   readonly canStop: boolean;
   /** Only a Local thread can coordinate. */
@@ -56,7 +54,6 @@ export function resolveThreadActionMenuAgent(
 ): ThreadActionMenuAgentState | undefined {
   if (assistantThreadRole(project, thread.id) !== "agent") return undefined;
   return {
-    isStanding: thread.pinnedAt != null,
     canStop: thread.session !== null && thread.session.status !== "stopped",
     canBeCoordinator: thread.worktreePath === null,
   };
@@ -88,8 +85,8 @@ export interface ThreadActionMenuState {
   };
   readonly snoozePresets: ReadonlyArray<SnoozePreset>;
   /**
-   * Present for a Project agent: branch and workspace-filter items go, a
-   * standing agent loses Settle, and Set as coordinator and Stop agent join.
+   * Present for a Project agent: replaces branch and workspace-filter items
+   * with Set as coordinator and Stop agent.
    */
   readonly agent?: ThreadActionMenuAgentState | undefined;
 }
@@ -120,11 +117,7 @@ export function buildThreadActionMenuItems(
             : { id: "pin" as const, label: "Pin thread", icon: "pin" },
         ]
       : []),
-    // Both lifecycle actions stay available on pinned threads: settling
-    // clears the pin ("done" beats "keep on top"), and snoozing hides the
-    // card until wake with the pin intact. A standing agent is the exception:
-    // it never settles, so Unpin is its way out.
-    ...(state.supports.settlement && !agent?.isStanding
+    ...(state.supports.settlement
       ? [
           state.isSettled
             ? { id: "unsettle" as const, label: "Un-settle thread", icon: "circle-check" }

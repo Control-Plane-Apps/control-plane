@@ -32,7 +32,10 @@ import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts
 import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
 import { makeScriptedReach } from "../reach/testReach.ts";
 import { makePlacedAgentPeerHost } from "../reach/placedAgentPeers.ts";
-import { ProjectionThreadMessageRepositoryLive } from "../persistence/Layers/ProjectionThreadMessages.ts";
+import {
+  resultBatch,
+  ProjectionThreadMessageRepositoryLive,
+} from "../persistence/Layers/ProjectionThreadMessages.ts";
 import {
   localOnlyRemoteAgents,
   makeFakePeer,
@@ -655,7 +658,7 @@ describe("AgentCompletionReactor", () => {
   );
 
   test(
-    "holds results for a busy recipient and starts them one at a time in order",
+    "holds results for a busy recipient and delivers both in order with one start",
     Effect.gen(function* () {
       const f = yield* makeFixture;
       yield* f.createProject;
@@ -685,7 +688,10 @@ describe("AgentCompletionReactor", () => {
           yield* drain;
           assert.deepStrictEqual(yield* f.receipts("cp-start:"), [
             `accepted cp-start:${firstPush}`,
+            `accepted cp-start:${secondPush}`,
           ]);
+          assert.strictEqual(yield* f.turnStartsOf(firstPush), 1);
+          assert.strictEqual(yield* f.turnStartsOf(secondPush), 0);
 
           yield* f.finishTurn(COORDINATOR, T("turn-first-push"), "Noted.");
           yield* drain;
@@ -1455,6 +1461,44 @@ describe("AgentCompletionReactor", () => {
   );
 
   test(
+    "retries the only failed push on idle after Move to Tasks without restarting",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.createProject;
+      const worker = A("markerless-worker");
+      const request = M("markerless-request");
+      const messageId = pushIdOf(worker, request);
+      yield* f.createThread(worker, "Worker", { createdBy: COORDINATOR });
+      yield* f.request(worker, request, COORDINATOR);
+      yield* f.finishTurn(worker, T("worker-turn"), "Needs review.");
+      yield* f.withReactor((drain) =>
+        Effect.gen(function* () {
+          assert.strictEqual(yield* f.turnStartsOf(messageId), 1);
+          yield* f.dispatch({
+            type: "project.meta.update",
+            commandId: CommandId.make(f.nextId("move-to-tasks")),
+            projectId: PROJECT,
+            assistant: null,
+          });
+          yield* f.setSession(COORDINATOR, "starting", null);
+          yield* f.appendActivity(COORDINATOR, "provider.turn.start.failed", {
+            requestId: messageId,
+            detail: "Temporary provider failure",
+          });
+          yield* drain;
+          assert.isEmpty(yield* f.receipts("cp-retry:"));
+          yield* f.setSession(COORDINATOR, "ready", null);
+          yield* drain;
+          assert.strictEqual(yield* f.turnStartsOf(messageId), 2);
+          assert.deepStrictEqual(yield* f.receipts("cp-retry:"), [
+            `accepted cp-retry:${messageId}`,
+          ]);
+        }),
+      );
+    }),
+  );
+
+  test(
     "still starts held deliveries after Move to Tasks, across a restart",
     Effect.gen(function* () {
       const f = yield* makeFixture;
@@ -1496,6 +1540,10 @@ describe("AgentCompletionReactor", () => {
         `accepted cp-start:${pushId}`,
         `accepted cp-start:${heldSend}`,
       ]);
+      // A cold orphan is discovered even after the Project marker is gone.
+      yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+      yield* f.withReactor(() => Effect.void);
+      assert.strictEqual(yield* f.turnStartsOf(pushId), 2);
       // A plain workspace owes no new results.
       assert.deepStrictEqual(yield* f.receipts(`cp-push:${standing}`), []);
     }),
@@ -1587,6 +1635,75 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
       }
       return pushIdOf(agent, M(`request-${index}`));
     });
+
+  test(
+    "retries the same batch only on cold recovery and keeps scheduled work in FIFO order",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.createProject;
+      const read = resultBatch(yield* SqlClient.SqlClient);
+      const ids = [M("cp-push:worker:a"), M("cp-push:worker:b"), M("cp-push:worker:c")];
+      const schedule = scheduled("boundary");
+      const handled = M("cp-push:worker:already-handled");
+      for (const messageId of [ids[0]!, handled, ids[1]!, schedule, ids[2]!]) {
+        if (messageId === schedule) yield* appendScheduled(f, COORDINATOR, schedule);
+        else
+          yield* f.dispatch({
+            type: "thread.message.user.append",
+            commandId: CommandId.make(messageId),
+            threadId: COORDINATOR,
+            message: {
+              messageId,
+              text: "Needs review.",
+              attachments: [],
+              source: {
+                kind: "agent",
+                threadId: A("worker"),
+                replyPath: [COORDINATOR, A("worker")],
+              },
+            },
+            createdAt: NOW,
+          });
+      }
+      // The same text, delivered by an older command id. Only this exact
+      // completed message may be skipped, even though it lies inside the batch.
+      yield* f.startTurn(COORDINATOR, handled);
+      yield* f.finishTurn(COORDINATOR, T("previous"), "Already done.");
+      const head = ids[0]!;
+      yield* f.withReactor(() => Effect.void);
+      assert.lengthOf(yield* f.activities(COORDINATOR, "agent-results.reconciled"), 1);
+      assert.deepStrictEqual(
+        (yield* read({ messageId: head })).map((m) => m.messageId),
+        ids.slice(0, 2),
+      );
+      yield* TestClock.setTime(Date.parse(NOW) + 86400000);
+      yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set([COORDINATOR]));
+      yield* f.withReactor(() => Effect.void);
+      assert.strictEqual(yield* f.turnStartsOf(schedule), 0);
+      assert.strictEqual(yield* f.turnStartsOf(head), 1);
+      yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+      yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+      yield* f.withReactor((drain) =>
+        Effect.gen(function* () {
+          assert.strictEqual(yield* f.turnStartsOf(head), 2);
+          assert.deepStrictEqual(
+            (yield* read({ messageId: head })).map((m) => m.messageId),
+            ids.slice(0, 2),
+          );
+          yield* f.finishTurn(COORDINATOR, T("retried"), "Done");
+          yield* drain;
+          assert.strictEqual(yield* f.turnStartsOf(schedule), 1);
+          assert.strictEqual(yield* f.turnStartsOf(ids[2]!), 0);
+          yield* f.finishTurn(COORDINATOR, T("scheduled"), "Done");
+          yield* drain;
+        }),
+      );
+      assert.strictEqual(yield* f.turnStartsOf(ids[1]!), 0);
+      assert.strictEqual(yield* f.turnStartsOf(ids[2]!), 1);
+      assert.strictEqual(yield* f.turnStartsOf(handled), 1);
+      assert.lengthOf(yield* f.userMessages(COORDINATOR), 5);
+    }),
+  );
 
   test(
     "recovers a pre-upgrade seventh result on startup without new input or another notice",
@@ -2703,6 +2820,24 @@ describe("Causal agent replies", () => {
       assert.lengthOf(yield* f.userMessages(COORDINATOR), 1);
       yield* f.send(f.worker, f.other, "Independent");
       assert.lengthOf(yield* f.userMessages(f.other), 1);
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  );
+
+  it.effect("preserves the return edge for every worker in a batch", () =>
+    Effect.gen(function* () {
+      const f = yield* helpers;
+      for (const worker of [f.worker, f.other]) {
+        yield* f.request(worker, M("ask-" + worker), COORDINATOR);
+        yield* f.finishTurn(worker, T("finished-" + worker), "Same response");
+      }
+      yield* f.withReactor(() => Effect.void);
+      assert.lengthOf(yield* f.receipts("cp-start:cp-push:"), 2);
+      yield* f.beginTurn(COORDINATOR, T("combined"));
+      for (const worker of [f.worker, f.other]) {
+        const error = yield* f.send(COORDINATOR, worker, "Again").pipe(Effect.flip);
+        assert.strictEqual(error._tag, "ThreadSendFailedError");
+        assert.lengthOf(yield* f.userMessages(worker), 1);
+      }
     }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
   );
 

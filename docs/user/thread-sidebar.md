@@ -65,8 +65,8 @@ files directly; see [Attach files](./composer.md#attach-files).
 On web and desktop, pinning or unpinning a thread keeps the sidebar at your current
 scroll position instead of following the thread to its new place in the list.
 
-Pinning does not prevent automatic settlement. Settling a thread removes its pin. In a
-[Project](./projects.md#agents), a pinned agent is a standing agent and never settles.
+In a Tasks folder, settling a thread removes its pin. In a [Project](./projects.md#agents),
+a pinned agent keeps its pin when you settle it and returns to its pinned position when it wakes.
 
 On web and desktop, expand a workspace folder and drag a thread up or down to change
 its order within that workspace. Pinned threads reorder among pins, and active threads
@@ -132,7 +132,8 @@ sending an answer or restarting the agent.
 By default, environments settle inactive threads after three days and settle
 threads whose pull request merged. A closed pull request can also settle an idle
 thread. Work in progress, pending questions or approvals, and live background work
-prevent automatic settlement. A Project's coordinator and standing agents never settle. An open pull request does not prevent inactivity
+prevent automatic settlement. Project coordinators cannot settle. Standing agents settle only by
+explicit choice. An open pull request does not prevent inactivity
 settlement, but an old closed or merged pull request does not settle work you
 resumed after it closed.
 

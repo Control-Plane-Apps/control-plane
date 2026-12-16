@@ -52,8 +52,10 @@ coordinator to start it for you (see [Delegate to agents](#delegate-to-agents)).
 Local in the Project folder and use the Project's default model, unless you ask the coordinator
 for another.
 
-Pin an agent to make it a standing agent: a reused role that never settles. Unpin it to turn it
-back into a one-off agent that you can settle when its work is done. Snoozing keeps the pin.
+Pin an agent to make it a standing agent. Standing agents never settle automatically.
+You or the Project coordinator can settle an idle agent, including a pinned manager.
+Settling moves it out of active work and keeps its history, pin and assigned agents.
+Send a message to wake it, or choose **Un-settle thread**. Unpin it to make it a one-off agent.
 
 A standing agent's role can live in `<slug>/AGENTS.md` inside the Project folder, where `<slug>`
 is the agent's title in lowercase with dashes. An agent titled `Sales Ops` uses

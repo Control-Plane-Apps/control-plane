@@ -69,22 +69,20 @@ export function requireNotCoordinator(
     : Effect.void;
 }
 
-/** Settling would hide the coordinator and silently unpin a standing agent. */
-export function requireSettleable(
+/** A standing agent's pin grants its role, including management of its children. */
+export function resolveSettlementPinPolicy(
   readModel: OrchestrationReadModel,
-  threadId: ThreadId,
-  commandType: OrchestrationCommand["type"],
-): Effect.Effect<void, OrchestrationCommandInvariantError> {
-  const thread = findThread(readModel, threadId);
-  if (thread === undefined) return Effect.void;
+  thread: OrchestrationThread,
+  commandType: "thread.settle" | "thread.auto-settle",
+): Effect.Effect<"preserve" | "clear", OrchestrationCommandInvariantError> {
   const project = findThreadProject(readModel, thread);
-  if (assistantThreadRole(project, threadId) === "coordinator") {
+  if (assistantThreadRole(project, thread.id) === "coordinator") {
     return Effect.fail(invariant(commandType, "Coordinators do not settle."));
   }
-  if (isStandingAgent(project, thread)) {
-    return Effect.fail(invariant(commandType, "Standing agents do not settle. Unpin to settle."));
-  }
-  return Effect.void;
+  if (!isStandingAgent(project, thread)) return Effect.succeed("clear" as const);
+  return commandType === "thread.auto-settle"
+    ? Effect.fail(invariant(commandType, "Standing agents do not settle automatically."))
+    : Effect.succeed("preserve" as const);
 }
 
 /** An agent's creator is a live thread of the same Project. */

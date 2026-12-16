@@ -161,13 +161,22 @@ describe("Project agent menu", () => {
   const item = (items: ReturnType<typeof menuFor>, id: string) =>
     items.find((candidate) => candidate.id === id);
 
-  it("gives a standing agent Unpin and no Settle", () => {
+  it("offers Settle independently of Unpin for standing agents", () => {
     const items = menuFor(agentThread({ pinnedAt: "2026-09-28T00:00:00.000Z" }));
     const menuIds = items.map((candidate) => candidate.id);
     expect(menuIds).toContain("unpin");
     expect(menuIds).toContain("snooze");
-    expect(menuIds).not.toContain("settle");
+    expect(menuIds).toContain("settle");
     expect(menuIds).not.toContain("unsettle");
+  });
+
+  it("offers Un-settle for a settled manager while keeping Unpin separate", () => {
+    const items = menuFor(agentThread({ pinnedAt: "2026-09-28T00:00:00.000Z" }), {
+      ...baseState,
+      isSettled: true,
+    });
+    expect(items.map((entry) => entry.id)).toEqual(expect.arrayContaining(["unpin", "unsettle"]));
+    expect(item(items, "settle")).toBeUndefined();
   });
 
   it("gives a one-off agent Pin and Settle", () => {

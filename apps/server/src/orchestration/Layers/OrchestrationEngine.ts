@@ -1,4 +1,5 @@
 import type {
+  MessageId,
   OrchestrationClientOrigin,
   OrchestrationEvent,
   OrchestrationReadModel,
@@ -49,6 +50,7 @@ import {
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
 import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
+import { AGENT_DELIVERY_START_PREFIX } from "../agentProtocol.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
@@ -63,8 +65,12 @@ const isOrchestrationCommandPreviouslyRejectedError = Schema.is(
 );
 const isOrchestrationCommandIdConflictError = Schema.is(OrchestrationCommandIdConflictError);
 
+const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
+
 interface CommandEnvelope {
   command: OrchestrationCommand;
+  additionalAgentResults: readonly MessageId[];
+  canceledPushSequence: number | undefined;
   origin: OrchestrationClientOrigin | undefined;
   result: Deferred.Deferred<{ sequence: number }, OrchestrationDispatchError>;
   startedAtMs: number;
@@ -373,6 +379,33 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   projectId: envelope.command.projectId,
                 });
               }
+              // A forked send can observe Stop just before another turn starts.
+              // Recheck ownership in the transaction that would publish ready.
+              if (
+                envelope.canceledPushSequence !== undefined &&
+                envelope.command.type === "thread.session.set"
+              ) {
+                const { threadId, session } = envelope.command;
+                const owned = yield* sql`
+                  SELECT 1 FROM projection_thread_sessions
+                  WHERE thread_id = ${threadId} AND status = 'starting' AND active_turn_id IS NULL
+                    AND provider_instance_id = ${session.providerInstanceId ?? null}
+                    AND NOT EXISTS (
+                      SELECT 1 FROM orchestration_events
+                      WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
+                        AND sequence > ${envelope.canceledPushSequence}
+                        AND event_type IN ('thread.turn-start-requested', 'thread.session-stop-requested')
+                    )
+                `;
+                if (!owned.length) {
+                  return {
+                    committedEvents: [],
+                    attachmentCleanups: [],
+                    lastSequence: dispatchStartSequence,
+                    nextCommandReadModel: commandReadModel,
+                  } as const;
+                }
+              }
               // Check every affected Project inside the same write transaction as
               // the events. This includes new threads and multi-aggregate commands.
               const projectIds = new Set<string>();
@@ -443,6 +476,19 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 status: "accepted",
                 error: null,
               });
+
+              // A shared result_sequence identifies the complete batch, including
+              // on retry. INSERT (never upsert) makes a competing claim roll back
+              // the entire start, without overwriting a Stop or prior delivery.
+              if (envelope.additionalAgentResults.length) {
+                yield* sql`
+                  INSERT INTO orchestration_command_receipts
+                    (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+                  SELECT ${AGENT_DELIVERY_START_PREFIX} || value, 'thread', ${lastSavedEvent.aggregateId},
+                         ${lastSavedEvent.occurredAt}, ${lastSavedEvent.sequence}, 'accepted'
+                  FROM json_each(${yield* encodeResultIds(envelope.additionalAgentResults).pipe(Effect.orDie)})
+                `;
+              }
 
               return {
                 committedEvents,
@@ -598,6 +644,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       yield* Queue.offer(commandQueue, {
         command,
         origin: options?.origin,
+        additionalAgentResults: options?.additionalAgentResults ?? [],
+        canceledPushSequence: options?.canceledPushSequence,
         movePermit: yield* ProjectMovePermitRef,
         result,
         startedAtMs: yield* Clock.currentTimeMillis,

@@ -355,7 +355,7 @@ function SidebarAssistantRow(props: {
     props.onOpen(project);
   };
 
-  // Settled agents live in the settled view; only the open one stays listed.
+  // Only an open one-off agent stays listed here after settlement.
   const { rows } = expanded
     ? visibleAssistantAgentRows(model.sections, {
         settledCount: 0,

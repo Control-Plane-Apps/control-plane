@@ -270,6 +270,23 @@ describe("buildHomeSections partition", () => {
     }
   });
 
+  it("moves a settled manager out of Home and restores the standing row on wake", () => {
+    const manager = thread("manager", personal.id, { pinnedAt: NOW });
+    const home = (row: EnvironmentThreadShell) =>
+      input({
+        projects: [personal],
+        threads: [row],
+        expandedAssistantKeys: new Set([personalKey]),
+      });
+    const parked = home({ ...manager, ...settled });
+    expect(trace(buildHomeSections(parked).items)).not.toContain("agent:manager");
+    const groups = buildSettledProjectGroups({ assistants: parked.partition.assistants, now: NOW });
+    expect(groups[0]?.threads[0]).toMatchObject({ id: manager.id, pinnedAt: NOW });
+    expect(buildHomeSections(home(manager)).items).toContainEqual(
+      expect.objectContaining({ type: "agent", standing: true }),
+    );
+  });
+
   it("finds settled local and placed agents in search and Settled while keeping them off the default list", () => {
     const local = thread("review local", personal.id, settled);
     const remote = thread("review remote", "peer-repo", { environmentId: otherEnv });

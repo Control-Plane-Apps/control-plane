@@ -98,7 +98,8 @@ import {
   type ThreadTitleMessage,
 } from "../../textGeneration/ThreadTitleContext.ts";
 import { canReplaceThreadTitle, DEFAULT_THREAD_TITLE } from "../threadTitles.ts";
-import { agentPushId, agentStopId } from "../agentProtocol.ts";
+import { resultBatch } from "../../persistence/Layers/ProjectionThreadMessages.ts";
+import { AGENT_PUSH_MESSAGE_PREFIX, agentPushId, agentStopId } from "../agentProtocol.ts";
 import { openStatusesForAgent } from "../statusFreshness.ts";
 import { AGENT_PEER_FYI_KIND, peerFyiDigest } from "../agentPeers.ts";
 import {
@@ -253,6 +254,7 @@ function buildGeneratedWorktreeBranchName(raw: string): string {
 const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const sql = yield* SqlClient.SqlClient;
+  const readResults = resultBatch(sql);
   const rotation = sessionRotation(sql);
   const placements = Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore));
   const orchestrationEngine = yield* OrchestrationEngineService;
@@ -1485,6 +1487,7 @@ const make = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly messageId: MessageId;
     readonly turnSequence: number;
+    readonly batch?: readonly MessageId[];
     readonly messageText: string;
     readonly peerDigest?: string;
     readonly moved?: boolean;
@@ -1570,6 +1573,7 @@ const make = Effect.gen(function* () {
               readyWorkContext({
                 threadId: input.threadId,
                 messageId: input.messageId,
+                batch: input.batch,
                 linkedWorkers,
               }),
             ),
@@ -2335,10 +2339,19 @@ const make = Effect.gen(function* () {
     if (blockedSwitch !== undefined) {
       return yield* appendTurnStartFailure("Provider switch failed", blockedSwitch);
     }
-    const providerText = projectComposerContextForProvider({
-      text: message.text,
-      records: message.context?.records ?? [],
-    });
+    const results = isAgentPushMessageId(event.payload.messageId)
+      ? yield* readResults({ messageId: event.payload.messageId }).pipe(
+          Effect.catchCause((cause) => recoverTurnStartFailure(cause).pipe(Effect.as(null))),
+        )
+      : [];
+    if (!results) return;
+    const batched = results.length > 1;
+    const providerText = batched
+      ? results.map((item, index) => `[${index + 1}/${results.length}] ${item.text}`).join("\n\n")
+      : projectComposerContextForProvider({
+          text: message.text,
+          records: message.context?.records ?? [],
+        });
     const peerDigest = providerText.startsWith("/")
       ? undefined
       : yield* coordinatorPeerDigest({
@@ -2350,6 +2363,7 @@ const make = Effect.gen(function* () {
       threadId: event.payload.threadId,
       messageId: event.payload.messageId,
       turnSequence: event.sequence,
+      ...(batched ? { batch: results.map((item) => item.messageId) } : {}),
       ...(peerDigest ? { peerDigest } : {}),
       moved: Boolean(handoffTranscript),
       messageText: [
@@ -2382,17 +2396,20 @@ const make = Effect.gen(function* () {
       thread.projectId,
       Effect.gen(function* () {
         const { guard, request } = sendTurnRequest.value;
-        const note = yield* resultStatusNote(
-          thread.projectId,
-          thread.id,
-          event.payload.messageId,
-          message.source?.kind === "agent" ? message.source.threadId : undefined,
-        );
+        const note = batched
+          ? "Control Plane supersedes all Status instructions above. Treat each result separately. Never reopen completed or unlinked work. Before any Status action, verify with cp_status_list that the visible row still lists that worker and matches that request. Otherwise take no Status action. Never repeat an update on retry."
+          : yield* resultStatusNote(
+              thread.projectId,
+              thread.id,
+              event.payload.messageId,
+              message.source?.kind === "agent" ? message.source.threadId : undefined,
+            );
         if (guard) yield* guard;
         else {
           // Stop may have committed while an ordinary session was spawning,
           // before its queued shutdown runs. Match only this managed request
-          // or a shutdown after this start. Human steers need no pending slot.
+          // or a shutdown after this start. For results, the same untargeted
+          // interrupt that bars retry also cancels the entire pending send.
           const owner = message.source?.kind === "agent" ? message.source.replyTo : undefined;
           if (owner || isAgentPushMessageId(event.payload.messageId)) {
             const stopId = owner ? agentStopId(owner, thread.id, event.payload.messageId) : null;
@@ -2402,10 +2419,49 @@ const make = Effect.gen(function* () {
               UNION ALL
               SELECT 1 FROM orchestration_events
               WHERE aggregate_kind = 'thread' AND stream_id = ${thread.id}
-                AND sequence > ${event.sequence} AND event_type = 'thread.session-stop-requested'
+                AND sequence > ${event.sequence}
+                AND (event_type = 'thread.session-stop-requested'
+                  OR (${isAgentPushMessageId(event.payload.messageId) ? 1 : 0} = 1
+                    AND event_type = 'thread.turn-interrupt-requested'
+                    AND json_extract(payload_json, '$.turnId') IS NULL))
               LIMIT 1`;
-            // Skip success hooks and failure retries. Stop owns the transition.
-            if (canceled.length) return yield* Effect.interrupt;
+            if (canceled.length) {
+              // A ready adapter is projected as starting until adoption. An
+              // unsent result has no provider completion to release that slot.
+              if (isAgentPushMessageId(event.payload.messageId)) {
+                const release = Effect.gen(function* () {
+                  const session = (yield* resolveThreadShell(thread.id))?.session;
+                  if (session?.status !== "starting" || session.activeTurnId !== null) return;
+                  const live = (yield* providerService.listSessions()).find(
+                    (item) => item.threadId === thread.id,
+                  );
+                  if (
+                    live?.status !== "ready" ||
+                    live.activeTurnId != null ||
+                    live.providerInstanceId !== session.providerInstanceId ||
+                    stoppingThreadIds.has(thread.id)
+                  ) {
+                    return;
+                  }
+                  const createdAt = DateTime.formatIso(yield* DateTime.now);
+                  yield* orchestrationEngine.dispatch(
+                    {
+                      type: "thread.session.set",
+                      commandId: yield* serverCommandId("provider-session-set"),
+                      threadId: thread.id,
+                      session: { ...session, status: "ready", updatedAt: createdAt },
+                      createdAt,
+                    },
+                    { canceledPushSequence: event.sequence },
+                  );
+                });
+                yield* release.pipe(
+                  Effect.ignore({ log: true, message: "failed to release canceled result startup" }),
+                );
+              }
+              // Skip success hooks and failure retries. Stop owns the transition.
+              return yield* Effect.interrupt;
+            }
           }
         }
         // Dispatch and provider delivery are asynchronous. Never move an old
@@ -2456,6 +2512,21 @@ const make = Effect.gen(function* () {
   const processTurnInterruptRequested = Effect.fn("processTurnInterruptRequested")(function* (
     event: Extract<ProviderIntentEvent, { type: "thread.turn-interrupt-requested" }>,
   ) {
+    // Native interrupts act on the whole session. A delayed interrupt for
+    // an older turn must leave a pending result alone.
+    if (event.payload.turnId !== undefined) {
+      const pending = yield* sql`
+        SELECT 1 FROM projection_turns
+        WHERE thread_id = ${event.payload.threadId} AND state = 'pending' AND turn_id IS NULL
+          AND pending_message_id GLOB ${AGENT_PUSH_MESSAGE_PREFIX + "*"}
+          AND checkpoint_turn_count IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM projection_thread_sessions
+            WHERE thread_id = ${event.payload.threadId} AND active_turn_id = ${event.payload.turnId}
+          )
+        LIMIT 1`;
+      if (pending.length) return;
+    }
     yield* cancelTurnsAfterCompaction(
       event.payload.threadId,
       "Context compaction was interrupted. Send this message again to continue.",
@@ -2465,6 +2536,15 @@ const make = Effect.gen(function* () {
       return;
     }
     const session = thread.session;
+    // Adoption replaces the pending row. A targeted Stop can only act
+    // on the same running turn, even if the send won the race above.
+    if (
+      event.payload.turnId !== undefined &&
+      session?.activeTurnId != null &&
+      session.activeTurnId !== event.payload.turnId
+    ) {
+      return;
+    }
     if (!session || session.status === "stopped") {
       return yield* appendProviderFailureActivity({
         threadId: event.payload.threadId,
