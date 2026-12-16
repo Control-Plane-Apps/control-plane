@@ -1369,3 +1369,124 @@ describe("cp_agent_settle", () => {
     }),
   );
 });
+
+describe("local settlement authority", () => {
+  const sales = makeThread("sales", { pinnedAt: LONG_AGO });
+  const managers = [coordinator, research, sales];
+
+  it.effect("restores local ownership and transfers coordinator authority", () =>
+    Effect.gen(function* () {
+      const threads = [...managers];
+      const creators: Record<string, ThreadId> = {};
+      for (const caller of [research.id, sales.id]) {
+        const h = yield* makeHarness({ caller, threads });
+        const { threadId } = yield* h.create({ title: caller + " worker", message: "Review" });
+        const created = createCommand(h.commands);
+        expect(created.createdByThreadId).toBe(caller);
+        creators[threadId] = created.createdByThreadId!;
+        threads.push(makeThread(threadId, { title: created.title }));
+        const pending = yield* Effect.flip(h.settle({ agent: threadId }));
+        expect(pending._tag).toBe("AgentBusyError");
+      }
+
+      // Rebuild from the two persisted creation identities with the first turns finished.
+      const workers = threads.slice(managers.length);
+      for (const caller of [research.id, sales.id]) {
+        const h = yield* makeHarness({ caller, threads, creators });
+        for (const { id, title } of workers) {
+          if (creators[id] === caller) {
+            const result = yield* h.settle({ agent: title });
+            expect(result).toMatchObject({ threadId: id, settled: true });
+          } else {
+            expect((yield* Effect.flip(h.settle({ agent: id })))._tag).toBe("NotYourAgentError");
+            expect((yield* Effect.flip(h.stop({ agent: title })))._tag).toBe("NotYourAgentError");
+          }
+        }
+        expect(commandTypes(h.commands)).toEqual(["thread.settle"]);
+      }
+
+      const next = makeThread("next");
+      const transferred = {
+        threads: [...threads, next],
+        creators,
+        project: { ...project, assistant: { coordinatorThreadId: next.id } },
+      };
+      const former = yield* makeHarness({ ...transferred, caller: coordinator.id });
+      const current = yield* makeHarness({ ...transferred, caller: next.id });
+      for (const { id } of workers) {
+        yield* Effect.flip(former.settle({ agent: id }));
+        expect(yield* current.settle({ agent: id })).toMatchObject({ threadId: id, settled: true });
+      }
+      expect(former.commands).toEqual([]);
+      expect(commandTypes(current.commands)).toEqual(["thread.settle", "thread.settle"]);
+    }),
+  );
+
+  it.effect("keeps pending decisions, running work and other Projects out of settlement", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({
+        caller: research.id,
+        threads: [
+          ...managers,
+          running("busy"),
+          makeThread("queued"),
+          makeThread("approval", { hasPendingApprovals: true }),
+          makeThread("input", { hasPendingUserInput: true }),
+          makeThread("foreign", { projectId: OTHER_PROJECT_ID }),
+        ],
+        creators: {
+          queued: research.id,
+          busy: research.id,
+          approval: research.id,
+          input: research.id,
+          foreign: research.id,
+        },
+        messages: {
+          queued: [
+            makeMessage("cp-send:queued:held", "user", "Follow up", {
+              kind: "agent",
+              threadId: research.id,
+              threadTitle: research.title,
+              replyTo: research.id,
+            }),
+          ],
+        },
+      });
+      for (const agent of ["busy", "approval", "input", "queued"]) {
+        const busy = yield* Effect.flip(h.settle({ agent, archive: true }));
+        expect(busy._tag).toBe("AgentBusyError");
+      }
+      for (const agent of ["foreign", sales.id, research.id, coordinator.id]) {
+        expect((yield* Effect.flip(h.settle({ agent })))._tag).toBe("NotYourAgentError");
+      }
+      expect(h.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("preserves completed work for the manager after settlement", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({
+        caller: research.id,
+        threads: [...managers, makeThread("worker")],
+        creators: { worker: research.id },
+        messages: {
+          worker: [makeMessage("q", "user", "Review"), makeMessage("a", "assistant", "Ready")],
+        },
+        turns: {
+          worker: [
+            { turnId: "t", request: "q", result: "a", state: "completed", requestedAt: LONG_AGO },
+          ],
+        },
+      });
+      yield* h.settle({ agent: "worker" });
+      expect((yield* h.list()).agents).toEqual([]);
+      expect((yield* h.list({ includeSettled: true })).agents).toMatchObject([
+        { threadId: "worker", settled: true },
+      ]);
+      expect((yield* h.read({ agent: "worker" })).turns).toMatchObject([
+        { request: "Review", result: "Ready" },
+      ]);
+      expect(commandTypes(h.commands)).toEqual(["thread.settle"]);
+    }),
+  );
+});

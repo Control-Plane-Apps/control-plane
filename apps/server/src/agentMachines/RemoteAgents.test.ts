@@ -1181,3 +1181,51 @@ describe("RemoteAgents.send and startQueued", () => {
     }),
   );
 });
+
+describe("RemoteAgents.settle", () => {
+  const stale = makeRecord({ creatorThreadId: "sales", lastPhase: "completed" });
+  const changed = {
+    creator: { creatorThreadId: "research" },
+    project: { homeProjectId: "other" },
+    stop: { stoppingAt: TEST_NOW },
+    approval: { lastPhase: "waiting_for_approval" },
+    input: { lastPhase: "waiting_for_input" },
+    queued: {
+      queuedSends: [{ messageId: "q", text: "Review", replyTo: "sales", queuedAt: TEST_NOW }],
+    },
+    active: {
+      inFlight: {
+        messageId: "new",
+        replyTo: "sales",
+        sentAt: TEST_NOW,
+        baselineTurnId: null,
+        suppressed: false,
+      },
+    },
+  } satisfies Record<string, Partial<typeof stale>>;
+
+  for (const [name, change] of Object.entries(changed)) {
+    it.effect(`rejects a stale idle snapshot when the locked record changed (${name})`, () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness();
+        peer.threads.set(stale.threadId, makePeerThread(stale.threadId));
+        yield* run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            yield* store.put(stale);
+            const snapshot = Option.getOrThrow(yield* store.get(stale.threadId));
+            const current = { ...stale, ...change };
+            yield* store.put(current);
+            yield* Effect.flip(remote.settle(snapshot, { archive: true }));
+            if (name === "creator" || name === "project") {
+              yield* Effect.flip(remote.stop(snapshot, { archive: true }));
+            }
+            expect(peer.commands).toEqual([]);
+            expect(Option.getOrThrow(yield* store.get(stale.threadId))).toEqual(current);
+          }),
+        );
+      }),
+    );
+  }
+});
