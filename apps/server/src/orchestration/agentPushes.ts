@@ -77,6 +77,8 @@ export interface AgentDelivery {
   readonly text: string;
   readonly source: OrchestrationMessageSource | null;
   readonly started: boolean;
+  /** The exact delivery already has a completed recipient turn. */
+  readonly handled: boolean;
   /** The receiving thread's modes, which its turn start carries. */
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
@@ -106,6 +108,7 @@ const AgentDeliveryRow = Schema.Struct({
   text: Schema.String,
   source: Schema.NullOr(Schema.fromJsonString(OrchestrationMessageSource)),
   started: Schema.BooleanFromBit,
+  handled: Schema.BooleanFromBit,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
 });
@@ -497,6 +500,15 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       SELECT m.thread_id AS "threadId", m.message_id AS "messageId", m.text,
              m.source_json AS "source",
              NOT ${notStarted} AS "started",
+             -- A completed recipient turn for this exact message is proof,
+             -- even when an old start used a different command id. A newer
+             -- human reply, elapsed time or settlement proves nothing.
+             (m.message_id GLOB ${pushPattern} AND (m.thread_id, m.message_id) IN (
+               SELECT t.thread_id, t.pending_message_id FROM projection_turns t
+               JOIN projection_threads tr ON tr.thread_id = t.thread_id
+               WHERE tr.project_id = ${projectId} AND t.turn_id IS NOT NULL
+                 AND t.state = 'completed' AND t.pending_message_id GLOB ${pushPattern}
+             )) AS "handled",
              r.runtime_mode AS "runtimeMode", r.interaction_mode AS "interactionMode"
       FROM projection_thread_messages m
       JOIN projection_threads r ON r.thread_id = m.thread_id
@@ -572,6 +584,20 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       FROM projection_thread_messages m
       JOIN projection_threads r ON r.thread_id = m.thread_id
       WHERE r.deleted_at IS NULL AND r.archived_at IS NULL AND ${isDelivery} AND ${notStarted}
+      UNION
+      -- A cold orphan failure can predate this reactor's subscription.
+      -- Include markerless Projects too. findDeliveries still verifies the
+      -- precise adoption, Stop and retry boundaries before starting anything.
+      SELECT r.project_id FROM projection_threads r
+      WHERE r.deleted_at IS NULL AND r.archived_at IS NULL AND EXISTS (
+        SELECT 1 FROM projection_thread_activities a
+        WHERE a.thread_id = r.thread_id AND a.kind = 'provider.turn.start.failed'
+          AND json_extract(a.payload_json, '$.requestId') GLOB ${pushPattern}
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_command_receipts retry
+            WHERE retry.command_id = ${AGENT_DELIVERY_RETRY_PREFIX} || json_extract(a.payload_json, '$.requestId')
+          )
+      )
     `,
   });
 
@@ -761,11 +787,11 @@ export function openMessageQuestions(
 
 /**
  * Whether a delivery may start in a thread: its session is not working, and
- * no sent message is waiting to be adopted. A pending start older than the
- * grace window is treated as lost, as `threadHasQueuedTurnStart` does.
+ * no managed request or result is waiting for adoption. Ordinary prompts
+ * keep the grace window used by `threadHasQueuedTurnStart`.
  */
 export function isDeliveryIdle(
-  session: { readonly status: string } | null,
+  session: { readonly status: string; readonly activeTurnId?: string | null } | null,
   pendingStart: {
     readonly requestedAt: string;
     readonly messageId?: string;
@@ -773,12 +799,14 @@ export function isDeliveryIdle(
   } | null,
   now: string,
 ): boolean {
-  if (session?.status === "starting" || session?.status === "running") return false;
+  if (session?.activeTurnId || session?.status === "starting" || session?.status === "running")
+    return false;
   if (pendingStart === null) return true;
   // An accepted managed request owns the pending slot until adoption, Stop or
   // start failure. Replacing it on age alone misattributes the next reply.
   if (
     pendingStart.owesResult ||
+    pendingStart.messageId?.startsWith(AGENT_PUSH_MESSAGE_PREFIX) ||
     (pendingStart.messageId?.startsWith(AGENT_SEND_MESSAGE_PREFIX) &&
       assistantAskIdOf(pendingStart.messageId) !== null)
   )

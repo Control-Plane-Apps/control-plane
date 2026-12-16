@@ -3,6 +3,7 @@ import {
   projectionEvent,
   ApprovalRequestId,
   isImportedAgentSessionMessageId,
+  isAgentPushMessageId,
   UserInputAttachmentAnswerPayload,
   type ChatAttachment,
   type OrchestrationEvent,
@@ -1512,7 +1513,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
                 event.payload.session.status === "ready"
                   ? yield* projectionTurnRepository.getPendingTurnStartByThreadId(event.payload)
                   : Option.none();
-              if (Option.isNone(pending) || !pending.value.owesResult) {
+              if (
+                Option.isNone(pending) ||
+                (!pending.value.owesResult && !isAgentPushMessageId(pending.value.messageId))
+              ) {
                 yield* projectionTurnRepository.deletePendingTurnStartByThreadId({
                   threadId: event.payload.threadId,
                 });

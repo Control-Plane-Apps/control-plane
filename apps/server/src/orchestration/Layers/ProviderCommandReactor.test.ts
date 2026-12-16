@@ -1,3 +1,4 @@
+import * as AgentCompletionReactor from "../AgentCompletionReactor.ts";
 import { ledgerMemoryDirs } from "../../provider/projectMemory.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
 import {
@@ -462,7 +463,7 @@ describe("ProviderCommandReactor", () => {
           readEvents: engine.readEvents,
           readThreadEvents: engine.readThreadEvents,
           getThreadReplayStats: engine.getThreadReplayStats,
-          dispatch: (command) => {
+          dispatch: (command, options) => {
             if (command.type === "thread.title.regeneration.complete") {
               titleRegenerationCompletionDispatchAttempts += 1;
               if (
@@ -482,7 +483,7 @@ describe("ProviderCommandReactor", () => {
                   ? input?.beforeTurnStartDispatch
                   : undefined;
             return (before?.() ?? Effect.void).pipe(
-              Effect.andThen(engine.dispatch(command)),
+              Effect.andThen(engine.dispatch(command, options)),
               Effect.tap(() =>
                 command.type === "thread.activity.append" &&
                 command.activity.kind === "provider.turn.start.failed"
@@ -4052,6 +4053,108 @@ describe("ProviderCommandReactor", () => {
     Option.getOrUndefined(
       await harness.runEffect(harness.sessionDirectory.getBinding(ThreadId.make("thread-1"))),
     )?.runtimePayload;
+
+  it("reconciles 636 handled pushes and batches distinct pending asks across two recipients", async () => {
+    const h = await createHarness({ secondThread: true });
+    const sql = await h.runEffect(Effect.service(SqlClient.SqlClient));
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const recipients = [ThreadId.make("thread-1"), ThreadId.make("thread-2")];
+    // Old starts can have other command ids. The exact adopted, completed
+    // recipient turn survives in the projection even without a cp-start receipt.
+    for (const threadId of recipients) {
+      const worker = ThreadId.make("worker-" + threadId);
+      const source = { kind: "agent" as const, threadId: worker, replyPath: [threadId, worker] };
+      for (let i = 0; i < 321; i++) {
+        const messageId = MessageId.make(agentPushId(worker, "ask-" + i));
+        const text = formatAgentResult({
+          agentTitle: "Worker",
+          agentThreadId: worker,
+          outcome:
+            i === 320 ? { kind: "failed", lastError: "Build blocked" } : { kind: "finished" },
+          text: i < 318 ? "Already handled " + i : i === 320 ? "Need a decision." : "Same answer.",
+          questions: i === 320 ? ["Which build?"] : [],
+        });
+        await h.runEffect(
+          h.engine.dispatch({
+            type: "thread.message.user.append",
+            commandId: CommandId.make(messageId),
+            threadId,
+            message: { messageId, text, attachments: [], source },
+            createdAt,
+          }),
+        );
+      }
+      await h.runEffect(sql`
+        INSERT INTO projection_turns
+          (thread_id,turn_id,pending_message_id,state,requested_at,started_at,completed_at,checkpoint_files_json)
+        SELECT thread_id,'prior-' || message_id,message_id,'completed',${createdAt},${createdAt},${createdAt},'[]'
+        FROM projection_thread_messages WHERE thread_id = ${threadId}
+        ORDER BY rowid LIMIT 318
+      `);
+    }
+    // Drain every actual provider call through adoption and completion.
+    // Reconstructing the reactor then proves the receipts survive restart.
+    const drainResults = () =>
+      h.runEffect(
+        Effect.gen(function* () {
+          const reactor = yield* AgentCompletionReactor.AgentCompletionReactor;
+          yield* reactor.start();
+          let consumed = h.sendTurn.mock.calls.length;
+          while (true) {
+            yield* reactor.drain;
+            yield* Effect.promise(h.drain);
+            if (consumed === h.sendTurn.mock.calls.length) break;
+            const calls = h.sendTurn.mock.calls.slice(consumed);
+            for (const [input] of calls) {
+              const { threadId } = input as { threadId: ThreadId };
+              consumed++;
+              if (consumed > 642) throw new Error("A result was delivered twice");
+              for (const status of ["running", "ready"] as const) {
+                yield* h.engine.dispatch({
+                  type: "thread.session.set",
+                  commandId: CommandId.make("adopt-" + consumed + status),
+                  threadId,
+                  createdAt,
+                  session: {
+                    threadId,
+                    status,
+                    providerName: "codex",
+                    providerInstanceId: ProviderInstanceId.make("codex"),
+                    runtimeMode: "approval-required",
+                    activeTurnId: status === "running" ? asTurnId("adopt-" + consumed) : null,
+                    lastError: null,
+                    updatedAt: createdAt,
+                  },
+                });
+              }
+            }
+          }
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(AgentCompletionReactor.layer),
+          Effect.provideService(OrchestrationEngineService, h.engine),
+        ),
+      );
+    await drainResults();
+    await drainResults();
+    const requests = h.sendTurn.mock.calls.map(
+      ([value]) => value as { input: string; threadId: ThreadId },
+    );
+    expect(requests).toHaveLength(2);
+    expect(requests.map((request) => request.threadId).sort()).toEqual(recipients);
+    for (const request of requests) {
+      expect(request.input).not.toContain("Already handled");
+      expect(request.input.split("Same answer.")).toHaveLength(3);
+      expect(request.input).toContain("Build blocked");
+      expect(request.input).toContain("Which build?");
+      expect(request.input).toContain("Never reopen completed or unlinked work");
+    }
+    const receipts = await h.runEffect(sql`
+      SELECT COUNT(*) AS total FROM orchestration_command_receipts
+      WHERE command_id GLOB 'cp-start:cp-push:*' AND status = 'accepted'
+    `);
+    expect(receipts[0]?.total).toBe(642);
+  });
 
   async function checkQueuedResults(
     harness: Awaited<ReturnType<typeof createHarness>>,

@@ -98,6 +98,7 @@ import {
   type ThreadTitleMessage,
 } from "../../textGeneration/ThreadTitleContext.ts";
 import { canReplaceThreadTitle, DEFAULT_THREAD_TITLE } from "../threadTitles.ts";
+import { resultBatch } from "../../persistence/Layers/ProjectionThreadMessages.ts";
 import { agentPushId, agentStopId } from "../agentProtocol.ts";
 import { openStatusesForAgent } from "../statusFreshness.ts";
 import { AGENT_PEER_FYI_KIND, peerFyiDigest } from "../agentPeers.ts";
@@ -253,6 +254,7 @@ function buildGeneratedWorktreeBranchName(raw: string): string {
 const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const sql = yield* SqlClient.SqlClient;
+  const readResults = resultBatch(sql);
   const rotation = sessionRotation(sql);
   const placements = Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore));
   const orchestrationEngine = yield* OrchestrationEngineService;
@@ -1485,6 +1487,7 @@ const make = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly messageId: MessageId;
     readonly turnSequence: number;
+    readonly batch?: readonly MessageId[];
     readonly messageText: string;
     readonly peerDigest?: string;
     readonly moved?: boolean;
@@ -1570,6 +1573,7 @@ const make = Effect.gen(function* () {
               readyWorkContext({
                 threadId: input.threadId,
                 messageId: input.messageId,
+                batch: input.batch,
                 linkedWorkers,
               }),
             ),
@@ -2335,10 +2339,19 @@ const make = Effect.gen(function* () {
     if (blockedSwitch !== undefined) {
       return yield* appendTurnStartFailure("Provider switch failed", blockedSwitch);
     }
-    const providerText = projectComposerContextForProvider({
-      text: message.text,
-      records: message.context?.records ?? [],
-    });
+    const results = isAgentPushMessageId(event.payload.messageId)
+      ? yield* readResults({ messageId: event.payload.messageId }).pipe(
+          Effect.catchCause((cause) => recoverTurnStartFailure(cause).pipe(Effect.as(null))),
+        )
+      : [];
+    if (!results) return;
+    const batched = results.length > 1;
+    const providerText = batched
+      ? results.map((item, index) => `[${index + 1}/${results.length}] ${item.text}`).join("\n\n")
+      : projectComposerContextForProvider({
+          text: message.text,
+          records: message.context?.records ?? [],
+        });
     const peerDigest = providerText.startsWith("/")
       ? undefined
       : yield* coordinatorPeerDigest({
@@ -2350,6 +2363,7 @@ const make = Effect.gen(function* () {
       threadId: event.payload.threadId,
       messageId: event.payload.messageId,
       turnSequence: event.sequence,
+      ...(batched ? { batch: results.map((item) => item.messageId) } : {}),
       ...(peerDigest ? { peerDigest } : {}),
       moved: Boolean(handoffTranscript),
       messageText: [
@@ -2382,12 +2396,14 @@ const make = Effect.gen(function* () {
       thread.projectId,
       Effect.gen(function* () {
         const { guard, request } = sendTurnRequest.value;
-        const note = yield* resultStatusNote(
-          thread.projectId,
-          thread.id,
-          event.payload.messageId,
-          message.source?.kind === "agent" ? message.source.threadId : undefined,
-        );
+        const note = batched
+          ? "Control Plane supersedes all Status instructions above. Treat each result separately. Never reopen completed or unlinked work. Before any Status action, verify with cp_status_list that the visible row still lists that worker and matches that request. Otherwise take no Status action. Never repeat an update on retry."
+          : yield* resultStatusNote(
+              thread.projectId,
+              thread.id,
+              event.payload.messageId,
+              message.source?.kind === "agent" ? message.source.threadId : undefined,
+            );
         if (guard) yield* guard;
         else {
           // Stop may have committed while an ordinary session was spawning,

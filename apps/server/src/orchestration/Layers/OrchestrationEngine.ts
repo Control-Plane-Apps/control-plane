@@ -1,4 +1,5 @@
 import type {
+  MessageId,
   OrchestrationClientOrigin,
   OrchestrationEvent,
   OrchestrationReadModel,
@@ -49,6 +50,7 @@ import {
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
 import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
+import { AGENT_DELIVERY_START_PREFIX } from "../agentProtocol.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
@@ -63,8 +65,11 @@ const isOrchestrationCommandPreviouslyRejectedError = Schema.is(
 );
 const isOrchestrationCommandIdConflictError = Schema.is(OrchestrationCommandIdConflictError);
 
+const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
+
 interface CommandEnvelope {
   command: OrchestrationCommand;
+  additionalAgentResults: readonly MessageId[];
   origin: OrchestrationClientOrigin | undefined;
   result: Deferred.Deferred<{ sequence: number }, OrchestrationDispatchError>;
   startedAtMs: number;
@@ -444,6 +449,19 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 error: null,
               });
 
+              // A shared result_sequence identifies the complete batch, including
+              // on retry. INSERT (never upsert) makes a competing claim roll back
+              // the entire start, without overwriting a Stop or prior delivery.
+              if (envelope.additionalAgentResults.length) {
+                yield* sql`
+                  INSERT INTO orchestration_command_receipts
+                    (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+                  SELECT ${AGENT_DELIVERY_START_PREFIX} || value, 'thread', ${lastSavedEvent.aggregateId},
+                         ${lastSavedEvent.occurredAt}, ${lastSavedEvent.sequence}, 'accepted'
+                  FROM json_each(${yield* encodeResultIds(envelope.additionalAgentResults).pipe(Effect.orDie)})
+                `;
+              }
+
               return {
                 committedEvents,
                 attachmentCleanups,
@@ -598,6 +616,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       yield* Queue.offer(commandQueue, {
         command,
         origin: options?.origin,
+        additionalAgentResults: options?.additionalAgentResults ?? [],
         movePermit: yield* ProjectMovePermitRef,
         result,
         startedAtMs: yield* Clock.currentTimeMillis,

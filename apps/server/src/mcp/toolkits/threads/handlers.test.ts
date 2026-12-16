@@ -265,6 +265,7 @@ const makeHarness = Effect.fn("makeThreadsToolkitHarness")(function* (
   );
   const repositories = Layer.mergeAll(
     Layer.mock(ProjectionThreadMessageRepository)({
+      resultBatch: () => Effect.succeed([]),
       getByMessageId: ({ messageId }) =>
         Effect.succeed(
           Option.some(

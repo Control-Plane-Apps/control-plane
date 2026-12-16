@@ -11,6 +11,7 @@
  * @module OrchestrationEngineService
  */
 import type {
+  MessageId,
   OrchestrationClientOrigin,
   OrchestrationCommand,
   OrchestrationEvent,
@@ -72,7 +73,11 @@ export interface OrchestrationEngineShape {
    */
   readonly dispatch: (
     command: OrchestrationCommand,
-    options?: { readonly origin?: OrchestrationClientOrigin },
+    options?: {
+      readonly origin?: OrchestrationClientOrigin;
+      /** Server-only. Commit these result deliveries in the head command's transaction. */
+      readonly additionalAgentResults?: readonly MessageId[];
+    },
   ) => Effect.Effect<{ sequence: number }, OrchestrationDispatchError, never>;
 
   /**
