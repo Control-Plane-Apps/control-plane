@@ -22,7 +22,7 @@ class Fixture(unittest.TestCase):
                           machine=self.machine, envelope=dict(bytes=G, millicores=500))
         self.backing = dict(machine=self.machine, environmentId="test", boot=self.boot,
                             envelope=self.owner["envelope"].copy(), cpuReservedMillicores=500,
-                            reservationId="ef" * 16, committedMono=90,
+                            reservationId="ef" * 16, committedMono=90, validUntilMono=110,
                             writer=[10, 32], server=[20, 42])
         self.host = dict(boot=self.boot, ts=998, game=0, disk=12 * G, free=0, vm=9 * G,
                          physical=64 * G, running=True, volume="C", host="Office-1",
@@ -93,10 +93,11 @@ class Fixture(unittest.TestCase):
             self.assertEqual(sample["expiresAt"], 1004000)
             s = sample["source"]
             self.assertEqual(s["volume"], "C")
-            self.assertEqual(s["idleMillicores"], 750)
+            self.assertEqual(s["idleMillicores"], 500)
             self.assertEqual(s["before"], s["after"])
-            self.assertEqual(s["before"]["protected"], G // 2)
-            self.assertEqual(s["inventory"]["service"]["growth"], G // 2)
+            self.assertEqual(s["before"], self.r)
+            self.assertEqual(s["inventory"], self.inv)
+            self.assertEqual(s["backedServiceBytes"], G)
             self.assertEqual(office.peer_cpu(750, self.inv), 250)
             self.assertEqual(self.inv["service"]["growth"], G + G // 2)
             self.assertEqual(self.host["free"], 0)
@@ -104,6 +105,7 @@ class Fixture(unittest.TestCase):
 
     def test_second_host_sharing(self):
         self.owner["machine"] = self.backing["machine"] = "Office-2"
+        self.inv["agentEnvelope"] = deepcopy(self.backing)
         self.c.collect.return_value = deepcopy(self.inv)
         for field in ("physical", "volume", "host", "running", "account", "filesystem"):
             del self.host[field]
@@ -128,6 +130,46 @@ class Fixture(unittest.TestCase):
         self.assertEqual(inv["service"]["growth"], 200)
         self.assertEqual(office.peer_cpu(700, inv), 700)
         self.denied()
+
+    def test_insufficient_service_charge(self):
+        self.r["protected"] = self.inv["service"]["growth"] = G - 1
+        self.c.collect.return_value = deepcopy(self.inv)
+        self.denied()
+
+    def test_receipt_shortens_lifetime(self):
+        self.backing["validUntilMono"] = 101.5
+        self.inv["agentEnvelope"] = self.backing
+        self.c.collect.return_value = deepcopy(self.inv)
+        with office.acquire(self.owner) as sample:
+            self.assertEqual(sample["expiresAt"], 101500)
+
+    def test_expiry_or_restart_retains_charge_until_reacknowledged(self):
+        self.backing["validUntilMono"] = 99
+        raw = dict(boot=self.boot, service=dict(growth=23))
+        charged = office.protect(raw)
+        self.assertEqual(charged["service"]["growth"], G + 23)
+        self.assertEqual(office.peer_cpu(750, charged), 250)
+        self.inv["agentEnvelope"] = self.backing
+        self.c.collect.return_value = deepcopy(self.inv)
+        self.denied()
+        self.backing = office.renewal(self.backing, [12, 45], 120)
+        self.assertEqual(self.backing["committedMono"], 100)
+        self.assertEqual(office.protect(raw)["service"]["growth"], G + 23)
+        self.denied()  # old writer
+        self.r.update(writer=[12, 45], mono=100)
+        self.d.controller_identity.return_value = [12, 45]
+        self.inv["agentEnvelope"] = self.backing
+        self.c.collect.return_value = deepcopy(self.inv)
+        office.counters.side_effect = [self.start, self.end]
+        with office.acquire(self.owner) as sample:
+            self.assertEqual(sample["source"]["backedServiceBytes"], G)
+
+    def test_renewal_cannot_resize_or_replace_the_commitment(self):
+        for change in (dict(environmentId="other"), dict(envelope=dict(bytes=2*G, millicores=500))):
+            with self.assertRaises(ValueError):
+                office.renewal({**self.backing, **change}, [10, 32], 120)
+        updated = office.renewal(self.backing, [10, 32], 120)
+        self.assertEqual(updated, {**self.backing, "validUntilMono": 120})
 
     def test_precommit_heartbeat(self):
         self.backing["committedMono"] = 99
@@ -189,6 +231,10 @@ class Fixture(unittest.TestCase):
             self.owner[key] = not old
             self.denied()
             self.owner[key] = old
+
+    def test_owner_stop_during_collection(self):
+        office.helper.side_effect = lambda _: self.owner.update(authorized=False)
+        self.denied()
 
     def test_physical_disk(self):
         self.owner["diskBytes"] = 3 * G

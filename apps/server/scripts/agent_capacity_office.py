@@ -15,11 +15,16 @@ Integration contract for a separately reviewed host rollout, under admit.lock:
 * The shared CPU scheduler must debit peer_cpu(idle, inventory) before granting
   peer growth. It owns /run/{office1,nickpc}-agent-envelope.json, a single
   root-owned atomic receipt {machine, environmentId, boot, envelope,
-  cpuReservedMillicores, reservationId, committedMono, writer, server}.
+  cpuReservedMillicores, reservationId, committedMono, validUntilMono,
+  writer, server}.
   writer and server are [pid, Linux start ticks] for the controller and
   destination server. committedMono uses time.monotonic(). Issue after the
   matching CPU debit across schedulers. Keep the debit and file through
   renewals, publisher failure and expiry until outstanding claims drain.
+  Use renewal() to prepare the replacement under the lock after confirming
+  continued CPU backing. Publish it atomically, then wait for fresh inventory
+  and a matching controller heartbeat before calling acquire again. An expired
+  receipt closes publication but retains the charge even on controller restart.
   After exclusion and drain replace under lock with the inactive record
   {machine, boot, released: true}, retaining normal peer scheduling. This
   is a durable, per-boot incremental reservation, never an expiry timer.
@@ -101,6 +106,23 @@ def receipt(machine, allow_released=False):
             and uint(r["envelope"]["millicores"]) == uint(r["cpuReservedMillicores"]) > 0,
             "uncommitted envelope")
     return r
+
+
+def renewal(previous, writer, valid_until_mono):
+    """Prepare an unchanged debit for the CPU owner to recommit under admit.lock.
+
+    The owner supplies the independently checked live 121C writer. Changing
+    destination, server or resources requires a drained handback. Renewing a
+    writer does not advance the controller's own heartbeat.
+    """
+    current = receipt(previous["machine"])
+    now = time.monotonic()
+    require(current == previous and len(writer) == 2 and all(uint(v) > 0 for v in writer)
+            and math.isfinite(valid_until_mono) and now < valid_until_mono
+            and valid_until_mono >= current["validUntilMono"], "invalid renewal")
+    committed = current["committedMono"] if writer == current["writer"] else now
+    return {**current, "writer": list(writer), "committedMono": committed,
+            "validUntilMono": valid_until_mono}
 
 
 def protect(inventory):
@@ -297,22 +319,26 @@ def collect(config, d, c, key, volume):
     helper(machine)
     time.sleep(.2)
     room = inspect_live(d, c, report, host, inventory, backing)
-    idle = idle_cpu(start, counters(backing["server"]))
+    # Competing scheduler grants are excluded by the committed CPU share.
+    # The caller still supplies any unscheduled, untracked future growth.
+    idle = min(idle_cpu(start, counters(backing["server"])), backing["cpuReservedMillicores"])
     last = evidence(d, key)
     require(first == last and receipt(machine) == backing, "evidence replaced")
     mono = time.monotonic()
     now = time.time()
-    ttl = min(ttl_ms / 1000, 6 - (mono - report["mono"]), 6 - (now - inventory["ts"]),
+    require(math.isfinite(backing["validUntilMono"]), "invalid reservation lifetime")
+    ttl = min(ttl_ms / 1000, backing["validUntilMono"] - mono,
+              6 - (mono - report["mono"]), 6 - (now - inventory["ts"]),
               18 - (now - host["ts"]))
     require(ttl >= .001 and 0 < report["mono"] <= mono and inventory["ts"] <= now
             and host["ts"] <= now, "expired or future evidence")
-    # Only credit this exact debit. Keep all unrelated service commitments.
-    other = uint(report["protected"] - backing["envelope"]["bytes"])
-    source = dict(kind="wsl", before={**report, "protected": other},
-                  after={**last[0], "protected": other}, monotonic=mono,
+    backed = backing["envelope"]["bytes"]
+    require(backed <= min(uint(report["protected"]), uint(inventory["service"]["growth"])),
+            "uncovered service charge")
+    source = dict(kind="wsl", before=report, after=last[0], monotonic=mono,
                   writer=d.controller_identity(report["writer"][0]), limits=limits,
-                  inventory={**inventory, "service": {**inventory["service"], "growth": other}},
-                  volume=volume, idleMillicores=idle, ancestorHeadroom=[room], cpuPressureSafe=True)
+                  inventory=inventory, backedServiceBytes=backed, volume=volume,
+                  idleMillicores=idle, ancestorHeadroom=[room], cpuPressureSafe=True)
     require(source["writer"] == report["writer"], "controller replaced")
     return dict(machine=machine, environmentId=config["environmentId"], boot=config["boot"],
                 sampledAt=int(now * 1000), expiresAt=int((now + ttl) * 1000),
@@ -320,12 +346,16 @@ def collect(config, d, c, key, volume):
                 releaseHold=False, helperPassed=True, swapStable=True, ioSafe=True, ciPending=False)
 
 
-@contextmanager
-def acquire(config):
+def owner_gates(config):
     require(uint(config["envelope"]["bytes"]) > 0 and uint(config["envelope"]["millicores"]) > 0,
             "invalid owner envelope")
     require(os.geteuid() == 0 and all(config[k] is True for k in ("authorized", "responsive", "ioSafe"))
             and config["releaseHold"] is False and config["ciPending"] is False, "owner closed")
+
+
+@contextmanager
+def acquire(config):
+    owner_gates(config)
     key, volume, digest = HOSTS[config["machine"]]
     lock = Path(f"/var/lib/{key}-ci/admit.lock")
     with opened(lock) as f:
@@ -334,4 +364,5 @@ def acquire(config):
         c = installed(key, "commitments")
         snapshot = collect(config, d, c, key, volume)
         require(os.path.samestat(trusted(lock), os.fstat(f.fileno())), "admission lock changed")
+        owner_gates(config)
         yield snapshot
