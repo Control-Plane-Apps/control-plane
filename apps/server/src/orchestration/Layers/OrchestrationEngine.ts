@@ -393,6 +393,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 },
               }));
         let releasedCapacity = false;
+        let closeGate = () => {};
         const committedCommand = yield* sql
           .withTransaction(
             Effect.gen(function* () {
@@ -489,6 +490,36 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   return yield* new OrchestrationProjectMoveFencedError({ projectId });
                 }
               }
+              // A create can leave a durable shell after deferral or restart.
+              // Follow-ups, queue drains and alternate turn commands must not
+              // start it before the original reserved first message.
+              for (const event of eventBases) {
+                if (event.type !== "thread.turn-start-requested") continue;
+                const [shell] = yield* sql<{ command_id: string }>`
+                  SELECT created.command_id FROM orchestration_events created
+                  WHERE created.aggregate_kind = 'thread' AND created.stream_id = ${event.aggregateId}
+                    AND created.event_type = 'thread.created'
+                    AND created.command_id GLOB 'cp-agent-create:*'
+                    AND NOT EXISTS (
+                      SELECT 1 FROM orchestration_events started
+                      WHERE started.aggregate_kind = 'thread' AND started.stream_id = created.stream_id
+                        AND started.event_type = 'thread.turn-start-requested'
+                        AND started.sequence > created.sequence
+                    ) LIMIT 1
+                `;
+                if (
+                  shell &&
+                  (!firstAgentTurn ||
+                    command.threadId !== event.aggregateId ||
+                    command.message.messageId !==
+                      AGENT_FIRST_MESSAGE_PREFIX +
+                        shell.command_id.slice("cp-agent-create:".length))
+                )
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The agent is awaiting its original admitted first turn.",
+                  });
+              }
               let finalCheck: Effect.Effect<string | null> | undefined;
               if (firstAgentTurn) {
                 const thread = commandReadModel.threads.find((t) => t.id === command.threadId);
@@ -521,7 +552,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     : "capacity controller unavailable";
                 if (typeof reservation === "string")
                   return yield* new AgentCapacityDeferred({ detail: reservation });
-                finalCheck = reservation;
+                finalCheck = reservation((db) => {
+                  closeGate = () => db.close();
+                });
               }
               const committedEvents: OrchestrationEvent[] = [];
               const attachmentCleanups: Effect.Effect<void>[] = [];
@@ -581,6 +614,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             }),
           )
           .pipe(
+            Effect.ensuring(Effect.sync(() => closeGate())),
             Effect.catchTag("SqlError", (sqlError) =>
               Effect.fail(
                 toPersistenceSqlError("OrchestrationEngine.processEnvelope:transaction")(sqlError),

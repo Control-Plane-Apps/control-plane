@@ -3,6 +3,7 @@ import {
   matchesAgentEstimate,
   type OrchestrationEvent,
 } from "@t3tools/contracts";
+import * as NodeSqlite from "node:sqlite";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -26,6 +27,8 @@ const resources = Schema.Struct({ bytes: amount, millicores: amount });
 const publication = Schema.fromJsonString(
   Schema.Struct({
     environmentId: Schema.String,
+    boot: Schema.optionalKey(Schema.NonEmptyString),
+    generation: Schema.optionalKey(Schema.NonEmptyString),
     sampledAt: amount,
     expiresAt: amount,
     state: Schema.Literals(["admit", "hold", "unsafe", "drain"]),
@@ -96,7 +99,13 @@ export const makeAdmission = Effect.gen(function* () {
   const checkCapacity = (
     projectId: string,
     estimate?: AgentWorkloadEstimate | typeof resources.Type,
-    reserved?: { threadId: string; requestId: string },
+    capture?: (raw: string) => void,
+    reserved?: {
+      original: string;
+      threadId: string;
+      requestId: string;
+      hold: (db: NodeSqlite.DatabaseSync) => void;
+    },
   ) =>
     Effect.gen(function* () {
       const claims =
@@ -112,8 +121,23 @@ export const makeAdmission = Effect.gen(function* () {
       const info = yield* fs.stat(file);
       if (info.type !== "File" || info.size > 1048576n)
         return { reason: "invalid capacity publication" } as const;
-      const sample = yield* fs.readFileString(file).pipe(Effect.flatMap(decode));
-      return evaluateCapacity(
+      const raw = yield* fs.readFileString(file);
+      const sample = yield* decode(raw);
+      capture?.(raw);
+      if (reserved) {
+        const current = yield* Effect.try(() => {
+          const gate = new NodeSqlite.DatabaseSync(file + ".sqlite", { readOnly: true });
+          reserved.hold(gate);
+          gate.exec("BEGIN");
+          return (
+            gate.prepare("PRAGMA journal_mode").get()?.journal_mode === "delete" &&
+            gate.prepare("SELECT decision FROM authority WHERE id=1").get()?.decision === raw
+          );
+        });
+        if (!current || !sample.boot || !sample.generation)
+          return { reason: "destination authority changed during admission" } as const;
+      }
+      const result = evaluateCapacity(
         sample,
         environmentId,
         projectId,
@@ -121,6 +145,9 @@ export const makeAdmission = Effect.gen(function* () {
         otherClaims,
         estimate,
       );
+      if (reserved && !("reason" in result) && reserved.original !== raw)
+        return { reason: "destination authority changed during admission" } as const;
+      return result;
     }).pipe(
       Effect.timeout("1 second"),
       Effect.orElseSucceed((): Decision => ({ reason: "capacity controller unavailable" })),
@@ -157,24 +184,33 @@ export const makeAdmission = Effect.gen(function* () {
       const original = stored.success;
       if (original && estimate && !matchesAgentEstimate(original, estimate))
         return "Retry with the original workload estimate.";
-      const decision = yield* inspect(projectId, original ?? estimate);
+      let revision = "";
+      const decision = yield* checkCapacity(projectId, original ?? estimate, (raw) => {
+        revision = raw;
+      });
       if ("reason" in decision) return decision.reason;
       yield* sql`INSERT INTO agent_admission (thread_id, request_id, peak_bytes, peak_millicores)
       VALUES (${threadId}, ${requestId}, ${decision.peak.bytes}, ${decision.peak.millicores})`;
       // Re-read the destination publication as the final operation under
       // SQLite's writer lock. Roll back the whole turn on a new hold, an
       // expired offer, or an increase beyond the amount actually reserved.
-      return checkCapacity(projectId, decision.peak, { threadId, requestId }).pipe(
-        Effect.map((latest) => {
-          if ("reason" in latest) return latest.reason;
-          if (
-            latest.peak.bytes > decision.peak.bytes ||
-            latest.peak.millicores > decision.peak.millicores
-          )
-            return "destination demand changed during admission";
-          return null;
-        }),
-      );
+      return (hold: (db: NodeSqlite.DatabaseSync) => void) =>
+        checkCapacity(projectId, decision.peak, undefined, {
+          original: revision,
+          threadId,
+          requestId,
+          hold,
+        }).pipe(
+          Effect.map((latest) => {
+            if ("reason" in latest) return latest.reason;
+            if (
+              latest.peak.bytes > decision.peak.bytes ||
+              latest.peak.millicores > decision.peak.millicores
+            )
+              return "destination demand changed during admission";
+            return null;
+          }),
+        );
     });
 
   // Called after projection, in the event transaction. A Stop request by

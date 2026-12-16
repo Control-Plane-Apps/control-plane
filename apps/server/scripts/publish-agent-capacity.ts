@@ -3,6 +3,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 import * as Schema from "effect/Schema";
 import { buildAgentDemand } from "./agent-demand.ts";
@@ -287,6 +288,9 @@ export function buildCapacity(target: Destination, raw: unknown, now: number) {
   );
   requireSafe(Object.keys(projects).length > 0, "no measured demand");
   return {
+    boot,
+    generation:
+      source.kind === "wsl" ? report121(source.before).generation : NodeCrypto.randomUUID(),
     environmentId,
     sampledAt,
     expiresAt,
@@ -295,6 +299,33 @@ export function buildCapacity(target: Destination, raw: unknown, now: number) {
     projects,
     accounted: input.attributed,
   };
+}
+
+// Keep the rollback-journal inode stable. An exclusive publisher waits
+// for any admission transaction using the prior revision to finish.
+export function replaceDecision(file: string, data: string) {
+  const tmp = file + "." + NodeCrypto.randomUUID();
+  requireSafe(Buffer.byteLength(data) <= 1048576, "oversize capacity decision");
+  const gate = file + ".sqlite";
+  if (!NodeFS.existsSync(gate)) NodeFS.closeSync(NodeFS.openSync(gate, "wx", 0o600));
+  const db = new NodeSqlite.DatabaseSync(gate);
+  try {
+    db.exec("PRAGMA busy_timeout=1000");
+    requireSafe(
+      db.prepare("PRAGMA journal_mode").get()?.journal_mode === "delete",
+      "invalid journal",
+    );
+    db.exec(
+      "BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS authority(id INTEGER PRIMARY KEY, decision TEXT)",
+    );
+    db.prepare("INSERT OR REPLACE INTO authority VALUES(1, ?)").run(data);
+    NodeFS.writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
+    NodeFS.renameSync(tmp, file);
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+    NodeFS.rmSync(tmp, { force: true });
+  }
 }
 
 // Caller holds the controller lock through collection and replacement. If the
@@ -306,17 +337,7 @@ export function publishCapacity(
   clock: () => number,
 ) {
   const file = NodePath.join(stateDir, "agent-capacity.json");
-  const replace = (value: unknown) => {
-    const tmp = file + "." + NodeCrypto.randomUUID();
-    const data = JSON.stringify(value);
-    requireSafe(Buffer.byteLength(data) <= 1048576, "oversize capacity decision");
-    NodeFS.writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
-    try {
-      NodeFS.renameSync(tmp, file);
-    } finally {
-      NodeFS.rmSync(tmp, { force: true });
-    }
-  };
+  const replace = (value: unknown) => replaceDecision(file, JSON.stringify(value));
   try {
     const decision = buildCapacity(target, collect(), clock());
     replace(decision);

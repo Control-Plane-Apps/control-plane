@@ -495,3 +495,12 @@ together. The old broker cannot confirm a launch generation. Until these
 changes are installed and the service routes both operations through this
 entry point, arbitrary shell commands remain outside its enforcement.
 Do not enable it without a separate deployment approval and a host test.
+
+The owner publishes the same decision into a stable rollback-journal database
+named `agent-capacity.json.sqlite` next to the atomic JSON file. Expose both
+paths read-only to the destination service. The owner takes an exclusive lock
+before replacement. During the first turn the destination verifies that the
+original and final decision bytes match, including boot and generation, and
+holds its read lock through commit or rollback. Missing, mismatched or expired
+evidence refuses launch. Never replace the database inode or use WAL for this
+gate. A deferred agent can only start with its original create message.
