@@ -28,6 +28,7 @@ import {
   dispatchPeerCommand,
   exchangePairingCredential,
   fetchPeerDescriptor,
+  fetchPeerReadiness,
   fetchPeerShell,
   fetchPeerThread,
   isPeerCommand,
@@ -502,6 +503,105 @@ describe("dispatchPeerCommand", () => {
       ]);
       expect(request.headers["authorization"]).toBe("Bearer session-token");
       expect(decodeJson(request.body ?? "null")).toEqual(stop);
+    }).pipe(Effect.provide(peer.layer));
+  });
+
+  it.effect("rejects an older peer that ignores demand and verifies the echoed estimate", () => {
+    const estimate = { workload: "type check", bytes: 4096, millicores: 750 };
+    const readiness = {
+      checkout: true,
+      gh: true,
+      provider: true,
+      sentry: false,
+      readReplica: false,
+      eas: false,
+      vercel: false,
+      posthog: false,
+      mcp: true,
+    };
+    const replies = [undefined, { ...estimate, bytes: 1 }, estimate];
+    const peer = fakePeer(() => ({
+      status: 200,
+      body: { ...readiness, estimate: replies.shift() },
+    }));
+    return Effect.gen(function* () {
+      const probe = fetchPeerReadiness(BASE_URL, "token", "project", "codex", "model", estimate);
+      expect((yield* failureOf(probe)).kind).toBe("incompatible");
+      expect((yield* failureOf(probe)).kind).toBe("incompatible");
+      expect((yield* probe).estimate).toEqual(estimate);
+      expect(
+        decodeJson(new URL(peer.requests[0]!.url).searchParams.get("estimate") ?? "null"),
+      ).toEqual(estimate);
+    }).pipe(Effect.provide(peer.layer));
+  });
+
+  it.effect("never downgrades an estimated first turn when the peer lacks its route", () => {
+    const peer = fakePeer(() => ({ status: 404, body: {} }));
+    const estimate = { workload: "review", bytes: 4096, millicores: 750 };
+    const command = {
+      type: "thread.turn.start",
+      commandId: CommandId.make("cp-agent-message:home:r"),
+      threadId: ThreadId.make("agent"),
+      message: {
+        messageId: MessageId.make("cp-agent-message:home:r"),
+        role: "user",
+        text: "test",
+        attachments: [],
+      },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      createdAt: "2026-09-29T12:00:00.000Z",
+    } satisfies PeerCommand;
+    return Effect.gen(function* () {
+      yield* failureOf(dispatchPeerCommand(BASE_URL, "token", command, estimate));
+      yield* failureOf(
+        dispatchPeerCommand(
+          BASE_URL,
+          "token",
+          { ...command, message: { ...command.message, messageId: MessageId.make("follow-up") } },
+          estimate,
+        ),
+      );
+      expect(peer.requests.map((r) => r.url)).toEqual([
+        BASE_URL + "/api/orchestration/estimated-agent-start",
+      ]);
+      expect(decodeJson(peer.requests[0]!.body ?? "null")).toEqual({ command, estimate });
+    }).pipe(Effect.provide(peer.layer));
+  });
+
+  it.effect("uses the guarded first-turn route and keeps capacity deferrals retryable", () => {
+    const commandId = CommandId.make("cp-agent-message:home:request");
+    const threadId = ThreadId.make("agent");
+    const peer = fakePeer(() => ({
+      status: 409,
+      body: {
+        _tag: "EnvironmentCapacityDeferredError",
+        commandId,
+        threadId,
+        detail: "insufficient CPU after pending demand",
+      },
+    }));
+    return Effect.gen(function* () {
+      const error = yield* failureOf(
+        dispatchPeerCommand(BASE_URL, "token", {
+          type: "thread.turn.start",
+          commandId,
+          threadId,
+          message: {
+            messageId: MessageId.make(commandId),
+            role: "user",
+            text: "test",
+            attachments: [],
+          },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdAt: "2026-09-29T12:00:00.000Z",
+        }),
+      );
+      expect(error.kind).toBe("deferred");
+      expect(peer.requests.map((r) => r.url)).toEqual([
+        BASE_URL + "/api/orchestration/agent-start",
+      ]);
     }).pipe(Effect.provide(peer.layer));
   });
 

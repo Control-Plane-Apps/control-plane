@@ -1,0 +1,204 @@
+"""Refresh destination admission from the local controller, under its lock.
+
+Run as the existing trusted host owner with a private configuration and state
+directory. The CLI has no transport, credential, setup or service operations.
+"""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+MACHINES = ("Office-1", "Office-2", "Mac16,1", "Mac14,3")
+MAX_FILE = 1 << 20
+IDENTITY = ("machine", "environmentId", "boot")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def private(metadata):
+    return metadata.st_uid in (0, os.geteuid()) and not metadata.st_mode & 0o022
+
+
+def read_config(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        meta = os.fstat(fd)
+        require(stat.S_ISREG(meta.st_mode) and private(meta) and meta.st_nlink == 1,
+                "untrusted owner configuration")
+        payload = source.read(MAX_FILE + 1)
+        require(0 < len(payload) <= MAX_FILE, "bad owner configuration size")
+        return json.loads(payload)
+
+
+@contextlib.contextmanager
+def exclusive(directory):
+    meta = directory.lstat()
+    require(stat.S_ISDIR(meta.st_mode) and private(meta), "untrusted destination directory")
+    fd = os.open(directory / ".agent-capacity.lock",
+                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "rb+") as lock:
+        meta = os.fstat(fd)
+        require(stat.S_ISREG(meta.st_mode) and private(meta) and meta.st_nlink == 1,
+                "untrusted owner lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def replace(directory, decision):
+    payload = json.dumps(decision, allow_nan=False, separators=(",", ":")).encode()
+    require(len(payload) <= MAX_FILE, "oversize capacity decision")
+    fd, name = tempfile.mkstemp(dir=directory, prefix=".agent-capacity-")
+    try:
+        with os.fdopen(fd, "wb") as output:
+            # On Office the controller writes only inside its own root-owned
+            # directory. The dedicated service group can read, never modify.
+            if os.geteuid() == 0 and directory.stat().st_gid != 0:
+                os.fchown(output.fileno(), 0, directory.stat().st_gid)
+                os.fchmod(output.fileno(), 0o640)
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(name, directory / "agent-capacity.json")
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def revoke(directory, target):
+    now = now_ms()
+    replace(directory, dict(environmentId=target["environmentId"], state="unsafe",
+                            sampledAt=now, expiresAt=now + 1000, projects={}, accounted={},
+                            available=dict(bytes=0, millicores=0)))
+
+
+def validate(config, target, now):
+    require(all(config[k] == target[k] for k in IDENTITY), "owner identity changed")
+    start, end = config["sampledAt"], config["expiresAt"]
+    require(type(start) is int and type(end) is int and start <= now < end <= start + 6000,
+            "owner decision expired")
+    require(config["hold"] is None, "owner hold")
+    allowed = set()
+    seen = set()
+    for gate in config["projects"]:
+        project = gate["projectId"]
+        require(isinstance(project, str) and project.strip() and project not in seen,
+                "missing or ambiguous Project")
+        seen.add(project)
+        if (gate["owner"] == target["owner"] and gate["available"] is True
+                and gate["hold"] is None):
+            allowed.add(project)
+    require(allowed, "no authorized Projects")
+    return allowed
+
+
+def evaluate(node, target, snapshot):
+    script = Path(__file__).resolve().with_name("publish-agent-capacity.ts")
+    result = subprocess.run(
+        [node, str(script), "--evaluate", *(target[k] for k in IDENTITY)],
+        input=json.dumps(snapshot, allow_nan=False).encode(),
+        env={"PATH": "/usr/bin:/bin"}, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, timeout=3, check=True, close_fds=True,
+    )
+    require(len(result.stdout) <= MAX_FILE, "oversize evaluator response")
+    return json.loads(result.stdout)
+
+
+def refresh(directory, target, load, acquire, collect, evaluate_snapshot):
+    """One renewal. The caller owns exclusive(directory) for its lifetime."""
+    try:
+        config = load()
+        allowed = validate(config, target, now_ms())
+        original = json.dumps(config, sort_keys=True, allow_nan=False)
+        with acquire(config) as host:
+            require(all(host[k] == target[k] for k in IDENTITY), "wrong host")
+            require("forecasts" not in host and "attributed" not in host, "mixed demand")
+            demand = collect(config, host["sampledAt"])
+            snapshot = dict(host, demand=demand, pending=config["pending"])
+            snapshot["expiresAt"] = min(host["expiresAt"], config["expiresAt"])
+            decision = evaluate_snapshot(target, snapshot)
+            require(decision["state"] == "admit" and
+                    decision["environmentId"] == target["environmentId"] and
+                    decision["sampledAt"] == host["sampledAt"] and
+                    decision["expiresAt"] <= snapshot["expiresAt"], "wrong decision")
+            # Process reads follow the controller measurement. Their CPU
+            # interval does not prove usage in that earlier idle sample.
+            for credit in decision["accounted"].values():
+                credit["millicores"] = 0
+            # Never grant a Project on measurement alone. Retain all accounting
+            # credits because the outstanding ledger spans every Project.
+            decision["projects"] = {k: v for k, v in decision["projects"].items() if k in allowed}
+            require(decision["projects"], "no measured authorized demand")
+            latest = load()
+            now = now_ms()
+            require(json.dumps(latest, sort_keys=True, allow_nan=False) == original
+                    and validate(latest, target, now) == allowed,
+                    "authority changed during sampling")
+            require(decision["sampledAt"] <= now < decision["expiresAt"], "expired publication")
+            replace(directory, decision)
+            return decision
+    except BaseException:
+        revoke(directory, target)
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--machine", required=True, choices=MACHINES)
+    for arg in ("environment-id", "boot", "owner", "config", "directory", "node"):
+        parser.add_argument("--" + arg, required=True)
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args()
+    target = dict(machine=args.machine, environmentId=args.environment_id,
+                  boot=args.boot, owner=args.owner)
+    require(all(v.strip() for v in target.values()), "empty destination")
+    directory = Path(args.directory)
+    require(all(Path(p).is_absolute() for p in (args.config, args.directory, args.node)),
+            "expected absolute owner paths")
+    with exclusive(directory):
+        try:
+            if args.machine.startswith("Office"):
+                import pwd
+                group = pwd.getpwnam("cpagent").pw_gid
+                require(os.geteuid() == 0 and directory.stat().st_gid == group and group != 0,
+                        "expected root-owned service publication directory")
+            from agent_capacity_processes import collect
+            if args.machine.startswith("Office"):
+                from agent_capacity_office import acquire
+            else:
+                from functools import partial
+                from agent_capacity_mac import acquire as reserve_mac
+                acquire = partial(reserve_mac, ledger=directory / "state.sqlite")
+            while True:
+                try:
+                    decision = refresh(directory, target, lambda: read_config(args.config),
+                                       acquire, collect, lambda t, s: evaluate(args.node, t, s))
+                except Exception as error:
+                    # Avoid logging owner data, process identities and command arguments.
+                    print("Capacity closed:", type(error).__name__, file=sys.stderr, flush=True)
+                    if args.once:
+                        return 1
+                    time.sleep(1)
+                else:
+                    if args.once:
+                        return 0
+                    time.sleep(min(1, max(0.05, (decision["expiresAt"] - now_ms()) / 2000)))
+        except BaseException:
+            revoke(directory, target)
+            raise
+
+
+if __name__ == "__main__":
+    sys.exit(main())

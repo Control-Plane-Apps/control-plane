@@ -86,6 +86,7 @@ import { ProviderCommandReactorLive } from "./orchestration/Layers/ProviderComma
 import { CheckpointReactorLive } from "./orchestration/Layers/CheckpointReactor.ts";
 import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletionReactor.ts";
 import * as ThreadSettlementReactor from "./orchestration/ThreadSettlementReactor.ts";
+import { admissionLayer } from "./agentMachines/admission.ts";
 import { AgentMachineLinkRenewalLive, AgentMachinesLive } from "./agentMachines/AgentMachines.ts";
 import { RemoteAgentBridgeLive } from "./agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgentsLive } from "./agentMachines/RemoteAgents.ts";
@@ -562,6 +563,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   Layer.provideMerge(GitLayerLive),
   Layer.provideMerge(VcsLayerLive),
   Layer.provideMerge(ProviderRuntimeLayerLive),
+  Layer.provideMerge(admissionLayer),
   Layer.provideMerge(Layer.mergeAll(TerminalLayerLive, PreviewLayerLive, DeviceLayerLive)),
   Layer.provideMerge(PersistenceLayerLive),
   // Both read a user-owned file out of the state directory and stream changes

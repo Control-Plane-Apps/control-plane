@@ -1,5 +1,9 @@
 import * as Schema from "effect/Schema";
-import { AgentHandoffPhase, AgentWorkspaceCheckpoint } from "./agentPlacement.ts";
+import {
+  AgentWorkloadEstimate,
+  AgentHandoffPhase,
+  AgentWorkspaceCheckpoint,
+} from "./agentPlacement.ts";
 import { PeerMessageLimits } from "./assistants.ts";
 import { ThreadId, TurnId } from "./baseSchemas.ts";
 import { RuntimeMode } from "./orchestration.ts";
@@ -67,6 +71,7 @@ export const RemoteAgentRecord = Schema.Struct({
   workspaceRoot: Schema.optionalKey(Schema.NullOr(Schema.String)),
   workspacePosition: Schema.optionalKey(Schema.NullOr(AgentWorkspaceCheckpoint)),
   workspaceCheckpoint: Schema.optionalKey(Schema.NullOr(AgentWorkspaceCheckpoint)),
+  estimate: Schema.optionalKey(AgentWorkloadEstimate),
   createAttempted: Schema.optionalKey(Schema.Boolean),
   firstMessageAccepted: Schema.optionalKey(Schema.Boolean),
   peerReceipts: Schema.optionalKey(

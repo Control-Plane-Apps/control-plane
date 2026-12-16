@@ -9,6 +9,8 @@
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import {
+  type AgentWorkloadEstimate,
+  matchesAgentEstimate,
   CommandId,
   MessageId,
   ProjectId,
@@ -34,6 +36,7 @@ import { PeerError, type PeerCommand } from "./AgentMachineClient.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
+import { isCapacityShortage } from "./admissionRefill.ts";
 import { placeAgent, type PlacementDecision } from "./placement.ts";
 import {
   isThreadBusy,
@@ -52,12 +55,13 @@ import { agentPeerMessageId, type agentCreateIds } from "../orchestration/agentP
 
 export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("RemoteAgentError", {
   detail: Schema.String,
+  capacityDeferred: Schema.optionalKey(Schema.Literal(true)),
+  turnRefused: Schema.optionalKey(Schema.Literal(true)),
   /**
    * `create`: nothing reached the peer and the record is gone, so the caller may
    * place the agent elsewhere. `start`: the peer thread may exist; only a retry
    * with the same ids is safe.
    */
-  turnRefused: Schema.optionalKey(Schema.Literal(true)),
   stage: Schema.optional(Schema.Literals(["create", "start"])),
 }) {
   override get message(): string {
@@ -76,9 +80,12 @@ export function isRemotePeerRequestId(messageId: string): boolean {
 
 const unavailable = (label: string, error: PeerError) =>
   new RemoteAgentError({
+    ...(error.kind === "deferred" && isCapacityShortage(error.detail)
+      ? { capacityDeferred: true as const }
+      : {}),
     ...(error.kind === "turn-refused" ? { turnRefused: true as const } : {}),
     detail:
-      error.kind === "turn-refused"
+      error.kind === "turn-refused" || error.kind === "deferred"
         ? error.detail
         : error.kind === "unauthorized"
           ? `${label} refused this machine's token. Link it again in Settings > Connections > Agent machines.`
@@ -94,6 +101,7 @@ export interface PlanResult {
 }
 
 export interface CreateRemoteInput {
+  readonly estimate?: AgentWorkloadEstimate | undefined;
   readonly machineId: string;
   readonly machineLabel: string;
   readonly peerProjectId: string;
@@ -126,7 +134,7 @@ export interface RemoteAgentsShape {
   /**
    * Writes the `pending` record, or returns the one a retry with the same ids
    * left. Cheap and local, so the caller does it under its create lock and
-   * the record counts toward the running cap at once.
+   * the record pins retries to the same destination.
    */
   readonly reserve: (
     input: CreateRemoteInput,
@@ -151,8 +159,6 @@ export interface RemoteAgentsShape {
   ) => Effect.Effect<
     ReadonlyArray<{ readonly record: RemoteAgentRecord; readonly phase: AgentPhase }>
   >;
-  /** Remote agents in the Project that count toward its running cap. */
-  readonly openCount: (projectId: string) => Effect.Effect<number>;
   readonly read: (
     record: RemoteAgentRecord,
     turns: number,
@@ -206,9 +212,6 @@ export class RemoteAgents extends Context.Service<RemoteAgents, RemoteAgentsShap
   "t3/agentMachines/RemoteAgents",
 ) {}
 
-const isCounted = (record: RemoteAgentRecord): boolean =>
-  record.state === "pending" || (record.state === "open" && record.inFlight !== null);
-
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const write = <A>(id: string, operation: Effect.Effect<A, RemoteAgentError>) =>
@@ -224,8 +227,12 @@ const make = Effect.gen(function* () {
   const storeFailed = () => new RemoteAgentError({ detail: "Could not read the remote agents." });
   const list = store.list.pipe(Effect.orElseSucceed((): ReadonlyArray<RemoteAgentRecord> => []));
 
-  const send = (command: PeerCommand, record: RemoteAgentRecord) =>
-    machines.dispatch(record.machineId, command).pipe(
+  const send = (
+    command: PeerCommand,
+    record: RemoteAgentRecord,
+    estimate?: AgentWorkloadEstimate,
+  ) =>
+    machines.dispatch(record.machineId, command, estimate).pipe(
       Effect.tapError((error) =>
         error.kind === "unauthorized" ? machines.markNeedsRelink(record.machineId) : Effect.void,
       ),
@@ -359,6 +366,7 @@ const make = Effect.gen(function* () {
           createdAt: input.createdAt,
         },
         record,
+        input.origin === "create" ? record.estimate : undefined,
       ).pipe(
         Effect.tapError((error) => {
           if (!error.turnRefused || !queued || !isRemotePeerRequestId(input.messageId))
@@ -459,6 +467,7 @@ const make = Effect.gen(function* () {
         .placementInputs(project, { requested })
         .pipe(Effect.mapError((error) => new RemoteAgentError({ detail: error.detail })));
       const decision = placeAgent({
+        now: DateTime.toEpochMillis(yield* DateTime.now),
         settings: inputs.settings,
         requested,
         candidates: inputs.candidates,
@@ -470,7 +479,11 @@ const make = Effect.gen(function* () {
             ? (inputs.peerProjectIds.get(decision.machineId) ?? null)
             : null,
         allowLocalFallback:
-          inputs.settings.mode !== "priority" && inputs.settings.allowLocalFallback,
+          inputs.settings.mode !== "priority" &&
+          inputs.settings.allowLocalFallback &&
+          inputs.candidates.some(
+            (c) => c.id === "local" && c.ineligibleReason === null && c.capacity !== null,
+          ),
         localOnly: inputs.localOnly,
       } satisfies PlanResult;
     });
@@ -478,7 +491,14 @@ const make = Effect.gen(function* () {
   const reserve: RemoteAgentsShape["reserve"] = (input) =>
     Effect.gen(function* () {
       const existing = yield* store.get(input.threadId).pipe(Effect.mapError(storeFailed));
-      if (Option.isSome(existing)) return { record: existing.value, existed: true };
+      if (Option.isSome(existing)) {
+        const original = existing.value.estimate;
+        if (input.estimate && !matchesAgentEstimate(original, input.estimate))
+          return yield* new RemoteAgentError({
+            detail: "Retry with the original workload estimate.",
+          });
+        return { record: existing.value, existed: true };
+      }
       const record: RemoteAgentRecord = {
         threadId: input.threadId,
         machineId: input.machineId,
@@ -491,6 +511,7 @@ const make = Effect.gen(function* () {
         createdAt: input.createdAt,
         state: "pending",
         createAttempted: false,
+        ...(input.estimate ? { estimate: input.estimate } : {}),
         endedAt: null,
         inFlight: null,
         queuedSends: [],
@@ -529,6 +550,7 @@ const make = Effect.gen(function* () {
           record.peerProjectId,
           peerProject?.defaultModelSelection ?? input.baseModel,
           input.requestedModel,
+          record.estimate,
         )
         .pipe(
           Effect.mapError(
@@ -600,7 +622,14 @@ const make = Effect.gen(function* () {
         baselineTurnId: null,
         createdAt: input.createdAt,
       }).pipe(
-        Effect.mapError((error) => new RemoteAgentError({ detail: error.detail, stage: "start" })),
+        Effect.mapError(
+          (error) =>
+            new RemoteAgentError({
+              detail: error.detail,
+              stage: "start",
+              ...(error.capacityDeferred ? { capacityDeferred: true as const } : {}),
+            }),
+        ),
       );
       return (yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed))).pipe(
         Option.getOrElse(() => record),
@@ -1025,10 +1054,13 @@ const make = Effect.gen(function* () {
           record.threadId,
           Effect.gen(function* () {
             const current = yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed));
-            return yield* start(
-              input,
-              Option.getOrElse(current, () => record),
-            );
+            const latest = Option.getOrElse(current, () => record);
+            const expected = input.estimate ?? record.estimate;
+            if (expected && !matchesAgentEstimate(latest.estimate, expected))
+              return yield* new RemoteAgentError({
+                detail: "Retry with the original workload estimate.",
+              });
+            return yield* start(input, latest);
           }),
         ),
       ),
@@ -1058,14 +1090,6 @@ const make = Effect.gen(function* () {
           ),
         );
       }),
-    openCount: (projectId) =>
-      list.pipe(
-        Effect.map(
-          (records) =>
-            records.filter((record) => record.homeProjectId === projectId && isCounted(record))
-              .length,
-        ),
-      ),
     read,
     verifyRevision: (record, binding) =>
       Effect.gen(function* () {

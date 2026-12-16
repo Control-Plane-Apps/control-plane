@@ -14,6 +14,13 @@ import {
 } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
+import { TestClock } from "effect/testing";
+import { AgentAdmission } from "../../../agentMachines/admission.ts";
+import { makeAdmissionRefill, MEMORY_SHORTAGE } from "../../../agentMachines/admissionRefill.ts";
+import { AgentCapacityDeferred } from "../../../orchestration/Errors.ts";
+import { PeerError } from "../../../agentMachines/AgentMachineClient.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -36,7 +43,6 @@ import {
   makeRecord,
 } from "../../../agentMachines/testFixtures.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
-import { AGENT_RUNNING_CAP } from "../../../orchestration/agentProtocol.ts";
 import { OrchestrationEngineService } from "../../../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ProjectionProjectRepository } from "../../../persistence/Services/ProjectionProjects.ts";
@@ -46,6 +52,7 @@ import { makeProviderRegistryLayer } from "../../../provider/testUtils/providerR
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AgentsToolkitHandlers } from "./handlers.ts";
 import {
+  AgentCreateInput,
   AgentCreateResult,
   AgentListResult,
   AgentReadResult,
@@ -125,6 +132,8 @@ interface HarnessInput {
   readonly caller: ThreadId;
   readonly threads?: ReadonlyArray<OrchestrationThreadShell>;
   readonly placement: PlacementInputs;
+  readonly peerHold?: boolean;
+  readonly firstShortage?: "local" | "peer";
   readonly failPeerOn?: ReadonlyArray<"thread.create" | "thread.turn.start">;
 }
 
@@ -138,9 +147,40 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
   const commands: Array<OrchestrationCommand> = [];
   const creators = new Map<string, ThreadId>();
   const peer = makeFakePeer(input.failPeerOn ? { failOn: input.failPeerOn } : {});
+  const refill = yield* makeAdmissionRefill;
+  const blocked = yield* Deferred.make<void>();
+  const attempts: string[] = [];
+  const planned: unknown[] = [];
+  const started: unknown[] = [];
+  let plans = 0;
   const machines = Layer.succeed(AgentMachines, {
     ...peer.service,
-    placementInputs: () => Effect.succeed(input.placement),
+    placementInputs: (home) =>
+      Effect.gen(function* () {
+        planned.push(home.estimate);
+        plans++;
+        const snapshot = { ...input.placement, candidates: [...input.placement.candidates] };
+        if (snapshot.candidates.some((c) => c.ineligibleReason === MEMORY_SHORTAGE))
+          yield* Deferred.succeed(blocked, undefined);
+        return snapshot;
+      }),
+    dispatch: (machine, command, estimate) => {
+      if (command.type === "thread.turn.start") {
+        started.push(estimate);
+        attempts.push(command.commandId);
+        if (input.peerHold)
+          return Effect.fail(
+            new PeerError({ kind: "deferred", detail: "capacity controller: hold" }),
+          );
+        if (input.firstShortage === "peer" && attempts.length === 1)
+          return Deferred.succeed(blocked, undefined).pipe(
+            Effect.andThen(
+              Effect.fail(new PeerError({ kind: "deferred", detail: MEMORY_SHORTAGE })),
+            ),
+          );
+      }
+      return peer.service.dispatch(machine, command);
+    },
   } satisfies AgentMachinesShape);
   // Built once and shared: layers rebuild on every `provide`, and the store
   // must be the same instance for the handlers and the test.
@@ -158,6 +198,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
   );
 
   const dependencies = Layer.mergeAll(
+    Layer.mock(AgentAdmission)({ refill, creationEstimate: () => Effect.succeed(undefined) }),
     Layer.mock(ProjectionSnapshotQuery)({
       getThreadShellById: (threadId) => Effect.succeed(Option.fromNullishOr(threads.get(threadId))),
       getProjectShellById: (projectId) =>
@@ -178,8 +219,16 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
     }),
     Layer.mock(OrchestrationEngineService)({
       readEvents: () => Stream.empty,
-      dispatch: (command) =>
-        Effect.sync(() => {
+      dispatch: (command, options) => {
+        if (command.type === "thread.turn.start") {
+          started.push(options?.agentEstimate);
+          attempts.push(command.commandId);
+          if (input.firstShortage === "local" && attempts.length === 1)
+            return Deferred.succeed(blocked, undefined).pipe(
+              Effect.andThen(Effect.fail(new AgentCapacityDeferred({ detail: MEMORY_SHORTAGE }))),
+            );
+        }
+        return Effect.sync(() => {
           commands.push(command);
           if (command.type === "thread.create") {
             threads.set(
@@ -194,7 +243,8 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
               creators.set(command.threadId, command.createdByThreadId);
           }
           return { sequence: commands.length };
-        }),
+        });
+      },
       streamDomainEvents: Stream.empty,
       latestSequence: Effect.succeed(0),
     }),
@@ -232,6 +282,12 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
     store.put(makeRecord({ homeProjectId: PROJECT_ID, ...overrides }));
   return {
     commands,
+    attempts,
+    planned,
+    started,
+    plans: () => plans,
+    blocked: Deferred.await(blocked),
+    notify: refill.notify,
     peer,
     threads,
     seedRecord,
@@ -253,13 +309,13 @@ const localCandidate = (load = 0) => ({
   id: "local",
   label: "This Mac",
   ineligibleReason: null,
-  load,
+  capacity: { environmentId: "home", expiresAt: 15000, headroom: 10 - load },
 });
 const miniCandidate = (load = 0, ineligibleReason: string | null = null) => ({
   id: "mini",
   label: "Mac Mini",
   ineligibleReason,
-  load,
+  capacity: { environmentId: "mini", expiresAt: 15000, headroom: 10 - load },
 });
 
 const placement = (
@@ -276,6 +332,185 @@ const types = (commands: ReadonlyArray<{ readonly type: string }>) =>
   commands.map((command) => command.type);
 
 describe("cp_agent_create placement", () => {
+  it("accepts only complete positive integer forecasts with a workload", () => {
+    const valid = Schema.is(AgentCreateInput);
+    const request = { title: "Review", message: "go" };
+    const estimate = { workload: "review", bytes: 2048, millicores: 500 };
+    expect(valid(request)).toBe(true);
+    expect(valid({ ...request, estimate })).toBe(true);
+    for (const invalid of [
+      { workload: "" },
+      { bytes: 0 },
+      { millicores: -1 },
+      { bytes: 1.5 },
+      { millicores: undefined },
+    ])
+      expect(valid({ ...request, estimate: { ...estimate, ...invalid } })).toBe(false);
+  });
+
+  it.effect(
+    "replans a named shortfall on release without falling back or waiting for a timer",
+    () =>
+      Effect.gen(function* () {
+        const candidates = [localCandidate(), miniCandidate(0, MEMORY_SHORTAGE)];
+        const h = yield* makeHarness({
+          caller: COORDINATOR_ID,
+          placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+        });
+        const waiting = yield* h
+          .create({ title: "Pricing", message: "go", machine: "mini" })
+          .pipe(Effect.forkChild);
+        yield* h.blocked;
+        candidates[1] = miniCandidate();
+        yield* h.notify;
+        expect((yield* Fiber.join(waiting)).machineLabel).toBe("Mac Mini");
+        expect(h.commands).toEqual([]);
+        expect(h.plans()).toBe(2);
+      }),
+  );
+
+  for (const where of ["local", "peer"] as const) {
+    it.effect("keeps generated request IDs after a final admission race on " + where, () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          caller: COORDINATOR_ID,
+          firstShortage: where,
+          placement: placement({ mode: "balanced", machines: { mini } }, [
+            localCandidate(),
+            miniCandidate(),
+          ]),
+        });
+        const estimate = { workload: "review", bytes: 2048, millicores: 500 };
+        const waiting = yield* h
+          .create({
+            title: "Pricing",
+            message: "go",
+            estimate,
+            machine: where === "peer" ? "mini" : "local",
+          })
+          .pipe(Effect.forkChild);
+        yield* h.blocked;
+        yield* h.notify;
+        const result = yield* Fiber.join(waiting);
+        expect(result.machineLabel).toBe(where === "peer" ? "Mac Mini" : null);
+        expect(result.created).toBe(true);
+        expect(h.attempts).toHaveLength(2);
+        expect(h.planned).toEqual([estimate, estimate]);
+        expect(h.started).toEqual([estimate, estimate]);
+        expect(new Set(h.attempts).size).toBe(1);
+        expect(
+          [...h.commands, ...h.peer.commands].filter((c) => c.type === "thread.turn.start"),
+        ).toHaveLength(1);
+      }),
+    );
+  }
+
+  it.effect(
+    "cancels a parked create without holding the next create or replaying after release",
+    () =>
+      Effect.gen(function* () {
+        const candidates = [localCandidate(), miniCandidate(0, MEMORY_SHORTAGE)];
+        const h = yield* makeHarness({
+          caller: COORDINATOR_ID,
+          placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+        });
+        const waiting = yield* h
+          .create({ title: "Blocked", message: "go", machine: "mini" })
+          .pipe(Effect.forkChild);
+        yield* h.blocked;
+        const independent = yield* h.create({
+          title: "Independent",
+          message: "go",
+          machine: "local",
+        });
+        expect(independent.machineLabel).toBeNull();
+        yield* Fiber.interrupt(waiting);
+        candidates[1] = miniCandidate();
+        yield* h.notify;
+        yield* TestClock.adjust("2 seconds");
+        expect(h.peer.commands).toEqual([]);
+        expect(h.attempts).toHaveLength(1);
+      }),
+  );
+
+  it.effect("does not move a deferred linked shell to a better local offer", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(3), miniCandidate()];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        firstShortage: "peer",
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h
+        .create({ title: "Bound", message: "go" })
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* h.blocked;
+      candidates[1] = miniCandidate(6);
+      yield* h.notify;
+      expect((yield* Fiber.join(waiting)).message).toContain("recorded destination");
+      expect(h.commands).toEqual([]);
+      expect(h.attempts).toHaveLength(1);
+    }),
+  );
+
+  it.effect("refuses a release hold that replaces an earlier shortage", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(), miniCandidate(0, MEMORY_SHORTAGE)];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h
+        .create({ title: "Held", message: "go", machine: "mini" })
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* h.blocked;
+      candidates[1] = miniCandidate(0, "capacity controller: hold");
+      yield* h.notify;
+      expect((yield* Fiber.join(waiting)).message).toContain("hold");
+      expect(h.plans()).toBe(2);
+      expect(h.attempts).toEqual([]);
+    }),
+  );
+
+  it.effect("rechecks manager authority after a release", () =>
+    Effect.gen(function* () {
+      const candidates = [miniCandidate(0, MEMORY_SHORTAGE), localCandidate()];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h
+        .create({ title: "Pricing", message: "go", machine: "mini" })
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* h.blocked;
+      h.threads.delete(COORDINATOR_ID);
+      candidates[0] = miniCandidate();
+      yield* h.notify;
+      expect((yield* Fiber.join(waiting))._tag).toBe("AgentsUnavailableError");
+      expect(h.attempts).toEqual([]);
+    }),
+  );
+
+  it.effect("returns a persistent shortage after one window and never starts it later", () =>
+    Effect.gen(function* () {
+      const candidates = [miniCandidate(0, MEMORY_SHORTAGE), localCandidate()];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h
+        .create({ title: "Pricing", message: "go", machine: "mini" })
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* h.blocked;
+      yield* TestClock.adjust("6 seconds");
+      expect((yield* Fiber.join(waiting)).message).toContain(MEMORY_SHORTAGE);
+      candidates[0] = miniCandidate();
+      yield* h.notify;
+      yield* TestClock.adjust("2 seconds");
+      expect(h.attempts).toEqual([]);
+    }),
+  );
+
   it.effect("sends every agent to the one chosen machine and records it", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness({
@@ -303,7 +538,7 @@ describe("cp_agent_create placement", () => {
     }),
   );
 
-  it.effect("balances by load across this machine and a linked one", () =>
+  it.effect("balances by remaining headroom across this machine and a linked one", () =>
     Effect.gen(function* () {
       const busyHome = yield* makeHarness({
         caller: COORDINATOR_ID,
@@ -387,6 +622,31 @@ describe("cp_agent_create placement", () => {
     }),
   );
 
+  it.effect(
+    "isolates a final host hold without moving a bound request or blocking other work",
+    () =>
+      Effect.gen(function* () {
+        const candidates = [localCandidate(3), miniCandidate()];
+        const h = yield* makeHarness({
+          caller: COORDINATOR_ID,
+          peerHold: true,
+          placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+        });
+        const result = yield* h
+          .create({ title: "Bound", message: "go", machine: "mini" })
+          .pipe(Effect.flip);
+        expect(result.message).toContain("hold");
+        expect(types(h.peer.commands)).toEqual(["thread.create"]);
+        expect(h.commands).toEqual([]);
+        expect(h.attempts).toHaveLength(1);
+        candidates[1] = miniCandidate(0, "capacity controller: hold");
+        const independent = yield* h.create({ title: "Other", message: "go" });
+        expect(independent.machineLabel).toBeNull();
+        expect(types(h.commands).filter((t) => t === "thread.turn.start")).toHaveLength(1);
+        expect(types(h.peer.commands)).toEqual(["thread.create"]);
+      }),
+  );
+
   it.effect("never falls back for an explicit machine", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness({
@@ -455,10 +715,10 @@ describe("cp_agent_create placement", () => {
     }),
   );
 
-  it.effect("counts remote agents toward the Project's cap", () =>
+  it.effect("admits local and remote starts beyond the former count", () =>
     Effect.gen(function* () {
       for (const [project, limit] of [
-        [defaultProject, AGENT_RUNNING_CAP],
+        [defaultProject, 10],
         [
           {
             ...defaultProject,
@@ -479,15 +739,11 @@ describe("cp_agent_create placement", () => {
             miniCandidate(),
           ]),
         });
-        // The last free slot goes to a remote agent...
         yield* h.create({ title: "One", message: "go" });
-        // ...so the next one, anywhere, is over the cap.
-        const error = yield* Effect.flip(h.create({ title: "Two", message: "go" }));
-        expect(error).toMatchObject({ _tag: "ConcurrencyLimitError", limit, running: limit });
-        const localError = yield* Effect.flip(
-          h.create({ title: "Local", message: "go", standing: true }),
+        expect((yield* h.create({ title: "Two", message: "go" })).created).toBe(true);
+        expect((yield* h.create({ title: "Local", message: "go", standing: true })).created).toBe(
+          true,
         );
-        expect(localError).toMatchObject({ _tag: "ConcurrencyLimitError", limit, running: limit });
       }
     }),
   );

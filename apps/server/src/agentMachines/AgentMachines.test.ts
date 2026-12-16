@@ -74,6 +74,7 @@ const descriptorBody = (environmentId = "env-mini", label = "Mac Mini") => ({
 });
 
 interface PeerState {
+  offer?: { environmentId: string; expiresAt: number; headroom: number };
   descriptor: ReturnType<typeof descriptorBody>;
   projects: ReadonlyArray<OrchestrationProjectShell>;
   threads: ReadonlyArray<ReturnType<typeof makePeerThread>>;
@@ -229,6 +230,21 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
           posthog: false,
           mcp: false,
           ...(ready ? { modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" } } : {}),
+        });
+      }
+      if (state.offer && url.pathname.endsWith("/readiness")) {
+        return answer(200, {
+          checkout: true,
+          provider: true,
+          gh: false,
+          sentry: false,
+          readReplica: false,
+          eas: false,
+          vercel: false,
+          posthog: false,
+          mcp: false,
+          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          capacity: state.offer,
         });
       }
       if (url.pathname === "/api/orchestration/shell") {
@@ -1087,7 +1103,37 @@ describe("AgentMachines.placementInputs", () => {
     );
   });
 
-  it.effect("balanced mode probes each enabled machine, matching its Project and load", () => {
+  it.effect("accepts only the authenticated matching peer's own capacity", () => {
+    const h = harness({
+      placement: {
+        agentPlacement: { mode: "balanced", machines: linkedMini.agentPlacement.machines },
+      },
+      peer: makePeer({ offer: { environmentId: "env-mini", expiresAt: 10000, headroom: 4 } }),
+    });
+    return h.run(
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        yield* storeToken();
+        const inputs = () =>
+          machines.placementInputs(
+            { ...project, baseModel: { instanceId: "codex" as never, model: "gpt-5.4" } },
+            { requested: undefined },
+          );
+        const remote = (yield* inputs()).candidates.find((c) => c.id === "env-mini");
+        expect(remote).toMatchObject({ ineligibleReason: null, capacity: h.peer.state.offer });
+        expect(h.peer.requests.find((r) => r.path.endsWith("/readiness"))?.authorization).toBe(
+          "Bearer peer-token",
+        );
+        h.peer.state.offer = { environmentId: "wrong", expiresAt: 10000, headroom: 9 };
+        expect((yield* inputs()).candidates.find((c) => c.id === "env-mini")).toMatchObject({
+          ineligibleReason: "wrong capacity controller",
+          capacity: null,
+        });
+      }),
+    );
+  });
+
+  it.effect("balanced matching cannot substitute a busy thread count for missing readiness", () => {
     const busy = makePeerThread("busy", {
       session: {
         threadId: "busy" as never,
@@ -1116,9 +1162,10 @@ describe("AgentMachines.placementInputs", () => {
         );
         const inputs = yield* machines.placementInputs(project, { requested: undefined });
         const mini = inputs.candidates.find((candidate) => candidate.id === "env-mini");
-        expect(mini).toMatchObject({ label: "Mac Mini", ineligibleReason: null, load: 2 });
+        expect(mini).toMatchObject({ label: "Mac Mini", capacity: null });
+        expect(mini?.ineligibleReason).toContain("verify Project readiness");
         expect(inputs.peerProjectIds.get("env-mini")).toBe(peerProject.id);
-        expect(inputs.candidates[0]).toMatchObject({ id: "local", ineligibleReason: null });
+        expect(inputs.candidates[0]).toMatchObject({ id: "local", capacity: null });
       }),
     );
   });
@@ -1156,7 +1203,7 @@ describe("AgentMachines.placementInputs", () => {
         yield* storeToken();
         const inputs = yield* machines.placementInputs(project, { requested: undefined });
         expect(inputs.candidates.find((c) => c.id === "env-mini")?.ineligibleReason).not.toBeNull();
-        expect(inputs.candidates[0]?.ineligibleReason).toBeNull();
+        expect(inputs.candidates[0]?.ineligibleReason).not.toBeNull();
       }),
     );
   });

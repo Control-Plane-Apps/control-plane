@@ -21,7 +21,7 @@ setting. Code: `apps/server/src/agentMachines/` and `apps/server/src/mcp/toolkit
 project` CLI already drives a server this way.
 - **Results are a local ledger.** `AgentCompletionReactor` reads finished requests from the local
   projection, appends `cp-push:<agent>:<request>` into the recipient, and starts it when idle. The
-  home server checks the Project cap before creating a local or linked agent.
+  destination checks admission in the transaction that starts the new agent.
 - **T3 Connect is off** (`forkFeatures.ts`); machines reach each other over Tailscale and pairing
   links.
 
@@ -43,7 +43,7 @@ agentPlacement: {
   machineOrder?: readonly string[]; // default ["local"]
   projectMachineOrders?: Record<string, readonly string[]>; // keyed by the home Project id
   singleMachineId: string | null; // "single": a machine id, or "local"
-  localPreference: 0 | 25 | 50 | 100; // this machine's weight in "balanced"
+  localPreference: 0 | 25 | 50 | 100; // zero means Manual only in balanced mode
   allowLocalFallback: boolean; // default true
   machines: Record<
     string,
@@ -62,7 +62,7 @@ agentPlacement: {
   entry. A whole array would be replaced by a patch and race with link and unlink. The token is
   bound to the machine id, and it is sent only after the peer's descriptor proves that id, so a
   patched `baseUrl` cannot redirect it to another server.
-- **Preferences reuse the existing vocabulary:** Prefer 100, Normal 50, Less often 25, Manual only 0. Manual only excludes a machine from automatic choice; it can still be named explicitly.
+- **Legacy preferences.** Positive values have equal standing. Zero excludes a machine from balanced ranking. A named target or the separate local fallback setting can still select it.
 - **The bearer token is never in settings.** It lives in `ServerSecretStore` under
   `agent-machine-token-<base64url(id)>` (the id comes from the peer, so it is encoded like
   `usageLimitSourceSecretName`) and is never returned over RPC. Unlink and failed link delete it.
@@ -138,18 +138,13 @@ viewed, like Device hosts.
 
 ## Placement
 
-Pure `placeAgent` in `agentMachines/placement.ts`. Inputs: settings, optional explicit `machine`,
-per-candidate `{ reachable, load, projectMatch }`.
-
-1. **Candidates:** this machine plus enabled linked machines.
-2. **Eligible:** reachable, matching Project present (this machine always), and in `balanced`
-   preference above 0 unless named explicitly.
-3. **`local`:** this machine. **`single`:** the chosen machine if eligible.
-4. **`balanced`:** minimize `(load + 1) / weight`. Ties: lower load, higher weight, this machine,
-   then id. The order is total, so placement is deterministic.
-5. **Nothing eligible:** fall back to this machine when `allowLocalFallback` and no explicit
-   `machine` was given (the result carries a `placement` note); otherwise fail with each machine's
-   reason. An explicit `machine` never falls back.
+The home gathers eligible machines and requests a fresh offer from each destination.
+Disabled links, unavailable providers, failed authentication, missing checkouts, unmet Project
+requirements and absent or stale capacity disqualify a candidate. Explicit names never fall back.
+Local and single-machine modes retain their destination constraints. Balanced mode maximizes
+the smaller of available memory divided by forecast memory and available CPU divided by
+forecast CPU. Ties prefer this machine and then sort by environment ID. Fallback requires
+an eligible local machine and the user's fallback setting.
 
 **Priority order.** Settings > Connections > Agent machines lets the operator order candidates for
 all Projects and override the list for an individual Project. A Project inherits the global order
@@ -157,29 +152,126 @@ after its override is cleared. The first ready listed machine wins, regardless o
 machines and their reasons appear in the create result. If none qualify, creation fails. Standing
 agents and retries of existing requests retain their existing placement.
 
-Priority mode requires a checkout and an available provider for the selected model. In Connections,
+Every automatic placement requires a checkout and an available provider for the selected model. In Connections,
 select a Project to require GitHub CLI, Sentry, read replica, EAS, Vercel, PostHog or MCP.
 The destination checks local configuration presence and returns the results and resolved model
 selection through an authenticated endpoint. External service access needs separate verification.
 
-**Load** is running agents on the whole machine (`isAgentCountedRunning` over every non-archived
-thread in the peer's shell snapshot) plus this home's placements from the last 2 minutes that the
-snapshot does not yet show running, which spreads a burst of creates. Peer timestamps are
-compared against the peer's own `snapshot` time, never the home clock, so skew does not matter.
-Shell snapshots are cached 5 seconds per machine.
+**Capacity authority.** This path requires the host controller to atomically publish
+`agent-capacity.json` under the destination server's state directory. The schema is in
+`agentMachines/admission.ts`. A deployment needs an owner integration that guarantees the
+reported resource budget is available to this server, including against competing non-agent
+schedulers. Raw telemetry or a successful child-job probe cannot grant admission. A missing
+publisher closes new agent starts. Existing sessions, peer messages and Stop remain independent.
 
-**Project cap.** The home server resolves `agentRunningCap` from the source Project before dispatch.
-The default is 10. Project settings store an optional positive safe integer in
-`assistant.maxConcurrentAgents`. A null patch resets it. Omitted fields keep the current value.
-Reducing the limit only affects new starts. Linked machines use the source Project's limit.
-The count includes local agents and busy or newly reserved linked agents, excluding the coordinator.
-Machine capacity still applies independently.
+The controller identifies the environment, states its decision and supplies sample and expiry
+times in epoch milliseconds, valid for at most 15 seconds. `available` contains bytes and
+millicores after host protections, resident use, external commitments and applicable limits.
+`projects` maps destination Project IDs to approved incremental peaks for a new launch.
+`accounted` maps thread IDs to the current request ID and portions already reflected in the sample. The server deducts
+only outstanding increments. Neither machine preferences nor the legacy Project running limit
+provide a forecast. The readiness response contains only the offer or a reason.
+
+**Manager estimates.** A manager can include `estimate` on `cp_agent_create`. Supply a
+workload name and positive integral `bytes` and `millicores` for the additional peak of the
+entire job, including nested workers. The destination takes the larger value in each
+dimension from the manager and the measured Project profile. Neither an estimate nor
+a successful readiness check grants permission. Use the same estimate on retries.
+The estimate travels with the local creation event or linked record. A peer that cannot
+echo it or lacks the estimated-start route cannot run that request.
+
+**Owner publication.** The owner loop is `apps/server/scripts/agent_capacity_owner.py`.
+Pin `--machine`, `--environment-id`, `--boot` and `--owner` independently of the inputs.
+Use absolute paths for `--directory`, `--config` and `--node` (Node 24). The loop holds a
+single-writer lock and runs the local TypeScript evaluator inside the host admission lock.
+It rereads authority before replacing the decision. Failures publish an unsafe decision.
+If the writer or disk fails, the last decision expires within six seconds of sampling.
+Use `--once` for one renewal. No server endpoint accepts these inputs. The raw JSON CLI
+in `publish-agent-capacity.ts` is for offline fixtures and separately trusted collectors.
+
+The owner must supply a fresh, atomic, private configuration for each renewal. It includes
+`machine`, `environmentId`, `boot`, epoch millisecond `sampledAt` and `expiresAt`
+(no more than six seconds apart), a null host `hold`, and `projects` entries with
+`projectId`, matching `owner`, `available: true` and `hold: null`. Any Project hold wins.
+Include explicit `authorized`, `responsive`, `ioSafe`, `ciPending` and `releaseHold`
+decisions, `diskBytes`, and `envelope` and `pending` in bytes and millicores. The envelope
+is a current host commitment to the server shared by all Projects. Never use a static
+Project share. The separate registry inputs are `processServer` (pid and decimal start),
+`processRoots` (dedicated provider identities plus projectId, threadId and requestId)
+and `processHistory` (absolute path and sha256 per approved representative process window).
+The registry must follow provider start and exit, including a verified empty list at idle.
+The collector walks descendants twice. It uses RSS for peak demand only. It gives no
+resident credit without private charge evidence, and the loop gives no CPU credit for
+a later, independent sample. The engine still applies same-sample credits from trusted
+collectors that prove those measurements.
+
+- On WSL, read the 121C report twice around the live writer identity, kernel limits,
+  commitments inventory, monotonic clock, actual ancestor room and idle CPU sample.
+  Check trusted ownership, service identity, physical volume and the host helper gates
+  independently. Keep the reported external charge as a scope becomes resident. Additional
+  growth requires a new report. Windows free memory has no role in this calculation.
+- On Mac, supply the native `measure()` tuple and active locked peak tuples from
+  `mac-check-capacity.py`. Exclude this server's own envelope from peer reservations.
+  The owner must verify holds, disk demand, swap and responsiveness at launch on both paths.
+- Provide `demand.history` and `demand.current` using the complete process windows in
+  `scripts/agent-demand.ts`. Bind each process to its kernel birth identity. Sample exclusive
+  CPU counters over the same interval as host idle CPU. Only private resident bytes the
+  controller already charges can offset a claim. The earliest profile expiry bounds the offer.
+  Incomplete snapshots and mixed measurement sources close admission.
+- Alternatively, the owner can provide `forecasts` and `attributed` together. Supply a
+  measured incremental peak per destination Project, including provider children,
+  with a measurement reference. Use process group or cgroup accounting joined to the
+  thread and request to credit only resources already included in that same sample.
+  An empty attribution map charges all claims in full. Missing inputs close admission.
+  Include only additional untracked peer growth in `pending`.
+- The controller reports alone lack these demand profiles, process mappings and an
+  exclusive agent budget. The fixtures in `scripts/agent-capacity.fixtures.ts` illustrate
+  the required owner inputs. They cannot authorize a live launch.
+
+**Activation dependencies.** No helper is installed or changed by the application.
+On Mac, run as the server account on its workload volume with the actual state directory.
+The adapter holds the helper peak through expiry. Its keeper checks the same SQLite
+ledger under a writer barrier and retains backing while claims exist or drain cannot be
+verified. Changing a peak can require the prior reservation to drain. On Office, install
+only reviewed root-owned dependencies in a trusted path. Use a private root-owned
+publication directory with traverse access for the dedicated cpagent group and expose
+its decision at the server path through a service-managed link. Never run the owner
+in the service user's writable state directory. The owner reads the matching 121C
+helper, active writer, boot, service identity, cgroups and commitments under admit.lock.
+Stock 121C has no durable CPU allocation interface. Until the controller and all peer
+schedulers apply the service and CPU hooks described in `agent_capacity_office.py`
+and the owner provides a matching renewable receipt and fresh inventory, publication
+remains closed. An expired receipt stops new admissions but keeps its charge until
+explicit drain. No host should enable routing without an authoritative policy feed,
+measured history, process registry, and independently verified backing and recovery.
+
+**Admission and recovery.** A readiness offer is advisory. A linked first turn uses the
+authenticated agent-start endpoint so older servers cannot silently skip admission. Inside
+the destination's command transaction, after receipt lookup and Project fences, both local
+and linked first turns check current authority and reserve demand in `agent_admission`.
+The turn, reservation and receipt commit together. A failed transaction leaves no claim.
+A capacity deferral is retryable using the same request ID. Replay of an accepted command
+returns its receipt even after restart. Initial provider readiness leaves the reservation in
+place. A terminal session, matching failed start, archive or deletion releases the claim.
+Uncertain delivery retains its original destination. No time-based expiry discards pending
+demand.
+
+**Automatic refill.** A live `cp_agent_create` can wait for a CPU or memory shortage at
+placement or at final admission. A committed release wakes local waiters immediately.
+They recheck linked or external publications once per second. The wait lasts up to one
+six-second controller window. It never interrupts an in-progress dispatch. Each retry
+keeps the same IDs, verifies manager authority and rechecks the allowed destinations.
+A recorded shell cannot move to another host. A hold, Stop, missing evidence, uncertain
+delivery or lost authority ends the attempt. Cancellation removes the waiter and the
+server does not replay timed-out callers in the background. After restart an accepted
+request has its durable receipt. A caller can resubmit a deferred request with the same
+`clientRequestId`.
 
 **Offline.** Probes time out at 3 seconds. A failed
 probe makes the machine ineligible for 30 seconds and shows offline in settings.
 
 Probing and placement run **outside** `createLock`, so a slow peer never blocks local creates.
-Only the cap check and the registry write are inside it.
+The lock protects creation and the placement registry. Destination transactions arbitrate demand.
 
 ## The remote agent's Project, folder and context
 
@@ -196,7 +288,7 @@ peer Project's default selection or the home selection as the base. The destinat
 provider inventory and login status, then returns the exact provider instance and model. Because the peer's own
 assistant rules apply, the create sends **no `createdByThreadId` and no `replyTo`** (both are
 rejected on the peer for a thread the peer does not know), and the peer Project's coordinator, if
-any, will see the thread as one of its agents and count it toward the peer's cap. Message ids sent
+any, will see the thread as one of its agents on that machine. Message ids sent
 to the peer use a `cp-remote:` prefix, never `cp-send:`, `cp-push:` or `cp-schedule:`, so the
 peer's own reactor never mistakes them for deliveries.
 
@@ -329,14 +421,14 @@ holds its full history. The agent's first destination request includes recent co
 
 ## Test plan
 
-- `placement.test.ts`: modes, weights, ties, Manual only, explicit override bounds, fallback,
-  offline, missing or ambiguous Project, in-flight load term, skew.
+- `placement.test.ts`: modes, capacity, ties, Manual only, explicit override bounds, fallback,
+  offline, missing or ambiguous Project, stale signals and host identity.
 - `projectMatch.test.ts`, `RemoteAgentStore.test.ts` (atomic write, prune, pending cleanup,
   retry finds record), `AgentMachineClient.test.ts` (exchange, scope, id pinning, 401, timeout,
   redirects, endpoint validation, allowlist, secret name encoding).
 - `RemoteAgentBridge.test.ts`: done rules (a) to (c), idempotence across restart, routing and
   archived hold, reactor enqueue, suppress on stop, queued send, 401 hold, lost peer.
-- `handlers.test.ts`: local and remote create, registry-first retry, cap across machines,
+- `handlers.test.ts`: local and remote create, registry-first retry, admission across machines,
   standing stays local, runtime mode never looser, list, read, stop and send on remote agents.
 - Settings schema and patch tests; web logic tests for the section; visual check of the UI.
 
@@ -344,7 +436,7 @@ holds its full history. The agent's first destination request includes recent co
 
 1. **This machine is a candidate in Balance** with its own preference. Manual only makes it
    coordination-only.
-2. **One shared cap** per Project across local and linked machines.
+2. **Shared demand** across Projects at each destination.
 3. **Fallback to this machine** is on by default when the chosen machine is unavailable, but never
    for an explicit `machine`. Turn it off to fail instead.
 4. **Projects are not auto-created on the peer.** A machine without a matching Project is skipped.
@@ -352,8 +444,8 @@ holds its full history. The agent's first destination request includes recent co
 6. **Remote agents show in the peer's sidebar, not the coordinator's Project.** They appear in
    `cp_agent_list` and in your client through the peer environment. A local mirror row is a
    follow-up.
-7. **Load is running agents on the machine,** not CPU or memory. The host-resource sampler is
-   RPC-only and would need a WebSocket peer client.
+7. **Host controller decisions** govern new agent starts. The RPC telemetry sampler alone cannot
+   authorize a start.
 8. **Server-owned settings, separate from the client Load balancing switch.** They do not sync.
 9. **Older servers show a failed check** in the Agent machines section instead of hiding it: the
    client fills in the settings default, so it cannot tell the server lacks the feature. Hiding it

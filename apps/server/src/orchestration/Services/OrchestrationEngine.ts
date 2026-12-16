@@ -11,6 +11,7 @@
  * @module OrchestrationEngineService
  */
 import type {
+  AgentWorkloadEstimate,
   MessageId,
   OrchestrationClientOrigin,
   OrchestrationCommand,
@@ -74,6 +75,7 @@ export interface OrchestrationEngineShape {
   readonly dispatch: (
     command: OrchestrationCommand,
     options?: {
+      readonly agentEstimate?: AgentWorkloadEstimate;
       readonly origin?: OrchestrationClientOrigin;
       /** Server-only. Commit these result deliveries in the head command's transaction. */
       readonly additionalAgentResults?: readonly MessageId[];

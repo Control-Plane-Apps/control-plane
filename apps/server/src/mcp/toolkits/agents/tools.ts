@@ -1,4 +1,5 @@
 import {
+  AgentWorkloadEstimate,
   IsoDateTime,
   McpCapabilityUnavailableError,
   PROJECT_STATUS_ANSWER_MAX,
@@ -64,15 +65,6 @@ export class StandingAgentNotAllowedError extends Schema.TaggedError<StandingAge
 ) {
   override get message(): string {
     return "A standing agent can start only one-off agents. Ask the coordinator for a standing one.";
-  }
-}
-
-export class ConcurrencyLimitError extends Schema.TaggedError<ConcurrencyLimitError>()(
-  "ConcurrencyLimitError",
-  { limit: Schema.Int, running: Schema.Int },
-) {
-  override get message(): string {
-    return `${this.running} agents are already running in this Project (limit ${this.limit}). Wait for one to finish, or stop one with cp_agent_stop.`;
   }
 }
 
@@ -154,7 +146,6 @@ export const AgentToolError = Schema.Union([
   McpCapabilityUnavailableError,
   AgentsUnavailableError,
   StandingAgentNotAllowedError,
-  ConcurrencyLimitError,
   UnknownModelError,
   ClientRequestIdConflictError,
   AgentNotFoundError,
@@ -256,6 +247,12 @@ const AgentRef = TrimmedNonEmptyString.annotate({
 export { AgentPhase };
 
 export const AgentCreateInput = Schema.Struct({
+  estimate: Schema.optional(
+    AgentWorkloadEstimate.annotate({
+      description:
+        "Workload name and estimated additional peak bytes and millicores. Can only increase the destination's approved Project demand. Reuse on retry.",
+    }),
+  ),
   title: TrimmedNonEmptyString.annotate({ description: "A short name for the agent." }),
   message: TrimmedNonEmptyString.annotate({ description: "The agent's first message: its task." }),
   standing: Schema.optional(

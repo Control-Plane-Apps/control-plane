@@ -226,13 +226,16 @@ describe("RemoteAgents.reserve and start", () => {
     "keeps the record pending when only the first message failed, and a retry finishes it",
     () =>
       Effect.gen(function* () {
+        const estimate = { workload: "review", bytes: 2048, millicores: 500 };
         const { peer, run } = harness({ failOn: ["thread.turn.start"] });
         const result = yield* run(
           Effect.gen(function* () {
             const remote = yield* RemoteAgents;
             const store = yield* RemoteAgentStore;
-            const reserved = yield* remote.reserve(createInput());
-            const failure = yield* Effect.flip(remote.start(createInput(), reserved.record));
+            const reserved = yield* remote.reserve(createInput({ estimate }));
+            const failure = yield* Effect.flip(
+              remote.start(createInput({ estimate }), reserved.record),
+            );
             const pending = yield* store.get("remote-1");
             return { failure, pending };
           }),
@@ -247,7 +250,12 @@ describe("RemoteAgents.reserve and start", () => {
             const remote = yield* RemoteAgents;
             const store = yield* RemoteAgentStore;
             yield* store.put(Option.getOrThrow(result.pending));
+            const conflict = yield* Effect.flip(
+              remote.reserve(createInput({ estimate: { ...estimate, bytes: 1 } })),
+            );
+            expect(conflict.detail).toContain("original workload estimate");
             const again = yield* remote.reserve(createInput());
+            expect(again.record.estimate).toEqual(estimate);
             expect(again.existed).toBe(true);
             return yield* remote.start(createInput(), again.record);
           }),
@@ -284,39 +292,7 @@ describe("RemoteAgents.reserve and start", () => {
   );
 });
 
-describe("RemoteAgents.openCount, find, list", () => {
-  it.effect("counts pending agents and open agents with a request in flight, per Project", () =>
-    Effect.gen(function* () {
-      const { run } = harness();
-      const inFlight = {
-        messageId: "m",
-        replyTo: "coordinator",
-        sentAt: TEST_NOW,
-        baselineTurnId: null,
-        suppressed: false,
-      };
-      const counts = yield* run(
-        Effect.gen(function* () {
-          const store = yield* RemoteAgentStore;
-          const remote = yield* RemoteAgents;
-          yield* store.put(makeRecord({ threadId: "a", state: "pending" }));
-          yield* store.put(makeRecord({ threadId: "b", state: "open", inFlight }));
-          yield* store.put(makeRecord({ threadId: "c", state: "open", inFlight: null }));
-          yield* store.put(makeRecord({ threadId: "d", state: "settled" }));
-          yield* store.put(makeRecord({ threadId: "e", state: "lost", inFlight }));
-          yield* store.put(
-            makeRecord({ threadId: "f", state: "pending", homeProjectId: "project-2" }),
-          );
-          return {
-            first: yield* remote.openCount("project-1"),
-            other: yield* remote.openCount("project-2"),
-          };
-        }),
-      );
-      expect(counts).toEqual({ first: 2, other: 1 });
-    }),
-  );
-
+describe("RemoteAgents.find, list", () => {
   it.effect("finds by id in any Project and by title only in the given Project", () =>
     Effect.gen(function* () {
       const { run } = harness();

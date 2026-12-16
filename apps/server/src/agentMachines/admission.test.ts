@@ -1,0 +1,81 @@
+import { describe, expect, it } from "@effect/vitest";
+import { evaluateCapacity } from "./admission.ts";
+
+const demand = { bytes: 1024, millicores: 500 };
+const sample = {
+  environmentId: "host",
+  sampledAt: 100,
+  expiresAt: 200,
+  state: "admit" as const,
+  available: demand,
+  projects: { project: demand },
+  accounted: {},
+};
+const claim = { thread_id: "agent", request_id: "req", peak_bytes: 1024, peak_millicores: 500 };
+
+describe("host controller", () => {
+  it("fails closed on invalid identity, time, authority and holds", () => {
+    for (const patch of [
+      { environmentId: "other" },
+      { sampledAt: 151 },
+      { expiresAt: 150 },
+      { expiresAt: 30000 },
+      { state: "unsafe" as const },
+      { state: "drain" as const },
+      { projects: {} },
+    ]) {
+      expect(evaluateCapacity({ ...sample, ...patch }, "host", "project", 150, [])).toHaveProperty(
+        "reason",
+      );
+    }
+  });
+  it("uses the higher demand on each axis without granting authority or capacity", () => {
+    const estimate = { workload: "review", bytes: 2048, millicores: 1 };
+    const inspect = (data: Parameters<typeof evaluateCapacity>[0], forecast = estimate) =>
+      evaluateCapacity(data, "host", "project", 150, [], forecast);
+    expect(inspect(sample)).toHaveProperty("reason");
+    expect(inspect(sample, { ...estimate, bytes: 1, millicores: 501 })).toHaveProperty("reason");
+    const ample = { ...sample, available: { bytes: 4096, millicores: 1500 } };
+    expect(inspect(ample)).toMatchObject({
+      peak: { bytes: 2048, millicores: 500 },
+      offer: { headroom: 2 },
+    });
+    expect(inspect({ ...ample, projects: {} })).toHaveProperty("reason");
+    expect(inspect({ ...ample, state: "hold" })).toHaveProperty("reason");
+  });
+
+  it("charges only the outstanding increment of each claim and never credits surplus", () => {
+    const partial = {
+      ...sample,
+      accounted: { agent: { requestId: "req", bytes: 512, millicores: 500 } },
+    };
+    expect(evaluateCapacity(partial, "host", "project", 150, [claim])).toHaveProperty("reason");
+    expect(
+      evaluateCapacity(
+        { ...partial, available: { bytes: 1536, millicores: 500 } },
+        "host",
+        "project",
+        150,
+        [claim],
+      ),
+    ).toHaveProperty("offer.headroom", 1);
+    expect(
+      evaluateCapacity(
+        { ...sample, accounted: { agent: { requestId: "req", bytes: 9999, millicores: 500 } } },
+        "host",
+        "project",
+        150,
+        [claim],
+      ),
+    ).toHaveProperty("offer.headroom", 1);
+    expect(
+      evaluateCapacity(
+        { ...sample, accounted: { agent: { requestId: "req", bytes: 1024, millicores: 0 } } },
+        "host",
+        "project",
+        150,
+        [claim],
+      ),
+    ).toHaveProperty("reason", expect.stringContaining("CPU"));
+  });
+});

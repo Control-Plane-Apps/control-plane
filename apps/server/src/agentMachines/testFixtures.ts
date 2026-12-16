@@ -36,7 +36,6 @@ export const localOnlyRemoteAgents = {
   get: () => Effect.succeed(Option.none()),
   find: () => Effect.succeed([]),
   list: () => Effect.succeed([]),
-  openCount: () => Effect.succeed(0),
 } satisfies Partial<RemoteAgentsShape>;
 
 export const RemoteAgentsLocalOnly = Layer.mock(RemoteAgents)(localOnlyRemoteAgents);

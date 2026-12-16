@@ -32,10 +32,15 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { AgentWorkspaceProbe, HandoffFingerprint } from "./agentPlacement.ts";
+import {
+  AgentWorkloadEstimate,
+  AgentWorkspaceProbe,
+  HandoffFingerprint,
+} from "./agentPlacement.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
 import {
   ClientOrchestrationCommand,
+  ClientThreadTurnStartCommand,
   DispatchResult,
   ModelSelection,
   OrchestrationReadModel,
@@ -293,6 +298,16 @@ export class EnvironmentTurnRefusedError extends Schema.TaggedError<EnvironmentT
   }
 }
 
+export class EnvironmentCapacityDeferredError extends Schema.TaggedError<EnvironmentCapacityDeferredError>()(
+  "EnvironmentCapacityDeferredError",
+  { commandId: CommandId, threadId: ThreadId, detail: Schema.String },
+  { httpApiStatus: 409 },
+) {
+  [HttpServerRespondable.symbol]() {
+    return HttpServerResponse.schemaJson(EnvironmentCapacityDeferredError)(this, { status: 409 });
+  }
+}
+
 export class EnvironmentHttpConflictError extends Schema.TaggedError<EnvironmentHttpConflictError>()(
   "EnvironmentHttpConflictError",
   {
@@ -352,6 +367,7 @@ const EnvironmentOrchestrationThreadSnapshotErrors = [
 ] as const;
 const EnvironmentOrchestrationDispatchErrors = [
   EnvironmentTurnRefusedError,
+  EnvironmentCapacityDeferredError,
   EnvironmentRequestInvalidError,
   EnvironmentScopeRequiredError,
   EnvironmentInternalError,
@@ -584,9 +600,22 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
     HttpApiEndpoint.get("projectReadiness", "/api/orchestration/projects/:projectId/readiness", {
       headers: OptionalBearerHeaders,
       params: { projectId: ProjectId },
-      payload: { instanceId: TrimmedNonEmptyString, model: Schema.optional(TrimmedNonEmptyString) },
+      payload: {
+        instanceId: TrimmedNonEmptyString,
+        model: Schema.optional(TrimmedNonEmptyString),
+        estimate: Schema.optional(Schema.fromJsonString(AgentWorkloadEstimate)),
+      },
       success: Schema.Struct({
         ...AgentProjectReadiness.fields,
+        estimate: Schema.optionalKey(AgentWorkloadEstimate),
+        capacity: Schema.optionalKey(
+          Schema.Struct({
+            environmentId: Schema.String,
+            expiresAt: Schema.Int,
+            headroom: Schema.Number,
+          }),
+        ),
+        capacityReason: Schema.optionalKey(Schema.String),
         modelSelection: Schema.optionalKey(ModelSelection),
       }),
       error: EnvironmentOrchestrationThreadSnapshotErrors,
@@ -613,6 +642,25 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
       payload: EnvironmentOrchestrationThreadSnapshotQuery,
       success: OrchestrationThreadDetailSnapshot,
       error: EnvironmentOrchestrationThreadSnapshotErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("estimatedAgentStart", "/api/orchestration/estimated-agent-start", {
+      headers: OptionalBearerHeaders,
+      payload: Schema.Struct({
+        command: ClientThreadTurnStartCommand,
+        estimate: AgentWorkloadEstimate,
+      }),
+      success: DispatchResult,
+      error: EnvironmentOrchestrationDispatchErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("agentStart", "/api/orchestration/agent-start", {
+      headers: OptionalBearerHeaders,
+      payload: ClientOrchestrationCommand,
+      success: DispatchResult,
+      error: EnvironmentOrchestrationDispatchErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(

@@ -1,4 +1,6 @@
+import { AgentAdmission } from "../../agentMachines/admission.ts";
 import type {
+  AgentWorkloadEstimate,
   MessageId,
   OrchestrationClientOrigin,
   OrchestrationEvent,
@@ -41,6 +43,7 @@ import {
 } from "../../reach/projectMoveFence.ts";
 import { OrchestrationCommandReceiptRepository } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
 import {
+  AgentCapacityDeferred,
   isOrchestrationCommandRejection,
   OrchestrationProjectMoveFencedError,
   OrchestrationCommandIdConflictError,
@@ -50,7 +53,7 @@ import {
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
 import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
-import { AGENT_DELIVERY_START_PREFIX } from "../agentProtocol.ts";
+import { AGENT_FIRST_MESSAGE_PREFIX, AGENT_DELIVERY_START_PREFIX } from "../agentProtocol.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
@@ -68,6 +71,7 @@ const isOrchestrationCommandIdConflictError = Schema.is(OrchestrationCommandIdCo
 const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 interface CommandEnvelope {
+  agentEstimate: AgentWorkloadEstimate | undefined;
   command: OrchestrationCommand;
   additionalAgentResults: readonly MessageId[];
   canceledPushSequence: number | undefined;
@@ -130,6 +134,7 @@ function commandToAggregateRef(command: OrchestrationCommand): {
 
 const makeOrchestrationEngine = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const admission = Option.getOrNull(yield* Effect.serviceOption(AgentAdmission));
   const eventStore = yield* OrchestrationEventStore;
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
   const projectionPipeline = yield* OrchestrationProjectionPipeline;
@@ -195,35 +200,40 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           "orchestration.aggregate_id": aggregateRef.aggregateId,
         });
 
-        const existingReceipt = yield* commandReceiptRepository.getByCommandId({
-          commandId: envelope.command.commandId,
-        });
-        if (Option.isSome(existingReceipt)) {
-          // A receipt only proves this exact command was handled. Replaying it
-          // for a command aimed at another aggregate would report success for
-          // work that never happened.
-          if (
-            existingReceipt.value.aggregateKind !== aggregateRef.aggregateKind ||
-            existingReceipt.value.aggregateId !== aggregateRef.aggregateId
-          ) {
-            return yield* new OrchestrationCommandIdConflictError({
+        const replay = Effect.gen(function* () {
+          const existingReceipt = yield* commandReceiptRepository.getByCommandId({
+            commandId: envelope.command.commandId,
+          });
+          if (Option.isSome(existingReceipt)) {
+            // A receipt only proves this exact command was handled. Replaying it
+            // for a command aimed at another aggregate would report success for
+            // work that never happened.
+            if (
+              existingReceipt.value.aggregateKind !== aggregateRef.aggregateKind ||
+              existingReceipt.value.aggregateId !== aggregateRef.aggregateId
+            ) {
+              return yield* new OrchestrationCommandIdConflictError({
+                commandId: envelope.command.commandId,
+                receiptAggregateKind: existingReceipt.value.aggregateKind,
+                receiptAggregateId: existingReceipt.value.aggregateId,
+                commandAggregateKind: aggregateRef.aggregateKind,
+                commandAggregateId: aggregateRef.aggregateId,
+              });
+            }
+            if (existingReceipt.value.status === "accepted") {
+              return {
+                sequence: existingReceipt.value.resultSequence,
+              };
+            }
+            return yield* new OrchestrationCommandPreviouslyRejectedError({
               commandId: envelope.command.commandId,
-              receiptAggregateKind: existingReceipt.value.aggregateKind,
-              receiptAggregateId: existingReceipt.value.aggregateId,
-              commandAggregateKind: aggregateRef.aggregateKind,
-              commandAggregateId: aggregateRef.aggregateId,
+              detail: existingReceipt.value.error ?? "Previously rejected.",
             });
           }
-          if (existingReceipt.value.status === "accepted") {
-            return {
-              sequence: existingReceipt.value.resultSequence,
-            };
-          }
-          return yield* new OrchestrationCommandPreviouslyRejectedError({
-            commandId: envelope.command.commandId,
-            detail: existingReceipt.value.error ?? "Previously rejected.",
-          });
-        }
+          return null;
+        });
+        const receipt = yield* replay;
+        if (receipt) return receipt;
 
         if (
           envelope.command.type === "thread.auto-settle" &&
@@ -362,15 +372,40 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         // Stamp the dispatching client's origin onto every event the command
         // produced. The decider stays pure; attribution is an engine concern.
         const eventBases =
-          envelope.origin === undefined
+          envelope.origin === undefined && !envelope.agentEstimate
             ? plannedEvents
             : plannedEvents.map((planned) => ({
                 ...planned,
-                metadata: { ...planned.metadata, origin: envelope.origin },
+                metadata: {
+                  ...planned.metadata,
+                  ...(envelope.origin ? { origin: envelope.origin } : {}),
+                  ...(planned.type === "thread.created" && envelope.agentEstimate
+                    ? { agentEstimate: envelope.agentEstimate }
+                    : {}),
+                },
               }));
+        let releasedCapacity = false;
         const committedCommand = yield* sql
           .withTransaction(
             Effect.gen(function* () {
+              const command = envelope.command;
+              const firstAgentTurn =
+                command.type === "thread.turn.start" &&
+                command.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX);
+              if (admission && firstAgentTurn) {
+                // Take SQLite's writer lock before establishing a read snapshot.
+                // The local command queue cannot serialize a second connection.
+                yield* sql`UPDATE agent_admission SET running = running WHERE 0`;
+                const concurrent = yield* replay;
+                if (concurrent) {
+                  return {
+                    committedEvents: [],
+                    attachmentCleanups: [],
+                    lastSequence: concurrent.sequence,
+                    nextCommandReadModel: commandReadModel,
+                  } as const;
+                }
+              }
               if (
                 envelope.command.type === "project.coordinator.restore" &&
                 envelope.movePermit?.projectId !== envelope.command.projectId
@@ -446,6 +481,40 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   return yield* new OrchestrationProjectMoveFencedError({ projectId });
                 }
               }
+              let finalCheck: Effect.Effect<string | null> | undefined;
+              if (firstAgentTurn) {
+                const thread = commandReadModel.threads.find((t) => t.id === command.threadId);
+                // A deferred create can leave an empty shell visible to Stop.
+                // Receipt replay above still acknowledges an already accepted turn.
+                const stopped = yield* sql`
+                  SELECT 1 FROM orchestration_events
+                  WHERE aggregate_kind = 'thread' AND stream_id = ${command.threadId}
+                    AND event_type IN ('thread.session-stop-requested', 'thread.turn-interrupt-requested')
+                    AND sequence > (
+                      SELECT MAX(sequence) FROM orchestration_events
+                      WHERE aggregate_kind = 'thread' AND stream_id = ${command.threadId}
+                        AND event_type = 'thread.created'
+                    )
+                  LIMIT 1
+                `;
+                if (stopped.length)
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The agent was stopped before its first turn.",
+                  });
+                const reservation =
+                  admission && thread
+                    ? yield* admission.reserve(
+                        thread.projectId,
+                        thread.id,
+                        command.message.messageId,
+                        envelope.agentEstimate,
+                      )
+                    : "capacity controller unavailable";
+                if (typeof reservation === "string")
+                  return yield* new AgentCapacityDeferred({ detail: reservation });
+                finalCheck = reservation;
+              }
               const committedEvents: OrchestrationEvent[] = [];
               const attachmentCleanups: Effect.Effect<void>[] = [];
               let nextCommandReadModel = commandReadModel;
@@ -456,6 +525,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
+                if (admission && (yield* admission.reconcile(savedEvent))) releasedCapacity = true;
                 committedEvents.push(savedEvent);
               }
 
@@ -490,6 +560,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 `;
               }
 
+              if (finalCheck) {
+                const refusal = yield* finalCheck;
+                if (refusal) return yield* new AgentCapacityDeferred({ detail: refusal });
+              }
               return {
                 committedEvents,
                 attachmentCleanups,
@@ -507,6 +581,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           );
 
         commandReadModel = committedCommand.nextCommandReadModel;
+        if (admission && releasedCapacity) yield* admission.refill.notify;
         for (const cleanup of committedCommand.attachmentCleanups) {
           yield* cleanup;
         }
@@ -643,6 +718,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       const result = yield* Deferred.make<{ sequence: number }, OrchestrationDispatchError>();
       yield* Queue.offer(commandQueue, {
         command,
+        agentEstimate: options?.agentEstimate,
         origin: options?.origin,
         additionalAgentResults: options?.additionalAgentResults ?? [],
         canceledPushSequence: options?.canceledPushSequence,

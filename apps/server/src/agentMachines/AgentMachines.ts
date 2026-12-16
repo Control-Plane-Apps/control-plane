@@ -12,6 +12,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import * as NodeCrypto from "node:crypto";
 import {
+  type AgentWorkloadEstimate,
   supportsAssistantStatusActions,
   CommandId,
   HANDOFF_TRANSCRIPT_MAX_CHARS,
@@ -78,11 +79,12 @@ import {
 } from "./linkToken.ts";
 import { normalizeMachineLabel, type PlacementCandidate } from "./placement.ts";
 import { matchPeerProject, type ProjectMatch } from "./projectMatch.ts";
-import { PLACEMENT_GRACE_MS, machineLoad, isThreadBusy } from "./remoteAgentState.ts";
+import { inspectAdmission, type Offer } from "./admission.ts";
+import { isThreadBusy } from "./remoteAgentState.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts";
-import { isAgentCountedRunning, resolveAgentModel } from "../mcp/toolkits/agents/agentScope.ts";
+import { resolveAgentModel } from "../mcp/toolkits/agents/agentScope.ts";
 import { forkParked } from "../serverActivation.ts";
 
 const SNAPSHOT_TTL_MS = 5_000;
@@ -117,6 +119,7 @@ export const agentMachineSecretName = (machineId: string): string =>
 
 export interface HomeProject {
   readonly baseModel?: ModelSelection;
+  readonly estimate?: AgentWorkloadEstimate | undefined;
   readonly requestedModel?: string | undefined;
   readonly id: string;
   readonly title: string;
@@ -138,7 +141,7 @@ export interface AgentMachinesShape {
   readonly manage: (
     input: AgentMachinesInput,
   ) => Effect.Effect<AgentMachinesResult, AgentMachinesError>;
-  /** This machine plus every enabled linked machine, with reachability, Project match and load. */
+  /** This machine plus every enabled linked machine, with reachability, Project match and capacity. */
   readonly placementInputs: (
     project: HomeProject,
     options: { readonly requested: string | undefined },
@@ -161,6 +164,7 @@ export interface AgentMachinesShape {
     projectId: string,
     base: ModelSelection,
     requested: string | undefined,
+    estimate?: AgentWorkloadEstimate,
   ) => Effect.Effect<ModelSelection, PeerError>;
   readonly workspace: (
     machineId: string,
@@ -169,7 +173,11 @@ export interface AgentMachinesShape {
     freshIdentity?: boolean,
     fingerprint?: boolean,
   ) => Effect.Effect<AgentWorkspaceProbe, PeerError>;
-  readonly dispatch: (machineId: string, command: PeerCommand) => Effect.Effect<void, PeerError>;
+  readonly dispatch: (
+    machineId: string,
+    command: PeerCommand,
+    estimate?: AgentWorkloadEstimate,
+  ) => Effect.Effect<void, PeerError>;
   /** Marks a machine as needing a fresh link after the peer refused its token. */
   readonly markNeedsRelink: (machineId: string) => Effect.Effect<void>;
   readonly isReachable: (machineId: string) => Effect.Effect<boolean>;
@@ -369,7 +377,7 @@ const make = Effect.gen(function* () {
     }).pipe(
       withHttp,
       Effect.tapError((error) => {
-        if (error.kind === "plan-forbidden") return Effect.void;
+        if (error.kind === "plan-forbidden" || error.kind === "deferred") return Effect.void;
         return record(machineId, {
           status:
             error.kind === "unauthorized"
@@ -419,13 +427,7 @@ const make = Effect.gen(function* () {
       return snapshot;
     });
 
-  const localLoad = Effect.gen(function* () {
-    const snapshot = yield* snapshots.getShellSnapshot();
-    const now = DateTime.formatIso(yield* DateTime.now);
-    return snapshot.threads.filter(
-      (thread) => thread.archivedAt === null && isAgentCountedRunning(thread, now),
-    ).length;
-  }).pipe(Effect.catch(() => Effect.succeed(0)));
+  const inspect = yield* inspectAdmission;
 
   const ineligibleReason = (match: ProjectMatch, projectTitle: string): string | null => {
     switch (match.kind) {
@@ -448,31 +450,31 @@ const make = Effect.gen(function* () {
           : globalSettings;
       const requirements = settings.projectRequirements?.[project.id] ?? [];
       const baseInstanceId = project.baseModel?.instanceId ?? "";
-      const homeReadiness =
-        settings.mode === "priority"
-          ? yield* Effect.gen(function* () {
-              const instances = yield* providers.getProviders;
-              const model =
-                project.baseModel &&
-                resolveAgentModel({
-                  requested: project.requestedModel ?? project.baseModel.model,
-                  base: project.baseModel,
-                  providers: instances,
-                });
-              const provider =
-                model?.kind === "resolved"
-                  ? instances.find((entry) => entry.instanceId === model.modelSelection.instanceId)
-                  : undefined;
-              return yield* projectReadiness(project, provider);
-            })
-          : null;
+      const homeReadiness = yield* Effect.gen(function* () {
+        const instances = yield* providers.getProviders;
+        const model =
+          project.baseModel &&
+          resolveAgentModel({
+            requested: project.requestedModel ?? project.baseModel.model,
+            base: project.baseModel,
+            providers: instances,
+          });
+        const provider =
+          model?.kind === "resolved"
+            ? instances.find((entry) => entry.instanceId === model.modelSelection.instanceId)
+            : undefined;
+        return yield* projectReadiness(project, provider);
+      });
       const localCandidate = Effect.gen(function* () {
         const descriptor = yield* environment.getDescriptor;
+        const decision = yield* inspect(project.id, project.estimate);
         return {
           id: LOCAL_AGENT_MACHINE,
           label: descriptor.label,
-          ineligibleReason: homeReadiness && missingReadiness(homeReadiness, requirements),
-          load: yield* localLoad,
+          ineligibleReason:
+            missingReadiness(homeReadiness, requirements) ??
+            ("reason" in decision ? decision.reason : null),
+          capacity: "offer" in decision ? decision.offer : null,
         } satisfies PlacementCandidate;
       });
       // Every agent stays here unless the caller names a machine: no probes.
@@ -484,10 +486,6 @@ const make = Effect.gen(function* () {
           peerProjectIds: new Map<string, string>(),
         } satisfies PlacementInputs;
       }
-      const records = yield* store.list.pipe(
-        Effect.mapError(() => new AgentMachinesError({ detail: "Could not read remote agents." })),
-      );
-      const now = yield* nowMs;
       const wanted = options.requested?.trim().toLowerCase();
       const enabled = Object.entries(settings.machines).filter(([id, config]) => {
         if (!config.enabled) return false;
@@ -515,15 +513,9 @@ const make = Effect.gen(function* () {
                   settings.mode === "priority",
                 );
                 if (match.kind === "matched") peerProjectIds.set(id, match.projectId);
-                const recent = records.filter(
-                  (agent) =>
-                    agent.machineId === id &&
-                    agent.state !== "lost" &&
-                    now - DateTime.toEpochMillis(DateTime.makeUnsafe(agent.createdAt)) <
-                      PLACEMENT_GRACE_MS,
-                );
+                let capacity: Offer | null = null;
                 let reason = ineligibleReason(match, project.title);
-                if (homeReadiness && match.kind === "matched") {
+                if (match.kind === "matched") {
                   const peer = snapshot.projects.find((entry) => entry.id === match.projectId);
                   const instanceId = peer?.defaultModelSelection?.instanceId ?? baseInstanceId;
                   const result = yield* Effect.result(
@@ -536,6 +528,7 @@ const make = Effect.gen(function* () {
                         project.requestedModel ??
                           peer?.defaultModelSelection?.model ??
                           project.baseModel?.model,
+                        project.estimate,
                       ),
                     ),
                   );
@@ -551,12 +544,20 @@ const make = Effect.gen(function* () {
                           requirements,
                         )
                       : "check the connection and update Control Plane on the linked machine to verify Project readiness";
+                  if (result._tag === "Success") {
+                    const offer = result.success.capacity;
+                    if (offer?.environmentId === id) capacity = offer;
+                    else
+                      reason ??= offer
+                        ? "wrong capacity controller"
+                        : (result.success.capacityReason ?? "capacity controller unavailable");
+                  }
                 }
                 return {
                   id,
                   label: config.label,
                   ineligibleReason: reason,
-                  load: machineLoad({ snapshot, recentPlacements: recent }),
+                  capacity,
                 };
               }),
             ),
@@ -566,7 +567,7 @@ const make = Effect.gen(function* () {
                 label: config.label,
                 ineligibleReason:
                   error.kind === "unauthorized" ? "needs to be linked again" : error.detail,
-                load: 0,
+                capacity: null,
               }),
             ),
           ),
@@ -1718,7 +1719,7 @@ const make = Effect.gen(function* () {
           Effect.ignoreCause,
         )
       : Effect.void,
-    resolveModel: (id, projectId, base, requested) =>
+    resolveModel: (id, projectId, base, requested, estimate) =>
       withPeer(id, ({ baseUrl, token }) =>
         fetchPeerReadiness(
           baseUrl,
@@ -1726,6 +1727,7 @@ const make = Effect.gen(function* () {
           projectId,
           base.instanceId,
           requested ?? base.model,
+          estimate,
         ).pipe(
           Effect.flatMap(({ modelSelection }) =>
             modelSelection
@@ -1752,8 +1754,10 @@ const make = Effect.gen(function* () {
       withPeer(machineId, ({ baseUrl, token }) =>
         fetchPeerThread(baseUrl, token, threadId, turnLimit, beforeCursor),
       ),
-    dispatch: (machineId, command) =>
-      withPeer(machineId, ({ baseUrl, token }) => dispatchPeerCommand(baseUrl, token, command)),
+    dispatch: (machineId, command, estimate) =>
+      withPeer(machineId, ({ baseUrl, token }) =>
+        dispatchPeerCommand(baseUrl, token, command, estimate),
+      ),
     markNeedsRelink: (machineId) =>
       record(machineId, {
         status: "needs-relink",
