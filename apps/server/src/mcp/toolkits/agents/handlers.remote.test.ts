@@ -146,6 +146,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
   );
   const commands: Array<OrchestrationCommand> = [];
   const creators = new Map<string, ThreadId>();
+  const roles = new Map<string, "manager" | "worker" | "standing">();
   const peer = makeFakePeer(input.failPeerOn ? { failOn: input.failPeerOn } : {});
   const refill = yield* makeAdmissionRefill;
   const blocked = yield* Deferred.make<void>();
@@ -198,7 +199,11 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
   );
 
   const dependencies = Layer.mergeAll(
-    Layer.mock(AgentAdmission)({ refill, creationEstimate: () => Effect.succeed(undefined) }),
+    Layer.mock(AgentAdmission)({
+      refill,
+      creationRole: (id) => Effect.succeed(roles.get(id)),
+      creationEstimate: () => Effect.succeed(undefined),
+    }),
     Layer.mock(ProjectionSnapshotQuery)({
       getThreadShellById: (threadId) => Effect.succeed(Option.fromNullishOr(threads.get(threadId))),
       getProjectShellById: (projectId) =>
@@ -231,6 +236,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
         return Effect.sync(() => {
           commands.push(command);
           if (command.type === "thread.create") {
+            if (options?.agentExecutionRole) roles.set(command.threadId, options.agentExecutionRole);
             threads.set(
               command.threadId,
               homeThread(command.threadId, {
@@ -282,6 +288,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
     store.put(makeRecord({ homeProjectId: PROJECT_ID, ...overrides }));
   return {
     commands,
+    roles,
     attempts,
     planned,
     started,
@@ -309,13 +316,13 @@ const localCandidate = (load = 0) => ({
   id: "local",
   label: "This Mac",
   ineligibleReason: null,
-  capacity: { environmentId: "home", expiresAt: 15000, headroom: 10 - load },
+  capacity: { machine: "Mac16,1", environmentId: "home", expiresAt: 15000, headroom: 10 - load },
 });
 const miniCandidate = (load = 0, ineligibleReason: string | null = null) => ({
   id: "mini",
   label: "Mac Mini",
   ineligibleReason,
-  capacity: { environmentId: "mini", expiresAt: 15000, headroom: 10 - load },
+  capacity: { machine: "Office-1", environmentId: "mini", expiresAt: 15000, headroom: 10 - load },
 });
 
 const placement = (
@@ -692,6 +699,60 @@ describe("cp_agent_create placement", () => {
       });
       const result = yield* h.create({ title: "Pricing", message: "go", machine: "local" });
       expect(result.machineLabel).toBeNull();
+      expect(h.peer.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("refuses manager creation by a standing caller before planning", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({
+        caller: STANDING_ID,
+        threads: [homeThread("coordinator"), homeThread("standing", { pinnedAt: LONG_AGO })],
+        placement: placement({ mode: "balanced", machines: { mini } }, [localCandidate(), miniCandidate()]),
+      });
+      yield* Effect.flip(h.create({ title: "Review", message: "go", manager: true }));
+      expect(h.plans()).toBe(0);
+      expect(h.commands).toEqual([]);
+      expect(h.peer.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("pins an explicit local manager and rejects a role change on pending replay", () =>
+    Effect.gen(function* () {
+      const home = localCandidate();
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: placement({ mode: "balanced", machines: { mini } }, [
+          { ...home, capacity: { ...home.capacity, managerCapable: true } },
+          miniCandidate(),
+        ]),
+      });
+      const request = { title: "Review", message: "go", clientRequestId: "manager-1" };
+      const result = yield* h.create({ ...request, manager: true });
+      expect(h.roles.get(result.threadId)).toBe("manager");
+      expect(types(h.commands)).toEqual(["thread.create", "thread.pin", "thread.turn.start"]);
+      yield* Effect.flip(h.create(request));
+      expect(h.attempts).toHaveLength(1);
+      expect(h.peer.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("requires a capable peer and never uses Mini fallback after a transport failure", () =>
+    Effect.gen(function* () {
+      const home = localCandidate();
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: placement({ mode: "balanced", machines: { mini } }, [
+          { ...home, capacity: { ...home.capacity, machine: "Mac14,3" } },
+          miniCandidate(),
+        ]),
+      });
+      const request = { title: "Review", message: "go" };
+      yield* Effect.flip(h.create({ ...request, manager: true, machine: "mini" }));
+      yield* Effect.flip(h.create({ ...request, machine: "local" }));
+      h.peer.state.reachable = false;
+      yield* Effect.flip(h.create(request));
+      expect(h.commands).toEqual([]);
       expect(h.peer.commands).toEqual([]);
     }),
   );

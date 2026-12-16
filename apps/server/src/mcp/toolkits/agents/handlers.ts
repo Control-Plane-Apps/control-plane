@@ -146,8 +146,15 @@ const make = Effect.gen(function* () {
    * Dispatches a create step. With a clientRequestId the ids repeat, so a step
    * the engine rejected once is rejected on every retry: the caller needs a new id.
    */
-  const dispatchCreateStep = (command: OrchestrationCommand, estimate?: AgentWorkloadEstimate) =>
-    engine.dispatch(command, estimate ? { agentEstimate: estimate } : undefined).pipe(
+  const dispatchCreateStep = (
+    command: OrchestrationCommand,
+    estimate?: AgentWorkloadEstimate,
+    role?: "manager" | "standing" | "worker",
+  ) =>
+    engine.dispatch(command, {
+      ...(estimate ? { agentEstimate: estimate } : {}),
+      ...(role ? { agentExecutionRole: role } : {}),
+    }).pipe(
       Effect.catchCause((cause) => {
         const error = Cause.findErrorOption(cause);
         if (Option.isSome(error) && error.value._tag === "AgentCapacityDeferred")
@@ -383,6 +390,11 @@ const make = Effect.gen(function* () {
               ),
         );
 
+        const role = input.manager ? "manager" : input.standing ? "standing" : "worker";
+        const pin = role !== "worker";
+        const roleConflict = () => new AgentToolFailedError({
+          detail: "Retry with the original agent role and clientRequestId.",
+        });
         let estimate = input.estimate;
         let retrying = false;
         let createdHere = false;
@@ -397,7 +409,7 @@ const make = Effect.gen(function* () {
             caller.runtimeMode !== initial.caller.runtimeMode
           )
             return yield* new AgentsUnavailableError();
-          if (manager.role === "standing" && input.standing === true)
+          if (pin && manager.role !== "coordinator")
             return yield* new StandingAgentNotAllowedError();
 
           const createLocal = (note: string | undefined) =>
@@ -429,6 +441,10 @@ const make = Effect.gen(function* () {
                       // The earlier call stopped after creating the thread (a cancel
                       // or a crash): finish it, or the agent never gets its message.
                       if (existing.value.latestUserMessageAt === null) {
+                        if (admission) {
+                          const originalRole = yield* admission.creationRole(threadId).pipe(Effect.mapError(readFailed));
+                          if ((originalRole ?? "worker") !== role) return yield* roleConflict();
+                        }
                         if (admission && !estimate)
                           estimate = yield* admission
                             .creationEstimate(threadId)
@@ -441,7 +457,7 @@ const make = Effect.gen(function* () {
                             ids,
                             threadId,
                             estimate,
-                            pin: input.standing === true && existing.value.pinnedAt == null,
+                            pin: pin && existing.value.pinnedAt == null,
                             message: input.message,
                             runtimeMode: existing.value.runtimeMode,
                             createdAt,
@@ -509,6 +525,7 @@ const make = Effect.gen(function* () {
                           createdByThreadId: caller.id,
                         },
                         estimate,
+                        role,
                       );
                       createdHere = true;
                       yield* pinAndStart({
@@ -516,7 +533,7 @@ const make = Effect.gen(function* () {
                         ids,
                         threadId,
                         estimate,
-                        pin: input.standing === true,
+                        pin,
                         message: input.message,
                         runtimeMode,
                         createdAt,
@@ -554,6 +571,8 @@ const make = Effect.gen(function* () {
                 estimate ??= linked.value.estimate;
 
                 const record = linked.value;
+                if (("manager" in record && record.manager === true) !== (role === "manager"))
+                  return yield* roleConflict();
                 // Historical open records may predate firstMessageAccepted.
                 // RemoteAgents.start only returns the record for these states.
                 if (!retrying && (record.firstMessageAccepted || record.state !== "pending"))
@@ -576,6 +595,10 @@ const make = Effect.gen(function* () {
                   .getThreadShellById(threadId)
                   .pipe(Effect.mapError(readFailed));
                 if (Option.isSome(local)) {
+                  if (admission) {
+                    const recordedRole = yield* admission.creationRole(threadId).pipe(Effect.mapError(readFailed));
+                    if (recordedRole !== undefined && recordedRole !== role) return yield* roleConflict();
+                  }
                   if (!retrying && local.value.latestUserMessageAt !== null)
                     return { kind: "local", note: undefined } as const;
                   if (admission && !estimate)
@@ -597,7 +620,7 @@ const make = Effect.gen(function* () {
               return yield* new AgentToolFailedError({
                 detail: "The original capacity reservation destination is no longer available.",
               });
-            if (input.standing === true) {
+            if (role === "standing") {
               if (recordedProject !== undefined || (named !== undefined && !asksForLocal)) {
                 return yield* new AgentToolFailedError({
                   detail: 'A standing agent runs on this machine. Omit machine, or use "local".',
@@ -614,6 +637,7 @@ const make = Effect.gen(function* () {
                   title: project.title,
                   workspaceRoot: project.workspaceRoot,
                   baseModel,
+                  manager: role === "manager",
                   requestedModel: input.model,
                   estimate,
                   repositoryIdentity: project.repositoryIdentity,
@@ -677,6 +701,7 @@ const make = Effect.gen(function* () {
                 homeLabel,
               });
               const request = {
+                ...(role === "manager" ? { manager: true } : {}),
                 machineId: target.machineId,
                 machineLabel: target.machineLabel,
                 peerProjectId: target.peerProjectId,
@@ -751,6 +776,8 @@ const make = Effect.gen(function* () {
                     );
                 }),
               );
+              if (("manager" in reserved.record && reserved.record.manager === true) !== (role === "manager"))
+                return yield* roleConflict();
               if (!reserved.existed) createdHere = true;
               const record = yield* Effect.uninterruptible(
                 remote.start(request, reserved.record),

@@ -3,6 +3,7 @@ import { evaluateCapacity } from "./admission.ts";
 
 const demand = { bytes: 1024, millicores: 500 };
 const sample = {
+  machine: "Mac16,1",
   environmentId: "host",
   sampledAt: 100,
   expiresAt: 200,
@@ -14,6 +15,18 @@ const sample = {
 const claim = { thread_id: "agent", request_id: "req", peak_bytes: 1024, peak_millicores: 500 };
 
 describe("host controller", () => {
+  it("uses the owner identity at admission and keeps unrelated Mini services eligible", () => {
+    const inspect = (machine: string, role: "standing" | "manager" | "worker") =>
+      evaluateCapacity({ ...sample, machine }, "host", "project", 150, [], undefined, role);
+    for (const role of ["worker", "manager"] as const) {
+      for (const host of ["Office-1", "Office-2", "Mac16,1"])
+        expect(inspect(host, role)).toHaveProperty("offer.machine", host);
+      for (const host of ["Mac14,3", "MacBook Pro", ""])
+        expect(inspect(host, role)).toHaveProperty("reason");
+    }
+    expect(inspect("Mac14,3", "standing")).toHaveProperty("offer");
+  });
+
   it("fails closed on invalid identity, time, authority and holds", () => {
     for (const patch of [
       { environmentId: "other" },

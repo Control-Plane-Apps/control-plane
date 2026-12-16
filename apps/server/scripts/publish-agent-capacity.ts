@@ -288,6 +288,7 @@ export function buildCapacity(target: Destination, raw: unknown, now: number) {
   );
   requireSafe(Object.keys(projects).length > 0, "no measured demand");
   return {
+    machine: target.machine,
     boot,
     generation:
       source.kind === "wsl" ? report121(source.before).generation : NodeCrypto.randomUUID(),

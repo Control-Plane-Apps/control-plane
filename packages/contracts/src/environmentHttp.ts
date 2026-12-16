@@ -613,6 +613,7 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
             environmentId: Schema.String,
             expiresAt: Schema.Int,
             headroom: Schema.Number,
+            machine: Schema.optionalKey(Schema.String),
           }),
         ),
         capacityReason: Schema.optionalKey(Schema.String),

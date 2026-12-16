@@ -71,6 +71,7 @@ const isOrchestrationCommandIdConflictError = Schema.is(OrchestrationCommandIdCo
 const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 interface CommandEnvelope {
+  agentExecutionRole: "standing" | "manager" | "worker" | undefined;
   agentEstimate: AgentWorkloadEstimate | undefined;
   command: OrchestrationCommand;
   additionalAgentResults: readonly MessageId[];
@@ -380,13 +381,16 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         // Stamp the dispatching client's origin onto every event the command
         // produced. The decider stays pure; attribution is an engine concern.
         const eventBases =
-          envelope.origin === undefined && !envelope.agentEstimate
+          envelope.origin === undefined && !envelope.agentEstimate && !envelope.agentExecutionRole
             ? plannedEvents
             : plannedEvents.map((planned) => ({
                 ...planned,
                 metadata: {
                   ...planned.metadata,
                   ...(envelope.origin ? { origin: envelope.origin } : {}),
+                  ...(planned.type === "thread.created" && envelope.agentExecutionRole
+                    ? { agentExecutionRole: envelope.agentExecutionRole }
+                    : {}),
                   ...(planned.type === "thread.created" && envelope.agentEstimate
                     ? { agentEstimate: envelope.agentEstimate }
                     : {}),
@@ -760,6 +764,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       const result = yield* Deferred.make<{ sequence: number }, OrchestrationDispatchError>();
       yield* Queue.offer(commandQueue, {
         command,
+        agentExecutionRole: options?.agentExecutionRole,
         agentEstimate: options?.agentEstimate,
         origin: options?.origin,
         additionalAgentResults: options?.additionalAgentResults ?? [],

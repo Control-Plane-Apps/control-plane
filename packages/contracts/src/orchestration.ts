@@ -2707,6 +2707,8 @@ export const OrchestrationClientOrigin = Schema.Struct({
 export type OrchestrationClientOrigin = typeof OrchestrationClientOrigin.Type;
 
 export const OrchestrationEventMetadata = Schema.Struct({
+  // Admission only. This marker does not grant delegation or lifecycle authority.
+  agentExecutionRole: Schema.optionalKey(Schema.Literals(["standing", "manager", "worker"])),
   agentEstimate: Schema.optionalKey(AgentWorkloadEstimate),
   providerTurnId: Schema.optional(TrimmedNonEmptyString),
   providerItemId: Schema.optional(ProviderItemId),

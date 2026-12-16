@@ -120,6 +120,7 @@ export const agentMachineSecretName = (machineId: string): string =>
   `agent-machine-token-${Buffer.from(machineId, "utf8").toString("base64url")}`;
 
 export interface HomeProject {
+  readonly manager?: boolean;
   readonly baseModel?: ModelSelection;
   readonly estimate?: AgentWorkloadEstimate | undefined;
   readonly requestedModel?: string | undefined;
@@ -292,7 +293,7 @@ const make = Effect.gen(function* () {
   const shells = new Map<string, { snapshot: OrchestrationShellSnapshot; atMs: number }>();
   const identities = new Map<
     string,
-    { verifiedAt: number; statusActions: boolean; statusQuestions: boolean }
+    { verifiedAt: number; statusActions: boolean; statusQuestions: boolean; remoteManagerV1: boolean }
   >();
   const renewal = new Map<string, RenewalTrouble>();
   const linkChanges = yield* Queue.sliding<void>(1);
@@ -368,6 +369,9 @@ const make = Effect.gen(function* () {
           verifiedAt: now,
           statusActions: supportsAssistantStatusActions(descriptor),
           statusQuestions: descriptor.capabilities.assistantStatusQuestions === true,
+          remoteManagerV1:
+            "remoteManagerV1" in descriptor.capabilities &&
+            descriptor.capabilities.remoteManagerV1 === true,
         });
       }
       const result = yield* use({ baseUrl: config.baseUrl, token: stored.value.token, config });
@@ -478,7 +482,7 @@ const make = Effect.gen(function* () {
           ineligibleReason:
             missingReadiness(homeReadiness, requirements) ??
             ("reason" in decision ? decision.reason : null),
-          capacity: "offer" in decision ? decision.offer : null,
+          capacity: "offer" in decision ? { ...decision.offer, managerCapable: true } : null,
         } satisfies PlacementCandidate;
       });
       // Every agent stays here unless the caller names a machine: no probes.
@@ -523,8 +527,10 @@ const make = Effect.gen(function* () {
                   const peer = snapshot.projects.find((entry) => entry.id === match.projectId);
                   const instanceId = peer?.defaultModelSelection?.instanceId ?? baseInstanceId;
                   const result = yield* Effect.result(
-                    withPeer(id, ({ baseUrl, token }) =>
-                      fetchPeerReadiness(
+                    withPeer(id, ({ baseUrl, token, config }) =>
+                      !config.enabled
+                        ? Effect.fail(new PeerError({ kind: "rejected", detail: "Machine disabled." }))
+                        : fetchPeerReadiness(
                         baseUrl,
                         token,
                         match.projectId,
@@ -534,6 +540,7 @@ const make = Effect.gen(function* () {
                           project.baseModel?.model,
                         project.estimate,
                       ),
+                      project.manager === true,
                     ),
                   );
                   reason =
@@ -550,7 +557,10 @@ const make = Effect.gen(function* () {
                       : "check the connection and update Control Plane on the linked machine to verify Project readiness";
                   if (result._tag === "Success") {
                     const offer = result.success.capacity;
-                    if (offer?.environmentId === id) capacity = offer;
+                    if (offer?.environmentId === id)
+                      capacity = project.manager
+                        ? { ...offer, managerCapable: identities.get(id)?.remoteManagerV1 === true }
+                        : offer;
                     else
                       reason ??= offer
                         ? "wrong capacity controller"

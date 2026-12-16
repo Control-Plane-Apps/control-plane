@@ -75,6 +75,7 @@ export interface OrchestrationEngineShape {
   readonly dispatch: (
     command: OrchestrationCommand,
     options?: {
+      readonly agentExecutionRole?: "standing" | "manager" | "worker";
       readonly agentEstimate?: AgentWorkloadEstimate;
       readonly origin?: OrchestrationClientOrigin;
       /** Server-only. Commit these result deliveries in the head command's transaction. */
