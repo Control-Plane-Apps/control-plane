@@ -1,3 +1,5 @@
+import { issuePhaseClaim } from "../managerPhaseClaim.ts";
+import type { PhaseClaim } from "../managerPhaseProvenance.ts";
 import { permitsResultStatusWrite } from "../statusResultGuard.ts";
 import type { ManagerPhaseApproval } from "@t3tools/contracts";
 import {
@@ -799,6 +801,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     detail: "Invalid or conflicting manager phase approval.",
                   });
               }
+              let phaseClaim: PhaseClaim | undefined;
               if (phaseTurn) {
                 if (!envelope.managerPhaseStart)
                   return yield* new AgentCapacityDeferred({
@@ -815,7 +818,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 const [grant] = yield* sql<{
                   project_id: string;
                   destination_id: string;
-                }>`SELECT project_id,destination_id FROM manager_phases
+                  decision_id: string;
+                }>`SELECT project_id,destination_id,decision_id FROM manager_phases
                   WHERE request_id=${id} AND COALESCE(next_worker_id,manager_id)=${command.threadId} AND action=${command.message.text}
                     AND source_json=${yield* encodePhaseValue(command.message.source ?? null)}`;
                 if (
@@ -833,7 +837,18 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     detail:
                       "reason" in decision ? decision.reason : "Approved destination unavailable",
                   });
-                yield* sql`UPDATE manager_phases SET accepted=1,blocker='Awaiting manager start proof' WHERE request_id=${id}`;
+                const issued = yield* issuePhaseClaim(sql, {
+                  requestId: id,
+                  projectId: grant.project_id,
+                  decisionId: grant.decision_id,
+                  destinationId: decision.offer.environmentId,
+                  targetId: command.threadId,
+                });
+                if (!issued?.fresh)
+                  return yield* new AgentCapacityDeferred({
+                    detail: "Manager phase claim unavailable or already issued",
+                  });
+                phaseClaim = issued.claim;
               }
               if (firstAgentTurn || phaseTurn) {
                 const thread = commandReadModel.threads.find((t) => t.id === command.threadId);
@@ -880,7 +895,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
-                yield* recordPhaseEvent(sql, savedEvent);
+                yield* recordPhaseEvent(sql, savedEvent, phaseClaim);
                 if (admission && (yield* admission.reconcile(savedEvent))) releasedCapacity = true;
                 committedEvents.push(savedEvent);
               }

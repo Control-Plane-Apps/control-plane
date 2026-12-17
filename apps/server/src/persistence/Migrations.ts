@@ -81,6 +81,7 @@ import Migration0067 from "./Migrations/067_ManagerPhases.ts";
 import Migration0066 from "./Migrations/066_AgentAdmission.ts";
 import Migration0070 from "./Migrations/070_WorkerReturnRoutes.ts";
 import Migration0071 from "./Migrations/071_ManagerPhaseCompatibility.ts";
+import Migration0072 from "./Migrations/072_ManagerPhaseClaims.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -162,6 +163,7 @@ const migrationEntries = [
   [67, "ManagerPhases", Migration0067],
   [70, "WorkerReturnRoutes", Migration0070],
   [71, "ManagerPhaseCompatibility", Migration0071],
+  [72, "ManagerPhaseClaims", Migration0072],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

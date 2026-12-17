@@ -677,6 +677,11 @@ describe("AgentCompletionReactor", () => {
               (yield* phases.waiting(PROJECT))[0]?.blocker,
               "Capacity changed before commit",
             );
+            assert.deepStrictEqual(yield* sql`SELECT * FROM manager_phase_claims`, []);
+            assert.deepStrictEqual(
+              yield* sql`SELECT accepted,attempt,attempt_sequence FROM manager_phases WHERE request_id=${id}`,
+              [{ accepted: 0, attempt: null, attempt_sequence: null }],
+            );
             finalRefusal = null;
             yield* TestClock.adjust("5 seconds");
             yield* drain;
@@ -684,6 +689,41 @@ describe("AgentCompletionReactor", () => {
             assert.strictEqual(
               (yield* phases.evidence(PROJECT, manager))[0]?.blocker,
               "Start accepted. Awaiting proof of adoption.",
+            );
+            const replay = yield* f.engine.dispatch(
+              {
+                type: "thread.turn.start",
+                commandId: CommandId.make(id),
+                threadId: manager,
+                message: {
+                  messageId: M(id),
+                  role: "user",
+                  text: grant.action,
+                  attachments: [],
+                  source,
+                },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                createdAt: yield* f.now,
+              },
+              { managerPhaseStart: true },
+            );
+            assert.deepStrictEqual(
+              yield* sql`SELECT c.attempt,c.decision_id,c.destination_id,c.target_id,e.sequence
+                FROM manager_phase_claims c JOIN manager_phases q USING(request_id,attempt)
+                JOIN orchestration_events e ON e.sequence=q.attempt_sequence AND e.command_id=c.request_id
+                JOIN orchestration_command_receipts r ON r.command_id=c.request_id AND r.result_sequence=e.sequence
+                WHERE c.request_id=${id} AND e.event_type='thread.turn-start-requested'
+                  AND r.status='accepted' AND c.not_delivered IS NULL`,
+              [
+                {
+                  attempt: 1,
+                  decision_id: grant.decisionId,
+                  destination_id: grant.destinationId,
+                  target_id: manager,
+                  sequence: replay.sequence,
+                },
+              ],
             );
             yield* f.finishTurn(manager, T("verify-turn"), "Verified");
             yield* drain;
