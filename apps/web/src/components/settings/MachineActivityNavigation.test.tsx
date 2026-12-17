@@ -19,7 +19,7 @@ const machines = ["east", "west"].map((id) => ({
   label: id,
   baseUrl: `https://${id}.example.test`,
   enabled: true,
-  preference: 50,
+  preference: 50 as const,
 }));
 const placement = {
   mode: "balanced",

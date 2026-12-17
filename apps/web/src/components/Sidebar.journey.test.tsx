@@ -83,8 +83,8 @@ const { projects, threads, environments } = vi.hoisted(() => {
 vi.mock("effect/Effect", async (original) => {
   const effect = await original<typeof import("effect/Effect")>();
   type Options = Parameters<typeof effect.forkScoped>[1];
-  type Task = import("effect/Effect").Effect<unknown, unknown, unknown>;
-  const fork = (task: Task, options?: Options) =>
+  type Task<A, E, R> = import("effect/Effect").Effect<A, E, R>;
+  const fork = <A, E, R>(task: Task<A, E, R>, options?: Options) =>
     effect.forkScoped(task, options).pipe(
       effect.tap((fiber) =>
         effect.map(JourneyForks, (tracker) => {
@@ -94,8 +94,10 @@ vi.mock("effect/Effect", async (original) => {
     );
   return {
     ...effect,
-    forkScoped: (task?: Task | Options, options?: Options) =>
-      effect.isEffect(task) ? fork(task, options) : (inner: Task) => fork(inner, task),
+    forkScoped: <A, E, R>(task?: Task<A, E, R> | Options, options?: Options) =>
+      effect.isEffect(task)
+        ? fork(task, options)
+        : <B, F, S>(inner: Task<B, F, S>) => fork(inner, task),
   };
 });
 
@@ -143,7 +145,7 @@ vi.mock("./sidebar/SidebarChrome", () => ({
 }));
 vi.mock("./tasks/SidebarTasksSection", () => ({ SidebarTasksSection: () => null }));
 
-import * as NodeFS from "node:fs";
+import chatSource from "./ChatView.tsx?raw";
 import * as NodeModule from "node:module";
 import * as NodeVM from "node:vm";
 import { ApprovalRequestId } from "@t3tools/contracts";
@@ -180,7 +182,7 @@ vi.mock("./chat/ComposerBanner", () => ({
 
 // Disposable harness pinned to ed35e8fd. Execute the unexported ChatView hooks in
 // React without loading the workspace, provider clients or a live provider.
-const lines = NodeFS.readFileSync(new URL("./ChatView.tsx", import.meta.url), "utf8").split("\n");
+const lines = chatSource.split("\n");
 const hooks = [
   [601, 601],
   [2005, 2005],
@@ -228,11 +230,49 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import {
-  JourneyForks,
-  withJourneyConnections,
-  type Connections,
-} from "../../../server/src/s4Journey.testHelper";
+import type { DispatchResult, OrchestrationEvent, ThreadId } from "@t3tools/contracts";
+import type { Context, Fiber } from "effect";
+import type { threadEnvironment } from "../state/threads";
+
+type Destination = {
+  threadId: ThreadId;
+  pendingUserInputs: Props["pendingUserInputs"];
+  frames: unknown[];
+  commands: string[];
+  recording:
+    | undefined
+    | Pick<ReturnType<typeof makeRecordingProvider>, "assertEmpty" | "assertAnswer">;
+  events(): Promise<readonly OrchestrationEvent[]>;
+  refresh(): Promise<Props["pendingUserInputs"]>;
+  disconnect(): Promise<void>;
+  disconnected(): boolean;
+  resolve(): Promise<DispatchResult>;
+  replace(): Promise<DispatchResult>;
+  reconnect(): Promise<void>;
+};
+type Connections = {
+  home: Destination;
+  peer: Destination;
+  lookup(id: string): Destination | undefined;
+  registry: React.ContextType<typeof RegistryContext>;
+  command: typeof threadEnvironment.respondToUserInput;
+  drainRecordings(): Promise<void>;
+};
+
+// Load the real server fixture through Vitest without compiling the server
+// and its private dependencies as part of the composite web project.
+const { JourneyForks, withJourneyConnections } = await vi.importActual<{
+  JourneyForks: Context.Reference<
+    | {
+        active: boolean;
+        fibers: Fiber.Fiber<unknown, unknown>[];
+      }
+    | undefined
+  >;
+  withJourneyConnections(
+    record?: typeof makeRecordingProvider,
+  ): <A>(render: (connections: Connections) => Promise<A>) => Promise<A>;
+}>("../../../server/src/s4Journey.testHelper.ts");
 import { ThreadErrorBanner } from "./chat/ThreadErrorBanner";
 import { registerResolved } from "./s4Resolved";
 import { registerReplaced } from "./s4Replaced";
@@ -388,7 +428,7 @@ const runJourney = ({
         return 1;
       }) as typeof window.setTimeout;
       window.clearTimeout = (id) => {
-        if (id) timers.delete(id);
+        if (typeof id === "number") timers.delete(id);
       };
       const option = () => view.root.findByProps({ "aria-keyshortcuts": "2" });
       await act(async () => option().props.onClick());
