@@ -46,6 +46,7 @@ import {
   AGENT_STOP_PREFIX,
   capUtf8,
 } from "./agentProtocol.ts";
+import { resultMayWake } from "./agentResultReconciliation.ts";
 
 /** A finished request whose result has not been handled. */
 export interface OwedResult {
@@ -489,11 +490,63 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     WHERE c.command_id = ${AGENT_DELIVERY_START_PREFIX} || m.message_id
   )`;
 
-  // Unstarted deliveries, plus pushes whose start failed and were never
-  // retried. Every delivery ever made is scanned, so the per-row checks stay
-  // cheap: receipts by key, one set of the Project's turn-starting messages
-  // (built once; projection_turns has no index on pending_message_id), and
-  // the activity scan only for a start that never became a turn.
+  // Materialize failed ids once per scope before looking up turns. Most
+  // historical pushes started successfully and need no further checks.
+  const pendingDelivery = (scope: { threadId: string } | { projectId?: string }) => sql`(
+    ${notStarted}
+    OR (
+      m.message_id GLOB ${pushPattern}
+      AND (m.thread_id, m.message_id) IN (
+        SELECT f.thread_id, json_extract(f.payload_json, '$.requestId')
+        FROM projection_thread_activities f
+        WHERE f.kind = 'provider.turn.start.failed'
+          AND ${
+            "threadId" in scope
+              ? sql`f.thread_id = ${scope.threadId}`
+              : scope.projectId === undefined
+                ? sql`1`
+                : sql`f.thread_id IN (
+            SELECT thread_id FROM projection_threads WHERE project_id = ${scope.projectId}
+          )`
+          }
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM projection_turns t
+        WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id
+      )
+      AND EXISTS (
+        SELECT 1 FROM orchestration_command_receipts c
+        WHERE c.command_id = ${AGENT_DELIVERY_START_PREFIX} || m.message_id
+          AND c.status = 'accepted'
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_command_receipts c
+        WHERE c.command_id = ${AGENT_DELIVERY_RETRY_PREFIX} || m.message_id
+      )
+      -- A Stop during spawn also produces a start failure. A retry
+      -- would acquire a new sequence and miss the original cancellation.
+      -- Use the first boundary after this delivery, never wall time or
+      -- failure text. An unrelated Stop after failure does not count.
+      AND (
+        SELECT e.event_type FROM orchestration_events e
+        WHERE e.aggregate_kind = 'thread' AND e.stream_id = m.thread_id
+          AND e.sequence > (
+            SELECT c.result_sequence FROM orchestration_command_receipts c
+            WHERE c.command_id = ${AGENT_DELIVERY_START_PREFIX} || m.message_id
+          )
+          AND (
+            e.event_type = 'thread.session-stop-requested'
+            OR (e.event_type = 'thread.turn-interrupt-requested'
+                AND json_extract(e.payload_json, '$.turnId') IS NULL)
+            OR (e.event_type = 'thread.activity-appended'
+                AND json_extract(e.payload_json, '$.activity.kind') = 'provider.turn.start.failed'
+                AND json_extract(e.payload_json, '$.activity.payload.requestId') = m.message_id)
+          )
+        ORDER BY e.sequence LIMIT 1
+      ) = 'thread.activity-appended'
+    )
+  ) AND ${resultMayWake(sql)}`;
+
   const findDeliveries = SqlSchema.findAll({
     Request: Schema.Struct({ projectId: Schema.String }),
     Result: AgentDeliveryRow,
@@ -515,67 +568,10 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       JOIN projection_threads r ON r.thread_id = m.thread_id
       WHERE r.project_id = ${projectId} AND r.deleted_at IS NULL AND r.archived_at IS NULL
         AND ${isDelivery}
-        AND (
-          ${notStarted}
-          OR (
-            m.message_id GLOB ${pushPattern}
-            AND m.message_id NOT IN (
-              SELECT t.pending_message_id FROM projection_turns t
-              JOIN projection_threads tr ON tr.thread_id = t.thread_id
-              WHERE tr.project_id = ${projectId} AND t.pending_message_id IS NOT NULL
-            )
-            AND EXISTS (
-              SELECT 1 FROM orchestration_command_receipts c
-              WHERE c.command_id = ${AGENT_DELIVERY_START_PREFIX} || m.message_id
-                AND c.status = 'accepted'
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM orchestration_command_receipts c
-              WHERE c.command_id = ${AGENT_DELIVERY_RETRY_PREFIX} || m.message_id
-            )
-            AND EXISTS (
-              SELECT 1 FROM projection_thread_activities f
-              WHERE f.thread_id = m.thread_id AND f.kind = 'provider.turn.start.failed'
-                AND json_extract(f.payload_json, '$.requestId') = m.message_id
-            )
-            -- A Stop during spawn also produces a start failure. A retry
-            -- would acquire a new sequence and miss the original cancellation.
-            -- Use the first boundary after this delivery, never wall time or
-            -- failure text. An unrelated Stop after failure does not count.
-            AND (
-              SELECT e.event_type FROM orchestration_events e
-              WHERE e.aggregate_kind = 'thread' AND e.stream_id = m.thread_id
-                AND e.sequence > (
-                  SELECT c.result_sequence FROM orchestration_command_receipts c
-                  WHERE c.command_id = ${AGENT_DELIVERY_START_PREFIX} || m.message_id
-                )
-                AND (
-                  e.event_type = 'thread.session-stop-requested'
-                  OR (e.event_type = 'thread.turn-interrupt-requested'
-                      AND json_extract(e.payload_json, '$.turnId') IS NULL)
-                  OR (e.event_type = 'thread.activity-appended'
-                      AND json_extract(e.payload_json, '$.activity.kind') = 'provider.turn.start.failed'
-                      AND json_extract(e.payload_json, '$.activity.payload.requestId') = m.message_id)
-                )
-              ORDER BY e.sequence LIMIT 1
-            ) = 'thread.activity-appended'
-          )
-        )
+        AND ${pendingDelivery({ projectId })}
       ORDER BY m.rowid
     `,
   });
-
-  // A failed push already has its start receipt. It can be the only
-  // remaining work when the recipient next becomes idle without a marker.
-  const hasFailedPush = sql`EXISTS (
-    SELECT 1 FROM projection_thread_activities a
-    WHERE a.thread_id = r.thread_id AND a.kind = 'provider.turn.start.failed'
-      AND json_extract(a.payload_json, '$.requestId') GLOB ${pushPattern}
-      AND NOT EXISTS (
-        SELECT 1 FROM orchestration_command_receipts retry
-        WHERE retry.command_id = ${AGENT_DELIVERY_RETRY_PREFIX} || json_extract(a.payload_json, '$.requestId')
-      )
-  )`;
 
   // Held deliveries outlive a Project's marker (Move to Tasks), so these find
   // them without one: per thread on a turn end, and across Projects at startup.
@@ -585,9 +581,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     execute: ({ threadId }) => sql`
       SELECT EXISTS (
         SELECT 1 FROM projection_thread_messages m
-        WHERE m.thread_id = ${threadId} AND ${isDelivery} AND ${notStarted}
-      ) OR EXISTS (
-        SELECT 1 FROM projection_threads r WHERE r.thread_id = ${threadId} AND ${hasFailedPush}
+        WHERE m.thread_id = ${threadId} AND ${isDelivery} AND ${pendingDelivery({ threadId })}
       ) AS "held"
     `,
   });
@@ -598,13 +592,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       SELECT DISTINCT r.project_id AS "projectId"
       FROM projection_thread_messages m
       JOIN projection_threads r ON r.thread_id = m.thread_id
-      WHERE r.deleted_at IS NULL AND r.archived_at IS NULL AND ${isDelivery} AND ${notStarted}
-      UNION
-      -- A cold orphan failure can predate this reactor's subscription.
-      -- Include markerless Projects too. findDeliveries still verifies the
-      -- precise adoption, Stop and retry boundaries before starting anything.
-      SELECT r.project_id FROM projection_threads r
-      WHERE r.deleted_at IS NULL AND r.archived_at IS NULL AND ${hasFailedPush}
+      WHERE r.deleted_at IS NULL AND r.archived_at IS NULL AND ${isDelivery} AND ${pendingDelivery({})}
     `,
   });
 
@@ -658,6 +646,31 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   ): Effect.Effect<ReadonlyArray<AgentDelivery>, ProjectionRepositoryError> =>
     findDeliveries({ projectId }).pipe(Effect.mapError(toRepositoryError("listDeliveries")));
 
+  // Call inside the start transaction before appending events. A stale
+  // follower invalidates the batch so the caller can reselect the FIFO.
+  const canStartResultBatch = (
+    threadId: ThreadId,
+    messageIds: readonly MessageId[],
+    retry: boolean,
+  ): Effect.Effect<boolean, ProjectionRepositoryError> =>
+    sql<{ count: number }>`
+      SELECT count(*) AS count FROM projection_thread_messages m
+      JOIN projection_threads r ON r.thread_id = m.thread_id
+      WHERE m.thread_id = ${threadId} AND ${sql.in("m.message_id", messageIds)}
+        AND r.deleted_at IS NULL AND r.archived_at IS NULL
+        AND m.message_id GLOB ${pushPattern} AND ${isDelivery}
+        AND (${notStarted}) = ${retry ? 0 : 1}
+        AND ${pendingDelivery({ threadId })}
+        AND NOT EXISTS (
+          SELECT 1 FROM projection_turns t
+          WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id
+            AND t.turn_id IS NOT NULL AND t.state = 'completed'
+        )
+    `.pipe(
+      Effect.map(([row]) => messageIds.length > 0 && row?.count === messageIds.length),
+      Effect.mapError(toRepositoryError("canStartResultBatch")),
+    );
+
   const hasHeldDelivery = (threadId: ThreadId): Effect.Effect<boolean, ProjectionRepositoryError> =>
     findThreadHasHeldDelivery({ threadId }).pipe(
       Effect.map((row) => row.held),
@@ -678,6 +691,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     listOwedContinuations,
     readAgentResult,
     listDeliveries,
+    canStartResultBatch,
     hasHeldDelivery,
     listProjectsWithHeldDeliveries,
   };
