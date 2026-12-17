@@ -145,6 +145,7 @@ interface HarnessInput {
   readonly threads?: ReadonlyArray<OrchestrationThreadShell>;
   readonly placement: PlacementInputs;
   readonly peerHold?: boolean;
+  readonly refusal?: string;
   readonly firstShortage?: "local" | "peer";
   readonly failPeerOn?: ReadonlyArray<"thread.create" | "thread.turn.start">;
 }
@@ -174,8 +175,14 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
         plans++;
         input.onPlan?.();
         if (input.stopDuringPlan) threads.delete(input.caller);
-        const snapshot = { ...input.placement, candidates: [...input.placement.candidates] };
-        if (snapshot.candidates.some((c) => c.ineligibleReason === MEMORY_SHORTAGE))
+        const snapshot = {
+          ...input.placement,
+          candidates: [...input.placement.candidates],
+          peerProjectIds: new Map(input.placement.peerProjectIds),
+        };
+        if (
+          snapshot.candidates.some((c) => c.ineligibleReason === (input.refusal ?? MEMORY_SHORTAGE))
+        )
           yield* Deferred.succeed(blocked, undefined);
         return snapshot;
       }),
@@ -190,7 +197,9 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
         if (input.firstShortage === "peer" && attempts.length === 1)
           return Deferred.succeed(blocked, undefined).pipe(
             Effect.andThen(
-              Effect.fail(new PeerError({ kind: "deferred", detail: MEMORY_SHORTAGE })),
+              Effect.fail(
+                new PeerError({ kind: "deferred", detail: input.refusal ?? MEMORY_SHORTAGE }),
+              ),
             ),
           );
       }
@@ -264,7 +273,11 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
           attempts.push(command.commandId);
           if (input.firstShortage === "local" && attempts.length === 1)
             return Deferred.succeed(blocked, undefined).pipe(
-              Effect.andThen(Effect.fail(new AgentCapacityDeferred({ detail: MEMORY_SHORTAGE }))),
+              Effect.andThen(
+                Effect.fail(
+                  new AgentCapacityDeferred({ detail: input.refusal ?? MEMORY_SHORTAGE }),
+                ),
+              ),
             );
         }
         return Effect.sync(() => {
@@ -412,6 +425,279 @@ describe("cp_agent_create placement", () => {
     ])
       expect(valid({ ...request, estimate: { ...estimate, ...invalid } })).toBe(false);
   });
+
+  const unsafe = "capacity controller: unsafe";
+  const pressureRequest = {
+    title: "Review",
+    message: "go",
+    machine: "mini",
+    clientRequestId: "pressure",
+  };
+
+  it.effect("keeps the named machine ID when a label is reassigned before reservation", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(), miniCandidate(0, unsafe)];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        refusal: unsafe,
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h.create({ ...pressureRequest, machine: "Mac Mini" }).pipe(Effect.forkChild);
+      yield* h.blocked;
+      candidates[1] = { ...miniCandidate(), label: "Original destination" };
+      candidates.push({ ...miniCandidate(), id: "other", capacity: { ...miniCandidate().capacity, environmentId: "other" } });
+      yield* TestClock.adjust("1 second");
+      expect((yield* Fiber.join(waiting)).machineLabel).toBe("Original destination");
+      expect(yield* h.records).toMatchObject([{ machineId: "mini", peerProjectId: "peer-project" }]);
+    }),
+  );
+
+  it.effect("refuses a changed peer Project before reservation", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(), miniCandidate(0, unsafe)];
+      const peerProjectIds = new Map([["mini", "peer-project"]]);
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        refusal: unsafe,
+        placement: { ...placement({ mode: "balanced", machines: { mini } }, candidates), peerProjectIds },
+      });
+      const waiting = yield* h.create(pressureRequest).pipe(Effect.flip, Effect.forkChild);
+      yield* h.blocked;
+      peerProjectIds.set("mini", "substitute");
+      candidates[1] = miniCandidate();
+      yield* TestClock.adjust("1 second");
+      expect((yield* Fiber.join(waiting)).message).toContain("named destination changed");
+      expect(h.reservations).toEqual([]);
+      expect(h.peer.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("prevents a concurrent duplicate from overtaking a parked create", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(), miniCandidate(0, unsafe)];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        refusal: unsafe,
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h.create(pressureRequest).pipe(Effect.forkChild);
+      yield* h.blocked;
+      const duplicate = yield* Effect.flip(h.create({ ...pressureRequest, machine: "local" }));
+      expect(duplicate.message).toContain("in progress");
+      candidates[1] = miniCandidate();
+      yield* TestClock.adjust("1 second");
+      const first = yield* Fiber.join(waiting);
+      expect(yield* h.create(pressureRequest)).toMatchObject({ threadId: first.threadId, created: false });
+      expect(h.attempts).toHaveLength(1);
+      expect(h.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("releases a duplicate guard on cancellation without replaying the cancelled call", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(), miniCandidate(0, unsafe)];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        refusal: unsafe,
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h.create(pressureRequest).pipe(Effect.forkChild);
+      yield* h.blocked;
+      yield* Fiber.interrupt(waiting);
+      candidates[1] = miniCandidate();
+      yield* TestClock.adjust("7 seconds");
+      expect(h.attempts).toEqual([]);
+      expect((yield* h.create(pressureRequest)).created).toBe(true);
+      expect(h.attempts).toHaveLength(1);
+    }),
+  );
+
+  it.effect("paces mixed pressure and shortage while other work releases capacity", () =>
+    Effect.gen(function* () {
+      const candidates = [
+        { ...localCandidate(), ineligibleReason: MEMORY_SHORTAGE },
+        miniCandidate(0, unsafe),
+      ];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        refusal: unsafe,
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h.create({ title: "Review", message: "go" }).pipe(Effect.forkChild);
+      yield* h.blocked;
+      for (let i = 0; i < 5; i++) {
+        yield* h.notify;
+        yield* TestClock.adjust("100 millis");
+      }
+      expect(h.plans()).toBe(1);
+      candidates[1] = miniCandidate();
+      yield* TestClock.adjust("500 millis");
+      expect((yield* Fiber.join(waiting)).machineLabel).toBe("Mac Mini");
+      expect(h.attempts).toHaveLength(1);
+      expect(h.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("replans an offer expiring during placement without using the expired offer", () =>
+    Effect.gen(function* () {
+      const candidate = miniCandidate();
+      candidate.capacity.expiresAt = 1;
+      const candidates = [localCandidate(), candidate];
+      const planned = yield* Deferred.make<void>();
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        onPlan: () => Deferred.doneUnsafe(planned, Effect.void),
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      yield* TestClock.adjust("1 milli");
+      const waiting = yield* h.create(pressureRequest).pipe(Effect.forkChild);
+      yield* Deferred.await(planned);
+      yield* TestClock.adjust("500 millis");
+      expect(h.reservations).toEqual([]);
+      candidates[1] = miniCandidate();
+      yield* TestClock.adjust("500 millis");
+      expect((yield* Fiber.join(waiting)).created).toBe(true);
+      expect(h.attempts).toHaveLength(1);
+    }),
+  );
+
+  it.effect(
+    "waits for a fresh named offer across a pressure publication gap and deduplicates after restart",
+    () =>
+      Effect.gen(function* () {
+        const candidates = [localCandidate(), miniCandidate(0, unsafe)];
+        const options = {
+          caller: COORDINATOR_ID,
+          refusal: unsafe,
+          placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+        };
+        const h = yield* makeHarness(options);
+        const waiting = yield* h.create(pressureRequest).pipe(Effect.forkChild);
+        yield* h.blocked;
+        candidates[1] = miniCandidate(0, "stale capacity decision");
+        yield* TestClock.adjust("1 second");
+        expect(h.plans()).toBe(2);
+        expect(h.attempts).toEqual([]);
+        candidates[1] = miniCandidate(5);
+        yield* TestClock.adjust("1 second");
+        const result = yield* Fiber.join(waiting);
+        expect(result.machineLabel).toBe("Mac Mini");
+        expect(h.commands).toEqual([]);
+        expect(types(h.peer.commands)).toEqual(["thread.create", "thread.turn.start"]);
+        const restarted = yield* makeHarness(options);
+        const [record] = yield* h.records;
+        const thread = h.peer.threads.get(result.threadId);
+        if (!record || !thread) return yield* Effect.die("Missing accepted placement");
+        restarted.peer.threads.set(result.threadId, thread);
+        yield* restarted.seedRecord(record);
+        expect(yield* restarted.create(pressureRequest)).toMatchObject({
+          threadId: result.threadId,
+          created: false,
+        });
+        expect(restarted.attempts).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "bounds pressure rechecks despite unrelated releases and never wakes after expiry",
+    () =>
+      Effect.gen(function* () {
+        const candidates = [localCandidate(), miniCandidate(0, unsafe)];
+        const h = yield* makeHarness({
+          caller: COORDINATOR_ID,
+          refusal: unsafe,
+          placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+        });
+        const waiting = yield* h.create(pressureRequest).pipe(Effect.flip, Effect.forkChild);
+        yield* h.blocked;
+        for (let i = 0; i < 20; i++) {
+          yield* h.notify;
+          yield* TestClock.adjust("50 millis");
+        }
+        yield* TestClock.adjust("5 seconds");
+        expect((yield* Fiber.join(waiting)).message).toContain(unsafe);
+        expect(h.plans()).toBe(6);
+        candidates[1] = miniCandidate();
+        yield* TestClock.adjust("2 seconds");
+        expect(h.attempts).toEqual([]);
+      }),
+  );
+
+  for (const where of ["peer", "local"] as const) {
+    it.effect("rechecks a final pressure refusal without a release signal on " + where, () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          caller: COORDINATOR_ID,
+          refusal: unsafe,
+          firstShortage: where,
+          placement: placement({ mode: "balanced", machines: { mini } }, [
+            localCandidate(),
+            miniCandidate(),
+          ]),
+        });
+        const waiting = yield* h
+          .create({ ...pressureRequest, machine: where === "peer" ? "mini" : "local" })
+          .pipe(Effect.forkChild);
+        yield* h.blocked;
+        yield* TestClock.adjust("1 second");
+        expect((yield* Fiber.join(waiting)).created).toBe(true);
+        expect(h.attempts).toHaveLength(2);
+        expect(new Set(h.attempts).size).toBe(1);
+        expect(
+          types([...h.commands, ...h.peer.commands]).filter((t) => t === "thread.turn.start"),
+        ).toHaveLength(1);
+      }),
+    );
+  }
+
+  for (const withdrawal of ["Stop", "approval"] as const) {
+    it.effect("respects " + withdrawal + " while waiting after a refused linked start", () =>
+      Effect.gen(function* () {
+        const candidates = [localCandidate(), miniCandidate()];
+        const h = yield* makeHarness({
+          caller: COORDINATOR_ID,
+          refusal: unsafe,
+          firstShortage: "peer",
+          placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+        });
+        const waiting = yield* h.create(pressureRequest).pipe(Effect.flip, Effect.forkChild);
+        yield* h.blocked;
+        if (withdrawal === "Stop") {
+          const [record] = yield* h.records;
+          if (!record) return yield* Effect.die("Missing pending placement");
+          yield* h.seedRecord({ ...record, stoppingAt: TEST_NOW });
+        } else {
+          candidates[1] = miniCandidate(0, "no approved Project demand");
+        }
+        yield* TestClock.adjust("2 seconds");
+        expect((yield* Fiber.join(waiting)).message).toContain(
+          withdrawal === "Stop" ? "no longer pending" : "no approved Project demand",
+        );
+        expect(h.attempts).toHaveLength(1);
+        expect(types(h.peer.commands)).toEqual(["thread.create"]);
+        expect(h.commands).toEqual([]);
+      }),
+    );
+  }
+
+  it.effect("never retries an ambiguous send after pressure clears", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(), miniCandidate(0, unsafe)];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        refusal: unsafe,
+        failPeerOn: ["thread.turn.start"],
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h.create(pressureRequest).pipe(Effect.flip, Effect.forkChild);
+      yield* h.blocked;
+      candidates[1] = miniCandidate();
+      yield* TestClock.adjust("7 seconds");
+      yield* Fiber.join(waiting);
+      expect(h.attempts).toHaveLength(1);
+      expect(h.commands).toEqual([]);
+    }),
+  );
 
   it.effect(
     "replans a named shortfall on release without falling back or waiting for a timer",

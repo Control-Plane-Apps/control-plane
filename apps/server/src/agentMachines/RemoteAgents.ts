@@ -39,8 +39,8 @@ import { PeerError, type PeerCommand } from "./AgentMachineClient.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
-import { isCapacityShortage } from "./admissionRefill.ts";
-import { placeAgent, type PlacementDecision } from "./placement.ts";
+import { capacityWake } from "./admissionRefill.ts";
+import { findRequested, placeAgent, type PlacementDecision } from "./placement.ts";
 import {
   isThreadBusy,
   remotePhase,
@@ -58,7 +58,7 @@ import { agentPeerMessageId, type agentCreateIds } from "../orchestration/agentP
 
 export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("RemoteAgentError", {
   detail: Schema.String,
-  capacityDeferred: Schema.optionalKey(Schema.Literal(true)),
+  capacityDeferred: Schema.optional(Schema.Literals([true, "publication"])),
   lifecycleRefused: Schema.optionalKey(Schema.Literal(true)),
   turnRefused: Schema.optionalKey(Schema.Literal(true)),
   /**
@@ -84,9 +84,7 @@ export function isRemotePeerRequestId(messageId: string): boolean {
 
 const unavailable = (label: string, error: PeerError) =>
   new RemoteAgentError({
-    ...(error.kind === "deferred" && isCapacityShortage(error.detail)
-      ? { capacityDeferred: true as const }
-      : {}),
+    ...(error.kind === "deferred" ? { capacityDeferred: capacityWake(error.detail) } : {}),
     ...(error.kind === "unauthorized" ||
     error.code === "missing-route" ||
     error.kind === "turn-refused"
@@ -225,6 +223,7 @@ const canManage = (record: RemoteAgentRecord, sender: string, binding: ManagedBi
   binding.managedPeerProjectId === record.peerProjectId;
 
 export interface PlanResult {
+  readonly namedWait?: { machineId: string; peerProjectId: string | null };
   readonly decision: PlacementDecision;
   readonly peerProjectId: string | null;
   readonly allowLocalFallback: boolean;
@@ -944,8 +943,20 @@ const make = Effect.gen(function* () {
         candidates: inputs.candidates,
       };
       const decision = placeAgent({ ...selection, requested });
+      const waiting =
+        requested && decision.kind === "rejected" && decision.capacityDeferred
+          ? findRequested(requested, inputs.candidates)
+          : null;
       return {
         decision,
+        ...(waiting
+          ? {
+              namedWait: {
+                machineId: waiting.id,
+                peerProjectId: inputs.peerProjectIds.get(waiting.id) ?? null,
+              },
+            }
+          : {}),
         peerProjectId:
           decision.kind === "placed"
             ? (inputs.peerProjectIds.get(decision.machineId) ?? null)
@@ -1219,7 +1230,7 @@ const make = Effect.gen(function* () {
             new RemoteAgentError({
               detail: error.detail,
               stage: "start",
-              ...(error.capacityDeferred ? { capacityDeferred: true as const } : {}),
+              ...(error.capacityDeferred ? { capacityDeferred: error.capacityDeferred } : {}),
             }),
         ),
       );

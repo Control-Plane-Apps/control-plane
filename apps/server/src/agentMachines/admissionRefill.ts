@@ -7,6 +7,17 @@ export const CPU_SHORTAGE = "insufficient CPU after pending demand";
 export const isCapacityShortage = (reason: string | null) =>
   reason === MEMORY_SHORTAGE || reason === CPU_SHORTAGE;
 
+// The owner publishes unsafe on pressure and that decision can expire before
+// its replacement arrives. Local releases cannot refresh either observation.
+export const needsPublication = (reason: string | null) =>
+  reason === "capacity controller: unsafe" || reason === "stale capacity decision";
+
+export function capacityWake(reason: string | null): true | "publication" | undefined {
+  if (isCapacityShortage(reason)) return true;
+  if (needsPublication(reason)) return "publication";
+  return undefined;
+}
+
 // A signal is a reason to re-evaluate, never a reservation. Capture it before
 // the attempt so a release between refusal and parking cannot be missed.
 export const makeAdmissionRefill = Effect.gen(function* () {
@@ -19,7 +30,7 @@ export const makeAdmissionRefill = Effect.gen(function* () {
   });
   const retry = <A, E, R>(
     attempt: Effect.Effect<A, E, R>,
-    deferred: (error: E) => boolean,
+    deferred: (error: E) => boolean | "publication",
   ): Effect.Effect<A, E, R> =>
     Effect.gen(function* () {
       // Bound parking to one controller refresh window. Never time out or
@@ -34,14 +45,15 @@ export const makeAdmissionRefill = Effect.gen(function* () {
           }),
         );
         if (result.ok) return result.value;
-        if (!deferred(result.error)) return yield* Effect.fail(result.error);
+        const wait = deferred(result.error);
+        if (!wait) return yield* Effect.fail(result.error);
         // A linked host or external publisher cannot signal this process.
         // Only a live, interruptible caller waits for the next publication.
         const left = deadline - (yield* Clock.currentTimeNanos);
         if (left <= 0n) return yield* Effect.fail(result.error);
-        yield* Deferred.await(signal).pipe(
-          Effect.timeoutOption(Math.min(1000, Math.ceil(Number(left) / 1e6))),
-        );
+        const delay = Math.min(1000, Math.ceil(Number(left) / 1e6));
+        if (wait === "publication") yield* Effect.sleep(delay);
+        else yield* Deferred.await(signal).pipe(Effect.timeoutOption(delay));
         if ((yield* Clock.currentTimeNanos) >= deadline) return yield* Effect.fail(result.error);
       }
     });

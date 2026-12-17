@@ -36,6 +36,7 @@ export class PlacedManagerAuthority extends Context.Service<
   ManagerAuthority
 >()(placedManagerAuthorityKey) {}
 
-export class AgentCreateLock extends Context.Service<AgentCreateLock, Semaphore.Semaphore>()(
-  agentCreateLockKey,
-) {}
+export class AgentCreateLock extends Context.Service<
+  AgentCreateLock,
+  { lock: Semaphore.Semaphore; active: Set<string> }
+>()(agentCreateLockKey) {}
