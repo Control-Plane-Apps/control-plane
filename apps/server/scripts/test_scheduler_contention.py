@@ -39,7 +39,8 @@ class Evidence:
     def launch_grant(self, pid, watcher, required):
         self.bookings.append(required)
         return dict(boot=BOOT, durable=True, mono=time.monotonic(), pid=pid,
-                    watchdog=watcher[0], millicores=required)
+                    watchdog=watcher[0], millicores=required,
+                    deadline=time.monotonic() + 6, expiresAt=time.time_ns() // 1_000_000 + 6000)
 
     def capabilities(self):
         return dict(cpu=True, inventory=True, claims=True, exclusion=True, drain=True)
