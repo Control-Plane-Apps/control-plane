@@ -1,0 +1,166 @@
+import * as NodeSqlite from "node:sqlite";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, expect, it, vi } from "@effect/vitest";
+import { RemoteAgentRecord } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+
+import { backupDatabaseOnce, restoreDatabaseBackup } from "./serviceLauncher.ts";
+import * as ServiceReader from "./serviceReader.ts";
+
+const createdAt = "2026-12-16T00:00:00.000Z";
+const manager: RemoteAgentRecord = {
+  threadId: "manager",
+  machineId: "host",
+  machineLabel: "Host",
+  peerProjectId: "peer",
+  homeProjectId: "project",
+  title: "Manager",
+  creatorThreadId: "coordinator",
+  runtimeMode: "auto",
+  createdAt,
+  manager: true,
+  state: "settled",
+  endedAt: createdAt,
+  inFlight: null,
+  queuedSends: [],
+  lastPhase: "completed",
+  lastActivityAt: createdAt,
+};
+const evidence = {
+  resultReceipts: ["push"],
+  resultPlacements: {
+    push: {
+      threadId: "worker",
+      machineId: "remote",
+      peerProjectId: "other",
+      createdAt,
+      peerCreatedAt: createdAt,
+    },
+  },
+  archiveConfirmed: true,
+} as const;
+const registry = Schema.fromJsonString(
+  Schema.Struct({ version: Schema.Literal(1), agents: Schema.Array(RemoteAgentRecord) }),
+);
+const encode = Schema.encodeSync(registry);
+const decode = Schema.decodeUnknownSync(registry);
+
+const fixture = (fromVersion: string, record: RemoteAgentRecord) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const base = yield* fs.makeTempDirectoryScoped();
+    const file = path.join(base, "remote-agents.json");
+    const dbPath = path.join(base, "state.sqlite");
+    const pending = {
+      id: "trial",
+      status: "pending",
+      dbPath,
+      fromVersion,
+      targetVersion: "0.0.123",
+    } as const;
+    const other = { ...manager, threadId: "other", homeProjectId: "unrelated" };
+    const raw = encode({ version: 1, agents: [record, other] });
+    yield* fs.writeFileString(file, raw);
+    const db = new NodeSqlite.DatabaseSync(dbPath);
+    try {
+      db.exec(
+        "CREATE TABLE orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status,error)",
+      );
+    } finally {
+      db.close();
+    }
+    yield* Effect.promise(() => backupDatabaseOnce(base, pending));
+    const trial = new NodeSqlite.DatabaseSync(dbPath);
+    try {
+      trial.exec("PRAGMA user_version=122");
+    } finally {
+      trial.close();
+    }
+    const version = () => {
+      const current = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+      try {
+        return current.prepare("PRAGMA user_version").get()?.user_version;
+      } finally {
+        current.close();
+      }
+    };
+    return {
+      base,
+      fs,
+      file,
+      raw,
+      version,
+      retryTrial: () => backupDatabaseOnce(base, pending),
+      restore: () => restoreDatabaseBackup(base, pending),
+    };
+  });
+
+it.layer(NodeServices.layer)("registry rollback", (it) => {
+  for (const fromVersion of ["0.0.121", "9.9.9"]) {
+    for (const field of ["resultReceipts", "resultPlacements", "archiveConfirmed"] as const) {
+      for (const state of ["open", "settled"] as const) {
+        it.effect(
+          `blocks ${fromVersion} before it can rewrite ${field} on the ${state} record`,
+          () =>
+            Effect.gen(function* () {
+              const test = yield* fixture(fromVersion, {
+                ...manager,
+                state,
+                endedAt: state === "open" ? null : createdAt,
+                [field]: evidence[field],
+              });
+              yield* Effect.promise(() =>
+                expect(test.retryTrial()).rejects.toThrow(/unverified .*reader/),
+              );
+              yield* Effect.promise(() =>
+                expect(test.restore()).rejects.toThrow(/unverified .*reader/),
+              );
+              assert.strictEqual(test.version(), 122);
+              assert.strictEqual(yield* test.fs.readFileString(test.file), test.raw);
+            }),
+        );
+      }
+    }
+  }
+
+  it.effect("allows a legacy reader when the registry has no protected fields", () =>
+    Effect.gen(function* () {
+      const test = yield* fixture("0.0.121", manager);
+      yield* Effect.promise(test.restore);
+      assert.strictEqual(test.version(), 0);
+      assert.strictEqual(yield* test.fs.readFileString(test.file), test.raw);
+    }),
+  );
+
+  it.effect("preserves settled evidence through restore and an unrelated registry rewrite", () =>
+    Effect.gen(function* () {
+      const record = { ...manager, ...evidence };
+      const test = yield* fixture("0.0.122", record);
+      // Stand in only for bundled executable identity. Exercise the real sealed restore.
+      const reader = vi
+        .spyOn(ServiceReader, "trustedServiceReader")
+        .mockImplementation(async (base, version) => base === test.base && version === "0.0.122");
+      try {
+        yield* Effect.promise(() =>
+          expect(test.retryTrial()).rejects.toThrow(/unverified .*reader/),
+        );
+        yield* Effect.promise(test.restore);
+      } finally {
+        reader.mockRestore();
+      }
+      assert.strictEqual(test.version(), 0);
+      const saved = decode(yield* test.fs.readFileString(test.file));
+      const agents = saved.agents.map((agent) =>
+        agent.threadId === "other" ? { ...agent, title: "Updated" } : agent,
+      );
+      yield* test.fs.writeFileString(test.file, encode({ ...saved, agents }));
+      const rewritten = decode(yield* test.fs.readFileString(test.file));
+      assert.strictEqual(rewritten.agents[1]?.title, "Updated");
+      assert.deepStrictEqual(rewritten.agents[0], record);
+    }),
+  );
+});
