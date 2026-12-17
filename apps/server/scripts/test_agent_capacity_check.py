@@ -55,12 +55,13 @@ class Stock121(unittest.TestCase):
                     host.update(host=machine, volume=volume, account="n", physical=64*G,
                                 running=True, filesystem="NTFS")
                 inv = dict(ts=time.time(), boot=boot, unknown=False, scopes=0,
-                           growth=G, service=dict(growth=G))
+                           growth=G, direct=dict(growth=G, count=1, peak=G, anon=0, untracked=0),
+                           service=dict(growth=G, count=1, peak=G, anon=0, untracked=0))
                 report = dict(protocol=121, generation="a"*32, writer=[1,42], mono=time.monotonic(),
                               boot=boot, host=host, available=20*G, total=total*G, dev=4*G,
                               swap=4*G, swap_charge=0, unknown=False, pressure=False,
                               mode="idle", active=[], pending=False, hold=False, busy=False,
-                              ci_growth=0, scopes=0, external=G, protected=G,
+                              ci_growth=0, used=4*G, direct=1, scopes=0, external=G, protected=G,
                               limits=[10*G,12*G], cap=(20 if total == 55 else 14)*G)
                 if total == 55:
                     report["budget"] = total*G
@@ -69,7 +70,7 @@ class Stock121(unittest.TestCase):
                 def mock(obj, name, **opts):
                     return stack.enter_context(patch.object(obj, name, **opts))
                 mock(office_launch.broker.socket, "gethostname", return_value=machine.lower())
-                mock(office, "trusted")
+                mock(check, "stock_access")
                 mock(office, "read", side_effect=lambda path: json.dumps(records[str(path)]))
                 mock(office, "BOOT").read_text.return_value = boot
                 mock(check, "current_server", return_value=(2,17))

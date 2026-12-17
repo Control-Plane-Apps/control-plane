@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import stat
 import sys
 import time
 import uuid
@@ -54,8 +55,11 @@ def current_server():
 
 
 def memory_available():
-    return next(int(row.split()[1]) * 1024 for row in Path("/proc/meminfo").read_text().splitlines()
-                if row.startswith("MemAvailable:"))
+    fields = {line.split(":")[0]: int(line.split()[1]) * 1024
+              for line in Path("/proc/meminfo").read_text().splitlines() if line.endswith(" kB")}
+    if fields["SwapFree"] < 2 * G:
+        raise ValueError("low live swap")
+    return fields["MemAvailable"]
 
 
 def stock_limits(group):
@@ -64,28 +68,57 @@ def stock_limits(group):
     return used, [int(value) if value != "max" else 1 << 60 for value in (high, hard)]
 
 
+def stock_access(local):
+    import agent_capacity_office as office
+    import office_launch as launch
+    # The service has no right to open the broker's lock (0600 on Office-1).
+    # Check its identity only. The outer wrapper asks the broker for admission.
+    paths = [Path(f"/etc/{local.key}-memory/active"),
+             Path(f"/var/lib/{local.key}-ci/admit.lock"),
+             local.directory / "memcap", local.directory / "broker.py"]
+    files = [office.trusted(path) for path in paths]
+    address = Path(local.address)
+    files.append(office.trusted(address, stat.S_ISSOCK))
+    office.require(os.access(address, os.W_OK), "reservation socket unavailable")
+    wrapper = Path(launch.MEMCAP)
+    st = wrapper.lstat()
+    office.require(stat.S_ISREG(st.st_mode) and st.st_uid in (0, os.getuid())
+                   and not st.st_mode & 0o022 and os.access(wrapper, os.X_OK),
+                   "untrusted stock wrapper")
+    source = wrapper.read_bytes()
+    office.require(local.address.encode() in source and bytes(local.directory / "memcap") in source,
+                   "missing stock wrapper")
+    files.append(st)
+    return [(s.st_dev, s.st_ino, s.st_ctime_ns) for s in files]
+
+
 def linux_room():
     import agent_capacity_office as office
     import office_launch as launch
     local = launch.broker.profile()
-    active = Path(f"/etc/{local.key}-memory/active")
     hold = Path(f"/run/{local.key}-release-hold")
     inventory = Path(f"/run/{local.key}-other.json")
     windows = Path(f"/run/{local.key}-host.json")
-    office.trusted(active)
+    access = stock_access(local)
     office.require(not os.path.lexists(hold), "release hold")
     server = current_server()
     start = office.counters(server)
-    launch.helper()
-    time.sleep(.2)
     report = json.loads(office.read(local.status))
     host = json.loads(office.read(windows))
     inv = json.loads(office.read(inventory))
     boot = office.BOOT.read_text().strip()
     now = time.time()
     pid, birth = report["writer"]
+    for key in ("swap", "swap_charge", "protected", "scopes", "ci_growth", "direct", "used"):
+        office.uint(report[key])
+    for key in ("direct", "service"):
+        for field in ("count", "peak", "growth", "anon", "untracked"):
+            office.uint(inv[key][field])
+    office.require(inv["direct"]["count"] == report["direct"] and
+                   inv["direct"]["growth"] <= inv["growth"] and
+                   inv["direct"]["untracked"] <= G // 4, "direct inventory changed")
     office.require(office.uint(pid) > 0 and writer_birth(pid) == office.uint(birth)
-                   and report["protocol"] == 121 and report["mode"] == "idle"
+                   and office.uint(report["protocol"]) == 121 and report["mode"] == "idle"
                    and re.fullmatch("[a-f0-9]{32}", report["generation"])
                    and "intended" not in report and "error" not in report
                    and all(report[k] is False for k in ("pressure", "unknown", "busy", "hold", "pending"))
@@ -98,7 +131,7 @@ def linux_room():
                    and host.get("volume", office.HOSTS[local.machine][1]) == office.HOSTS[local.machine][1]
                    and inv["unknown"] is False and office.uint(inv["growth"]) <= office.uint(report["external"])
                    and inv["service"]["growth"] == report["protected"]
-                   and inv["scopes"] == report["scopes"] and report["swap"] >= 2 * G
+                   and office.uint(inv["scopes"]) == report["scopes"] and report["swap"] >= 2 * G
                    and report["ci_growth"] == 0, "unsafe or stale stock controller")
     total = office.uint(report["total"])
     first = local.machine == "Office-1"
@@ -108,6 +141,12 @@ def linux_room():
                        and total == report["budget"] <= 55 * G, "Office-1 identity")
     else:
         office.require(31 * G <= total <= 32 * G, "Office-2 profile")
+    # The helper checks a coherent generation internally. Require the same
+    # generation across its execution and our independent kernel observations.
+    groups = (office.DEV, office.DEV.parent)
+    previous = [stock_limits(group)[1] for group in groups]
+    launch.helper()
+    time.sleep(.2)
     # Stock 121C publishes a combined pressure flag. Never invent I/O history.
     # Preserve its full PSI gate, plus live service and long-window checks.
     pressure = launch.pressure()
@@ -123,21 +162,23 @@ def linux_room():
     office.require(0 < available <= total, "invalid available memory")
     room = min(available - (0 if first else total - 26 * G) - 3 * G - report["external"],
                office.uint(report["cap"]) - office.uint(report["dev"]))
-    for group in (office.DEV, office.DEV.parent):
+    for group, old in zip(groups, previous):
         used, limits = stock_limits(group)
+        office.require(limits == old and used >= 0, "kernel limits changed")
         if group == office.DEV:
             office.require(limits == report["limits"] and 0 < limits[0] <= limits[1] <= report["cap"],
                            "service limits changed")
         room = min(room, limits[0] - used, limits[1] - used - 2 * G)
     room -= office.uint(report["protected"]) + office.uint(report["swap_charge"])
     cpu = office.idle_cpu(start, office.counters(server))
-    office.trusted(active)
+    office.require(stock_access(local) == access, "reservation authority changed")
     office.require(not os.path.lexists(hold) and writer_birth(pid) == birth
                    and report == json.loads(office.read(local.status))
                    and host == json.loads(office.read(windows)) and inv == json.loads(office.read(inventory)),
                    "stock authority changed")
     ttl = min(6 - (time.monotonic() - report["mono"]), 18 - (time.time() - host["ts"]),
               6 - (time.time() - inv["ts"]))
+    office.require(min(room, cpu, int(ttl * 1000)) > 0, "expired or exhausted capacity")
     return local.machine, boot, room, cpu, int(ttl * 1000)
 
 
