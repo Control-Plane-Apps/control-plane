@@ -258,7 +258,7 @@ export const AgentCreateInput = Schema.Struct({
   manager: Schema.optional(
     Schema.Boolean.annotate({
       description:
-        "Coordinator only. Create a manager for one assignment on a verified development machine. Requires standing: true. Reuse both flags on retry.",
+        "Coordinator only. Create a manager for one assignment on a verified development machine. This pins the manager automatically. Reuse manager: true on retry.",
     }),
   ),
   standing: Schema.optional(

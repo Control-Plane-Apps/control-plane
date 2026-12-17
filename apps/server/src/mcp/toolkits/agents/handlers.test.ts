@@ -1216,7 +1216,7 @@ describe("cp_agent_settle", () => {
   const helper = makeThread("helper", { title: "Helper" });
   const foreign = makeThread("foreign", { projectId: OTHER_PROJECT_ID, title: "Foreign" });
 
-  it.effect("settles an idle agent with the same command the Settle button sends", () =>
+  it.effect("guards the caller and target when settling an idle agent", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         caller: COORDINATOR_ID,
@@ -1229,6 +1229,12 @@ describe("cp_agent_settle", () => {
       expect(harness.commands).toEqual([
         {
           type: "thread.settle",
+          agentLifecycle: {
+            projectId: coordinator.projectId,
+            createdAt: helper.createdAt,
+            oneOffOnly: false,
+            localCaller: { id: coordinator.id, createdAt: coordinator.createdAt },
+          },
           commandId: expect.stringMatching(/^mcp-agent-settle:helper:/),
           threadId: "helper",
         },

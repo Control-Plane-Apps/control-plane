@@ -280,6 +280,16 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
             if (command.createdByThreadId)
               creators.set(command.threadId, command.createdByThreadId);
           }
+          if (command.type === "thread.pin" || command.type === "thread.turn.start") {
+            const thread = threads.get(command.threadId);
+            if (thread)
+              threads.set(command.threadId, {
+                ...thread,
+                ...(command.type === "thread.pin"
+                  ? { pinnedAt: TEST_NOW }
+                  : { latestUserMessageAt: TEST_NOW }),
+              });
+          }
           return { sequence: commands.length };
         });
       },
@@ -351,7 +361,7 @@ const localCandidate = (load = 0) => ({
   label: "This Mac",
   ineligibleReason: null,
   capacity: {
-    hostCapability: "development" as const,
+    execution: { worker: true, manager: true, standing: true },
     machine: "Mac16,1",
     environmentId: "home",
     expiresAt: 15000,
@@ -363,7 +373,7 @@ const miniCandidate = (load = 0, ineligibleReason: string | null = null) => ({
   label: "Mac Mini",
   ineligibleReason,
   capacity: {
-    hostCapability: "development" as const,
+    execution: { worker: true, manager: true, standing: true },
     machine: "Office-1",
     environmentId: "mini",
     expiresAt: 15000,
@@ -749,17 +759,29 @@ describe("cp_agent_create placement", () => {
     }),
   );
 
-  it.effect("rejects missing and false standing before planning a manager", () =>
+  it.effect("derives a pin from manager alone and accepts the old two-flag retry once", () =>
     Effect.gen(function* () {
+      const home = localCandidate();
       const h = yield* makeHarness({
         caller: COORDINATOR_ID,
-        placement: placement({}, [localCandidate()]),
+        placement: placement({}, [
+          { ...home, capacity: { ...home.capacity, managerCapable: true } },
+        ]),
       });
-      const input = { title: "Audit", message: "go", manager: true };
-      for (const request of [input, { ...input, standing: false }])
-        expect((yield* Effect.flip(h.create(request))).message).toContain("standing: true");
-      expect(h.plans()).toBe(0);
-      expect(h.commands).toEqual([]);
+      const input = {
+        title: "Audit",
+        message: "go",
+        manager: true,
+        clientRequestId: "manager-only",
+      };
+      const [first, second] = yield* Effect.all(
+        [h.create(input), h.create({ ...input, standing: true })],
+        { concurrency: "unbounded" },
+      );
+      expect(first.threadId).toBe(second.threadId);
+      expect([first.created, second.created].sort()).toEqual([false, true]);
+      expect(h.roles.get(first.threadId)).toBe("manager");
+      expect(types(h.commands)).toEqual(["thread.create", "thread.pin", "thread.turn.start"]);
     }),
   );
 
@@ -767,7 +789,7 @@ describe("cp_agent_create placement", () => {
     const request = {
       title: "Review",
       message: "go",
-      ...(manager ? { manager: true, standing: true } : {}),
+      ...(manager ? { manager: true } : {}),
     };
     it.effect(
       "routes by capacity and fences service hosts for " + (manager ? "managers" : "workers"),
@@ -781,7 +803,7 @@ describe("cp_agent_create placement", () => {
               capacity: {
                 environmentId: id,
                 machine: ["Mac16,1", "Office-1", "Office-2"][index]!,
-                hostCapability: "development" as const,
+                execution: { worker: true, manager: true, standing: true },
                 managerCapable: true,
                 headroom: id === winner ? 9 : 2,
                 expiresAt: 15000,
@@ -825,7 +847,7 @@ describe("cp_agent_create placement", () => {
                 ...home,
                 capacity: {
                   ...home.capacity,
-                  hostCapability: "service",
+                  execution: { worker: false, manager: false, standing: true },
                   machine: "Mac14,3",
                   managerCapable: true,
                 },
@@ -1046,7 +1068,11 @@ describe("cp_agent_create placement", () => {
         placement: placement({ mode: "balanced", machines: { mini } }, [
           {
             ...home,
-            capacity: { ...home.capacity, machine: "Mac14,3", hostCapability: "service" },
+            capacity: {
+              ...home.capacity,
+              machine: "Mac14,3",
+              execution: { worker: false, manager: false, standing: true },
+            },
           },
           miniCandidate(),
         ]),

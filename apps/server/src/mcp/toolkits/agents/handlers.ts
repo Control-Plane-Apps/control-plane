@@ -88,7 +88,8 @@ import {
 } from "./tools.ts";
 
 interface Manager {
-  readonly invocation: McpInvocationContext.McpInvocationScope;
+  readonly environmentId: McpInvocationContext.McpInvocationScope["environmentId"];
+  readonly revalidate: Effect.Effect<void, AgentsUnavailableError | AgentToolFailedError>;
   readonly caller: OrchestrationThreadShell;
   readonly project: OrchestrationProjectShell;
   readonly role: AgentManagerRole;
@@ -120,7 +121,7 @@ const dispatchFailed =
       ? Effect.failCause(cause as Cause.Cause<never>)
       : Effect.fail(new AgentToolFailedError({ detail, cause }));
 
-const make = Effect.gen(function* () {
+export const makeAgentHandlers = Effect.gen(function* () {
   const admission = Option.getOrNull(yield* Effect.serviceOption(AgentAdmission));
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
@@ -175,30 +176,54 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  const requireCurrentManager = (manager: Manager) =>
-    Effect.gen(function* () {
-      const current = yield* requireManager();
-      if (current.project.id !== manager.project.id || current.role !== manager.role)
-        return yield* new AgentsUnavailableError();
-    });
+  const requireCurrentManager = (manager: Manager) => manager.revalidate;
 
-  /**
-   * The capability is minted at session start; the role is checked live, so a
-   * caller demoted (Unpin, Set as coordinator) or archived mid-session is refused.
-   */
-  const requireManager = Effect.fn("AgentsToolkit.requireManager")(function* () {
-    const invocation = yield* McpInvocationContext.requireMcpCapability("agents");
-    const caller = yield* snapshots
-      .getThreadShellById(invocation.threadId)
-      .pipe(Effect.mapError(readFailed));
-    if (Option.isNone(caller)) return yield* new AgentsUnavailableError();
+  const localManager = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const caller = yield* snapshots.getThreadShellById(threadId).pipe(Effect.mapError(readFailed));
+    if (Option.isNone(caller) || caller.value.archivedAt != null)
+      return yield* new AgentsUnavailableError();
     const project = yield* snapshots
       .getProjectShellById(caller.value.projectId)
       .pipe(Effect.mapError(readFailed));
     if (Option.isNone(project)) return yield* new AgentsUnavailableError();
     const role = agentManagerRole(project.value, caller.value);
     if (role === null) return yield* new AgentsUnavailableError();
-    return { invocation, caller: caller.value, project: project.value, role } satisfies Manager;
+    return { caller: caller.value, project: project.value, role };
+  });
+
+  const requireManager = Effect.fn("AgentsToolkit.requireManager")(function* () {
+    const invocation = yield* McpInvocationContext.requireMcpCapability("agents");
+    const original = yield* localManager(invocation.threadId);
+    const revalidate = Effect.gen(function* () {
+      const current = yield* localManager(invocation.threadId);
+      if (
+        current.project.id !== original.project.id ||
+        current.caller.createdAt !== original.caller.createdAt ||
+        current.caller.runtimeMode !== original.caller.runtimeMode ||
+        current.role !== original.role ||
+        (current.role === "standing" && current.caller.pinnedAt !== original.caller.pinnedAt)
+      )
+        return yield* new AgentsUnavailableError();
+    });
+    return { ...original, environmentId: invocation.environmentId, revalidate } satisfies Manager;
+  });
+
+  const lifecycleGuard = (manager: Manager, target: OrchestrationThreadShell) => ({
+    agentLifecycle: {
+      projectId: manager.project.id,
+      createdAt: target.createdAt,
+      oneOffOnly: manager.role !== "coordinator",
+      localCaller: { id: manager.caller.id, createdAt: manager.caller.createdAt },
+    },
+  });
+  const lifecycleOptions = (manager: Manager, archive: boolean) => ({
+    archive,
+    oneOffOnly: manager.role !== "coordinator",
+    authorize: manager.revalidate.pipe(
+      Effect.mapError(
+        () => new RemoteAgentError({ detail: "Agent management authority changed." }),
+      ),
+    ),
   });
 
   /**
@@ -310,7 +335,7 @@ const make = Effect.gen(function* () {
   /** A first message no turn has adopted yet reads as starting: the cap already counts it. */
   const phaseOf = (manager: Manager, thread: OrchestrationThreadShell, now: string): AgentPhase => {
     const phase = projectThreadAwareness({
-      environmentId: manager.invocation.environmentId,
+      environmentId: manager.environmentId,
       project: manager.project,
       thread,
     })?.phase;
@@ -379,10 +404,6 @@ const make = Effect.gen(function* () {
     cp_agent_create: (input) =>
       Effect.gen(function* () {
         const initial = yield* requireManager();
-        if (input.manager && input.standing !== true)
-          return yield* new AgentToolFailedError({
-            detail: "A manager requires both manager: true and standing: true.",
-          });
         const requestId = input.clientRequestId ?? (yield* randomUuid);
         const ids = agentCreateIds(initial.caller.id, requestId);
         const threadId = ThreadId.make(
@@ -405,15 +426,9 @@ const make = Effect.gen(function* () {
         let createdHere = false;
         let dispatchedTo: string | undefined;
         const attempt = Effect.gen(function* () {
-          const manager = retrying ? yield* requireManager() : initial;
+          if (retrying) yield* initial.revalidate;
+          const manager = initial;
           const { caller, project } = manager;
-          if (
-            caller.id !== initial.caller.id ||
-            project.id !== initial.project.id ||
-            manager.role !== initial.role ||
-            caller.runtimeMode !== initial.caller.runtimeMode
-          )
-            return yield* new AgentsUnavailableError();
           if (pin && manager.role !== "coordinator")
             return yield* new StandingAgentNotAllowedError();
 
@@ -470,6 +485,7 @@ const make = Effect.gen(function* () {
                         detail: "The original local agent is no longer available.",
                       });
                     if (Option.isSome(existing)) {
+                      yield* manager.revalidate;
                       if (existing.value.title !== input.title) {
                         return yield* new ClientRequestIdConflictError({
                           clientRequestId: requestId,
@@ -740,7 +756,7 @@ const make = Effect.gen(function* () {
                 machineLabel: target.machineLabel,
                 peerProjectId: target.peerProjectId,
                 home: {
-                  machineId: manager.invocation.environmentId,
+                  machineId: manager.environmentId,
                   project: {
                     id: project.id,
                     title: project.title,
@@ -978,7 +994,7 @@ const make = Effect.gen(function* () {
         const target = yield* requireTarget(manager, input.agent);
         if (target.kind === "remote") {
           const stopped = yield* remote
-            .stop(target.record, { archive: input.archive === true })
+            .stop(target.record, lifecycleOptions(manager, input.archive === true))
             .pipe(Effect.mapError(toolFailed));
           return {
             threadId: ThreadId.make(target.record.threadId),
@@ -1005,6 +1021,7 @@ const make = Effect.gen(function* () {
         for (const messageId of held) {
           yield* engine
             .dispatch({
+              ...lifecycleGuard(manager, agent),
               type: "thread.activity.append",
               commandId: CommandId.make(agentDeliveryStartId(messageId)),
               threadId: agent.id,
@@ -1049,6 +1066,7 @@ const make = Effect.gen(function* () {
           );
           yield* dispatch(
             {
+              ...lifecycleGuard(manager, agent),
               type: "thread.turn.interrupt",
               commandId: CommandId.make(
                 Option.isSome(ownRequest)
@@ -1063,6 +1081,7 @@ const make = Effect.gen(function* () {
         }
         yield* dispatch(
           {
+            ...lifecycleGuard(manager, agent),
             type: "thread.session.stop",
             commandId: CommandId.make(`mcp-agent-session-stop:${agent.id}:${yield* randomUuid}`),
             threadId: agent.id,
@@ -1073,6 +1092,7 @@ const make = Effect.gen(function* () {
         if (input.archive === true) {
           yield* dispatch(
             {
+              ...lifecycleGuard(manager, agent),
               type: "thread.archive",
               commandId: CommandId.make(`mcp-agent-archive:${agent.id}:${yield* randomUuid}`),
               threadId: agent.id,
@@ -1102,7 +1122,7 @@ const make = Effect.gen(function* () {
             return yield* new AgentBusyError({ agent: input.agent, phase: record.lastPhase });
           }
           const settled = yield* remote
-            .settle(record, { archive: input.archive === true })
+            .settle(record, lifecycleOptions(manager, input.archive === true))
             .pipe(Effect.mapError(toolFailed));
           return {
             threadId: ThreadId.make(record.threadId),
@@ -1131,6 +1151,7 @@ const make = Effect.gen(function* () {
         // the agent is idle, so a turn that began after the read above blocks it.
         yield* engine
           .dispatch({
+            ...lifecycleGuard(manager, agent),
             type: "thread.settle",
             commandId: CommandId.make(`mcp-agent-settle:${agent.id}:${yield* randomUuid}`),
             threadId: agent.id,
@@ -1148,6 +1169,7 @@ const make = Effect.gen(function* () {
         if (input.archive === true) {
           yield* dispatch(
             {
+              ...lifecycleGuard(manager, agent),
               type: "thread.archive",
               commandId: CommandId.make(`mcp-agent-archive:${agent.id}:${yield* randomUuid}`),
               threadId: agent.id,
@@ -1166,7 +1188,7 @@ const make = Effect.gen(function* () {
 });
 
 /** Needs `AgentLineage` and the turn, message and project repositories; tests provide stubs. */
-export const AgentsToolkitHandlers = AgentsToolkit.toLayer(make);
+export const AgentsToolkitHandlers = AgentsToolkit.toLayer(makeAgentHandlers);
 
 export const AgentsToolkitHandlersLive = AgentsToolkitHandlers.pipe(
   Layer.provide(
