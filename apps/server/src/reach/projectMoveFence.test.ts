@@ -217,7 +217,8 @@ it.effect("serializes a manager approval on another connection against a Project
           }),
         ).pipe(Effect.provide(Client.layer({ filename })));
       yield* acquireProjectMoveFence(id, "move");
-      expect((yield* Effect.result(approve(id)))._tag).toBe("Failure");
+      expect(yield* approve(id)).toBeNull();
+      expect(yield* sql`SELECT request_id FROM manager_phases`).toEqual([]);
       expect(yield* approve(ProjectId.make("other"))).toBeTruthy();
       expect(yield* sql`SELECT project_id FROM manager_phases`).toEqual([{ project_id: "other" }]);
       yield* releaseProjectMoveFence(id, "move");

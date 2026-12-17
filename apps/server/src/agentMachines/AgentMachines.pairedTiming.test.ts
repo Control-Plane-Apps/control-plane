@@ -127,6 +127,7 @@ const journal = Effect.gen(function* () {
   yield* sql`INSERT INTO projection_projects VALUES (${projectId},null,'{"coordinatorThreadId":"coordinator"}')`;
   yield* sql`CREATE TABLE projection_threads(thread_id,project_id,pinned_at,deleted_at,archived_at)`;
   yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY,aggregate_kind,stream_id,event_id,event_type,command_id,payload_json,metadata_json)`;
+  yield* sql`CREATE TABLE projection_thread_messages(message_id TEXT PRIMARY KEY)`;
   yield* sql`CREATE TABLE projection_turns(thread_id,pending_message_id,turn_id,state,completed_at)`;
   yield* sql`CREATE TABLE orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,status,result_sequence)`;
   for (const id of [coordinatorId, managerId, "a", "b", "a-next", "b-next"]) {
