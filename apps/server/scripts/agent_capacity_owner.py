@@ -215,7 +215,10 @@ def main():
                         "expected root-owned service publication directory")
             collect = sibling("agent_capacity_processes").collect
             if args.machine.startswith("Office"):
-                acquire = sibling("agent_capacity_office").acquire
+                office = sibling("agent_capacity_office")
+                args.node = str(Path(args.node).resolve(strict=True))
+                office.check_evaluator(args.node)
+                acquire = office.acquire
             else:
                 from functools import partial
                 reserve_mac = sibling("agent_capacity_mac").acquire

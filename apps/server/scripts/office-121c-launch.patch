@@ -1,8 +1,10 @@
 --- a/broker.py
 +++ b/broker.py
-@@ -119,2 +119,5 @@
+@@ -118,4 +118,7 @@
+     with os.fdopen(os.pidfd_open(pid),'rb') as peer:
          request=json.loads(sock.recv(256))
 +        if "launchGeneration" in request:
 +            from office_launch_broker import guard
 +            return guard(sock, pid, uid, request, d, c)
          ok=accept(pid,uid,request['peak'],request.get('probe') is True)
+         sock.sendall(b'yes' if ok else b'no')

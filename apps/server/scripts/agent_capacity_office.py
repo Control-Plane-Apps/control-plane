@@ -160,6 +160,24 @@ def installed(key, name, digest=None):
     return module
 
 
+def check_evaluator(node):
+    """Require the local evaluator before acquiring host resources.
+
+    Node can otherwise resolve a missing Effect package from an ancestor.
+    Release stages the locked package directly beside the owner scripts.
+    """
+    directory = Path(__file__).resolve(strict=True).parent
+    trusted(Path(node))
+    trusted(directory / "publish-agent-capacity.ts")
+    trusted(directory / "agent-demand.ts")
+    package = directory / "node_modules/effect"
+    metadata = json.loads(read(package / "package.json"))
+    require(metadata["name"] == "effect" and metadata["version"] == "4.0.0-rc.115",
+            "unexpected evaluator dependency")
+    for name in ("Clock", "Effect", "Schema"):
+        trusted(package / "dist" / (name + ".js"))
+
+
 def cpus(value):
     result = set()
     for part in value.strip().split(","):
