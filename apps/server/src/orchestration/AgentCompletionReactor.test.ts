@@ -21,11 +21,15 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { TestClock } from "effect/testing";
 
+import { admissionLayer } from "../agentMachines/admission.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import * as Option from "effect/Option";
 import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
@@ -69,8 +73,40 @@ import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
 
+// Publish a synthetic decision for the clock used by makeFixture. The real
+// admission layer reads it and records claims in each test's own database.
+const environmentId = EnvironmentId.make("reactor-test");
+const capacityFixture = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { stateDir } = yield* ServerConfig;
+    const sampledAt = Date.parse(NOW);
+    yield* fs.writeFileString(
+      path.join(stateDir, "agent-capacity.json"),
+      JSON.stringify({
+        environmentId,
+        sampledAt,
+        expiresAt: sampledAt + 15_000,
+        state: "admit",
+        available: { bytes: 1024 ** 3, millicores: 2_000 },
+        projects: { [PROJECT]: { bytes: 256 * 1024 ** 2, millicores: 500 } },
+        accounted: {},
+      }),
+    );
+  }),
+);
+
 // A fresh in-memory database per test.
 const EngineLayer = OrchestrationEngineLive.pipe(
+  Layer.provide(
+    admissionLayer.pipe(
+      Layer.provide(
+        Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(environmentId) }),
+      ),
+      Layer.provide(capacityFixture),
+    ),
+  ),
   Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
   Layer.provide(ThreadBackgroundLiveness.layer),
   Layer.provide(ThreadPlanProgress.layer),
