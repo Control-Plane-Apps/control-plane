@@ -3028,6 +3028,7 @@ export const ProjectionPendingApprovalDecision = Schema.NullOr(ProviderApprovalD
 export type ProjectionPendingApprovalDecision = typeof ProjectionPendingApprovalDecision.Type;
 
 export const DispatchResult = Schema.Struct({
+  managerPhaseDecisionId: Schema.optionalKey(CommandId),
   sequence: NonNegativeInt,
 });
 export type DispatchResult = typeof DispatchResult.Type;

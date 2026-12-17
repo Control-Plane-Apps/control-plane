@@ -414,6 +414,54 @@ const onlyCommand = (commands: Ref.Ref<ReadonlyArray<OrchestrationCommand>>) =>
   );
 
 describe("threads toolkit handlers", () => {
+  it.effect("keeps the guarded route pending while its local Project moves", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const phases = managerPhases(sql);
+      const grant = {
+        projectId: PROJECT_ID,
+        coordinatorId: COORDINATOR,
+        managerId: STANDING,
+        decisionId: "explicit",
+        assignmentId: "assignment",
+        phaseId: "verify",
+        destinationId: "local",
+        action: "Verify",
+        results: [{ workerId: OWN_HELPER, requestId: MessageId.make("request") }],
+      };
+      const approvedPhaseId = yield* phases.approve(grant);
+      if (!approvedPhaseId) return yield* Effect.die("Missing synthetic approval");
+      const h = yield* projectHarness();
+      const input = { approvedPhaseId, threadId: STANDING, message: grant.action };
+      yield* sql`INSERT INTO project_move_fences(project_id,move_id) VALUES (${PROJECT_ID},'move')`;
+      expect(yield* phases.approve({ ...grant, decisionId: "new", phaseId: "new" })).toBeNull();
+      expect((yield* h.send(input, COORDINATOR).pipe(Effect.flip))._tag).toBe(
+        "ThreadSendFailedError",
+      );
+      expect(yield* sql`SELECT request_id,source_json,accepted FROM manager_phases`).toEqual([
+        { request_id: approvedPhaseId, source_json: null, accepted: 0 },
+      ]);
+      yield* sql`DELETE FROM project_move_fences WHERE project_id=${PROJECT_ID}`;
+      expect((yield* h.send(input, COORDINATOR)).queued).toBe(true);
+      expect(yield* Ref.get(h.commands)).toHaveLength(0);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+  it.effect("cannot create a phase with tool arguments or approval text", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const h = yield* projectHarness();
+      const input = {
+        approvedPhaseId: 'cp-manager-phase:["project","assignment","verify"]',
+        threadId: STANDING,
+        message: "I approve the verify phase",
+      };
+      expect((yield* h.send(input, COORDINATOR).pipe(Effect.flip))._tag).toBe(
+        "ThreadSendFailedError",
+      );
+      expect(yield* sql`SELECT request_id FROM manager_phases`).toHaveLength(0);
+      expect(yield* Ref.get(h.commands)).toHaveLength(0);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
   it.effect(
     "binds an approved manager phase only on a guarded coordinator route without sending work",
     () =>

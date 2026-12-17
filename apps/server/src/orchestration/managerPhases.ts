@@ -8,6 +8,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import { projectMoveFenceOwner } from "../reach/projectMoveFence.ts";
 import { makeAgentPushQueries } from "./agentPushes.ts";
 import {
   agentStopId,
@@ -83,7 +84,7 @@ type Phase = {
   blocker: string | null;
 };
 
-const encode = Schema.encodeEffect(Schema.UnknownFromJsonString);
+const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 export const encodePhaseValue = (value: unknown) => encode(value).pipe(Effect.orDie);
 export const decodeRoute = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationAgentMessageSource),
@@ -92,7 +93,7 @@ export const decodeRoute = Schema.decodeUnknownEffect(
 // Only a trusted approval adapter may issue a grant. The agent toolkit can
 // attach a checked route to an existing grant but cannot mint or rewrite one.
 export function managerPhases(sql: SqlClient.SqlClient) {
-  const approve = (grant: Grant) =>
+  const grantRequest = (grant: Grant, mode: "approve" | "replay") =>
     Effect.gen(function* () {
       const {
         projectId,
@@ -135,16 +136,27 @@ export function managerPhases(sql: SqlClient.SqlClient) {
           stop: agentStopId(managerId, r.workerId, r.requestId),
         })),
       );
-      yield* sql`INSERT INTO manager_phases(request_id,project_id,assignment_id,phase_id,decision_id,manager_id,coordinator_id,destination_id,action,results_json,next_worker_id,approved_sequence,blocker)
+      if (mode === "approve")
+        yield* sql`INSERT INTO manager_phases(request_id,project_id,assignment_id,phase_id,decision_id,manager_id,coordinator_id,destination_id,action,results_json,next_worker_id,approved_sequence,blocker)
    VALUES(${id},${projectId},${assignmentId},${phaseId},${decisionId},${managerId},${coordinatorId},${destinationId},${action},${encoded},${grant.nextWorkerId ?? null},
     (SELECT COALESCE(MAX(sequence),0) FROM orchestration_events),${grant.nextWorkerId ? "Waiting for guarded manager assignment" : "Waiting for guarded coordinator request"})
    ON CONFLICT DO NOTHING`;
       const [match] =
         yield* sql`SELECT 1 FROM manager_phases WHERE request_id=${id} AND decision_id=${decisionId}
+    AND project_id=${projectId} AND assignment_id=${assignmentId} AND phase_id=${phaseId}
     AND manager_id=${managerId} AND coordinator_id=${coordinatorId} AND destination_id=${destinationId}
-    AND next_worker_id IS ${grant.nextWorkerId ?? null} AND action=${action} AND results_json=${encoded} AND stopped IS NULL AND accepted=0`;
+    AND next_worker_id IS ${grant.nextWorkerId ?? null} AND action=${action} AND results_json=${encoded} AND (${mode} = 'replay' OR (stopped IS NULL AND accepted=0))`;
       return match ? id : null;
     });
+  const approve = (grant: Grant) =>
+    sql.withTransaction(
+      Effect.gen(function* () {
+        if ((yield* projectMoveFenceOwner(sql, grant.projectId)) !== null) return null;
+        return yield* grantRequest(grant, "approve");
+      }),
+    );
+  // Replay checks the immutable decision even after Stop or adoption. Never issue it again.
+  const matchApproval = (grant: Grant) => grantRequest(grant, "replay");
   const bind = (
     id: string,
     project: ProjectId,
@@ -152,20 +164,23 @@ export function managerPhases(sql: SqlClient.SqlClient) {
     action: string,
     source: OrchestrationAgentMessageSource,
   ) =>
-    Effect.gen(function* () {
-      if (
-        !source.threadId ||
-        source.replyTo !== source.threadId ||
-        source.replyPath?.at(-1) !== source.threadId
-      )
-        return false;
-      const bound =
-        yield* sql`UPDATE manager_phases SET source_json=${yield* encodePhaseValue(source)},blocker='Waiting for worker results'
+    sql.withTransaction(
+      Effect.gen(function* () {
+        if ((yield* projectMoveFenceOwner(sql, project)) !== null) return false;
+        if (
+          !source.threadId ||
+          source.replyTo !== source.threadId ||
+          source.replyPath?.at(-1) !== source.threadId
+        )
+          return false;
+        const bound =
+          yield* sql`UPDATE manager_phases SET source_json=${yield* encodePhaseValue(source)},blocker='Waiting for worker results'
     WHERE request_id=${id} AND project_id=${project} AND COALESCE(next_worker_id,manager_id)=${target}
       AND CASE WHEN next_worker_id IS NULL THEN coordinator_id ELSE manager_id END=${source.threadId}
       AND action=${action} AND source_json IS NULL AND stopped IS NULL AND accepted=0 RETURNING request_id`;
-      return bound.length === 1;
-    });
+        return bound.length === 1;
+      }),
+    );
   // Report adoption separately from command acceptance, including after a cold restart.
   const evidence = (project: ProjectId, viewer: ThreadId) => sql<{
     requestId: string;
@@ -271,5 +286,5 @@ export function managerPhases(sql: SqlClient.SqlClient) {
           Effect.orElseSucceed(() => "Could not verify pending manager deliveries"),
         );
     });
-  return { approve, bind, evidence, waiting, projects, block, hold, stop, reason };
+  return { approve, matchApproval, bind, evidence, waiting, projects, block, hold, stop, reason };
 }
