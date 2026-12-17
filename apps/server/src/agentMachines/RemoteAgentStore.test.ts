@@ -198,6 +198,10 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
         suppressed: false,
       };
       const queued = {
+        managedOneOff: true,
+        managedPeerCreatedAt: iso(NOW - DAY_MS),
+        managedMachineId: "env-mini",
+        managedPeerProjectId: "peer-project",
         messageId: "cp-remote:req-2",
         text: "Then run the tests",
         replyTo: "coordinator",
@@ -206,6 +210,7 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
       const full = record("a", {
         inFlight,
         queuedSends: [queued],
+        resultReceipts: ["result-1", "result-2"],
         lastPhase: "running",
         peerReceipts: [
           {
@@ -235,6 +240,52 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
       const reread = yield* withStore(baseDir, (store) => store.list);
       assert.deepEqual(reread, [full]);
     }),
+  );
+
+  const legacySend = {
+    messageId: "cp-remote:req-legacy",
+    text: "Continue",
+    replyTo: "coordinator",
+    queuedAt: iso(NOW),
+  };
+
+  it.effect("reopens legacy queued sends without inventing management or receipt fields", () =>
+    Effect.gen(function* () {
+      const { fs, baseDir, filePath } = yield* setup;
+      const legacy = record("legacy", { queuedSends: [legacySend] });
+      yield* fs.writeFileString(filePath, encodeJson({ version: 1, agents: [legacy] }));
+      yield* withStore(baseDir, (store) => store.put(record("new")));
+      assert.deepEqual(
+        yield* withStore(baseDir, (store) => store.get("legacy")),
+        Option.some(legacy),
+      );
+    }),
+  );
+
+  it.effect(
+    "refuses malformed result receipts and managed send fields without rewriting the file",
+    () =>
+      Effect.gen(function* () {
+        const { fs, baseDir, filePath } = yield* setup;
+        const original = record("worker", { queuedSends: [legacySend] });
+        const invalid = [
+          { ...original, resultReceipts: "result-1" },
+          { ...original, resultReceipts: ["result-1", 2] },
+          ...[
+            { managedOneOff: "true" },
+            { managedPeerCreatedAt: 123 },
+            { managedMachineId: false },
+            { managedPeerProjectId: null },
+          ].map((fields) => ({ ...original, queuedSends: [{ ...legacySend, ...fields }] })),
+        ];
+        for (const agent of invalid) {
+          const contents = encodeJson({ version: 1, agents: [agent] });
+          yield* fs.writeFileString(filePath, contents);
+          const error = yield* withStore(baseDir, (store) => Effect.flip(store.listForMove));
+          assert.match(error.detail, /unreadable/);
+          assert.strictEqual(yield* fs.readFileString(filePath), contents);
+        }
+      }),
   );
 
   it.effect("prunes settled and lost records older than the retention on the next write", () =>

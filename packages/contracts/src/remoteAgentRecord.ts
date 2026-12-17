@@ -29,6 +29,11 @@ export const RemoteAgentRequest = Schema.Struct({
 export type RemoteAgentRequest = typeof RemoteAgentRequest.Type;
 
 export const RemoteAgentQueuedSend = Schema.Struct({
+  /** Recheck the original one-off placement before delivering a held manager request. */
+  managedOneOff: Schema.optionalKey(Schema.Boolean),
+  managedPeerCreatedAt: Schema.optionalKey(Schema.String),
+  managedMachineId: Schema.optionalKey(Schema.String),
+  managedPeerProjectId: Schema.optionalKey(Schema.String),
   peerMessageLimits: Schema.optionalKey(PeerMessageLimits),
   messageId: Schema.String,
   text: Schema.String,
@@ -77,6 +82,7 @@ export const RemoteAgentRecord = Schema.Struct({
   estimate: Schema.optionalKey(AgentWorkloadEstimate),
   createAttempted: Schema.optionalKey(Schema.Boolean),
   firstMessageAccepted: Schema.optionalKey(Schema.Boolean),
+  resultReceipts: Schema.optionalKey(Schema.Array(Schema.String)),
   peerReceipts: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({
