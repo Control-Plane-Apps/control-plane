@@ -363,9 +363,15 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
        ORDER BY thread_id,payload_json`,
       true,
     );
+    // Deferred retries are scoped by the event route. Older fixtures omit these columns.
+    const eventColumns = db.prepare("PRAGMA table_xinfo(orchestration_events)").all();
+    const route = ["aggregate_kind", "stream_id"]
+      .filter((name) => eventColumns.some((column) => column.name === name))
+      .map((name) => `${name},`)
+      .join("");
     include(
       "orchestration_events",
-      `SELECT sequence,payload_json,json_extract(payload_json,'$.activity.payload.resultDelivery') AS delivery
+      `SELECT sequence,${route}payload_json,json_extract(payload_json,'$.activity.payload.resultDelivery') AS delivery
        FROM orchestration_events WHERE event_type='thread.activity-appended'
        AND json_extract(payload_json,'$.activity.kind')='provider.turn.start.failed'
        AND json_type(payload_json,'$.activity.payload.resultDelivery') IS NOT NULL
