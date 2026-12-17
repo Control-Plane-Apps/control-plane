@@ -369,9 +369,7 @@ const make = Effect.gen(function* () {
           verifiedAt: now,
           statusActions: supportsAssistantStatusActions(descriptor),
           statusQuestions: descriptor.capabilities.assistantStatusQuestions === true,
-          remoteManagerV1:
-            "remoteManagerV1" in descriptor.capabilities &&
-            descriptor.capabilities.remoteManagerV1 === true,
+          remoteManagerV1: descriptor.capabilities.remoteManagerV1 === true,
         });
       }
       const result = yield* use({ baseUrl: config.baseUrl, token: stored.value.token, config });
@@ -482,7 +480,7 @@ const make = Effect.gen(function* () {
           ineligibleReason:
             missingReadiness(homeReadiness, requirements) ??
             ("reason" in decision ? decision.reason : null),
-          capacity: "offer" in decision ? { ...decision.offer, managerCapable: true } : null,
+          capacity: "offer" in decision ? decision.offer : null,
         } satisfies PlacementCandidate;
       });
       // Every agent stays here unless the caller names a machine: no probes.

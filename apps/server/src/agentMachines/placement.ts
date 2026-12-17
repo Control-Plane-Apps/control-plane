@@ -9,12 +9,6 @@ import { isCapacityShortage } from "./admissionRefill.ts";
 import type { Offer } from "./admission.ts";
 import { LOCAL_AGENT_MACHINE, type AgentPlacementSettings } from "@t3tools/contracts";
 
-// These are controller identities bound to the destination environment.
-// Display names are editable and may only be used to resolve a user request.
-export function executionHost(machine: string | undefined) {
-  return machine === "Mac16,1" || machine === "Office-1" || machine === "Office-2";
-}
-
 export interface PlacementCandidate {
   /** `LOCAL_AGENT_MACHINE` for this machine, else the linked machine's id. */
   readonly id: string;
@@ -115,7 +109,7 @@ export function placeAgent(input: {
       (candidate.id !== LOCAL_AGENT_MACHINE && offer.environmentId !== candidate.id)
     )
       return { ...candidate, ineligibleReason: "missing, stale or invalid capacity" };
-    if (!executionHost(offer.machine))
+    if (!offer.machine || offer.hostCapability !== "development")
       return { ...candidate, ineligibleReason: "not a verified development machine" };
     if (input.manager && offer.managerCapable !== true)
       return { ...candidate, ineligibleReason: "manager capability not verified" };

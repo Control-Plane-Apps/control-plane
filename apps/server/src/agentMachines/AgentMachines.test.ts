@@ -223,7 +223,13 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
         return answer(200, {
           checkout: true,
           provider: ready,
-          capacity: { environmentId: "env-mini", expiresAt: 10000, headroom: 4 },
+          capacity: {
+            environmentId: "env-mini",
+            machine: "Office-1",
+            hostCapability: "development",
+            expiresAt: 10000,
+            headroom: 4,
+          },
           gh: false,
           sentry: false,
           readReplica: false,
@@ -1149,6 +1155,8 @@ describe("AgentMachines.placementInputs", () => {
             "/.well-known/t3/environment",
             CLAUDE_PLAN_PEER_PATH,
             "/api/orchestration/shell",
+            // Placement and the subsequent model resolution each verify readiness.
+            "/api/orchestration/projects/peer-project/readiness",
             "/api/orchestration/projects/peer-project/readiness",
           ]);
           expect((yield* machines.healthOf("env-mini")).status).toBe("connected");
@@ -1218,6 +1226,35 @@ describe("AgentMachines.placementInputs", () => {
         expect(inputs.localOnly).toBe(true);
         expect(inputs.candidates.map((candidate) => candidate.id)).toEqual(["local"]);
         expect(h.peer.requests).toEqual([]);
+      }),
+    );
+  });
+
+  it.effect("refreshes remote manager support even while the identity is cached", () => {
+    const h = harness({
+      placement: {
+        agentPlacement: { mode: "balanced", machines: linkedMini.agentPlacement.machines },
+      },
+      peer: makePeer({ codexReady: true }),
+    });
+    return h.run(
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        yield* storeToken();
+        for (const supported of [false, true, false]) {
+          h.peer.state.descriptor.capabilities = supported ? { remoteManagerV1: true } : {};
+          const inputs = yield* machines.placementInputs(
+            {
+              ...project,
+              manager: true,
+              baseModel: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
+            },
+            { requested: undefined },
+          );
+          expect(inputs.candidates.find((c) => c.id === "env-mini")?.capacity?.managerCapable).toBe(
+            supported,
+          );
+        }
       }),
     );
   });

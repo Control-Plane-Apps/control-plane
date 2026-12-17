@@ -378,6 +378,10 @@ const make = Effect.gen(function* () {
     cp_agent_create: (input) =>
       Effect.gen(function* () {
         const initial = yield* requireManager();
+        if (input.manager && input.standing !== true)
+          return yield* new AgentToolFailedError({
+            detail: "A manager requires both manager: true and standing: true.",
+          });
         const requestId = input.clientRequestId ?? (yield* randomUuid);
         const ids = agentCreateIds(initial.caller.id, requestId);
         const threadId = ThreadId.make(
@@ -438,13 +442,15 @@ const make = Effect.gen(function* () {
                           threadId,
                         });
                       }
+                      if (admission) {
+                        const originalRole = yield* admission
+                          .creationRole(threadId)
+                          .pipe(Effect.mapError(readFailed));
+                        if ((originalRole ?? "worker") !== role) return yield* roleConflict();
+                      }
                       // The earlier call stopped after creating the thread (a cancel
                       // or a crash): finish it, or the agent never gets its message.
                       if (existing.value.latestUserMessageAt === null) {
-                        if (admission) {
-                          const originalRole = yield* admission.creationRole(threadId).pipe(Effect.mapError(readFailed));
-                          if ((originalRole ?? "worker") !== role) return yield* roleConflict();
-                        }
                         if (admission && !estimate)
                           estimate = yield* admission
                             .creationEstimate(threadId)
@@ -571,7 +577,10 @@ const make = Effect.gen(function* () {
                 estimate ??= linked.value.estimate;
 
                 const record = linked.value;
-                if (("manager" in record && record.manager === true) !== (role === "manager"))
+                if (
+                  role === "standing" ||
+                  ("manager" in record && record.manager === true) !== (role === "manager")
+                )
                   return yield* roleConflict();
                 // Historical open records may predate firstMessageAccepted.
                 // RemoteAgents.start only returns the record for these states.
@@ -596,8 +605,10 @@ const make = Effect.gen(function* () {
                   .pipe(Effect.mapError(readFailed));
                 if (Option.isSome(local)) {
                   if (admission) {
-                    const recordedRole = yield* admission.creationRole(threadId).pipe(Effect.mapError(readFailed));
-                    if (recordedRole !== undefined && recordedRole !== role) return yield* roleConflict();
+                    const recordedRole = yield* admission
+                      .creationRole(threadId)
+                      .pipe(Effect.mapError(readFailed));
+                    if ((recordedRole ?? "worker") !== role) return yield* roleConflict();
                   }
                   if (!retrying && local.value.latestUserMessageAt !== null)
                     return { kind: "local", note: undefined } as const;
@@ -637,7 +648,7 @@ const make = Effect.gen(function* () {
                   title: project.title,
                   workspaceRoot: project.workspaceRoot,
                   baseModel,
-                  manager: role === "manager",
+                  ...(role === "manager" ? { manager: true } : {}),
                   requestedModel: input.model,
                   estimate,
                   repositoryIdentity: project.repositoryIdentity,
@@ -694,6 +705,7 @@ const make = Effect.gen(function* () {
               const createdAt = yield* nowIso;
               // The other machine's Project is a bare checkout: ship this one's context.
               const projectContext = yield* placedAgentContext({
+                ...(role === "manager" ? { manager: true } : {}),
                 project,
                 threadId,
                 title: input.title,

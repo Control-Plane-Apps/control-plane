@@ -257,7 +257,8 @@ export const AgentCreateInput = Schema.Struct({
   message: TrimmedNonEmptyString.annotate({ description: "The agent's first message: its task." }),
   manager: Schema.optional(
     Schema.Boolean.annotate({
-      description: "Coordinator only. Create a manager for one assignment on a verified development machine. Reuse this flag on retry.",
+      description:
+        "Coordinator only. Create a manager for one assignment on a verified development machine. Requires standing: true. Reuse both flags on retry.",
     }),
   ),
   standing: Schema.optional(

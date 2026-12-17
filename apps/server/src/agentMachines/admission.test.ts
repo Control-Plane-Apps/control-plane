@@ -4,6 +4,7 @@ import { evaluateCapacity } from "./admission.ts";
 const demand = { bytes: 1024, millicores: 500 };
 const sample = {
   machine: "Mac16,1",
+  hostCapability: "development" as const,
   environmentId: "host",
   sampledAt: 100,
   expiresAt: 200,
@@ -17,14 +18,30 @@ const claim = { thread_id: "agent", request_id: "req", peak_bytes: 1024, peak_mi
 describe("host controller", () => {
   it("uses the owner identity at admission and keeps unrelated Mini services eligible", () => {
     const inspect = (machine: string, role: "standing" | "manager" | "worker") =>
-      evaluateCapacity({ ...sample, machine }, "host", "project", 150, [], undefined, role);
+      evaluateCapacity(
+        { ...sample, machine, hostCapability: machine === "Mac14,3" ? "service" : "development" },
+        "host",
+        "project",
+        150,
+        [],
+        undefined,
+        role,
+      );
     for (const role of ["worker", "manager"] as const) {
       for (const host of ["Office-1", "Office-2", "Mac16,1"])
         expect(inspect(host, role)).toHaveProperty("offer.machine", host);
-      for (const host of ["Mac14,3", "MacBook Pro", ""])
-        expect(inspect(host, role)).toHaveProperty("reason");
+      for (const host of ["Mac14,3", ""]) expect(inspect(host, role)).toHaveProperty("reason");
     }
     expect(inspect("Mac14,3", "standing")).toHaveProperty("offer");
+  });
+
+  it("cannot substitute a machine name or a workload estimate for controller capability", () => {
+    const { hostCapability, ...legacy } = sample;
+    expect(hostCapability).toBe("development");
+    for (const role of ["manager", "worker", "standing"] as const)
+      expect(evaluateCapacity(legacy, "host", "project", 150, [], demand, role)).toHaveProperty(
+        "reason",
+      );
   });
 
   it("fails closed on invalid identity, time, authority and holds", () => {

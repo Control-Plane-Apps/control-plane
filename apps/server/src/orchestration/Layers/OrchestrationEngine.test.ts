@@ -172,6 +172,8 @@ describe("OrchestrationEngine", () => {
             JSON.stringify({
               boot: "fixture",
               generation: "test",
+              machine: "fixture",
+              hostCapability: "development",
               environmentId: "test-host",
               state,
               sampledAt,
@@ -398,7 +400,7 @@ describe("OrchestrationEngine", () => {
     const projectId = ProjectId.make("project");
     const threadId = ThreadId.make("worker");
     const estimate = { workload: "review", bytes: 2048, millicores: 100 };
-    const publish = (bytes: number) => {
+    const publish = (bytes: number, hostCapability = "development") => {
       const sampledAt = Date.now();
       return Promise.resolve().then(() =>
         replaceDecision(
@@ -406,6 +408,8 @@ describe("OrchestrationEngine", () => {
           JSON.stringify({
             boot: "fixture",
             generation: "test",
+            machine: "fixture",
+            hostCapability,
             environmentId: "test-host",
             sampledAt,
             expiresAt: sampledAt + 15000,
@@ -460,12 +464,47 @@ describe("OrchestrationEngine", () => {
           { agentEstimate: estimate },
         ),
       );
+      const managerId = ThreadId.make("manager");
+      await system.run(
+        system.engine.dispatch(
+          {
+            type: "thread.create",
+            threadId: managerId,
+            projectId,
+            commandId: CommandId.make("cp-agent-create:manager"),
+            title: "Manager",
+            createdAt: now(),
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          },
+          { agentExecutionRole: "manager" },
+        ),
+      );
       await publish(1024);
       await expect(
         system.run(system.engine.dispatch(start, { agentEstimate: estimate })),
       ).rejects.toThrow(/insufficient memory/);
       await system.dispose();
       system = await createOrchestrationSystem(db);
+      expect(await system.run(system.admission.creationRole(threadId))).toBeUndefined();
+      expect(await system.run(system.admission.creationRole(managerId))).toBe("manager");
+      await publish(2048, "service");
+      await expect(system.run(system.engine.dispatch(start))).rejects.toThrow(
+        /verified development machine/,
+      );
+      await expect(
+        system.run(
+          system.engine.dispatch({
+            ...start,
+            threadId: managerId,
+            commandId: CommandId.make("cp-agent-start:manager"),
+            message: { ...start.message, messageId: MessageId.make("cp-agent-message:manager") },
+          }),
+        ),
+      ).rejects.toThrow(/verified development machine/);
       await publish(1024);
       await expect(system.run(system.engine.dispatch(start))).rejects.toThrow(
         /insufficient memory/,
@@ -691,7 +730,7 @@ describe("OrchestrationEngine", () => {
           }
           const checkRound = (ids: string[], count: number, reason: string) =>
             Effect.gen(function* () {
-              const round = yield* Queue.takeN(attempts, ids.length);
+              const round = yield* Effect.forEach(ids, () => Queue.take(attempts));
               expect(round.map(({ id }) => id).sort()).toEqual([...ids].sort());
               expect(round.filter(({ result }) => typeof result === "number")).toHaveLength(count);
               for (const { id, result } of round) {
@@ -737,6 +776,8 @@ describe("OrchestrationEngine", () => {
           JSON.stringify({
             boot: "fixture",
             generation: "test",
+            machine: "fixture",
+            hostCapability: "development",
             environmentId: "test-host",
             state: "admit",
             sampledAt,

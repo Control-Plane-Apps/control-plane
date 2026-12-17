@@ -26,7 +26,13 @@ const local = (load = 0): PlacementCandidate => ({
   id: LOCAL_AGENT_MACHINE,
   label: "This Mac",
   ineligibleReason: null,
-  capacity: { machine: "Mac16,1", environmentId: "home", expiresAt: 100, headroom: 30 - load },
+  capacity: {
+    hostCapability: "development" as const,
+    machine: "Mac16,1",
+    environmentId: "home",
+    expiresAt: 100,
+    headroom: 30 - load,
+  },
 });
 
 const remote = (
@@ -38,7 +44,13 @@ const remote = (
   id,
   label,
   ineligibleReason,
-  capacity: { machine: "Office-2", environmentId: id, expiresAt: 100, headroom: 30 - load },
+  capacity: {
+    hostCapability: "development" as const,
+    machine: "Office-2",
+    environmentId: id,
+    expiresAt: 100,
+    headroom: 30 - load,
+  },
 });
 
 const mini = (load = 0, reason: string | null = null) => remote("mini", "Mac Mini", load, reason);
@@ -344,6 +356,11 @@ describe("development placement", () => {
     ...remote(id, "Editable label"),
     capacity: {
       machine,
+      ...(machine === "unknown"
+        ? {}
+        : {
+            hostCapability: machine === "Mac14,3" ? ("service" as const) : ("development" as const),
+          }),
       environmentId: id === "local" ? "z-home" : id,
       headroom,
       expiresAt: 100,

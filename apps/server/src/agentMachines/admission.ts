@@ -15,7 +15,6 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { AGENT_STOP_PREFIX } from "../orchestration/agentProtocol.ts";
 import { CPU_SHORTAGE, MEMORY_SHORTAGE, makeAdmissionRefill } from "./admissionRefill.ts";
-import { executionHost } from "./placement.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 
@@ -28,7 +27,8 @@ const resources = Schema.Struct({ bytes: amount, millicores: amount });
 const publication = Schema.fromJsonString(
   Schema.Struct({
     environmentId: Schema.String,
-    machine: Schema.optionalKey(Schema.String),
+    machine: Schema.optionalKey(Schema.NonEmptyString),
+    hostCapability: Schema.optionalKey(Schema.Literals(["development", "service"])),
     boot: Schema.optionalKey(Schema.NonEmptyString),
     generation: Schema.optionalKey(Schema.NonEmptyString),
     sampledAt: amount,
@@ -49,6 +49,7 @@ export type Offer = {
   expiresAt: number;
   headroom: number;
   machine?: string;
+  hostCapability?: "development" | "service";
   managerCapable?: boolean;
 };
 type ExecutionRole = "manager" | "worker" | "standing";
@@ -71,7 +72,11 @@ export function evaluateCapacity(
   )
     return { reason: "stale capacity decision" };
   if (sample.state !== "admit") return { reason: "capacity controller: " + sample.state };
-  if (!executionHost(sample.machine) && !(sample.machine === "Mac14,3" && role === "standing"))
+  if (
+    !sample.machine ||
+    (sample.hostCapability !== "development" &&
+      !(sample.hostCapability === "service" && role === "standing"))
+  )
     return { reason: "not a verified development machine" };
   const approved = Object.hasOwn(sample.projects, projectId)
     ? sample.projects[projectId]
@@ -94,7 +99,9 @@ export function evaluateCapacity(
     peak,
     offer: {
       environmentId,
-      ...(sample.machine ? { machine: sample.machine } : {}),
+      machine: sample.machine,
+      hostCapability: sample.hostCapability,
+      managerCapable: sample.hostCapability === "development",
       expiresAt: sample.expiresAt,
       headroom: Math.min(bytes / peak.bytes, millicores / peak.millicores),
     },

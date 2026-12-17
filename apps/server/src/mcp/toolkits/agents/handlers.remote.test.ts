@@ -33,7 +33,11 @@ import {
   type AgentMachinesShape,
   type PlacementInputs,
 } from "../../../agentMachines/AgentMachines.ts";
-import { RemoteAgents, RemoteAgentsLive } from "../../../agentMachines/RemoteAgents.ts";
+import {
+  RemoteAgentError,
+  RemoteAgents,
+  RemoteAgentsLive,
+} from "../../../agentMachines/RemoteAgents.ts";
 import { RemoteAgentStore } from "../../../agentMachines/RemoteAgentStore.ts";
 import {
   MemoryRemoteAgentStore,
@@ -128,6 +132,8 @@ const mini = {
 } as const;
 
 interface HarnessInput {
+  readonly stopDuringPlan?: boolean;
+  readonly refuseReservation?: boolean;
   readonly project?: OrchestrationProjectShell;
   readonly caller: ThreadId;
   readonly threads?: ReadonlyArray<OrchestrationThreadShell>;
@@ -160,6 +166,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
       Effect.gen(function* () {
         planned.push(home.estimate);
         plans++;
+        if (input.stopDuringPlan) threads.delete(input.caller);
         const snapshot = { ...input.placement, candidates: [...input.placement.candidates] };
         if (snapshot.candidates.some((c) => c.ineligibleReason === MEMORY_SHORTAGE))
           yield* Deferred.succeed(blocked, undefined);
@@ -193,8 +200,18 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
     ),
   );
   const store = Context.get(built, RemoteAgentStore);
+  const remote = Context.get(built, RemoteAgents);
+  const reservations: unknown[] = [];
   const remoteLayer = Layer.mergeAll(
-    Layer.succeed(RemoteAgents, Context.get(built, RemoteAgents)),
+    Layer.succeed(RemoteAgents, {
+      ...remote,
+      reserve: (request) => {
+        reservations.push(request);
+        return input.refuseReservation
+          ? Effect.fail(new RemoteAgentError({ detail: "fixture refused", stage: "create" }))
+          : remote.reserve(request);
+      },
+    }),
     Layer.succeed(RemoteAgentStore, store),
   );
 
@@ -292,6 +309,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
     attempts,
     planned,
     started,
+    reservations,
     plans: () => plans,
     blocked: Deferred.await(blocked),
     notify: refill.notify,
@@ -316,13 +334,25 @@ const localCandidate = (load = 0) => ({
   id: "local",
   label: "This Mac",
   ineligibleReason: null,
-  capacity: { machine: "Mac16,1", environmentId: "home", expiresAt: 15000, headroom: 10 - load },
+  capacity: {
+    hostCapability: "development" as const,
+    machine: "Mac16,1",
+    environmentId: "home",
+    expiresAt: 15000,
+    headroom: 10 - load,
+  },
 });
 const miniCandidate = (load = 0, ineligibleReason: string | null = null) => ({
   id: "mini",
   label: "Mac Mini",
   ineligibleReason,
-  capacity: { machine: "Office-1", environmentId: "mini", expiresAt: 15000, headroom: 10 - load },
+  capacity: {
+    hostCapability: "development" as const,
+    machine: "Office-1",
+    environmentId: "mini",
+    expiresAt: 15000,
+    headroom: 10 - load,
+  },
 });
 
 const placement = (
@@ -703,6 +733,115 @@ describe("cp_agent_create placement", () => {
     }),
   );
 
+  it.effect("rejects missing and false standing before planning a manager", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: placement({}, [localCandidate()]),
+      });
+      const input = { title: "Audit", message: "go", manager: true };
+      for (const request of [input, { ...input, standing: false }])
+        expect((yield* Effect.flip(h.create(request))).message).toContain("standing: true");
+      expect(h.plans()).toBe(0);
+      expect(h.commands).toEqual([]);
+    }),
+  );
+
+  for (const manager of [true, false]) {
+    const request = {
+      title: "Review",
+      message: "go",
+      ...(manager ? { manager: true, standing: true } : {}),
+    };
+    it.effect(
+      "routes by capacity and fences service hosts for " + (manager ? "managers" : "workers"),
+      () =>
+        Effect.gen(function* () {
+          for (const winner of ["local", "a", "b"]) {
+            const candidates = ["local", "a", "b"].map((id, index) => ({
+              id,
+              label: id,
+              ineligibleReason: null,
+              capacity: {
+                environmentId: id,
+                machine: ["Mac16,1", "Office-1", "Office-2"][index]!,
+                hostCapability: "development" as const,
+                managerCapable: true,
+                headroom: id === winner ? 9 : 2,
+                expiresAt: 15000,
+              },
+            }));
+            const h = yield* makeHarness({
+              caller: COORDINATOR_ID,
+              refuseReservation: true,
+              placement: {
+                ...placement(
+                  { mode: "balanced", allowLocalFallback: false, machines: { a: mini, b: mini } },
+                  candidates,
+                ),
+                peerProjectIds: new Map([
+                  ["a", "pa"],
+                  ["b", "pb"],
+                ]),
+              },
+            });
+            if (winner === "local") {
+              const result = yield* h.create(request);
+              expect(h.roles.get(result.threadId)).toBe(manager ? "manager" : "worker");
+            } else {
+              expect((yield* Effect.flip(h.create(request))).message).toContain("fixture refused");
+              expect(h.reservations).toHaveLength(1);
+              expect(h.reservations[0]).toMatchObject({
+                machineId: winner,
+                ...(manager ? { manager: true } : {}),
+              });
+              expect(h.reservations[0]).not.toHaveProperty("standing");
+              if (!manager) expect(h.reservations[0]).not.toHaveProperty("manager");
+            }
+          }
+          const home = localCandidate();
+          const peer = miniCandidate();
+          const h = yield* makeHarness({
+            caller: COORDINATOR_ID,
+            refuseReservation: true,
+            placement: placement({ mode: "balanced", machines: { mini } }, [
+              {
+                ...home,
+                capacity: {
+                  ...home.capacity,
+                  hostCapability: "service",
+                  machine: "Mac14,3",
+                  managerCapable: true,
+                },
+              },
+              { ...peer, capacity: { ...peer.capacity, managerCapable: true, headroom: 1 } },
+            ]),
+          });
+          yield* Effect.flip(h.create({ ...request, machine: "local" }));
+          expect((yield* Effect.flip(h.create(request))).message).toContain("fixture refused");
+          expect(h.reservations).toHaveLength(1);
+          expect(h.commands).toEqual([]);
+        }),
+    );
+
+    it.effect("checks authority after planning " + (manager ? "a manager" : "a worker"), () =>
+      Effect.gen(function* () {
+        const peer = miniCandidate();
+        const h = yield* makeHarness({
+          caller: COORDINATOR_ID,
+          stopDuringPlan: true,
+          placement: placement({ mode: "balanced", machines: { mini } }, [
+            localCandidate(4),
+            { ...peer, capacity: { ...peer.capacity, managerCapable: true } },
+          ]),
+        });
+        expect((yield* Effect.flip(h.create(request)))._tag).toBe("AgentsUnavailableError");
+        expect(h.reservations).toEqual([]);
+        expect(h.commands).toEqual([]);
+      }),
+    );
+  }
+
   it.effect("refuses manager creation by a standing caller before planning", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness({
@@ -710,7 +849,9 @@ describe("cp_agent_create placement", () => {
         threads: [homeThread("coordinator"), homeThread("standing", { pinnedAt: LONG_AGO })],
         placement: placement({ mode: "balanced", machines: { mini } }, [localCandidate(), miniCandidate()]),
       });
-      yield* Effect.flip(h.create({ title: "Review", message: "go", manager: true }));
+      yield* Effect.flip(
+        h.create({ title: "Review", message: "go", manager: true, standing: true }),
+      );
       expect(h.plans()).toBe(0);
       expect(h.commands).toEqual([]);
       expect(h.peer.commands).toEqual([]);
@@ -728,7 +869,7 @@ describe("cp_agent_create placement", () => {
         ]),
       });
       const request = { title: "Review", message: "go", clientRequestId: "manager-1" };
-      const result = yield* h.create({ ...request, manager: true });
+      const result = yield* h.create({ ...request, manager: true, standing: true });
       expect(h.roles.get(result.threadId)).toBe("manager");
       expect(types(h.commands)).toEqual(["thread.create", "thread.pin", "thread.turn.start"]);
       yield* Effect.flip(h.create(request));
@@ -737,18 +878,70 @@ describe("cp_agent_create placement", () => {
     }),
   );
 
+  it.effect("rejects manager intent changes on accepted, pending and legacy local receipts", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: placement({}, [localCandidate()]),
+      });
+      const request = { title: "Review", message: "go", clientRequestId: "legacy-1" };
+      const { threadId } = yield* h.create(request);
+      const manager = { ...request, manager: true, standing: true };
+      for (const latestUserMessageAt of [null, LONG_AGO]) {
+        h.threads.set(
+          threadId,
+          homeThread(threadId, { title: request.title, latestUserMessageAt }),
+        );
+        h.roles.delete(threadId);
+        expect((yield* Effect.flip(h.create(manager))).message).toContain("original agent role");
+        h.roles.set(threadId, "manager");
+        expect((yield* Effect.flip(h.create(request))).message).toContain("original agent role");
+      }
+      expect(h.plans()).toBe(1);
+      expect(h.attempts).toHaveLength(1);
+    }),
+  );
+
+  it.effect(
+    "refuses manager promotion on pending and accepted peer receipts before replanning",
+    () =>
+      Effect.gen(function* () {
+        for (const pending of [true, false]) {
+          const h = yield* makeHarness({
+            caller: COORDINATOR_ID,
+            peerHold: pending,
+            placement: placement({ mode: "balanced", machines: { mini } }, [
+              localCandidate(3),
+              miniCandidate(),
+            ]),
+          });
+          const request = { title: "Review", message: "go", clientRequestId: "peer-1" };
+          if (pending) yield* Effect.flip(h.create(request));
+          else yield* h.create(request);
+          const plans = h.plans();
+          const error = yield* Effect.flip(h.create({ ...request, manager: true, standing: true }));
+          expect(error.message).toContain("original agent role");
+          expect(h.plans()).toBe(plans);
+          expect(h.reservations).toHaveLength(1);
+        }
+      }),
+  );
+
   it.effect("requires a capable peer and never uses Mini fallback after a transport failure", () =>
     Effect.gen(function* () {
       const home = localCandidate();
       const h = yield* makeHarness({
         caller: COORDINATOR_ID,
         placement: placement({ mode: "balanced", machines: { mini } }, [
-          { ...home, capacity: { ...home.capacity, machine: "Mac14,3" } },
+          {
+            ...home,
+            capacity: { ...home.capacity, machine: "Mac14,3", hostCapability: "service" },
+          },
           miniCandidate(),
         ]),
       });
       const request = { title: "Review", message: "go" };
-      yield* Effect.flip(h.create({ ...request, manager: true, machine: "mini" }));
+      yield* Effect.flip(h.create({ ...request, manager: true, standing: true, machine: "mini" }));
       yield* Effect.flip(h.create({ ...request, machine: "local" }));
       h.peer.state.reachable = false;
       yield* Effect.flip(h.create(request));
