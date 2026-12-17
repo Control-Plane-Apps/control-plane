@@ -1,3 +1,5 @@
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { checkManagerProof, ManagerProof, MANAGER_PROOF_PATH } from "./remoteManager.ts";
 import { runningOnPreviousAccount } from "../claudePlans/running.ts";
 import * as NodePath from "node:path";
 import { ClaudePlanAssignment, CLAUDE_PLAN_PEER_PATH } from "../claudePlans/peer.ts";
@@ -184,7 +186,23 @@ const receivePlan = Effect.gen(function* () {
   ),
 );
 
+const decodeManagerProof = Schema.decodeUnknownEffect(Schema.fromJsonString(ManagerProof));
+
+export const managerProof = Effect.gen(function* () {
+  const authenticated = yield* authenticateLinkToken;
+  if ("reject" in authenticated) return authenticated.reject;
+  const holder = linkSubjectHolder(authenticated.session.subject);
+  if (!holder) return HttpServerResponse.text("Forbidden", { status: 403 });
+  const proof = yield* decodeManagerProof(yield* authenticated.request.text);
+  const self = yield* (yield* ServerEnvironment).getEnvironmentId;
+  const verified = yield* checkManagerProof(yield* SqlClient.SqlClient, holder, self, proof);
+  return HttpServerResponse.jsonUnsafe({ verified }, { headers: { "cache-control": "no-store" } });
+}).pipe(
+  Effect.catchCause(() => Effect.succeed(HttpServerResponse.text("Unavailable", { status: 503 }))),
+);
+
 export const linkTokenRouteLayer = Layer.mergeAll(
+  HttpRouter.add("POST", MANAGER_PROOF_PATH, managerProof),
   HttpRouter.add("POST", CLAUDE_PLAN_PEER_PATH, receivePlan),
   HttpRouter.add("POST", LINK_RENEW_ROUTE_PATH, renew),
   HttpRouter.add("POST", LINK_RETIRE_ROUTE_PATH, retire),
