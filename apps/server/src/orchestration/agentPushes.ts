@@ -786,24 +786,36 @@ export function formatAgentResult(input: {
 export function openMessageQuestions(
   activities: ReadonlyArray<{ readonly kind: string; readonly payload: unknown }>,
 ): ReadonlyArray<string> {
-  const open = new Map<string, ReadonlyArray<string>>();
-  for (const { kind, payload } of activities) {
+  return openMessageRequests(activities).flatMap((request) => request.questions);
+}
+
+export function openMessageRequests<A extends { readonly kind: string; readonly payload: unknown }>(
+  activities: ReadonlyArray<A>,
+) {
+  const open = new Map<string, { activity: A; questions: string[] }>();
+  for (const activity of activities) {
+    const { kind, payload } = activity;
     if (!Predicate.isObject(payload) || typeof payload.requestId !== "string") continue;
     if (kind === "user-input.requested" && payload.responseMode === "message") {
       const questions: ReadonlyArray<unknown> = Array.isArray(payload.questions)
         ? payload.questions
         : [];
-      open.set(
-        payload.requestId,
-        questions.flatMap((entry) =>
+      open.set(payload.requestId, {
+        activity,
+        questions: questions.flatMap((entry) =>
           Predicate.isObject(entry) && typeof entry.question === "string" ? [entry.question] : [],
         ),
-      );
-    } else if (kind === "user-input.resolved") {
+      });
+    } else if (
+      kind === "user-input.resolved" ||
+      kind === "user-input.expired" ||
+      kind === "user-input.superseded" ||
+      kind === "user-input.requested"
+    ) {
       open.delete(payload.requestId);
     }
   }
-  return [...open.values()].flat();
+  return [...open.values()];
 }
 
 /**

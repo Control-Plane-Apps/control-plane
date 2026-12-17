@@ -41,7 +41,11 @@ import {
 } from "../orchestration/AgentCompletionReactor.ts";
 import { isOrchestrationCommandRejection } from "../orchestration/Errors.ts";
 import { agentPushId } from "../orchestration/agentProtocol.ts";
-import { formatAgentResult, type AgentResultOutcome } from "../orchestration/agentPushes.ts";
+import {
+  formatAgentResult,
+  openMessageRequests,
+  type AgentResultOutcome,
+} from "../orchestration/agentPushes.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { agentStatusReminder } from "../orchestration/statusFreshness.ts";
@@ -241,6 +245,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     text: string | null,
     idSuffix = "",
     resultTurnId?: TurnId,
+    detail?: OrchestrationThread,
   ) {
     const createdAt = yield* nowIso;
     const pushId = `${agentPushId(record.threadId, request.messageId)}${idSuffix}`;
@@ -268,8 +273,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         createdAt,
       });
     }
-    const linkedResult =
-      resultTurnId &&
+    const destination =
       resolved.target === request.replyTo &&
       !isRemotePeerRequestId(request.messageId) &&
       !request.answeredPeerMessageId
@@ -278,9 +282,29 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             machineId: record.machineId,
             projectId: ProjectId.make(record.peerProjectId),
             requestId: MessageId.make(request.messageId),
-            turnId: resultTurnId,
             recipient: resolved.target,
           }
+        : undefined;
+    const linkedResult =
+      destination && resultTurnId ? { ...destination, turnId: resultTurnId } : undefined;
+    // The recipient may be busy for hours. Persist identities only, including
+    // on older peers where the latest reply is unambiguous but has no edit map.
+    const turn = detail?.latestTurn;
+    const events =
+      detail &&
+      turn?.state === "completed" &&
+      outcome.kind === "finished" &&
+      destination &&
+      (!resultTurnId || resultTurnId === turn.turnId)
+        ? openMessageRequests(detail.activities)
+            .filter(
+              ({ activity, questions }) => activity.turnId === turn.turnId && questions.length,
+            )
+            .map(({ activity }) => activity.id)
+        : [];
+    const linkedQuestions =
+      destination && turn && events.length
+        ? { ...destination, turnId: turn.turnId, events }
         : undefined;
     // A legacy result has no placement evidence. Only a new append can acknowledge it.
     const before = linkedResult ? undefined : yield* engine.latestSequence;
@@ -315,6 +339,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             kind: "agent",
             threadId: ThreadId.make(record.threadId),
             ...(linkedResult ? { linkedResult } : {}),
+            ...(linkedQuestions ? { linkedQuestions } : {}),
             replyPath: [
               ...(request.replyPath ??
                 (resolved.target === request.replyTo &&
@@ -549,7 +574,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         latest.inFlight.answeredPeerMessageId !== request.answeredPeerMessageId
       )
         return;
-      const delivery = deliver(record, request, recipient, outcome, text, "", resultTurnId);
+      const delivery = deliver(record, request, recipient, outcome, text, "", resultTurnId, thread);
       // Return the effect to the caller so the child lock is released before
       // waiting for its manager. Admission rechecks both records under lock.
       if (recipient.manager && !managerResultBlocked(recipient.manager, key)) {

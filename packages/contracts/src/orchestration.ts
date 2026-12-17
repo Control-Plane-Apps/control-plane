@@ -659,6 +659,18 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
       recipient: ThreadId,
     }),
   ),
+  /** Recheck these requests at delivery. This conveys no revision or approval authority. */
+  linkedQuestions: Schema.optionalKey(
+    Schema.Struct({
+      machineId: TrimmedNonEmptyString,
+      projectId: ProjectId,
+      peerCreatedAt: IsoDateTime,
+      requestId: MessageId,
+      turnId: TurnId,
+      recipient: ThreadId,
+      events: Schema.Array(EventId),
+    }),
+  ),
   /** A worker can clarify an authorized revision without losing its ancestors. */
   revisionOf: Schema.optionalKey(TurnId),
   /** A peer question about this specific live assignment, never a new assignment. */

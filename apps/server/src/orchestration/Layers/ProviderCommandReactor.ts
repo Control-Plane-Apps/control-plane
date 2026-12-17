@@ -8,6 +8,8 @@ import {
   isAgentPushMessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
 } from "@t3tools/contracts";
+import { AgentMachines } from "../../agentMachines/AgentMachines.ts";
+import { openMessageRequests } from "../agentPushes.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
 import { buildRotationContext, readyWorkContext } from "../rotationContext.ts";
 import { rotationIdle, rotationPolicy, sessionKey, sessionRotation } from "../sessionRotation.ts";
@@ -261,6 +263,7 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const readResults = resultBatch(sql);
   const rotation = sessionRotation(sql);
+  const machines = Option.getOrUndefined(yield* Effect.serviceOption(AgentMachines));
   const placements = Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore));
   const orchestrationEngine = yield* OrchestrationEngineService;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
@@ -2392,6 +2395,64 @@ const make = Effect.gen(function* () {
       return;
     }
 
+    // Read after session preparation, before the final Stop check. A missing
+    // or replaced peer can never turn a queued request into a live question.
+    const readQuestions = Effect.forEach(results, (item) =>
+      Effect.gen(function* () {
+        const source = item.source;
+        if (!machines || !placements || source?.kind !== "agent") return "";
+        const worker = source.threadId;
+        const binding = source.linkedQuestions;
+        if (
+          !worker ||
+          !binding ||
+          binding.recipient !== thread.id ||
+          item.threadId !== thread.id ||
+          item.messageId !== agentPushId(worker, binding.requestId)
+        )
+          return "";
+        const placementMatches = placements.get(worker).pipe(
+          Effect.map(Option.getOrUndefined),
+          Effect.map(
+            (current) =>
+              current &&
+              current.state === "open" &&
+              !current.stoppingAt &&
+              !current.handoff &&
+              current.homeProjectId === thread.projectId &&
+              current.machineId === binding.machineId &&
+              current.peerProjectId === binding.projectId &&
+              (current.peerCreatedAt ?? current.createdAt) === binding.peerCreatedAt,
+          ),
+        );
+        if (!(yield* placementMatches)) return "";
+        const peer = Option.getOrUndefined(
+          yield* machines.thread(binding.machineId, worker, 2),
+        )?.thread;
+        if (
+          !peer ||
+          peer.id !== worker ||
+          peer.projectId !== binding.projectId ||
+          peer.createdAt !== binding.peerCreatedAt ||
+          peer.deletedAt ||
+          peer.archivedAt ||
+          peer.settledAt ||
+          peer.latestTurn?.turnId !== binding.turnId ||
+          peer.latestTurn.state !== "completed" ||
+          !(yield* placementMatches)
+        )
+          return "";
+        const open = openMessageRequests(peer.activities)
+          .filter(
+            ({ activity }) =>
+              activity.turnId === binding.turnId && binding.events.includes(activity.id),
+          )
+          .flatMap(({ questions }) => questions);
+        return open.length
+          ? ["Questions for the user from " + worker + ":", ...open.map((q) => "- " + q)].join("\n")
+          : "";
+      }).pipe(Effect.orElseSucceed(() => "")),
+    );
     const deliveringRotation = sendTurnRequest.value.acknowledgeRotation !== undefined;
     if (deliveringRotation) sendingRotation.add(thread.id);
     const send = withProjectWriter(
@@ -2407,6 +2468,7 @@ const make = Effect.gen(function* () {
               event.payload.messageId,
               message.source?.kind === "agent" ? message.source.threadId : undefined,
             );
+        const questions = yield* readQuestions;
         if (guard) yield* guard;
         else {
           // Stop may have committed while an ordinary session was spawning,
@@ -2459,7 +2521,10 @@ const make = Effect.gen(function* () {
                   );
                 });
                 yield* release.pipe(
-                  Effect.ignore({ log: true, message: "failed to release canceled result startup" }),
+                  Effect.ignore({
+                    log: true,
+                    message: "failed to release canceled result startup",
+                  }),
                 );
               }
               // Skip success hooks and failure retries. Stop owns the transition.
@@ -2481,9 +2546,13 @@ const make = Effect.gen(function* () {
           : message.source?.kind === "agent" && !answerTurnId
             ? placedManagerTurnNote(thread.id, event.payload.messageId)
             : "";
-        const input = note
-          ? { ...request, input: [request.input, note].filter(Boolean).join("\n\n") }
-          : request;
+        const input =
+          note || questions.some(Boolean)
+            ? {
+                ...request,
+                input: [request.input, ...questions, note].filter(Boolean).join("\n\n"),
+              }
+            : request;
         return yield* answerTurnId
           ? providerService.sendTurn(input, { expectedTurnId: answerTurnId })
           : providerService.sendTurn(input);
