@@ -171,6 +171,21 @@ def _swapouts(cmd):
     return int(match[1])
 
 
+def measured_room(cmd):
+    # An operator can designate the helper memory target as advisory. Retain
+    # half of physical room for the desktop, count file cache only once, and
+    # never increase an offer during compression or swap pressure.
+    physical = int(cmd("sysctl", "-n", "hw.memsize"))
+    vm = cmd("vm_stat")
+    size = int(re.search(r"page size of (\d+)", vm)[1])
+    counts = {k: int(v) for k, v in re.findall(r"^([^:\n]+):\s*(\d+)", vm, re.M)}
+    used = size * sum(counts[k] for k in ("Anonymous pages", "Pages wired down",
+                                          "Pages occupied by compressor"))
+    reclaimable = size * (counts["Pages free"] + counts["File-backed pages"])
+    _require(0 < used < physical and 0 < reclaimable <= physical, "invalid physical memory")
+    return min(physical - used, reclaimable) // 2
+
+
 @contextmanager
 def acquire(config, *, ledger=None):
     """Yield the publisher input subset while holding the shared admission guard."""
@@ -206,6 +221,9 @@ def acquire(config, *, ledger=None):
         expires = sampled + ttl
         before = _swapouts(cmd)
         sample = tuple(helper["measure"]())
+        if config.get("advisoryMemoryTarget") is True:
+            _require(len(sample) == 4 and sample[3] == 1, "Mac pressure")
+            sample = (measured_room(cmd), *sample[1:])
         _require(len(sample) == 4 and all(map(_positive, sample)) and sample[3] == 1,
                  "unsafe Mac pressure or capacity")
         live = _peaks(_ROOT, peak)

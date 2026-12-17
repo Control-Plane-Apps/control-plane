@@ -9,6 +9,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
+import { trustedController } from "./onDemandCapacity.ts";
 import { inspectAdmission } from "./admission.ts";
 
 // Scope only app-owned preparation. A missing project is distinct from a manual command.
@@ -149,6 +150,31 @@ export const officeLaunch = Effect.fnUntraced(function* (
   if ("reason" in decision) return yield* new OfficeLaunchError({ message: decision.reason });
   if (decision.offer.machine !== profile.machine) {
     return yield* new OfficeLaunchError({ message: "Office launch destination mismatch." });
+  }
+
+  // The installed stock adapter rechecks the destination at exec time,
+  // including when a setup terminal delays running its command.
+  const adapter = `/usr/local/lib/${prefix}-memory/agent_capacity_check.py`;
+  if (process.env.T3CODE_AGENT_CAPACITY_CONTROLLER === adapter) {
+    yield* Effect.tryPromise({
+      try: () => trustedController(adapter),
+      catch: (cause) => new OfficeLaunchError({ message: "Untrusted destination adapter.", cause }),
+    });
+    return {
+      executable: python,
+      args: [
+        "-IB",
+        adapter,
+        "--launch",
+        phase,
+        profile.machine,
+        String(decision.peak.bytes),
+        String(decision.peak.millicores),
+        "--",
+        executable,
+        ...args,
+      ],
+    };
   }
 
   const check = yield* OfficeLaunchPreflight;

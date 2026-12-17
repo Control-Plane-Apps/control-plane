@@ -18,6 +18,7 @@ import { createManagerPhaseClaims } from "../orchestration/managerPhaseClaimSche
 import createAdmission from "../persistence/Migrations/066_AgentAdmission.ts";
 import { admissionLayer, AgentAdmission } from "./admission.ts";
 import { MEMORY_SHORTAGE } from "./admissionRefill.ts";
+import { DestinationController, initialDemand } from "./onDemandCapacity.ts";
 
 const decodeEvent = Schema.decodeEffect(OrchestrationEvent);
 const pending = {
@@ -246,4 +247,108 @@ it.effect("predecessor recovery supplies no release and a successful check retir
     }).pipe(open());
     expect(yield* observe.pipe(open())).toBeUndefined();
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "admits a cold destination, rechecks launch, and charges a reopened claim across Projects",
+  () =>
+    Effect.gen(function* () {
+      const { open } = yield* fixture;
+      let state = "admit";
+      let at = now;
+      let observations = {};
+      const direct = Effect.provideService(DestinationController, () =>
+        Effect.succeed(
+          JSON.stringify({
+            ...JSON.parse(publication),
+            sampledAt: at,
+            state,
+            projects: observations,
+            available: initialDemand,
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`DELETE FROM agent_admission`;
+        yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY, aggregate_kind,stream_id,event_type,metadata_json,payload_json)`;
+        const admission = yield* AgentAdmission;
+        expect(yield* admission.inspect("new")).toMatchObject({ peak: initialDemand });
+        at--;
+        expect(yield* admission.inspect("new")).toHaveProperty("reason", "stale capacity decision");
+        at = now;
+        state = "unsafe";
+        expect(yield* admission.inspect("new")).toHaveProperty("reason");
+        state = "admit";
+        const rollback = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const check = yield* admission.reserve("new", "agent", "first");
+              if (typeof check === "string") return yield* Effect.die(check);
+              state = "hold";
+              const refusal = yield* check(() => {
+                throw new Error("unexpected publisher");
+              });
+              if (refusal) return yield* Effect.fail(refusal);
+            }),
+          )
+          .pipe(Effect.flip);
+        expect(rollback).toContain("hold");
+        state = "admit";
+        expect(yield* sql`SELECT * FROM agent_admission`).toEqual([]);
+        expect(
+          yield* admission.reserve("new", "agent", "large", {
+            workload: "review",
+            ...initialDemand,
+            bytes: initialDemand.bytes + 1,
+          }),
+        ).toContain("memory");
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const check = yield* admission.reserve("new", "agent", "first");
+            if (typeof check === "string") return yield* Effect.die(check);
+            expect(yield* check(() => {})).toBeNull();
+          }),
+        );
+      }).pipe(open(), direct);
+      yield* Effect.gen(function* () {
+        const admission = yield* AgentAdmission;
+        const sql = yield* SqlClient.SqlClient;
+        expect(yield* admission.reserve("second", "other", "second")).toContain("memory");
+        expect(yield* admission.reserve("new", "agent", "other")).toContain("drained");
+        expect(typeof (yield* admission.reserve("new", "agent", "first"))).toBe("function");
+        const occurredAt = "1970-01-01T00:00:01.000Z";
+        const failure = (requestId: string) =>
+          decodeEvent({
+            sequence: 8,
+            eventId: "failed",
+            aggregateKind: "thread",
+            aggregateId: "agent",
+            type: "thread.activity-appended",
+            occurredAt,
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            payload: {
+              threadId: "agent",
+              activity: {
+                id: "failed",
+                turnId: null,
+                createdAt: occurredAt,
+                tone: "error",
+                kind: "provider.turn.start.failed",
+                summary: "Failed",
+                payload: { requestId },
+              },
+            },
+          });
+        expect(yield* admission.reconcile(yield* failure("other"))).toBe(false);
+        expect(yield* admission.reconcile(yield* failure("first"))).toBe(true);
+        expect(yield* sql`SELECT * FROM agent_admission`).toEqual([]);
+        expect(yield* admission.inspect("second")).toHaveProperty("offer");
+        observations = { second: { ...initialDemand, millicores: initialDemand.millicores + 1 } };
+        expect(yield* admission.inspect("second")).toHaveProperty("reason");
+      }).pipe(open(), direct);
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

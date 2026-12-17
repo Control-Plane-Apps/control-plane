@@ -1,4 +1,5 @@
-import { AgentMachinesError } from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import { AgentMachinesError, type CoordinatorMoveProgress, type CoordinatorMoveInput, type AgentMachinesResult } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
@@ -48,5 +49,54 @@ export const makeMoveProgress = Effect.fnUntraced(function* (
     if (Option.isNone(result)) return { phase: "working", token: job.token };
     if (current === job) current = undefined;
     return result.value;
+  });
+});
+
+export class MoveReporter extends Context.Reference<(progress: CoordinatorMoveProgress) => void>(
+  "t3/ProjectMoveReporter", { defaultValue: () => () => {} },
+) {}
+
+// Short, read-only status requests can rejoin an in-flight check after a socket
+// closes. A missing job (including after a server restart) never starts work.
+// Only one operation can hold the cross-process move lock at a time.
+export const makeSourceProgress = Effect.fnUntraced(function* (
+  run: (input: CoordinatorMoveInput) => Effect.Effect<AgentMachinesResult, AgentMachinesError>,
+  intervalMs = 600,
+) {
+  const scope = yield* Effect.scope;
+  const gate = yield* Semaphore.make(1);
+  type SourceJob = {
+    input: CoordinatorMoveInput;
+    progress: CoordinatorMoveProgress;
+    fiber: Fiber.Fiber<AgentMachinesResult, AgentMachinesError>;
+  };
+  let current: SourceJob | undefined;
+  return Effect.fnUntraced(function* (input: CoordinatorMoveInput) {
+    if (!input.progressId || input.operation === "options") return yield* run(input);
+    const job = yield* gate.withPermits(1)(Effect.gen(function* () {
+      if (input.operation === "status") {
+        if (!current || current.input.projectId !== input.projectId ||
+            current.input.progressId !== input.progressId)
+          return yield* new AgentMachinesError({detail:"This progress check expired. Refresh the coordinator status before continuing."});
+        return current;
+      }
+      if (current && (current.fiber.pollUnsafe() === undefined || current.input.progressId === input.progressId))
+        return yield* new AgentMachinesError({detail:"A coordinator check or move has already started. Refresh its status."});
+      const progress = {step: "Checking workspaces and linked machines"};
+      const state: {progress: CoordinatorMoveProgress} = {progress};
+      const fiber = yield* Effect.forkIn(
+        run(input).pipe(
+          Effect.provideService(MoveReporter, (value) => {state.progress = value;}),
+          Effect.interruptible,
+        ), scope);
+      current = {input, fiber, get progress() {return state.progress;}};
+      return current;
+    }));
+    const result = yield* Fiber.join(job.fiber).pipe(Effect.timeoutOption(intervalMs));
+    if (Option.isSome(result)) return result.value;
+    return {machines: [],coordinatorMove:{
+      ownerId: "local",phase:"working",ready:false,progress:job.progress,
+      detail:job.progress.step,
+    }} satisfies AgentMachinesResult;
   });
 });

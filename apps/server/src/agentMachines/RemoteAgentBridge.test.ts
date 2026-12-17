@@ -37,6 +37,8 @@ import { PeerError } from "./AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "./AgentMachines.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { recoverOutageHold } from "./recoverOutageHold.ts";
+import { projectRemoteAgent } from "./statusPlacements.ts";
+import { statusRemoteAgentOfflineAt, statusRemoteAgentLabel } from "@t3tools/contracts";
 import { RemoteAgentBridge, makeRemoteAgentBridge } from "./RemoteAgentBridge.ts";
 import { RemoteAgentError, RemoteAgents, RemoteAgentsLive } from "./RemoteAgents.ts";
 import { RemoteAgentStore, RemoteAgentRecord, RemoteAgentStoreLive, type RemoteAgentStoreShape } from "./RemoteAgentStore.ts";
@@ -2355,6 +2357,29 @@ describe("RemoteAgentBridge machine health", () => {
           }),
         );
       }),
+  );
+
+  it.effect("separates a reachable machine from a held thread with conflicting identity", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(Effect.gen(function* () {
+        const bridge = yield* RemoteAgentBridge;
+        const store = yield* RemoteAgentStore;
+        const waitId = "remote-1:1796240311000";
+        yield* seed(h, {waitId, lastPhase:"stale",unreachableSince:TEST_NOW}, {createdAt:"1970-01-01T00:05:00.000Z"});
+        const before = Option.getOrThrow(yield* store.get("remote-1"));
+        expect(statusRemoteAgentOfflineAt(projectRemoteAgent(before))).not.toBeNull();
+        yield* bridge.pollOnce;
+        const after = Option.getOrThrow(yield* store.get("remote-1"));
+        expect(after.waitId).toBe(waitId);
+        expect(after.inFlight).toEqual(before.inFlight);
+        expect(after.lastPhase).toBe("stale");
+        expect(statusRemoteAgentOfflineAt(projectRemoteAgent(after))).toBeNull();
+        expect(statusRemoteAgentLabel(projectRemoteAgent(after))).toContain("needs verification");
+        expect(h.peer.commands).toEqual([]);
+        expect(h.pushes()).toHaveLength(0);
+      }));
+    }),
   );
 
   it.effect("recovers a legacy numeric outage hold while approval is pending", () =>

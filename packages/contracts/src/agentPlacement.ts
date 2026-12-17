@@ -130,7 +130,15 @@ export const CoordinatorCheckoutOption = Schema.Struct({
 });
 export type CoordinatorCheckoutOption = typeof CoordinatorCheckoutOption.Type;
 
+export const CoordinatorMoveProgress = Schema.Struct({
+  step: Schema.String,
+  completed: Schema.optionalKey(NonNegativeInt),
+  total: Schema.optionalKey(NonNegativeInt),
+});
+export type CoordinatorMoveProgress = typeof CoordinatorMoveProgress.Type;
+
 export const CoordinatorMoveInput = Schema.Struct({
+  progressId: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(100))),
   action: Schema.Literal("coordinatorMove"),
   projectId: TrimmedNonEmptyString,
   operation: Schema.Literals(["status", "options", "preflight", "move", "retry", "rollback"]),
@@ -143,6 +151,8 @@ export const CoordinatorMoveInput = Schema.Struct({
 export type CoordinatorMoveInput = typeof CoordinatorMoveInput.Type;
 
 export const CoordinatorMoveStatus = Schema.Struct({
+  supportsProgress: Schema.optionalKey(Schema.Boolean),
+  progress: Schema.optionalKey(CoordinatorMoveProgress),
   phase: Schema.String,
   ownerId: Schema.String,
   moveId: Schema.optionalKey(Schema.String),

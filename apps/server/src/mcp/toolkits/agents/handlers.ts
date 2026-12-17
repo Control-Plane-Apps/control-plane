@@ -1128,7 +1128,9 @@ export const makeAgentHandlers = Effect.gen(function* () {
             machine: record.machineLabel,
             ...(record.waitId || phase === "stale"
               ? {
-                  notice: `Waiting for ${record.machineLabel}. Wake or reconnect it, then open Settings > Connections > Agent machines to verify the original workspace and resume.`,
+                  notice: record.waitId && !record.unreachableSince
+                    ? `Verify the original workspace on ${record.machineLabel} under Settings > Connections > Agent machines before resuming.`
+                    : `Waiting for ${record.machineLabel}. Wake or reconnect it, then open Settings > Connections > Agent machines to verify the original workspace and resume.`,
                 }
               : {}),
           }));

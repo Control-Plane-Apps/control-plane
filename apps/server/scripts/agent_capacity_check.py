@@ -1,0 +1,178 @@
+#!/usr/bin/python3 -I
+"""One destination decision. Install alongside the trusted adapter modules."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import sys
+import time
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+G = 1 << 30
+
+
+def mac_room():
+    import agent_capacity_mac as mac
+    mac._trusted(mac._HELPER)
+    helper = runpy.run_path(str(mac._HELPER))
+    cmd = helper["cmd"]
+    model = cmd("sysctl", "-n", "hw.model")
+    mac._require(model in ("Mac16,1", "Mac14,3"), "unknown Mac")
+    boot = cmd("sysctl", "-n", "kern.bootsessionuuid")
+    root = mac._ROOT
+    root.mkdir(mode=0o700, exist_ok=True)
+    mac._trusted(root, directory=True)
+    with os.fdopen(os.open(root / "admission", os.O_CREAT | os.O_APPEND |
+                           os.O_WRONLY | os.O_NOFOLLOW, 0o600), "a") as guard:
+        mac._trusted(root / "admission")
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mac._check_holds(root)
+        before = mac._swapouts(cmd)
+        sample = helper["measure"]()
+        peers = mac._peaks(root, None)
+        mac._require(helper["available"](sample, peers, (1, 1, 64 << 20))
+                     and before == mac._swapouts(cmd), "Mac unavailable")
+        mac._check_holds(root)
+        return (model, boot, sample[0] - G // 4 - sum(row[0] for row in peers),
+                (sample[1] - 50 - sum(row[1] for row in peers)) * 10, 5000)
+
+
+def writer_birth(pid):
+    proc = Path("/proc", str(pid))
+    fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+    if proc.stat().st_uid != 0 or fields[0] not in ("R", "S", "D", "I"):
+        raise ValueError("controller exited")
+    return int(fields[19])
+
+
+def current_server():
+    proc = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()
+    return os.getpid(), int(proc[19])
+
+
+def memory_available():
+    return next(int(row.split()[1]) * 1024 for row in Path("/proc/meminfo").read_text().splitlines()
+                if row.startswith("MemAvailable:"))
+
+
+def stock_limits(group):
+    used = int((group / "memory.current").read_text())
+    high, hard = ((group / key).read_text().strip() for key in ("memory.high", "memory.max"))
+    return used, [int(value) if value != "max" else 1 << 60 for value in (high, hard)]
+
+
+def linux_room():
+    import agent_capacity_office as office
+    import office_launch as launch
+    local = launch.broker.profile()
+    active = Path(f"/etc/{local.key}-memory/active")
+    hold = Path(f"/run/{local.key}-release-hold")
+    inventory = Path(f"/run/{local.key}-other.json")
+    windows = Path(f"/run/{local.key}-host.json")
+    office.trusted(active)
+    office.require(not os.path.lexists(hold), "release hold")
+    server = current_server()
+    start = office.counters(server)
+    launch.helper()
+    time.sleep(.2)
+    report = json.loads(office.read(local.status))
+    host = json.loads(office.read(windows))
+    inv = json.loads(office.read(inventory))
+    boot = office.BOOT.read_text().strip()
+    now = time.time()
+    pid, birth = report["writer"]
+    office.require(office.uint(pid) > 0 and writer_birth(pid) == office.uint(birth)
+                   and report["protocol"] == 121 and report["mode"] == "idle"
+                   and re.fullmatch("[a-f0-9]{32}", report["generation"])
+                   and "intended" not in report and "error" not in report
+                   and all(report[k] is False for k in ("pressure", "unknown", "busy", "hold", "pending"))
+                   and report["active"] == [] and report["host"] == host
+                   and 0 <= time.monotonic() - report["mono"] < 6
+                   and boot == report["boot"] == host["boot"] == inv["boot"]
+                   and 0 <= now - host["ts"] < 18 and 0 <= now - inv["ts"] < 6
+                   and office.uint(host["game"]) == 0 and office.uint(host["disk"]) >= 10 * G
+                   and host.get("host", local.machine).lower() == local.machine.lower()
+                   and host.get("volume", office.HOSTS[local.machine][1]) == office.HOSTS[local.machine][1]
+                   and inv["unknown"] is False and office.uint(inv["growth"]) <= office.uint(report["external"])
+                   and inv["service"]["growth"] == report["protected"]
+                   and inv["scopes"] == report["scopes"] and report["swap"] >= 2 * G
+                   and report["ci_growth"] == 0, "unsafe or stale stock controller")
+    total = office.uint(report["total"])
+    first = local.machine == "Office-1"
+    if first:
+        office.require(host["physical"] == 64 * G and host["running"] is True and host["volume"] == "C"
+                       and host["filesystem"] == "NTFS" and host["account"].lower() == "n"
+                       and total == report["budget"] <= 55 * G, "Office-1 identity")
+    else:
+        office.require(31 * G <= total <= 32 * G, "Office-2 profile")
+    # Stock 121C publishes a combined pressure flag. Never invent I/O history.
+    # Preserve its full PSI gate, plus live service and long-window checks.
+    pressure = launch.pressure()
+    office.require(all(0 <= pressure[k] < limit for k, limit in
+                       (("cpu.some", 35), ("memory.some", 2), ("memory.full", .5))),
+                   "unsafe pressure")
+    io = office.live_io()
+    office.require(not office.io_transient(io), "stock I/O pressure")
+    if "ioPressureV1" in report or "ioHistory" in report:
+        office.require(0 <= time.monotonic() - office.io_time(report) < 6
+                       and not office.io_transient(report["ioPressureV1"]), "unsafe extended I/O")
+    available = min(memory_available(), office.uint(report["available"]))
+    office.require(0 < available <= total, "invalid available memory")
+    room = min(available - (0 if first else total - 26 * G) - 3 * G - report["external"],
+               office.uint(report["cap"]) - office.uint(report["dev"]))
+    for group in (office.DEV, office.DEV.parent):
+        used, limits = stock_limits(group)
+        if group == office.DEV:
+            office.require(limits == report["limits"] and 0 < limits[0] <= limits[1] <= report["cap"],
+                           "service limits changed")
+        room = min(room, limits[0] - used, limits[1] - used - 2 * G)
+    room -= office.uint(report["protected"]) + office.uint(report["swap_charge"])
+    cpu = office.idle_cpu(start, office.counters(server))
+    office.trusted(active)
+    office.require(not os.path.lexists(hold) and writer_birth(pid) == birth
+                   and report == json.loads(office.read(local.status))
+                   and host == json.loads(office.read(windows)) and inv == json.loads(office.read(inventory)),
+                   "stock authority changed")
+    ttl = min(6 - (time.monotonic() - report["mono"]), 18 - (time.time() - host["ts"]),
+              6 - (time.time() - inv["ts"]))
+    return local.machine, boot, room, cpu, int(ttl * 1000)
+
+
+def decide(request):
+    at = time.time_ns() // 1000000
+    machine, boot, memory, cpu, ttl = mac_room() if sys.platform == "darwin" else linux_room()
+    expires = min(at + 6000, time.time_ns() // 1000000 + ttl)
+    if min(memory, cpu) <= 0 or expires <= time.time_ns() // 1000000:
+        raise ValueError("no fresh room")
+    dev = machine != "Mac14,3"
+    return dict(environmentId=request["environmentId"], machine=machine, boot=boot,
+                execution=dict(worker=dev, manager=dev, standing=True),
+                generation=uuid.uuid4().hex, sampledAt=at, expiresAt=expires, state="admit",
+                available=dict(bytes=memory, millicores=cpu))
+
+
+
+def launch_stock(args):
+    phase, expected, memory, cpu, separator, *command = args
+    if phase not in ("checkout", "setup") or separator != "--" or not command:
+        raise ValueError("invalid operation")
+    machine, _, room, idle, ttl = linux_room()
+    if expected != machine or ttl <= 0 or not (0 < int(memory) <= room and 0 < int(cpu) <= idle):
+        raise ValueError("no launch capacity")
+    import office_launch as launch
+    # Use the stock outer wrapper, which owns the ordinary broker handshake.
+    os.execv(launch.MEMCAP, [launch.MEMCAP, str(int(memory) / G),
+                             "5" if phase == "checkout" else "30", "--", *command])
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:2] == ["--launch"]:
+            launch_stock(sys.argv[2:])
+        else:
+            print(json.dumps(decide(json.load(sys.stdin))))
+    except Exception:
+        sys.exit(75)

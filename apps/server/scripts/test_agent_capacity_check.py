@@ -1,0 +1,108 @@
+"""No real hardware, providers, sockets, or host helpers in this suite."""
+from contextlib import ExitStack
+import json
+import time
+import unittest
+import agent_capacity_office as office
+from unittest.mock import patch
+import agent_capacity_check as check
+import office_launch
+
+
+class DirectCheck(unittest.TestCase):
+    def test_cold_and_role(self):
+        for host in ("Office-1", "Office-2", "Mac16,1", "Mac14,3"):
+            with patch.object(check.sys, "platform", "linux"), patch.object(
+                    check, "linux_room", return_value=(host, "boot", 1 << 30, 500, 2000)):
+                result = check.decide({"environmentId": "local"})
+                self.assertEqual(result["execution"]["worker"], host != "Mac14,3")
+                self.assertEqual(result["available"], {"bytes": 1 << 30, "millicores": 500})
+                self.assertLess(result["sampledAt"], result["expiresAt"])
+                self.assertNotIn("projects", result)
+
+    def test_no_positive_offer_on_failure(self):
+        for patch_values in ((0, 500, 50), (1, 0, 50), (1, 500, -1)):
+            with patch.object(check.sys, "platform", "linux"), patch.object(
+                    check, "linux_room", return_value=("Office-1", "boot", *patch_values)):
+                with self.assertRaises(ValueError):
+                    check.decide({"environmentId": "local"})
+
+    def test_stock_launch_rechecks_and_never_skips_wrapper(self):
+        args = ["setup", "Office-1", str(1 << 30), "500", "--", "/bin/tool", "two words"]
+        with patch.object(check, "linux_room") as gate, patch.object(check.os, "execv") as execute:
+            for host, memory, cpu, ttl in (("Office-2", 1 << 30, 500, 500),
+                                           ("Office-1", 1, 500, 500),
+                                           ("Office-1", 1 << 30, 499, 500),
+                                           ("Office-1", 1 << 30, 500, 0)):
+                gate.return_value = (host, "boot", memory, cpu, ttl)
+                with self.assertRaises(ValueError):
+                    check.launch_stock(args)
+            execute.assert_not_called()
+            gate.return_value = ("Office-1", "boot", 1 << 30, 500, 500)
+            check.launch_stock(args)
+            execute.assert_called_once_with(office_launch.MEMCAP, [
+                office_launch.MEMCAP, "1.0", "30", "--", "/bin/tool", "two words"])
+
+
+class Stock121(unittest.TestCase):
+    def test_actual_stock_schema_and_live_gates(self):
+        for machine, key, volume, total in (("Office-1","office1","C",55), ("Office-2","nickpc","D",32)):
+            with self.subTest(machine=machine), ExitStack() as stack:
+                G = check.G
+                boot = "synthetic"
+                host = dict(ts=time.time(), boot=boot, game=0, disk=25*G)
+                if machine == "Office-1":
+                    host.update(host=machine, volume=volume, account="n", physical=64*G,
+                                running=True, filesystem="NTFS")
+                inv = dict(ts=time.time(), boot=boot, unknown=False, scopes=0,
+                           growth=G, service=dict(growth=G))
+                report = dict(protocol=121, generation="a"*32, writer=[1,42], mono=time.monotonic(),
+                              boot=boot, host=host, available=20*G, total=total*G, dev=4*G,
+                              swap=4*G, swap_charge=0, unknown=False, pressure=False,
+                              mode="idle", active=[], pending=False, hold=False, busy=False,
+                              ci_growth=0, scopes=0, external=G, protected=G,
+                              limits=[10*G,12*G], cap=(20 if total == 55 else 14)*G)
+                if total == 55:
+                    report["budget"] = total*G
+                records = {f"/run/{key}-memory/status.json":report,
+                           f"/run/{key}-host.json":host, f"/run/{key}-other.json":inv}
+                def mock(obj, name, **opts):
+                    return stack.enter_context(patch.object(obj, name, **opts))
+                mock(office_launch.broker.socket, "gethostname", return_value=machine.lower())
+                mock(office, "trusted")
+                mock(office, "read", side_effect=lambda path: json.dumps(records[str(path)]))
+                mock(office, "BOOT").read_text.return_value = boot
+                mock(check, "current_server", return_value=(2,17))
+                mock(check, "writer_birth", return_value=42)
+                mock(check.os.path, "lexists", return_value=False)
+                mock(check, "stock_limits", return_value=(4*G,[10*G,12*G]))
+                mock(check, "memory_available", return_value=20*G)
+                mock(check.time, "sleep")
+                helper = mock(office_launch, "helper")
+                mock(office_launch,"pressure",return_value={"cpu.some":1,"memory.some":0,"memory.full":0})
+                io = dict(hostAvg10=0, serviceAvg10=0, hostAvg60=0, serviceAvg60=0,
+                          severe=False, sustained=False, reason="clear")
+                mock(office,"live_io",return_value=io)
+                ticks = iter(range(50))
+                def sample(_server):
+                    tick = next(ticks)
+                    return (tick/4, {0:(100*tick,75*tick)}, {0}, [], (0,0))
+                mock(office,"counters",side_effect=sample)
+                self.assertEqual(check.linux_room()[:4], (machine,boot,5*G,750))
+                helper.assert_called_once()
+                for obj, field, bad in ((host,"game",1), (report,"busy",True), (report,"pending",True),
+                                        (report,"hold",True), (report,"mono",time.monotonic()-7),
+                                        (inv,"unknown",True), (host,"ts",time.time()-19),
+                                        (report,"pressure",True), (io,"hostAvg60",12)):
+                    old = obj[field]
+                    obj[field] = bad
+                    with self.assertRaises(ValueError):
+                        check.linux_room()
+                    obj[field] = old
+                helper.side_effect = OSError("missing")
+                with self.assertRaises(OSError):
+                    check.linux_room()
+
+
+if __name__ == "__main__":
+    unittest.main()

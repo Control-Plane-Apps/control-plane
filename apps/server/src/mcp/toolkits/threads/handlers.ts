@@ -1432,7 +1432,10 @@ const make = Effect.gen(function* () {
               ? id
               : yield* mintId("mcp-thread-send", target.id),
         );
-        const message = { messageId: MessageId.make(id), text, attachments: [], source };
+        // Keep the parent receipt stable across busy/idle retries. Only new
+        // queued sends opt in to the parent-scoped delivery lookup.
+        const messageId = queued && parent ? agentSendId(target.id, `managed-v2:${commandId}`) : id;
+        const message = { messageId: MessageId.make(messageId), text, attachments: [], source };
         const receipt = yield* toSendFailure(
           engine.dispatch(
             queued

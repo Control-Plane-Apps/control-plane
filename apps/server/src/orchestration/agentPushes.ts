@@ -473,9 +473,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   });
 
   // A `cp-push:*`, `cp-send:*` or `cp-schedule:*` message this server
-  // appended. Every append path uses the message id as the command id, so an
-  // imported or foreign message with a delivery id never starts. Uses the
-  // alias `m`.
+  // appended. New managed appends carry their stable parent receipt in a
+  // versioned ID. Verify the original event too, never adopt old held sends.
   const isDelivery = sql`(
     m.role = 'user'
     AND (
@@ -484,10 +483,30 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       OR m.message_id GLOB ${schedulePattern}
       OR m.message_id GLOB ${statusPattern}
     )
-    AND EXISTS (
+    AND (EXISTS (
       SELECT 1 FROM orchestration_command_receipts own
       WHERE own.command_id = m.message_id AND own.status = 'accepted'
-    )
+    ) OR (
+      m.message_id GLOB 'cp-send:*:managed-v2:cp-managed-send:*'
+      AND EXISTS (
+        SELECT 1 FROM orchestration_command_receipts own
+        JOIN orchestration_events e ON e.sequence = own.result_sequence
+        WHERE own.command_id = substr(m.message_id, length('cp-send:' || m.thread_id || ':managed-v2:') + 1)
+          AND m.message_id = 'cp-send:' || m.thread_id || ':managed-v2:' || own.command_id
+          AND own.command_id GLOB 'cp-managed-send:*' AND own.status = 'accepted'
+          AND own.aggregate_kind = 'thread' AND own.aggregate_id = m.thread_id AND e.aggregate_kind = 'thread'
+          AND e.command_id = own.command_id AND e.stream_id = m.thread_id
+          AND e.event_type = 'thread.message-sent'
+          AND json_extract(e.payload_json, '$.messageId') = m.message_id
+          AND json_extract(e.payload_json, '$.threadId') = m.thread_id
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_events boundary
+            WHERE boundary.aggregate_kind = 'thread' AND boundary.stream_id = m.thread_id
+              AND boundary.sequence > own.result_sequence
+              AND boundary.event_type IN ('thread.settled','thread.session-stop-requested','thread.turn-interrupt-requested')
+          )
+      )
+    ))
   )`;
   const notStarted = sql`NOT EXISTS (
     SELECT 1 FROM orchestration_command_receipts c
@@ -732,6 +751,10 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     readAgentResult,
     listDeliveries,
     canStartResultBatch,
+    canStartManagedSend: (threadId: ThreadId, messageId: MessageId) =>
+      sql`SELECT 1 FROM projection_thread_messages m
+        WHERE m.thread_id = ${threadId} AND m.message_id = ${messageId}
+          AND ${isDelivery} AND ${notStarted}`.pipe(Effect.map((rows) => rows.length === 1)),
     hasHeldDelivery,
     listProjectsWithHeldDeliveries,
   };

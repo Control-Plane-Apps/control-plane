@@ -1516,7 +1516,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         >
           {titleState === "working" && <SidebarWorkingDot className="absolute left-5" />}
           {title}
-          {offline && <span className="text-xs text-muted-foreground">Offline</span>}
+          {thread.remoteAgent && <RemoteAgentBadge agent={thread.remoteAgent} />}
           {isRegeneratingTitle ? (
             <span role="status" className="sr-only">
               Regenerating title
@@ -1954,9 +1954,7 @@ const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
           <span className="workbench-sidebar-title min-w-0 flex-1 truncate" data-state={titleState}>
             {thread.title}
           </span>
-          {thread.remoteAgent && isRemoteAgentOffline(thread.remoteAgent, Date.now()) && (
-            <span className="text-xs text-muted-foreground">Offline</span>
-          )}
+          {thread.remoteAgent && <RemoteAgentBadge agent={thread.remoteAgent} />}
         </TooltipTrigger>
         <SidebarThreadTooltip
           thread={thread}
@@ -4761,4 +4759,10 @@ export default function Sidebar() {
       </SidebarChromeFooter>
     </>
   );
+}
+
+function RemoteAgentBadge({agent}: {agent: Parameters<typeof isRemoteAgentOffline>[0]}) {
+  if (isRemoteAgentOffline(agent,Date.now())) return <span className="text-xs text-muted-foreground">Offline</span>;
+  if (!agent.verificationRequired) return null;
+  return <span className="shrink-0 text-xs text-muted-foreground" title={`Check the original workspace for ${agent.machineLabel} in Settings, Connections, Agent machines.`}>Needs verification</span>;
 }

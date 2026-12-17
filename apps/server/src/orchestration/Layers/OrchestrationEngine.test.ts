@@ -1158,12 +1158,43 @@ describe("OrchestrationEngine", () => {
       const second = await waiting;
       expect(await dispatch(start("b"))).toEqual(second);
       expect(await dispatch(start("a"))).toEqual(first);
+      const resume = {
+        type: "thread.turn.start",
+        threadId: ThreadId.make("a"),
+        commandId: CommandId.make("resume-a"),
+        message: {
+          role: "user",
+          messageId: MessageId.make("follow-up-a"),
+          text: "Resume",
+          attachments: [],
+        },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdAt: now(),
+      } satisfies OrchestrationCommand;
+      await expect(dispatch(resume)).rejects.toThrow(/insufficient/);
       await system.run(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           expect(yield* sql`SELECT thread_id FROM agent_admission`).toEqual([{ thread_id: "b" }]);
+          expect(yield* sql`SELECT * FROM orchestration_command_receipts WHERE command_id='resume-a'`).toEqual([]);
+          expect(yield* sql`SELECT * FROM projection_thread_messages WHERE message_id='follow-up-a'`).toEqual([]);
         }),
       );
+      await dispatch({
+        type: "thread.turn.interrupt",
+        threadId: ThreadId.make("b"),
+        commandId: CommandId.make(agentStopId(manager("b"), "b", "cp-agent-message:b")),
+        createdAt: now(),
+      });
+      const accepted = await dispatch(resume);
+      expect(await dispatch(resume)).toEqual(accepted);
+      await system.run(Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        expect(yield* sql`SELECT thread_id, request_id FROM agent_admission`).toEqual([
+          { thread_id: "a", request_id: "follow-up-a" },
+        ]);
+      }));
     } finally {
       await system.dispose();
       await NodeFSP.rm(dir, { recursive: true, force: true });

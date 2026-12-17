@@ -157,12 +157,31 @@ select a Project to require GitHub CLI, Sentry, read replica, EAS, Vercel, PostH
 The destination checks local configuration presence and returns the results and resolved model
 selection through an authenticated endpoint. External service access needs separate verification.
 
-**Capacity authority.** This path requires the host controller to atomically publish
-`agent-capacity.json` under the destination server's state directory. The schema is in
-`agentMachines/admission.ts`. A deployment needs an owner integration that guarantees the
-reported resource budget is available to this server, including against competing non-agent
-schedulers. Raw telemetry or a successful child-job probe cannot grant admission. A missing
-publisher closes new agent starts. Existing sessions, peer messages and Stop remain independent.
+**Capacity authority.** Set the destination service's
+`T3CODE_AGENT_CAPACITY_CONTROLLER` to a canonical absolute executable owned by root
+or the service account. All parents must be trusted and closed to group and other
+writes. This setting is exclusive. A missing, slow, malformed or refusing command
+closes admission even when a previous publication is healthy. Without this setting,
+the existing atomic `agent-capacity.json` and SQLite authority remain in effect.
+
+The server sends a JSON object on stdin with `environmentId`, `projectId`, `role`,
+`demand` and a `launch` boolean. The controller must exit zero and return a single
+fresh JSON decision on stdout within four seconds. The decision uses the publication
+schema below with mandatory boot and generation. In direct mode both maps are optional.
+Without measurements a single start reserves 640 MiB and 500 millicores. A larger
+manager estimate or observed Project peak raises either dimension. No credit applies
+without matching request attribution. The controller must account for competing host
+work outside this server's ledger. The server checks again under the destination
+database writer lock immediately before committing a work-starting turn and receipt.
+An active clarification, Stop or receipt replay does not start a second reservation.
+
+The bundled stock adapter is `apps/server/scripts/agent_capacity_check.py`.
+Keep its local Python siblings together in a trusted installation directory. On
+Office the configured path for stock checkout and setup is
+`/usr/local/lib/{office1,nickpc}-memory/agent_capacity_check.py`. The launcher
+checks live conditions again before handing off to the stock outer memcap wrapper.
+Hosts with a separate publisher retain their existing guarded launcher. Neither
+sampling mode installs a service or modifies CI, gaming or host limits.
 
 The controller identifies the environment, states its decision and supplies sample and expiry
 times in epoch milliseconds, valid for at most 15 seconds. `available` contains bytes and
