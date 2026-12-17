@@ -175,7 +175,11 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
         plans++;
         input.onPlan?.();
         if (input.stopDuringPlan) threads.delete(input.caller);
-        const snapshot = { ...input.placement, candidates: [...input.placement.candidates] };
+        const snapshot = {
+          ...input.placement,
+          candidates: [...input.placement.candidates],
+          peerProjectIds: new Map(input.placement.peerProjectIds),
+        };
         if (
           snapshot.candidates.some((c) => c.ineligibleReason === (input.refusal ?? MEMORY_SHORTAGE))
         )
@@ -429,6 +433,133 @@ describe("cp_agent_create placement", () => {
     machine: "mini",
     clientRequestId: "pressure",
   };
+
+  it.effect("keeps the named machine ID when a label is reassigned before reservation", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(), miniCandidate(0, unsafe)];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        refusal: unsafe,
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h.create({ ...pressureRequest, machine: "Mac Mini" }).pipe(Effect.forkChild);
+      yield* h.blocked;
+      candidates[1] = { ...miniCandidate(), label: "Original destination" };
+      candidates.push({ ...miniCandidate(), id: "other", capacity: { ...miniCandidate().capacity, environmentId: "other" } });
+      yield* TestClock.adjust("1 second");
+      expect((yield* Fiber.join(waiting)).machineLabel).toBe("Original destination");
+      expect(yield* h.records).toMatchObject([{ machineId: "mini", peerProjectId: "peer-project" }]);
+    }),
+  );
+
+  it.effect("refuses a changed peer Project before reservation", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(), miniCandidate(0, unsafe)];
+      const peerProjectIds = new Map([["mini", "peer-project"]]);
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        refusal: unsafe,
+        placement: { ...placement({ mode: "balanced", machines: { mini } }, candidates), peerProjectIds },
+      });
+      const waiting = yield* h.create(pressureRequest).pipe(Effect.flip, Effect.forkChild);
+      yield* h.blocked;
+      peerProjectIds.set("mini", "substitute");
+      candidates[1] = miniCandidate();
+      yield* TestClock.adjust("1 second");
+      expect((yield* Fiber.join(waiting)).message).toContain("named destination changed");
+      expect(h.reservations).toEqual([]);
+      expect(h.peer.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("prevents a concurrent duplicate from overtaking a parked create", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(), miniCandidate(0, unsafe)];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        refusal: unsafe,
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h.create(pressureRequest).pipe(Effect.forkChild);
+      yield* h.blocked;
+      const duplicate = yield* Effect.flip(h.create({ ...pressureRequest, machine: "local" }));
+      expect(duplicate.message).toContain("in progress");
+      candidates[1] = miniCandidate();
+      yield* TestClock.adjust("1 second");
+      const first = yield* Fiber.join(waiting);
+      expect(yield* h.create(pressureRequest)).toMatchObject({ threadId: first.threadId, created: false });
+      expect(h.attempts).toHaveLength(1);
+      expect(h.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("releases a duplicate guard on cancellation without replaying the cancelled call", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(), miniCandidate(0, unsafe)];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        refusal: unsafe,
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h.create(pressureRequest).pipe(Effect.forkChild);
+      yield* h.blocked;
+      yield* Fiber.interrupt(waiting);
+      candidates[1] = miniCandidate();
+      yield* TestClock.adjust("7 seconds");
+      expect(h.attempts).toEqual([]);
+      expect((yield* h.create(pressureRequest)).created).toBe(true);
+      expect(h.attempts).toHaveLength(1);
+    }),
+  );
+
+  it.effect("paces mixed pressure and shortage while other work releases capacity", () =>
+    Effect.gen(function* () {
+      const candidates = [
+        { ...localCandidate(), ineligibleReason: MEMORY_SHORTAGE },
+        miniCandidate(0, unsafe),
+      ];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        refusal: unsafe,
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h.create({ title: "Review", message: "go" }).pipe(Effect.forkChild);
+      yield* h.blocked;
+      for (let i = 0; i < 5; i++) {
+        yield* h.notify;
+        yield* TestClock.adjust("100 millis");
+      }
+      expect(h.plans()).toBe(1);
+      candidates[1] = miniCandidate();
+      yield* TestClock.adjust("500 millis");
+      expect((yield* Fiber.join(waiting)).machineLabel).toBe("Mac Mini");
+      expect(h.attempts).toHaveLength(1);
+      expect(h.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("replans an offer expiring during placement without using the expired offer", () =>
+    Effect.gen(function* () {
+      const candidate = miniCandidate();
+      candidate.capacity.expiresAt = 1;
+      const candidates = [localCandidate(), candidate];
+      const planned = yield* Deferred.make<void>();
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        onPlan: () => Deferred.doneUnsafe(planned, Effect.void),
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      yield* TestClock.adjust("1 milli");
+      const waiting = yield* h.create(pressureRequest).pipe(Effect.forkChild);
+      yield* Deferred.await(planned);
+      yield* TestClock.adjust("500 millis");
+      expect(h.reservations).toEqual([]);
+      candidates[1] = miniCandidate();
+      yield* TestClock.adjust("500 millis");
+      expect((yield* Fiber.join(waiting)).created).toBe(true);
+      expect(h.attempts).toHaveLength(1);
+    }),
+  );
 
   it.effect(
     "waits for a fresh named offer across a pressure publication gap and deduplicates after restart",

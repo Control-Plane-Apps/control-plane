@@ -152,7 +152,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
   const deliveries = Option.getOrNull(Option.map(sql, makeAgentPushQueries));
   const crypto = yield* Crypto.Crypto;
   // Protect clientRequestId lookups and their durable placement records.
-  const createLock = yield* AgentCreateLock;
+  const { lock: createLock, active } = yield* AgentCreateLock;
   const scheduleHandlers = yield* makeScheduleHandlers;
   const statusHandlers = yield* makeStatusHandlers;
   const taskHandlers = yield* makeTaskHandlers;
@@ -489,6 +489,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
         let retrying = false;
         let createdHere = false;
         let dispatchedTo: string | undefined;
+        let namedWait: { machineId: string; peerProjectId: string | null } | undefined;
         const attempt = Effect.gen(function* () {
           const manager = retrying ? yield* requireCurrentManager(initial) : initial;
           const { caller, project } = manager;
@@ -673,7 +674,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
 
           /** Where this agent runs: here, or a linked machine the settings allow. */
           const route = Effect.gen(function* () {
-            const named = input.machine?.trim();
+            const named = namedWait?.machineId ?? input.machine?.trim();
             const asksForLocal = named !== undefined && named.toLowerCase() === LOCAL_AGENT_MACHINE;
             // A receipt replay follows the original destination. A waiter must
             // also recheck readiness, settings and Project identity before retrying.
@@ -757,8 +758,21 @@ export const makeAgentHandlers = Effect.gen(function* () {
                 requested: named,
               })
               .pipe(Effect.mapError((error) => new AgentToolFailedError({ detail: error.detail })));
-            if (plan.decision.kind === "rejected")
+            if (plan.decision.kind === "rejected") {
+              // Resolve the label once, even before a shell or receipt exists.
+              namedWait ??= plan.namedWait;
               return yield* capacityFailure(plan.decision.detail, plan.decision.capacityDeferred);
+            }
+            if (named !== undefined)
+              namedWait ??= { machineId: plan.decision.machineId, peerProjectId: plan.peerProjectId };
+            if (
+              namedWait &&
+              (plan.decision.machineId !== namedWait.machineId ||
+                plan.peerProjectId !== namedWait.peerProjectId)
+            )
+              return yield* new AgentToolFailedError({
+                detail: "The named destination changed while waiting for capacity.",
+              });
             if (
               recorded &&
               (plan.decision.machineId !== recorded ||
@@ -940,12 +954,34 @@ export const makeAgentHandlers = Effect.gen(function* () {
         });
         // Parking is outside the create lock and uninterruptible dispatch.
         // Keep both generated and caller-supplied IDs stable across retries.
-        if (!admission) return yield* attempt;
-        return yield* admission.refill.retry(attempt, (error) => {
-          if (!isCapacityWait(error)) return false;
-          retrying = true;
-          return error.wake;
-        });
+        const run = admission
+          ? admission.refill.retry(attempt, (error) => {
+              if (!isCapacityWait(error)) return false;
+              retrying = true;
+              return error.wake;
+            })
+          : attempt;
+        if (input.clientRequestId === undefined) return yield* run;
+        // A second caller must not race a parked create to a different destination.
+        return yield* Effect.acquireUseRelease(
+          Effect.sync(() => {
+            if (active.has(threadId)) return false;
+            active.add(threadId);
+            return true;
+          }),
+          (owned) =>
+            owned
+              ? run
+              : Effect.fail(
+                  new AgentToolFailedError({
+                    detail: "This clientRequestId already has a create in progress.",
+                  }),
+                ),
+          (owned) =>
+            Effect.sync(() => {
+              if (owned) active.delete(threadId);
+            }),
+        );
       }),
 
     cp_agent_list: (input) =>

@@ -269,4 +269,7 @@ export const PlacedManagerRpcLive = Layer.effect(PlacedManagerRpc, makePlacedMan
   ),
 );
 
-export const AgentCreateLockLive = Layer.effect(AgentCreateLock, Semaphore.make(1));
+export const AgentCreateLockLive = Layer.effect(
+  AgentCreateLock,
+  Semaphore.make(1).pipe(Effect.map((lock) => ({ lock, active: new Set<string>() }))),
+);

@@ -40,7 +40,7 @@ import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
 import { capacityWake } from "./admissionRefill.ts";
-import { placeAgent, type PlacementDecision } from "./placement.ts";
+import { findRequested, placeAgent, type PlacementDecision } from "./placement.ts";
 import {
   isThreadBusy,
   remotePhase,
@@ -223,6 +223,7 @@ const canManage = (record: RemoteAgentRecord, sender: string, binding: ManagedBi
   binding.managedPeerProjectId === record.peerProjectId;
 
 export interface PlanResult {
+  readonly namedWait?: { machineId: string; peerProjectId: string | null };
   readonly decision: PlacementDecision;
   readonly peerProjectId: string | null;
   readonly allowLocalFallback: boolean;
@@ -942,8 +943,20 @@ const make = Effect.gen(function* () {
         candidates: inputs.candidates,
       };
       const decision = placeAgent({ ...selection, requested });
+      const waiting =
+        requested && decision.kind === "rejected" && decision.capacityDeferred
+          ? findRequested(requested, inputs.candidates)
+          : null;
       return {
         decision,
+        ...(waiting
+          ? {
+              namedWait: {
+                machineId: waiting.id,
+                peerProjectId: inputs.peerProjectIds.get(waiting.id) ?? null,
+              },
+            }
+          : {}),
         peerProjectId:
           decision.kind === "placed"
             ? (inputs.peerProjectIds.get(decision.machineId) ?? null)

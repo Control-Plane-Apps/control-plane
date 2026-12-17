@@ -38,10 +38,10 @@ function rejected(detail: string, allowed: readonly PlacementCandidate[]): Place
   return {
     kind: "rejected",
     detail,
-    ...(allowed.some((entry) => isCapacityShortage(entry.ineligibleReason))
-      ? { capacityDeferred: true as const }
-      : allowed.some((entry) => needsPublication(entry.ineligibleReason))
-        ? { capacityDeferred: "publication" as const }
+    ...(allowed.some((entry) => needsPublication(entry.ineligibleReason))
+      ? { capacityDeferred: "publication" as const }
+      : allowed.some((entry) => isCapacityShortage(entry.ineligibleReason))
+        ? { capacityDeferred: true as const }
         : {}),
   };
 }
@@ -52,7 +52,7 @@ export const normalizeMachineLabel = (label: string): string =>
     .toLowerCase()
     .replace(/[‘’]/g, "'");
 
-function findRequested(
+export function findRequested(
   requested: string,
   candidates: ReadonlyArray<PlacementCandidate>,
 ): PlacementCandidate | null {
@@ -109,7 +109,8 @@ export function placeAgent(input: {
       !offer ||
       !Number.isFinite(offer.headroom) ||
       offer.headroom < 1 ||
-      !(offer.expiresAt > input.now) ||
+      !Number.isSafeInteger(input.now) ||
+      offer.expiresAt <= 0 ||
       !Number.isSafeInteger(offer.expiresAt) ||
       offer.expiresAt - input.now > 15000 ||
       (candidate.id !== LOCAL_AGENT_MACHINE && offer.environmentId !== candidate.id)
@@ -119,6 +120,8 @@ export function placeAgent(input: {
       return { ...candidate, ineligibleReason: "not a verified development machine" };
     if (input.manager && offer.managerCapable !== true)
       return { ...candidate, ineligibleReason: "manager capability not verified" };
+    if (offer.expiresAt <= input.now)
+      return { ...candidate, ineligibleReason: "stale capacity decision" };
     return candidate;
   });
   const local = candidates.find((candidate) => candidate.id === LOCAL_AGENT_MACHINE);

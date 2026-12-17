@@ -327,6 +327,8 @@ describe("placement deferral", () => {
     const busy = { ...local(), ineligibleReason: CPU_SHORTAGE, capacity: null };
     const held = { ...local(), ineligibleReason: "capacity controller: hold", capacity: null };
     const peer = mini(0, MEMORY_SHORTAGE);
+    expect(place({ mode: "balanced" }, [busy, mini(0, "capacity controller: unsafe")]))
+      .toMatchObject({ kind: "rejected", capacityDeferred: "publication" });
     for (const decision of [
       place({ mode: "local" }, [busy]),
       place({ mode: "balanced" }, [held, peer]),
