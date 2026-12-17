@@ -418,6 +418,18 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       }),
   );
 
+  it.effect("requires a local launcher update even if protocol 3 names the current version", () =>
+    Effect.gen(function* () {
+      const { service, fs, statePath } = yield* makeHarness();
+      yield* service.install();
+      yield* fs.writeFileString(statePath, '{"protocol":3,"activeVersion":"1.2.3"}');
+      expect(yield* service.status).toMatchObject({
+        current: false,
+        installedVersion: "1.2.3",
+      });
+    }),
+  );
+
   it.effect("reports an unknown version for invalid service state", () =>
     Effect.gen(function* () {
       const { service, fs, statePath } = yield* makeHarness();

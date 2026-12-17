@@ -1,9 +1,9 @@
 import { expect, it } from "@effect/vitest";
 
-import { runServicePreflight } from "./servicePreflight.ts";
+import { decodeServicePreflightResult, runServicePreflight } from "./servicePreflight.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 
-it.each([1, 2])("blocks legacy launcher protocol %i", (launcherProtocol) => {
+it.each([1, 2, 3])("blocks legacy launcher protocol %i", (launcherProtocol) => {
   expect(
     runServicePreflight({
       databasePath: "/missing/state.sqlite",
@@ -16,6 +16,12 @@ it.each([1, 2])("blocks legacy launcher protocol %i", (launcherProtocol) => {
     reason:
       "This release requires a newer Control Plane service launcher. Update it on the server machine.",
   });
+});
+
+it("rejects a ready response from a protocol 3 target", () => {
+  expect(
+    decodeServicePreflightResult({ status: "ready", version: "1.2.3", launcherProtocol: 3 }),
+  ).toBeUndefined();
 });
 
 it("accepts the current launcher protocol", () => {
