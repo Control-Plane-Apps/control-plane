@@ -1,7 +1,6 @@
-import * as Http from "node:http";
 import { NodeHttpServer } from "@effect/platform-node";
 import { McpProtocol, McpServer } from "effect/unstable/ai";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
+import { HttpBody, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 import { McpInvocationContext } from "../../McpInvocationContext.ts";
 import { __testing as registry } from "../../McpSessionRegistry.ts";
 import { AgentsToolkitRegistrationLive } from "./handlers.ts";
@@ -125,7 +124,19 @@ const readMarker = (projectId: ProjectId) =>
     return assistant;
   });
 // Only the agents toolkit is mounted. Registry credentials are local to this fixture.
-const serve = Effect.gen(function* () {
+const decodeMcpResponse = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      id: Schema.Finite,
+      result: Schema.Struct({
+        isError: Schema.optionalKey(Schema.Boolean),
+        content: Schema.optionalKey(Schema.Array(Schema.Struct({ text: Schema.String }))),
+      }),
+    }),
+  ),
+);
+
+const serve = Effect.fnUntraced(function* (client: HttpClient.HttpClient) {
   const sessions = yield* registry.make();
   const middleware = HttpRouter.middleware<{ provides: McpInvocationContext }>()(
     Effect.succeed(
@@ -160,49 +171,44 @@ const serve = Effect.gen(function* () {
       providerInstanceId: CODEX,
       capabilities: new Set(["agents"]),
     });
-    return yield* Effect.promise(async () => {
-      const headers = new Headers({
-        authorization: config.authorizationHeader,
-        "mcp-protocol-version": "2025-06-18",
-        accept: "application/json, text/event-stream",
-        "content-type": "application/json",
+    const path = new URL(config.endpoint).pathname;
+    const headers: Record<string, string> = {
+      authorization: config.authorizationHeader,
+      "mcp-protocol-version": "2025-06-18",
+      accept: "application/json, text/event-stream",
+    };
+    const post = Effect.fnUntraced(function* (id: number, method: string, params: unknown) {
+      const response = yield* client.post(path, {
+        headers,
+        body: yield* HttpBody.json({ jsonrpc: "2.0", id, method, params }),
       });
-      async function post(id: number, method: string, params: unknown) {
-        const response = await fetch(config.endpoint, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-        });
-        expect(response.status).toBe(200);
-        const session = response.headers.get("mcp-session-id");
-        if (session) headers.set("mcp-session-id", session);
-        const text = await response.text();
-        const data = text.startsWith("{")
-          ? text
-          : text
-              .split("\n")
-              .find((line) => line.startsWith("data:"))
-              ?.slice(5);
-        if (!data) throw new Error("Missing MCP response");
-        const envelope = JSON.parse(data) as {
-          id: number;
-          result?: { isError?: boolean; content?: readonly { text: string }[] };
-        };
-        expect(envelope.id).toBe(id);
-        if (!envelope.result) throw new Error("MCP protocol error");
-        return envelope.result;
-      }
-      await post(1, "initialize", {
-        protocolVersion: "2025-06-18",
-        capabilities: {},
-        clientInfo: { name: "linked-status", version: "1" },
-      });
-      try {
-        return await post(2, "tools/call", { name: "cp_status_set", arguments: input });
-      } finally {
-        expect((await fetch(config.endpoint, { method: "DELETE", headers })).status).toBe(204);
-      }
+      expect(response.status).toBe(200);
+      const session = response.headers["mcp-session-id"];
+      if (session) headers["mcp-session-id"] = session;
+      const text = yield* response.text;
+      const data = text.startsWith("{")
+        ? text
+        : text
+            .split("\n")
+            .find((line) => line.startsWith("data:"))
+            ?.slice(5);
+      const envelope = yield* decodeMcpResponse(data);
+      expect(envelope.id).toBe(id);
+      return envelope.result;
     });
+    yield* post(1, "initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "linked-status", version: "1" },
+    });
+    return yield* post(2, "tools/call", { name: "cp_status_set", arguments: input }).pipe(
+      Effect.ensuring(
+        client.del(path, { headers }).pipe(
+          Effect.tap((response) => Effect.sync(() => expect(response.status).toBe(204))),
+          Effect.orDie,
+        ),
+      ),
+    );
   });
 });
 
@@ -312,6 +318,8 @@ it.effect(
   () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(NOW));
+      // Capture the MCP client before the home engine installs the synthetic peer client.
+      const mcpClient = yield* HttpClient.HttpClient;
       const guest = yield* Effect.provide(setupPeer, yield* Layer.build(Layer.fresh(TestEngine)));
       const now = Date.parse(NOW);
       const host = office(now);
@@ -452,7 +460,7 @@ it.effect(
             peerCreatedAt: NOW,
           },
         });
-        const set = yield* serve;
+        const set = yield* serve(mcpClient);
         const sql = yield* SqlClient.SqlClient;
         const snapshot = Effect.gen(function* () {
           return {
@@ -578,7 +586,7 @@ it.effect(
       }).pipe(Effect.provide(linked));
     }).pipe(
       Effect.scoped,
-      Effect.provide(NodeHttpServer.layer(Http.createServer, { host: "127.0.0.1", port: 0 })),
+      Effect.provide(NodeHttpServer.layerTest),
       Effect.provideService(HostTimeZoneSource, () => ({ zone: "UTC", processZone: "UTC" })),
     ),
 );
