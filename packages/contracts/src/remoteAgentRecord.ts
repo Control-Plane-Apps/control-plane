@@ -45,6 +45,15 @@ export const RemoteAgentQueuedSend = Schema.Struct({
   replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
   noResult: Schema.optionalKey(Schema.Literal(true)),
   revisionOf: Schema.optionalKey(TurnId),
+  /** A queued revision belongs to the placement whose edit was verified. */
+  revisionPlacement: Schema.optionalKey(
+    Schema.Struct({
+      createdAt: Schema.String,
+      peerCreatedAt: Schema.String,
+      machineId: Schema.String,
+      peerProjectId: Schema.String,
+    }),
+  ),
   queuedAt: Schema.String,
   baselineTurnId: Schema.optionalKey(Schema.NullOr(Schema.String)),
   sender: Schema.optionalKey(Schema.Struct({ id: Schema.String, title: Schema.String })),

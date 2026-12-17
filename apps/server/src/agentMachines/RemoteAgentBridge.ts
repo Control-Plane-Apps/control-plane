@@ -18,6 +18,7 @@ import {
   type TurnId,
   canManageAgent,
   type OrchestrationProjectShell,
+  type OrchestrationThread,
   type OrchestrationThreadShell,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -27,6 +28,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Struct from "effect/Struct";
+import * as Stream from "effect/Stream";
 import * as Random from "effect/Random";
 import type * as Scope from "effect/Scope";
 
@@ -76,6 +78,18 @@ export class RemoteAgentBridge extends Context.Service<
 const isBusyRecord = (record: RemoteAgentRecord) =>
   record.state === "pending" || record.state === "open";
 
+const peerCreatedAt = (record: RemoteAgentRecord) => record.peerCreatedAt ?? record.createdAt;
+
+const samePlacement = (a: RemoteAgentRecord, b: RemoteAgentRecord) =>
+  a.threadId === b.threadId &&
+  a.machineId === b.machineId &&
+  a.peerProjectId === b.peerProjectId &&
+  a.homeProjectId === b.homeProjectId &&
+  a.creatorThreadId === b.creatorThreadId &&
+  a.createdAt === b.createdAt &&
+  peerCreatedAt(a) === peerCreatedAt(b) &&
+  a.manager === b.manager;
+
 export const makeRemoteAgentBridge = Effect.gen(function* () {
   const machines = yield* AgentMachines;
   const remote = yield* RemoteAgents;
@@ -98,7 +112,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   ) =>
     store
       .update(record.threadId, (current) =>
-        current.machineId === record.machineId && !current.handoff ? change(current) : current,
+        samePlacement(current, record) && !current.handoff ? change(current) : current,
       )
       .pipe(Effect.ignore);
 
@@ -254,6 +268,22 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         createdAt,
       });
     }
+    const linkedResult =
+      resultTurnId &&
+      resolved.target === request.replyTo &&
+      !isRemotePeerRequestId(request.messageId) &&
+      !request.answeredPeerMessageId
+        ? {
+            peerCreatedAt: peerCreatedAt(record),
+            machineId: record.machineId,
+            projectId: ProjectId.make(record.peerProjectId),
+            requestId: MessageId.make(request.messageId),
+            turnId: resultTurnId,
+            recipient: resolved.target,
+          }
+        : undefined;
+    // A legacy result has no placement evidence. Only a new append can acknowledge it.
+    const before = linkedResult ? undefined : yield* engine.latestSequence;
     const appended = yield* engine
       .dispatch({
         type: "thread.message.user.append",
@@ -284,20 +314,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           source: {
             kind: "agent",
             threadId: ThreadId.make(record.threadId),
-            ...(resultTurnId &&
-            resolved.target === request.replyTo &&
-            !isRemotePeerRequestId(request.messageId) &&
-            !request.answeredPeerMessageId
-              ? {
-                  linkedResult: {
-                    machineId: record.machineId,
-                    projectId: ProjectId.make(record.peerProjectId),
-                    requestId: MessageId.make(request.messageId),
-                    turnId: resultTurnId,
-                    recipient: resolved.target,
-                  },
-                }
-              : {}),
+            ...(linkedResult ? { linkedResult } : {}),
             replyPath: [
               ...(request.replyPath ??
                 (resolved.target === request.replyTo &&
@@ -313,13 +330,44 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         createdAt,
       })
       .pipe(
-        Effect.as(true),
+        // The engine returns the original sequence on replay. A push id alone
+        // cannot distinguish two placements with the same thread and request.
+        Effect.flatMap(({ sequence }) =>
+          engine.readEvents(sequence - 1, 1).pipe(
+            Stream.runHead,
+            Effect.map(Option.getOrNull),
+            Effect.map((event) => {
+              if (
+                event?.type !== "thread.message-sent" ||
+                event.sequence !== sequence ||
+                event.commandId !== pushId ||
+                event.payload.threadId !== resolved.target ||
+                event.payload.messageId !== pushId ||
+                event.payload.role !== "user"
+              )
+                return false;
+              const source = event.payload.source;
+              if (source?.kind !== "agent" || source.threadId !== record.threadId) return false;
+              const prior = source.linkedResult;
+              if (!linkedResult) return !prior && before !== undefined && sequence > before;
+              if (!prior) return false;
+              return (
+                prior.machineId === linkedResult.machineId &&
+                prior.projectId === linkedResult.projectId &&
+                prior.peerCreatedAt === linkedResult.peerCreatedAt &&
+                prior.requestId === linkedResult.requestId &&
+                prior.turnId === linkedResult.turnId &&
+                prior.recipient === linkedResult.recipient
+              );
+            }),
+          ),
+        ),
         Effect.catchIf(isOrchestrationCommandRejection, (error) =>
           Effect.logWarning("remote agent result append rejected", {
             agentThreadId: record.threadId,
             targetThreadId: resolved.target,
             detail: error.message,
-          }).pipe(Effect.as(true)),
+          }).pipe(Effect.as(false)),
         ),
       );
     if (appended) yield* reactor.enqueueProject(resolved.project.id);
@@ -359,7 +407,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         machines
           .thread(record.machineId, record.threadId, limit, cursor)
           .pipe(Effect.orElseSucceed(() => Option.none()));
+      const matchesView = (thread: OrchestrationThread) =>
+        thread.id === view.id &&
+        thread.projectId === view.projectId &&
+        thread.createdAt === view.createdAt &&
+        thread.deletedAt === null &&
+        thread.archivedAt === null;
       let detail = yield* read(cursor ? 16 : 2);
+      if (Option.isSome(detail) && !matchesView(detail.value.thread)) return;
       // A busy peer may have moved beyond the two-turn window. Widen once
       // only when the peer actually advertises older history.
       if (
@@ -370,6 +425,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         !detail.value.thread.messages.some((m) => m.id === request.messageId)
       ) {
         detail = yield* read(16);
+        if (Option.isSome(detail) && !matchesView(detail.value.thread)) return;
       }
       const thread = Option.getOrNull(detail)?.thread;
       const recipient = yield* resolveRecipient(
@@ -385,15 +441,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       );
       const verified =
         !recipient.manager ||
-        (view.id === record.threadId &&
-          view.projectId === record.peerProjectId &&
-          view.createdAt === (record.peerCreatedAt ?? record.createdAt) &&
-          thread?.id === view.id &&
-          thread.projectId === view.projectId &&
-          thread.createdAt === view.createdAt &&
-          thread.deletedAt === null &&
-          thread.archivedAt === null &&
-          original?.source?.kind === "agent" &&
+        (original?.source?.kind === "agent" &&
           original.source.threadId === request.replyTo &&
           (original.source.replyTo === undefined || original.source.replyTo === request.replyTo));
       let text: string | null | undefined;
@@ -408,8 +456,6 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         text = null;
       } else if (
         thread &&
-        thread.id === record.threadId &&
-        thread.projectId === record.peerProjectId &&
         thread.latestTurn?.turnId === view.latestTurn?.turnId &&
         thread.latestTurn?.state === view.latestTurn?.state
       ) {
@@ -487,6 +533,22 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         wait.notified = true;
         return;
       }
+      // Holds block starting queued work. Manual resume needs the current result collected.
+      // A replacement may retain both request and turn ids while detail is in flight.
+      const latest = Option.getOrNull(yield* store.get(record.threadId));
+      if (
+        !latest ||
+        !samePlacement(latest, record) ||
+        latest.state !== record.state ||
+        latest.stoppingAt ||
+        latest.handoff ||
+        latest.inFlight?.messageId !== request.messageId ||
+        latest.inFlight.suppressed ||
+        latest.inFlight.replyTo !== request.replyTo ||
+        latest.inFlight.noResult ||
+        latest.inFlight.answeredPeerMessageId !== request.answeredPeerMessageId
+      )
+        return;
       const delivery = deliver(record, request, recipient, outcome, text, "", resultTurnId);
       // Return the effect to the caller so the child lock is released before
       // waiting for its manager. Admission rechecks both records under lock.
@@ -714,16 +776,20 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
 
     for (const observed of records) {
       let record = observed;
+      if (record.stoppingAt || record.handoff) continue;
+      const candidate = snapshot.success.threads.find((t) => t.id === record.threadId);
+      if (
+        candidate &&
+        (candidate.projectId !== record.peerProjectId ||
+          candidate.createdAt !== peerCreatedAt(record))
+      )
+        continue;
+      const thread = candidate?.archivedAt === null ? candidate : undefined;
       if (record.unreachableSince) {
         yield* update(record, (current) => Struct.omit(current, ["unreachableSince"]));
       }
-      const thread: OrchestrationThreadShell | undefined = snapshot.success.threads.find(
-        (candidate) => candidate.id === record.threadId && candidate.archivedAt === null,
-      );
-      if (record.stoppingAt || record.handoff) continue;
-      if (thread && thread.projectId !== record.peerProjectId) continue;
       if (record.manager && nextResult(record)) {
-        if (!thread || thread.createdAt !== (record.peerCreatedAt ?? record.createdAt)) continue;
+        if (!thread) continue;
         if (thread.settledAt !== null && !record.inFlight) {
           yield* reconcileSettledResult(record);
           continue;
@@ -738,8 +804,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           !recovered ||
           recovered.handoff ||
           recovered.stoppingAt ||
-          recovered.machineId !== machineId ||
-          recovered.peerProjectId !== record.peerProjectId ||
+          !samePlacement(recovered, record) ||
           recovered.state !== "open"
         )
           continue;
@@ -816,6 +881,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             const current = Option.getOrNull(yield* store.get(record.threadId));
             if (
               current &&
+              samePlacement(current, record) &&
+              !current.handoff &&
               !current.stoppingAt &&
               current.inFlight?.messageId === request?.messageId
             )
@@ -849,7 +916,6 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
               (record.manager !== true ||
                 stoppedResult ||
                 route.project.assistant?.scope === "global" ||
-                thread.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
                 thread.settledAt !== null ||
                 thread.pinnedAt === null ||
                 next.replyTo !== route.project.assistant?.coordinatorThreadId)) ||
