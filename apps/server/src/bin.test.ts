@@ -31,8 +31,13 @@ import { Command } from "effect/unstable/cli";
 import { afterAll, vi } from "vite-plus/test";
 
 import { cli, makeCli } from "./bin.ts";
+import {
+  decodeServicePreflightResult,
+  servicePreflightArguments,
+} from "./cloud/servicePreflight.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import {
+  SERVICE_LAUNCHER_CAPABILITY,
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
 } from "./cloud/serviceProtocol.ts";
@@ -76,6 +81,7 @@ const DisconnectedLauncherChildLayer = Layer.mergeAll(
     ...process.env,
     [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify({
       protocol: SERVICE_LAUNCHER_PROTOCOL,
+      launcherCapability: SERVICE_LAUNCHER_CAPABILITY,
       childVersion: packageJson.version,
     }),
   }),
@@ -437,6 +443,19 @@ const withLiveProjectCliServer = <A, E, R>(baseDir: string, run: () => Effect.Ef
   });
 
 it.layer(NodeServices.layer)("bin cli parsing", (it) => {
+  it.effect("requires the retained launcher capability on the service preflight command", () =>
+    Effect.gen(function* () {
+      const args = servicePreflightArguments(":memory:");
+      for (const flags of [args.slice(0, -2), [...args.slice(0, -1), "unknown"], args]) {
+        const { output } = yield* captureStdout(runCli(flags));
+        // @effect-diagnostics-next-line preferSchemaOverJson:off - CLI output is decoded by the launcher.
+        const result = decodeServicePreflightResult(JSON.parse(output));
+        assert.equal(result?.version, packageJson.version);
+        assert.equal(result?.status, flags === args ? "ready" : "blocked");
+      }
+    }),
+  );
+
   it.effect("accepts the built-in lowercase log-level flag values", () =>
     Effect.gen(function* () {
       const { output } = yield* captureStdout(runCli(["--log-level", "debug", "--version"]));

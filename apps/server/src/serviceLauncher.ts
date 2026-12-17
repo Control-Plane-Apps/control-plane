@@ -10,7 +10,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
-import { runtimePaths } from "./serviceReader.ts";
+import { runtimeIdentity, runtimePaths, verifiedServiceReader } from "./serviceReader.ts";
 import { pairSeal, registryPath, retainedEvidence, verifyRollback } from "./serviceRollback.ts";
 
 import type {
@@ -26,6 +26,7 @@ import {
   decodeServiceLauncherChildMessage,
   isExactServiceVersion,
   parseServiceState,
+  SERVICE_LAUNCHER_CAPABILITY,
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_STATE_FILE,
@@ -42,6 +43,7 @@ type ChildRole = "active" | "trial";
 
 interface ManagedChild {
   readonly version: string;
+  readonly identity: string;
   role: ChildRole;
   readonly process: NodeChildProcess.ChildProcess;
 }
@@ -254,19 +256,6 @@ export async function writeServiceState(filePath: string, state: ServiceState): 
   }
 }
 
-async function runtimeExists(baseDir: string, version: string): Promise<boolean> {
-  const paths = runtimePaths(baseDir, version);
-  try {
-    const [entry, sentinel] = await Promise.all([
-      NodeFSP.stat(paths.entryPath),
-      NodeFSP.readFile(paths.sentinelPath, "utf8"),
-    ]);
-    return entry.isFile() && sentinel.trim() === version;
-  } catch {
-    return false;
-  }
-}
-
 function terminalUpdate<S extends TerminalStatus>(input: {
   readonly pending: PendingServiceUpdate;
   readonly status: S;
@@ -422,10 +411,10 @@ export class Launcher {
     }
     const update = this.#state.update;
     if (update?.status !== "pending") {
+      await this.#startChild(this.#state.activeVersion, "active", update);
       if (update !== undefined) {
         await discardDatabaseBackup(this.#baseDir, update.id).catch(() => undefined);
       }
-      await this.#startChild(this.#state.activeVersion, "active", update);
       return;
     }
     // Pending state alone cannot prove a trial never ran. Never recreate a
@@ -436,7 +425,7 @@ export class Launcher {
       await this.#returnToPrevious(update, "failed", "rollback-interrupted");
       return;
     }
-    if (!(await runtimeExists(this.#baseDir, update.targetVersion))) {
+    if (!(await runtimeIdentity(this.#baseDir, update.targetVersion))) {
       await this.#returnToPrevious(update, "failed", "target-runtime-missing");
       return;
     }
@@ -453,6 +442,11 @@ export class Launcher {
       return;
     }
     try {
+      // Recovery may outlive the launcher's original preflight. Keep the
+      // snapshot if the return executable is no longer a compatible reader.
+      if (!(await verifiedServiceReader(this.#baseDir, pending.fromVersion))) {
+        throw new Error("Unverified return reader.");
+      }
       await this.#startChild(pending.targetVersion, "trial", pending);
     } catch {
       await this.#returnToPrevious(pending, "failed", "candidate-start-failed");
@@ -461,13 +455,17 @@ export class Launcher {
 
   async #startChild(version: string, role: ChildRole, update?: ServiceUpdateRecord): Promise<void> {
     if (this.#stopping) return;
-    if (!(await runtimeExists(this.#baseDir, version))) {
-      throw new Error(`Selected t3@${version} runtime is missing or incomplete.`);
+    const identity = await verifiedServiceReader(this.#baseDir, version);
+    if (!identity) {
+      throw new Error(
+        `Selected t3@${version} runtime is missing, incomplete or an unverified reader.`,
+      );
     }
     if (this.#stopping) return;
     const paths = runtimePaths(this.#baseDir, version);
     const context: ServiceLauncherContext = {
       protocol: SERVICE_LAUNCHER_PROTOCOL,
+      launcherCapability: SERVICE_LAUNCHER_CAPABILITY,
       childVersion: version,
       ...(update === undefined ? {} : { update }),
     };
@@ -492,6 +490,7 @@ export class Launcher {
 
     const managed: ManagedChild = {
       version,
+      identity,
       role,
       process: child,
     };
@@ -551,8 +550,12 @@ export class Launcher {
       await reject("The requested database path is not absolute.");
       return;
     }
-    if (!(await runtimeExists(this.#baseDir, message.targetVersion))) {
-      await reject("The requested target runtime is missing or incomplete.");
+    const [previous, target] = await Promise.all([
+      verifiedServiceReader(this.#baseDir, child.version),
+      verifiedServiceReader(this.#baseDir, message.targetVersion),
+    ]);
+    if (previous !== child.identity || !target) {
+      await reject("Unable to verify both service readers. Update the service locally.");
       return;
     }
 
@@ -566,16 +569,38 @@ export class Launcher {
     const next: ServiceState = { ...this.#state, update: pending };
     await writeServiceState(this.#statePath, next);
     this.#state = next;
-    await sendMessage(child.process, { type: "update-accepted", updateId: pending.id });
-    this.#timer = setTimeout(() => this.#enqueue(() => this.#beginTrial(child)), HANDOFF_DELAY_MS);
+    this.#timer = setTimeout(
+      () => this.#enqueue(() => this.#beginTrial(child, target)),
+      HANDOFF_DELAY_MS,
+    );
   }
 
-  async #beginTrial(child: ManagedChild): Promise<void> {
+  async #beginTrial(child: ManagedChild, target: string): Promise<void> {
     const pending = this.#state.update;
     if (this.#child !== child || child.role !== "active" || pending?.status !== "pending") {
       return;
     }
     this.#timer = undefined;
+    // The active child can keep serving during the handoff delay. Never stop
+    // it if either verified executable has since been replaced.
+    const [previousIdentity, targetIdentity] = await Promise.all([
+      runtimeIdentity(this.#baseDir, child.version),
+      runtimeIdentity(this.#baseDir, pending.targetVersion),
+    ]);
+    if (previousIdentity !== child.identity || targetIdentity !== target) {
+      const update = terminalUpdate({ pending, status: "failed", reason: "runtime-changed" });
+      const next = { ...this.#state, update };
+      await writeServiceState(this.#statePath, next);
+      this.#state = next;
+      await sendMessage(child.process, {
+        type: "update-rejected",
+        reason: "A service runtime changed during handoff. Verify the installation and retry.",
+      });
+      return;
+    }
+    // Acceptance is final for the client. Keep its request open until drift
+    // can no longer cancel the handoff and leave the same server running.
+    await sendMessage(child.process, { type: "update-accepted", updateId: pending.id });
     this.#child = null;
     await terminateChild(child.process);
     await this.#startTrial(pending);
@@ -596,6 +621,10 @@ export class Launcher {
       throw new Error("Trial child reported prepared for an unexpected update.");
     }
     this.#clearTimer();
+    if (child.identity !== (await runtimeIdentity(this.#baseDir, child.version))) {
+      await this.#returnToPrevious(pending, "rolled-back", "runtime-changed", child);
+      return;
+    }
     const committed = terminalUpdate({ pending, status: "committed" });
     const next: ServiceState = {
       ...this.#state,
@@ -667,8 +696,8 @@ export class Launcher {
     };
     await writeServiceState(this.#statePath, next);
     this.#state = next;
-    await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
     await this.#startChild(next.activeVersion, "active", outcome);
+    await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
   }
 }
 

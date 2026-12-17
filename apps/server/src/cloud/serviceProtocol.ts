@@ -3,6 +3,8 @@ import type { ServerSelfUpdateOutcome } from "@t3tools/contracts";
 // Protocol 4 requires the launcher to verify retained dispatch evidence before rollback.
 // Launchers survive self-updates, so protocol 3 needs a local service update first.
 export const SERVICE_LAUNCHER_PROTOCOL = 4 as const;
+// Early protocol 4 launchers lack the retained evidence and reader checks.
+export const SERVICE_LAUNCHER_CAPABILITY = "retained-evidence-v1" as const;
 export const SERVICE_LAUNCHER_CONTEXT_ENV = "T3_SERVICE_LAUNCHER_CONTEXT";
 export const SERVICE_STATE_FILE = "service-state.json";
 /** Written by the launcher just before an explicit stop kills its child, so
@@ -34,6 +36,7 @@ export interface ServiceState {
 /** Context is copied from launcher-owned state when a child is spawned. */
 export interface ServiceLauncherContext {
   readonly protocol: typeof SERVICE_LAUNCHER_PROTOCOL;
+  readonly launcherCapability: typeof SERVICE_LAUNCHER_CAPABILITY;
   readonly childVersion: string;
   readonly update?: ServiceUpdateRecord;
 }
@@ -213,6 +216,7 @@ export function decodeServiceLauncherContext(value: string): ServiceLauncherCont
   if (
     !isRecord(parsed) ||
     parsed.protocol !== SERVICE_LAUNCHER_PROTOCOL ||
+    parsed.launcherCapability !== SERVICE_LAUNCHER_CAPABILITY ||
     typeof parsed.childVersion !== "string" ||
     !isExactServiceVersion(parsed.childVersion)
   ) {
@@ -231,6 +235,7 @@ export function decodeServiceLauncherContext(value: string): ServiceLauncherCont
   }
   return {
     protocol: SERVICE_LAUNCHER_PROTOCOL,
+    launcherCapability: SERVICE_LAUNCHER_CAPABILITY,
     childVersion: parsed.childVersion,
     ...(update === undefined ? {} : { update }),
   };
