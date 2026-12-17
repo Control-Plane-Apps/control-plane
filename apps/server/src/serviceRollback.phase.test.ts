@@ -1,9 +1,11 @@
-import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { afterEach, it, vi } from "vite-plus/test";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeSqlite from "node:sqlite";
+import { it } from "@effect/vitest";
+import { afterEach, vi } from "vite-plus/test";
 import * as reader from "./serviceReader.ts";
 
 import { backupDatabaseOnce, restoreDatabaseBackup } from "./serviceLauncher.ts";
@@ -28,7 +30,7 @@ const supersede = `UPDATE agent_phase_admission SET sequence = 2, observation_id
   inspection_json = '{"observationId":"obs2","sequence":2,"claims":[]}'`;
 
 function execute(path: string, sql: string) {
-  const db = new DatabaseSync(path);
+  const db = new NodeSqlite.DatabaseSync(path);
   try {
     db.exec(sql);
   } finally {
@@ -36,9 +38,11 @@ function execute(path: string, sql: string) {
   }
 }
 
-async function fixture(initial: string) {
-  const base = mkdtempSync(join(tmpdir(), "phase-rollback-"));
-  const dbPath = join(base, "state.sqlite");
+const fixture = Effect.fnUntraced(function* (initial: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const base = yield* fs.makeTempDirectoryScoped({ prefix: "phase-rollback-" });
+  const dbPath = path.join(base, "state.sqlite");
   const update = {
     id: "test",
     status: "pending",
@@ -46,31 +50,24 @@ async function fixture(initial: string) {
     targetVersion: "0.0.122",
     dbPath,
   } as const;
-  const directory = join(base, "runtime", "db-backup", update.id);
-  const cleanup = () => rmSync(base, { recursive: true, force: true });
-  try {
-    execute(
-      dbPath,
-      `CREATE TABLE orchestration_command_receipts(
+  const directory = path.join(base, "runtime", "db-backup", update.id);
+  execute(
+    dbPath,
+    `CREATE TABLE orchestration_command_receipts(
       command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status,error);
       ${initial}`,
-    );
-    await backupDatabaseOnce(base, update);
-    return {
-      update,
-      directory,
-      mutate: (sql: string) => execute(dbPath, sql),
-      restore: () => restoreDatabaseBackup(base, update),
-      retryBackup: () => backupDatabaseOnce(base, update),
-      current: () => readFileSync(dbPath),
-      snapshot: () => readFileSync(join(directory, "database")),
-      cleanup,
-    };
-  } catch (error) {
-    cleanup();
-    throw error;
-  }
-}
+  );
+  yield* Effect.promise(() => backupDatabaseOnce(base, update));
+  return {
+    update,
+    directory,
+    mutate: (sql: string) => execute(dbPath, sql),
+    restore: () => restoreDatabaseBackup(base, update),
+    retryBackup: () => backupDatabaseOnce(base, update),
+    current: () => fs.readFile(dbPath),
+    snapshot: () => fs.readFile(path.join(directory, "database")),
+  };
+});
 
 for (const [name, initial] of [
   ["legacy database", ""],
@@ -78,26 +75,24 @@ for (const [name, initial] of [
   ["inspection", inspected],
   ["tombstone", tombstone],
 ] as const) {
-  it(`allows compatible phase recovery with ${name}`, async () => {
-    const f = await fixture(initial);
-    try {
+  it.live(`allows compatible phase recovery with ${name}`, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture(initial);
       if (initial === inspected || initial === tombstone) {
         vi.spyOn(reader, "trustedServiceReader").mockResolvedValue(true);
       }
-      const original = f.snapshot();
-      const witness = await retainedEvidence(f.update);
+      const original = yield* f.snapshot();
+      const witness = yield* Effect.promise(() => retainedEvidence(f.update));
       f.mutate("CREATE TABLE trial_only(value)");
-      assert.notDeepEqual(f.current(), original);
-      assert.equal(await retainedEvidence(f.update), witness);
-      await f.retryBackup();
-      await f.restore();
-      assert.deepEqual(f.current(), original);
-      await f.restore();
-      assert.deepEqual(f.current(), original);
-    } finally {
-      f.cleanup();
-    }
-  });
+      NodeAssert.notDeepEqual(yield* f.current(), original);
+      NodeAssert.equal(yield* Effect.promise(() => retainedEvidence(f.update)), witness);
+      yield* Effect.promise(() => f.retryBackup());
+      yield* Effect.promise(() => f.restore());
+      NodeAssert.deepEqual(yield* f.current(), original);
+      yield* Effect.promise(() => f.restore());
+      NodeAssert.deepEqual(yield* f.current(), original);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 }
 
 for (const [name, initial, change] of [
@@ -118,100 +113,100 @@ for (const [name, initial, change] of [
   ["observation", inspected, "UPDATE agent_phase_admission SET observation_id = 'obs2'"],
   ["inspection payload", inspected, "UPDATE agent_phase_admission SET inspection_json = '{}'"],
 ] as const) {
-  it(`preserves both databases on phase drift: ${name}`, async () => {
-    const f = await fixture(initial);
-    try {
-      const original = f.snapshot();
-      const witness = await retainedEvidence(f.update);
+  it.live(`preserves both databases on phase drift: ${name}`, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture(initial);
+      const original = yield* f.snapshot();
+      const witness = yield* Effect.promise(() => retainedEvidence(f.update));
       f.mutate(change);
-      const trial = f.current();
-      assert.notEqual(await retainedEvidence(f.update), witness);
-      await assert.rejects(verifyRollback(f.directory, f.update), /dispatch evidence changed/);
-      await assert.rejects(f.retryBackup(), /dispatch evidence changed/);
-      await assert.rejects(f.restore(), /dispatch evidence changed/);
-      assert.deepEqual(f.current(), trial);
-      assert.deepEqual(f.snapshot(), original);
-    } finally {
-      f.cleanup();
-    }
-  });
+      const trial = yield* f.current();
+      NodeAssert.notEqual(yield* Effect.promise(() => retainedEvidence(f.update)), witness);
+      yield* Effect.promise(() =>
+        NodeAssert.rejects(verifyRollback(f.directory, f.update), /dispatch evidence changed/),
+      );
+      yield* Effect.promise(() => NodeAssert.rejects(f.retryBackup(), /dispatch evidence changed/));
+      yield* Effect.promise(() => NodeAssert.rejects(f.restore(), /dispatch evidence changed/));
+      NodeAssert.deepEqual(yield* f.current(), trial);
+      NodeAssert.deepEqual(yield* f.snapshot(), original);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 }
 
-it("rejects a restore retry when both copies agree but the retained phase witness differs", async () => {
-  const f = await fixture(inspected);
-  try {
-    f.mutate(invalidate);
-    await assert.rejects(f.restore(), /dispatch evidence changed/);
-    f.mutate(`DELETE FROM agent_phase_admission; ${inspection}; CREATE TABLE trial_only(value)`);
-    vi.spyOn(reader, "trustedServiceReader").mockResolvedValue(true);
-    await verifyRollback(f.directory, f.update);
-    const trial = f.current();
-    await assert.rejects(f.restore(), /retained evidence changed or missing/);
-    assert.deepEqual(f.current(), trial);
-  } finally {
-    f.cleanup();
-  }
-});
+it.live(
+  "rejects a restore retry when both copies agree but the retained phase witness differs",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* fixture(inspected);
+      f.mutate(invalidate);
+      yield* Effect.promise(() => NodeAssert.rejects(f.restore(), /dispatch evidence changed/));
+      f.mutate(`DELETE FROM agent_phase_admission; ${inspection}; CREATE TABLE trial_only(value)`);
+      vi.spyOn(reader, "trustedServiceReader").mockResolvedValue(true);
+      yield* Effect.promise(() => verifyRollback(f.directory, f.update));
+      const trial = yield* f.current();
+      yield* Effect.promise(() =>
+        NodeAssert.rejects(f.restore(), /retained evidence changed or missing/),
+      );
+      NodeAssert.deepEqual(yield* f.current(), trial);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
-it("rechecks phase evidence under the SQLite writer lock before replacement", async () => {
-  const f = await fixture(inspected);
-  try {
-    const witness = await retainedEvidence(f.update);
+it.live("rechecks phase evidence under the SQLite writer lock before replacement", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture(inspected);
+    const witness = yield* Effect.promise(() => retainedEvidence(f.update));
     vi.spyOn(reader, "trustedServiceReader").mockResolvedValue(true);
-    await verifyRollback(f.directory, f.update, undefined, witness);
-    const db = new DatabaseSync(f.update.dbPath);
+    yield* Effect.promise(() => verifyRollback(f.directory, f.update, undefined, witness));
+    const db = new NodeSqlite.DatabaseSync(f.update.dbPath);
     try {
       db.exec(`BEGIN EXCLUSIVE; ${invalidate}`);
-      await assert.rejects(
-        verifyRollback(f.directory, f.update, undefined, witness, db),
-        /retained evidence changed or missing/,
+      yield* Effect.promise(() =>
+        NodeAssert.rejects(
+          verifyRollback(f.directory, f.update, undefined, witness, db),
+          /retained evidence changed or missing/,
+        ),
       );
     } finally {
       db.close();
     }
-  } finally {
-    f.cleanup();
-  }
-});
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 for (const [name, initial] of [
   ["inspection", inspected],
   ["tombstone", tombstone],
 ] as const) {
-  it(`requires compatible trial and previous readers independently for a retained ${name}`, async () => {
-    const f = await fixture(initial);
-    try {
-      f.mutate("CREATE TABLE trial_only(value)");
-      const trial = f.current();
-      const blocked = /phase admission reader/;
-      await assert.rejects(f.retryBackup(), blocked);
-      const trust = vi
-        .spyOn(reader, "trustedServiceReader")
-        .mockImplementation(async (_, version) => version === f.update.targetVersion);
-      await f.retryBackup();
-      await assert.rejects(f.restore(), blocked);
-      assert.deepEqual(f.current(), trial);
-      trust.mockImplementation(async (_, version) => version === f.update.fromVersion);
-      await f.restore();
-      assert.deepEqual(f.current(), f.snapshot());
-    } finally {
-      f.cleanup();
-    }
-  });
+  it.live(
+    `requires compatible trial and previous readers independently for a retained ${name}`,
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture(initial);
+        f.mutate("CREATE TABLE trial_only(value)");
+        const trial = yield* f.current();
+        const blocked = /phase admission reader/;
+        yield* Effect.promise(() => NodeAssert.rejects(f.retryBackup(), blocked));
+        const trust = vi
+          .spyOn(reader, "trustedServiceReader")
+          .mockImplementation(async (_, version) => version === f.update.targetVersion);
+        yield* Effect.promise(() => f.retryBackup());
+        yield* Effect.promise(() => NodeAssert.rejects(f.restore(), blocked));
+        NodeAssert.deepEqual(yield* f.current(), trial);
+        trust.mockImplementation(async (_, version) => version === f.update.fromVersion);
+        yield* Effect.promise(() => f.restore());
+        NodeAssert.deepEqual(yield* f.current(), yield* f.snapshot());
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 }
 
-it("compares every request in key order without losing SQLite integer precision", async () => {
-  const second = `INSERT INTO agent_phase_admission VALUES
+it.live("compares every request in key order without losing SQLite integer precision", () =>
+  Effect.gen(function* () {
+    const second = `INSERT INTO agent_phase_admission VALUES
     ('z', '["z"]', 1, 9007199254740992, 'last', NULL)`;
-  const f = await fixture(`${inspected}; ${second}`);
-  try {
+    const f = yield* fixture(`${inspected}; ${second}`);
     vi.spyOn(reader, "trustedServiceReader").mockResolvedValue(true);
-    const witness = await retainedEvidence(f.update);
+    const witness = yield* Effect.promise(() => retainedEvidence(f.update));
     f.mutate(`DELETE FROM agent_phase_admission; ${second}; ${inspection}`);
-    await verifyRollback(f.directory, f.update, undefined, witness);
+    yield* Effect.promise(() => verifyRollback(f.directory, f.update, undefined, witness));
     f.mutate("UPDATE agent_phase_admission SET sequence = sequence + 1 WHERE request_id = 'z'");
-    await assert.rejects(f.restore(), /dispatch evidence changed/);
-  } finally {
-    f.cleanup();
-  }
-});
+    yield* Effect.promise(() => NodeAssert.rejects(f.restore(), /dispatch evidence changed/));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
