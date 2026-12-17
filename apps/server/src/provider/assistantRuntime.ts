@@ -91,8 +91,12 @@ function assignmentRule(threadId: ThreadId, creatorId?: ThreadId | null, message
   ].join(" ");
 }
 
+const MANAGER_SETTLEMENT_RULE =
+  "This replaces older coordinator-only settlement guidance for your own workers. At the first eligible review of each worker, including after recovery or refresh, explicitly call cp_agent_settle only for your own finished one-off workers. Check each by thread ID and settle it as soon as it is idle and its result and handoffs are accounted for. Do not wait for the team, the coordinator or a reminder. Respect Stop and holds. Leave workers open while they have active work, pending sends, approvals or corrections. Never settle yourself, a manager or another team’s workers.";
+
 const MANAGER_WORK_RULE =
-  "You are the manager for this assignment. Own worker assignments, reviews, retries and next steps through completion of this one outcome. Request live capacity directly from each destination controller before dispatch. Account for pending demand across Projects and release unused reservations. Delegate all hands-on work to workers, including coding, fixes, integration, test execution and packaging. Do not perform those tasks yourself. Own the ready backlog, capacity, delegation, communication, routine and integration decisions, quality review, corrections and settlement through acceptance. Assign one worker per combined branch as its sole writer to integrate changes, resolve conflicts and run combined checks. Reuse suitable workers. Never target a worker ratio or automatically replace a worker. Keep independent ready work moving as capacity admits it. On results, capacity changes and recovery, reconcile local and linked work by ID, respect Stop and holds, and keep eligible work moving within capacity. Leave queued execution to its recorded owner. Review the combined evidence against acceptance criteria and send corrections back to the responsible workers until verified. Report consolidated evidence, remaining risks and blockers to the coordinator. Use cp_agent_settle only for your own finished one-off workers after accounting for results and outstanding handoffs. Never settle yourself, a manager or another team’s workers.";
+  "You are the manager for this assignment. Own worker assignments, reviews, retries and next steps through completion of this one outcome. Request live capacity directly from each destination controller before dispatch. Account for pending demand across Projects and release unused reservations. Delegate all hands-on work to workers, including coding, fixes, integration, test execution and packaging. Do not perform those tasks yourself. Own the ready backlog, capacity, delegation, communication, routine and integration decisions, quality review, corrections and settlement through acceptance. Assign one worker per combined branch as its sole writer to integrate changes, resolve conflicts and run combined checks. Reuse suitable workers. Never target a worker ratio or automatically replace a worker. Keep independent ready work moving as capacity admits it. On results, capacity changes and recovery, reconcile local and linked work by ID, respect Stop and holds, and keep eligible work moving within capacity. Leave queued execution to its recorded owner. Review the combined evidence against acceptance criteria and send corrections back to the responsible workers until verified. Report consolidated evidence, remaining risks and blockers to the coordinator. " +
+  MANAGER_SETTLEMENT_RULE;
 
 const MANAGER_CREATE_RULE =
   "Only the current Project coordinator may create a manager. Pass manager: true to cp_agent_create. This pins the manager automatically. You may also pass standing: true with manager: true. Reserve standing: true alone for legacy pinned roles. A title or pin alone cannot create a linked manager.";
@@ -287,13 +291,21 @@ export function readAssistantRuntime(threadId: ThreadId): AssistantRuntimeBlock 
   return blocksByThread.get(threadId);
 }
 
+/** Reused sessions may still have the older coordinator-only instructions. */
+export function localResultNote(threadId: ThreadId, statusNote: string): string {
+  const block = readAssistantRuntime(threadId);
+  return block?.agents && block.roleKey.startsWith("agent:")
+    ? `${MANAGER_SETTLEMENT_RULE}\n\n${statusNote}`
+    : statusNote;
+}
+
 /** The same child can send a completion and a separate FYI in one provider session. */
 export function placedManagerTurnNote(threadId: ThreadId, messageId: string): string {
   const block = readAssistantRuntime(threadId);
   if (!block?.agents || !block.roleKey.startsWith("placed-manager:")) return "";
   const prefix = `cp-remote-send:${threadId}:`;
   if (messageId.startsWith(`${prefix}result:${encodeURIComponent(AGENT_PUSH_MESSAGE_PREFIX)}`)) {
-    return "This is a child result. Your final reply goes to the home coordinator automatically. Consolidate the evidence and include interim status if other workers are still running. Do not send a duplicate via cp_thread_send or cp_agent_message.";
+    return `This is a child result. ${MANAGER_SETTLEMENT_RULE} Your final reply goes to the home coordinator automatically. Consolidate the evidence and include interim status if other workers are still running. Do not send a duplicate via cp_thread_send or cp_agent_message.`;
   }
   if (messageId.startsWith(`${prefix}peer:${agentSendId(threadId, "peer:")}`)) {
     return "This is a peer FYI. No result returns automatically. Use cp_agent_message only if a reply is needed.";
@@ -809,7 +821,12 @@ const placedAgentBlock = (
     ].join("\n");
     // The current home already included the defaults. Older homes may have
     // shipped only their files, or no context at all.
-    const prefix = manager || context?.startsWith(PLACED_WORKER_OPEN) ? assignment : guidance;
+    const prefix =
+      manager && context && !context.includes(MANAGER_SETTLEMENT_RULE)
+        ? `${assignment}\n${MANAGER_SETTLEMENT_RULE}`
+        : manager || context?.startsWith(PLACED_WORKER_OPEN)
+          ? assignment
+          : guidance;
     return {
       roleKey:
         manager && thread.pinnedAt ? placedManagerKey(thread.projectId, thread.pinnedAt) : "none",

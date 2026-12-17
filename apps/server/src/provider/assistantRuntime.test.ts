@@ -101,6 +101,7 @@ effectIt.effect(
         for (const form of ["inline", "pointer"] as const) {
           expect(runtime(form)).toContain("coordinator (threadId successor)");
           expect(runtime(form)).toContain("resolve conflicts and run combined checks");
+          expect(runtime(form)).toContain("first eligible review");
           expect(runtime(form)).toContain("send corrections back to the responsible workers");
           expect(transferred?.[form]).toContain("Original request ID: request-1.");
           expect(transferred?.[form]).not.toContain("coordinator (threadId coordinator)");
@@ -350,6 +351,11 @@ describe("buildAssistantRuntimeBlock", () => {
       expect(manager?.[form]).toContain(
         "cp_agent_settle only for your own finished one-off workers",
       );
+      expect(manager?.[form]).toContain("first eligible review");
+      expect(manager?.[form]).toContain("Do not wait for the team, the coordinator or a reminder");
+      expect(manager?.[form]).toContain("pending sends");
+      expect(manager?.[form]).toContain("approvals or corrections");
+      expect(coordinator?.[form]).not.toContain("first eligible review");
       expect(worker?.[form]).not.toContain("cp_agent_settle");
     }
   });
