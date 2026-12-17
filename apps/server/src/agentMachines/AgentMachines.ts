@@ -523,6 +523,7 @@ const make = Effect.gen(function* () {
             : id === settings.singleMachineId)
         );
       });
+      const requestingHome = project.manager ? yield* environment.getEnvironmentId : undefined;
       const peerProjectIds = new Map<string, string>();
       const remote = yield* Effect.forEach(
         enabled,
@@ -577,7 +578,13 @@ const make = Effect.gen(function* () {
                     const offer = result.success.capacity;
                     if (offer?.environmentId === id)
                       capacity = project.manager
-                        ? { ...offer, managerCapable: result.success.managerLink }
+                        ? {
+                            ...offer,
+                            managerCapable:
+                              result.success.managerLink &&
+                              requestingHome !== undefined &&
+                              result.success.boundHomeEnvironmentId === requestingHome,
+                          }
                         : offer;
                     else
                       reason ??= offer
