@@ -97,8 +97,16 @@ def authorize(d, c, pid, uid, generation):
     transient = office.io_transient(report["ioPressureV1"])
     mode, cap = d.decide(sample)
     high, hard = d.limits()
+    if profile().machine == "Office-1":
+        require(0 < office.uint(sample.get("budget")) == office.uint(report.get("budget")))
+    else:
+        # Office-2 reports measured Linux memory without a separate budget.
+        total = office.uint(sample.get("total"))
+        require("budget" not in sample and "budget" not in report
+                and 31 * office.G <= total <= 32 * office.G
+                and total == office.uint(report.get("total")))
     require(mode == "idle" and 0 < high <= hard and [high, hard] == report["limits"]
-            and sample["budget"] == report["budget"] and sample["host"] == report["host"]
+            and sample["host"] == report["host"]
             and not inventory["unknown"] and not sample["pressure"]
             and sample["dev"] + sample["protected"] <= min(high, cap)
             and sample["used"] + sample["protected"] + sample["swap_charge"] + d.GUARD <= hard)

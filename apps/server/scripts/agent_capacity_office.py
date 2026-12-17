@@ -53,8 +53,8 @@ ROOT = Path("/sys/fs/cgroup")
 DEV = ROOT / "system.slice/control-plane-agent.service"
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 HOSTS = {
-    "Office-1": ("office1", "C", "5c5a0f0b70d3e7609ba0a155f1ce4f49b968658e9244b47eb1a1d0207c4b029e"),
-    "Office-2": ("nickpc", "D", "17be61e97030efee716289982e39aad6596bb929190e3f430d0b37ee1421507c"),
+    "Office-1": ("office1", "C", "c108d0868dd48bd4b120e1eda18b6ab2893ee169f5f1be98b1fa1caff3a50d33"),
+    "Office-2": ("nickpc", "D", "8db0a3cdc7c78b2c1fe6f84106dd59095d3637f7f3351cb09f9aecfbf58a9eaa"),
 }
 
 
@@ -266,8 +266,8 @@ def helper(machine):
     import subprocess
     user = pwd.getpwnam("cpagent")
     digest = {
-        "Office-1": "77ac8181c5db2becb68d528b5491eef71b6a97632df05176e5816db4a9521153",
-        "Office-2": "6bb095f5c46b02d5927dad3fae826e664a2afcbd3edb226a8054a4a2506616c1",
+        "Office-1": "59b16faef334560f8d09483087d89786209431ed3ea7d2be75f0297f22d2bcab",
+        "Office-2": "28b57c26e1e20468c979db0c3c22b9da8d83fd9031892b616b47b94a529b884c",
     }[machine]
     check = """import hashlib, sys
 path, digest = sys.argv[1:]

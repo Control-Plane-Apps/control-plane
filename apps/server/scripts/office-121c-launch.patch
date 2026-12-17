@@ -1,6 +1,6 @@
 --- a/broker.py
 +++ b/broker.py
-@@ -78,6 +78,10 @@
+@@ -93,6 +93,10 @@
          if not probe and list((high,hard))!=status['limits']:
              return False
 +        from agent_capacity_hooks import book_peer
@@ -12,14 +12,14 @@
 +            return book_peer(pid,peak,other)
          # Reserve the entire new scope before returning permission to exec.
          limit=((peak+4095)//4096)*4096+d.Q
-@@ -90,4 +94,6 @@
+@@ -109,4 +113,6 @@
                  return False
              expected=(min(high,cap-limit-d.G),cap-limit)
 +        if not book_peer(pid,peak,other):
 +            return False
          if not probe:
              d.transition()
-@@ -118,4 +124,7 @@
+@@ -137,4 +143,7 @@
      with os.fdopen(os.pidfd_open(pid),'rb') as peer:
          request=json.loads(sock.recv(256))
 +        if "launchGeneration" in request:

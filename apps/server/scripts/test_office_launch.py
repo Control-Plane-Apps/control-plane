@@ -128,7 +128,8 @@ class Boundary(unittest.TestCase):
                 sock.sendall.assert_called_once()
                 broker.fcntl.flock(contender, broker.fcntl.LOCK_EX | broker.fcntl.LOCK_NB)
 
-    def test_final_controller_recheck(self):
+    @contextmanager
+    def controller(self, host):
         d, c = Mock(), Mock(UID=1)
         report = dict(generation=GEN, protocol=121, mode="idle", pressure=False,
                       ioPressureV1=CLEAR, ioHistory={"at": 100},
@@ -144,12 +145,43 @@ class Boundary(unittest.TestCase):
         d.decide.return_value = ("idle", 50)
         def check():
             return broker.authorize(d, c, 10, 1, GEN)
-        with patch.object(broker, "reserve_cpu_locked", return_value=dict(
+        with patch.object(broker.socket, "gethostname", return_value=host), \
+                patch.object(broker, "reserve_cpu_locked", return_value=dict(
                 millicores=100, deadline=102, expiresAt=1002000)), \
                 patch.object(broker, "parent_watchdog", return_value=(3, 5)), \
                 patch.object(broker.time, "time_ns", return_value=1001000000000), \
                 patch.object(broker.time, "time", return_value=1001), \
                 patch.object(broker.time, "monotonic", return_value=101):
+            yield report, d, c, check
+
+    def test_host_memory_evidence(self):
+        with self.controller("office-1") as (report, d, _, check):
+            for row in (report, d.sample.return_value):
+                with patch.dict(row, budget=52), self.assertRaises(ValueError):
+                    check()
+            for row in (report, d.sample.return_value):
+                del row["budget"]
+            with self.assertRaises(ValueError):
+                check()
+        for host in ("office-2", "nickpc"):
+            with self.subTest(host=host), self.controller(host) as (report, d, _, check):
+                for row in (report, d.sample.return_value):
+                    del row["budget"]
+                    row["total"] = 32 * client.office.G
+                self.assertEqual(check()["generation"], GEN)
+                with patch.dict(report, ioPressureV1=SPIKE):
+                    self.assertTrue(check()["transientFits"])
+                for row in (report, d.sample.return_value):
+                    for invalid in (dict(total=31 * client.office.G), dict(total=None), dict(budget=53)):
+                        with patch.dict(row, invalid), self.assertRaises(ValueError):
+                            check()
+                for row in (report, d.sample.return_value):
+                    row["total"] = 30 * client.office.G
+                with self.assertRaises(ValueError):
+                    check()
+
+    def test_final_controller_recheck(self):
+        with self.controller("office-1") as (report, d, c, check):
             self.assertEqual(check()["generation"], GEN)
             for row in (report, d.sample.return_value):
                 with patch.dict(row, ioPressureV1=SPIKE):
