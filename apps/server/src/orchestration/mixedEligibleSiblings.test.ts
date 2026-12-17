@@ -14,6 +14,7 @@ import {
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
@@ -286,7 +287,20 @@ for (const { name, removed, oversized } of [
           }),
         ),
     });
-    const runtime = Layer.mergeAll(providerLayer(calls, sent), completion, RemoteAgentsLive).pipe(
+    const released = Deferred.makeUnsafe<Fiber.Fiber<unknown, unknown>>();
+    const providerCommands = providerLayer(calls, sent).pipe(
+      Layer.updateService(OrchestrationEngineService, (engine) => ({
+        ...engine,
+        dispatch: (command, options) => {
+          const dispatch = engine.dispatch(command, options);
+          if (options?.canceledPushSequence === undefined) return dispatch;
+          return dispatch.pipe(
+            Effect.tap(() => Effect.withFiber((fiber) => Deferred.succeed(released, fiber))),
+          );
+        },
+      })),
+    );
+    const runtime = Layer.mergeAll(providerCommands, completion, RemoteAgentsLive).pipe(
       Layer.provideMerge(machines),
       Layer.provideMerge(RemoteAgentStoreLive),
       Layer.provideMerge(Layer.merge(engineLayer, directory)),
@@ -353,7 +367,14 @@ for (const { name, removed, oversized } of [
       yield* results.enqueueProject(projectId);
       yield* results.drain;
       yield* commands.drain;
-      if (removed.length < siblings.length) yield* Deferred.await(sent);
+      if (removed.length === siblings.length) {
+        // The command drain stops at the fork. Join the send that released
+        // the canceled startup before checking that it never called the provider.
+        const delivery = yield* Deferred.await(released);
+        yield* Fiber.join(delivery).pipe(Effect.orDie);
+      } else {
+        yield* Deferred.await(sent);
+      }
       const sequences = new Set<number>();
       for (const [index, item] of siblings.entries()) {
         const record = Option.getOrThrow(yield* store.get(item.worker));
