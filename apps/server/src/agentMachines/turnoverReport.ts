@@ -32,9 +32,9 @@ export class TurnoverReader extends Context.Service<
       readonly destinationId: string;
       readonly projects: readonly ProjectPair[];
       readonly asOf: number;
-    }) => Effect.Effect<TurnoverSnapshot | undefined, unknown>;
+    }) => Effect.Effect<TurnoverSnapshot | undefined, string>;
   }
->()("control-plane/TurnoverReader") {}
+>()("t3/agentMachines/turnoverReport/TurnoverReader") {}
 
 const valid = Schema.is(AgentMachineTurnover);
 
