@@ -150,24 +150,41 @@ it.live(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+const acquireWriter = Effect.fnUntraced(function* (dbPath: string) {
+  const db = yield* Effect.acquireRelease(
+    Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
+    (connection) => Effect.sync(() => connection.close()),
+  );
+  db.exec("BEGIN EXCLUSIVE");
+  return db;
+});
+
+it.live("releases the SQLite writer lock when a yielded effect fails", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture(inspected);
+    const closed = yield* Effect.gen(function* () {
+      const db = yield* acquireWriter(f.update.dbPath);
+      return yield* Effect.fail(db);
+    }).pipe(Effect.scoped, Effect.flip);
+    NodeAssert.equal(closed.isOpen, false);
+    f.mutate("BEGIN EXCLUSIVE; ROLLBACK");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("rechecks phase evidence under the SQLite writer lock before replacement", () =>
   Effect.gen(function* () {
     const f = yield* fixture(inspected);
     const witness = yield* Effect.promise(() => retainedEvidence(f.update));
     vi.spyOn(reader, "trustedServiceReader").mockResolvedValue(true);
     yield* Effect.promise(() => verifyRollback(f.directory, f.update, undefined, witness));
-    const db = new NodeSqlite.DatabaseSync(f.update.dbPath);
-    try {
-      db.exec(`BEGIN EXCLUSIVE; ${invalidate}`);
-      yield* Effect.promise(() =>
-        NodeAssert.rejects(
-          verifyRollback(f.directory, f.update, undefined, witness, db),
-          /retained evidence changed or missing/,
-        ),
-      );
-    } finally {
-      db.close();
-    }
+    const db = yield* acquireWriter(f.update.dbPath);
+    db.exec(invalidate);
+    yield* Effect.promise(() =>
+      NodeAssert.rejects(
+        verifyRollback(f.directory, f.update, undefined, witness, db),
+        /retained evidence changed or missing/,
+      ),
+    );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
