@@ -13,6 +13,13 @@ export const WorkerRoute = Schema.Struct({
   machineId: Schema.String,
   projectId: Schema.String,
   origin: Schema.Struct({ machineId: Schema.String, projectId: Schema.String }),
+  lineage: Schema.optionalKey(
+    Schema.Struct({
+      creatorThreadId: Schema.NonEmptyString,
+      createdAt: Schema.NonEmptyString,
+      manager: Schema.Boolean,
+    }),
+  ),
 });
 type WorkerRoute = typeof WorkerRoute.Type;
 export function openWorkerRoutes(
@@ -20,6 +27,11 @@ export function openWorkerRoutes(
   machineId: string,
   projectId: string,
 ) {
+  const managers = new Set(
+    records
+      .filter((record) => record.homeProjectId === projectId && record.manager)
+      .map((record) => record.threadId),
+  );
   return records
     .filter((record) => record.homeProjectId === projectId && record.state === "open")
     .map((record) => ({
@@ -27,11 +39,25 @@ export function openWorkerRoutes(
       machineId: record.machineId,
       projectId: record.peerProjectId,
       origin: record.placementOrigin ?? { machineId, projectId },
+      ...(record.manager || managers.has(record.creatorThreadId)
+        ? {
+            lineage: {
+              creatorThreadId: record.creatorThreadId,
+              createdAt: record.peerCreatedAt ?? record.createdAt,
+              manager: record.manager === true,
+            },
+          }
+        : {}),
     }))
     .sort((a, b) => a.threadId.localeCompare(b.threadId));
 }
 
-const verified = Schema.Struct({ verified: Schema.Literal(true) });
+// Older workers only acknowledge the callback route. Require an explicit
+// response for manager placements so those peers fail closed.
+const verified = Schema.Struct({
+  verified: Schema.Literal(true),
+  lineageVerified: Schema.optionalKey(Schema.Literal(true)),
+});
 const decodeWorker = Schema.decodeUnknownEffect(WorkerRoute);
 
 /** Probe the actual worker's execution Project and immutable first prompt on its pinned link. */
@@ -45,7 +71,7 @@ export const verifyWorkers = (reach: ReachShape, routes: readonly WorkerRoute[])
           return yield* opFailed(
             "The coordinator needs a direct link to the agent's original worker machine.",
           );
-        yield* reach.call(
+        const proof = yield* reach.call(
           worker,
           "agent.routeCheck",
           route,
@@ -53,6 +79,8 @@ export const verifyWorkers = (reach: ReachShape, routes: readonly WorkerRoute[])
           verified,
           { fresh: true },
         );
+        if (route.lineage && !proof.lineageVerified)
+          return yield* opFailed("The worker could not verify the linked agent's creator.");
       }),
     { discard: true },
   );
@@ -89,6 +117,10 @@ export const checkWorkerRoute = (
       thread.session?.status === "starting" ||
       thread.session?.status === "running" ||
       first?.kind !== "agent" ||
+      (input.lineage &&
+        (first.threadId !== input.lineage.creatorThreadId ||
+          thread.createdAt !== input.lineage.createdAt ||
+          (input.lineage.manager && thread.pinnedAt !== thread.createdAt))) ||
       first.placementHome?.machineId !== input.origin.machineId ||
       first.placementHome.projectId !== input.origin.projectId ||
       (yield* snapshots.getHandoffActivities(thread.id)).some(
@@ -98,7 +130,7 @@ export const checkWorkerRoute = (
       return yield* opFailed(
         "The linked agent's original Project, return route or idle state could not be verified.",
       );
-    return { verified: true };
+    return input.lineage ? { verified: true, lineageVerified: true } : { verified: true };
   });
 
 /** Save only the identity needed to authenticate a callback that still arrives at a former home.

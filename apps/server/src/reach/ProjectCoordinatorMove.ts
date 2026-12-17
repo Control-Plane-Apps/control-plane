@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
 import {
+  WorkerRoute,
   hasReturnedWorkerRoute,
   openWorkerRoutes,
   verifyWorkers,
@@ -81,6 +82,12 @@ export class ProjectCoordinatorMove extends Context.Reference<Service>(
     }),
   },
 ) {}
+const sameWorkerRoutes = Schema.toEquivalence(Schema.Array(WorkerRoute));
+const matchesWorkerRoutes = (bundle: ProjectMoveBundle, requirements: Requirements) =>
+  sameWorkerRoutes(
+    openWorkerRoutes(bundle.agents, "", bundle.project.projectId),
+    requirements.workers,
+  );
 const sameSelection = Schema.toEquivalence(Schema.UndefinedOr(CheckoutSelection));
 const requirementsJson = Schema.fromJsonString(MoveRequirements);
 const encodeRequirements = Schema.encodeEffect(requirementsJson);
@@ -477,6 +484,8 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
           }
           if (input.digest !== r.digest || input.digest !== data.digest(input.bundle))
             return yield* refusal("The transfer checksum changed.");
+          if (!matchesWorkerRoutes(input.bundle, input.requirements))
+            return yield* refusal("The linked agents differ from the verified placements.");
           yield* data.install(projectId, moveId, input.bundle, undefined, true);
           if (data.digest(yield* data.capture(projectId)) !== input.digest)
             return yield* refusal("Destination verification failed.");
@@ -877,6 +886,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                     !proposed.digest ||
                     proposed.bundle.project.projectId !== r.peer_project_id ||
                     !proposed.bundle.coordinator ||
+                    !matchesWorkerRoutes(proposed.bundle, proposed.requirements) ||
                     proposed.digest !== data.digest(proposed.bundle)
                   )
                     return yield* refusal("Invalid rollback preflight snapshot.");
@@ -923,6 +933,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                     !sameSelection(selection, back.requirements.checkoutSelection) ||
                     back.bundle.project.projectId !== r.peer_project_id ||
                     !back.bundle.coordinator ||
+                    !matchesWorkerRoutes(back.bundle, back.requirements) ||
                     back.digest !== data.digest(back.bundle)
                   )
                     return yield* refusal("The rollback snapshot checksum differs.");

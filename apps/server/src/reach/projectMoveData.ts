@@ -46,6 +46,39 @@ class ProjectMoveDataError extends Data.TaggedError("ProjectMoveDataError")<{
   readonly message: string;
 }> {}
 const fail = (message: string) => new ProjectMoveDataError({ message });
+type LinkedAgent = ProjectMoveBundle["agents"][number];
+const hasPendingAgentWork = (record: LinkedAgent) =>
+  record.state === "pending" ||
+  record.inFlight ||
+  record.queuedSends.length ||
+  record.handoff ||
+  record.stoppingAt ||
+  record.waitId ||
+  record.abandonedHolds?.length ||
+  record.resumeCheckpoint;
+
+// Only the source registry records the role and creator. A linked manager
+// cannot create another manager, and both placements must share one home.
+function isManagedChild(
+  record: LinkedAgent,
+  manager: LinkedAgent | undefined,
+  coordinator: string | null,
+) {
+  return (
+    coordinator !== null &&
+    !record.manager &&
+    record.state === "open" &&
+    record.endedAt === null &&
+    manager?.manager === true &&
+    manager.state === "open" &&
+    manager.endedAt === null &&
+    manager.creatorThreadId === coordinator &&
+    manager.homeProjectId === record.homeProjectId &&
+    manager.placementOrigin?.machineId === record.placementOrigin?.machineId &&
+    manager.placementOrigin?.projectId === record.placementOrigin?.projectId
+  );
+}
+
 const io = <A>(fn: () => Promise<A>) =>
   Effect.tryPromise({
     try: fn,
@@ -273,16 +306,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
         placementOrigin: record.placementOrigin ?? { machineId: self.environmentId, projectId: id },
       }));
     for (const record of agents) {
-      if (
-        record.state === "pending" ||
-        record.inFlight ||
-        record.queuedSends.length ||
-        record.handoff ||
-        record.stoppingAt ||
-        record.waitId ||
-        record.abandonedHolds?.length ||
-        record.resumeCheckpoint
-      )
+      if (hasPendingAgentWork(record))
         return yield* fail(
           "Wait for linked agent work, holds and handoffs to finish before moving.",
         );
@@ -498,13 +522,18 @@ export const makeProjectMoveData = Effect.gen(function* () {
     const pending: HistoricalOrchestrationEvent[] = [];
     if (targetIds.size !== bundle.threads.length)
       return yield* Effect.fail(fail("Duplicate Project thread id."));
+    const linked = new Map(bundle.agents.map((record) => [record.threadId, record]));
+    if (linked.size !== bundle.agents.length) return yield* fail("Duplicate linked agent id.");
     const agentRecords = bundle.agents.map((record) => ({ ...record, homeProjectId: id }));
     for (const record of bundle.agents) {
       if (
         record.homeProjectId !== bundle.project.projectId ||
-        !record.placementOrigin ||
+        !record.placementOrigin?.machineId ||
+        !record.placementOrigin.projectId ||
+        hasPendingAgentWork(record) ||
         targetIds.has(ThreadId.make(record.threadId)) ||
-        !targetIds.has(ThreadId.make(record.creatorThreadId))
+        (!targetIds.has(ThreadId.make(record.creatorThreadId)) &&
+          !isManagedChild(record, linked.get(record.creatorThreadId), bundle.coordinator))
       )
         return yield* fail("A linked agent has an invalid Project or creator association.");
       const collision =
