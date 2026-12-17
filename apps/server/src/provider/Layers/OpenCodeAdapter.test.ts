@@ -95,6 +95,7 @@ const runtimeMock = {
       | ((input: Record<string, unknown>, signal?: AbortSignal) => Promise<void>)
       | null,
     summarizeCalls: [] as Array<unknown>,
+    onSummarize: null as (() => Promise<void>) | null,
     promptAsyncError: null as Error | null,
     promptAsyncImplementation: null as (() => Promise<void>) | null,
     autoPromptEcho: true,
@@ -159,6 +160,7 @@ const runtimeMock = {
     this.state.commandCalls.length = 0;
     this.state.commandImplementation = null;
     this.state.summarizeCalls.length = 0;
+    this.state.onSummarize = null;
     this.state.promptAsyncError = null;
     this.state.promptAsyncImplementation = null;
     this.state.autoPromptEcho = true;
@@ -405,6 +407,7 @@ const OpenCodeRuntimeTestDouble: OpenCodeRuntimeShape = {
         },
         summarize: async (input: unknown) => {
           runtimeMock.state.summarizeCalls.push(input);
+          await runtimeMock.state.onSummarize?.();
           return { data: true };
         },
         messages: async ({ sessionID }: { sessionID: string }) => ({
@@ -1190,6 +1193,77 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
       yield* adapter.stopSession(threadId);
     }),
   );
+
+  for (const wait of ["readiness", "semaphore"] as const) {
+    it.effect(`withholds queued OpenCode compaction after Stop during ${wait}`, () =>
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        const threadId = asThreadId(`thread-opencode-stop-${wait}`);
+        const model = createModelSelection(ProviderInstanceId.make("opencode"), "openai/gpt-5");
+        const connected = promiseWithResolvers<unknown>();
+        const subscribed = promiseWithResolvers<void>();
+        if (wait === "readiness") {
+          runtimeMock.state.autoConnect = false;
+          runtimeMock.state.eventSubscribeObserved = () => subscribed.resolve(undefined);
+          runtimeMock.state.subscribedEvents = [connected.promise];
+        }
+        const session = yield* adapter
+          .startSession({
+            provider: ProviderDriverKind.make("opencode"),
+            threadId,
+            runtimeMode: "full-access",
+          })
+          .pipe(Effect.forkChild);
+        NodeAssert.ok(adapter.compaction?.type === "native");
+        const { start } = adapter.compaction;
+        const entered = promiseWithResolvers<void>();
+        const release = promiseWithResolvers<void>();
+        const holder =
+          wait === "semaphore"
+            ? yield* Effect.gen(function* () {
+                yield* Fiber.join(session);
+                runtimeMock.state.onSummarize = () => {
+                  entered.resolve(undefined);
+                  return release.promise;
+                };
+                const fiber = yield* start(threadId, model).pipe(Effect.forkChild);
+                yield* Effect.promise(() => entered.promise);
+                return fiber;
+              })
+            : undefined;
+        if (!holder) {
+          yield* Effect.promise(() => subscribed.promise);
+        }
+
+        let authorized = true;
+        const checks: boolean[] = [];
+        const queued = yield* start(
+          threadId,
+          model,
+          Effect.sync(() => {
+            checks.push(authorized);
+            return authorized;
+          }),
+        ).pipe(Effect.forkChild({ startImmediately: true }));
+        NodeAssert.deepEqual(checks, []);
+        authorized = false;
+        connected.resolve({ id: "evt-connected", type: "server.connected", properties: {} });
+        release.resolve(undefined);
+        if (holder) yield* Fiber.join(holder);
+        yield* Fiber.join(session);
+        yield* Fiber.join(queued);
+        const initial = holder ? 1 : 0;
+        NodeAssert.equal(runtimeMock.state.summarizeCalls.length, initial);
+        NodeAssert.deepEqual(checks, [false]);
+
+        // A human request can still acquire the permit after the skipped dispatch.
+        yield* start(threadId, model);
+        NodeAssert.equal(runtimeMock.state.summarizeCalls.length, initial + 1);
+        yield* adapter.stopSession(threadId);
+        NodeAssert.deepEqual(yield* adapter.listSessions(), []);
+      }),
+    );
+  }
 
   it.effect("compacts through the native OpenCode session API", () =>
     Effect.gen(function* () {
