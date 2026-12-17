@@ -113,6 +113,8 @@ type PeerTarget =
   | { readonly kind: "local"; readonly thread: OrchestrationThreadShell }
   | { readonly kind: "remote"; readonly record: RemoteAgentRecord };
 
+const encodeManagedSendKey = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
 const isOpenRemote = (record: RemoteAgentRecord) =>
   record.state === "open" || record.state === "pending";
 
@@ -1413,7 +1415,7 @@ const make = Effect.gen(function* () {
                   .digest(
                     "SHA-256",
                     new TextEncoder().encode(
-                      yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))([
+                      yield* encodeManagedSendKey([
                         sender.value.id,
                         parent,
                         target.id,
