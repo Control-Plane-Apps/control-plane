@@ -715,6 +715,60 @@ describe("AgentCompletionReactor", () => {
   );
 
   test(
+    "holds a local child after a lost Stop reply until the linked manager is reconciled",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      const store = yield* RemoteAgentStore;
+      yield* f.createProject;
+      const manager = A("linked-owner");
+      const worker = A("local-worker");
+      const request = M("before-stop");
+      const push = pushIdOf(worker, request);
+      const previous = A("already-delivered");
+      const previousRequest = M("previous-request");
+      const receipt = pushIdOf(previous, previousRequest);
+      yield* f.createThread(previous, "Previous");
+      yield* f.request(previous, previousRequest, COORDINATOR);
+      yield* f.finishTurn(previous, T("previous-result"), "Already delivered.");
+      yield* f.restoreLinkedAssignment(previous, manager, previousRequest);
+      yield* store.put(
+        makeRecord({
+          threadId: manager,
+          homeProjectId: PROJECT,
+          manager: true,
+          stoppingAt: NOW,
+          resultReceipts: [receipt],
+        }),
+      );
+      yield* f.createThread(worker, "Helper");
+      yield* f.request(worker, request, COORDINATOR);
+      yield* f.finishTurn(worker, T("result"), "Done.");
+      yield* f.restoreLinkedAssignment(worker, manager, request);
+      yield* f.withReactor((drain) => drain);
+      yield* f.withReactor((drain) => drain);
+      assert.deepStrictEqual(yield* f.receipts(push), []);
+      assert.deepStrictEqual(yield* f.receipts(receipt), [`accepted ${receipt}`]);
+      assert.deepStrictEqual(Option.getOrThrow(yield* store.get(manager)).resultReceipts, [
+        receipt,
+      ]);
+      assert.deepStrictEqual(yield* f.userMessages(COORDINATOR), []);
+      assert.deepStrictEqual(Option.getOrThrow(yield* store.get(manager)).queuedSends, []);
+      yield* store.update(manager, (r) => ({
+        ...r,
+        stoppingAt: null,
+        state: "settled",
+        endedAt: NOW,
+      }));
+      yield* f.withReactor((drain) => drain);
+      yield* f.withReactor((drain) => drain);
+      const reports = yield* f.userMessages(COORDINATOR);
+      assert.lengthOf(reports, 1);
+      assert.include(reports[0]!.text, "Handoff blocked");
+      assert.deepStrictEqual(Option.getOrThrow(yield* store.get(manager)).queuedSends, []);
+    }).pipe(Effect.provide(MemoryRemoteAgentStore)),
+  );
+
+  test(
     "rejects held work from a linked thread other than the worker's manager",
     Effect.gen(function* () {
       const f = yield* makeFixture;

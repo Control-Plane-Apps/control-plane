@@ -688,6 +688,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           const route = yield* resolveRecipient(record, next.replyTo);
           if (!route) continue;
           const result = next.messageId.startsWith(`cp-remote-send:${record.threadId}:result:`);
+          const stoppedResult = result && thread.session?.status === "stopped";
           const manager = route.manager;
           // A held assignment still belongs to its linked creator. Wait for
           // temporary holds, but never let the coordinator skip that creator.
@@ -703,6 +704,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           if (
             (result &&
               (record.manager !== true ||
+                stoppedResult ||
                 route.project.assistant?.scope === "global" ||
                 thread.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
                 thread.settledAt !== null ||
@@ -721,9 +723,13 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
                 id: EventId.make(id),
                 tone: "error",
                 kind: "agent-send.dropped",
-                summary: "Queued request blocked because management changed",
+                summary: stoppedResult
+                  ? "Result held back because the manager stopped"
+                  : "Queued request blocked because management changed",
                 payload: {
-                  detail: "Check the current owner before assigning this work again.",
+                  detail: stoppedResult
+                    ? "Review the child result before explicitly restarting the manager."
+                    : "Check the current owner before assigning this work again.",
                   agentThreadId: record.threadId,
                   messageId: next.messageId,
                 },
@@ -810,8 +816,22 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     }
   });
 
+  // Clearing a lost Stop response updates the registry without a local
+  // orchestration event. Recheck owed local results once when it resolves.
+  let pendingStops = new Set<string>();
   const pollOnce = Effect.gen(function* () {
     const records = yield* store.list;
+    if (pendingStops.size) {
+      const projects = new Set(
+        records
+          .filter((r) => pendingStops.has(r.threadId) && r.manager === true && !r.stoppingAt)
+          .map((r) => r.homeProjectId),
+      );
+      for (const id of projects) yield* reactor.enqueueProject(ProjectId.make(id));
+    }
+    pendingStops = new Set(
+      records.filter((r) => r.manager === true && r.stoppingAt).map((r) => r.threadId),
+    );
     yield* refreshProjectShells(records);
     const open = records.filter(isBusyRecord);
     if (detailWaits.size > 0) {

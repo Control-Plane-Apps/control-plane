@@ -76,6 +76,7 @@ const completedTurn = (turnId = "turn-1") => ({
 });
 
 interface HarnessOptions {
+  readonly loseFirstStopReply?: boolean;
   readonly project?: OrchestrationProjectShell;
   readonly threads?: ReadonlyArray<OrchestrationThreadShell>;
 }
@@ -152,7 +153,19 @@ const harness = (options: HarnessOptions = {}) => {
       ),
     );
   };
-  const machines = Layer.succeed(AgentMachines, { ...peer.service, thread });
+  let loseStopReply = options.loseFirstStopReply;
+  const machines = Layer.succeed(AgentMachines, {
+    ...peer.service,
+    thread,
+    dispatch: (...args) =>
+      peer.service.dispatch(...args).pipe(
+        Effect.tap(() => {
+          if (!loseStopReply || args[1].type !== "thread.session.stop") return Effect.void;
+          loseStopReply = false;
+          return Effect.fail(new PeerError({ kind: "timeout", detail: "Lost Stop reply" }));
+        }),
+      ),
+  });
   const appended: Array<OrchestrationCommand> = [];
   const enqueued: Array<string> = [];
   const threads = new Map(
@@ -1172,11 +1185,83 @@ describe("RemoteAgentBridge routing", () => {
     );
   }
 
+  it.effect(
+    "holds a linked child after a lost Stop reply without restarting the stopped manager",
+    () =>
+      Effect.gen(function* () {
+        const h = harness({ loseFirstStopReply: true });
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            const manager = ThreadId.make("linked-manager");
+            const owner = makeRecord({
+              threadId: manager,
+              manager: true,
+              resultReceipts: ["earlier"],
+            });
+            const child = { creatorThreadId: manager, inFlight: request({ replyTo: manager }) };
+            yield* seed(h, child, { latestTurn: completedTurn() }, assignmentMessages(manager));
+            yield* store.put(owner);
+            h.peer.threads.set(
+              manager,
+              makePeerThread(manager, {
+                pinnedAt: TEST_NOW,
+                session: {
+                  threadId: manager,
+                  status: "stopped",
+                  providerName: "codex",
+                  runtimeMode: "approval-required",
+                  activeTurnId: null,
+                  lastError: null,
+                  updatedAt: TEST_NOW,
+                },
+              }),
+            );
+            yield* Effect.flip(remote.stop(owner, { archive: false }));
+            const pending = Option.getOrThrow(yield* store.get(manager));
+            expect(pending.stoppingAt).toBeTruthy();
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toEqual(
+              child.inFlight,
+            );
+            expect(Option.getOrThrow(yield* store.get(manager)).resultReceipts).toEqual([
+              "earlier",
+            ]);
+            expect(h.pushes()).toEqual([]);
+            expect(h.enqueued).toEqual([]);
+            expect(h.appended.filter((c) => c.type === "thread.activity.append")).toEqual([]);
+            yield* remote.stop(pending, { archive: false });
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            const reconciled = Option.getOrThrow(yield* store.get(manager));
+            expect(reconciled.stoppingAt).toBeNull();
+            expect(reconciled.resultReceipts).toEqual([
+              "earlier",
+              "cp-push:remote-1:cp-agent-message:coordinator:r1",
+            ]);
+            expect(reconciled.queuedSends).toEqual([]);
+            expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+            expect(h.enqueued).toEqual([HOME_PROJECT]);
+            expect(h.pushes()).toEqual([]);
+            expect(h.peer.commands.map((c) => c.type)).toEqual([
+              "thread.session.stop",
+              "thread.session.stop",
+            ]);
+            expect(h.peer.commands[1]?.commandId).toEqual(h.peer.commands[0]?.commandId);
+          }),
+        );
+      }),
+  );
+
   for (const invalid of [
     { manager: false },
     { manager: true, homeProjectId: "other-project" },
     { manager: true, creatorThreadId: "other-coordinator" },
-    { manager: true, stoppingAt: TEST_NOW },
+    { manager: true, state: "settled" as const, endedAt: TEST_NOW },
   ]) {
     it.effect(
       `blocks a linked handoff and alerts the coordinator for ${JSON.stringify(invalid)}`,

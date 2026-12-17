@@ -291,11 +291,14 @@ export const linkedManager = Effect.fn("AgentCompletionReactor.linkedManager")(f
     : null;
 });
 
-/** A failed registry write or a temporary hold is not proof that the handoff is blocked.
- * Even after Stop, acknowledge any receipt already committed before the interruption. */
+/**
+ * A lost Stop response leaves stoppingAt set until reconciliation. During
+ * that window only a receipt already committed can close the request.
+ */
 export const managerResultBlocked = (manager: RemoteAgentRecord, pushId: string) =>
   !manager.resultReceipts?.includes(pushId) &&
-  (manager.state === "lost" || manager.state === "settled" || !!manager.stoppingAt);
+  !manager.stoppingAt &&
+  (manager.state === "lost" || manager.state === "settled");
 
 /**
  * Persist the receipt and the FIFO entry in the same registry write. The child
@@ -315,6 +318,7 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
     readonly createdAt: string;
   },
 ) {
+  if (manager.stoppingAt && !manager.resultReceipts?.includes(input.pushId)) return false;
   const sameManager = (current: RemoteAgentRecord) =>
     current.manager === true &&
     current.threadId === manager.threadId &&
