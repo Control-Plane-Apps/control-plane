@@ -5,6 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import { digest, trustedServiceReader } from "./serviceReader.ts";
 import type { PendingServiceUpdate } from "./cloud/serviceProtocol.ts";
 
 const blocked = (reason: string) =>
@@ -12,12 +13,6 @@ const blocked = (reason: string) =>
 
 export const registryPath = (dbPath: string) =>
   NodePath.join(NodePath.dirname(dbPath), "remote-agents.json");
-
-async function digest(file: string) {
-  const hash = NodeCrypto.createHash("sha256");
-  for await (const chunk of NodeFS.createReadStream(file)) hash.update(chunk);
-  return hash.digest("hex");
-}
 
 async function registry(file: string) {
   try {
@@ -109,7 +104,8 @@ function validPlacement(agent: Record<string, unknown>) {
 }
 
 function checkRegistry(raw: string | null) {
-  if (raw === null) return;
+  if (raw === null) return false;
+  let protectedResults = false;
   const value: unknown = JSON.parse(raw);
   if (
     !value ||
@@ -171,8 +167,35 @@ function checkRegistry(raw: string | null) {
     ) {
       throw blocked("unresolved or invalid placement");
     }
+    const placements: unknown = agent.resultPlacements;
+    if (
+      (agent.archiveConfirmed !== undefined && agent.archiveConfirmed !== true) ||
+      (placements !== undefined &&
+        (!placements ||
+          typeof placements !== "object" ||
+          Array.isArray(placements) ||
+          !Object.entries(placements).every(
+            ([key, source]) =>
+              text(key) &&
+              hasTextFields(
+                source,
+                "threadId",
+                "machineId",
+                "peerProjectId",
+                "createdAt",
+                "peerCreatedAt",
+              ),
+          )))
+    )
+      throw blocked("invalid result placement");
+    // Settling does not retire deduplication or archive evidence.
+    protectedResults ||=
+      agent.resultReceipts !== undefined ||
+      placements !== undefined ||
+      agent.archiveConfirmed !== undefined;
     seen.add(agent.threadId);
   }
+  return protectedResults;
 }
 
 // Compare all receipts, including changed payloads under an existing command ID.
@@ -278,11 +301,21 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
     if (has("agent_admission") && db.prepare("SELECT 1 FROM agent_admission LIMIT 1").get())
       throw blocked("unresolved admission");
     const hash = NodeCrypto.createHash("sha256");
-    const include = (table: string, query: string) => {
+    let protectedState = false;
+    const include = (table: string, query: string, sensitive = false) => {
       if (!has(table)) return;
       const statement = db.prepare(query);
       statement.setReadBigInts(true);
       for (const row of statement.iterate()) {
+        if (sensitive) {
+          protectedState = true;
+          if (
+            "delivery" in row &&
+            row.delivery !== "uncertain" &&
+            row.delivery !== "registry-deferred"
+          )
+            throw blocked("unknown resultDelivery");
+        }
         hash
           .update(table)
           .update(
@@ -311,7 +344,35 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
       "orchestration_events",
       "SELECT sequence FROM orchestration_events ORDER BY sequence DESC LIMIT 1",
     );
-    return hash.digest("hex");
+    if (has("agent_phase_admission")) {
+      // Even an empty ledger differs from a missing one. A null inspection
+      // invalidates the previous observation and must survive recovery.
+      hash.update("agent_phase_admission:present");
+      include(
+        "agent_phase_admission",
+        `SELECT request_id,scope_json,attempt,sequence,observation_id,inspection_json
+         FROM agent_phase_admission ORDER BY request_id COLLATE BINARY`,
+        true,
+      );
+    }
+    include(
+      "projection_thread_activities",
+      `SELECT thread_id,payload_json,json_extract(payload_json,'$.resultDelivery') AS delivery
+       FROM projection_thread_activities
+       WHERE kind='provider.turn.start.failed' AND json_type(payload_json,'$.resultDelivery') IS NOT NULL
+       ORDER BY thread_id,payload_json`,
+      true,
+    );
+    include(
+      "orchestration_events",
+      `SELECT sequence,payload_json,json_extract(payload_json,'$.activity.payload.resultDelivery') AS delivery
+       FROM orchestration_events WHERE event_type='thread.activity-appended'
+       AND json_extract(payload_json,'$.activity.kind')='provider.turn.start.failed'
+       AND json_type(payload_json,'$.activity.payload.resultDelivery') IS NOT NULL
+       ORDER BY sequence`,
+      true,
+    );
+    return { digest: hash.digest("hex"), protectedState };
   } finally {
     if (!locked) db.close();
   }
@@ -325,14 +386,18 @@ function fingerprint(
   agents: string | null,
   locked?: NodeSqlite.DatabaseSync,
 ) {
-  checkRegistry(agents);
-  return NodeCrypto.createHash("sha256")
-    .update(JSON.stringify([id, evidence(file, locked), agents]))
-    .digest("hex");
+  const protectedResults = checkRegistry(agents);
+  const state = evidence(file, locked);
+  return {
+    protectedState: protectedResults || state.protectedState,
+    digest: NodeCrypto.createHash("sha256")
+      .update(JSON.stringify([id, state.digest, agents]))
+      .digest("hex"),
+  };
 }
 
 export async function retainedEvidence(update: PendingServiceUpdate) {
-  return fingerprint(update.id, update.dbPath, await registry(registryPath(update.dbPath)));
+  return fingerprint(update.id, update.dbPath, await registry(registryPath(update.dbPath))).digest;
 }
 
 export async function verifyRollback(
@@ -341,6 +406,7 @@ export async function verifyRollback(
   snapshot = NodePath.join(directory, "database"),
   witness?: string,
   locked?: NodeSqlite.DatabaseSync,
+  reader: "trial" | "previous" = "previous",
 ) {
   for (const suffix of ["-wal", "-journal"]) {
     const sidecar = NodeFS.statSync(snapshot + suffix, { throwIfNoEntry: false });
@@ -353,8 +419,13 @@ export async function verifyRollback(
   if (retained !== (await registry(NodePath.join(directory, "remote-agents.json"))))
     throw blocked("placement registry changed");
   const current = fingerprint(update.id, update.dbPath, retained, locked);
-  if (witness !== undefined && current !== witness)
+  if (witness !== undefined && current.digest !== witness)
     throw blocked("retained evidence changed or missing");
   const original = fingerprint(update.id, snapshot, retained);
-  if (current !== original) throw blocked("dispatch evidence changed");
+  if (current.digest !== original.digest) throw blocked("dispatch evidence changed");
+  if (current.protectedState) {
+    const version = reader === "trial" ? update.targetVersion : update.fromVersion;
+    if (!(await trustedServiceReader(NodePath.resolve(directory, "../../.."), version)))
+      throw blocked("unverified result delivery, registry or phase admission reader");
+  }
 }

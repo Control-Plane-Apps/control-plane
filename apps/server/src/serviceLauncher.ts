@@ -10,6 +10,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import { runtimePaths } from "./serviceReader.ts";
 import { pairSeal, registryPath, retainedEvidence, verifyRollback } from "./serviceRollback.ts";
 
 import type {
@@ -44,20 +45,6 @@ interface ManagedChild {
   role: ChildRole;
   readonly process: NodeChildProcess.ChildProcess;
 }
-
-// Mirrors pinnedRuntimePaths: a runtime is an unpacked release archive whose
-// executable runs on its own. Kept inline so this file stays on Node
-// built-ins only.
-const runtimePaths = (baseDir: string, version: string) => {
-  const versionDir = NodePath.join(baseDir, "runtime", "versions", version);
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
-  const executableName = process.platform === "win32" ? "t3.exe" : "t3";
-  return {
-    versionDir,
-    entryPath: NodePath.join(versionDir, executableName),
-    sentinelPath: NodePath.join(versionDir, ".install-complete"),
-  };
-};
 
 const runtimeSpawnArguments = (paths: ReturnType<typeof runtimePaths>) => ({
   command: paths.entryPath,
@@ -103,6 +90,9 @@ async function syncDirectory(directory: string): Promise<void> {
   }
 }
 
+const verifyTrial = (directory: string, pending: PendingServiceUpdate) =>
+  verifyRollback(directory, pending, undefined, undefined, undefined, "trial");
+
 /**
  * Snapshots the database once per update before the first trial. A completed
  * backup is never overwritten because a restarted launcher may be looking at
@@ -115,7 +105,7 @@ export async function backupDatabaseOnce(
   const backupDir = databaseBackupDir(baseDir, pending.id);
   if (await pathExists(backupDir)) {
     // A previous launcher may have died after the trial accepted work.
-    await verifyRollback(backupDir, pending);
+    await verifyTrial(backupDir, pending);
     return;
   }
   if (await pathExists(backupDir + ".seal")) throw new Error("Missing sealed rollback snapshot.");
@@ -456,8 +446,8 @@ export class Launcher {
   async #startTrial(pending: PendingServiceUpdate, recovering = false): Promise<void> {
     // The previous child is dead here, so all three SQLite files are quiescent.
     try {
-      if (recovering) await verifyRollback(databaseBackupDir(this.#baseDir, pending.id), pending);
-      else await backupDatabaseOnce(this.#baseDir, pending);
+      if (!recovering) await backupDatabaseOnce(this.#baseDir, pending);
+      await verifyTrial(databaseBackupDir(this.#baseDir, pending.id), pending);
     } catch {
       await this.#returnToPrevious(pending, "failed", "db-backup-failed");
       return;
