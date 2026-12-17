@@ -13,13 +13,15 @@ import {
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { AgentAdmission } from "../agentMachines/admission.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { makeRemoteAgentBridge } from "../agentMachines/RemoteAgentBridge.ts";
-import { RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
+import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
 import {
   RemoteAgentStore,
   RemoteAgentStoreError,
@@ -34,6 +36,7 @@ import { layerConfig } from "../persistence/Layers/Sqlite.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { clearAssistantRuntime, prepareAssistantRuntime } from "../provider/assistantRuntime.ts";
+import { ProviderAdapterRequestError } from "../provider/Errors.ts";
 import { ProviderSessionDirectoryLive } from "../provider/Layers/ProviderSessionDirectory.ts";
 import { ProviderAuthService } from "../provider/Services/ProviderAuthService.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
@@ -161,7 +164,12 @@ const prepareRecipient = Effect.gen(function* () {
 
 type Call = { recipient: ThreadId; prompt: string; verified: boolean };
 
-function providerLayer(calls: Call[], sent: Deferred.Deferred<void>, verified: () => boolean) {
+function providerLayer(
+  calls: Call[],
+  sent: Deferred.Deferred<void>,
+  verified: () => boolean,
+  normalError: boolean,
+) {
   return ProviderCommandReactorLive.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -188,6 +196,12 @@ function providerLayer(calls: Call[], sent: Deferred.Deferred<void>, verified: (
               });
               yield* Deferred.succeed(sent, undefined);
               // The provider may have accepted the turn. Lose the acknowledgement.
+              if (normalError)
+                return yield* new ProviderAdapterRequestError({
+                  provider: "codex",
+                  method: "thread.turn.start",
+                  detail: "Acknowledgement lost",
+                });
               return yield* Effect.interrupt;
             }),
         }),
@@ -254,16 +268,21 @@ function setReply(peer: ReturnType<typeof makeFakePeer>) {
   });
 }
 
-it.effect("does not replay a deferred send with a lost acknowledgement after SQLite reopen", () => {
+const checkDelivery = (scenario: "lost" | "rotation" | "first" | "stop" | "archive") => () => {
+  const withdrawn = scenario === "stop" || scenario === "archive";
+  const rotation = scenario === "rotation" || withdrawn;
+  const released = Deferred.makeUnsafe<Fiber.Fiber<unknown, unknown>>();
+  const outages = rotation ? 3 : scenario === "first" ? 0 : 2;
   const peer = makeFakePeer({ agentTurns: true });
   const calls: Call[] = [];
   const sent = Deferred.makeUnsafe<void>();
   let armed = false;
-  let restored = false;
+  let restored = outages === 0;
   let verified = false;
-  const reads = [Deferred.makeUnsafe<void>(), Deferred.makeUnsafe<void>()];
+  const reads = Array.from({ length: outages }, () => Deferred.makeUnsafe<void>());
   let attempts = 0;
-  const exhaustedFailure = Deferred.makeUnsafe<void>();
+  const uncertain = Deferred.makeUnsafe<void>();
+  const failuresCommitted = reads.map(() => Deferred.makeUnsafe<void>());
   const machines = Layer.succeed(AgentMachines, {
     ...peer.service,
     thread: (...args) =>
@@ -274,8 +293,8 @@ it.effect("does not replay a deferred send with a lost acknowledgement after SQL
         }),
       ),
   });
-  // Each attempt reads the registry for context before refreshing questions.
-  // Fault only the final snapshot following that refresh.
+  // A pending rotation requires the registry before refreshing questions.
+  // In ordinary delivery inject the fault only after peer refresh.
   const checkedStore = Layer.effect(
     RemoteAgentStore,
     Effect.gen(function* () {
@@ -283,7 +302,7 @@ it.effect("does not replay a deferred send with a lost acknowledgement after SQL
       return {
         ...store,
         listForStatus: Effect.suspend(() => {
-          if (!armed) return store.listForStatus;
+          if (!rotation && !armed) return store.listForStatus;
           armed = false;
           if (restored)
             return store.listForStatus.pipe(
@@ -298,14 +317,16 @@ it.effect("does not replay a deferred send with a lost acknowledgement after SQL
           if (!read) return Effect.interrupt;
           return Deferred.succeed(read, undefined).pipe(
             Effect.andThen(
-              Effect.fail(new RemoteAgentStoreError({ detail: "Registry read failed" })),
+              rotation && attempts === 2
+                ? Effect.never
+                : Effect.fail(new RemoteAgentStoreError({ detail: "Registry read failed" })),
             ),
           );
         }),
       };
     }),
   );
-  const commandsLayer = providerLayer(calls, sent, () => verified).pipe(
+  const commandsLayer = providerLayer(calls, sent, () => verified, scenario !== "lost").pipe(
     Layer.provide(checkedStore),
     Layer.updateService(OrchestrationEngineService, (engine) => ({
       ...engine,
@@ -314,11 +335,15 @@ it.effect("does not replay a deferred send with a lost acknowledgement after SQL
           .dispatch(command, options)
           .pipe(
             Effect.tap(() =>
-              command.type === "thread.activity.append" &&
-              command.activity.kind === "provider.turn.start.failed" &&
-              attempts === 2
-                ? Deferred.succeed(exhaustedFailure, undefined)
-                : Effect.void,
+              options?.canceledPushSequence !== undefined
+                ? Effect.withFiber((fiber) => Deferred.succeed(released, fiber))
+                : command.type === "thread.activity.append" &&
+                    command.activity.kind === "provider.turn.start.failed"
+                  ? Deferred.succeed(
+                      restored ? uncertain : failuresCommitted[attempts - 1]!,
+                      undefined,
+                    )
+                  : Effect.void,
             ),
           ),
     })),
@@ -377,27 +402,67 @@ it.effect("does not replay a deferred send with a lost acknowledgement after SQL
     );
     const commands = yield* ProviderCommandReactor;
     const results = yield* Completion.AgentCompletionReactor;
+    if (rotation) {
+      // A replacement was already bound. A fresh brief is mandatory on every attempt.
+      yield* sql`INSERT INTO provider_session_rotation (thread_id,session_key,started_at,handoff,prepared_at)
+        VALUES (${threadId},'previous-session',${createdAt},'obsolete brief',${createdAt})`;
+    }
     yield* commands.start();
     yield* results.start();
-    for (const read of reads) {
+    for (const [index, read] of reads.entries()) {
+      if (index >= 2) yield* TestClock.adjust("5 seconds");
       yield* Deferred.await(read);
+      if (rotation && index === 1) yield* TestClock.adjust("2 seconds");
+      yield* Deferred.await(failuresCommitted[index]!);
+      if (index === 0) continue;
+      yield* commands.drain;
+      yield* results.drain;
+      const exhausted = yield* starts;
+      assert.lengthOf(exhausted, index + 1);
+      yield* scan;
+      yield* scan;
+      assert.strictEqual(attempts, index + 1);
+      assert.deepStrictEqual(yield* starts, exhausted);
+      assert.isEmpty(calls);
     }
-    yield* Deferred.await(exhaustedFailure);
-    yield* commands.drain;
-    yield* results.drain;
-    const exhausted = yield* starts;
-    assert.lengthOf(exhausted, 2);
-    yield* scan;
-    yield* scan;
-    assert.strictEqual(attempts, 2);
-    assert.deepStrictEqual(yield* starts, exhausted);
-    assert.isEmpty(calls);
 
     restored = true;
-    yield* TestClock.adjust("5 seconds");
+    if (withdrawn) {
+      if (scenario === "stop") {
+        yield* (yield* OrchestrationEngineService).dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("withdraw"),
+          threadId,
+          createdAt,
+        });
+      } else {
+        const record = Option.getOrThrow(yield* store.get(worker));
+        yield* (yield* RemoteAgents).stop(record, { archive: true });
+      }
+      yield* TestClock.adjust("5 seconds");
+      yield* scan;
+      if (scenario === "archive") {
+        assert.strictEqual((yield* Fiber.await(yield* Deferred.await(released)))._tag, "Success");
+      }
+      assert.isEmpty(calls);
+      assert.isEmpty(yield* makeAgentPushQueries(sql).listDeliveries(projectId));
+      const history = yield* starts;
+      assert.lengthOf(history, scenario === "stop" ? outages : outages + 1);
+      return history;
+    }
+    if (outages) yield* TestClock.adjust("5 seconds");
     yield* results.drain;
     yield* commands.drain;
     yield* Deferred.await(sent);
+    if (scenario !== "lost") {
+      yield* Deferred.await(uncertain);
+      assert.notInclude(calls[0]!.prompt, "obsolete brief");
+      assert.lengthOf(
+        yield* sql`SELECT sequence FROM orchestration_events WHERE stream_id=${threadId}
+        AND event_type='thread.activity-appended' AND json_extract(payload_json, '$.activity.payload.resultDelivery')='uncertain'`,
+        1,
+      );
+    }
     assert.lengthOf(calls, 1);
     assert.isTrue(calls[0]!.verified);
     assert.strictEqual(calls[0]!.recipient, threadId);
@@ -405,19 +470,23 @@ it.effect("does not replay a deferred send with a lost acknowledgement after SQL
     assert.strictEqual(calls[0]!.prompt.split(question).length - 1, 1);
     assert.isEmpty(yield* makeAgentPushQueries(sql).listDeliveries(projectId));
     const history = yield* starts;
-    assert.lengthOf(history, 3);
+    assert.lengthOf(history, outages + 1);
     const failures = yield* sql<{ sequence: number }>`SELECT sequence FROM orchestration_events
           WHERE stream_id = ${threadId} AND event_type = 'thread.activity-appended'
           AND json_extract(payload_json, '$.activity.payload.resultDelivery') = 'registry-deferred'
-          ORDER BY sequence DESC LIMIT 1`;
-    assert.lengthOf(failures, 1);
+          ORDER BY sequence`;
+    assert.lengthOf(failures, outages);
+    const ids = [
+      agentDeliveryStartId(push),
+      ...(outages ? [agentDeliveryRetryId(push)] : []),
+      ...failures.slice(1).map(({ sequence }) => REGISTRY_RETRY_PREFIX + sequence),
+    ];
     const receipts = yield* sql<{
       command_id: string;
       result_sequence: number;
     }>`SELECT command_id, result_sequence
           FROM orchestration_command_receipts WHERE status = 'accepted'
-          AND command_id IN (${agentDeliveryStartId(push)}, ${agentDeliveryRetryId(push)},
-            ${REGISTRY_RETRY_PREFIX + failures[0]!.sequence}) ORDER BY result_sequence`;
+          AND ${sql.in("command_id", ids)} ORDER BY result_sequence`;
     assert.deepStrictEqual(
       receipts.map((row) => row.result_sequence),
       history.map((row) => row.sequence),
@@ -438,7 +507,7 @@ it.effect("does not replay a deferred send with a lost acknowledgement after SQL
     yield* TestClock.adjust("5 seconds");
     yield* scan;
     assert.isEmpty(yield* makeAgentPushQueries(sql).listDeliveries(projectId));
-    assert.lengthOf(calls, 1);
+    assert.lengthOf(calls, withdrawn ? 0 : 1);
     return yield* starts;
   });
   const clear = Effect.sync(() => clearAssistantRuntime(threadId));
@@ -459,4 +528,18 @@ it.effect("does not replay a deferred send with a lost acknowledgement after SQL
     Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "later-ack-" })),
     Effect.provide(NodeServices.layer),
   );
-});
+};
+it.effect(
+  "does not replay a deferred send with a lost acknowledgement after SQLite reopen",
+  checkDelivery("lost"),
+);
+it.effect(
+  "records an uncertain provider error after a rotation brief failure and timeout without replay",
+  checkDelivery("rotation"),
+);
+it.effect(
+  "records a first provider error without replay after SQLite reopen",
+  checkDelivery("first"),
+);
+it.effect("preserves recipient Stop across deferred rotation and restart", checkDelivery("stop"));
+it.effect("omits archived results after deferred rotation and restart", checkDelivery("archive"));
