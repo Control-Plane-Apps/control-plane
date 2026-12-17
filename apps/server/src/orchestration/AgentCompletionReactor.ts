@@ -335,6 +335,7 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
   },
 ) {
   if (manager.threadId === input.sender.id) return false;
+  const child = input.linkedChild;
   const admit = store.update(manager.threadId, (current) => {
     if (
       !sameManager(manager, current) ||
@@ -347,6 +348,18 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
     return {
       ...current,
       resultReceipts: [...(current.resultReceipts ?? []), input.pushId],
+      ...(child && {
+        resultPlacements: {
+          ...current.resultPlacements,
+          [input.pushId]: {
+            threadId: child.threadId,
+            machineId: child.machineId,
+            peerProjectId: child.peerProjectId,
+            createdAt: child.createdAt,
+            peerCreatedAt: child.peerCreatedAt ?? child.createdAt,
+          },
+        },
+      }),
       queuedSends: [
         ...current.queuedSends,
         {
@@ -367,11 +380,10 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
     Effect.gen(function* () {
       const latest = Option.getOrNull(yield* store.get(manager.threadId));
       if (!latest || !sameManager(manager, latest)) return Option.none<RemoteAgentRecord>();
-      if (latest.resultReceipts?.includes(input.pushId)) return Option.some(latest);
-      if (latest.state !== "open" || latest.stoppingAt || latest.handoff)
+      const received = latest.resultReceipts?.includes(input.pushId);
+      if (!received && (latest.state !== "open" || latest.stoppingAt || latest.handoff))
         return Option.none<RemoteAgentRecord>();
-      const child = input.linkedChild;
-      if (!child) return yield* admit;
+      if (!child) return received ? Option.some(latest) : yield* admit;
       const request = child.inFlight;
       if (child.threadId !== input.sender.id || child.manager || !request)
         return Option.none<RemoteAgentRecord>();
@@ -381,6 +393,7 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
           const current = Option.getOrNull(yield* store.get(child.threadId));
           if (
             !current ||
+            current.threadId !== child.threadId ||
             current.manager ||
             current.state !== "open" ||
             current.creatorThreadId !== manager.threadId ||
@@ -399,7 +412,7 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
             current.inFlight.answeredPeerMessageId !== request.answeredPeerMessageId
           )
             return Option.none<RemoteAgentRecord>();
-          return yield* admit;
+          return received ? Option.some(latest) : yield* admit;
         }),
       );
     }),
@@ -408,6 +421,20 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
     Option.isNone(saved) ||
     !sameManager(manager, saved.value) ||
     !saved.value.resultReceipts?.includes(input.pushId)
+  )
+    return false;
+  // A push id can be reused by a replacement child. Legacy linked receipts
+  // without a source placement cannot prove delivery to this assignment.
+  const source = saved.value.resultPlacements?.[input.pushId];
+  if (
+    child
+      ? !source ||
+        source.threadId !== child.threadId ||
+        source.machineId !== child.machineId ||
+        source.peerProjectId !== child.peerProjectId ||
+        source.createdAt !== child.createdAt ||
+        source.peerCreatedAt !== (child.peerCreatedAt ?? child.createdAt)
+      : source !== undefined
   )
     return false;
   // A non-waking activity lets the coordinator see the handoff and consumes

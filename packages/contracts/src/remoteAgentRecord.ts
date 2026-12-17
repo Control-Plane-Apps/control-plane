@@ -105,6 +105,19 @@ export const RemoteAgentRecord = Schema.Struct({
   createAttempted: Schema.optionalKey(Schema.Boolean),
   firstMessageAccepted: Schema.optionalKey(Schema.Boolean),
   resultReceipts: Schema.optionalKey(Schema.Array(Schema.String)),
+  /** Linked results keep their source placement even after the queue drains or Stop clears it. */
+  resultPlacements: Schema.optionalKey(
+    Schema.Record(
+      Schema.String,
+      Schema.Struct({
+        threadId: Schema.String,
+        machineId: Schema.String,
+        peerProjectId: Schema.String,
+        createdAt: Schema.String,
+        peerCreatedAt: Schema.String,
+      }),
+    ),
+  ),
   peerReceipts: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({
