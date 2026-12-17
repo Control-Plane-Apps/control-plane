@@ -240,7 +240,11 @@ export class AcpSessionRuntime extends Context.Service<
      */
     readonly prompt: (
       payload: Omit<EffectAcpSchema.PromptRequest, "sessionId">,
-      options?: { readonly dispatched?: Deferred.Deferred<void> },
+      options?: {
+        readonly dispatched?: Deferred.Deferred<void>;
+        /** Reusable authority check after permit acquisition and immediately before sending. */
+        readonly checkDispatch?: Effect.Effect<void, EffectAcpErrors.AcpError>;
+      },
     ) => Effect.Effect<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
     /**
      * Sends a real ACP `session/cancel` notification for the active session.
@@ -1030,8 +1034,10 @@ export const make = (
             promptDispatchSemaphore.withPermit(
               Effect.gen(function* () {
                 const started = yield* getStartedState;
+                const checkDispatch = promptOptions?.checkDispatch;
+                if (checkDispatch) yield* Effect.interruptible(checkDispatch);
                 yield* closeActiveAssistantSegment({ queue: eventQueue, assistantSegmentRef });
-                yield* Ref.set(assistantUpdatesOpenRef, true);
+                if (!checkDispatch) yield* Ref.set(assistantUpdatesOpenRef, true);
                 const requestPayload = {
                   sessionId: started.sessionId,
                   ...payload,
@@ -1040,11 +1046,21 @@ export const make = (
                 const fiber = yield* runLoggedRequest(
                   "session/prompt",
                   requestPayload,
-                  acp.agent.prompt(requestPayload),
+                  // The request logger may suspend after the permits were acquired.
+                  checkDispatch
+                    ? Effect.gen(function* () {
+                        yield* checkDispatch;
+                        yield* Ref.set(assistantUpdatesOpenRef, true);
+                        if (promptOptions?.dispatched) {
+                          yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                        }
+                        return yield* acp.agent.prompt(requestPayload);
+                      })
+                    : acp.agent.prompt(requestPayload),
                 ).pipe(Effect.forkIn(runtimeScope));
                 const active = { fiber, completed } satisfies AcpActivePrompt;
                 yield* Ref.set(activePromptRef, Option.some(active));
-                if (promptOptions?.dispatched) {
+                if (!checkDispatch && promptOptions?.dispatched) {
                   yield* Deferred.succeed(promptOptions.dispatched, undefined);
                 }
                 return active;

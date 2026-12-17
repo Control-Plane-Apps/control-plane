@@ -1146,7 +1146,18 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                   },
                 ],
               },
-              { dispatched },
+              {
+                dispatched,
+                ...(checkDispatch
+                  ? {
+                      checkDispatch: checkDispatch.pipe(
+                        Effect.mapError((error) =>
+                          EffectAcpErrors.AcpRequestError.invalidRequest(error.detail),
+                        ),
+                      ),
+                    }
+                  : {}),
+              },
             );
           }).pipe(Effect.forkIn(context.scope));
           context.promptFiber = fiber;

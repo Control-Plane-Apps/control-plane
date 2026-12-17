@@ -188,6 +188,7 @@ const makeHarness = Effect.fn("makeAntigravityAdapterHarness")(function* (option
       Effect.gen(function* () {
         yield* Deferred.succeed(dispatchStarted, undefined);
         if (options?.holdDispatch) yield* Deferred.await(dispatchRelease);
+        if (promptOptions?.checkDispatch) yield* promptOptions.checkDispatch;
         const prompt: NativePrompt = {
           index: ++promptIndex,
           content: payload.prompt,
@@ -1262,6 +1263,42 @@ it.layer(layer)("AntigravityAdapter", (it) => {
       yield* Deferred.succeed(prompt.result, { stopReason: "end_turn" });
       const result = yield* Fiber.join(later);
       expect(result.turnId).not.toBe(cancelled.turnId);
+      expect(h.calls.filter((call) => call.startsWith("prompt:"))).toEqual(["prompt:1"]);
+    }),
+  );
+
+  it.effect("refuses a late phase Stop inside ACP and accepts the next human turn", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ holdDispatch: true });
+      yield* h.adapter.startSession({
+        threadId,
+        cwd: process.cwd(),
+        runtimeMode: "approval-required",
+      });
+      let allowed = true;
+      const sending = yield* h.adapter
+        .sendTurn(
+          { threadId, input: "Phase" },
+          Effect.sync(() => allowed),
+        )
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Deferred.await(h.dispatchStarted);
+      allowed = false;
+      yield* Deferred.succeed(h.dispatchRelease, undefined);
+      expect(yield* Fiber.join(sending)).toMatchObject({
+        _tag: "Failure",
+        failure: {
+          _tag: "ProviderAdapterRequestError",
+          method: "session/prompt",
+          detail: "Approved phase stopped or ownership changed before prompt dispatch.",
+        },
+      });
+      expect(h.hasActivePrompt()).toBe(false);
+      expect(h.calls.some((call) => call.startsWith("prompt:"))).toBe(false);
+      const human = yield* h.adapter.sendTurn({ threadId, input: "Human" }).pipe(Effect.forkChild);
+      const prompt = yield* h.nextPrompt;
+      yield* Deferred.succeed(prompt.result, { stopReason: "end_turn" });
+      expect((yield* Fiber.join(human)).threadId).toBe(threadId);
       expect(h.calls.filter((call) => call.startsWith("prompt:"))).toEqual(["prompt:1"]);
     }),
   );
