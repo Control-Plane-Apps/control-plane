@@ -42,6 +42,9 @@ import {
   type PlacedManagerOperation,
 } from "./placedManagerProtocol.ts";
 
+const isPlacedManagerRequest = Schema.is(PlacedManagerRequest);
+const decodePlacedManagerRequest = Schema.decodeUnknownEffect(PlacedManagerRequest);
+
 const manager = makePeerThread("manager", { pinnedAt: TEST_NOW });
 const project = { ...peerProject, id: ProjectId.make("project-1") };
 const child = makePeerThread("child", { projectId: project.id });
@@ -270,7 +273,7 @@ it.effect("rechecks the live pin, placement and incarnation on successive calls"
 it("does not decode unrelated toolkit operations", () => {
   for (const op of ["cp_status_set", "cp_task_list", "cp_thread_send", "assistant"]) {
     expect(
-      Schema.is(PlacedManagerRequest)({
+      isPlacedManagerRequest({
         ...request({ op: "list", input: {} }),
         operation: { op, input: {} },
       }),
@@ -297,7 +300,7 @@ it.effect("the peer sends the actual incarnation only to its verified home", () 
           expect(machine.id).toBe(home.machineId);
           expect(op).toBe("agent.peers");
           expect(caller.threadId).toBe(manager.id);
-          const input = yield* Schema.decodeUnknownEffect(PlacedManagerRequest)(body);
+          const input = yield* decodePlacedManagerRequest(body);
           const value = yield* call(input);
           return yield* Schema.decodeUnknownEffect(result)(value);
         }).pipe(Effect.orDie),
