@@ -6,7 +6,7 @@ import {
   type ThreadId,
   TurnId,
 } from "@t3tools/contracts";
-import { Effect, Stream } from "effect";
+import { Deferred, Effect, Exit, Fiber, Stream } from "effect";
 
 import type { ProviderServiceShape } from "../../../server/src/provider/Services/ProviderService.ts";
 
@@ -25,6 +25,9 @@ export function makeRecordingProvider({
   sessionId: string;
 }) {
   const calls: RecordedCall[] = [];
+  const release = Deferred.makeUnsafe<void>();
+  const completed: Fiber.Fiber<unknown, unknown>[] = [];
+  const outcomes: Exit.Exit<unknown, unknown>[] = [];
   const driverKind = ProviderDriverKind.make("codex");
   const now = new Date().toISOString();
   const session: ProviderSession = {
@@ -51,10 +54,18 @@ export function makeRecordingProvider({
         continuationIdentity: { driverKind, continuationKey: "codex:home:/shared-codex" },
       }),
     sendTurn: (input) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         calls.push({ method: "sendTurn", input });
+        yield* Deferred.await(release);
         return { threadId: input.threadId, turnId: TurnId.make("s4-answer-turn") };
-      }),
+      }).pipe(
+        Effect.onExit((exit) =>
+          Effect.map(Effect.fiber, (fiber) => {
+            completed.push(fiber);
+            outcomes.push(exit);
+          }),
+        ),
+      ),
     respondToRequest: (input) =>
       Effect.sync(() => {
         calls.push({ method: "respondToRequest", input });
@@ -76,13 +87,17 @@ export function makeRecordingProvider({
   return {
     service,
     calls,
+    completed,
+    release: Deferred.succeed(release, undefined).pipe(Effect.asVoid),
     assertAnswer(expected: { threadId: ThreadId; requestId: string; text: string }) {
+      expect(outcomes.map(Exit.isSuccess)).toEqual([true]);
       // The engine owns request identity. Only the resulting message reaches sendTurn.
       expect(calls, `Delivery for ${expected.requestId}`).toMatchObject([
         { method: "sendTurn", input: { threadId: expected.threadId, input: expected.text } },
       ]);
     },
     assertEmpty() {
+      expect(completed).toEqual([]);
       expect(calls).toEqual([]);
     },
   };

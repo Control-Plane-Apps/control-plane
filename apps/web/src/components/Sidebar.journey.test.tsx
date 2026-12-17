@@ -78,6 +78,27 @@ const { projects, threads, environments } = vi.hoisted(() => {
   };
 });
 
+// Observe the actual scoped forks at scheduling time, before a send can
+// block on the Project writer. Only the journey reactor carries this tracker.
+vi.mock("effect/Effect", async (original) => {
+  const effect = await original<typeof import("effect/Effect")>();
+  type Options = Parameters<typeof effect.forkScoped>[1];
+  type Task = import("effect/Effect").Effect<unknown, unknown, unknown>;
+  const fork = (task: Task, options?: Options) =>
+    effect.forkScoped(task, options).pipe(
+      effect.tap((fiber) =>
+        effect.map(JourneyForks, (tracker) => {
+          if (tracker?.active) tracker.fibers.push(fiber);
+        }),
+      ),
+    );
+  return {
+    ...effect,
+    forkScoped: (task?: Task | Options, options?: Options) =>
+      effect.isEffect(task) ? fork(task, options) : (inner: Task) => fork(inner, task),
+  };
+});
+
 vi.mock("../projectOrderOverrides", () => ({ useProjectsWithOrderOverrides: () => projects }));
 vi.mock("../state/entities", () => ({
   useThreadShells: () => threads,
@@ -207,7 +228,11 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { withJourneyConnections, type Connections } from "../../../server/src/s4Journey.testHelper";
+import {
+  JourneyForks,
+  withJourneyConnections,
+  type Connections,
+} from "../../../server/src/s4Journey.testHelper";
 import { ThreadErrorBanner } from "./chat/ThreadErrorBanner";
 import { registerResolved } from "./s4Resolved";
 import { registerReplaced } from "./s4Replaced";

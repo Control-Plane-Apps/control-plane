@@ -35,7 +35,17 @@ import {
   ProjectId,
   ProviderInstanceId,
 } from "@t3tools/contracts";
-import { Effect, Context, Stream, Layer, Option, Queue, Schedule, SubscriptionRef } from "effect";
+import {
+  Effect,
+  Fiber,
+  Context,
+  Stream,
+  Layer,
+  Option,
+  Queue,
+  Schedule,
+  SubscriptionRef,
+} from "effect";
 import { Atom, AtomRegistry } from "effect/unstable/reactivity";
 import { RpcClient, RpcSerialization } from "effect/unstable/rpc";
 import * as Socket from "effect/unstable/socket/Socket";
@@ -73,7 +83,15 @@ const EngineLayer = BaseEngineLayer.pipe(
   ),
 );
 
+type Fork = Fiber.Fiber<unknown, unknown>;
+export const JourneyForks = Context.Reference<{ active: boolean; fibers: Fork[] } | undefined>(
+  "test/Sidebar/JourneyForks",
+  { defaultValue: () => undefined },
+);
+
 type Recorder = {
+  release: Effect.Effect<void>;
+  completed: Fork[];
   service: ProviderServiceShape;
   assertEmpty(): void;
   assertAnswer(answer: { threadId: ThreadId; requestId: string; text: string }): void;
@@ -118,15 +136,26 @@ const startRecording = Effect.fn("startRecording")(function* (
     Layer.provide(Layer.mock(TextGeneration, {})),
     Layer.provide(ServerSettingsService.layerTest({})),
   );
-  const reactor = Context.get(yield* Layer.build(layer), ProviderCommandReactor);
+  const forks = { active: false, fibers: [] as Fork[] };
+  const context = yield* Layer.build(layer).pipe(Effect.provideService(JourneyForks, forks));
+  const reactor = Context.get(context, ProviderCommandReactor);
   yield* reactor.start().pipe(Effect.provideService(ServerActivation, undefined));
+  // Exclude the long-lived queue consumers created during layer startup.
+  forks.active = true;
   const drain = Effect.gen(function* () {
     const sequence = yield* engine.latestSequence;
     yield* SubscriptionRef.changes(observed).pipe(
       Stream.filter((value) => value >= sequence),
       Stream.runHead,
     );
+    // Worker completion proves scheduling, not delivery. Keep handles even for
+    // fibers that finish early and include any further forks made during a join.
     yield* reactor.drain;
+    yield* recorder.release;
+    for (const fiber of forks.fibers) yield* Fiber.join(fiber);
+    for (const fiber of recorder.completed) {
+      if (!forks.fibers.includes(fiber)) return yield* Effect.die("Untracked provider send");
+    }
   });
   return { ...recorder, drain: () => Effect.runPromise(drain) };
 });
