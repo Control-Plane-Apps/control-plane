@@ -68,6 +68,15 @@ export const RemoteAgentRecord = Schema.Struct({
   title: Schema.String,
   /** The home thread that started it; ownership follows this. */
   creatorThreadId: Schema.String,
+  /** Captured once when a verified placed manager reserves this worker. */
+  creatorPlacement: Schema.optionalKey(
+    Schema.Struct({
+      createdAt: Schema.String,
+      peerCreatedAt: Schema.String,
+      machineId: Schema.String,
+      peerProjectId: Schema.String,
+    }),
+  ),
   runtimeMode: RuntimeMode,
   createdAt: Schema.String,
   /** `pending` until the peer accepted the create; `lost` when the peer thread is gone. */
