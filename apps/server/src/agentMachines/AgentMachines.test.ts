@@ -89,6 +89,7 @@ interface PeerState {
   idle: boolean;
   planStatus: 200 | 401 | 403;
   codexReady: boolean;
+  boundHomeEnvironmentId: string | null;
   scopeDenied: boolean;
   shellDenied: boolean;
   tokenStatus: number;
@@ -113,6 +114,7 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
     idle: true,
     planStatus: 403,
     codexReady: false,
+    boundHomeEnvironmentId: "env-home",
     scopeDenied: false,
     shellDenied: false,
     tokenStatus: 200,
@@ -228,6 +230,9 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
         return answer(200, {
           checkout: true,
           provider: ready,
+          ...(state.boundHomeEnvironmentId === null
+            ? {}
+            : { boundHomeEnvironmentId: state.boundHomeEnvironmentId }),
           capacity: {
             environmentId: "env-mini",
             machine: "Office-1",
@@ -1692,14 +1697,14 @@ describe("AgentMachines.placementInputs", () => {
         yield* h.run(
           Effect.gen(function* () {
             const machines = yield* AgentMachines;
-            const select = (manager: boolean, requested?: string) =>
+            const select = (manager: boolean, requested?: string, localReady = true) =>
               Effect.gen(function* () {
                 const inputs = yield* machines.placementInputs(
                   { ...project, manager, baseModel: codex },
                   { requested },
                 );
                 const candidates = inputs.candidates.map((candidate) =>
-                  candidate.id === "local"
+                  candidate.id === "local" && localReady
                     ? {
                         ...candidate,
                         ineligibleReason: null,
@@ -1727,6 +1732,17 @@ describe("AgentMachines.placementInputs", () => {
             } else {
               expect(yield* select(true)).toMatchObject({ machineId: "env-mini" });
               expect(yield* select(true, "env-mini")).toMatchObject({ machineId: "env-mini" });
+              // The linked peer has four times the local headroom. A renewed or legacy
+              // link must prove the same home on each manager placement.
+              for (const proof of ["env-unrelated", null]) {
+                h.peer.state.boundHomeEnvironmentId = proof;
+                expect(yield* select(true)).toMatchObject({ machineId: "local" });
+                expect(yield* select(true, "env-mini")).toMatchObject({ kind: "rejected" });
+                expect(yield* select(true, undefined, false)).toMatchObject({ kind: "rejected" });
+                // Workers still see both Projects when the title is ambiguous.
+                if (projects.length === 1)
+                  expect(yield* select(false)).toMatchObject({ machineId: "env-mini" });
+              }
             }
           }),
         );
