@@ -269,6 +269,7 @@ describe("agents placed on another machine", () => {
     Effect.gen(function* () {
       const context = yield* loadPlacedAgentContext(managerInput);
       expect(context).toContain("REPORTS-ROLE-MARKER");
+      expect(context).toContain("first eligible review");
       expect(context).toContain("Delegate all hands-on work to workers");
       expect(context).not.toContain("You are a worker.");
       expect(context).not.toContain("cp_status_set");
@@ -317,6 +318,10 @@ describe("agents placed on another machine", () => {
       const fyi = `${prefix}peer:${agentPeerMessageId(threadId, "child", "request")}`;
       expect(placedManagerTurnNote(threadId, result)).toContain("home coordinator automatically");
       expect(placedManagerTurnNote(threadId, result)).toContain("Do not send a duplicate");
+      expect(placedManagerTurnNote(threadId, result)).toContain("first eligible review");
+      expect(placedManagerTurnNote(threadId, result)).toContain("cp_agent_settle");
+      expect(placedManagerTurnNote(threadId, fyi)).not.toContain("cp_agent_settle");
+
       expect(placedManagerTurnNote(threadId, fyi)).toContain("No result returns automatically");
       for (const id of [
         `${prefix}peer:request`,
@@ -358,6 +363,28 @@ describe("agents placed on another machine", () => {
         expect(placedManagerTurnNote(threadId, fyi)).toBe("");
         expect(readAssistantRuntime(threadId)?.agents).toBe(false);
         expect(startupContext("Codex")).not.toContain("REPORTS-ROLE-MARKER");
+      }
+    }),
+  );
+
+  effectIt.effect("refreshes settlement guidance for an older verified placed manager", () =>
+    Effect.gen(function* () {
+      const placementHome = { machineId: "home", projectId: ProjectId.make("control-plane") };
+      const creatorThreadId = managerInput.project.assistant.coordinatorThreadId;
+      const placementContext =
+        '<placed_agent defaults="manager-v1" home="home">Earlier brief</placed_agent>';
+      yield* prepareAssistantRuntime({
+        threadId,
+        projection: projectionWith(
+          { kind: "agent", threadId: creatorThreadId, placementHome, placementContext },
+          "2026-12-16T12:00:00Z",
+        ),
+        verifyPlacedManager: () => Effect.succeed({ ...placementHome, creatorThreadId }),
+        readFile: () => Effect.succeed(""),
+      });
+      expect(startupContext("Codex")).toContain("Earlier brief");
+      for (const form of ["inline", "pointer"] as const) {
+        expect(readAssistantRuntime(threadId)?.[form]).toContain("first eligible review");
       }
     }),
   );

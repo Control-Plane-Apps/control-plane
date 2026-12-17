@@ -74,6 +74,7 @@ import { ProviderAuthService } from "../../provider/Services/ProviderAuthService
 import type { ProviderInstanceRoutingInfo } from "../../provider/Services/ProviderAdapterRegistry.ts";
 import {
   assistantRoleKey,
+  localResultNote,
   placedManagerTurnNote,
   readAssistantRuntime,
 } from "../../provider/assistantRuntime.ts";
@@ -2477,11 +2478,11 @@ const make = Effect.gen(function* () {
         // Keep the correction last, outside the optional digest and snapshot.
         // The provider's length check must reject an oversized whole request
         // rather than drop this instruction or trim any worker text.
-        const note =
-          statusNote ||
-          (message.source?.kind === "agent" && !answerTurnId
+        const note = statusNote
+          ? localResultNote(thread.id, statusNote)
+          : message.source?.kind === "agent" && !answerTurnId
             ? placedManagerTurnNote(thread.id, event.payload.messageId)
-            : "");
+            : "";
         const input = note
           ? { ...request, input: [request.input, note].filter(Boolean).join("\n\n") }
           : request;

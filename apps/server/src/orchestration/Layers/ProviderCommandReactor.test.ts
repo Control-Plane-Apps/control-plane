@@ -76,6 +76,7 @@ import {
   clearAssistantRuntime,
   prepareAssistantRuntime,
   readAssistantRuntime,
+  setAssistantRuntime,
 } from "../../provider/assistantRuntime.ts";
 import { buildTurnStartParams } from "../../provider/Layers/CodexSessionRuntime.ts";
 import { makeProviderRegistryLayer } from "../../provider/testUtils/providerRegistryMock.ts";
@@ -4319,6 +4320,7 @@ describe("ProviderCommandReactor", () => {
   async function checkQueuedResults(
     harness: Awaited<ReturnType<typeof createHarness>>,
     rotated: boolean,
+    standing: boolean,
   ) {
     const threadId = ThreadId.make("thread-1");
     const worker = ThreadId.make("worker");
@@ -4400,7 +4402,12 @@ describe("ProviderCommandReactor", () => {
       const note = request.input.slice(request.input.indexOf(text) + text.length);
       expect(note).toContain("supersedes all Status instructions");
       expect(note).toContain("Never reopen completed or unlinked work");
-      if (state === "linked") {
+      if (standing) {
+        expect(note).toContain("first eligible review");
+        expect(note).toContain("cp_agent_settle");
+        expect(note).toContain("coordinator-only settlement");
+      } else expect(note).not.toContain("cp_agent_settle");
+      if (!standing && state === "linked") {
         expect(note).toContain("Visible links at delivery include build");
         expect(note).toContain("cp_status_list");
       } else expect(note).toContain("Take no Status action");
@@ -4517,6 +4524,7 @@ describe("ProviderCommandReactor", () => {
     "rotate",
     "measure-input",
     "queued-ordinary",
+    "queued-standing",
     "queued-rotated",
     "spawn-stop",
     "spawn-hold",
@@ -4548,7 +4556,8 @@ describe("ProviderCommandReactor", () => {
     const userInput = measure
       ? "Check the current build handoff and summarize the remaining review steps. Keep all deployments paused until I approve."
       : "current input";
-    const queued = scenario === "queued-ordinary" || scenario === "queued-rotated";
+    const standing = scenario === "standing" || scenario === "queued-standing";
+    const queued = scenario.startsWith("queued-");
     const result = scenario === "result" || scenario === "event-registry-failed";
     const busy = scenario === "busy" || result;
     const ingest =
@@ -4572,7 +4581,7 @@ describe("ProviderCommandReactor", () => {
       status: busy ? "running" : "ready",
       runtimeMode: "approval-required",
       resumeCursor: { threadId: "old" },
-      createdAt: scenario === "queued-ordinary" ? "2099-01-01T00:00:00.000Z" : now,
+      createdAt: queued && scenario !== "queued-rotated" ? "2099-01-01T00:00:00.000Z" : now,
       updatedAt: now,
       cwd: "/tmp/provider-project",
       model: "gpt-5-codex",
@@ -4581,7 +4590,7 @@ describe("ProviderCommandReactor", () => {
     let projection: ProjectionSnapshotQuery["Service"] | undefined;
     let directory: ProviderSessionDirectory["Service"] | undefined;
     const harness = await createHarness({
-      secondThread: scenario === "standing",
+      secondThread: standing,
       ingest: ingest || queued,
       placements: scenario.endsWith("registry-failed")
         ? Effect.fail(new RemoteAgentStoreError({ detail: "unavailable" }))
@@ -4697,14 +4706,14 @@ describe("ProviderCommandReactor", () => {
             commandId: CommandId.make("rotation-manager"),
             projectId: asProjectId("project-1"),
             assistant: {
-              coordinatorThreadId: scenario === "standing" ? ThreadId.make("thread-2") : threadId,
+              coordinatorThreadId: standing ? ThreadId.make("thread-2") : threadId,
               ...(scenario === "global" || scenario === "spawn-revoke"
                 ? { scope: "global" as const }
                 : {}),
             },
           }),
         );
-      if (scenario === "standing")
+      if (standing)
         await harness.runEffect(
           harness.engine.dispatch({
             type: "thread.pin",
@@ -4779,7 +4788,16 @@ describe("ProviderCommandReactor", () => {
         }),
       );
       if (queued) {
-        await checkQueuedResults(harness, scenario === "queued-rotated");
+        if (standing) {
+          // A resumed provider can retain the 0.0.121 prompt even with a current runtime key.
+          const prior = "Only the coordinator stops or settles agents.";
+          setAssistantRuntime(threadId, {
+            ...readAssistantRuntime(threadId)!,
+            inline: prior,
+            pointer: prior,
+          });
+        }
+        await checkQueuedResults(harness, scenario === "queued-rotated", standing);
         return;
       }
       const sent = Promise.withResolvers<void>();
