@@ -104,8 +104,9 @@ class OuterGrant(unittest.TestCase):
         self.grant(10)
         token, = self.hooks.peers()["bookings"]
         self.watchdog(10, 43)
+        self.assertIs(self.inventory()["unknown"], True)
         with self.assertRaises(ValueError):
-            self.inventory()
+            self.grant(10)
         self.assertIn(token, self.hooks.peers()["bookings"])
         self.policy(token)
         inventory = self.inventory()
