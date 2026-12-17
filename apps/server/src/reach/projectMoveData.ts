@@ -47,6 +47,13 @@ class ProjectMoveDataError extends Data.TaggedError("ProjectMoveDataError")<{
 }> {}
 const fail = (message: string) => new ProjectMoveDataError({ message });
 type LinkedAgent = ProjectMoveBundle["agents"][number];
+// Settled managers can be woken, but only open placements have a verified
+// forwarding route. Moving their registry entry would strand the next callback.
+export const checkManagerForwarding = (agents: readonly LinkedAgent[]) =>
+  agents.some((record) => record.manager && record.state === "settled")
+    ? Effect.fail(fail("Cannot move a settled linked manager without a verified forwarding route."))
+    : Effect.void;
+
 const hasPendingAgentWork = (record: LinkedAgent) =>
   record.state === "pending" ||
   record.inFlight ||
@@ -313,6 +320,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
       if (!record.placementOrigin.machineId)
         return yield* fail("The agent's original coordinator machine is unavailable.");
     }
+    yield* checkManagerForwarding(agents);
     const head = yield* engine.latestSequence;
     const ids = yield* sql<{ thread_id: string; deleted_at: string | null }>`
       SELECT thread_id, deleted_at FROM projection_threads WHERE project_id = ${id} ORDER BY thread_id
@@ -502,6 +510,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
     if ((yield* projectMoveFenceOwner(sql, id)) !== moveId)
       return yield* Effect.fail(fail("The Project move fence is missing."));
     const bundle = yield* decodeBundle(input);
+    yield* checkManagerForwarding(bundle.agents);
     const stagingDirectory = NodePath.join(
       config.attachmentsDir,
       ".cp-project-move-" + hash([id, moveId]),

@@ -37,7 +37,7 @@ import { HostTimeZoneSource } from "../schedules/hostZone.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { Reach } from "./Reach.ts";
 import { reserveProjectReturn } from "./projectMoveReturnFence.ts";
-import { makeProjectMoveData } from "./projectMoveData.ts";
+import { checkManagerForwarding, makeProjectMoveData } from "./projectMoveData.ts";
 import {
   acquireProjectMoveFence,
   releaseProjectMoveFence,
@@ -434,6 +434,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
             return yield* refusal("This move is closed.");
           if (r && r.requirements !== (yield* encodeRequirements(input.requirements)))
             return yield* refusal("The destination verification requirements changed.");
+          if (input.action === "stage") yield* checkManagerForwarding(input.bundle.agents);
           yield* checkTarget(
             projectId,
             input.requirements,
@@ -890,6 +891,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                     proposed.digest !== data.digest(proposed.bundle)
                   )
                     return yield* refusal("Invalid rollback preflight snapshot.");
+                  yield* checkManagerForwarding(proposed.bundle.agents);
                   if (!sameSelection(selection, proposed.requirements.checkoutSelection))
                     return yield* refusal(
                       "The rollback checkout selection differs from the approved move.",
@@ -937,6 +939,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                     back.digest !== data.digest(back.bundle)
                   )
                     return yield* refusal("The rollback snapshot checksum differs.");
+                  yield* checkManagerForwarding(back.bundle.agents);
                   yield* confirmCheckout(id, r.move_id, selection);
                   yield* checkTarget(id, back.requirements, "source", selection);
                   const modes = r.backup
