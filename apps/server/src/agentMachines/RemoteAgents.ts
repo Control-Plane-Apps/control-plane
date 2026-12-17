@@ -420,7 +420,7 @@ const make = Effect.gen(function* () {
     return manager;
   });
 
-  const verifyManagedSend = Effect.fnUntraced(function* (
+  const verifyManagedCaller = Effect.fnUntraced(function* (
     record: RemoteAgentRecord,
     sender: string,
     binding: ManagedBinding,
@@ -428,16 +428,11 @@ const make = Effect.gen(function* () {
   ) {
     if (!canManage(record, sender, binding)) return yield* placementChanged();
     const manager = yield* verifyManager(record, binding);
-    const shell = yield* machines
-      .shell(record.machineId, { fresh: true })
-      .pipe(Effect.mapError((error) => unavailable(record.machineLabel, error)));
-    const view = livePlacement(shell, record);
     // The parent has a different lock. Check both records again after the peer reads.
     const records = yield* store.list.pipe(Effect.mapError(storeFailed));
     const current = records.find((r) => r.threadId === record.threadId);
     const parent = records.find((r) => r.threadId === manager.threadId);
     if (
-      !view ||
       !current ||
       !sameManagedState(current, record) ||
       !canManage(current, sender, binding) ||
@@ -445,6 +440,7 @@ const make = Effect.gen(function* () {
       !samePlacement(parent, manager) ||
       parent.state !== "open" ||
       parent.stoppingAt ||
+      parent.inFlight?.suppressed ||
       parent.waitId ||
       parent.handoff
     )
@@ -464,6 +460,22 @@ const make = Effect.gen(function* () {
       )
         return yield* placementChanged();
     }
+  });
+
+  const verifyManagedSend = Effect.fnUntraced(function* (
+    record: RemoteAgentRecord,
+    sender: string,
+    binding: ManagedBinding,
+    queuedId?: string,
+  ) {
+    if (!canManage(record, sender, binding)) return yield* placementChanged();
+    const shell = yield* machines
+      .shell(record.machineId, { fresh: true })
+      .pipe(Effect.mapError((error) => unavailable(record.machineLabel, error)));
+    const view = livePlacement(shell, record);
+    if (!view) return yield* placementChanged();
+    // The manager can lose its pin while the child machine is responding.
+    yield* verifyManagedCaller(record, sender, binding, queuedId);
     return view;
   });
 
@@ -542,7 +554,7 @@ const make = Effect.gen(function* () {
           return yield* new RemoteAgentError({ detail: reason });
         }
       }
-      if (input.origin === "create" && (record.manager || record.createAttempted !== false)) {
+      if (input.origin === "create") {
         // An idempotent create receipt can outlive the original peer thread.
         const shell = yield* machines
           .shell(record.machineId, { fresh: true })
@@ -605,9 +617,7 @@ const make = Effect.gen(function* () {
       }
       if (input.managed && input.origin === "queue" && queued?.baselineTurnId === undefined) {
         // Saving the baseline yielded to the registry writer after the live checks.
-        const manager = yield* readManager(current);
-        if (!matchesManagerBinding(input.managed, managerBinding(manager)))
-          return yield* placementChanged();
+        yield* verifyManagedCaller(current, input.sender.id, input.managed, input.messageId);
       }
       if (input.recheckCaller) {
         yield* input.recheckCaller;
@@ -1006,7 +1016,7 @@ const make = Effect.gen(function* () {
         )
         .pipe(Effect.mapError(storeFailed));
       const preamble = `You are running on ${record.machineLabel} for the Project "${input.home.project.title}", started by ${input.creator.title} on ${input.home.label}. This machine has its own copy of the Project folder: read its AGENTS.md here, and your changes stay on this machine.\n\n`;
-      yield* startRequest(record, {
+      yield* startRequest(marked.value, {
         origin: "create",
         recheckCaller,
         ...(input.home.machineId
