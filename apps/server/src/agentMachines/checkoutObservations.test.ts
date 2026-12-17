@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -12,24 +11,11 @@ import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 import { ServerConfig } from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { makeGitVcsDriverCore } from "../vcs/GitVcsDriverCore.ts";
-
-type Observation = { readonly command: string; readonly args: readonly string[] };
-
-const prerequisiteReads = [
-  ["config", "--get", "checkout.workers"],
-  ["rev-parse", "--git-common-dir"],
-  ["rev-parse", "--show-toplevel"],
-  ["symbolic-ref", "--quiet", "--short", "HEAD"],
-];
-
-// Check the complete trace after the driver returns. It can swallow errors during cache invalidation.
-export function assertOnlyPrerequisiteReads(calls: readonly Observation[]) {
-  for (const { command, args } of calls) {
-    if (command !== "git" || !prerequisiteReads.some((read) => isDeepStrictEqual(args, read))) {
-      throw new Error(`Unexpected launch: ${command} ${args.join(" ")}`);
-    }
-  }
-}
+import {
+  assertOnlyPrerequisiteReads,
+  prerequisiteReads,
+  type Observation,
+} from "./checkoutObservations.ts";
 
 it("rejects writes and lookalikes of prerequisite reads", () => {
   for (const args of [

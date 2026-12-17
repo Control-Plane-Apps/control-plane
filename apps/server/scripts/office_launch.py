@@ -44,8 +44,12 @@ def preflight(expected):
     office.trusted(Path(local.address), stat.S_ISSOCK)
     office.trusted(Path(f"/var/lib/{local.key}-ci/admit.lock"))
     office.trusted(Path(f"/etc/{local.key}-memory/active"))
-    office.trusted(local.status)
-    for name in ("commitments.py", "memcap"):
+    report = json.loads(office.read(local.status))
+    office.require(type(report["protocol"]) is int and report["protocol"] == 121
+                   and report["boot"] == office.BOOT.read_text().strip(),
+                   "unsupported or stale Office controller")
+    office.check_evaluator_package(root)
+    for name in ("commitments.py", "memcap", "agent_capacity_owner.py", "agent_capacity_processes.py"):
         office.trusted(root / name)
     office.require(hashlib.sha256(office.read(root / "demand.py")).hexdigest()
                    == office.HOSTS[expected][2], "unexpected controller version")

@@ -166,8 +166,11 @@ def check_evaluator(node):
     Node can otherwise resolve a missing Effect package from an ancestor.
     Release stages the locked package directly beside the owner scripts.
     """
-    directory = Path(__file__).resolve(strict=True).parent
     trusted(Path(node))
+    check_evaluator_package(Path(__file__).resolve(strict=True).parent)
+
+
+def check_evaluator_package(directory):
     trusted(directory / "publish-agent-capacity.ts")
     trusted(directory / "agent-demand.ts")
     package = directory / "node_modules/effect"

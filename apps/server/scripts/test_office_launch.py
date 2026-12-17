@@ -241,13 +241,17 @@ sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
                 local = broker.profile()
                 root = local.directory
                 other = "Office-1" if local.machine == "Office-2" else "Office-2"
-                files = {root / "broker.py": hook, root / "demand.py": b"controller"}
+                files = {root / "broker.py": hook, root / "demand.py": b"controller",
+                         local.status: b'{"protocol":121,"boot":"fixture"}',
+                         root / "node_modules/effect/package.json":
+                             b'{"name":"effect","version":"4.0.0-rc.115"}'}
                 wrapper = local.address.encode() + b" " + bytes(root / "memcap")
                 digest = hashlib.sha256(files[root / "demand.py"]).hexdigest()
                 with patch.object(client, "__file__", str(root / "office_launch.py")), \
                         patch.object(client.office, "__file__", str(root / "agent_capacity_office.py")), \
                         patch.object(broker, "__file__", str(root / "office_launch_broker.py")), \
                         patch.dict(client.office.HOSTS, {local.machine: (local.key, "", digest)}), \
+                        patch.object(client.office, "BOOT") as boot, \
                         patch.object(client.office, "trusted") as trust, \
                         patch.object(client.office, "read", side_effect=files.__getitem__), \
                         patch.object(Path, "is_file", return_value=True), \
@@ -255,6 +259,7 @@ sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
                         patch.object(client.os, "access", return_value=True), \
                         patch.object(client, "run") as run, patch.object(client, "helper") as helper, \
                         patch.object(client.socket, "socket") as sock, redirect_stderr(io.StringIO()):
+                    boot.read_text.return_value = "fixture"
                     def check(machine=local.machine):
                         return client.main(["--preflight", machine])
                     self.assertEqual(check(), 0)

@@ -18,6 +18,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { TerminalManager } from "../terminal/Manager.ts";
 import { makeGitVcsDriverCore } from "../vcs/GitVcsDriverCore.ts";
 import { AgentAdmission, evaluateCapacity } from "./admission.ts";
+import { assertOnlyPrerequisiteReads, type Observation } from "./checkoutObservations.ts";
 import { AutomaticCheckout, OfficeLaunchPreflight } from "./officeLaunch.ts";
 
 const hostname = vi.hoisted(() => vi.fn(() => "office-1"));
@@ -54,14 +55,11 @@ function fixture(machine: string) {
       ),
     ),
   );
-  const launches: string[] = [];
+  const launches: Observation[] = [];
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.sync(() => {
       if (!ChildProcess.isStandardCommand(command)) throw new Error("Unexpected pipeline");
-      // The driver reads checkout.workers before it attempts worktree add.
-      if (command.command !== "git" || !command.args.includes("checkout.workers")) {
-        launches.push(command.command);
-      }
+      launches.push({ command: command.command, args: command.args });
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
         exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
@@ -162,7 +160,8 @@ describe("Office automatic launch prerequisites", () => {
               });
             }
             expect(f.inspect).toHaveBeenCalledTimes(1);
-            expect(f.launches).toEqual([]);
+            if (phase === "checkout") assertOnlyPrerequisiteReads(f.launches);
+            else expect(f.launches).toEqual([]);
             expect(f.open).not.toHaveBeenCalled();
             expect(f.write).not.toHaveBeenCalled();
           }).pipe(
