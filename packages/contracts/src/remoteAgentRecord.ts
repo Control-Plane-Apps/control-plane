@@ -1,5 +1,9 @@
 import * as Schema from "effect/Schema";
-import { AgentHandoffPhase, AgentWorkspaceCheckpoint } from "./agentPlacement.ts";
+import {
+  AgentWorkloadEstimate,
+  AgentHandoffPhase,
+  AgentWorkspaceCheckpoint,
+} from "./agentPlacement.ts";
 import { PeerMessageLimits } from "./assistants.ts";
 import { ThreadId, TurnId } from "./baseSchemas.ts";
 import { RuntimeMode } from "./orchestration.ts";
@@ -25,6 +29,15 @@ export const RemoteAgentRequest = Schema.Struct({
 export type RemoteAgentRequest = typeof RemoteAgentRequest.Type;
 
 export const RemoteAgentQueuedSend = Schema.Struct({
+  /** Recheck the original one-off placement before delivering a held manager request. */
+  managedOneOff: Schema.optionalKey(Schema.Boolean),
+  managedPeerCreatedAt: Schema.optionalKey(Schema.String),
+  managedMachineId: Schema.optionalKey(Schema.String),
+  managedPeerProjectId: Schema.optionalKey(Schema.String),
+  managedManagerCreatedAt: Schema.optionalKey(Schema.String),
+  managedManagerPeerCreatedAt: Schema.optionalKey(Schema.String),
+  managedManagerMachineId: Schema.optionalKey(Schema.String),
+  managedManagerPeerProjectId: Schema.optionalKey(Schema.String),
   peerMessageLimits: Schema.optionalKey(PeerMessageLimits),
   messageId: Schema.String,
   text: Schema.String,
@@ -32,6 +45,15 @@ export const RemoteAgentQueuedSend = Schema.Struct({
   replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
   noResult: Schema.optionalKey(Schema.Literal(true)),
   revisionOf: Schema.optionalKey(TurnId),
+  /** A queued revision belongs to the placement whose edit was verified. */
+  revisionPlacement: Schema.optionalKey(
+    Schema.Struct({
+      createdAt: Schema.String,
+      peerCreatedAt: Schema.String,
+      machineId: Schema.String,
+      peerProjectId: Schema.String,
+    }),
+  ),
   queuedAt: Schema.String,
   baselineTurnId: Schema.optionalKey(Schema.NullOr(Schema.String)),
   sender: Schema.optionalKey(Schema.Struct({ id: Schema.String, title: Schema.String })),
@@ -39,6 +61,7 @@ export const RemoteAgentQueuedSend = Schema.Struct({
 export type RemoteAgentQueuedSend = typeof RemoteAgentQueuedSend.Type;
 
 export const RemoteAgentRecord = Schema.Struct({
+  manager: Schema.optionalKey(Schema.Boolean),
   /** The peer thread's id, derived from the create like a local agent's. */
   threadId: Schema.String,
   machineId: Schema.String,
@@ -48,10 +71,21 @@ export const RemoteAgentRecord = Schema.Struct({
     Schema.Struct({ machineId: Schema.String, projectId: Schema.String }),
   ),
   peerProjectId: Schema.String,
+  /** Actual destination creation time after a verified worker handoff. */
+  peerCreatedAt: Schema.optionalKey(Schema.String),
   homeProjectId: Schema.String,
   title: Schema.String,
   /** The home thread that started it; ownership follows this. */
   creatorThreadId: Schema.String,
+  /** Captured once when a verified placed manager reserves this worker. */
+  creatorPlacement: Schema.optionalKey(
+    Schema.Struct({
+      createdAt: Schema.String,
+      peerCreatedAt: Schema.String,
+      machineId: Schema.String,
+      peerProjectId: Schema.String,
+    }),
+  ),
   runtimeMode: RuntimeMode,
   createdAt: Schema.String,
   /** `pending` until the peer accepted the create; `lost` when the peer thread is gone. */
@@ -67,8 +101,23 @@ export const RemoteAgentRecord = Schema.Struct({
   workspaceRoot: Schema.optionalKey(Schema.NullOr(Schema.String)),
   workspacePosition: Schema.optionalKey(Schema.NullOr(AgentWorkspaceCheckpoint)),
   workspaceCheckpoint: Schema.optionalKey(Schema.NullOr(AgentWorkspaceCheckpoint)),
+  estimate: Schema.optionalKey(AgentWorkloadEstimate),
   createAttempted: Schema.optionalKey(Schema.Boolean),
   firstMessageAccepted: Schema.optionalKey(Schema.Boolean),
+  resultReceipts: Schema.optionalKey(Schema.Array(Schema.String)),
+  /** Linked results keep their source placement even after the queue drains or Stop clears it. */
+  resultPlacements: Schema.optionalKey(
+    Schema.Record(
+      Schema.String,
+      Schema.Struct({
+        threadId: Schema.String,
+        machineId: Schema.String,
+        peerProjectId: Schema.String,
+        createdAt: Schema.String,
+        peerCreatedAt: Schema.String,
+      }),
+    ),
+  ),
   peerReceipts: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({
@@ -80,6 +129,8 @@ export const RemoteAgentRecord = Schema.Struct({
       }),
     ),
   ),
+  /** An acknowledged peer archive, distinct from settling an idle worker. */
+  archiveConfirmed: Schema.optionalKey(Schema.Literal(true)),
   stoppingAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
   workspaceObservedFor: Schema.optionalKey(Schema.String),
   handoffContext: Schema.optionalKey(Schema.NullOr(Schema.String)),

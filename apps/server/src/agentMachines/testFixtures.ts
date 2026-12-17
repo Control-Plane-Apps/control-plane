@@ -36,7 +36,6 @@ export const localOnlyRemoteAgents = {
   get: () => Effect.succeed(Option.none()),
   find: () => Effect.succeed([]),
   list: () => Effect.succeed([]),
-  openCount: () => Effect.succeed(0),
 } satisfies Partial<RemoteAgentsShape>;
 
 export const RemoteAgentsLocalOnly = Layer.mock(RemoteAgents)(localOnlyRemoteAgents);
@@ -112,7 +111,7 @@ export function makePeerThread(
     worktreePath: null,
     pullRequests: [],
     latestTurn: null,
-    createdAt: LONG_AGO,
+    createdAt: TEST_NOW,
     updatedAt: LONG_AGO,
     archivedAt: null,
     settledOverride: null,
@@ -139,7 +138,10 @@ export const peerProject: OrchestrationProjectShell = {
 };
 
 export interface FakePeerOptions {
+  /** Opt in to the linked detail page used by current peers. */
+  readonly agentTurns?: boolean;
   readonly projectPeerMessageLimits?: boolean;
+  readonly projectPeerMessageMaxTotal?: number;
   /** Fails these command types with an unreachable error. */
   readonly resolveModel?: AgentMachinesShape["resolveModel"];
   readonly refuseTurn?: (messageId: string) => boolean;
@@ -173,6 +175,9 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
 
   const snapshot = (): OrchestrationShellSnapshot => ({
     ...(options.projectPeerMessageLimits ? { projectPeerMessageLimits: true } : {}),
+    ...(options.projectPeerMessageMaxTotal
+      ? { projectPeerMessageMaxTotal: options.projectPeerMessageMaxTotal }
+      : {}),
     snapshotSequence: 1,
     projects: [peerProject],
     threads: [...threads.values()],
@@ -185,8 +190,20 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
       Effect.sync(() => {
         const shell = threads.get(threadId);
         if (shell === undefined) return Option.none<OrchestrationThreadDetailSnapshot>();
+        const latest = shell.latestTurn;
+        const agentTurns = (details.get(threadId)?.messages ?? []).flatMap((message) =>
+          latest &&
+          message.role === "user" &&
+          message.source?.kind === "agent" &&
+          message.turnId === latest.turnId
+            ? [{ requestId: message.id, turnId: latest.turnId, state: latest.state }]
+            : [],
+        );
         return Option.some({
           snapshotSequence: 1,
+          ...(options.agentTurns
+            ? { page: { snapshotSequence: 1, beforeCursor: null, hasMore: false, agentTurns } }
+            : {}),
           thread: {
             ...shell,
             deletedAt: null,
@@ -215,6 +232,7 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
                   command.threadId,
                   makePeerThread(command.threadId, {
                     projectId: command.projectId,
+                    createdAt: command.createdAt,
                     title: command.title,
                     runtimeMode: command.runtimeMode,
                     modelSelection: command.modelSelection,

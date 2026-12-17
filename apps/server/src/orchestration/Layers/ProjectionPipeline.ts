@@ -1,3 +1,4 @@
+import { isStaleUserInputFailure } from "../userInputFailure.ts";
 import { agentStopId, AGENT_STOP_PREFIX } from "../agentProtocol.ts";
 import {
   projectionEvent,
@@ -207,10 +208,7 @@ function derivePendingUserInputCountFromActivities(
     if (
       activity.kind === "provider.user-input.respond.failed" &&
       detail !== null &&
-      (detail.includes("stale pending user-input request") ||
-        detail.includes("unknown pending user-input request") ||
-        detail.includes("unknown pending user input request") ||
-        detail.includes("unknown pending codex user input request"))
+      isStaleUserInputFailure(detail)
     ) {
       openRequestIds.delete(requestId);
     }

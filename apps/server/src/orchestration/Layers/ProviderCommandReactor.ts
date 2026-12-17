@@ -1,3 +1,4 @@
+import { managerPhases } from "../managerPhases.ts";
 import { claudePlanThreadRole } from "../../claudePlans/threadRole.ts";
 import { claudeCursorAccount } from "../../claudePlans/cursor.ts";
 import {
@@ -8,6 +9,15 @@ import {
   isAgentPushMessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
 } from "@t3tools/contracts";
+import { AutomaticCheckout, officeHost } from "../../agentMachines/officeLaunch.ts";
+import { AgentMachines } from "../../agentMachines/AgentMachines.ts";
+import {
+  linkedResultInput,
+  archivedResult,
+  matchesQuestionPlacement,
+  refreshQuestionsByMessage,
+  resultWithoutQuestions,
+} from "../../agentMachines/linkedQuestions.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
 import { buildRotationContext, readyWorkContext } from "../rotationContext.ts";
 import { rotationIdle, rotationPolicy, sessionKey, sessionRotation } from "../sessionRotation.ts";
@@ -46,6 +56,7 @@ import {
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
+import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -72,7 +83,12 @@ import type { ProviderServiceError } from "../../provider/Errors.ts";
 import { TextGeneration } from "../../textGeneration/TextGeneration.ts";
 import { ProviderAuthService } from "../../provider/Services/ProviderAuthService.ts";
 import type { ProviderInstanceRoutingInfo } from "../../provider/Services/ProviderAdapterRegistry.ts";
-import { assistantRoleKey, readAssistantRuntime } from "../../provider/assistantRuntime.ts";
+import {
+  assistantRoleKey,
+  localResultNote,
+  placedManagerTurnNote,
+  readAssistantRuntime,
+} from "../../provider/assistantRuntime.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ProviderSessionDirectory } from "../../provider/Services/ProviderSessionDirectory.ts";
@@ -99,7 +115,12 @@ import {
 } from "../../textGeneration/ThreadTitleContext.ts";
 import { canReplaceThreadTitle, DEFAULT_THREAD_TITLE } from "../threadTitles.ts";
 import { resultBatch } from "../../persistence/Layers/ProjectionThreadMessages.ts";
-import { AGENT_PUSH_MESSAGE_PREFIX, agentPushId, agentStopId } from "../agentProtocol.ts";
+import {
+  AGENT_PUSH_MESSAGE_PREFIX,
+  MANAGER_PHASE_PREFIX,
+  agentPushId,
+  agentStopId,
+} from "../agentProtocol.ts";
 import { openStatusesForAgent } from "../statusFreshness.ts";
 import { AGENT_PEER_FYI_KIND, peerFyiDigest } from "../agentPeers.ts";
 import {
@@ -251,11 +272,16 @@ function buildGeneratedWorktreeBranchName(raw: string): string {
   return `${WORKTREE_BRANCH_PREFIX}/${safeFragment}`;
 }
 
+class LinkedRegistryUnavailable extends Data.TaggedError("LinkedRegistryUnavailable")<{
+  message: string;
+}> {}
+
 const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const sql = yield* SqlClient.SqlClient;
   const readResults = resultBatch(sql);
   const rotation = sessionRotation(sql);
+  const machines = Option.getOrUndefined(yield* Effect.serviceOption(AgentMachines));
   const placements = Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore));
   const orchestrationEngine = yield* OrchestrationEngineService;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
@@ -328,6 +354,7 @@ const make = Effect.gen(function* () {
     readonly detail: string;
     readonly turnId: TurnId | null;
     readonly createdAt: string;
+    readonly resultDelivery?: "registry-deferred" | "uncertain";
     readonly requestId?: string;
   }) =>
     Effect.all({
@@ -346,6 +373,7 @@ const make = Effect.gen(function* () {
             summary: input.summary,
             payload: {
               detail: input.detail,
+              ...(input.resultDelivery ? { resultDelivery: input.resultDelivery } : {}),
               ...(input.requestId ? { requestId: input.requestId } : {}),
             },
             turnId: input.turnId,
@@ -590,10 +618,14 @@ const make = Effect.gen(function* () {
     });
     // A directory deleted without `git worktree remove` leaves an admin entry
     // that makes `git worktree add` refuse the path; prune clears it.
+    const guarded = yield* officeHost;
     yield* gitWorkflow.pruneWorktrees({ cwd }).pipe(
-      Effect.andThen(gitWorkflow.createWorktree({ cwd, refName: branch, path: worktreePath })),
+      Effect.andThen(() =>
+        gitWorkflow.createWorktree({ cwd, refName: branch, path: worktreePath }),
+      ),
+      Effect.provideService(AutomaticCheckout, { projectId: thread.projectId }),
       Effect.catchCause((cause) =>
-        Cause.hasInterruptsOnly(cause)
+        Cause.hasInterruptsOnly(cause) || guarded
           ? Effect.failCause(cause)
           : Effect.logWarning("provider command reactor failed to recreate worktree", {
               threadId: thread.id,
@@ -718,10 +750,19 @@ const make = Effect.gen(function* () {
     });
   });
 
+  // Only registry I/O can defer a delivery. A changed manager or a failed
+  // permission check must still follow the ordinary rotation failure path.
+  const registryUnavailable = () =>
+    new LinkedRegistryUnavailable({ message: "Linked agent registry unavailable." });
+  const readLinkedRegistry = placements
+    ? Effect.suspend(() => placements.listForStatus).pipe(
+        Effect.timeout("2 seconds"),
+        Effect.mapError(registryUnavailable),
+      )
+    : Effect.fail(registryUnavailable());
+
   const linkedWorkersFor = Effect.fnUntraced(function* (threadId: ThreadId, projectId: ProjectId) {
-    if (!placements)
-      return yield* new RemoteAgentStoreError({ detail: "Linked agent registry unavailable." });
-    const records = yield* placements.listForStatus;
+    const records = yield* readLinkedRegistry;
     const current = yield* resolveThreadShell(threadId);
     const project = yield* resolveProject(projectId);
     if (
@@ -1465,7 +1506,9 @@ const make = Effect.gen(function* () {
     const byId = new Map(messages.map((message) => [message.id, message]));
     const previous = ordered.flatMap(({ messageId }) => {
       const message = byId.get(messageId);
-      return message ? [message] : [];
+      return message
+        ? [{ ...message, text: resultWithoutQuestions(message.text, message.source) }]
+        : [];
     });
     const handoff = formatProviderHandoff({
       messages: previous,
@@ -1589,9 +1632,7 @@ const make = Effect.gen(function* () {
             ),
           )
         : "";
-    const base = [brief ? undefined : input.peerDigest, normalizedInput]
-      .filter(Boolean)
-      .join("\n\n");
+    const base = [input.peerDigest, normalizedInput].filter(Boolean).join("\n\n");
     // Startup can outlive a permission change. The saved handoff proves
     // recoverability, but only a new snapshot may enter a provider prompt.
     const snapshot = brief ? yield* recoveryBrief(input.threadId, thread.projectId) : undefined;
@@ -1637,6 +1678,9 @@ const make = Effect.gen(function* () {
     const providerInput = [extra, body].filter(Boolean).join("\n\n");
     return {
       guard,
+      withoutDigest: input.peerDigest
+        ? [extra, normalizedInput].filter(Boolean).join("\n\n")
+        : providerInput,
       acknowledgeRotation: brief?.acknowledge,
       request: {
         threadId: input.threadId,
@@ -2060,6 +2104,7 @@ const make = Effect.gen(function* () {
       return;
     }
     const { message, hasOtherUserMessages, handoffTranscript } = turnStart.value;
+    let resultDelivery: "registry-deferred" | "uncertain" | undefined;
     const appendTurnStartFailure = (summary: string, detail: string) =>
       appendProviderFailureActivity({
         threadId: event.payload.threadId,
@@ -2068,6 +2113,7 @@ const make = Effect.gen(function* () {
         detail,
         turnId: null,
         createdAt: event.payload.createdAt,
+        ...(resultDelivery ? { resultDelivery } : {}),
         requestId: event.payload.messageId,
       });
     const answerTurnId = message.source?.kind === "agent" ? message.source.answerTurnId : undefined;
@@ -2128,6 +2174,11 @@ const make = Effect.gen(function* () {
         ),
       );
 
+    // Reuse the lazy check at each delivery boundary, including commands
+    // handled without a normal provider turn.
+    const phaseAuthorized = event.payload.messageId.startsWith(MANAGER_PHASE_PREFIX)
+      ? managerPhases(sql).canDeliver(event.payload.messageId, thread.projectId, thread.id)
+      : undefined;
     const authCommandHandled = yield* Effect.gen(function* () {
       // Native account commands belong to the thread's existing provider session.
       const instanceId =
@@ -2137,6 +2188,7 @@ const make = Effect.gen(function* () {
       const handled = yield* providerAuthService.tryHandlePromptCommand({
         instanceId,
         text: message.text,
+        ...(phaseAuthorized ? { phaseAuthorized } : {}),
         hasAttachments: (message.attachments?.length ?? 0) > 0,
       });
       if (!handled) {
@@ -2174,12 +2226,31 @@ const make = Effect.gen(function* () {
         createdAt: event.payload.createdAt,
       });
       return true;
-    }).pipe(Effect.catchCause((cause) => recoverTurnStartFailure(cause).pipe(Effect.as(true))));
+    }).pipe(
+      // An authorization refusal can precede session creation. A synthetic
+      // error session would make a queued Stop look for a nonexistent binding.
+      Effect.catchTag("ProviderSetupError", (error) =>
+        Effect.gen(function* () {
+          if (!phaseAuthorized || error.operation !== "authorizePhaseLogout") return yield* error;
+          yield* appendTurnStartFailure("Provider sign-out withheld", error.detail);
+          return true;
+        }),
+      ),
+      Effect.catchCause((cause) => recoverTurnStartFailure(cause).pipe(Effect.as(true))),
+    );
     if (authCommandHandled) {
       return;
     }
 
-    yield* ensureThreadWorktree(thread);
+    const ready = yield* ensureThreadWorktree(thread).pipe(
+      Effect.as(true),
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : recoverTurnStartFailure(cause).pipe(Effect.as(false)),
+      ),
+    );
+    if (!ready) return;
 
     const isCompactCommand = isCompactCommandMessage(message);
     if (!hasOtherUserMessages && !isCompactCommand) {
@@ -2300,6 +2371,7 @@ const make = Effect.gen(function* () {
             event.payload.threadId,
             event.payload.modelSelection,
             event.payload.messageId,
+            phaseAuthorized,
           );
         }),
         "provider",
@@ -2345,11 +2417,21 @@ const make = Effect.gen(function* () {
         )
       : [];
     if (!results) return;
+    const linked = results.some(
+      (item) => item.source?.kind === "agent" && item.source.linkedResult,
+    );
     const batched = results.length > 1;
+    const renderBatch = (members: typeof results) =>
+      members
+        .map(
+          (item, index) =>
+            `[${index + 1}/${members.length}] ${resultWithoutQuestions(item.text, item.source)}`,
+        )
+        .join("\n\n");
     const providerText = batched
-      ? results.map((item, index) => `[${index + 1}/${results.length}] ${item.text}`).join("\n\n")
+      ? renderBatch(results)
       : projectComposerContextForProvider({
-          text: message.text,
+          text: resultWithoutQuestions(message.text, message.source),
           records: message.context?.records ?? [],
         });
     const peerDigest = providerText.startsWith("/")
@@ -2382,13 +2464,33 @@ const make = Effect.gen(function* () {
       createdAt: event.payload.createdAt,
     }).pipe(
       Effect.map(Option.some),
-      Effect.catchCause((cause) => handleTurnStartFailure(cause).pipe(Effect.as(Option.none()))),
+      Effect.catchCause((cause) => {
+        if (
+          linked &&
+          cause.reasons.find(Cause.isFailReason)?.error instanceof LinkedRegistryUnavailable
+        ) {
+          resultDelivery = "registry-deferred";
+        }
+        return handleTurnStartFailure(cause).pipe(Effect.as(Option.none()));
+      }),
     );
 
     if (Option.isNone(sendTurnRequest)) {
       return;
     }
 
+    // Never hold the Project writer while waiting for a peer. The final
+    // Stop check below covers the entire refresh.
+    const refreshed =
+      machines && placements && results.length
+        ? yield* refreshQuestionsByMessage(
+            machines,
+            placements,
+            thread.projectId,
+            thread.id,
+            results,
+          )
+        : [];
     const deliveringRotation = sendTurnRequest.value.acknowledgeRotation !== undefined;
     if (deliveringRotation) sendingRotation.add(thread.id);
     const send = withProjectWriter(
@@ -2396,7 +2498,7 @@ const make = Effect.gen(function* () {
       thread.projectId,
       Effect.gen(function* () {
         const { guard, request } = sendTurnRequest.value;
-        const note = batched
+        const statusNote = batched
           ? "Control Plane supersedes all Status instructions above. Treat each result separately. Never reopen completed or unlinked work. Before any Status action, verify with cp_status_list that the visible row still lists that worker and matches that request. Otherwise take no Status action. Never repeat an update on retry."
           : yield* resultStatusNote(
               thread.projectId,
@@ -2404,8 +2506,19 @@ const make = Effect.gen(function* () {
               event.payload.messageId,
               message.source?.kind === "agent" ? message.source.threadId : undefined,
             );
+        // A sibling can be archived while another peer is answering. Read
+        // one atomic registry snapshot after all refreshes, before delivery.
+        // A failed read is a known pre-send failure. Let the existing bounded
+        // start recovery reconstruct the original batch and refresh it again.
+        const records = linked
+          ? yield* readLinkedRegistry.pipe(Effect.orElseSucceed(() => null))
+          : [];
+        const eligible = records?.length
+          ? results.filter((item) => !archivedResult(item, thread.projectId, records))
+          : results;
+        const empty = results.length > 0 && !eligible.length;
         if (guard) yield* guard;
-        else {
+        if (!guard || empty) {
           // Stop may have committed while an ordinary session was spawning,
           // before its queued shutdown runs. Match only this managed request
           // or a shutdown after this start. For results, the same untargeted
@@ -2425,7 +2538,7 @@ const make = Effect.gen(function* () {
                     AND event_type = 'thread.turn-interrupt-requested'
                     AND json_extract(payload_json, '$.turnId') IS NULL))
               LIMIT 1`;
-            if (canceled.length) {
+            if (empty || canceled.length) {
               // A ready adapter is projected as starting until adoption. An
               // unsent result has no provider completion to release that slot.
               if (isAgentPushMessageId(event.payload.messageId)) {
@@ -2456,13 +2569,20 @@ const make = Effect.gen(function* () {
                   );
                 });
                 yield* release.pipe(
-                  Effect.ignore({ log: true, message: "failed to release canceled result startup" }),
+                  Effect.ignore({
+                    log: true,
+                    message: "failed to release canceled result startup",
+                  }),
                 );
               }
               // Skip success hooks and failure retries. Stop owns the transition.
               return yield* Effect.interrupt;
             }
           }
+        }
+        if (!records) {
+          resultDelivery = "registry-deferred";
+          return yield* registryUnavailable();
         }
         // Dispatch and provider delivery are asynchronous. Never move an old
         // answer to the next human turn, or mark that turn as failed.
@@ -2471,11 +2591,48 @@ const make = Effect.gen(function* () {
           return yield* Effect.interrupt;
         }
         // Keep the correction last, outside the optional digest and snapshot.
-        // The provider's length check must reject an oversized whole request
-        // rather than drop this instruction or trim any worker text.
-        const input = note
-          ? { ...request, input: [request.input, note].filter(Boolean).join("\n\n") }
-          : request;
+        const note = statusNote
+          ? localResultNote(thread.id, statusNote)
+          : message.source?.kind === "agent" && !answerTurnId
+            ? placedManagerTurnNote(thread.id, event.payload.messageId)
+            : "";
+        const questions = refreshed.flatMap((group) =>
+          eligible.some((item) => item.messageId === group.messageId) &&
+          records.some((record) =>
+            matchesQuestionPlacement(record, group.source, thread.projectId, thread.id),
+          )
+            ? group.questions
+            : [],
+        );
+        // Session preparation only prepends context to this normalized suffix.
+        // Rebuild from the original member rows without searching worker text.
+        const reduced = eligible.length !== results.length;
+        const body = (prepared: string) =>
+          reduced
+            ? prepared.slice(0, -providerText.trim().length) + renderBatch(eligible).trim()
+            : prepared;
+        const hasQuestions = questions.some(Boolean);
+        const input =
+          note || reduced || hasQuestions
+            ? {
+                ...request,
+                input: hasQuestions
+                  ? linkedResultInput(
+                      body(request.input ?? ""),
+                      body(sendTurnRequest.value.withoutDigest),
+                      questions,
+                      note,
+                    )
+                  : [body(request.input ?? ""), note].filter(Boolean).join("\n\n"),
+              }
+            : request;
+        if (linked) resultDelivery = "uncertain";
+        if (phaseAuthorized) {
+          return yield* providerService.sendTurn(input, {
+            phaseAuthorized,
+            ...(answerTurnId ? { expectedTurnId: answerTurnId } : {}),
+          });
+        }
         return yield* answerTurnId
           ? providerService.sendTurn(input, { expectedTurnId: answerTurnId })
           : providerService.sendTurn(input);

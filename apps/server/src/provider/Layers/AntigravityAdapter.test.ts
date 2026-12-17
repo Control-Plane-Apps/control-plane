@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 import * as AcpErrors from "effect-acp/errors";
@@ -72,9 +73,11 @@ function nativeToolUpdate(
 
 const makeHarness = Effect.fn("makeAntigravityAdapterHarness")(function* (options?: {
   readonly enabled?: boolean;
+  readonly makeStopLock?: AntigravityAdapterOptions["makeStopLock"];
   readonly holdCancel?: boolean;
   readonly holdClose?: boolean;
   readonly holdDispatch?: boolean;
+  readonly configure?: (step: "model" | "mode") => Effect.Effect<void>;
 }) {
   const runtimeEvents = yield* Queue.unbounded<AcpSessionRuntimeEvent>();
   const canonicalEvents = yield* Queue.unbounded<ProviderRuntimeEvent>();
@@ -172,11 +175,13 @@ const makeHarness = Effect.fn("makeAntigravityAdapterHarness")(function* (option
           controls.failModel = false;
           return yield* AcpErrors.AcpRequestError.invalidParams("Native model selection failed.");
         }
+        if (options?.configure) yield* options.configure("model");
         currentModel = model;
       }),
     setMode: (mode) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         calls.push(`mode:${mode}`);
+        if (options?.configure) yield* options.configure("mode");
         return {};
       }),
     getEvents: () => Stream.fromQueue(runtimeEvents),
@@ -185,6 +190,7 @@ const makeHarness = Effect.fn("makeAntigravityAdapterHarness")(function* (option
       Effect.gen(function* () {
         yield* Deferred.succeed(dispatchStarted, undefined);
         if (options?.holdDispatch) yield* Deferred.await(dispatchRelease);
+        if (promptOptions?.checkDispatch) yield* promptOptions.checkDispatch;
         const prompt: NativePrompt = {
           index: ++promptIndex,
           content: payload.prompt,
@@ -219,6 +225,7 @@ const makeHarness = Effect.fn("makeAntigravityAdapterHarness")(function* (option
     decodeSettings({ enabled: options?.enabled ?? true }),
     {
       instanceId,
+      ...(options?.makeStopLock ? { makeStopLock: options.makeStopLock } : {}),
       makeRuntime: (input) =>
         Effect.gen(function* () {
           launches.push(input);
@@ -674,6 +681,69 @@ it.layer(layer)("AntigravityAdapter", (it) => {
       });
     }),
   );
+
+  for (const wait of ["queue", "model", "mode"] as const) {
+    it.effect(
+      `withholds a stopped fallback after waiting for ${wait} and accepts human input`,
+      () =>
+        Effect.gen(function* () {
+          const waiting = yield* Deferred.make<void>();
+          const resume = yield* Deferred.make<void>();
+          let armed = false;
+          const h = yield* makeHarness({
+            configure: (step) =>
+              armed && step === wait
+                ? Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Deferred.await(resume)))
+                : Effect.void,
+          });
+          yield* h.adapter.startSession({
+            threadId,
+            cwd: process.cwd(),
+            runtimeMode: "approval-required",
+          });
+          const first = yield* h.adapter
+            .sendTurn({ threadId, input: "Long work" })
+            .pipe(Effect.forkChild);
+          const initial = yield* h.nextPrompt;
+          armed = true;
+          let allowed = true;
+          const fallback = yield* h.adapter
+            .sendTurn(
+              {
+                threadId,
+                input: "Fallback",
+                modelSelection: { instanceId, model: nativeAlternative },
+              },
+              Effect.sync(() => allowed),
+            )
+            .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+          if (wait === "queue") {
+            allowed = false;
+            yield* h.adapter.interruptTurn(threadId);
+          } else {
+            yield* Deferred.succeed(initial.result, { stopReason: "end_turn" });
+            yield* Deferred.await(waiting);
+            allowed = false;
+            yield* Deferred.succeed(resume, undefined);
+          }
+          yield* Fiber.join(first);
+          const outcome = yield* Effect.raceFirst(Fiber.join(fallback), h.nextPrompt);
+          expect(outcome).toMatchObject({
+            _tag: "ProviderAdapterRequestError",
+            method: "session/prompt",
+          });
+          expect(h.hasActivePrompt()).toBe(false);
+          const human = yield* h.adapter
+            .sendTurn({ threadId, input: "Human note" })
+            .pipe(Effect.forkChild);
+          const next = yield* h.nextPrompt;
+          expect(next.index).toBe(2);
+          expect(next.content[0]).toEqual({ type: "text", text: "Human note" });
+          yield* Deferred.succeed(next.result, { stopReason: "end_turn" });
+          yield* Fiber.join(human);
+        }),
+    );
+  }
 
   it.effect("Stop still cancels the running turn and then starts the queued message", () =>
     Effect.gen(function* () {
@@ -1200,6 +1270,117 @@ it.layer(layer)("AntigravityAdapter", (it) => {
     }),
   );
 
+  it.effect("refuses a late phase Stop inside ACP and accepts the next human turn", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ holdDispatch: true });
+      yield* h.adapter.startSession({
+        threadId,
+        cwd: process.cwd(),
+        runtimeMode: "approval-required",
+      });
+      let allowed = true;
+      const sending = yield* h.adapter
+        .sendTurn(
+          { threadId, input: "Phase" },
+          Effect.sync(() => allowed),
+        )
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Deferred.await(h.dispatchStarted);
+      allowed = false;
+      yield* Deferred.succeed(h.dispatchRelease, undefined);
+      expect(yield* Fiber.join(sending)).toMatchObject({
+        _tag: "Failure",
+        failure: {
+          _tag: "ProviderAdapterRequestError",
+          method: "session/prompt",
+          detail: "Approved phase stopped or ownership changed before prompt dispatch.",
+        },
+      });
+      expect(h.hasActivePrompt()).toBe(false);
+      expect(h.calls.some((call) => call.startsWith("prompt:"))).toBe(false);
+      const human = yield* h.adapter.sendTurn({ threadId, input: "Human" }).pipe(Effect.forkChild);
+      const prompt = yield* h.nextPrompt;
+      yield* Deferred.succeed(prompt.result, { stopReason: "end_turn" });
+      expect((yield* Fiber.join(human)).threadId).toBe(threadId);
+      expect(h.calls.filter((call) => call.startsWith("prompt:"))).toEqual(["prompt:1"]);
+    }),
+  );
+
+  it.effect("rejects a denied phase stop without closing the human session", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      yield* h.adapter.startSession({
+        threadId,
+        cwd: process.cwd(),
+        runtimeMode: "approval-required",
+      });
+      const denied = yield* h.adapter
+        .stopSession(threadId, undefined, Effect.succeed(false))
+        .pipe(Effect.result);
+      expect(denied).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "ProviderAdapterRequestError", method: "stopSession" },
+      });
+      expect(h.controls.closed).toBe(0);
+      expect(yield* h.adapter.hasSession(threadId)).toBe(true);
+      yield* h.adapter.stopSession(threadId);
+      expect(h.controls.closed).toBe(1);
+      expect(yield* h.adapter.hasSession(threadId)).toBe(false);
+    }),
+  );
+
+  it.effect("rechecks phase Stop after waiting on the session stop lock", () =>
+    Effect.gen(function* () {
+      const lock = yield* Semaphore.make(1);
+      const waiting = yield* Deferred.make<void>();
+      const h = yield* makeHarness({
+        makeStopLock: Effect.succeed<Pick<Semaphore.Semaphore, "withPermit">>({
+          withPermit: (task) =>
+            Deferred.succeed(waiting, undefined).pipe(Effect.andThen(lock.withPermit(task))),
+        }),
+      });
+      yield* h.adapter.startSession({
+        threadId,
+        cwd: process.cwd(),
+        runtimeMode: "approval-required",
+      });
+      const human = yield* h.adapter.sendTurn({ threadId, input: "Human" }).pipe(Effect.forkChild);
+      const prompt = yield* h.nextPrompt;
+      const checks: boolean[] = [];
+      let allowed = true;
+      const check = Effect.sync(() => {
+        checks.push(allowed);
+        return allowed;
+      });
+      const queued = yield* lock.withPermit(
+        Effect.gen(function* () {
+          const stop = yield* h.adapter
+            .stopSession(threadId, undefined, check)
+            .pipe(Effect.result, Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(waiting);
+          expect(stop.pollUnsafe()).toBeUndefined();
+          expect(checks).toEqual([]);
+          allowed = false;
+          return stop;
+        }),
+      );
+      expect(yield* Fiber.join(queued)).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "ProviderAdapterRequestError", method: "stopSession" },
+      });
+      expect(checks).toEqual([false]);
+      expect(h.controls.closed).toBe(0);
+      expect(h.calls.some((call) => call.startsWith("cancel:"))).toBe(false);
+      expect(h.hasActivePrompt()).toBe(true);
+      expect(yield* h.adapter.hasSession(threadId)).toBe(true);
+      yield* Deferred.succeed(prompt.result, { stopReason: "end_turn" });
+      expect((yield* Fiber.join(human)).threadId).toBe(threadId);
+      yield* h.adapter.stopSession(threadId);
+      expect(h.controls.closed).toBe(1);
+      expect(yield* h.adapter.hasSession(threadId)).toBe(false);
+    }),
+  );
+
   it.effect("awaits full process cleanup for concurrent stop requests", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness({ holdClose: true });
@@ -1220,6 +1401,86 @@ it.layer(layer)("AntigravityAdapter", (it) => {
       expect(h.controls.closed).toBe(1);
       expect(h.seen.filter((event) => event.type === "session.exited")).toHaveLength(1);
       expect(yield* h.adapter.hasSession(threadId)).toBe(false);
+    }),
+  );
+
+  it.effect.each(["interrupt", "session stop"] as const)(
+    "human %s during final guarded authorization prevents native delivery",
+    (action) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        yield* h.adapter.startSession({
+          threadId,
+          cwd: process.cwd(),
+          runtimeMode: "approval-required",
+        });
+        const waiting = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const guard = Effect.gen(function* () {
+          if (yield* Deferred.isDone(h.dispatchStarted)) {
+            yield* Deferred.succeed(waiting, undefined);
+            yield* Deferred.await(resume);
+          }
+          return true;
+        });
+        const phase = yield* h.adapter
+          .sendTurn({ threadId, input: "Phase" }, guard)
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(waiting);
+        const stop = yield* (
+          action === "interrupt"
+            ? h.adapter.interruptTurn(threadId)
+            : h.adapter.stopSession(threadId)
+        ).pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Fiber.join(stop);
+        yield* Deferred.succeed(resume, undefined);
+        const sent = yield* Fiber.await(phase);
+        expect(h.calls.filter((call) => /^(prompt|cancel):/.test(call))).toEqual([]);
+        if (action === "session stop") {
+          expect(h.controls.closed).toBe(1);
+          expect(yield* h.adapter.hasSession(threadId)).toBe(false);
+          return;
+        }
+        expect(Exit.isSuccess(sent)).toBe(true);
+        const ended = yield* h.waitForEvent((event) => event.type === "turn.completed");
+        expect(ended.payload.state).toBe("cancelled");
+        const human = yield* h.adapter
+          .sendTurn({ threadId, input: "Human" })
+          .pipe(Effect.forkChild);
+        const prompt = yield* h.nextPrompt;
+        expect(h.hasActivePrompt()).toBe(true);
+        yield* Deferred.succeed(prompt.result, { stopReason: "end_turn" });
+        expect((yield* Fiber.join(human)).threadId).toBe(threadId);
+        expect(h.calls.filter((call) => /^(prompt|cancel):/.test(call))).toEqual(["prompt:1"]);
+      }),
+  );
+
+  it.effect("human interrupt after guarded delivery cancels only the in-flight prompt", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ holdCancel: true });
+      yield* h.adapter.startSession({
+        threadId,
+        cwd: process.cwd(),
+        runtimeMode: "approval-required",
+      });
+      const phase = yield* h.adapter
+        .sendTurn({ threadId, input: "Phase" }, Effect.succeed(true))
+        .pipe(Effect.forkChild);
+      yield* h.nextPrompt;
+      const stop = yield* h.adapter.interruptTurn(threadId).pipe(Effect.forkChild);
+      expect(yield* h.nextCancellation).toBe(1);
+      const human = yield* h.adapter.sendTurn({ threadId, input: "Human" }).pipe(Effect.forkChild);
+      yield* Deferred.succeed(h.cancelRelease, undefined);
+      yield* Fiber.join(stop);
+      yield* Fiber.join(phase);
+      const prompt = yield* h.nextPrompt;
+      yield* Deferred.succeed(prompt.result, { stopReason: "end_turn" });
+      yield* Fiber.join(human);
+      expect(h.calls.filter((call) => /^(prompt|cancel):/.test(call))).toEqual([
+        "prompt:1",
+        "cancel:1",
+        "prompt:2",
+      ]);
     }),
   );
 

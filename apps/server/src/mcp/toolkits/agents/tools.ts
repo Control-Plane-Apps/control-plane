@@ -1,4 +1,5 @@
 import {
+  AgentWorkloadEstimate,
   IsoDateTime,
   McpCapabilityUnavailableError,
   PROJECT_STATUS_ANSWER_MAX,
@@ -67,15 +68,6 @@ export class StandingAgentNotAllowedError extends Schema.TaggedError<StandingAge
   }
 }
 
-export class ConcurrencyLimitError extends Schema.TaggedError<ConcurrencyLimitError>()(
-  "ConcurrencyLimitError",
-  { limit: Schema.Int, running: Schema.Int },
-) {
-  override get message(): string {
-    return `${this.running} agents are already running in this Project (limit ${this.limit}). Wait for one to finish, or stop one with cp_agent_stop.`;
-  }
-}
-
 export class UnknownModelError extends Schema.TaggedError<UnknownModelError>()(
   "UnknownModelError",
   { model: Schema.String, available: Schema.Array(Schema.String) },
@@ -123,15 +115,6 @@ export class NotYourAgentError extends Schema.TaggedError<NotYourAgentError>()(
   }
 }
 
-export class SettleCoordinatorOnlyError extends Schema.TaggedError<SettleCoordinatorOnlyError>()(
-  "SettleCoordinatorOnlyError",
-  {},
-) {
-  override get message(): string {
-    return "Only the Project's coordinator can settle agents.";
-  }
-}
-
 export class AgentBusyError extends Schema.TaggedError<AgentBusyError>()("AgentBusyError", {
   agent: Schema.String,
   phase: Schema.String,
@@ -154,13 +137,11 @@ export const AgentToolError = Schema.Union([
   McpCapabilityUnavailableError,
   AgentsUnavailableError,
   StandingAgentNotAllowedError,
-  ConcurrencyLimitError,
   UnknownModelError,
   ClientRequestIdConflictError,
   AgentNotFoundError,
   AgentAmbiguousError,
   NotYourAgentError,
-  SettleCoordinatorOnlyError,
   AgentBusyError,
   AgentToolFailedError,
 ]);
@@ -256,8 +237,20 @@ const AgentRef = TrimmedNonEmptyString.annotate({
 export { AgentPhase };
 
 export const AgentCreateInput = Schema.Struct({
+  estimate: Schema.optional(
+    AgentWorkloadEstimate.annotate({
+      description:
+        "Workload name and estimated additional peak bytes and millicores. Can only increase the destination's approved Project demand. Reuse on retry.",
+    }),
+  ),
   title: TrimmedNonEmptyString.annotate({ description: "A short name for the agent." }),
   message: TrimmedNonEmptyString.annotate({ description: "The agent's first message: its task." }),
+  manager: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "Coordinator only. Create a manager for one assignment on a verified development machine. This pins the manager automatically. Reuse manager: true on retry.",
+    }),
+  ),
   standing: Schema.optional(
     Schema.Boolean.annotate({
       description: "Pin the agent as a reusable role that survives manual settlement.",
@@ -281,7 +274,7 @@ export const AgentCreateInput = Schema.Struct({
   machine: Schema.optional(
     TrimmedNonEmptyString.annotate({
       description:
-        'Run the agent on a linked machine (its name), or "local" for this one. Omit to follow the user\'s Agent machines setting, which also limits what you may choose. One-off agents only.',
+        'Run the agent on a linked machine (its name), or "local" for this one. Omit to follow the user\'s Agent machines setting, which also limits what you may choose. For workers and explicit managers. Other standing roles stay local.',
     }),
   ),
 });
@@ -1054,7 +1047,7 @@ export type TaskHandoffInput = typeof TaskHandoffInput.Type;
 
 const AgentCreateTool = Tool.make("cp_agent_create", {
   description:
-    "Start an agent in this Project with a first message. Its final message comes back to you, and it stays available for follow-ups. Only the coordinator settles an idle agent with cp_agent_settle once its work is complete and no follow-ups remain. It may run on another linked machine, per the user's settings.",
+    "Start an agent in this Project with a first message. Its final message comes back to you, and it stays available for follow-ups. Use cp_agent_settle when its work is complete and no follow-ups remain. It may run on another linked machine, per the user's settings.",
   parameters: AgentCreateInput,
   success: AgentCreateResult,
   failure: AgentToolError,
@@ -1093,7 +1086,7 @@ const AgentReadTool = Tool.make("cp_agent_read", {
   .annotate(Tool.OpenWorld, false);
 
 const AgentStopTool = Tool.make("cp_agent_stop", {
-  description: "Stop an agent. Its unfinished result is not sent to you.",
+  description: "Stop an agent. Coordinators can stop any Project agent. Standing managers can stop only one-off agents they created. Its unfinished result is not sent to you.",
   parameters: AgentStopInput,
   success: AgentStopResult,
   failure: AgentToolError,
@@ -1107,7 +1100,7 @@ const AgentStopTool = Tool.make("cp_agent_stop", {
 
 const AgentSettleTool = Tool.make("cp_agent_settle", {
   description:
-    "Settle an idle agent you manage once its work is done, as the Settle button does. Fails while the agent is working. A settled agent stays readable and keeps its standing role if pinned. A new message wakes it.",
+    "Settle an idle agent after receiving its result and handling follow-ups. Coordinators can settle any Project agent. Standing managers can settle only one-off agents they created. Pending work blocks settlement. A settled agent stays readable and keeps its standing role if pinned. A new message wakes it.",
   parameters: AgentSettleInput,
   success: AgentSettleResult,
   failure: AgentToolError,

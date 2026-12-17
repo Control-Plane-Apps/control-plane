@@ -1,15 +1,13 @@
 /**
- * Where a new agent runs. Pure: the caller gathers reachability, load and
+ * Where a new agent runs. Pure: the caller gathers reachability, capacity and
  * Project matches, this decides. Fork-owned; see
  * docs/internals/multi-machine-agents.md.
  *
  * @module placement
  */
-import {
-  LOCAL_AGENT_MACHINE,
-  type AgentMachinePreference,
-  type AgentPlacementSettings,
-} from "@t3tools/contracts";
+import { isCapacityShortage, needsPublication } from "./admissionRefill.ts";
+import type { Offer } from "./admission.ts";
+import { LOCAL_AGENT_MACHINE, type AgentPlacementSettings } from "@t3tools/contracts";
 
 export interface PlacementCandidate {
   /** `LOCAL_AGENT_MACHINE` for this machine, else the linked machine's id. */
@@ -17,8 +15,7 @@ export interface PlacementCandidate {
   readonly label: string;
   /** Null when the machine can take the agent; else why it cannot. */
   readonly ineligibleReason: string | null;
-  /** Running agents on the machine, plus placements it has not shown yet. */
-  readonly load: number;
+  readonly capacity: Offer | null;
 }
 
 export type PlacementDecision =
@@ -29,19 +26,24 @@ export type PlacementDecision =
       /** Set when the choice is not what the settings asked for. */
       readonly note?: string;
     }
-  | { readonly kind: "rejected"; readonly detail: string };
+  | {
+      readonly kind: "rejected";
+      readonly detail: string;
+      readonly capacityDeferred?: true | "publication";
+    };
 
-const weightOf = (
-  settings: Pick<AgentPlacementSettings, "localPreference" | "machines">,
-  candidate: PlacementCandidate,
-): AgentMachinePreference =>
-  candidate.id === LOCAL_AGENT_MACHINE
-    ? settings.localPreference
-    : (settings.machines[candidate.id]?.preference ?? 50);
-
-/** Load per unit of weight; a new agent adds one. Lower is better. */
-export function placementScore(load: number, weight: number): number {
-  return (load + 1) / weight;
+// Only consider temporary refusals on destinations the caller could actually use.
+// Never classify the final user-facing detail, which may include peer labels.
+function rejected(detail: string, allowed: readonly PlacementCandidate[]): PlacementDecision {
+  return {
+    kind: "rejected",
+    detail,
+    ...(allowed.some((entry) => needsPublication(entry.ineligibleReason))
+      ? { capacityDeferred: "publication" as const }
+      : allowed.some((entry) => isCapacityShortage(entry.ineligibleReason))
+        ? { capacityDeferred: true as const }
+        : {}),
+  };
 }
 
 export const normalizeMachineLabel = (label: string): string =>
@@ -50,7 +52,7 @@ export const normalizeMachineLabel = (label: string): string =>
     .toLowerCase()
     .replace(/[‘’]/g, "'");
 
-function findRequested(
+export function findRequested(
   requested: string,
   candidates: ReadonlyArray<PlacementCandidate>,
 ): PlacementCandidate | null {
@@ -89,18 +91,50 @@ export function placeAgent(input: {
     | "machines"
     | "machineOrder"
   >;
+  readonly manager?: boolean;
+  readonly now: number;
   readonly requested: string | undefined;
   readonly candidates: ReadonlyArray<PlacementCandidate>;
 }): PlacementDecision {
-  const { settings, requested, candidates } = input;
+  const { settings, requested } = input;
+  const candidates = input.candidates.map((candidate) => {
+    const offer = candidate.capacity;
+    if (candidate.ineligibleReason !== null) return candidate;
+    const linked = candidate.id === LOCAL_AGENT_MACHINE ? undefined : settings.machines[candidate.id];
+    if (linked?.enabled === false) return { ...candidate, ineligibleReason: "disabled" };
+    if (input.manager && requested === undefined &&
+        (candidate.id === LOCAL_AGENT_MACHINE ? settings.localPreference : linked?.preference) === 0)
+      return { ...candidate, ineligibleReason: "manual only" };
+    if (
+      !offer ||
+      !Number.isFinite(offer.headroom) ||
+      offer.headroom < 1 ||
+      !Number.isSafeInteger(input.now) ||
+      offer.expiresAt <= 0 ||
+      !Number.isSafeInteger(offer.expiresAt) ||
+      offer.expiresAt - input.now > 15000 ||
+      (candidate.id !== LOCAL_AGENT_MACHINE && offer.environmentId !== candidate.id)
+    )
+      return { ...candidate, ineligibleReason: "missing, stale or invalid capacity" };
+    if (!offer.machine || offer.execution?.[input.manager ? "manager" : "worker"] !== true)
+      return { ...candidate, ineligibleReason: "not a verified development machine" };
+    if (input.manager && offer.managerCapable !== true)
+      return { ...candidate, ineligibleReason: "manager capability not verified" };
+    if (offer.expiresAt <= input.now)
+      return { ...candidate, ineligibleReason: "stale capacity decision" };
+    return candidate;
+  });
   const local = candidates.find((candidate) => candidate.id === LOCAL_AGENT_MACHINE);
   if (local === undefined) return { kind: "rejected", detail: "This machine is not a candidate." };
-  const placed = (candidate: PlacementCandidate, note?: string): PlacementDecision => ({
-    kind: "placed",
-    machineId: candidate.id,
-    label: candidate.label,
-    ...(note === undefined ? {} : { note }),
-  });
+  const placed = (candidate: PlacementCandidate, note?: string): PlacementDecision =>
+    candidate.ineligibleReason !== null
+      ? rejected(candidate.label + ": " + candidate.ineligibleReason, [candidate])
+      : {
+          kind: "placed",
+          machineId: candidate.id,
+          label: candidate.label,
+          ...(note === undefined ? {} : { note }),
+        };
 
   if (requested !== undefined) {
     const target = findRequested(requested, candidates);
@@ -119,8 +153,7 @@ export function placeAgent(input: {
         detail: `${target.label} is outside this Project’s machine order. Update Agent machines in Settings > Connections.`,
       };
     }
-    if (target.id === LOCAL_AGENT_MACHINE && target.ineligibleReason === null)
-      return placed(target);
+    if (target.id === LOCAL_AGENT_MACHINE) return placed(target);
     if (settings.mode === "local") {
       return {
         kind: "rejected",
@@ -135,15 +168,14 @@ export function placeAgent(input: {
       };
     }
     if (target.ineligibleReason !== null) {
-      return {
-        kind: "rejected",
-        detail: `${target.label} cannot take the agent: ${target.ineligibleReason}.`,
-      };
+      return rejected(`${target.label} cannot take the agent: ${target.ineligibleReason}.`, [
+        target,
+      ]);
     }
     return placed(target);
   }
 
-  if (settings.mode === "priority") {
+  if (settings.mode === "priority" && !input.manager) {
     const skipped: string[] = [];
     for (const id of settings.machineOrder ?? [LOCAL_AGENT_MACHINE]) {
       const candidate = candidates.find((entry) => entry.id === id);
@@ -158,18 +190,28 @@ export function placeAgent(input: {
       const label = candidate?.label ?? settings.machines[id]?.label ?? id;
       skipped.push(`${label} (${candidate?.ineligibleReason ?? "unlinked or disabled"})`);
     }
-    return {
-      kind: "rejected",
-      detail: `No ready machine in the Project’s order: ${skipped.join(", ")}. Check Settings > Connections > Agent machines.`,
-    };
+    return rejected(
+      `No ready machine in the Project’s order: ${skipped.join(", ")}. Check Settings > Connections > Agent machines.`,
+      candidates.filter((entry) =>
+        (settings.machineOrder ?? [LOCAL_AGENT_MACHINE]).includes(entry.id),
+      ),
+    );
   }
 
   if (settings.mode === "local") return placed(local);
 
-  const fallback = (why: string): PlacementDecision =>
-    settings.allowLocalFallback
-      ? placed(local, `${why} Started on this machine instead.`)
-      : { kind: "rejected", detail: `${why} Fallback to this machine is off.` };
+  const fallback = (why: string, allowed: readonly PlacementCandidate[] = []): PlacementDecision => {
+    if (!settings.allowLocalFallback)
+      return rejected(`${why} Fallback to this machine is off.`, allowed);
+    if (settings.localPreference === 0)
+      return rejected(why + " This machine is manual only.", allowed);
+    if (local.ineligibleReason !== null)
+      return rejected(why + " Local fallback unavailable: " + local.ineligibleReason, [
+        ...allowed,
+        local,
+      ]);
+    return placed(local, `${why} Started on this machine instead.`);
+  };
 
   if (settings.mode === "single") {
     const singleId = settings.singleMachineId ?? LOCAL_AGENT_MACHINE;
@@ -177,32 +219,31 @@ export function placeAgent(input: {
     const target = candidates.find((candidate) => candidate.id === singleId);
     if (target === undefined) return fallback("The chosen machine is no longer linked or enabled.");
     if (target.ineligibleReason === null) return placed(target);
-    return fallback(`${target.label} is unavailable: ${target.ineligibleReason}.`);
+    return fallback(`${target.label} is unavailable: ${target.ineligibleReason}.`, [target]);
   }
 
-  // balanced: Manual only (weight 0) machines are left out, but this machine
-  // is never left out for the fallback below.
-  const eligible = candidates.filter(
-    (candidate) => candidate.ineligibleReason === null && weightOf(settings, candidate) > 0,
+  // Zero is the explicit Manual only restriction. Positive weights have no effect.
+  const automatic = candidates.filter((candidate) => {
+    if (settings.mode === "priority" &&
+        !(settings.machineOrder ?? [LOCAL_AGENT_MACHINE]).includes(candidate.id)) return false;
+    return candidate.id === LOCAL_AGENT_MACHINE
+      ? settings.localPreference !== 0
+      : settings.machines[candidate.id]?.preference !== 0;
+  });
+  const best = automatic
+    .filter((candidate) => candidate.ineligibleReason === null)
+    .sort(
+      (a, b) =>
+        (b.capacity?.headroom ?? 0) - (a.capacity?.headroom ?? 0) ||
+        (a.capacity?.environmentId ?? "").localeCompare(b.capacity?.environmentId ?? ""),
+    )[0];
+  if (best) return placed(best);
+  if (settings.mode === "priority")
+    return rejected("No ready manager destination in the Project’s order: " + describe(automatic), automatic);
+  return fallback(
+    candidates.length === 1 && local.ineligibleReason === null
+      ? "No linked machine is available."
+      : `No machine can take the agent: ${describe(candidates)}.`,
+    automatic,
   );
-  if (eligible.length === 0) {
-    const skipped = candidates.filter((candidate) => candidate.id !== LOCAL_AGENT_MACHINE);
-    return fallback(
-      skipped.length === 0
-        ? "No linked machine is available."
-        : `No machine can take the agent: ${describe(candidates)}.`,
-    );
-  }
-  const best = [...eligible].sort((a, b) => {
-    const weightA = weightOf(settings, a);
-    const weightB = weightOf(settings, b);
-    return (
-      placementScore(a.load, weightA) - placementScore(b.load, weightB) ||
-      a.load - b.load ||
-      weightB - weightA ||
-      (a.id === LOCAL_AGENT_MACHINE ? -1 : 0) - (b.id === LOCAL_AGENT_MACHINE ? -1 : 0) ||
-      a.id.localeCompare(b.id)
-    );
-  })[0]!;
-  return placed(best);
 }

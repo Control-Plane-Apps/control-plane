@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as Struct from "effect/Struct";
+import { AgentWorkloadEstimate } from "./agentPlacement.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { ProviderOptionSelections } from "./model.ts";
 import { RepositoryIdentity, ThreadEnvMode } from "./environment.ts";
@@ -646,9 +647,24 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
     Schema.Struct({
       machineId: TrimmedNonEmptyString,
       projectId: ProjectId,
+      /** Legacy results omit this timestamp and cannot authorize a revision. */
+      peerCreatedAt: Schema.optionalKey(
+        IsoDateTime.check(
+          Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/),
+          Schema.makeFilter((value) => Number.isFinite(Date.parse(value))),
+        ),
+      ),
       requestId: MessageId,
       turnId: TurnId,
       recipient: ThreadId,
+    }),
+  ),
+  /** The visible result ends with a question snapshot. Refresh it before sending to a provider. */
+  linkedQuestions: Schema.optionalKey(
+    Schema.Struct({
+      workerCreatedAt: IsoDateTime,
+      creator: ThreadId,
+      resultLength: PositiveInt,
     }),
   ),
   /** A worker can clarify an authorized revision without losing its ancestors. */
@@ -1130,6 +1146,8 @@ export type OrchestrationThreadShell = typeof OrchestrationThreadShell.Type;
 
 export const OrchestrationShellSnapshot = Schema.Struct({
   projectPeerMessageLimits: Schema.optionalKey(Schema.Boolean),
+  /** Servers advertising custom limits without this field accept at most 100 total. */
+  projectPeerMessageMaxTotal: Schema.optionalKey(PositiveInt),
   snapshotSequence: NonNegativeInt,
   projects: Schema.Array(OrchestrationProjectShell),
   threads: Schema.Array(OrchestrationThreadShell),
@@ -1401,7 +1419,21 @@ const ThreadDeleteCommand = Schema.Struct({
   threadId: ThreadId,
 });
 
+// A lifecycle command may only narrow its target. The destination checks
+// these preconditions against the serialized command model before committing.
+const AgentLifecycleGuard = Schema.optionalKey(
+  Schema.Struct({
+    projectId: ProjectId,
+    createdAt: IsoDateTime,
+    oneOffOnly: Schema.Boolean,
+    localCaller: Schema.optionalKey(Schema.Struct({ id: ThreadId, createdAt: IsoDateTime })),
+  }),
+);
+
 const ThreadArchiveCommand = Schema.Struct({
+  /** Verify an earlier linked archive without issuing a new archive. */
+  archiveReceiptOnly: Schema.optionalKey(Schema.Literal(true)),
+  agentLifecycle: AgentLifecycleGuard,
   handoff: Schema.optional(
     Schema.Struct({
       waitId: TrimmedNonEmptyString,
@@ -1428,6 +1460,7 @@ const ThreadUnarchiveCommand = Schema.Struct({
 });
 
 const ThreadSettleCommand = Schema.Struct({
+  agentLifecycle: AgentLifecycleGuard,
   type: Schema.Literal("thread.settle"),
   commandId: CommandId,
   threadId: ThreadId,
@@ -1608,7 +1641,24 @@ export const ThreadTurnStartCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
-const ClientThreadTurnStartCommand = Schema.Struct({
+// An explicit administrative client decision. Never decoded from message text,
+// tool arguments, history imports or ordinary server turn commands.
+export const ManagerPhaseApproval = Schema.Struct({
+  projectId: ProjectId,
+  assignmentId: TrimmedNonEmptyString,
+  phaseId: TrimmedNonEmptyString,
+  managerId: ThreadId,
+  destinationId: TrimmedNonEmptyString,
+  action: TrimmedNonEmptyString,
+  // Optional local one-off already owned by this manager. A worker assignment
+  // may be ready immediately. Only its declared prerequisites are required.
+  nextWorkerId: Schema.optionalKey(ThreadId),
+  results: Schema.Array(Schema.Struct({ workerId: ThreadId, requestId: MessageId })),
+});
+export type ManagerPhaseApproval = typeof ManagerPhaseApproval.Type;
+
+export const ClientThreadTurnStartCommand = Schema.Struct({
+  managerPhaseApproval: Schema.optionalKey(ManagerPhaseApproval),
   type: Schema.Literal("thread.turn.start"),
   remotePeerLimits: Schema.optionalKey(PeerMessageLimits),
   commandId: CommandId,
@@ -1632,6 +1682,7 @@ const ClientThreadTurnStartCommand = Schema.Struct({
 });
 
 const ThreadTurnInterruptCommand = Schema.Struct({
+  agentLifecycle: AgentLifecycleGuard,
   type: Schema.Literal("thread.turn.interrupt"),
   commandId: CommandId,
   threadId: ThreadId,
@@ -1685,6 +1736,7 @@ const ThreadConversationRevertCommand = Schema.Struct({
 });
 
 const ThreadSessionStopCommand = Schema.Struct({
+  agentLifecycle: AgentLifecycleGuard,
   handoffWaitId: Schema.optionalKey(TrimmedNonEmptyString),
   type: Schema.Literal("thread.session.stop"),
   commandId: CommandId,
@@ -2023,6 +2075,7 @@ const ThreadTurnDiffCompleteCommand = Schema.Struct({
 });
 
 const ThreadActivityAppendCommand = Schema.Struct({
+  agentLifecycle: AgentLifecycleGuard,
   type: Schema.Literal("thread.activity.append"),
   commandId: CommandId,
   threadId: ThreadId,
@@ -2705,7 +2758,18 @@ export const OrchestrationClientOrigin = Schema.Struct({
 });
 export type OrchestrationClientOrigin = typeof OrchestrationClientOrigin.Type;
 
+export const RemoteManagerIdentity = Schema.Struct({
+  machineId: TrimmedNonEmptyString,
+  projectId: ProjectId,
+  creatorThreadId: ThreadId,
+});
+export type RemoteManagerIdentity = typeof RemoteManagerIdentity.Type;
+
 export const OrchestrationEventMetadata = Schema.Struct({
+  remoteManager: Schema.optionalKey(RemoteManagerIdentity),
+  // Admission only. This marker does not grant delegation or lifecycle authority.
+  agentExecutionRole: Schema.optionalKey(Schema.Literals(["standing", "manager", "worker"])),
+  agentEstimate: Schema.optionalKey(AgentWorkloadEstimate),
   providerTurnId: Schema.optional(TrimmedNonEmptyString),
   providerItemId: Schema.optional(ProviderItemId),
   adapterKey: Schema.optional(TrimmedNonEmptyString),
@@ -3009,6 +3073,7 @@ export const ProjectionPendingApprovalDecision = Schema.NullOr(ProviderApprovalD
 export type ProjectionPendingApprovalDecision = typeof ProjectionPendingApprovalDecision.Type;
 
 export const DispatchResult = Schema.Struct({
+  managerPhaseDecisionId: Schema.optionalKey(CommandId),
   sequence: NonNegativeInt,
 });
 export type DispatchResult = typeof DispatchResult.Type;

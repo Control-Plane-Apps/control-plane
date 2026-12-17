@@ -67,6 +67,12 @@ export class ThreadSendFailedError extends Schema.TaggedError<ThreadSendFailedEr
 }
 
 export const ThreadSendInput = Schema.Struct({
+  approvedPhaseId: Schema.optional(
+    TrimmedNonEmptyString.annotate({
+      description:
+        "Bind a previously approved manager phase by exact request id. Requires the approved message and exact local target thread id.",
+    }),
+  ),
   message: TrimmedNonEmptyString.annotate({
     description: "The text to send to the other thread. It is delivered as an agent message.",
   }),
@@ -231,6 +237,18 @@ export const AgentPeer = Schema.Struct({
 export type AgentPeer = typeof AgentPeer.Type;
 
 export const AgentPeersResult = Schema.Struct({
+  managerPhases: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        requestId: Schema.String,
+        managerId: ThreadId,
+        targetId: ThreadId,
+        action: Schema.String,
+        blocker: Schema.String,
+        bound: Schema.Int,
+      }),
+    ),
+  ),
   self: Schema.Struct({ threadId: ThreadId, title: Schema.String, role: AgentPeerRole }),
   peers: Schema.Array(AgentPeer),
 });
@@ -238,7 +256,7 @@ export type AgentPeersResult = typeof AgentPeersResult.Type;
 
 const AgentPeersTool = Tool.make("cp_agent_peers", {
   description:
-    "List the active agents in your Control Plane Project (title, threadId, role, phase) so you can message them with cp_agent_message.",
+    "List the active agents in your Control Plane Project (title, threadId, role, phase) so you can message them with cp_agent_message. Shows pending manager phases to their owners. Managers bind their worker assignments and coordinators bind manager phases with cp_thread_send using approvedPhaseId, targetId as threadId and the exact action as message.",
   // No parameters: an empty struct serializes as `anyOf [object, array]`, which MCP rejects.
   success: AgentPeersResult,
   failure: Schema.Union([

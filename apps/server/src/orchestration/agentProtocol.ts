@@ -9,23 +9,9 @@
  *
  * @module agentProtocol
  */
-import {
-  AGENT_PUSH_MESSAGE_PREFIX,
-  DEFAULT_MAX_CONCURRENT_AGENTS,
-  DEFAULT_PEER_MESSAGE_LIMITS,
-  type ProjectAssistant,
-} from "@t3tools/contracts";
+import { AGENT_PUSH_MESSAGE_PREFIX, DEFAULT_PEER_MESSAGE_LIMITS } from "@t3tools/contracts";
 
 export { AGENT_PUSH_MESSAGE_PREFIX, isAgentPushMessageId } from "@t3tools/contracts";
-
-/** Running agents per Project, shared by every creator. The coordinator is not counted. */
-export const AGENT_RUNNING_CAP = DEFAULT_MAX_CONCURRENT_AGENTS;
-
-export function agentRunningCap(project: {
-  readonly assistant?: ProjectAssistant | null | undefined;
-}): number {
-  return project.assistant?.maxConcurrentAgents ?? AGENT_RUNNING_CAP;
-}
 
 /** Peer messages a thread takes between instructions from the user or a manager. */
 export const AGENT_PEER_MESSAGE_BUDGET = DEFAULT_PEER_MESSAGE_LIMITS.total;
@@ -36,12 +22,17 @@ export const AGENT_RESULT_CAP_BYTES = 16_384;
 /** How long a sent message counts as a queued start. Mirrors ThreadSettlementPolicy. */
 export const AGENT_QUEUED_START_GRACE_MS = 120_000;
 
+/** Both local and linked creates use this first-message ID for destination admission. */
+export const AGENT_FIRST_MESSAGE_PREFIX = "cp-agent-message:";
 /** Message id prefix of a `cp_thread_send` held until its busy target goes idle. */
 export const AGENT_SEND_MESSAGE_PREFIX = "cp-send:";
+export const MANAGER_PHASE_PREFIX = "cp-manager-phase:";
 /** Command id prefix of the turn start of an appended delivery. */
 export const AGENT_DELIVERY_START_PREFIX = "cp-start:";
 /** Command id prefix of the single retry of a pushed delivery whose start failed. */
 export const AGENT_DELIVERY_RETRY_PREFIX = "cp-retry:";
+/** One recovery receipt per proven pre-send registry failure. */
+export const REGISTRY_RETRY_PREFIX = "cp-registry-retry:";
 /** Command id prefix of the interrupt `cp_agent_stop` sends. */
 export const AGENT_STOP_PREFIX = "cp-agent-stop:";
 
@@ -124,7 +115,7 @@ export function agentCreateIds(callerThreadId: string, clientRequestId: string) 
     createCommandId: `cp-agent-create:${key}`,
     pinCommandId: `cp-agent-pin:${key}`,
     startCommandId: `cp-agent-start:${key}`,
-    messageId: `cp-agent-message:${key}`,
+    messageId: `${AGENT_FIRST_MESSAGE_PREFIX}${key}`,
     threadIdSeed: `cp-agent:${key}`,
   } as const;
 }

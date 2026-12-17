@@ -11,6 +11,9 @@
  * @module OrchestrationEngineService
  */
 import type {
+  AgentWorkloadEstimate,
+  ManagerPhaseApproval,
+  RemoteManagerIdentity,
   MessageId,
   OrchestrationClientOrigin,
   OrchestrationCommand,
@@ -22,9 +25,15 @@ import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 
+import type { PhaseDelivery } from "../managerPhaseDelivery.ts";
 import type { OrchestrationDispatchError } from "../Errors.ts";
 import type { OrchestrationEventStoreError } from "../../persistence/Errors.ts";
 import type { OrchestrationAggregateReplayStats } from "../../persistence/Services/OrchestrationEventStore.ts";
+
+export interface OrchestrationDispatchMetadata {
+  /** Live server event identity only. Never decoded from command input. */
+  readonly phaseDelivery?: PhaseDelivery;
+}
 
 export interface OrchestrationThreadReplayRange {
   readonly threadId: ThreadId;
@@ -74,6 +83,15 @@ export interface OrchestrationEngineShape {
   readonly dispatch: (
     command: OrchestrationCommand,
     options?: {
+      /** Server-only authority from an authenticated administrative client. */
+      readonly managerPhaseApproval?: ManagerPhaseApproval;
+      /** Only the completion reactor can consume a previously bound route. */
+      readonly managerPhaseStart?: boolean;
+      readonly metadata?: OrchestrationDispatchMetadata;
+      /** Authenticated machine link only. Never decoded as an orchestration command field. */
+      readonly remoteManager?: RemoteManagerIdentity;
+      readonly agentExecutionRole?: "standing" | "manager" | "worker";
+      readonly agentEstimate?: AgentWorkloadEstimate;
       readonly origin?: OrchestrationClientOrigin;
       /** Server-only. Commit these result deliveries in the head command's transaction. */
       readonly additionalAgentResults?: readonly MessageId[];

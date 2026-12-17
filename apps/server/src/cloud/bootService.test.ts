@@ -21,6 +21,7 @@ import * as BootService from "./bootService.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
 import {
   parseServiceState,
+  SERVICE_LAUNCHER_CAPABILITY,
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_RESTART_PENDING_FILE,
   serviceStateHasPendingUpdate,
@@ -165,6 +166,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
   const timeouts = new Map<string, unknown>();
   const control: {
     failCommand: string | undefined;
+    legacyReader?: boolean;
     stateAfterStop?: string;
     linger: string;
     enabled: boolean;
@@ -194,19 +196,29 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       ) {
         yield* fs.writeFileString(statePath, control.stateAfterStop).pipe(Effect.orDie);
       }
+      const version = /versions\/([^/]+)\//.exec(input.command)?.[1] ?? "1.2.3";
+      // @effect-diagnostics-next-line preferSchemaOverJson:off - synthetic executable output.
+      const preflight = JSON.stringify({
+        status: "ready",
+        version,
+        launcherProtocol: 4,
+        readerCapability: control.legacyReader ? undefined : SERVICE_LAUNCHER_CAPABILITY,
+      });
       return {
         stdout:
-          input.args[0] === "--version"
-            ? // The runtime under test reports the version of the directory it
-              // was launched from, like the real executable.
-              `t3 v${/versions\/([^/]+)\//.exec(input.command)?.[1] ?? "1.2.3"}\n`
-            : input.command === "loginctl" && input.args[0] === "show-user"
-              ? `${control.linger}\n`
-              : input.args[1] === "is-enabled"
-                ? control.enabled
-                  ? "enabled\n"
-                  : "disabled\n"
-                : "",
+          input.args[0] === "__service-preflight"
+            ? preflight
+            : input.args[0] === "--version"
+              ? // The runtime under test reports the version of the directory it
+                // was launched from, like the real executable.
+                `t3 v${version}\n`
+              : input.command === "loginctl" && input.args[0] === "show-user"
+                ? `${control.linger}\n`
+                : input.args[1] === "is-enabled"
+                  ? control.enabled
+                    ? "enabled\n"
+                    : "disabled\n"
+                  : "",
         stderr: "",
         code: ChildProcessSpawner.ExitCode(
           failed || (input.args[1] === "is-active" && !control.active) ? 1 : 0,
@@ -266,6 +278,31 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
 });
 
 it.layer(NodeServices.layer)("boot service install", (it) => {
+  it.effect.each(["linux", "darwin"] as const)(
+    "refuses an incompatible same-version cache before stopping the installed service on %s",
+    (platform) =>
+      Effect.gen(function* () {
+        const { service, commands, control, fs, statePath } = yield* makeHarness(platform);
+        yield* service.install();
+        const state = yield* fs.readFileString(statePath);
+        commands.length = 0;
+        control.legacyReader = true;
+        const error = yield* service.install().pipe(Effect.flip);
+        expect(error).toMatchObject({
+          _tag: "BootServiceCommandError",
+          step: "verifying the staged service preflight",
+        });
+        expect(commands.some((command) => command.endsWith(" --version"))).toBe(true);
+        const stopped = () =>
+          commands.some((command) => command.includes(" stop ") || command.includes(" bootout "));
+        expect(stopped()).toBe(false);
+        expect(yield* fs.readFileString(statePath)).toBe(state);
+        control.legacyReader = false;
+        yield* service.install();
+        expect(stopped()).toBe(true);
+      }),
+  );
+
   it.effect(
     "fails before installing files or validating a runtime when lingering needs an administrator",
     () =>
@@ -416,6 +453,18 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           });
         }
       }),
+  );
+
+  it.effect("requires a local launcher update even if protocol 3 names the current version", () =>
+    Effect.gen(function* () {
+      const { service, fs, statePath } = yield* makeHarness();
+      yield* service.install();
+      yield* fs.writeFileString(statePath, '{"protocol":3,"activeVersion":"1.2.3"}');
+      expect(yield* service.status).toMatchObject({
+        current: false,
+        installedVersion: "1.2.3",
+      });
+    }),
   );
 
   it.effect("reports an unknown version for invalid service state", () =>

@@ -34,7 +34,6 @@ import {
   OrchestrationCommandPreviouslyRejectedError,
   OrchestrationThreadSettleBlockedError,
 } from "../../../orchestration/Errors.ts";
-import { AGENT_RUNNING_CAP } from "../../../orchestration/agentProtocol.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
@@ -52,6 +51,7 @@ import {
 import { makeProviderRegistryLayer } from "../../../provider/testUtils/providerRegistryMock.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AGENT_READ_REQUEST_CAP_BYTES, AGENT_READ_RESULT_CAP_BYTES } from "./agentScope.ts";
+import { AgentCreateLockLive } from "../../../reach/placedManagerHost.ts";
 import { AgentsToolkitHandlers } from "./handlers.ts";
 import {
   AgentCreateResult,
@@ -116,7 +116,7 @@ const running = (id: string, overrides: Partial<OrchestrationThreadShell> = {}) 
     ...overrides,
   });
 
-/** `count` running agents with distinct ids, for filling the Project's running cap. */
+/** `count` running agents with distinct ids, to verify that existing agents do not consume fixed slots. */
 const runningAgents = (count: number) =>
   Array.from({ length: count }, (_, index) => running(`agent-${index + 1}`));
 
@@ -338,6 +338,7 @@ const makeHarness = Effect.fn("makeAgentsToolkitHarness")(function* (input: Harn
     });
 
   const dependencies = Layer.mergeAll(
+    AgentCreateLockLive,
     Layer.mock(ProjectionSnapshotQuery)({
       getThreadShellById: (threadId) =>
         Effect.succeed(
@@ -485,81 +486,11 @@ describe("cp_agent_create", () => {
     }),
   );
 
-  it.effect(
-    "counts a delegating standing agent but excludes the running coordinator at both limits",
-    () =>
-      Effect.gen(function* () {
-        for (const limit of [10, 20]) {
-          const h = yield* makeHarness({
-            caller: RESEARCH_ID,
-            project:
-              limit === 10
-                ? project
-                : {
-                    ...project,
-                    assistant: { coordinatorThreadId: COORDINATOR_ID, maxConcurrentAgents: limit },
-                  },
-            threads: [
-              running("coordinator"),
-              running("research", { pinnedAt: LONG_AGO }),
-              ...runningAgents(limit - 2),
-            ],
-          });
-          yield* h.create({ title: "Last", message: "Go." });
-          const error = yield* Effect.flip(h.create({ title: "Extra", message: "Go." }));
-          expect(error).toMatchObject({ _tag: "ConcurrencyLimitError", limit, running: limit });
-          expect(error.message).toContain(`(limit ${limit})`);
-        }
-      }),
-  );
-
-  it.effect("blocks starts above a reduced limit without stopping existing agents", () =>
-    Effect.gen(function* () {
-      const h = yield* makeHarness({
-        caller: COORDINATOR_ID,
-        project: {
-          ...project,
-          assistant: { coordinatorThreadId: COORDINATOR_ID, maxConcurrentAgents: 1 },
-        },
-        threads: [coordinator, ...runningAgents(3)],
-      });
-      const error = yield* Effect.flip(h.create({ title: "Wait", message: "Go." }));
-      expect(error).toMatchObject({ _tag: "ConcurrencyLimitError", limit: 1, running: 3 });
-      expect(h.commands).toEqual([]);
-    }),
-  );
-
-  it.effect("fails at the running cap, counting a first message no turn adopted yet", () =>
-    Effect.gen(function* () {
-      const busy = runningAgents(AGENT_RUNNING_CAP - 1);
-      const atCap = yield* makeHarness({
-        caller: COORDINATOR_ID,
-        threads: [running("coordinator", { title: "Acme" }), ...busy, running("last")],
-      });
-      const justCreated = yield* makeHarness({
-        caller: COORDINATOR_ID,
-        threads: [coordinator, ...busy, makeThread("fresh", { latestUserMessageAt: NOW })],
-      });
-
-      for (const harness of [atCap, justCreated]) {
-        const error = yield* harness
-          .create({ title: "Over the cap", message: "Go." })
-          .pipe(Effect.flip);
-        expect(error).toMatchObject({
-          _tag: "ConcurrencyLimitError",
-          limit: AGENT_RUNNING_CAP,
-          running: AGENT_RUNNING_CAP,
-        });
-        expect(harness.commands).toEqual([]);
-      }
-    }),
-  );
-
-  it.effect("lets exactly one of two concurrent creates past the last slot", () =>
+  it.effect("does not reject concurrent creates based on the legacy running count", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         caller: COORDINATOR_ID,
-        threads: [coordinator, ...runningAgents(AGENT_RUNNING_CAP - 1)],
+        threads: [coordinator, ...runningAgents(10 - 1)],
       });
 
       const exits = yield* Effect.all(
@@ -570,9 +501,9 @@ describe("cp_agent_create", () => {
         { concurrency: "unbounded" },
       );
 
-      expect(exits.filter(Exit.isSuccess)).toHaveLength(1);
+      expect(exits.filter(Exit.isSuccess)).toHaveLength(2);
       expect(harness.commands.filter((command) => command.type === "thread.create")).toHaveLength(
-        1,
+        2,
       );
     }),
   );
@@ -581,7 +512,7 @@ describe("cp_agent_create", () => {
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         caller: COORDINATOR_ID,
-        threads: [coordinator, ...runningAgents(AGENT_RUNNING_CAP - 1)],
+        threads: [coordinator, ...runningAgents(10 - 1)],
       });
       const params = { title: "Pricing", message: "Compare plans.", clientRequestId: "req-1" };
 
@@ -650,22 +581,19 @@ describe("cp_agent_create", () => {
     }),
   );
 
-  it.effect("a retry that still owes the first message waits for a free slot", () =>
+  it.effect("a retry that still owes the first message ignores legacy slots", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         caller: COORDINATOR_ID,
-        threads: [coordinator, ...runningAgents(AGENT_RUNNING_CAP - 1)],
+        threads: [coordinator, ...runningAgents(10 - 1)],
         failOnce: "thread.turn.start",
       });
       const params = { title: "Pricing", message: "Compare plans.", clientRequestId: "req-4" };
 
       yield* harness.create(params).pipe(Effect.flip);
       harness.threads.set(ThreadId.make("last"), running("last"));
-      const atCap = yield* harness.create(params).pipe(Effect.flip);
-      harness.threads.delete(ThreadId.make("last"));
       const retried = yield* harness.create(params);
 
-      expect(atCap).toMatchObject({ _tag: "ConcurrencyLimitError", running: AGENT_RUNNING_CAP });
       expect(retried.created).toBe(false);
       expect(commandTypes(harness.commands)).toEqual(["thread.create", "thread.turn.start"]);
     }),
@@ -1290,7 +1218,7 @@ describe("cp_agent_settle", () => {
   const helper = makeThread("helper", { title: "Helper" });
   const foreign = makeThread("foreign", { projectId: OTHER_PROJECT_ID, title: "Foreign" });
 
-  it.effect("settles an idle agent with the same command the Settle button sends", () =>
+  it.effect("guards the caller and target when settling an idle agent", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         caller: COORDINATOR_ID,
@@ -1305,6 +1233,12 @@ describe("cp_agent_settle", () => {
           type: "thread.settle",
           commandId: expect.stringMatching(/^mcp-agent-settle:helper:/),
           threadId: "helper",
+          agentLifecycle: {
+            projectId: helper.projectId,
+            createdAt: helper.createdAt,
+            oneOffOnly: false,
+            localCaller: { id: COORDINATOR_ID, createdAt: coordinator.createdAt },
+          },
         },
       ]);
     }),
@@ -1399,7 +1333,7 @@ describe("cp_agent_settle", () => {
     }),
   );
 
-  it.effect("is coordinator only: a standing agent cannot settle its own one-off agents", () =>
+  it.effect("lets a standing manager settle its own one-off agent", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         caller: RESEARCH_ID,
@@ -1407,10 +1341,10 @@ describe("cp_agent_settle", () => {
         creators: { helper: RESEARCH_ID },
       });
 
-      const error = yield* harness.settle({ agent: "helper" }).pipe(Effect.flip);
+      const result = yield* harness.settle({ agent: "helper" });
 
-      expect(error._tag).toBe("SettleCoordinatorOnlyError");
-      expect(harness.commands).toEqual([]);
+      expect(result).toEqual({ threadId: helper.id, settled: true, archived: false });
+      expect(commandTypes(harness.commands)).toEqual(["thread.settle"]);
     }),
   );
 
@@ -1440,6 +1374,179 @@ describe("cp_agent_settle", () => {
       const error = yield* harness.settle({ agent: RESEARCH_ID, archive: true }).pipe(Effect.flip);
       expect(error._tag).toBe("AgentBusyError");
       expect(harness.commands).toEqual([]);
+    }),
+  );
+});
+
+describe("local settlement authority", () => {
+  const sales = makeThread("sales", { pinnedAt: LONG_AGO });
+  const managers = [coordinator, research, sales];
+
+  it.effect("restores local ownership and transfers coordinator authority", () =>
+    Effect.gen(function* () {
+      const threads = [...managers];
+      const creators: Record<string, ThreadId> = {};
+      for (const caller of [research.id, sales.id]) {
+        const h = yield* makeHarness({ caller, threads });
+        const { threadId } = yield* h.create({ title: caller + " worker", message: "Review" });
+        const created = createCommand(h.commands);
+        expect(created.createdByThreadId).toBe(caller);
+        creators[threadId] = created.createdByThreadId!;
+        threads.push(makeThread(threadId, { title: created.title }));
+        const pending = yield* Effect.flip(h.settle({ agent: threadId }));
+        expect(pending._tag).toBe("AgentBusyError");
+      }
+
+      // Rebuild from the two persisted creation identities with the first turns finished.
+      const workers = threads.slice(managers.length);
+      for (const caller of [research.id, sales.id]) {
+        const h = yield* makeHarness({ caller, threads, creators });
+        for (const { id, title } of workers) {
+          if (creators[id] === caller) {
+            const result = yield* h.settle({ agent: title });
+            expect(result).toMatchObject({ threadId: id, settled: true });
+          } else {
+            expect((yield* Effect.flip(h.settle({ agent: id })))._tag).toBe("NotYourAgentError");
+            expect((yield* Effect.flip(h.stop({ agent: title })))._tag).toBe("NotYourAgentError");
+          }
+        }
+        expect(commandTypes(h.commands)).toEqual(["thread.settle"]);
+      }
+
+      const next = makeThread("next");
+      const transferred = {
+        threads: [...threads, next],
+        creators,
+        project: { ...project, assistant: { coordinatorThreadId: next.id } },
+      };
+      const former = yield* makeHarness({ ...transferred, caller: coordinator.id });
+      const current = yield* makeHarness({ ...transferred, caller: next.id });
+      for (const { id } of workers) {
+        yield* Effect.flip(former.settle({ agent: id }));
+        expect(yield* current.settle({ agent: id })).toMatchObject({ threadId: id, settled: true });
+      }
+      expect(former.commands).toEqual([]);
+      expect(commandTypes(current.commands)).toEqual(["thread.settle", "thread.settle"]);
+    }),
+  );
+
+  it.effect("keeps pending decisions, running work and other Projects out of settlement", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({
+        caller: research.id,
+        threads: [
+          ...managers,
+          running("busy"),
+          makeThread("queued"),
+          makeThread("approval", { hasPendingApprovals: true }),
+          makeThread("input", { hasPendingUserInput: true }),
+          makeThread("foreign", { projectId: OTHER_PROJECT_ID }),
+        ],
+        creators: {
+          queued: research.id,
+          busy: research.id,
+          approval: research.id,
+          input: research.id,
+          foreign: research.id,
+        },
+        messages: {
+          queued: [
+            makeMessage("cp-send:queued:held", "user", "Follow up", {
+              kind: "agent",
+              threadId: research.id,
+              threadTitle: research.title,
+              replyTo: research.id,
+            }),
+          ],
+        },
+      });
+      for (const agent of ["busy", "approval", "input", "queued"]) {
+        const busy = yield* Effect.flip(h.settle({ agent, archive: true }));
+        expect(busy._tag).toBe("AgentBusyError");
+      }
+      for (const agent of ["foreign", sales.id, research.id, coordinator.id]) {
+        expect((yield* Effect.flip(h.settle({ agent })))._tag).toBe("NotYourAgentError");
+      }
+      expect(h.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("settles a completed worker while its manager still has busy siblings", () =>
+    Effect.gen(function* () {
+      const siblings = [running("busy"), makeThread("approval", { hasPendingApprovals: true })];
+      const h = yield* makeHarness({
+        caller: research.id,
+        threads: [...managers, ...siblings, makeThread("queued"), makeThread("done")],
+        creators: {
+          busy: research.id,
+          approval: research.id,
+          queued: research.id,
+          done: research.id,
+        },
+        messages: {
+          done: [makeMessage("q", "user", "Review"), makeMessage("a", "assistant", "Ready")],
+          queued: [
+            makeMessage("cp-send:queued:held", "user", "Follow up", {
+              kind: "agent",
+              threadId: research.id,
+              threadTitle: research.title,
+              replyTo: research.id,
+            }),
+          ],
+        },
+        turns: {
+          done: [
+            { turnId: "t", request: "q", result: "a", state: "completed", requestedAt: LONG_AGO },
+          ],
+        },
+      });
+
+      const untouched = structuredClone(siblings);
+      expect(yield* h.settle({ agent: "done" })).toMatchObject({ threadId: "done", settled: true });
+      expect(h.commands).toMatchObject([{ type: "thread.settle", threadId: "done" }]);
+      expect((yield* h.list()).agents.map((agent) => agent.threadId).sort()).toEqual([
+        "approval",
+        "busy",
+        "queued",
+      ]);
+      expect((yield* Effect.flip(h.settle({ agent: "queued" })))._tag).toBe("AgentBusyError");
+      expect(yield* h.stop({ agent: "queued" })).toMatchObject({ stopped: true });
+      expect(h.commands.slice(1)).toMatchObject([
+        {
+          type: "thread.activity.append",
+          threadId: "queued",
+          commandId: "cp-start:cp-send:queued:held",
+        },
+        { type: "thread.session.stop", threadId: "queued" },
+      ]);
+      for (const sibling of untouched) expect(h.threads.get(sibling.id)).toEqual(sibling);
+    }),
+  );
+
+  it.effect("preserves completed work for the manager after settlement", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({
+        caller: research.id,
+        threads: [...managers, makeThread("worker")],
+        creators: { worker: research.id },
+        messages: {
+          worker: [makeMessage("q", "user", "Review"), makeMessage("a", "assistant", "Ready")],
+        },
+        turns: {
+          worker: [
+            { turnId: "t", request: "q", result: "a", state: "completed", requestedAt: LONG_AGO },
+          ],
+        },
+      });
+      yield* h.settle({ agent: "worker" });
+      expect((yield* h.list()).agents).toEqual([]);
+      expect((yield* h.list({ includeSettled: true })).agents).toMatchObject([
+        { threadId: "worker", settled: true },
+      ]);
+      expect((yield* h.read({ agent: "worker" })).turns).toMatchObject([
+        { request: "Review", result: "Ready" },
+      ]);
+      expect(commandTypes(h.commands)).toEqual(["thread.settle"]);
     }),
   );
 });

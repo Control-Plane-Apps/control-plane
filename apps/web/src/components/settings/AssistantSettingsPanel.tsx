@@ -266,6 +266,7 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
                         project.id,
                         project.assistant?.peerMessageLimits,
                       ])}
+                      maxTotal={environment.serverConfig.projectPeerMessageMaxTotal}
                       value={project.assistant?.peerMessageLimits}
                       save={async (peerMessageLimits) =>
                         (

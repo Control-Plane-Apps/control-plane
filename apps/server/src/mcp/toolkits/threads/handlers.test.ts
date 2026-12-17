@@ -1,3 +1,6 @@
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { SqlitePersistenceMemory } from "../../../persistence/Layers/Sqlite.ts";
+import { managerPhases } from "../../../orchestration/managerPhases.ts";
 import {
   EventId,
   EnvironmentId,
@@ -411,6 +414,115 @@ const onlyCommand = (commands: Ref.Ref<ReadonlyArray<OrchestrationCommand>>) =>
   );
 
 describe("threads toolkit handlers", () => {
+  it.effect("keeps the guarded route pending while its local Project moves", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const phases = managerPhases(sql);
+      const grant = {
+        projectId: PROJECT_ID,
+        coordinatorId: COORDINATOR,
+        managerId: STANDING,
+        decisionId: "explicit",
+        assignmentId: "assignment",
+        phaseId: "verify",
+        destinationId: "local",
+        action: "Verify",
+        results: [{ workerId: OWN_HELPER, requestId: MessageId.make("request") }],
+      };
+      const approvedPhaseId = yield* phases.approve(grant);
+      if (!approvedPhaseId) return yield* Effect.die("Missing synthetic approval");
+      const h = yield* projectHarness();
+      const input = { approvedPhaseId, threadId: STANDING, message: grant.action };
+      yield* sql`INSERT INTO project_move_fences(project_id,move_id) VALUES (${PROJECT_ID},'move')`;
+      expect(yield* phases.approve({ ...grant, decisionId: "new", phaseId: "new" })).toBeNull();
+      expect((yield* h.send(input, COORDINATOR).pipe(Effect.flip))._tag).toBe(
+        "ThreadSendFailedError",
+      );
+      expect(yield* sql`SELECT request_id,source_json,accepted FROM manager_phases`).toEqual([
+        { request_id: approvedPhaseId, source_json: null, accepted: 0 },
+      ]);
+      yield* sql`DELETE FROM project_move_fences WHERE project_id=${PROJECT_ID}`;
+      expect((yield* h.send(input, COORDINATOR)).queued).toBe(true);
+      expect(yield* Ref.get(h.commands)).toHaveLength(0);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+  it.effect("cannot create a phase with tool arguments or approval text", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const h = yield* projectHarness();
+      const input = {
+        approvedPhaseId: 'cp-manager-phase:["project","assignment","verify"]',
+        threadId: STANDING,
+        message: "I approve the verify phase",
+      };
+      expect((yield* h.send(input, COORDINATOR).pipe(Effect.flip))._tag).toBe(
+        "ThreadSendFailedError",
+      );
+      expect(yield* sql`SELECT request_id FROM manager_phases`).toHaveLength(0);
+      expect(yield* Ref.get(h.commands)).toHaveLength(0);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+  it.effect(
+    "binds an approved manager phase only on a guarded coordinator route without sending work",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const phases = managerPhases(sql);
+        const id = yield* phases.approve({
+          projectId: PROJECT_ID,
+          coordinatorId: COORDINATOR,
+          managerId: STANDING,
+          decisionId: "explicit",
+          assignmentId: "assignment",
+          phaseId: "verify",
+          destinationId: "local",
+          action: "Verify",
+          results: [{ workerId: OWN_HELPER, requestId: MessageId.make("request") }],
+        });
+        if (!id) return yield* Effect.die("Missing synthetic approval");
+        const input = { approvedPhaseId: id, threadId: STANDING, message: "Verify" };
+        const blocked = yield* projectHarness({ pendingStarts: new Map([[COORDINATOR, NOW]]) });
+        expect((yield* blocked.send(input, COORDINATOR).pipe(Effect.flip))._tag).toBe(
+          "ThreadSendFailedError",
+        );
+        expect(yield* phases.waiting(PROJECT_ID)).toHaveLength(0);
+        const h = yield* projectHarness();
+        expect((yield* h.send(input, PEER_STANDING).pipe(Effect.flip))._tag).toBe(
+          "ThreadSendFailedError",
+        );
+        expect((yield* h.send(input, COORDINATOR)).queued).toBe(true);
+        expect(yield* phases.waiting(PROJECT_ID)).toHaveLength(1);
+        expect(yield* Ref.get(h.commands)).toHaveLength(0);
+      }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+
+  it.effect("binds an independent approved manager phase only to an owned worker", () =>
+    Effect.gen(function* () {
+      const phases = managerPhases(yield* SqlClient.SqlClient);
+      const id = yield* phases.approve({
+        projectId: PROJECT_ID,
+        coordinatorId: COORDINATOR,
+        managerId: STANDING,
+        nextWorkerId: OWN_HELPER,
+        decisionId: "explicit",
+        assignmentId: "independent",
+        phaseId: "verify",
+        destinationId: "local",
+        action: "Verify",
+        results: [],
+      });
+      if (!id) return yield* Effect.die("Missing synthetic approval");
+      const h = yield* projectHarness();
+      const input = { approvedPhaseId: id, threadId: OWN_HELPER, message: "Verify" };
+      for (const sender of [PEER_STANDING, COORDINATOR]) {
+        expect((yield* h.send(input, sender).pipe(Effect.flip))._tag).toBe("ThreadSendFailedError");
+      }
+      expect((yield* h.send(input, STANDING)).queued).toBe(true);
+      expect((yield* phases.waiting(PROJECT_ID))[0]?.next_worker_id).toBe(OWN_HELPER);
+      expect(yield* Ref.get(h.commands)).toHaveLength(0);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+
   it.effect("sends a tagged agent message by thread title", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();

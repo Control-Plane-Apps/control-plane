@@ -443,6 +443,145 @@ it.layer(NodeServices.layer)("AntigravityAuth", (it) => {
     }),
   );
 
+  for (const boundary of ["refusal", "cleanup", "human"] as const) {
+    it.effect(`phase logout protects owned processes at ${boundary}`, () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const processScope = yield* Scope.make();
+        yield* Effect.addFinalizer(() => Scope.close(processScope, Exit.void));
+        const stop = Effect.gen(function* () {
+          harness.events.push("chat-close");
+          yield* Scope.close(processScope, Exit.void);
+        });
+        yield* harness.auth.withProcess(stop, Effect.void).pipe(Scope.provide(processScope));
+        let current = true;
+        const refusal = new ProviderSetupError({
+          instanceId,
+          operation: "authorizePhaseLogout",
+          detail: "Stopped",
+        });
+        const check = Effect.suspend(() => (current ? Effect.void : Effect.fail(refusal)));
+        const stopSessions = Effect.gen(function* () {
+          if (boundary === "refusal") return yield* refusal;
+          current = false;
+        });
+        const result = yield* harness.auth.controller
+          .logout(stopSessions, boundary === "human" ? undefined : check)
+          .pipe(Effect.exit);
+        if (boundary === "human") {
+          assert.isTrue(Exit.isSuccess(result));
+          assert.include(harness.events, "chat-close");
+          assert.include(harness.events, "logout");
+        } else {
+          assert.isTrue(Exit.isFailure(result));
+          assert.deepEqual(harness.events, []);
+          assert.deepEqual(harness.catalog(), ["previous-account-model"]);
+        }
+        yield* harness.auth.withProcess(Effect.void, Effect.void).pipe(Effect.scoped);
+      }),
+    );
+  }
+
+  it.effect("active sign-in ownership prevents publication after human detachment", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      const { controller } = harness.auth;
+      yield* controller.start(owner);
+      yield* phase(harness.auth, "waiting");
+      const stop = Effect.gen(function* () {
+        yield* Deferred.succeed(harness.authenticated, undefined);
+        yield* Deferred.succeed(harness.discovered, undefined);
+        yield* Deferred.await(harness.closed);
+      });
+      assert.equal((yield* controller.logout(stop)).phase, "idle");
+      assert.include(harness.events, "session-new");
+      assert.notInclude(harness.events, "catalog-published");
+      assert.deepEqual(harness.catalog(), []);
+    }),
+  );
+
+  for (const boundary of ["sessions", "cleanup", "human", "authorized"] as const) {
+    it.effect(`active sign-in ownership during logout at ${boundary}`, () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const { controller } = harness.auth;
+        const state = yield* controller.start(owner);
+        yield* phase(harness.auth, "waiting");
+        const entered = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const refusal = new ProviderSetupError({
+          instanceId,
+          operation: "authorizePhaseLogout",
+          detail: "Stopped",
+        });
+        let current = true;
+        const check = Effect.suspend(() => (current ? Effect.void : Effect.fail(refusal)));
+        const stop = Effect.gen(function* () {
+          yield* Deferred.succeed(entered, undefined);
+          yield* Deferred.await(resume);
+          if (boundary === "sessions") return yield* refusal;
+          current = boundary === "authorized";
+        });
+        const logout = yield* controller
+          .logout(stop, boundary === "human" ? undefined : check)
+          .pipe(Effect.exit, Effect.forkScoped);
+        yield* Deferred.await(entered);
+        assert.isTrue(Exit.isFailure(yield* controller.start(otherOwner).pipe(Effect.exit)));
+        yield* Deferred.succeed(resume, undefined);
+        const result = yield* Fiber.join(logout);
+        if (boundary === "sessions" || boundary === "cleanup") {
+          assert.isTrue(Exit.isFailure(result));
+          assert.isTrue(Exit.isFailure(yield* controller.start(otherOwner).pipe(Effect.exit)));
+          assert.equal((yield* controller.start(owner)).flowId, state.flowId);
+          yield* controller.complete(owner, { flowId: state.flowId!, callbackUrl });
+          yield* Deferred.succeed(harness.authenticated, undefined);
+          yield* Deferred.succeed(harness.discovered, undefined);
+          yield* phase(harness.auth, "succeeded");
+          assert.equal(harness.forwarded(), 1);
+          assert.deepEqual(harness.catalog(), ["gemini-test"]);
+          assert.notInclude(harness.events, "logout");
+        } else {
+          assert.isTrue(Exit.isSuccess(result));
+          assert.deepEqual(harness.events.slice(0, 4), [
+            "process-open",
+            "authenticate",
+            "process-close",
+            "process-open",
+          ]);
+          yield* Deferred.succeed(harness.authenticated, undefined);
+          yield* Deferred.succeed(harness.discovered, undefined);
+          assert.deepEqual(harness.catalog(), []);
+          assert.include(harness.events, "logout");
+          assert.notInclude(harness.events, "catalog-published");
+        }
+      }),
+    );
+  }
+
+  it.effect("rechecks phase authority after logout initialization", () =>
+    Effect.gen(function* () {
+      let current = true;
+      const harness = yield* makeHarness({
+        beforeInitialize: Effect.sync(() => {
+          current = false;
+        }),
+      });
+      const check = Effect.suspend(() =>
+        current
+          ? Effect.void
+          : Effect.fail(
+              new ProviderSetupError({ instanceId, operation: "logout", detail: "Stopped" }),
+            ),
+      );
+      const result = yield* harness.auth.controller.logout(Effect.void, check).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(result));
+      assert.include(harness.events, "initialize");
+      assert.notInclude(harness.events, "logout");
+      assert.deepEqual(harness.catalog(), ["previous-account-model"]);
+      yield* Deferred.await(harness.closed);
+    }),
+  );
+
   it.effect("closes a stalled sign-out process without clearing its account catalog", () =>
     Effect.gen(function* () {
       const entered = yield* Deferred.make<void>();

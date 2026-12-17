@@ -21,10 +21,12 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
 import {
+  WorkerRoute,
   hasReturnedWorkerRoute,
   openWorkerRoutes,
   verifyWorkers,
   rememberWorkerRoutes,
+  bindWorkerReturns,
 } from "./projectMoveAgentRoutes.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { ServerConfig } from "../config.ts";
@@ -38,9 +40,10 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { Reach } from "./Reach.ts";
 import { reserveProjectReturn } from "./projectMoveReturnFence.ts";
 import { makeMoveProgress } from "./projectMoveProgress.ts";
-import { makeProjectMoveData } from "./projectMoveData.ts";
+import { checkManagerForwarding, makeProjectMoveData } from "./projectMoveData.ts";
 import {
   acquireProjectMoveFence,
+  guardManagerPhases,
   releaseProjectMoveFence,
   projectMoveFenceOwner,
 } from "./projectMoveFence.ts";
@@ -89,6 +92,12 @@ export class ProjectCoordinatorMove extends Context.Reference<Service>(
     }),
   },
 ) {}
+const sameWorkerRoutes = Schema.toEquivalence(Schema.Array(WorkerRoute));
+const matchesWorkerRoutes = (bundle: MoveSnapshot, requirements: Requirements) =>
+  sameWorkerRoutes(
+    openWorkerRoutes(bundle.agents, "", bundle.project.projectId),
+    requirements.workers,
+  );
 const sameSelection = Schema.toEquivalence(Schema.UndefinedOr(CheckoutSelection));
 const requirementsJson = Schema.fromJsonString(MoveRequirements);
 const encodeRequirements = Schema.encodeEffect(requirementsJson);
@@ -495,6 +504,14 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
           );
           return { phase: "preparing", offset };
         }
+        // A receipt may have been fenced by an earlier server without phase guards.
+        // Reverse preflight first releases a tentative return fence on the active owner.
+        if (
+          r &&
+          !["active", "rolled-back"].includes(r.phase) &&
+          !(r.phase === "checking-return" && input.action === "reversePreflight")
+        )
+          yield* guardManagerPhases(sql, projectId);
         const newReceipt: Receipt = {
           project_id: projectId,
           move_id: moveId,
@@ -523,6 +540,11 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
             return yield* refusal("This move is closed.");
           if (r && r.requirements !== (yield* encodeRequirements(input.requirements)))
             return yield* refusal("The destination verification requirements changed.");
+          if (input.action === "stage") {
+            yield* checkManagerForwarding(input.bundle.agents);
+            if (!matchesWorkerRoutes(input.bundle, input.requirements))
+              return yield* refusal("The linked agents differ from the verified placements.");
+          }
           yield* checkTarget(
             projectId,
             input.requirements,
@@ -1010,6 +1032,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
               return yield* refusal("This request does not match the selected checkouts.");
             if (r.phase !== "rolled-back" && (yield* projectMoveFenceOwner(sql, id)) !== r.move_id)
               return yield* refusal("The source fence cannot be confirmed.");
+            if (r.phase !== "rolled-back") yield* guardManagerPhases(sql, id);
             const binding = { projectId: r.peer_project_id, peerProjectId: id, moveId: r.move_id };
             const download = (snapshot: MoveSnapshot) =>
               Effect.gen(function* () {
@@ -1066,9 +1089,11 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                     !proposed.digest ||
                     proposed.bundle.project.projectId !== r.peer_project_id ||
                     !proposed.bundle.coordinator ||
+                    !matchesWorkerRoutes(proposed.bundle, proposed.requirements) ||
                     proposed.digest !== data.digest(portable(proposed.bundle))
                   )
                     return yield* refusal("Invalid rollback preflight snapshot.");
+                  yield* checkManagerForwarding(proposed.bundle.agents);
                   if (!sameSelection(selection, proposed.requirements.checkoutSelection))
                     return yield* refusal(
                       "The rollback checkout selection differs from the approved move.",
@@ -1116,9 +1141,11 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                     !sameSelection(selection, back.requirements.checkoutSelection) ||
                     back.bundle.project.projectId !== r.peer_project_id ||
                     !back.bundle.coordinator ||
+                    !matchesWorkerRoutes(back.bundle, back.requirements) ||
                     back.digest !== data.digest(portable(back.bundle))
                   )
                     return yield* refusal("The rollback snapshot checksum differs.");
+                  yield* checkManagerForwarding(back.bundle.agents);
                   yield* confirmCheckout(id, r.move_id, selection);
                   yield* checkTarget(id, back.requirements, "source", selection);
                   const modes = r.backup
@@ -1270,6 +1297,11 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
               r.requirements
             )
               return yield* refusal("The selected source checkout changed before activation.");
+            yield* bindWorkerReturns(reach, (yield* decodeRequirements(r.requirements)).workers, {
+              destination: peer.id,
+              target: binding.projectId,
+              moveId: binding.moveId,
+            });
             const activated = yield* call({ ...binding, action: "activate", digest: r.digest });
             if (activated.phase !== "active" || activated.digest !== r.digest)
               return yield* refusal("Destination activation is unconfirmed.");

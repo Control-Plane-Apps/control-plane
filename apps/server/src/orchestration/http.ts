@@ -1,18 +1,31 @@
 import {
+  isLinkTokenScopes,
+  linkSubjectHolder,
+  LINK_HOLDER_ID_PATTERN,
+} from "../agentMachines/linkToken.ts";
+import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
+import { inspectAdmission } from "../agentMachines/admission.ts";
+import {
+  type AgentWorkloadEstimate,
+  type RemoteManagerIdentity,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
   EnvironmentTurnRefusedError,
+  EnvironmentCapacityDeferredError,
   ProviderInstanceId,
   isGuardedHandoffCommand,
   type ClientOrchestrationCommand,
   type OrchestrationCommand,
+  MAX_PEER_MESSAGES,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as FileSystem from "effect/FileSystem";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as HttpEffect from "effect/unstable/http/HttpEffect";
+import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/unstable/httpapi/HttpApiBuilder";
 
 import { OrchestrationCommandReceiptRepository } from "../persistence/Services/OrchestrationCommandReceipts.ts";
@@ -64,6 +77,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
     const projectCloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
 
     const projectReadiness = yield* makeProjectReadiness;
+    const inspect = yield* inspectAdmission;
     const providers = yield* ProviderRegistry;
     const turns = yield* ProjectionTurnRepository;
     const receipts = yield* OrchestrationCommandReceiptRepository;
@@ -72,9 +86,35 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
     const dispatch = Effect.fn("environment.orchestration.dispatch")(function* (
       endpoint: string,
       payload: ClientOrchestrationCommand,
+      estimate?: AgentWorkloadEstimate,
+      remoteManager?: RemoteManagerIdentity,
     ) {
       yield* annotateEnvironmentRequest(endpoint);
-      yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+      const principal = yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+      if (payload.type === "thread.turn.start" && payload.managerPhaseApproval !== undefined)
+        return yield* failEnvironmentInvalidRequest("invalid_command");
+      if (
+        remoteManager &&
+        (endpoint !== "remoteManagerCreate" ||
+          payload.type !== "thread.create" ||
+          principal.method !== "bearer-access-token" ||
+          !isLinkTokenScopes([...principal.scopes]) ||
+          linkSubjectHolder(principal.subject) !== remoteManager.machineId)
+      )
+        return yield* failEnvironmentInvalidRequest("invalid_command");
+      if (
+        (endpoint === "agentStart" || endpoint === "estimatedAgentStart") &&
+        (payload.type !== "thread.turn.start" ||
+          !payload.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX))
+      )
+        return yield* failEnvironmentInvalidRequest("invalid_command");
+      if (
+        endpoint === "agentLifecycle" &&
+        (!("agentLifecycle" in payload) ||
+          !payload.agentLifecycle ||
+          payload.agentLifecycle.localCaller)
+      )
+        return yield* failEnvironmentInvalidRequest("invalid_command");
       if (endpoint === "handoffDispatch" && !isGuardedHandoffCommand(payload))
         return yield* failEnvironmentInvalidRequest("invalid_command");
       yield* ProjectCloneTracker.rejectCommandsDuringClone(projectCloneTracker, payload).pipe(
@@ -85,13 +125,31 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           Effect.catch(() => failEnvironmentInvalidRequest("invalid_command")),
         ),
       );
-      const result = yield* orchestrationEngine.dispatch(normalizedCommand).pipe(
+      const options = remoteManager
+        ? { remoteManager }
+        : estimate
+          ? { agentEstimate: estimate }
+          : undefined;
+      const result = yield* orchestrationEngine.dispatch(normalizedCommand, options).pipe(
         Effect.tapError(() => cleanupFailedUploadedAttachments(payload, normalizedCommand)),
         Effect.catch((cause) =>
           Effect.gen(function* () {
             if (
               normalizedCommand.type === "thread.turn.start" &&
-              isPeerDelivery(normalizedCommand.message.messageId) &&
+              cause._tag === "AgentCapacityDeferred"
+            ) {
+              return yield* new EnvironmentCapacityDeferredError({
+                commandId: normalizedCommand.commandId,
+                threadId: normalizedCommand.threadId,
+                detail: cause.detail,
+              });
+            }
+            if (
+              ((normalizedCommand.type === "thread.turn.start" &&
+                isPeerDelivery(normalizedCommand.message.messageId)) ||
+                (endpoint === "agentLifecycle" &&
+                  "agentLifecycle" in normalizedCommand &&
+                  normalizedCommand.agentLifecycle)) &&
               (isOrchestrationCommandRejection(cause) ||
                 cause._tag === "OrchestrationCommandPreviouslyRejectedError")
             ) {
@@ -277,7 +335,14 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         "projectReadiness",
         Effect.fn("environment.orchestration.projectReadiness")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          const principal = yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          yield* HttpEffect.appendPreResponseHandler((_request, response) =>
+            Effect.succeed(HttpServerResponse.setHeader(response, "cache-control", "no-store")),
+          );
+          const holder =
+            principal.method === "bearer-access-token" && isLinkTokenScopes([...principal.scopes])
+              ? linkSubjectHolder(principal.subject)
+              : null;
           const project = yield* projectionSnapshotQuery
             .getProjectShellById(args.params.projectId)
             .pipe(
@@ -287,7 +352,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             );
           if (Option.isNone(project)) return yield* failEnvironmentNotFound("project_not_found");
           const instances = yield* providers.getProviders;
-          const { instanceId, model } = args.payload;
+          const { instanceId, model, estimate } = args.payload;
           const resolved =
             model &&
             resolveAgentModel({
@@ -301,8 +366,16 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             (entry) => entry.instanceId === (model ? selection?.instanceId : instanceId),
           );
           const readiness = yield* projectReadiness(project.value, provider);
+          const capacity = yield* inspect(project.value.id, estimate);
           return {
             ...readiness,
+            ...(holder && LINK_HOLDER_ID_PATTERN.test(holder)
+              ? { boundHomeEnvironmentId: holder }
+              : {}),
+            ...(estimate ? { estimate } : {}),
+            ...("offer" in capacity
+              ? { capacity: capacity.offer }
+              : { capacityReason: capacity.reason }),
             ...(selection && readiness.provider ? { modelSelection: selection } : {}),
           };
         }),
@@ -332,7 +405,11 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           yield* annotateEnvironmentRequest(args.endpoint.name);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
           return yield* projectionSnapshotQuery.getShellSnapshot().pipe(
-            Effect.map((snapshot) => ({ ...snapshot, projectPeerMessageLimits: true })),
+            Effect.map((snapshot) => ({
+              ...snapshot,
+              projectPeerMessageLimits: true,
+              projectPeerMessageMaxTotal: MAX_PEER_MESSAGES,
+            })),
             Effect.catch((cause) =>
               failEnvironmentInternal("orchestration_snapshot_failed", cause),
             ),
@@ -371,7 +448,15 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           );
         }),
       )
+      .handle("remoteManagerCreate", (args) =>
+        dispatch(args.endpoint.name, args.payload.command, undefined, args.payload.manager),
+      )
+      .handle("estimatedAgentStart", (args) =>
+        dispatch(args.endpoint.name, args.payload.command, args.payload.estimate),
+      )
+      .handle("agentStart", (args) => dispatch(args.endpoint.name, args.payload))
       .handle("dispatch", (args) => dispatch(args.endpoint.name, args.payload))
+      .handle("agentLifecycle", (args) => dispatch(args.endpoint.name, args.payload))
       .handle("handoffDispatch", (args) => dispatch(args.endpoint.name, args.payload));
   }),
 ).pipe(Layer.provide([ProjectionTurnRepositoryLive, OrchestrationCommandReceiptRepositoryLive]));

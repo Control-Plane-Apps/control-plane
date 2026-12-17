@@ -1170,6 +1170,8 @@ export function createServerEnvironmentAtoms<R, E>(
     agentMachines: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:agent-machines",
       tag: WS_METHODS.serverAgentMachines,
+      execute: (input) =>
+        request(WS_METHODS.serverAgentMachines, { ...input, supportsPendingTurnover: true }),
     }),
     // Mints a one-time link on this environment so a machine whose link expired can relink in one click.
     agentMachinePairing: createEnvironmentRpcCommand(runtime, {

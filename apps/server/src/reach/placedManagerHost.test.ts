@@ -1,0 +1,313 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+  type OrchestrationCommand,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { AgentMachines } from "../agentMachines/AgentMachines.ts";
+import { RemoteAgents } from "../agentMachines/RemoteAgents.ts";
+import {
+  localOnlyRemoteAgents,
+  makePeerThread,
+  makeRecord,
+  peerProject,
+  TEST_NOW,
+} from "../agentMachines/testFixtures.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { callManagerHome } from "../mcp/toolkits/agents/placedManagerClient.ts";
+import { AgentListResult } from "../mcp/toolkits/agents/tools.ts";
+import { unlinkedReach, type ReachShape } from "./Reach.ts";
+import { AgentLineage } from "../orchestration/agentLineage.ts";
+import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
+import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
+import { ProjectionThreadMessageRepository } from "../persistence/Services/ProjectionThreadMessages.ts";
+import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
+import { makeProviderRegistryLayer } from "../provider/testUtils/providerRegistryMock.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { makePlacedAgentPeerHost } from "./placedAgentPeers.ts";
+import { AgentCreateLockLive, makePlacedManagerRpc } from "./placedManagerHost.ts";
+import {
+  PlacedManagerRpc,
+  PlacedManagerRequest,
+  type PlacedManagerOperation,
+} from "./placedManagerProtocol.ts";
+
+const isPlacedManagerRequest = Schema.is(PlacedManagerRequest);
+const decodePlacedManagerRequest = Schema.decodeUnknownEffect(PlacedManagerRequest);
+
+const manager = makePeerThread("manager", { pinnedAt: TEST_NOW });
+const project = { ...peerProject, id: ProjectId.make("project-1") };
+const child = makePeerThread("child", { projectId: project.id });
+const sibling = makePeerThread("sibling", { projectId: project.id });
+const request = (operation: PlacedManagerOperation): PlacedManagerRequest => ({
+  action: "manage",
+  threadId: manager.id,
+  projectId: manager.projectId,
+  createdAt: manager.createdAt,
+  homeProjectId: project.id,
+  creatorThreadId: ThreadId.make("coordinator"),
+  operation,
+});
+
+const fixture = Effect.gen(function* () {
+  let record = makeRecord({ threadId: manager.id, manager: true });
+  let live = manager;
+  const linked = makeRecord({
+    threadId: "linked-child",
+    machineId: "linked-worker",
+    creatorThreadId: manager.id,
+  });
+  let worker = makePeerThread(linked.threadId);
+  const sent: string[] = [];
+  const commands: OrchestrationCommand[] = [];
+  const local = [child, sibling];
+  let sequence = 0;
+  const dependencies = Layer.mergeAll(
+    AgentCreateLockLive,
+    Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(EnvironmentId.make("home")) }),
+    Layer.mock(AgentMachines)({
+      shell: (id) =>
+        Effect.sync(() => ({
+          snapshotSequence: 1,
+          updatedAt: TEST_NOW,
+          projects: [{ ...peerProject, assistant: null }],
+          threads: id === linked.machineId ? [worker] : [live],
+        })),
+    }),
+    Layer.mock(RemoteAgents)({
+      ...localOnlyRemoteAgents,
+      get: (id) =>
+        Effect.sync(() => Option.fromNullishOr([record, linked].find((r) => r.threadId === id))),
+      send: (target, delivery) =>
+        Effect.sync(() => {
+          expect(delivery.replyTo).toBe(manager.id);
+          sent.push(target.threadId);
+          return { queued: true };
+        }),
+    }),
+    Layer.mock(ProjectionSnapshotQuery)({
+      getProjectShellById: (id) =>
+        Effect.succeed(id === project.id ? Option.some(project) : Option.none()),
+      getThreadShellById: (id) =>
+        Effect.succeed(Option.fromNullishOr(local.find((thread) => thread.id === id))),
+      getShellSnapshot: () =>
+        Effect.succeed({
+          snapshotSequence: 1,
+          updatedAt: TEST_NOW,
+          projects: [project],
+          threads: local,
+        }),
+    }),
+    Layer.mock(OrchestrationEngineService)({
+      dispatch: (command) => Effect.sync(() => ({ sequence: commands.push(command) })),
+    }),
+    Layer.succeed(AgentLineage, {
+      creatorOf: (id) => Effect.succeed(id === child.id ? manager.id : sibling.id),
+    }),
+    Layer.mock(ProjectionTurnRepository)({
+      listByThreadId: () => Effect.succeed([]),
+      getPendingTurnStartByThreadId: () => Effect.succeed(Option.none()),
+    }),
+    Layer.mock(ProjectionThreadMessageRepository)({ listByThreadId: () => Effect.succeed([]) }),
+    Layer.mock(ProjectionProjectRepository)({}),
+    makeProviderRegistryLayer([
+      {
+        instanceId: ProviderInstanceId.make("codex"),
+        driver: ProviderDriverKind.make("codex"),
+        enabled: true,
+        installed: true,
+        version: "1",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: TEST_NOW,
+        models: [{ slug: "gpt-5.4", name: "Test", isCustom: false, capabilities: null }],
+        slashCommands: [],
+        skills: [],
+      },
+    ]),
+    ServerSettings.layerTest(),
+    SqlitePersistenceMemory,
+  ).pipe(Layer.provideMerge(NodeServices.layer));
+  const context = yield* Layer.build(dependencies);
+  const host = yield* Effect.gen(function* () {
+    const rpc = yield* makePlacedManagerRpc;
+    return yield* makePlacedAgentPeerHost.pipe(Effect.provideService(PlacedManagerRpc, rpc));
+  }).pipe(Effect.provide(context));
+  const call = (input: PlacedManagerRequest, environmentId = "mini") =>
+    host({
+      op: "agent.peers",
+      requestId: `test-request-${++sequence}`,
+      caller: { environmentId, label: "worker", threadId: manager.id, threadTitle: "" },
+      input,
+    });
+  return {
+    commands,
+    call,
+    sent,
+    pinWorker: () => {
+      worker = { ...worker, pinnedAt: TEST_NOW };
+    },
+    startChild: () => {
+      local[0] = {
+        ...child,
+        session: {
+          threadId: child.id,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: child.runtimeMode,
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: TEST_NOW,
+        },
+      };
+    },
+    unpin: () => {
+      live = { ...live, pinnedAt: null };
+    },
+    revoke: () => {
+      record = { ...record, manager: false };
+    },
+  };
+});
+
+it.effect(
+  "the home toolkit scopes all five operations and follow-ups to this manager's children",
+  () =>
+    Effect.gen(function* () {
+      const { call, commands, startChild } = yield* fixture;
+      expect(yield* call(request({ op: "list", input: {} }))).toMatchObject({
+        agents: [{ threadId: child.id }],
+      });
+      for (const op of ["read", "stop", "settle"] as const) {
+        expect(
+          (yield* Effect.result(call(request({ op, input: { agent: sibling.id } }))))._tag,
+        ).toBe("Failure");
+        expect(yield* call(request({ op, input: { agent: child.id } }))).toMatchObject({
+          threadId: child.id,
+        });
+      }
+      const send = (threadId: ThreadId) =>
+        call(
+          request({
+            op: "send",
+            input: { threadId, message: "Continue", replyPath: [manager.id] },
+          }),
+        );
+      expect((yield* Effect.result(send(sibling.id)))._tag).toBe("Failure");
+      yield* send(child.id);
+      expect(commands.at(-1)).toMatchObject({
+        type: "thread.turn.start",
+        threadId: child.id,
+        message: { source: { threadId: manager.id, replyTo: manager.id } },
+      });
+      startChild();
+      expect(yield* send(child.id)).toMatchObject({ queued: true });
+      expect(commands.at(-1)).toMatchObject({
+        type: "thread.message.user.append",
+        threadId: child.id,
+        message: { source: { threadId: manager.id, replyTo: manager.id } },
+      });
+      const input = { title: "Agent", message: "Inspect" };
+      expect(
+        (yield* Effect.result(call(request({ op: "create", input: { ...input, standing: true } }))))
+          ._tag,
+      ).toBe("Failure");
+      yield* call(request({ op: "create", input }));
+      expect(commands.slice(-2)).toMatchObject([
+        { type: "thread.create", createdByThreadId: manager.id, projectId: project.id },
+        { type: "thread.turn.start", message: { source: { replyTo: manager.id } } },
+      ]);
+    }),
+);
+
+it.effect("a linked follow-up returns to the manager and a newly pinned worker is refused", () =>
+  Effect.gen(function* () {
+    const { call, pinWorker, sent } = yield* fixture;
+    const input = request({
+      op: "send",
+      input: {
+        threadId: ThreadId.make("linked-child"),
+        message: "Continue",
+        replyPath: [manager.id],
+      },
+    });
+    expect(yield* call(input)).toMatchObject({ queued: true });
+    pinWorker();
+    expect((yield* Effect.result(call(input)))._tag).toBe("Failure");
+    expect(sent).toEqual(["linked-child"]);
+  }),
+);
+
+it.effect("rechecks the live pin, placement and incarnation on successive calls", () =>
+  Effect.gen(function* () {
+    const { call, unpin, revoke, commands } = yield* fixture;
+    const input = request({ op: "list", input: {} });
+    yield* call(input);
+    expect((yield* Effect.result(call(input, "different-machine")))._tag).toBe("Failure");
+    for (const mismatch of [
+      { createdAt: "2026-01-01T00:00:00Z" },
+      { projectId: "other-peer-project" },
+      { homeProjectId: "other-home-project" },
+      { threadId: sibling.id },
+      { creatorThreadId: sibling.id },
+    ])
+      expect((yield* Effect.result(call({ ...input, ...mismatch })))._tag).toBe("Failure");
+    unpin();
+    expect((yield* Effect.result(call(input)))._tag).toBe("Failure");
+    revoke();
+    expect((yield* Effect.result(call(input)))._tag).toBe("Failure");
+    expect(commands).toEqual([]);
+  }),
+);
+
+it("does not decode unrelated toolkit operations", () => {
+  for (const op of ["cp_status_set", "cp_task_list", "cp_thread_send", "assistant"]) {
+    expect(
+      isPlacedManagerRequest({
+        ...request({ op: "list", input: {} }),
+        operation: { op, input: {} },
+      }),
+    ).toBe(false);
+  }
+});
+
+it.effect("the peer sends the actual incarnation only to its verified home", () =>
+  Effect.gen(function* () {
+    const { call } = yield* fixture;
+    const home = {
+      machineId: "home",
+      projectId: project.id,
+      creatorThreadId: ThreadId.make("coordinator"),
+    };
+    const reach: ReachShape = {
+      ...unlinkedReach,
+      machines: Effect.succeed([
+        { id: "other", label: "Other" },
+        { id: "home", label: "Home" },
+      ]),
+      call: (machine, op, body, caller, result) =>
+        Effect.gen(function* () {
+          expect(machine.id).toBe(home.machineId);
+          expect(op).toBe("agent.peers");
+          expect(caller.threadId).toBe(manager.id);
+          const input = yield* decodePlacedManagerRequest(body);
+          const value = yield* call(input);
+          return yield* Schema.decodeUnknownEffect(result)(value);
+        }).pipe(Effect.orDie),
+    };
+    const operation = { op: "list" as const, input: {} };
+    const result = yield* callManagerHome(reach, manager, home, operation, AgentListResult);
+    expect(result.agents.map((agent) => agent.threadId)).toEqual([child.id]);
+    yield* Effect.flip(callManagerHome(unlinkedReach, manager, home, operation, AgentListResult));
+  }),
+);

@@ -54,7 +54,9 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import { verifiedRemoteManager } from "../../agentMachines/remoteManager.ts";
 import { appendUserInputAttachmentPaths } from "../userInputAttachments.ts";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import * as ServerConfig from "../../config.ts";
@@ -92,6 +94,7 @@ import { ledgerMemoryDirs } from "../projectMemory.ts";
 import * as GlobalInstructions from "../globalInstructions.ts";
 import * as McpSessionRegistry from "../../mcp/McpSessionRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import { AgentLineage } from "../../orchestration/agentLineage.ts";
 import * as ProjectionSnapshotQuery from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
 const isModelSelection = Schema.is(ModelSelection);
 const encodePromptJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -486,6 +489,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistry;
   const directory = yield* ProviderSessionDirectory.ProviderSessionDirectory;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const lineage = Option.getOrUndefined(yield* Effect.serviceOption(AgentLineage));
+  const sql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
   const projectionQuery = yield* Effect.serviceOption(
     ProjectionSnapshotQuery.ProjectionSnapshotQuery,
   );
@@ -971,6 +976,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           AssistantRuntime.prepareAssistantRuntime({
             threadId,
             projection: projectionQuery.value,
+            lineage,
+            verifyPlacedManager: sql ? (id) => verifiedRemoteManager(sql, id) : undefined,
             readFile: readFileOrEmpty,
             listFiles: listFilesOrEmpty,
             // The Memory Ledger's pinned indexes: global, then this Project's scope.
@@ -1810,7 +1817,15 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                   "The original worker turn changed. The clarification was not sent.",
                 );
             }
-            const turn = yield* routed.adapter.sendTurn(input);
+            // Routing and session recovery can outlive the phase's authority.
+            if (guard?.phaseAuthorized && !(yield* guard.phaseAuthorized))
+              return yield* toValidationError(
+                "ProviderService.sendTurn",
+                "Approved phase stopped or ownership changed before delivery.",
+              );
+            const turn = yield* guard?.phaseAuthorized
+              ? routed.adapter.sendTurn(input, guard.phaseAuthorized)
+              : routed.adapter.sendTurn(input);
             yield* associateTurnAnalytics({
               providerInstanceId: routed.instanceId,
               threadId: input.threadId,
@@ -1871,7 +1886,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   });
 
   const compactThread: ProviderServiceMethod<"compactThread"> = Effect.fn("compactThread")(
-    function* (threadId, modelSelection, requestId) {
+    function* (threadId, modelSelection, requestId, phaseAuthorized) {
       const routed = yield* resolveRoutableSession({
         threadId,
         operation: "ProviderService.compactThread",
@@ -1960,13 +1975,27 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       );
       const terminal = yield* (
         compaction.type === "native"
-          ? awaitNativeCompaction(compaction.start(routed.threadId, modelSelection))
+          ? Effect.gen(function* () {
+              if (phaseAuthorized && !(yield* phaseAuthorized))
+                return yield* toValidationError(
+                  "ProviderService.compactThread",
+                  "Approved phase stopped or ownership changed before compaction.",
+                );
+              return yield* awaitNativeCompaction(
+                phaseAuthorized
+                  ? compaction.start(routed.threadId, modelSelection, phaseAuthorized)
+                  : compaction.start(routed.threadId, modelSelection),
+              );
+            })
           : Effect.gen(function* () {
-              const turn = yield* sendTurn({
-                threadId,
-                input: compaction.command,
-                ...(modelSelection !== undefined ? { modelSelection } : {}),
-              }).pipe(
+              const turn = yield* sendTurn(
+                {
+                  threadId,
+                  input: compaction.command,
+                  ...(modelSelection !== undefined ? { modelSelection } : {}),
+                },
+                phaseAuthorized ? { phaseAuthorized } : undefined,
+              ).pipe(
                 Effect.onError(() =>
                   Effect.forEach(pending.earlyEvents.splice(0), publishRuntimeEvent, {
                     discard: true,
@@ -2108,7 +2137,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   });
 
   const stopSession: ProviderServiceMethod<"stopSession"> = Effect.fn("stopSession")(
-    function* (rawInput, reason) {
+    function* (rawInput, reason, beforeDispatch) {
       const input = yield* decodeInputOrValidationError({
         operation: "ProviderService.stopSession",
         schema: ProviderStopSessionInput,
@@ -2127,19 +2156,37 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           "provider.kind": routed.adapter.provider,
           "provider.thread_id": input.threadId,
         });
+        // A phase can lose authority while routing, enumerating sessions or
+        // persisting the latest cursor. Once stopped, finish normal cleanup.
+        const check = beforeDispatch?.pipe(
+          Effect.flatMap((allowed) =>
+            allowed
+              ? Effect.void
+              : Effect.fail(
+                  toValidationError(
+                    "ProviderService.stopSession",
+                    "Approved phase stopped or ownership changed before stopping the session.",
+                  ),
+                ),
+          ),
+        );
+        if (check) yield* check;
         if (routed.isActive) {
           const session = (yield* routed.adapter.listSessions()).find(
             (session) => session.threadId === routed.threadId,
           );
+          if (check) yield* check;
           if (session) {
             yield* upsertSessionBinding(
               { ...session, providerInstanceId: routed.instanceId },
               input.threadId,
             );
+            if (check) yield* check;
           }
-          yield* reason
-            ? routed.adapter.stopSession(routed.threadId, reason)
-            : routed.adapter.stopSession(routed.threadId);
+          if (beforeDispatch)
+            yield* routed.adapter.stopSession(routed.threadId, reason, beforeDispatch);
+          else if (reason) yield* routed.adapter.stopSession(routed.threadId, reason);
+          else yield* routed.adapter.stopSession(routed.threadId);
         }
         const pendingCompaction = pendingCompactions.get(input.threadId);
         if (pendingCompaction !== undefined) {
@@ -2504,7 +2551,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
 export const ProviderServiceLive = Layer.effect(
   ProviderService.ProviderService,
   makeProviderService(),
-);
+).pipe(Layer.provide(AgentLineage.layer));
 
 export function makeProviderServiceLive(options?: ProviderServiceLiveOptions) {
   return Layer.effect(ProviderService.ProviderService, makeProviderService(options));

@@ -198,6 +198,14 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
         suppressed: false,
       };
       const queued = {
+        managedOneOff: true,
+        managedPeerCreatedAt: iso(NOW - DAY_MS),
+        managedMachineId: "env-mini",
+        managedPeerProjectId: "peer-project",
+        managedManagerCreatedAt: iso(NOW - 2 * DAY_MS),
+        managedManagerPeerCreatedAt: iso(NOW - 2 * DAY_MS + 500),
+        managedManagerMachineId: "manager-machine",
+        managedManagerPeerProjectId: "manager-project",
         messageId: "cp-remote:req-2",
         text: "Then run the tests",
         replyTo: "coordinator",
@@ -206,6 +214,7 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
       const full = record("a", {
         inFlight,
         queuedSends: [queued],
+        resultReceipts: ["result-1", "result-2"],
         lastPhase: "running",
         peerReceipts: [
           {
@@ -237,6 +246,56 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
     }),
   );
 
+  const legacySend = {
+    messageId: "cp-remote:req-legacy",
+    text: "Continue",
+    replyTo: "coordinator",
+    queuedAt: iso(NOW),
+  };
+
+  it.effect("reopens legacy queued sends without inventing management or receipt fields", () =>
+    Effect.gen(function* () {
+      const { fs, baseDir, filePath } = yield* setup;
+      const legacy = record("legacy", { queuedSends: [legacySend] });
+      yield* fs.writeFileString(filePath, encodeJson({ version: 1, agents: [legacy] }));
+      yield* withStore(baseDir, (store) => store.put(record("new")));
+      assert.deepEqual(
+        yield* withStore(baseDir, (store) => store.get("legacy")),
+        Option.some(legacy),
+      );
+    }),
+  );
+
+  it.effect(
+    "refuses malformed result receipts and managed send fields without rewriting the file",
+    () =>
+      Effect.gen(function* () {
+        const { fs, baseDir, filePath } = yield* setup;
+        const original = record("worker", { queuedSends: [legacySend] });
+        const invalid = [
+          { ...original, resultReceipts: "result-1" },
+          { ...original, resultReceipts: ["result-1", 2] },
+          ...[
+            { managedOneOff: "true" },
+            { managedPeerCreatedAt: 123 },
+            { managedMachineId: false },
+            { managedPeerProjectId: null },
+            { managedManagerCreatedAt: 123 },
+            { managedManagerPeerCreatedAt: false },
+            { managedManagerMachineId: null },
+            { managedManagerPeerProjectId: [] },
+          ].map((fields) => ({ ...original, queuedSends: [{ ...legacySend, ...fields }] })),
+        ];
+        for (const agent of invalid) {
+          const contents = encodeJson({ version: 1, agents: [agent] });
+          yield* fs.writeFileString(filePath, contents);
+          const error = yield* withStore(baseDir, (store) => Effect.flip(store.listForMove));
+          assert.match(error.detail, /unreadable/);
+          assert.strictEqual(yield* fs.readFileString(filePath), contents);
+        }
+      }),
+  );
+
   it.effect("prunes settled and lost records older than the retention on the next write", () =>
     Effect.gen(function* () {
       const { fs, baseDir, filePath } = yield* setup;
@@ -244,6 +303,7 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
       const recent = iso(NOW - REMOTE_AGENT_RETENTION_MS + 60_000);
       const seeded = [
         record("held", { state: "settled", endedAt: expired, waitId: "held:1234" }),
+        record("manager", { state: "settled", manager: true, endedAt: expired }),
         record("old-settled", { state: "settled", endedAt: expired }),
         record("old-lost", { state: "lost", endedAt: iso(NOW - 30 * DAY_MS) }),
         record("new-settled", { state: "settled", endedAt: recent }),
@@ -254,17 +314,17 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
       yield* withStore(baseDir, (store) =>
         Effect.gen(function* () {
           // Reading does not prune; the next write does.
-          assert.strictEqual((yield* store.list).length, 5);
+          assert.strictEqual((yield* store.list).length, 6);
           yield* store.put(record("fresh"));
           assert.deepEqual(
             (yield* store.list).map((r) => r.threadId),
-            ["held", "new-settled", "open", "fresh"],
+            ["held", "manager", "new-settled", "open", "fresh"],
           );
         }),
       );
       assert.deepEqual(
         decodeFile(yield* fs.readFileString(filePath)).agents.map((r) => r.threadId),
-        ["held", "new-settled", "open", "fresh"],
+        ["held", "manager", "new-settled", "open", "fresh"],
       );
     }),
   );

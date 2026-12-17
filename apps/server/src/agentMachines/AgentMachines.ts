@@ -12,6 +12,8 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import * as NodeCrypto from "node:crypto";
 import {
+  type AgentWorkloadEstimate,
+  type RemoteManagerIdentity,
   supportsAssistantStatusActions,
   CommandId,
   HANDOFF_TRANSCRIPT_MAX_CHARS,
@@ -40,7 +42,12 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
-import * as Schema from "effect/Schema";
+import {
+  agentMachineSecretName,
+  decodeTokenSecret,
+  encodeTokenSecret,
+  type TokenSecret,
+} from "./machineToken.ts";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
@@ -54,6 +61,7 @@ import {
   exchangePairingCredential,
   fetchPeerDescriptor,
   fetchPeerShell,
+  fetchPeerHostResources,
   fetchPeerReadiness,
   fetchHandoffWorkspace,
   fetchHandoffThread,
@@ -77,12 +85,15 @@ import {
   tokenLifetimeMs,
 } from "./linkToken.ts";
 import { normalizeMachineLabel, type PlacementCandidate } from "./placement.ts";
+import { TurnoverReader, turnoverForReport } from "./turnoverReport.ts";
+import { buildNativeReport } from "./nativeActivity.ts";
 import { matchPeerProject, type ProjectMatch } from "./projectMatch.ts";
-import { PLACEMENT_GRACE_MS, machineLoad, isThreadBusy } from "./remoteAgentState.ts";
+import { inspectAdmission, type Offer } from "./admission.ts";
+import { isThreadBusy } from "./remoteAgentState.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts";
-import { isAgentCountedRunning, resolveAgentModel } from "../mcp/toolkits/agents/agentScope.ts";
+import { resolveAgentModel } from "../mcp/toolkits/agents/agentScope.ts";
 import { forkParked } from "../serverActivation.ts";
 
 const SNAPSHOT_TTL_MS = 5_000;
@@ -90,33 +101,15 @@ const SNAPSHOT_TTL_MS = 5_000;
 const OFFLINE_TTL_MS = 30_000;
 const IDENTITY_TTL_MS = 60_000;
 
-const TokenSecret = Schema.Struct({
-  token: Schema.String,
-  expiresAt: Schema.String,
-  /** Absent on tokens stored before renewal (0.0.91): their lifetime is assumed to be 30 days. */
-  issuedAt: Schema.optionalKey(Schema.String),
-  renewedAt: Schema.optionalKey(Schema.String),
-  /**
-   * The issuer is known to have tagged this token with this machine's id (it
-   * renewed, or the issuer said it was too early to). Until then the token is
-   * renewed at once, so a link from a general machine link or from 0.0.91 gets
-   * a tag the issuer's unlink can revoke.
-   */
-  tagged: Schema.optionalKey(Schema.Boolean),
-});
-type TokenSecret = typeof TokenSecret.Type;
-const TokenSecretJson = Schema.fromJsonString(TokenSecret);
-const decodeTokenSecret = Schema.decodeUnknownOption(TokenSecretJson);
-const encodeTokenSecret = Schema.encodeSync(TokenSecretJson);
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-/** Encoded like `usageLimitSourceSecretName`: the id comes from the peer and names a file. */
-export const agentMachineSecretName = (machineId: string): string =>
-  `agent-machine-token-${Buffer.from(machineId, "utf8").toString("base64url")}`;
+export { agentMachineSecretName };
 
 export interface HomeProject {
+  readonly manager?: boolean;
   readonly baseModel?: ModelSelection;
+  readonly estimate?: AgentWorkloadEstimate | undefined;
   readonly requestedModel?: string | undefined;
   readonly id: string;
   readonly title: string;
@@ -138,7 +131,7 @@ export interface AgentMachinesShape {
   readonly manage: (
     input: AgentMachinesInput,
   ) => Effect.Effect<AgentMachinesResult, AgentMachinesError>;
-  /** This machine plus every enabled linked machine, with reachability, Project match and load. */
+  /** This machine plus every enabled linked machine, with reachability, Project match and capacity. */
   readonly placementInputs: (
     project: HomeProject,
     options: { readonly requested: string | undefined },
@@ -161,6 +154,7 @@ export interface AgentMachinesShape {
     projectId: string,
     base: ModelSelection,
     requested: string | undefined,
+    estimate?: AgentWorkloadEstimate,
   ) => Effect.Effect<ModelSelection, PeerError>;
   readonly workspace: (
     machineId: string,
@@ -169,7 +163,12 @@ export interface AgentMachinesShape {
     freshIdentity?: boolean,
     fingerprint?: boolean,
   ) => Effect.Effect<AgentWorkspaceProbe, PeerError>;
-  readonly dispatch: (machineId: string, command: PeerCommand) => Effect.Effect<void, PeerError>;
+  readonly dispatch: (
+    machineId: string,
+    command: PeerCommand,
+    estimate?: AgentWorkloadEstimate,
+    manager?: RemoteManagerIdentity,
+  ) => Effect.Effect<void, PeerError>;
   /** Marks a machine as needing a fresh link after the peer refused its token. */
   readonly markNeedsRelink: (machineId: string) => Effect.Effect<void>;
   readonly isReachable: (machineId: string) => Effect.Effect<boolean>;
@@ -251,6 +250,7 @@ interface Health {
 }
 
 const make = Effect.gen(function* () {
+  const turnoverReader = Option.getOrUndefined(yield* Effect.serviceOption(TurnoverReader));
   const projectReadiness = yield* makeProjectReadiness;
   const providers = yield* ProviderRegistry;
   const settingsService = yield* ServerSettings.ServerSettingsService;
@@ -277,10 +277,12 @@ const make = Effect.gen(function* () {
 
   const health = new Map<string, Health>();
   const lastSeen = new Map<string, number>();
+  // Other peer calls and token renewals update lastSeen without observing inventory.
+  const lastReports = new Map<string, string>();
   const shells = new Map<string, { snapshot: OrchestrationShellSnapshot; atMs: number }>();
   const identities = new Map<
     string,
-    { verifiedAt: number; statusActions: boolean; statusQuestions: boolean }
+    { verifiedAt: number; statusActions: boolean; statusQuestions: boolean; remoteManagerV1: boolean }
   >();
   const renewal = new Map<string, RenewalTrouble>();
   const linkChanges = yield* Queue.sliding<void>(1);
@@ -334,8 +336,9 @@ const make = Effect.gen(function* () {
       baseUrl: string;
       token: string;
       config: AgentMachineConfig;
+      managerLink: boolean;
     }) => Effect.Effect<A, PeerError, HttpClient.HttpClient>,
-    freshIdentity = false,
+    freshIdentity: boolean | "remoteManager" = false,
     operation: "machine" | "plan" = "machine",
   ): Effect.Effect<A, PeerError> =>
     Effect.gen(function* () {
@@ -352,13 +355,26 @@ const make = Effect.gen(function* () {
       const now = yield* nowMs;
       if (freshIdentity || verifiedAt === undefined || now - verifiedAt > IDENTITY_TTL_MS) {
         const descriptor = yield* requirePeerIdentity(config.baseUrl, machineId);
+        if (freshIdentity === "remoteManager" && descriptor.capabilities.remoteManagerV1 !== true)
+          return yield* new PeerError({
+            kind: "incompatible",
+            detail: "Update Control Plane on this machine to place a manager there.",
+          });
         identities.set(machineId, {
           verifiedAt: now,
           statusActions: supportsAssistantStatusActions(descriptor),
           statusQuestions: descriptor.capabilities.assistantStatusQuestions === true,
+          remoteManagerV1: descriptor.capabilities.remoteManagerV1 === true,
         });
       }
-      const result = yield* use({ baseUrl: config.baseUrl, token: stored.value.token, config });
+      const result = yield* use({
+        baseUrl: config.baseUrl,
+        token: stored.value.token,
+        config,
+        // A tagged link is necessary. The destination still checks the authenticated home.
+        managerLink:
+          stored.value.tagged === true && identities.get(machineId)?.remoteManagerV1 === true,
+      });
       // A plan receipt only confirms the plan endpoint. It cannot clear a
       // shell refusal or establish placement readiness.
       if (operation === "machine") {
@@ -369,7 +385,7 @@ const make = Effect.gen(function* () {
     }).pipe(
       withHttp,
       Effect.tapError((error) => {
-        if (error.kind === "plan-forbidden") return Effect.void;
+        if (error.kind === "plan-forbidden" || error.kind === "deferred") return Effect.void;
         return record(machineId, {
           status:
             error.kind === "unauthorized"
@@ -419,13 +435,7 @@ const make = Effect.gen(function* () {
       return snapshot;
     });
 
-  const localLoad = Effect.gen(function* () {
-    const snapshot = yield* snapshots.getShellSnapshot();
-    const now = DateTime.formatIso(yield* DateTime.now);
-    return snapshot.threads.filter(
-      (thread) => thread.archivedAt === null && isAgentCountedRunning(thread, now),
-    ).length;
-  }).pipe(Effect.catch(() => Effect.succeed(0)));
+  const inspect = yield* inspectAdmission;
 
   const ineligibleReason = (match: ProjectMatch, projectTitle: string): string | null => {
     switch (match.kind) {
@@ -448,31 +458,31 @@ const make = Effect.gen(function* () {
           : globalSettings;
       const requirements = settings.projectRequirements?.[project.id] ?? [];
       const baseInstanceId = project.baseModel?.instanceId ?? "";
-      const homeReadiness =
-        settings.mode === "priority"
-          ? yield* Effect.gen(function* () {
-              const instances = yield* providers.getProviders;
-              const model =
-                project.baseModel &&
-                resolveAgentModel({
-                  requested: project.requestedModel ?? project.baseModel.model,
-                  base: project.baseModel,
-                  providers: instances,
-                });
-              const provider =
-                model?.kind === "resolved"
-                  ? instances.find((entry) => entry.instanceId === model.modelSelection.instanceId)
-                  : undefined;
-              return yield* projectReadiness(project, provider);
-            })
-          : null;
+      const homeReadiness = yield* Effect.gen(function* () {
+        const instances = yield* providers.getProviders;
+        const model =
+          project.baseModel &&
+          resolveAgentModel({
+            requested: project.requestedModel ?? project.baseModel.model,
+            base: project.baseModel,
+            providers: instances,
+          });
+        const provider =
+          model?.kind === "resolved"
+            ? instances.find((entry) => entry.instanceId === model.modelSelection.instanceId)
+            : undefined;
+        return yield* projectReadiness(project, provider);
+      });
       const localCandidate = Effect.gen(function* () {
         const descriptor = yield* environment.getDescriptor;
+        const decision = yield* inspect(project.id, project.estimate);
         return {
           id: LOCAL_AGENT_MACHINE,
           label: descriptor.label,
-          ineligibleReason: homeReadiness && missingReadiness(homeReadiness, requirements),
-          load: yield* localLoad,
+          ineligibleReason:
+            missingReadiness(homeReadiness, requirements) ??
+            ("reason" in decision ? decision.reason : null),
+          capacity: "offer" in decision ? decision.offer : null,
         } satisfies PlacementCandidate;
       });
       // Every agent stays here unless the caller names a machine: no probes.
@@ -484,10 +494,6 @@ const make = Effect.gen(function* () {
           peerProjectIds: new Map<string, string>(),
         } satisfies PlacementInputs;
       }
-      const records = yield* store.list.pipe(
-        Effect.mapError(() => new AgentMachinesError({ detail: "Could not read remote agents." })),
-      );
-      const now = yield* nowMs;
       const wanted = options.requested?.trim().toLowerCase();
       const enabled = Object.entries(settings.machines).filter(([id, config]) => {
         if (!config.enabled) return false;
@@ -502,6 +508,7 @@ const make = Effect.gen(function* () {
             : id === settings.singleMachineId)
         );
       });
+      const requestingHome = project.manager ? yield* environment.getEnvironmentId : undefined;
       const peerProjectIds = new Map<string, string>();
       const remote = yield* Effect.forEach(
         enabled,
@@ -509,34 +516,35 @@ const make = Effect.gen(function* () {
           shell(id).pipe(
             Effect.flatMap((snapshot) =>
               Effect.gen(function* () {
-                const match = matchPeerProject(
-                  project,
-                  snapshot.projects,
-                  settings.mode === "priority",
-                );
+                const projects = project.manager
+                  ? snapshot.projects.filter((peer) => peer.assistant == null)
+                  : snapshot.projects;
+                const match = matchPeerProject(project, projects, settings.mode === "priority");
                 if (match.kind === "matched") peerProjectIds.set(id, match.projectId);
-                const recent = records.filter(
-                  (agent) =>
-                    agent.machineId === id &&
-                    agent.state !== "lost" &&
-                    now - DateTime.toEpochMillis(DateTime.makeUnsafe(agent.createdAt)) <
-                      PLACEMENT_GRACE_MS,
-                );
+                let capacity: Offer | null = null;
                 let reason = ineligibleReason(match, project.title);
-                if (homeReadiness && match.kind === "matched") {
-                  const peer = snapshot.projects.find((entry) => entry.id === match.projectId);
+                if (match.kind === "matched") {
+                  const peer = projects.find((entry) => entry.id === match.projectId);
                   const instanceId = peer?.defaultModelSelection?.instanceId ?? baseInstanceId;
                   const result = yield* Effect.result(
-                    withPeer(id, ({ baseUrl, token }) =>
-                      fetchPeerReadiness(
-                        baseUrl,
-                        token,
-                        match.projectId,
-                        instanceId,
-                        project.requestedModel ??
-                          peer?.defaultModelSelection?.model ??
-                          project.baseModel?.model,
-                      ),
+                    withPeer(
+                      id,
+                      ({ baseUrl, token, config, managerLink }) =>
+                        !config.enabled
+                          ? Effect.fail(
+                              new PeerError({ kind: "rejected", detail: "Machine disabled." }),
+                            )
+                          : fetchPeerReadiness(
+                              baseUrl,
+                              token,
+                              match.projectId,
+                              instanceId,
+                              project.requestedModel ??
+                                peer?.defaultModelSelection?.model ??
+                                project.baseModel?.model,
+                              project.estimate,
+                            ).pipe(Effect.map((ready) => ({ ...ready, managerLink }))),
+                      project.manager === true,
                     ),
                   );
                   reason =
@@ -551,12 +559,29 @@ const make = Effect.gen(function* () {
                           requirements,
                         )
                       : "check the connection and update Control Plane on the linked machine to verify Project readiness";
+                  if (result._tag === "Success") {
+                    const offer = result.success.capacity;
+                    if (offer?.environmentId === id)
+                      capacity = project.manager
+                        ? {
+                            ...offer,
+                            managerCapable:
+                              result.success.managerLink &&
+                              requestingHome !== undefined &&
+                              result.success.boundHomeEnvironmentId === requestingHome,
+                          }
+                        : offer;
+                    else
+                      reason ??= offer
+                        ? "wrong capacity controller"
+                        : (result.success.capacityReason ?? "capacity controller unavailable");
+                  }
                 }
                 return {
                   id,
                   label: config.label,
                   ineligibleReason: reason,
-                  load: machineLoad({ snapshot, recentPlacements: recent }),
+                  capacity,
                 };
               }),
             ),
@@ -566,7 +591,7 @@ const make = Effect.gen(function* () {
                 label: config.label,
                 ineligibleReason:
                   error.kind === "unauthorized" ? "needs to be linked again" : error.detail,
-                load: 0,
+                capacity: null,
               }),
             ),
           ),
@@ -585,7 +610,22 @@ const make = Effect.gen(function* () {
       // A check always probes, so a machine that came back shows as connected.
       health.delete(machineId);
       shells.delete(machineId);
-      const outcome = yield* Effect.result(shell(machineId));
+      const outcome = yield* Effect.result(
+        withPeer(machineId, ({ baseUrl, token }) =>
+          Effect.gen(function* () {
+            const snapshot = yield* fetchPeerShell(baseUrl, token);
+            // updatedAt is the last mutation. A quiet Project can still have a live turn.
+            const atMs = yield* nowMs;
+            // Publish the observation before optional reads can finish out of order across clients.
+            const reportedAt = DateTime.formatIso(DateTime.makeUnsafe(atMs));
+            shells.set(machineId, { snapshot, atMs });
+            lastReports.set(machineId, reportedAt);
+            const report = buildNativeReport(homeProjects, snapshot);
+            const resources = report ? yield* fetchPeerHostResources(baseUrl, token) : undefined;
+            return { snapshot, atMs, reportedAt, report, resources };
+          }),
+        ),
+      );
       const stored = yield* readToken(machineId).pipe(
         Effect.catch(() => Effect.succeed(Option.none())),
       );
@@ -613,8 +653,10 @@ const make = Effect.gen(function* () {
       };
       if (outcome._tag === "Failure") {
         const known = health.get(machineId);
+        const lastReportedAt = lastReports.get(machineId);
         return {
           id: machineId,
+          ...(lastReportedAt === undefined ? {} : { lastReportedAt }),
           status: known?.status ?? "offline",
           detail: outcome.failure.detail,
           ...token,
@@ -622,12 +664,28 @@ const make = Effect.gen(function* () {
           projectCount: homeProjects.length,
         } satisfies AgentMachineStatus;
       }
+      const { snapshot, atMs, reportedAt, report, resources } = outcome.success;
+      const turnover =
+        report && turnoverReader
+          ? yield* turnoverForReport(turnoverReader, machineId, report.projects, atMs)
+          : undefined;
       const matched = homeProjects.filter(
-        (project) => matchPeerProject(project, outcome.success.projects).kind === "matched",
+        (project) => matchPeerProject(project, snapshot.projects).kind === "matched",
       ).length;
       return {
         id: machineId,
         status: "connected",
+        lastReportedAt: reportedAt,
+        ...(report
+          ? {
+              activity: {
+                ...report.activity,
+                reportedAt,
+                ...resources,
+                ...(turnover && { turnover }),
+              },
+            }
+          : {}),
         ...token,
         matchedProjectCount: matched,
         projectCount: homeProjects.length,
@@ -640,7 +698,10 @@ const make = Effect.gen(function* () {
       .getShellSnapshot()
       .pipe(Effect.mapError(() => new AgentMachinesError({ detail: "Could not read Projects." })));
     const homeProjects = local.projects.filter(
-      (project) => project.assistant?.archivedAt == null && project.assistant != null,
+      (project) =>
+        project.assistant != null &&
+        project.assistant.archivedAt == null &&
+        project.assistant.retiredAt == null,
     );
     return yield* Effect.forEach(
       Object.keys(settings.machines),
@@ -708,6 +769,7 @@ const make = Effect.gen(function* () {
           Effect.tapError(() => secrets.remove(secretName).pipe(Effect.ignore)),
           Effect.mapError(() => fail("Could not save the machine.")),
         );
+      lastReports.delete(descriptor.environmentId);
       health.delete(descriptor.environmentId);
       shells.delete(descriptor.environmentId);
       identities.delete(descriptor.environmentId);
@@ -750,6 +812,7 @@ const make = Effect.gen(function* () {
             .update(agent.threadId, (current) => ({ ...current, state: "lost", endedAt: at }))
             .pipe(Effect.ignore);
         }
+        lastReports.delete(id);
         health.delete(id);
         shells.delete(id);
         identities.delete(id);
@@ -1005,14 +1068,18 @@ const make = Effect.gen(function* () {
 
   const storeFailure = () =>
     new AgentMachinesError({ detail: "Could not access the remote agent registry." });
+  // Worker handoffs cannot preserve a manager's original placement and pin.
+  const managerHandoffError = "Managers cannot use worker handoffs. Check the original machine.";
+  // Managed sends are bound to the worker incarnation that accepted them.
+  const hasManagedSend = (record: RemoteAgentRecord) =>
+    record.queuedSends.some((send) => send.managedOneOff === true);
+  const managedSendError = "Resolve queued manager messages before moving this worker.";
   const waitingStatus = (agent: RemoteAgentRecord, waitId: string) =>
     Effect.gen(function* () {
+      const managedSendPending = hasManagedSend(agent);
       if (agent.handoff) {
         const phase = agent.handoff.phase;
-        const labels = (yield* placementSettings).machines;
-        const destination = agent.handoff.destinationId;
-        const activating = phase === "committed";
-        return {
+        const handoffStatus = {
           threadId: agent.threadId,
           title: agent.title,
           machineId: agent.machineId,
@@ -1021,24 +1088,40 @@ const make = Effect.gen(function* () {
           branch: agent.handoff.branch,
           commit: agent.handoff.commit,
           ...(phase ? { handoffPhase: phase } : {}),
+        };
+        if (agent.manager === true) {
+          return {
+            ...handoffStatus,
+            canResume: false,
+            destinations: [],
+            detail: managerHandoffError,
+          } satisfies WaitingAgent;
+        }
+        const labels = (yield* placementSettings).machines;
+        const destination = agent.handoff.destinationId;
+        const activating = phase === "committed";
+        return {
+          ...handoffStatus,
           canResume: !!phase && !activating,
           ...(phase && !activating
             ? {
                 recoveryLabel: phase === "prepared" ? "Cancel handoff" : "Recover original machine",
               }
             : {}),
-          ...(activating ? { activationDestination: destination } : {}),
+          ...(activating && !managedSendPending ? { activationDestination: destination } : {}),
           destinations:
-            phase && phase !== "recovering"
+            !managedSendPending && phase && phase !== "recovering"
               ? [{ id: destination, label: labels[destination]?.label ?? destination }]
               : [],
-          detail: activating
-            ? "Ownership is committed. Retry activation on the destination."
-            : phase === "recovering"
-              ? "Original-machine recovery is in progress. Retry recovery to finish."
-              : phase
-                ? "Retry the handoff or recover the original machine. Recovery needs only the original machine online."
-                : "This older handoff has no ownership receipts. Inspect both machines before recovery.",
+          detail: managedSendPending
+            ? managedSendError
+            : activating
+              ? "Ownership is committed. Retry activation on the destination."
+              : phase === "recovering"
+                ? "Original-machine recovery is in progress. Retry recovery to finish."
+                : phase
+                  ? "Retry the handoff or recover the original machine. Recovery needs only the original machine online."
+                  : "This older handoff has no ownership receipts. Inspect both machines before recovery.",
         } satisfies WaitingAgent;
       }
       const probe = yield* workspace(
@@ -1053,6 +1136,8 @@ const make = Effect.gen(function* () {
         (agent.inFlight !== null ? "Wait for the outstanding result to be collected." : null);
       const enabled = (yield* placementSettings).machines;
       const destinations =
+        agent.manager !== true &&
+        !managedSendPending &&
         (agent.workspacePosition || agent.workspaceCheckpoint) &&
         probe?.idle &&
         agent.inFlight === null &&
@@ -1070,7 +1155,11 @@ const make = Effect.gen(function* () {
         branch: (agent.workspacePosition ?? agent.workspaceCheckpoint)?.branch ?? null,
         commit: (agent.workspacePosition ?? agent.workspaceCheckpoint)?.commit ?? null,
         canResume: reason === null,
-        detail: reason ?? "The original agent is idle in its verified workspace.",
+        detail:
+          reason ??
+          (managedSendPending
+            ? managedSendError
+            : "The original agent is idle in its verified workspace."),
         waitId,
       } satisfies WaitingAgent;
     });
@@ -1228,6 +1317,7 @@ const make = Effect.gen(function* () {
         const record = Option.getOrNull(
           yield* store.get(threadId).pipe(Effect.mapError(storeFailure)),
         );
+        if (record?.manager === true) return yield* moveError(managerHandoffError);
         if (record?.lastRecoveredWaitId === waitId) return;
         if (!record?.handoff) return yield* moveError("This handoff is no longer pending.");
         const intent = record.handoff;
@@ -1302,12 +1392,14 @@ const make = Effect.gen(function* () {
         const record = Option.getOrNull(
           yield* store.get(threadId).pipe(Effect.mapError(storeFailure)),
         );
+        if (record?.manager === true) return yield* moveError(managerHandoffError);
         if (
           record?.lastResumedWaitId === waitId &&
           record.machineId === destinationId &&
           !record.waitId
         )
           return;
+        if (record && hasManagedSend(record)) return yield* moveError(managedSendError);
         if (
           record?.waitId === waitId &&
           record.handoff?.phase === "committed" &&
@@ -1612,6 +1704,7 @@ const make = Effect.gen(function* () {
                     machineId: destinationId,
                     machineLabel: destination.label,
                     peerProjectId: targetProject,
+                    peerCreatedAt: landed.createdAt,
                     handoff: { ...latest.handoff, phase: "committed" },
                     abandonedHolds:
                       latest.abandonedHolds?.filter(
@@ -1718,7 +1811,7 @@ const make = Effect.gen(function* () {
           Effect.ignoreCause,
         )
       : Effect.void,
-    resolveModel: (id, projectId, base, requested) =>
+    resolveModel: (id, projectId, base, requested, estimate) =>
       withPeer(id, ({ baseUrl, token }) =>
         fetchPeerReadiness(
           baseUrl,
@@ -1726,6 +1819,7 @@ const make = Effect.gen(function* () {
           projectId,
           base.instanceId,
           requested ?? base.model,
+          estimate,
         ).pipe(
           Effect.flatMap(({ modelSelection }) =>
             modelSelection
@@ -1752,8 +1846,12 @@ const make = Effect.gen(function* () {
       withPeer(machineId, ({ baseUrl, token }) =>
         fetchPeerThread(baseUrl, token, threadId, turnLimit, beforeCursor),
       ),
-    dispatch: (machineId, command) =>
-      withPeer(machineId, ({ baseUrl, token }) => dispatchPeerCommand(baseUrl, token, command)),
+    dispatch: (machineId, command, estimate, manager) =>
+      withPeer(
+        machineId,
+        ({ baseUrl, token }) => dispatchPeerCommand(baseUrl, token, command, estimate, manager),
+        manager ? "remoteManager" : false,
+      ),
     markNeedsRelink: (machineId) =>
       record(machineId, {
         status: "needs-relink",

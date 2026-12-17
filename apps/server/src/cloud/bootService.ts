@@ -22,6 +22,7 @@ import { HOME_ENV_NAMES } from "@t3tools/shared/home";
 import * as ProcessRunner from "../processRunner.ts";
 import {
   ensurePinnedRuntimeInstalled,
+  validateServiceRuntime,
   pinnedRuntimeCommand,
   pinnedRuntimePaths,
   PinnedRuntimeInstallError,
@@ -806,6 +807,9 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
                     }),
                   );
             }),
+            Effect.andThen(() =>
+              validateServiceRuntime(runner, runtime, input.cliVersion, ":memory:"),
+            ),
           ),
     }).pipe(
       Effect.mapError((error) =>

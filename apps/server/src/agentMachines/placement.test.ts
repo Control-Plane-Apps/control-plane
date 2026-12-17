@@ -1,7 +1,8 @@
 import { LOCAL_AGENT_MACHINE, type AgentMachinePreference } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 
-import { placeAgent, placementScore, type PlacementCandidate } from "./placement.ts";
+import { CPU_SHORTAGE, MEMORY_SHORTAGE } from "./admissionRefill.ts";
+import { placeAgent, type PlacementCandidate } from "./placement.ts";
 
 type Settings = Parameters<typeof placeAgent>[0]["settings"];
 
@@ -25,7 +26,13 @@ const local = (load = 0): PlacementCandidate => ({
   id: LOCAL_AGENT_MACHINE,
   label: "This Mac",
   ineligibleReason: null,
-  load,
+  capacity: {
+    execution: { worker: true, manager: true, standing: true },
+    machine: "Mac16,1",
+    environmentId: "home",
+    expiresAt: 100,
+    headroom: 30 - load,
+  },
 });
 
 const remote = (
@@ -33,7 +40,18 @@ const remote = (
   label: string,
   load = 0,
   ineligibleReason: string | null = null,
-): PlacementCandidate => ({ id, label, ineligibleReason, load });
+): PlacementCandidate => ({
+  id,
+  label,
+  ineligibleReason,
+  capacity: {
+    execution: { worker: true, manager: true, standing: true },
+    machine: "Office-2",
+    environmentId: id,
+    expiresAt: 100,
+    headroom: 30 - load,
+  },
+});
 
 const mini = (load = 0, reason: string | null = null) => remote("mini", "Mac Mini", load, reason);
 const studio = (load = 0, reason: string | null = null) => remote("studio", "Studio", load, reason);
@@ -42,15 +60,7 @@ const place = (
   overrides: Partial<Settings>,
   candidates: ReadonlyArray<PlacementCandidate>,
   requested?: string,
-) => placeAgent({ settings: settings(overrides), requested, candidates });
-
-describe("placementScore", () => {
-  it("is load per unit of weight, counting the new agent", () => {
-    expect(placementScore(0, 50)).toBe(1 / 50);
-    expect(placementScore(3, 100)).toBe(4 / 100);
-    expect(placementScore(1, 25)).toBe(2 / 25);
-  });
-});
+) => placeAgent({ now: 50, settings: settings(overrides), requested, candidates });
 
 describe("placeAgent without an explicit machine", () => {
   it("rejects when this machine is not a candidate", () => {
@@ -60,7 +70,7 @@ describe("placeAgent without an explicit machine", () => {
     });
   });
 
-  it("local mode always places on this machine, however loaded", () => {
+  it("local mode preserves an eligible local destination", () => {
     expect(place({ mode: "local" }, [local(9), mini(0)])).toEqual({
       kind: "placed",
       machineId: LOCAL_AGENT_MACHINE,
@@ -117,24 +127,37 @@ describe("placeAgent without an explicit machine", () => {
     });
   });
 
-  it("balanced picks the lowest (load + 1) / weight", () => {
-    // local: 2/50 = 0.04, mini: 3/100 = 0.03, studio: 1/25 = 0.04
-    const decision = place(
-      {
-        localPreference: 50,
-        machines: { mini: machine("Mac Mini", 100), studio: machine("Studio", 25) },
-      },
-      [local(1), mini(2), studio(0)],
+  it("uses available capacity even against the highest preference", () => {
+    expect(
+      place({ localPreference: 100, machines: { mini: machine("Mac Mini", 25) } }, [
+        local(2),
+        mini(1),
+      ]),
+    ).toMatchObject({ machineId: "mini" });
+  });
+  it("refuses invalid capacity for local, fallback and explicit placement", () => {
+    for (const capacity of [
+      null,
+      { environmentId: "home", expiresAt: 50, headroom: 1 },
+      { environmentId: "home", expiresAt: 100, headroom: NaN },
+    ]) {
+      const bad = { ...local(), capacity };
+      expect(place({ mode: "local" }, [bad]).kind).toBe("rejected");
+      expect(
+        place({ mode: "single", singleMachineId: "mini" }, [bad, mini(0, "offline")]).kind,
+      ).toBe("rejected");
+      expect(place({}, [bad, mini()], "local").kind).toBe("rejected");
+    }
+    expect(place({}, [local(), { ...mini(), capacity: local().capacity }], "mini").kind).toBe(
+      "rejected",
     );
-    expect(decision).toEqual({ kind: "placed", machineId: "mini", label: "Mac Mini" });
   });
 
-  it("balanced prefers an idle machine over a busier one at the same weight", () => {
+  it("balanced chooses the greatest headroom among eligible machines", () => {
     expect(place({}, [local(2), mini(0), studio(1)])).toMatchObject({ machineId: "mini" });
   });
 
-  it("balanced reads a machine missing from settings as Normal (50)", () => {
-    // mini has no settings entry: 2/50 = 0.04 beats local 3/50 = 0.06.
+  it("balanced considers eligible machines without weights", () => {
     expect(place({ machines: {} }, [local(2), mini(1)])).toMatchObject({ machineId: "mini" });
   });
 
@@ -155,28 +178,13 @@ describe("placeAgent without an explicit machine", () => {
     });
   });
 
-  it("a local preference of 0 with no eligible remote falls back to this machine with a note", () => {
-    const decision = place({ localPreference: 0 }, [
-      local(0),
-      mini(0, "offline"),
-      studio(0, "offline"),
-    ]);
-    expect(decision).toEqual({
-      kind: "placed",
-      machineId: LOCAL_AGENT_MACHINE,
-      label: "This Mac",
-      note: "No machine can take the agent: This Mac, Mac Mini (offline), Studio (offline). Started on this machine instead.",
-    });
-  });
-
-  it("a local preference of 0 with no linked machine at all falls back with its own note", () => {
-    const decision = place({ localPreference: 0, machines: {} }, [local(0)]);
-    expect(decision).toEqual({
-      kind: "placed",
-      machineId: LOCAL_AGENT_MACHINE,
-      label: "This Mac",
-      note: "No linked machine is available. Started on this machine instead.",
-    });
+  it("never falls back automatically to manual-only local capacity", () => {
+    for (const peers of [[], [mini(0, "offline")]]) {
+      expect(place({ localPreference: 0 }, [local(), ...peers])).toMatchObject({
+        kind: "rejected",
+        detail: expect.stringContaining("manual only"),
+      });
+    }
   });
 
   it("balanced with nothing eligible is rejected when fallback is off", () => {
@@ -192,23 +200,12 @@ describe("placeAgent without an explicit machine", () => {
 });
 
 describe("placeAgent tie-breaks", () => {
-  it("equal scores go to the lower load", () => {
-    // local 1/50 = 0.02, mini 2/100 = 0.02: local has less load.
-    expect(
-      place({ machines: { mini: machine("Mac Mini", 100) } }, [local(0), mini(1)]),
-    ).toMatchObject({ machineId: LOCAL_AGENT_MACHINE });
-    // local 2/50 = 0.04, mini 1/25 = 0.04: mini has less load.
-    expect(
-      place({ machines: { mini: machine("Mac Mini", 25) } }, [local(1), mini(0)]),
-    ).toMatchObject({ machineId: "mini" });
-  });
-
-  it("equal score and load go to this machine, ahead of a lower id", () => {
+  it("equal headroom uses the environment id even when the lower id is remote", () => {
     const decision = place({ machines: { aaa: machine("Alpha") } }, [
       remote("aaa", "Alpha"),
       local(0),
     ]);
-    expect(decision).toMatchObject({ machineId: LOCAL_AGENT_MACHINE });
+    expect(decision).toMatchObject({ machineId: "aaa" });
   });
 
   it("equal linked machines are ordered by id, whatever the candidate order", () => {
@@ -322,5 +319,129 @@ describe("priority order", () => {
         "local",
       ),
     ).toMatchObject({ kind: "rejected" });
+  });
+});
+
+describe("placement deferral", () => {
+  it("only waits for shortages within the allowed destinations", () => {
+    const busy = { ...local(), ineligibleReason: CPU_SHORTAGE, capacity: null };
+    const held = { ...local(), ineligibleReason: "capacity controller: hold", capacity: null };
+    const peer = mini(0, MEMORY_SHORTAGE);
+    expect(place({ mode: "balanced" }, [busy, mini(0, "capacity controller: unsafe")]))
+      .toMatchObject({ kind: "rejected", capacityDeferred: "publication" });
+    for (const decision of [
+      place({ mode: "local" }, [busy]),
+      place({ mode: "balanced" }, [held, peer]),
+      place({ mode: "single", singleMachineId: "mini", allowLocalFallback: false }, [held, peer]),
+      place({ mode: "priority", machineOrder: ["mini"] }, [held, peer]),
+      place({ mode: "balanced" }, [local(), peer], "mini"),
+    ])
+      expect(decision).toMatchObject({ kind: "rejected", capacityDeferred: true });
+    for (const decision of [
+      place({ mode: "local" }, [held, peer]),
+      place({ mode: "balanced", machines: { mini: machine("Mac Mini", 0) } }, [held, peer]),
+      place({ mode: "priority", machineOrder: ["local"] }, [held, peer]),
+      place({ mode: "single", singleMachineId: "mini", allowLocalFallback: false }, [
+        busy,
+        mini(0, "offline"),
+      ]),
+      place({ mode: "balanced" }, [busy, mini(0, "offline")], "mini"),
+    ]) {
+      expect(decision.kind).toBe("rejected");
+      expect(decision).not.toHaveProperty("capacityDeferred");
+    }
+  });
+});
+
+describe("development placement", () => {
+  const eligible = (id: string, machine: string, headroom: number): PlacementCandidate => ({
+    ...remote(id, "Editable label"),
+    capacity: {
+      machine,
+      ...(machine === "unknown"
+        ? {}
+        : {
+            execution:
+              machine === "Mac14,3"
+                ? { worker: false, manager: false, standing: true }
+                : { worker: true, manager: true, standing: true },
+          }),
+      environmentId: id === "local" ? "z-home" : id,
+      headroom,
+      expiresAt: 100,
+      managerCapable: true,
+    },
+  });
+  const choose = (candidates: PlacementCandidate[], requested?: string, manager = true) =>
+    placeAgent({ manager, candidates, requested, settings: settings(), now: 50 });
+
+  for (const winner of ["local", "a", "b"]) {
+    it("picks the largest per-job offer on " + winner, () => {
+      const offers = [
+        eligible("local", "Mac16,1", winner === "local" ? 4 : 2),
+        eligible("a", "Office-1", winner === "a" ? 4 : 2),
+        eligible("b", "Office-2", winner === "b" ? 4 : 2),
+      ];
+      expect(choose(offers)).toMatchObject({ machineId: winner });
+      expect(choose(offers.toReversed())).toMatchObject({ machineId: winner });
+    });
+  }
+
+  it("cannot route the other role to a larger single-role offer", () => {
+    for (const manager of [true, false]) {
+      const local = eligible("local", "Mac16,1", 2);
+      const remote = eligible("a", "Office-1", 9);
+      const restricted = {
+        ...remote,
+        capacity: {
+          ...remote.capacity!,
+          execution: { worker: manager, manager: !manager, standing: true },
+        },
+      };
+      expect(choose([local, restricted], undefined, manager)).toMatchObject({ machineId: "local" });
+      expect(choose([local, restricted], "a", manager)).toMatchObject({ kind: "rejected" });
+      expect(choose([local, restricted], undefined, !manager)).toMatchObject({ machineId: "a" });
+    }
+  });
+
+  it("does not prefer the coordinator on equal offers", () => {
+    expect(choose([eligible("local", "Mac16,1", 2), eligible("a", "Office-2", 2)]))
+      .toMatchObject({ machineId: "a" });
+  });
+
+  it("rejects a Mini even by explicit id or as the last fallback", () => {
+    for (const manager of [true, false]) {
+      const home = eligible("local", "Mac14,3", 99);
+      const peer = eligible("a", "Office-1", 1);
+      expect(choose([home, peer], undefined, manager)).toMatchObject({ machineId: "a" });
+      expect(choose([home, peer], "local", manager)).toMatchObject({ kind: "rejected" });
+      expect(choose([home, { ...peer, ineligibleReason: "offline" }], undefined, manager))
+        .toMatchObject({ kind: "rejected" });
+      expect(choose([local(), eligible("a", "Mac14,3", 99)], "a", manager))
+        .toMatchObject({ kind: "rejected" });
+    }
+  });
+
+  it("keeps Project eligibility but ranks allowed managers by live capacity", () => {
+    const candidates = [
+      eligible("local", "Mac16,1", 1),
+      eligible("a", "Office-1", 2),
+      eligible("b", "Office-2", 9),
+    ];
+    const plan = (overrides: Partial<Settings>) => placeAgent({
+      candidates, manager: true, now: 50, requested: undefined,
+      settings: settings({ mode: "priority", machineOrder: ["local", "a"], ...overrides }),
+    });
+    expect(plan({})).toMatchObject({ machineId: "a" });
+    expect(plan({ machines: { a: machine("A", 0) } })).toMatchObject({ machineId: "local" });
+    expect(plan({ machineOrder: ["a"], machines: { a: { ...machine("A"), enabled: false } } }))
+      .toMatchObject({ kind: "rejected" });
+  });
+
+  it("requires verified manager support and refuses an unknown owner", () => {
+    expect(choose([local(), mini()])).toMatchObject({ kind: "rejected" });
+    expect(choose([eligible("local", "Mac16,1", 1), mini()], "mini"))
+      .toMatchObject({ kind: "rejected" });
+    expect(choose([eligible("local", "unknown", 10)])).toMatchObject({ kind: "rejected" });
   });
 });

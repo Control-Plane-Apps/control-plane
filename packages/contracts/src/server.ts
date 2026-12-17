@@ -543,6 +543,8 @@ export const ServerConfig = Schema.Struct({
   /** Whether shell subscriptions can emit an opt-in catch-up completion marker. */
   shellResumeCompletionMarker: Schema.optionalKey(Schema.Boolean),
   projectPeerMessageLimits: Schema.optionalKey(Schema.Boolean),
+  /** Servers advertising custom limits without this field accept at most 100 total. */
+  projectPeerMessageMaxTotal: Schema.optionalKey(PositiveInt),
   projectAgentLimit: Schema.optionalKey(Schema.Boolean),
   /** Whether shell.openInEditor honors `LaunchEditorInput.reveal` for the
       file-manager editor. */

@@ -1,3 +1,4 @@
+import { makeStatusOwnership } from "./statusOwnership.ts";
 /**
  * Handles a Status decision's deadline once it passes without a reply.
  * Fork-owned. (A user's `Re:` reply is recorded by the decider with the
@@ -32,7 +33,7 @@ import {
   type ProjectId,
   type ProjectStatus,
   type ProjectStatusDeadlineOutcome,
-  type StatusAgentShell,
+  type OrchestrationThreadShell,
   remoteStatusAgentShell,
   type StatusStall,
   statusReminderMessageId,
@@ -59,11 +60,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
-import {
-  makeStatusPlacements,
-  projectRemoteAgent,
-  withStatusPlacements,
-} from "../agentMachines/statusPlacements.ts";
+import { projectRemoteAgent, withStatusPlacements } from "../agentMachines/statusPlacements.ts";
 import { statusDecisionNudgeAt } from "./statusFreshness.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -225,7 +222,7 @@ function stallCandidates(rows: Parameters<typeof dueDeadlines>[0]) {
  */
 export function stalledStatuses(
   rows: Parameters<typeof dueDeadlines>[0],
-  shells: ReadonlyMap<string, StatusAgentShell | null>,
+  shells: ReadonlyMap<string, OrchestrationThreadShell | null>,
   nowMs: number,
   stallMinutes: number,
 ): { readonly stalled: StalledStatus[]; readonly nextAtMs: number | null } {
@@ -239,7 +236,9 @@ export function stalledStatuses(
   for (const entry of stallCandidates(rows)) {
     const agents = (entry.status.agents ?? []).map((id) => {
       const remote = entry.status.remoteAgents?.find((agent) => agent.threadId === id);
-      return remote ? remoteStatusAgentShell(remote, nowMs) : (shells.get(id) ?? null);
+      if (remote) return remoteStatusAgentShell(remote, nowMs);
+      const local = shells.get(id);
+      return local?.projectId === entry.projectId ? local : null;
     });
     // Bridge observations have no local thread event. Recheck even an already nudged stall.
     if (entry.status.remoteAgents?.length) later(nowMs + 60_000);
@@ -275,7 +274,7 @@ export function statusStallText(status: ProjectStatus, stall: StatusStall): stri
 }
 
 export const make = Effect.gen(function* () {
-  const placements = yield* makeStatusPlacements;
+  const placements = yield* makeStatusOwnership;
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const sql = yield* SqlClient.SqlClient;
   const projects = yield* ProjectionProjectRepository;
@@ -434,14 +433,15 @@ export const make = Effect.gen(function* () {
   /** Each linked agent's shell, null for one that is gone. */
   const agentShells = Effect.fn("StatusDeadlineReactor.agentShells")(function* (
     rows: Parameters<typeof dueDeadlines>[0],
+    placed: ReadonlySet<string>,
   ) {
     const ids = new Set<ThreadId>();
     for (const entry of stallCandidates(rows)) {
       for (const id of entry.status.agents ?? []) {
-        if (!entry.status.remoteAgents?.some((agent) => agent.threadId === id)) ids.add(id);
+        if (!placed.has(id)) ids.add(id);
       }
     }
-    const shells = new Map<string, StatusAgentShell | null>();
+    const shells = new Map<string, OrchestrationThreadShell | null>();
     yield* Effect.forEach(
       ids,
       (id) =>
@@ -485,13 +485,17 @@ export const make = Effect.gen(function* () {
     );
     const stallMinutes = statusStallMinutesOf((yield* settings.getSettings).statusStallMinutes);
     const records = stallCandidates(rows).some((entry) => entry.status.agents?.length)
-      ? yield* placements
+      ? yield* placements(rows)
       : [];
     const recordsByProject = Map.groupBy(records, (record) => record.homeProjectId);
     const stallRows = records.length
       ? rows.map((row) => {
           if (!row.assistant?.statuses) return row;
-          const agents = recordsByProject.get(row.projectId)?.map(projectRemoteAgent) ?? [];
+          const agents =
+            recordsByProject
+              .get(row.projectId)
+              ?.filter((record) => record.statusOwnerId)
+              .map(projectRemoteAgent) ?? [];
           return {
             ...row,
             assistant: {
@@ -503,7 +507,13 @@ export const make = Effect.gen(function* () {
           };
         })
       : rows;
-    const stalls = stalledStatuses(stallRows, yield* agentShells(stallRows), nowMs, stallMinutes);
+    const placed = new Set(records.map((record) => record.threadId));
+    const stalls = stalledStatuses(
+      stallRows,
+      yield* agentShells(stallRows, placed),
+      nowMs,
+      stallMinutes,
+    );
     const createdAt = DateTime.formatIso(yield* DateTime.now);
     yield* Effect.forEach(
       stalls.stalled,

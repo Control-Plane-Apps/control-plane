@@ -152,9 +152,9 @@ describe("linked-machine Status agents", () => {
         } as unknown as OrchestrationReadModel,
         projectId: "p",
         placements: [
-          { homeProjectId: "p", threadId: "remote", creatorThreadId: "owner" },
-          { homeProjectId: "p", threadId: "never-placed", creatorThreadId: "other" },
-          { homeProjectId: "other", threadId: "foreign", creatorThreadId: "owner" },
+          { homeProjectId: "p", threadId: "remote", statusOwnerId: "owner", state: "open" },
+          { homeProjectId: "p", threadId: "never-placed", statusOwnerId: "other", state: "open" },
+          { homeProjectId: "other", threadId: "foreign", statusOwnerId: "owner", state: "open" },
         ],
         statuses: [LEGACY],
         change: { kind: "upsert", id: "release", agents: [agent] } as never,

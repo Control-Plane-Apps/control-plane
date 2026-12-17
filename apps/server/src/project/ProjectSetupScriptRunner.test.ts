@@ -1,16 +1,27 @@
-import { describe, expect, it, vi } from "@effect/vitest";
+import { beforeEach, describe, expect, it, vi } from "@effect/vitest";
 import { type OrchestrationProject, ProjectId, type TerminalEvent } from "@t3tools/contracts";
 import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as ChildProcess from "effect/unstable/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
+import * as OfficeLaunch from "../agentMachines/officeLaunch.ts";
 import * as ProjectionSnapshotQuery from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as ProjectSetupScriptRunner from "./ProjectSetupScriptRunner.ts";
 
+beforeEach(() => {
+  const launch = vi.spyOn(OfficeLaunch, "officeLaunch").mockReturnValue(Effect.succeed(undefined));
+  return () => launch.mockRestore();
+});
+
+const encodeCommand = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 const isProjectSetupScriptOperationError = Schema.is(
   ProjectSetupScriptRunner.ProjectSetupScriptOperationError,
 );
@@ -85,6 +96,120 @@ const testLayer = (
   );
 
 describe("ProjectSetupScriptRunner", () => {
+  it.effect("refuses automatic setup before opening or writing a terminal", () => {
+    const open = vi.fn(() => Effect.die("unexpected open"));
+    const write = vi.fn(() => Effect.die("unexpected write"));
+    const project = makeProject([
+      {
+        id: "setup",
+        name: "Setup",
+        command: "install",
+        icon: "configure",
+        runOnWorktreeCreate: true,
+      },
+    ]);
+    const refusal = new Error("stale capacity decision");
+    return Effect.gen(function* () {
+      const runner = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
+      vi.mocked(OfficeLaunch.officeLaunch).mockReturnValueOnce(Effect.fail(refusal));
+      const error = yield* runner
+        .runForThread({
+          threadId: "thread-1",
+          projectId: "missing-project",
+          projectCwd: project.workspaceRoot,
+          worktreePath: "/repo/worktrees/a",
+          observeCompletion: {},
+        })
+        .pipe(Effect.flip);
+      expect(OfficeLaunch.officeLaunch).toHaveBeenLastCalledWith(
+        "setup",
+        expect.any(String),
+        ["-c", "install"],
+        project.id,
+      );
+      expect(error).toMatchObject({ operation: "admitSetup", cause: refusal });
+      expect(open).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(testLayer(project, { open, write })));
+  });
+
+  it.effect(
+    "reports a late broker refusal without interpreting script text in the terminal",
+    () => {
+      const command = "printf 'should never run'\nprintf \"$HOME\"; #";
+      const project = makeProject([
+        { id: "setup", name: "Setup", command, icon: "configure", runOnWorktreeCreate: true },
+      ]);
+      let emit: (event: TerminalEvent) => Effect.Effect<void>;
+      const terminal: TerminalOverrides = {
+        open: ({ threadId, terminalId, cwd }) =>
+          Effect.succeed({
+            threadId,
+            terminalId: terminalId ?? "setup-setup",
+            cwd,
+            worktreePath: cwd,
+            status: "running" as const,
+            pid: 123,
+            history: "",
+            exitCode: null,
+            exitSignal: null,
+            label: "setup-setup",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          }),
+        subscribe: (listener) => {
+          emit = listener;
+          return Effect.succeed(() => undefined);
+        },
+        write: ({ data }) =>
+          Effect.gen(function* () {
+            const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+            const handle = yield* spawner.spawn(
+              ChildProcess.make("/bin/bash", ["-c", data.replaceAll("\r", "\n")]),
+            );
+            const [output, shellExitCode] = yield* Effect.all(
+              [handle.stdout.pipe(Stream.decodeText(), Stream.mkString), handle.exitCode],
+              { concurrency: "unbounded" },
+            );
+            expect(output.split("\n")[0]).toBe(encodeCommand(command));
+            expect(shellExitCode).toBe(0);
+            return yield* emit({
+              type: "output",
+              threadId: "thread-1",
+              terminalId: "setup-setup",
+              data: output,
+            });
+          }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.orDie),
+      };
+      return Effect.gen(function* () {
+        const runner = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
+        if ((yield* HostProcessPlatform) !== "linux") return;
+        vi.mocked(OfficeLaunch.officeLaunch).mockImplementationOnce((_phase, _shell, args) =>
+          Effect.succeed({
+            executable: "/usr/bin/python3",
+            args: [
+              "-IB",
+              "-c",
+              "import json,sys; print(json.dumps(sys.argv[-1])); sys.exit(75)",
+              ...args,
+            ],
+          }),
+        );
+        const result = yield* runner.runForThread({
+          threadId: "thread-1",
+          projectCwd: project.workspaceRoot,
+          worktreePath: "/repo/worktrees/a",
+          observeCompletion: {},
+        });
+        if (result.status !== "started" || !result.completion)
+          throw new Error("missing completion");
+        expect((yield* result.completion).exitCode).toBe(75);
+      }).pipe(
+        Effect.provide(testLayer(project, terminal)),
+        Effect.provideService(HostProcessEnvironment, { SHELL: "/bin/bash" }),
+      );
+    },
+  );
+
   it.effect("runs the inherited machine setup action in the checkout's worktree", () => {
     const open = vi.fn(() =>
       Effect.succeed({
@@ -162,6 +287,7 @@ describe("ProjectSetupScriptRunner", () => {
       });
 
       expect(result).toEqual({ status: "no-script" });
+      expect(OfficeLaunch.officeLaunch).not.toHaveBeenCalled();
       expect(open).not.toHaveBeenCalled();
       expect(write).not.toHaveBeenCalled();
     }).pipe(Effect.provide(testLayer(project, { open, write })));

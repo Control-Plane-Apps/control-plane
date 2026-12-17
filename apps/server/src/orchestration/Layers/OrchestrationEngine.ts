@@ -1,4 +1,24 @@
+import { issuePhaseClaim } from "../managerPhaseClaim.ts";
+import type { PhaseClaim } from "../managerPhaseProvenance.ts";
+import { permitsResultStatusWrite } from "../statusResultGuard.ts";
+import type { ManagerPhaseApproval } from "@t3tools/contracts";
+import {
+  recordPhaseEvent,
+  managerPhases,
+  phasePrefix,
+  encodePhaseValue,
+} from "../managerPhases.ts";
+import { remoteManagerCreation } from "../../agentMachines/remoteManager.ts";
+import {
+  PlacedManagerAuthority,
+  type ValidatedPlacedManager,
+} from "../../mcp/toolkits/agents/placedManagerAuthority.ts";
+import { makeAgentLineage } from "../agentLineage.ts";
+import { placedManagerScope } from "../placedManagerScope.ts";
+import { AgentAdmission } from "../../agentMachines/admission.ts";
 import type {
+  AgentWorkloadEstimate,
+  RemoteManagerIdentity,
   MessageId,
   OrchestrationClientOrigin,
   OrchestrationEvent,
@@ -7,7 +27,7 @@ import type {
   TaskId,
   ThreadId,
 } from "@t3tools/contracts";
-import { OrchestrationCommand, taskIntentKey } from "@t3tools/contracts";
+import { agentManagerRole, OrchestrationCommand, taskIntentKey } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
@@ -41,16 +61,28 @@ import {
 } from "../../reach/projectMoveFence.ts";
 import { OrchestrationCommandReceiptRepository } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
 import {
+  AgentCapacityDeferred,
   isOrchestrationCommandRejection,
   OrchestrationProjectMoveFencedError,
+  OrchestrationThreadSettleBlockedError,
   OrchestrationCommandIdConflictError,
   OrchestrationCommandInvariantError,
   OrchestrationCommandPreviouslyRejectedError,
   type OrchestrationDispatchError,
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
+import {
+  AGENT_FIRST_MESSAGE_PREFIX,
+  AGENT_DELIVERY_START_PREFIX,
+  agentDeliveryRetryId,
+  REGISTRY_RETRY_PREFIX,
+  agentDeliveryStartId,
+  isAgentPushMessageId,
+} from "../agentProtocol.ts";
 import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
-import { AGENT_DELIVERY_START_PREFIX } from "../agentProtocol.ts";
+import { currentManagerCreator } from "../../agentMachines/verifiedManagerCreator.ts";
+import { makeStatusOwnership } from "../statusOwnership.ts";
+import { makeAgentPushQueries } from "../agentPushes.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
@@ -58,6 +90,7 @@ import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts"
 import { ThreadBackgroundLivenessService } from "../ThreadBackgroundLiveness.ts";
 import {
   OrchestrationEngineService,
+  type OrchestrationDispatchMetadata,
   type OrchestrationEngineShape,
 } from "../Services/OrchestrationEngine.ts";
 const isOrchestrationCommandPreviouslyRejectedError = Schema.is(
@@ -68,6 +101,13 @@ const isOrchestrationCommandIdConflictError = Schema.is(OrchestrationCommandIdCo
 const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 interface CommandEnvelope {
+  managerPhaseApproval: ManagerPhaseApproval | undefined;
+  managerPhaseStart: boolean;
+  metadata: OrchestrationDispatchMetadata | undefined;
+  manager: ValidatedPlacedManager | undefined;
+  remoteManager: RemoteManagerIdentity | undefined;
+  agentExecutionRole: "standing" | "manager" | "worker" | undefined;
+  agentEstimate: AgentWorkloadEstimate | undefined;
   command: OrchestrationCommand;
   additionalAgentResults: readonly MessageId[];
   canceledPushSequence: number | undefined;
@@ -130,9 +170,13 @@ function commandToAggregateRef(command: OrchestrationCommand): {
 
 const makeOrchestrationEngine = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const deliveries = makeAgentPushQueries(sql);
+  const lineage = yield* makeAgentLineage;
+  const admission = Option.getOrNull(yield* Effect.serviceOption(AgentAdmission));
   const eventStore = yield* OrchestrationEventStore;
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
   const projectionPipeline = yield* OrchestrationProjectionPipeline;
+  const statusOwnership = yield* makeStatusOwnership;
   const statusPlacements = yield* makeStatusPlacements;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const threadBackgroundLiveness = yield* ThreadBackgroundLivenessService;
@@ -163,6 +207,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     // handled, and republishing them starts a second provider turn.
     const appendedEventIds = new Set<OrchestrationEvent["eventId"]>();
     let processingStartedAtMs = 0;
+    let managerReplay = false;
+    let staleResultBatch = false;
     const aggregateRef = commandToAggregateRef(envelope.command);
     const baseMetricAttributes = {
       commandType: envelope.command.type,
@@ -195,35 +241,99 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           "orchestration.aggregate_id": aggregateRef.aggregateId,
         });
 
-        const existingReceipt = yield* commandReceiptRepository.getByCommandId({
-          commandId: envelope.command.commandId,
-        });
-        if (Option.isSome(existingReceipt)) {
-          // A receipt only proves this exact command was handled. Replaying it
-          // for a command aimed at another aggregate would report success for
-          // work that never happened.
-          if (
-            existingReceipt.value.aggregateKind !== aggregateRef.aggregateKind ||
-            existingReceipt.value.aggregateId !== aggregateRef.aggregateId
-          ) {
-            return yield* new OrchestrationCommandIdConflictError({
+        const replay = Effect.gen(function* () {
+          const existingReceipt = yield* commandReceiptRepository.getByCommandId({
+            commandId: envelope.command.commandId,
+          });
+          if (Option.isSome(existingReceipt)) {
+            const approval = envelope.managerPhaseApproval;
+            const command = envelope.command;
+            // A receipt only proves this exact command was handled. Replaying it
+            // for a command aimed at another aggregate would report success for
+            // work that never happened.
+            if (
+              existingReceipt.value.aggregateKind !== aggregateRef.aggregateKind ||
+              existingReceipt.value.aggregateId !== aggregateRef.aggregateId ||
+              (existingReceipt.value.status === "accepted" &&
+                (approval === undefined
+                  ? (yield* sql`SELECT 1 FROM manager_phases WHERE decision_id=${command.commandId} LIMIT 1`)
+                      .length > 0
+                  : command.type !== "thread.turn.start" ||
+                    command.message.source !== undefined ||
+                    !(yield* managerPhases(sql).matchApproval({
+                      ...approval,
+                      coordinatorId: command.threadId,
+                      decisionId: command.commandId,
+                    }))))
+            ) {
+              return yield* new OrchestrationCommandIdConflictError({
+                commandId: envelope.command.commandId,
+                receiptAggregateKind: existingReceipt.value.aggregateKind,
+                receiptAggregateId: existingReceipt.value.aggregateId,
+                commandAggregateKind: aggregateRef.aggregateKind,
+                commandAggregateId: aggregateRef.aggregateId,
+              });
+            }
+            if (existingReceipt.value.status === "accepted") {
+              return {
+                sequence: existingReceipt.value.resultSequence,
+              };
+            }
+            return yield* new OrchestrationCommandPreviouslyRejectedError({
               commandId: envelope.command.commandId,
-              receiptAggregateKind: existingReceipt.value.aggregateKind,
-              receiptAggregateId: existingReceipt.value.aggregateId,
-              commandAggregateKind: aggregateRef.aggregateKind,
-              commandAggregateId: aggregateRef.aggregateId,
+              detail: existingReceipt.value.error ?? "Previously rejected.",
             });
           }
-          if (existingReceipt.value.status === "accepted") {
-            return {
-              sequence: existingReceipt.value.resultSequence,
-            };
+          return null;
+        });
+        const receipt = yield* replay;
+        const probe = envelope.command;
+        if (probe.type === "thread.archive" && probe.archiveReceiptOnly) {
+          const guard = probe.agentLifecycle;
+          const target = commandReadModel.threads.find((t) => t.id === probe.threadId);
+          const project = commandReadModel.projects.find((p) => p.id === guard?.projectId);
+          if (
+            !receipt ||
+            !guard ||
+            !probe.commandId.startsWith("cp-remote-archive:") ||
+            !target ||
+            target.deletedAt != null ||
+            target.archivedAt == null ||
+            target.createdAt !== guard.createdAt ||
+            target.projectId !== guard.projectId ||
+            !project ||
+            project.deletedAt != null ||
+            project.assistant?.coordinatorThreadId === target.id ||
+            (guard.oneOffOnly && target.pinnedAt != null)
+          ) {
+            return yield* new OrchestrationCommandInvariantError({
+              commandType: probe.type,
+              detail: "The original linked archive could not be confirmed.",
+            });
           }
-          return yield* new OrchestrationCommandPreviouslyRejectedError({
-            commandId: envelope.command.commandId,
-            detail: existingReceipt.value.error ?? "Previously rejected.",
-          });
         }
+        if (envelope.remoteManager && receipt) {
+          // A mismatched retry must not replace the original successful receipt.
+          managerReplay = true;
+          const expected = envelope.remoteManager;
+          const grant =
+            probe.type === "thread.create" ? yield* remoteManagerCreation(sql, probe.threadId) : null;
+          if (
+            probe.type !== "thread.create" ||
+            !grant ||
+            grant.commandId !== probe.commandId ||
+            grant.createdAt !== probe.createdAt ||
+            grant.projectId !== probe.projectId ||
+            grant.identity.machineId !== expected.machineId ||
+            grant.identity.projectId !== expected.projectId ||
+            grant.identity.creatorThreadId !== expected.creatorThreadId
+          )
+            return yield* new OrchestrationCommandInvariantError({
+              commandType: probe.type,
+              detail: "The original manager placement could not be verified.",
+            });
+        }
+        if (receipt) return receipt;
 
         if (
           envelope.command.type === "thread.auto-settle" &&
@@ -321,27 +431,75 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           envelope.command.type === "thread.user-input.dismiss"
             ? yield* projectionSnapshotQuery.getUserInputActivity(envelope.command)
             : Option.none();
+        const statusCommand =
+          envelope.command.type === "project.status.set" ? envelope.command : null;
+        if (
+          statusCommand &&
+          !(yield* permitsResultStatusWrite(sql, commandReadModel, statusCommand).pipe(
+            Effect.orElseSucceed(() => false),
+          ))
+        ) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: statusCommand.type,
+            detail:
+              "Cannot verify this result against the current request and unchanged Status row. Leave the board unchanged and review unresolved failures or approvals separately.",
+          });
+        }
+        const verifiedManager = envelope.manager
+          ? yield* placedManagerScope(lineage, commandReadModel, probe, envelope.manager)
+          : undefined;
+        if (
+          probe.type === "project.meta.update" &&
+          probe.assistant &&
+          commandReadModel.projects.find((p) => p.id === probe.projectId)?.assistant == null
+        ) {
+          // A pin in an Assistant Project would grant unrelated local tools.
+          for (const thread of commandReadModel.threads) {
+            if (
+              thread.projectId === probe.projectId &&
+              thread.pinnedAt != null &&
+              (yield* remoteManagerCreation(sql, thread.id))
+            )
+              return yield* new OrchestrationCommandInvariantError({
+                commandType: probe.type,
+                detail: "Unpin linked managers before making this workspace a Project.",
+              });
+          }
+        }
+        const managerSettlement =
+          (probe.type === "thread.settle" || probe.type === "thread.auto-settle") &&
+          commandReadModel.threads.some((t) => t.id === probe.threadId && t.pinnedAt != null) &&
+          (yield* remoteManagerCreation(sql, probe.threadId)) !== null;
+        const verifiedPlacements =
+          statusCommand?.change.kind === "upsert" && statusCommand.change.agents?.length
+            ? yield* statusOwnership(
+                [
+                  {
+                    projectId: statusCommand.projectId,
+                    assistant: commandReadModel.projects.find(
+                      (project) => project.id === statusCommand.projectId,
+                    )?.assistant,
+                  },
+                ],
+                statusCommand.change.agents,
+              ).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestrationCommandInvariantError({
+                      commandType: "project.status.set",
+                      detail: "Could not verify the linked agent placement.",
+                      cause,
+                    }),
+                ),
+              )
+            : undefined;
         const eventBase = yield* decideOrchestrationCommand({
+          ...(envelope.remoteManager ? { remoteManager: envelope.remoteManager } : {}),
+          managerSettlement,
+          verifiedManager,
           command: envelope.command,
           readModel: commandReadModel,
-          ...(envelope.command.type === "project.status.set" &&
-          envelope.command.change.kind === "upsert" &&
-          envelope.command.change.agents?.some(
-            (id) => !commandReadModel.threads.some((thread) => thread.id === id),
-          )
-            ? {
-                placements: yield* statusPlacements.pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new OrchestrationCommandInvariantError({
-                        commandType: "project.status.set",
-                        detail: "Could not verify the linked agent placement.",
-                        cause,
-                      }),
-                  ),
-                ),
-              }
-            : {}),
+          ...(verifiedPlacements ? { placements: verifiedPlacements } : {}),
           ...(handoffActivities ? { handoffActivities } : {}),
           ...(Option.isSome(userInputActivity)
             ? { userInputActivity: userInputActivity.value }
@@ -362,15 +520,161 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         // Stamp the dispatching client's origin onto every event the command
         // produced. The decider stays pure; attribution is an engine concern.
         const eventBases =
-          envelope.origin === undefined
+          envelope.origin === undefined && !envelope.agentEstimate && !envelope.agentExecutionRole
             ? plannedEvents
             : plannedEvents.map((planned) => ({
                 ...planned,
-                metadata: { ...planned.metadata, origin: envelope.origin },
+                metadata: {
+                  ...planned.metadata,
+                  ...(envelope.origin ? { origin: envelope.origin } : {}),
+                  ...(planned.type === "thread.created" && envelope.agentExecutionRole
+                    ? { agentExecutionRole: envelope.agentExecutionRole }
+                    : {}),
+                  ...(planned.type === "thread.created" && envelope.agentEstimate
+                    ? { agentEstimate: envelope.agentEstimate }
+                    : {}),
+                },
               }));
+        let releasedCapacity = false;
+        let closeGate = () => {};
         const committedCommand = yield* sql
           .withTransaction(
             Effect.gen(function* () {
+              const command = envelope.command;
+              if (
+                command.type === "thread.turn.start" &&
+                isAgentPushMessageId(command.message.messageId)
+              ) {
+                const id = command.message.messageId;
+                const recovery = command.commandId.startsWith(REGISTRY_RETRY_PREFIX);
+                const retry = recovery || command.commandId === agentDeliveryRetryId(id);
+                if (
+                  (retry || command.commandId === agentDeliveryStartId(id)) &&
+                  !(yield* deliveries.canStartResultBatch(
+                    command.threadId,
+                    [id, ...envelope.additionalAgentResults],
+                    retry,
+                    recovery ? command.commandId : undefined,
+                  ))
+                ) {
+                  // A stopped follower must not consume an eligible head's start ID.
+                  staleResultBatch = true;
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The queued agent results changed before delivery.",
+                  });
+                }
+              }
+              if (envelope.manager) {
+                const manager = envelope.manager;
+                const records = yield* statusPlacements.pipe(
+                  Effect.mapError(
+                    () =>
+                      new OrchestrationCommandInvariantError({
+                        commandType: command.type,
+                        detail: "Could not verify the manager placement.",
+                      }),
+                  ),
+                );
+                const record = records.find((r) => r.threadId === manager.caller.id);
+                if (
+                  !record?.manager ||
+                  record.state !== "open" ||
+                  record.stoppingAt ||
+                  record.waitId ||
+                  record.handoff ||
+                  record.homeProjectId !== manager.project.id ||
+                  record.machineId !== manager.machineId ||
+                  record.peerProjectId !== manager.peerProjectId ||
+                  (record.peerCreatedAt ?? record.createdAt) !== manager.caller.createdAt
+                )
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The linked manager placement changed before dispatch.",
+                  });
+              }
+              if ("agentLifecycle" in command && command.agentLifecycle) {
+                const guard = command.agentLifecycle;
+                const project = commandReadModel.projects.find((p) => p.id === guard.projectId);
+                const target = commandReadModel.threads.find((t) => t.id === command.threadId);
+                const caller = guard.localCaller;
+                const actor = caller && commandReadModel.threads.find((t) => t.id === caller.id);
+                if (
+                  !project ||
+                  project.deletedAt != null ||
+                  !target ||
+                  target.projectId !== guard.projectId ||
+                  target.deletedAt != null ||
+                  target.archivedAt != null ||
+                  target.createdAt !== guard.createdAt ||
+                  project.assistant?.coordinatorThreadId === target.id ||
+                  (guard.oneOffOnly && target.pinnedAt != null) ||
+                  (caller &&
+                    !verifiedManager &&
+                    (!actor ||
+                      actor.deletedAt != null ||
+                      actor.archivedAt != null ||
+                      actor.createdAt !== caller.createdAt ||
+                      agentManagerRole(project, actor) !==
+                        (guard.oneOffOnly ? "standing" : "coordinator")))
+                ) {
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The agent or its management authority changed before dispatch.",
+                  });
+                }
+              }
+              // Only agent-driven settlement needs this stricter check. The user's
+              // Settle button can still dismiss an asynchronous question. Compact
+              // command snapshots may omit approvals and held deliveries.
+              if (
+                (command.type === "thread.settle" || command.type === "thread.archive") &&
+                (command.commandId.startsWith("mcp-agent-settle:") ||
+                  command.commandId.startsWith("cp-remote-settle:"))
+              ) {
+                const pending = yield* sql`
+                  SELECT 1 FROM projection_threads t WHERE t.thread_id = ${command.threadId}
+                    AND (t.pending_approval_count > 0 OR t.pending_user_input_count > 0
+                      OR (${command.type} = 'thread.archive' AND t.settled_at IS NULL)
+                      OR EXISTS (
+                        SELECT 1 FROM projection_thread_sessions s WHERE s.thread_id = t.thread_id
+                          AND s.status IN ('starting', 'running')
+                      )
+                      OR EXISTS (
+                        SELECT 1 FROM projection_turns p WHERE p.thread_id = t.thread_id
+                          AND p.turn_id IS NULL AND p.pending_message_id IS NOT NULL
+                          AND p.state = 'pending'
+                      ))
+                `;
+                if (
+                  pending.length ||
+                  threadBackgroundLiveness.getThreadBackgroundLiveness(command.threadId) !== null ||
+                  (yield* deliveries.hasHeldDelivery(command.threadId))
+                )
+                  return yield* new OrchestrationThreadSettleBlockedError({
+                    threadId: command.threadId,
+                  });
+              }
+              const firstAgentTurn =
+                command.type === "thread.turn.start" &&
+                command.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX);
+              const phaseTurn =
+                command.type === "thread.turn.start" &&
+                command.message.messageId.startsWith(phasePrefix);
+              if (admission && (firstAgentTurn || phaseTurn)) {
+                // Take SQLite's writer lock before establishing a read snapshot.
+                // The local command queue cannot serialize a second connection.
+                yield* sql`UPDATE agent_admission SET running = running WHERE 0`;
+                const concurrent = yield* replay;
+                if (concurrent) {
+                  return {
+                    committedEvents: [],
+                    attachmentCleanups: [],
+                    lastSequence: concurrent.sequence,
+                    nextCommandReadModel: commandReadModel,
+                  } as const;
+                }
+              }
               if (
                 envelope.command.type === "project.coordinator.restore" &&
                 envelope.movePermit?.projectId !== envelope.command.projectId
@@ -446,6 +750,190 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   return yield* new OrchestrationProjectMoveFencedError({ projectId });
                 }
               }
+              // A create can leave a durable shell after deferral or restart.
+              // Follow-ups, queue drains and alternate turn commands must not
+              // start it before the original reserved first message.
+              for (const event of eventBases) {
+                if (event.type !== "thread.turn-start-requested") continue;
+                const [shell] = yield* sql<{ command_id: string }>`
+                  SELECT created.command_id FROM orchestration_events created
+                  WHERE created.aggregate_kind = 'thread' AND created.stream_id = ${event.aggregateId}
+                    AND created.event_type = 'thread.created'
+                    AND created.command_id GLOB 'cp-agent-create:*'
+                    AND NOT EXISTS (
+                      SELECT 1 FROM orchestration_events started
+                      WHERE started.aggregate_kind = 'thread' AND started.stream_id = created.stream_id
+                        AND started.event_type = 'thread.turn-start-requested'
+                        AND started.sequence > created.sequence
+                    ) LIMIT 1
+                `;
+                if (
+                  shell &&
+                  (!firstAgentTurn ||
+                    command.threadId !== event.aggregateId ||
+                    command.message.messageId !==
+                      AGENT_FIRST_MESSAGE_PREFIX +
+                        shell.command_id.slice("cp-agent-create:".length))
+                )
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The agent is awaiting its original admitted first turn.",
+                  });
+              }
+              let finalCheck: Effect.Effect<string | null> | undefined;
+              if (envelope.managerPhaseApproval) {
+                const approval = envelope.managerPhaseApproval;
+                const owner =
+                  command.type === "thread.turn.start" &&
+                  !command.message.source &&
+                  (yield* sql`
+                  SELECT 1 FROM projection_projects p JOIN projection_threads t ON t.project_id=p.project_id
+                  WHERE p.project_id=${approval.projectId} AND p.deleted_at IS NULL
+                    AND json_extract(p.assistant_json,'$.coordinatorThreadId')=${command.threadId}
+                    AND json_extract(p.assistant_json,'$.archivedAt') IS NULL
+                    AND t.thread_id=${approval.managerId} AND t.pinned_at IS NOT NULL
+                    AND t.deleted_at IS NULL AND t.archived_at IS NULL`).length > 0;
+                if (
+                  !owner ||
+                  command.type !== "thread.turn.start" ||
+                  !(yield* managerPhases(sql).approve({
+                    ...approval,
+                    coordinatorId: command.threadId,
+                    decisionId: command.commandId,
+                  }))
+                )
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "Invalid or conflicting manager phase approval.",
+                  });
+              }
+              let phaseClaim: PhaseClaim | undefined;
+              if (phaseTurn) {
+                if (!envelope.managerPhaseStart)
+                  return yield* new AgentCapacityDeferred({
+                    detail: "Reserved manager phase request",
+                  });
+                if (threadBackgroundLiveness.getThreadBackgroundLiveness(command.threadId) !== null)
+                  return yield* new AgentCapacityDeferred({
+                    detail: "Manager has live background work",
+                  });
+                const id = command.message.messageId;
+                const phases = managerPhases(sql);
+                const reason = yield* phases.reason(id);
+                if (reason !== null) return yield* new AgentCapacityDeferred({ detail: reason });
+                const [grant] = yield* sql<{
+                  project_id: string;
+                  destination_id: string;
+                  decision_id: string;
+                }>`SELECT project_id,destination_id,decision_id FROM manager_phases
+                  WHERE request_id=${id} AND COALESCE(next_worker_id,manager_id)=${command.threadId} AND action=${command.message.text}
+                    AND source_json=${yield* encodePhaseValue(command.message.source ?? null)}`;
+                if (
+                  !grant ||
+                  String(command.commandId) !== String(id) ||
+                  command.message.attachments.length ||
+                  !admission
+                )
+                  return yield* new AgentCapacityDeferred({
+                    detail: "Unverified phase route or admission",
+                  });
+                const decision = yield* admission.inspect(grant.project_id);
+                if ("reason" in decision || decision.offer.environmentId !== grant.destination_id)
+                  return yield* new AgentCapacityDeferred({
+                    detail:
+                      "reason" in decision ? decision.reason : "Approved destination unavailable",
+                  });
+                const issued = yield* issuePhaseClaim(sql, {
+                  requestId: id,
+                  projectId: grant.project_id,
+                  decisionId: grant.decision_id,
+                  destinationId: decision.offer.environmentId,
+                  targetId: command.threadId,
+                });
+                if (!issued?.fresh)
+                  return yield* new AgentCapacityDeferred({
+                    detail: "Manager phase claim unavailable or already issued",
+                  });
+                phaseClaim = issued.claim;
+              }
+              if (firstAgentTurn || phaseTurn) {
+                const thread = commandReadModel.threads.find((t) => t.id === command.threadId);
+                // A deferred create can leave an empty shell visible to Stop.
+                // Receipt replay above still acknowledges an already accepted turn.
+                const stopped = yield* sql`
+                  SELECT 1 FROM orchestration_events
+                  WHERE aggregate_kind = 'thread' AND stream_id = ${command.threadId}
+                    AND event_type IN ('thread.session-stop-requested', 'thread.turn-interrupt-requested')
+                    AND sequence > (
+                      SELECT MAX(sequence) FROM orchestration_events
+                      WHERE aggregate_kind = 'thread' AND stream_id = ${command.threadId}
+                        AND event_type = 'thread.created'
+                    )
+                  LIMIT 1
+                `;
+                if (firstAgentTurn && stopped.length)
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The agent was stopped before its first turn.",
+                  });
+                const reservation =
+                  admission && thread
+                    ? yield* admission.reserve(
+                        thread.projectId,
+                        thread.id,
+                        command.message.messageId,
+                        envelope.agentEstimate,
+                      )
+                    : "capacity controller unavailable";
+                if (typeof reservation === "string")
+                  return yield* new AgentCapacityDeferred({ detail: reservation });
+                finalCheck = reservation((db) => {
+                  closeGate = () => db.close();
+                });
+              }
+              if (verifiedPlacements && statusCommand) {
+                const linked = verifiedPlacements.filter(
+                  (row) => row.statusOwnerId && row.creatorPlacement,
+                );
+                if (linked.length) {
+                  const changed = new OrchestrationCommandInvariantError({
+                    commandType: statusCommand.type,
+                    detail: "The Status caller or linked placement changed before dispatch.",
+                  });
+                  const actor = commandReadModel.threads.find(
+                    (thread) => thread.id === statusCommand.actorThreadId,
+                  );
+                  if (statusCommand.remoteActor) {
+                    const collision = yield* sql`SELECT 1 FROM projection_threads
+                      WHERE thread_id = ${statusCommand.actorThreadId}`;
+                    if (collision.length) return yield* changed;
+                  } else {
+                    const assistant = commandReadModel.projects.find(
+                      (project) => project.id === actor?.projectId,
+                    )?.assistant;
+                    if (!actor || !assistant) return yield* changed;
+                    const current = yield* sql`
+                      SELECT 1 FROM projection_threads t
+                      JOIN projection_projects p ON p.project_id = t.project_id
+                      WHERE t.thread_id = ${actor.id} AND t.created_at = ${actor.createdAt}
+                        AND t.project_id = ${actor.projectId} AND t.pinned_at IS ${actor.pinnedAt ?? null}
+                        AND t.deleted_at IS NULL AND t.settled_at IS NULL AND t.archived_at IS NULL
+                        AND p.deleted_at IS NULL AND json_extract(p.assistant_json, '$.archivedAt') IS NULL
+                        AND json_extract(p.assistant_json, '$.retiredAt') IS NULL
+                        AND json_extract(p.assistant_json, '$.scope') IS ${assistant.scope ?? null}
+                        AND json_extract(p.assistant_json, '$.coordinatorThreadId') = ${assistant.coordinatorThreadId}`;
+                    if (current.length !== 1) return yield* changed;
+                  }
+                  const records = yield* statusPlacements.pipe(Effect.mapError(() => changed));
+                  for (const child of linked) {
+                    const manager = verifiedPlacements.find(
+                      (r) => r.threadId === child.creatorThreadId,
+                    );
+                    if (!manager || !(yield* currentManagerCreator(sql, records, child, manager)))
+                      return yield* changed;
+                  }
+                }
+              }
               const committedEvents: OrchestrationEvent[] = [];
               const attachmentCleanups: Effect.Effect<void>[] = [];
               let nextCommandReadModel = commandReadModel;
@@ -456,6 +944,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
+                yield* recordPhaseEvent(sql, savedEvent, phaseClaim, envelope.metadata?.phaseDelivery);
+                if (admission && (yield* admission.reconcile(savedEvent))) releasedCapacity = true;
                 committedEvents.push(savedEvent);
               }
 
@@ -490,6 +980,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 `;
               }
 
+              if (finalCheck) {
+                const refusal = yield* finalCheck;
+                if (refusal) return yield* new AgentCapacityDeferred({ detail: refusal });
+              }
               return {
                 committedEvents,
                 attachmentCleanups,
@@ -499,6 +993,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             }),
           )
           .pipe(
+            Effect.ensuring(Effect.sync(() => closeGate())),
             Effect.catchTag("SqlError", (sqlError) =>
               Effect.fail(
                 toPersistenceSqlError("OrchestrationEngine.processEnvelope:transaction")(sqlError),
@@ -507,6 +1002,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           );
 
         commandReadModel = committedCommand.nextCommandReadModel;
+        if (admission && releasedCapacity) yield* admission.refill.notify;
         for (const cleanup of committedCommand.attachmentCleanups) {
           yield* cleanup;
         }
@@ -576,7 +1072,20 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               ),
             );
 
-            if (isOrchestrationCommandRejection(error)) {
+            // A refused cancellation must not consume the queued delivery's start ID.
+            const refusedDrop =
+              envelope.command.type === "thread.activity.append" &&
+              envelope.command.agentLifecycle &&
+              envelope.command.activity.kind === "agent-send.dropped";
+            const receiptProbe =
+              envelope.command.type === "thread.archive" && envelope.command.archiveReceiptOnly;
+            if (
+              isOrchestrationCommandRejection(error) &&
+              !refusedDrop &&
+              !receiptProbe &&
+              !staleResultBatch &&
+              !managerReplay
+            ) {
               yield* sql
                 .withTransaction(
                   Effect.gen(function* () {
@@ -641,8 +1150,28 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const dispatch: OrchestrationEngineShape["dispatch"] = (command, options) =>
     Effect.gen(function* () {
       const result = yield* Deferred.make<{ sequence: number }, OrchestrationDispatchError>();
+      // Peer I/O must finish before joining the serialized command queue.
+      const authority = Option.getOrUndefined(yield* Effect.serviceOption(PlacedManagerAuthority));
+      const manager = authority
+        ? yield* authority.validate.pipe(
+            Effect.mapError(
+              () =>
+                new OrchestrationCommandInvariantError({
+                  commandType: command.type,
+                  detail: "The linked manager is no longer available.",
+                }),
+            ),
+          )
+        : undefined;
       yield* Queue.offer(commandQueue, {
         command,
+        managerPhaseApproval: options?.managerPhaseApproval,
+        managerPhaseStart: options?.managerPhaseStart === true,
+        metadata: options?.metadata,
+        manager,
+        remoteManager: options?.remoteManager,
+        agentExecutionRole: options?.agentExecutionRole,
+        agentEstimate: options?.agentEstimate,
         origin: options?.origin,
         additionalAgentResults: options?.additionalAgentResults ?? [],
         canceledPushSequence: options?.canceledPushSequence,

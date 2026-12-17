@@ -1,3 +1,5 @@
+import { managerPhases } from "../../../orchestration/managerPhases.ts";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import {
   CommandId,
   EventId,
@@ -25,8 +27,10 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { hasCheckpointedEdit } from "../../../orchestration/ActivityPayloadProjection.ts";
+import { verifiedRemoteManager } from "../../../agentMachines/remoteManager.ts";
+import { callManagerHome } from "../agents/placedManagerClient.ts";
 import { readLocalPeer } from "../../../reach/placedAgentPeers.ts";
-import { AgentReadResult } from "../agents/tools.ts";
+import { AgentListResult, AgentReadResult } from "../agents/tools.ts";
 import { capAgentReadTurns } from "../agents/agentScope.ts";
 import * as Option from "effect/Option";
 
@@ -79,7 +83,7 @@ import {
   AgentPeer,
   type AgentPeerRole,
   type ThreadSendInput,
-  type ThreadSendResult as ThreadSendResultShape,
+  ThreadSendResult,
 } from "./tools.ts";
 
 /** A thread in a Project with a live coordinator, and that Project. */
@@ -90,7 +94,15 @@ interface PeerScope {
   readonly homeOnly?: boolean;
 }
 
+type DirectHome = {
+  origin: string;
+  home: string;
+  destination: string;
+  target: string;
+  move_id: string;
+};
 interface HomePeer {
+  readonly direct?: DirectHome;
   readonly kind: "home";
   readonly machine: ReachMachine;
   readonly peer: AgentPeer;
@@ -100,6 +112,8 @@ type PeerTarget =
   | HomePeer
   | { readonly kind: "local"; readonly thread: OrchestrationThreadShell }
   | { readonly kind: "remote"; readonly record: RemoteAgentRecord };
+
+const encodeManagedSendKey = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 const isOpenRemote = (record: RemoteAgentRecord) =>
   record.state === "open" || record.state === "pending";
@@ -111,8 +125,11 @@ const make = Effect.gen(function* () {
   const messageRows = yield* ProjectionThreadMessageRepository;
   const lineage = yield* AgentLineage;
   const crypto = yield* Crypto.Crypto;
+  const sql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
   const remote = yield* RemoteAgents;
   const reach = yield* Reach;
+  const workerSql = yield* Effect.serviceOption(SqlClient.SqlClient);
+  const phaseDb = Option.getOrNull(workerSql);
 
   const randomUuid = crypto.randomUUIDv4.pipe(Effect.orDie);
   const mintId = (tag: string, threadId: ThreadId) =>
@@ -126,6 +143,7 @@ const make = Effect.gen(function* () {
     target: ThreadId,
     turnId: TurnId,
     proof: { editTurn: TurnId } | { question: MessageId },
+    refusal?: string,
   ) {
     const id = EventId.make(yield* randomUuid);
     const createdAt = DateTime.formatIso(yield* DateTime.now);
@@ -136,7 +154,9 @@ const make = Effect.gen(function* () {
         commandId: CommandId.make(
           "editTurn" in proof
             ? `cp-revision:${target}:${proof.editTurn}`
-            : `cp-clarification:${target}:${proof.question}`,
+            : refusal
+              ? `cp-clarification-retry:${refusal}`
+              : `cp-clarification:${target}:${proof.question}`,
         ),
         activity: {
           id,
@@ -156,12 +176,14 @@ const make = Effect.gen(function* () {
     const event = Option.getOrUndefined(
       yield* toSendFailure(engine.readEvents(receipt.sequence - 1, 1).pipe(Stream.runHead)),
     );
-    return event?.type === "thread.activity-appended" && event.payload.activity.id === id;
+    return event?.type === "thread.activity-appended" && event.payload.activity.id === id
+      ? id
+      : null;
   });
 
   // Follow the adopted message, never a newer queued message or transcript
   // text. An unprompted continuation inherits the last prompted turn.
-  const replyRoute = Effect.fn("ThreadsToolkit.replyRoute")(function* (
+  const resolveReply = Effect.fn("ThreadsToolkit.replyRoute")(function* (
     sender: OrchestrationThreadShell,
     target: ThreadId,
     title: string,
@@ -223,7 +245,7 @@ const make = Effect.gen(function* () {
               messageId.startsWith(prefix),
             )))
     )
-      return {};
+      return { route: {} };
 
     const agent = source?.kind === "agent" ? source : undefined;
     const from = agent?.threadId;
@@ -264,7 +286,7 @@ const make = Effect.gen(function* () {
           (messageId.startsWith("cp-agent-message:") ||
             (messageId.startsWith("cp-remote-send:") && !isRemotePeerRequestId(messageId)))))
     ) {
-      return { replyPath, clarificationOf: messageId };
+      return { route: { replyPath, clarificationOf: messageId } };
     }
     const assignment = agent?.clarificationOf;
     if (
@@ -299,7 +321,7 @@ const make = Effect.gen(function* () {
           request.source.replyTo === sender.id &&
           (yield* claimReply(sender.id, target, active, { question: messageId }))
         )
-          return { replyPath };
+          return { route: { replyPath } };
       }
       if (peer.kind === "remote") {
         const request = peer.record.inFlight;
@@ -308,18 +330,44 @@ const make = Effect.gen(function* () {
           request.replyTo === sender.id &&
           !request.suppressed &&
           !request.noResult &&
-          request.answeredPeerMessageId !== messageId &&
-          (yield* claimReply(sender.id, target, active, { question: messageId }))
+          request.answeredPeerMessageId !== messageId
         ) {
-          return { replyPath, requiredAnswer: { assignment, question: messageId } };
+          // Each confirmed refusal grants one new claim. Concurrent callers
+          // compete for the same durable command even after a restart.
+          const [refusal] = sql
+            ? yield* toSendFailure(sql<{ activity_id: string }>`
+            SELECT a.activity_id FROM projection_thread_activities a
+            JOIN orchestration_command_receipts r ON r.command_id = a.activity_id
+            WHERE a.thread_id = ${sender.id} AND a.kind = 'agent-reply.clarification-refused'
+              AND json_extract(a.payload_json, '$.target') = ${target}
+              AND json_extract(a.payload_json, '$.question') = ${messageId}
+              AND json_extract(a.payload_json, '$.assignment') = ${assignment}
+              AND r.status = 'accepted' AND r.aggregate_id = a.thread_id
+            ORDER BY r.result_sequence DESC LIMIT 1
+          `)
+            : [];
+          const claim = yield* claimReply(
+            sender.id,
+            target,
+            active,
+            { question: messageId },
+            refusal?.activity_id,
+          );
+          if (claim)
+            return {
+              claim: { id: claim, turnId: active },
+              route: { replyPath, requiredAnswer: { assignment, question: messageId } },
+            };
         }
       }
     }
     if (valid && (!repeated || clarifying) && !returning) {
+      const parent =
+        managedRequest === "local" && !push && agent?.replyTo === from ? messageId : undefined;
       if (!agent?.replyPath && agent?.replyTo === target && from === target) {
-        return { replyPath: [sender.id] };
+        return { parent, route: { replyPath: [sender.id] } };
       }
-      return { replyPath };
+      return { parent, route: { replyPath } };
     }
     if (
       valid &&
@@ -383,7 +431,7 @@ const make = Effect.gen(function* () {
           editTurn = binding.turnId;
       }
       if (editTurn && (yield* claimReply(sender.id, target, turnId, { editTurn })))
-        return { replyPath, revisionOf: editTurn };
+        return { route: { replyPath, revisionOf: editTurn } };
     }
     // One durable, non-waking explanation per offending edge and triggering
     // turn. Retrying with a new tool-call id cannot extend that same cycle.
@@ -413,6 +461,9 @@ const make = Effect.gen(function* () {
     );
     return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
   });
+
+  const replyRoute = (...args: Parameters<typeof resolveReply>) =>
+    resolveReply(...args).pipe(Effect.map((reply) => reply.route));
 
   const resolveTarget = Effect.fn("ThreadsToolkit.resolveTarget")(function* (
     input: ThreadSendInput,
@@ -595,16 +646,21 @@ const make = Effect.gen(function* () {
     sender: OrchestrationThreadShell,
     input: Record<string, unknown>,
     schema: Schema.Codec<A, I>,
+    direct?: DirectHome,
   ) =>
     reach.call(
       machine,
-      "agent.peers",
-      { ...input, threadId: sender.id, projectId: sender.projectId },
+      direct ? "agent.movedPeers" : "agent.peers",
+      { ...direct, ...input, threadId: sender.id, projectId: sender.projectId },
       { threadId: sender.id, threadTitle: "" },
       schema,
     );
 
-  const homePeers = (sender: OrchestrationThreadShell, homeId?: string | null) =>
+  const homePeers = (
+    sender: OrchestrationThreadShell,
+    homeId?: string | null,
+    direct?: DirectHome,
+  ) =>
     Effect.gen(function* () {
       const groups = yield* Effect.forEach(
         (yield* reach.machines).filter((machine) => !homeId || machine.id === homeId),
@@ -614,10 +670,12 @@ const make = Effect.gen(function* () {
             sender,
             { action: "list" },
             Schema.Struct({ peers: Schema.Array(AgentPeer) }),
+            direct,
           ).pipe(
             Effect.map(({ peers }) =>
               peers.map((peer) => ({
                 kind: "home" as const,
+                ...(direct ? { direct } : {}),
                 machine,
                 peer: { ...peer, machine: peer.machine ?? machine.label },
               })),
@@ -662,7 +720,19 @@ const make = Effect.gen(function* () {
     if (!project || project.assistant?.archivedAt != null)
       return yield* new PeerMessagingUnavailableError({});
     const placed = yield* placementHomeOf(sender);
-    const homes = placed ? yield* homePeers(sender, placed.machineId) : [];
+    // Resolve once for this operation. Only list discovery can fall back to
+    // the original home. Never replay a send on an ambiguous response.
+    let homes: readonly HomePeer[] = [];
+    if (placed?.machineId && placed.projectId && Option.isSome(workerSql)) {
+      const [direct] = yield* workerSql.value<DirectHome>`
+        SELECT origin, home, destination, target, move_id FROM worker_return_routes
+        WHERE thread_id=${sender.id} AND worker_project=${sender.projectId}
+          AND origin=${placed.machineId} AND home=${placed.projectId}`.pipe(
+        Effect.mapError((cause) => new ThreadSendFailedError({ cause })),
+      );
+      if (direct) homes = yield* homePeers(sender, direct.destination, direct);
+    }
+    if (!homes.length && placed) homes = yield* homePeers(sender, placed.machineId);
     const scope = peerScopeOf(sender, project);
     if (homes.length > 0 || placed || scope === null) {
       const coordinator = homes.find((item) => item.peer.role === "coordinator");
@@ -826,6 +896,7 @@ const make = Effect.gen(function* () {
           )),
         },
         AgentMessageResult,
+        target.direct,
       ).pipe(
         Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
       );
@@ -847,9 +918,10 @@ const make = Effect.gen(function* () {
       // A linked machine cannot call back into this one, so its reply comes back as a result.
       const text = formatPeerMessage({ ...header, resultReturns: true });
       const receiptId = yield* randomUuid;
+      const reply = yield* resolveReply(sender, toId, record.title, undefined, target);
       const { queued, duplicate, messageId } = yield* remote
         .send(record, {
-          ...(yield* replyRoute(sender, toId, record.title, undefined, target)),
+          ...reply.route,
           text,
           sender: { id: sender.id, title: sender.title },
           replyTo: sender.id,
@@ -859,6 +931,29 @@ const make = Effect.gen(function* () {
           receiptId,
         })
         .pipe(
+          // Only a matched rejected turn receipt or a cached pre-dispatch
+          // refusal proves nonacceptance. Never reopen on transport failure.
+          Effect.tapError((error) => {
+            if (!("claim" in reply) || !error.turnRefused) return Effect.void;
+            const id = `cp-clarification-refused:${reply.claim.id}`;
+            return toSendFailure(
+              engine.dispatch({
+                type: "thread.activity.append",
+                threadId: sender.id,
+                commandId: CommandId.make(id),
+                activity: {
+                  id: EventId.make(id),
+                  kind: "agent-reply.clarification-refused",
+                  tone: "info",
+                  summary: "Worker clarification was refused before delivery",
+                  payload: { target: toId, ...reply.route.requiredAnswer },
+                  turnId: reply.claim.turnId,
+                  createdAt,
+                },
+                createdAt,
+              }),
+            );
+          }),
           Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
         );
       const coordinatorNotified =
@@ -992,7 +1087,7 @@ const make = Effect.gen(function* () {
     sender: OrchestrationThreadShell,
   ) {
     const ref = (input.threadId ?? input.threadTitle ?? "").trim();
-    if (ref.length === 0) return Option.none<ThreadSendResultShape>();
+    if (ref.length === 0) return Option.none<ThreadSendResult>();
     const callerRef = { threadId: sender.id as string, threadTitle: sender.title };
     const home = Option.getOrUndefined(
       yield* snapshots
@@ -1004,7 +1099,7 @@ const make = Effect.gen(function* () {
     /** Nothing matched, but a machine that might have it did not answer: say so. */
     const unanswered = (machines: ReadonlyArray<ReachMachine>, what: string) =>
       Effect.gen(function* () {
-        if (machines.length === 0) return Option.none<ThreadSendResultShape>();
+        if (machines.length === 0) return Option.none<ThreadSendResult>();
         const details = yield* Effect.forEach(machines, (machine) =>
           reach
             .healthOf(machine.id)
@@ -1039,7 +1134,7 @@ const make = Effect.gen(function* () {
           .pipe(
             Effect.mapError(failed),
             Effect.map((sent) =>
-              Option.some<ThreadSendResultShape>({
+              Option.some<ThreadSendResult>({
                 threadId: ThreadId.make(sent.threadId),
                 threadTitle: `${sent.threadTitle} (on ${machine.label})`,
                 queued: sent.queued,
@@ -1070,7 +1165,7 @@ const make = Effect.gen(function* () {
       ref.localeCompare("Assistant", undefined, { sensitivity: "accent" }) === 0;
     const assistant = yield* reach.findAssistant;
     if (Option.isNone(assistant)) {
-      if (!namesAssistantTitle) return Option.none<ThreadSendResultShape>();
+      if (!namesAssistantTitle) return Option.none<ThreadSendResult>();
       const silent: Array<ReachMachine> = [];
       for (const machine of yield* reach.machines) {
         const health = yield* reach.healthOf(machine.id);
@@ -1079,7 +1174,7 @@ const make = Effect.gen(function* () {
       return yield* unanswered(silent, "Assistant");
     }
     const namesAssistant = ref === assistant.value.threadId || namesAssistantTitle;
-    if (!namesAssistant) return Option.none<ThreadSendResultShape>();
+    if (!namesAssistant) return Option.none<ThreadSendResult>();
     return yield* send(
       { id: assistant.value.machineId, label: assistant.value.machineLabel },
       assistant.value.threadId,
@@ -1107,9 +1202,107 @@ const make = Effect.gen(function* () {
             cause: new Error("Sender thread was not found."),
           });
         }
+        if (input.approvedPhaseId !== undefined) {
+          const denied = () =>
+            new ThreadSendFailedError({
+              detail: "No matching approved local manager phase",
+              cause: new Error("Phase unavailable"),
+            });
+          if (
+            !phaseDb ||
+            !input.threadId ||
+            input.threadTitle ||
+            (yield* placementHomeOf(sender.value))
+          )
+            return yield* denied();
+          const target = Option.getOrNull(
+            yield* toSendFailure(snapshots.getThreadShellById(input.threadId)),
+          );
+          const project = Option.getOrUndefined(
+            yield* toSendFailure(snapshots.getProjectShellById(sender.value.projectId)),
+          );
+          if (
+            !target ||
+            target.id === sender.value.id ||
+            target.projectId !== sender.value.projectId ||
+            !project?.assistant ||
+            (target.pinnedAt
+              ? project.assistant.coordinatorThreadId !== sender.value.id
+              : agentManagerRole(project, sender.value) !== "standing") ||
+            (yield* placementHomeOf(target))
+          )
+            return yield* denied();
+          const route = yield* toSendFailure(
+            routeInProject(sender.value, target, project, DateTime.formatIso(yield* DateTime.now)),
+          );
+          if (route?.replyTo !== sender.value.id) return yield* denied();
+          const source: OrchestrationAgentMessageSource = {
+            kind: "agent",
+            threadId: sender.value.id,
+            threadTitle: sender.value.title,
+            replyPath: [sender.value.id],
+            ...(yield* replyRoute(sender.value, target.id, target.title, "local")),
+            replyTo: sender.value.id,
+          };
+          if (
+            !(yield* toSendFailure(
+              managerPhases(phaseDb).bind(
+                input.approvedPhaseId,
+                project.id,
+                target.id,
+                input.message,
+                source,
+              ),
+            ))
+          )
+            return yield* denied();
+          return { threadId: target.id, threadTitle: target.title, queued: true };
+        }
         if (yield* placementHomeOf(sender.value)) {
           const ref = input.threadId ?? input.threadTitle;
           if (!ref) return yield* new ThreadSendTargetMissingError({});
+          const manager =
+            sql && sender.value.pinnedAt
+              ? yield* verifiedRemoteManager(sql, sender.value.id)
+              : null;
+          if (manager) {
+            yield* McpInvocationContext.requireMcpCapability("agents");
+            const failed = (cause: Error) =>
+              new ThreadSendFailedError({ cause, detail: cause.message });
+            let threadId = input.threadId;
+            if (!threadId) {
+              const list = yield* callManagerHome(
+                reach,
+                sender.value,
+                manager,
+                { op: "list", input: { includeSettled: true } },
+                AgentListResult,
+              ).pipe(Effect.mapError(failed));
+              const matches = list.agents.filter(
+                (agent) =>
+                  agent.title.localeCompare(ref.trim(), undefined, { sensitivity: "accent" }) === 0,
+              );
+              if (!matches.length) return yield* new ThreadSendTargetNotFoundError({ query: ref });
+              if (matches.length !== 1)
+                return yield* new ThreadSendTargetAmbiguousError({ title: ref });
+              threadId = matches[0]!.threadId;
+            }
+            const route = yield* replyRoute(sender.value, threadId, ref);
+            return yield* callManagerHome(
+              reach,
+              sender.value,
+              manager,
+              {
+                op: "send",
+                input: {
+                  threadId,
+                  message: input.message,
+                  replyPath: route.replyPath ?? [sender.value.id],
+                },
+              },
+              ThreadSendResult,
+            ).pipe(Effect.mapError(failed));
+          }
           return yield* toSendFailure(
             Effect.gen(function* () {
               const { scope, homes } = yield* requirePeerScope();
@@ -1194,56 +1387,92 @@ const make = Effect.gen(function* () {
           );
           return { threadId: sent.threadId, threadTitle: sent.title, queued: sent.queued };
         }
+        const reply = yield* resolveReply(
+          sender.value,
+          target.id,
+          target.title,
+          route?.replyTo === sender.value.id ? "local" : undefined,
+        );
         const source: OrchestrationAgentMessageSource = {
           kind: "agent",
           threadId: sender.value.id,
           threadTitle: sender.value.title,
-          ...(yield* replyRoute(
-            sender.value,
-            target.id,
-            target.title,
-            route?.replyTo === sender.value.id ? "local" : undefined,
-          )),
+          ...reply.route,
           ...(workerId !== null ? { handoffWorkerId: workerId } : {}),
           ...(route?.replyTo !== undefined ? { replyTo: route.replyTo } : {}),
         };
-        if (route !== null && !route.idle) {
-          // Held: the AgentCompletionReactor starts it once the target is idle.
-          const id = agentSendId(target.id, yield* randomUuid);
-          yield* toSendFailure(
-            engine.dispatch({
-              type: "thread.message.user.append",
-              commandId: CommandId.make(id),
-              threadId: target.id,
-              message: {
-                messageId: MessageId.make(id),
-                text,
-                attachments: [],
-                source,
-              },
-              createdAt,
-            }),
-          );
-          return { threadId: target.id, threadTitle: target.title, queued: true };
-        }
-        yield* toSendFailure(
-          engine.dispatch({
-            type: "thread.turn.start",
-            commandId: CommandId.make(yield* mintId("mcp-thread-send", target.id)),
-            threadId: target.id,
-            message: {
-              messageId: MessageId.make(yield* mintId("agent-message", target.id)),
-              role: "user",
-              text,
-              attachments: [],
-              source,
-            },
-            runtimeMode: target.runtimeMode,
-            interactionMode: target.interactionMode,
-            createdAt,
-          }),
+        // A retry may see a busy worker because the first call started it. Use
+        // one command receipt across both paths, scoped to the adopted request.
+        const queued = route !== null && !route.idle;
+        const id = queued
+          ? agentSendId(target.id, yield* randomUuid)
+          : yield* mintId("agent-message", target.id);
+        const parent = "parent" in reply ? reply.parent : undefined;
+        const commandId = CommandId.make(
+          parent
+            ? "cp-managed-send:" +
+                (yield* crypto
+                  .digest(
+                    "SHA-256",
+                    new TextEncoder().encode(
+                      yield* encodeManagedSendKey([
+                        sender.value.id,
+                        parent,
+                        target.id,
+                        workerId,
+                        text,
+                      ]).pipe(Effect.orDie),
+                    ),
+                  )
+                  .pipe(
+                    Effect.map((bytes) => Buffer.from(bytes).toString("hex")),
+                    Effect.orDie,
+                  ))
+            : queued
+              ? id
+              : yield* mintId("mcp-thread-send", target.id),
         );
-        return { threadId: target.id, threadTitle: target.title, queued: false };
+        const message = { messageId: MessageId.make(id), text, attachments: [], source };
+        const receipt = yield* toSendFailure(
+          engine.dispatch(
+            queued
+              ? {
+                  type: "thread.message.user.append",
+                  commandId,
+                  threadId: target.id,
+                  message,
+                  createdAt,
+                }
+              : {
+                  type: "thread.turn.start",
+                  commandId,
+                  threadId: target.id,
+                  message: { ...message, role: "user" },
+                  runtimeMode: target.runtimeMode,
+                  interactionMode: target.interactionMode,
+                  createdAt,
+                },
+          ),
+        );
+        if (!parent) return { threadId: target.id, threadTitle: target.title, queued };
+        // Report the original outcome even if the worker has since changed state.
+        const event = Option.getOrUndefined(
+          yield* toSendFailure(engine.readEvents(receipt.sequence - 1, 1).pipe(Stream.runHead)),
+        );
+        if (
+          event?.commandId !== commandId ||
+          (event.type !== "thread.message-sent" && event.type !== "thread.turn-start-requested") ||
+          event.payload.threadId !== target.id
+        ) {
+          const detail =
+            "Could not verify the original managed send. Check the worker before continuing.";
+          return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+        }
+        return {
+          threadId: target.id,
+          threadTitle: target.title,
+          queued: event.type === "thread.message-sent",
+        };
       }),
 
     cp_agent_message: (input) =>
@@ -1268,6 +1497,7 @@ const make = Effect.gen(function* () {
             scope.sender,
             { action: "read", target: { agent: target.peer.threadId, turns: limit } },
             AgentReadResult,
+            target.direct,
           ).pipe(Effect.mapError(fail));
         if (target.kind === "local")
           return yield* readLocalPeer(snapshots, scope.project.id, target.thread.id, limit).pipe(
@@ -1309,7 +1539,11 @@ const make = Effect.gen(function* () {
             phase,
             machine: record.machineLabel,
           }));
+        const phases = phaseDb
+          ? yield* toSendFailure(managerPhases(phaseDb).evidence(scope.project.id, scope.sender.id))
+          : [];
         return {
+          ...(phases.length ? { managerPhases: phases } : {}),
           self: {
             threadId: scope.sender.id,
             title: scope.sender.title,

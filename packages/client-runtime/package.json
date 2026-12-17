@@ -3,6 +3,9 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./testing/s4-journey": {
+      "types": "./src/testing/s4Journey.ts"
+    },
     "./claude-plans": {
       "types": "./src/claudePlans.ts",
       "default": "./src/claudePlans.ts"

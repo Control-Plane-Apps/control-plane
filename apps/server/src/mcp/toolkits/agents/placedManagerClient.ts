@@ -1,0 +1,133 @@
+import type { OrchestrationThreadShell, RemoteManagerIdentity } from "@t3tools/contracts";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import type * as Schema from "effect/Schema";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { verifiedRemoteManager } from "../../../agentMachines/remoteManager.ts";
+import { ProjectionSnapshotQuery } from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { Reach, type ReachShape } from "../../../reach/Reach.ts";
+import type {
+  PlacedManagerOperation,
+  PlacedManagerRequest,
+} from "../../../reach/placedManagerProtocol.ts";
+import { McpInvocationContext, requireMcpCapability } from "../../McpInvocationContext.ts";
+import { PlacedManagerAuthority } from "./placedManagerAuthority.ts";
+import {
+  type AgentCreateInput,
+  AgentCreateResult,
+  type AgentListInput,
+  AgentListResult,
+  type AgentReadInput,
+  AgentReadResult,
+  type AgentSettleInput,
+  AgentSettleResult,
+  type AgentStopInput,
+  AgentStopResult,
+  type AgentToolError,
+  AgentToolFailedError,
+  AgentsUnavailableError,
+} from "./tools.ts";
+
+export const callManagerHome = <A, I>(
+  reach: ReachShape,
+  thread: OrchestrationThreadShell,
+  home: RemoteManagerIdentity,
+  operation: PlacedManagerOperation,
+  result: Schema.Codec<A, I>,
+) =>
+  Effect.gen(function* () {
+    const machine = (yield* reach.machines).find((m) => m.id === home.machineId);
+    if (!machine || thread.archivedAt || thread.settledAt || !thread.pinnedAt)
+      return yield* new AgentsUnavailableError();
+    const request: PlacedManagerRequest = {
+      action: "manage",
+      threadId: thread.id,
+      projectId: thread.projectId,
+      createdAt: thread.createdAt,
+      homeProjectId: home.projectId,
+      creatorThreadId: home.creatorThreadId,
+      operation,
+    };
+    return yield* reach
+      .call(
+        machine,
+        "agent.peers",
+        request,
+        { threadId: thread.id, threadTitle: thread.title },
+        result,
+        { fresh: true, timeout: Duration.minutes(2) },
+      )
+      .pipe(Effect.mapError((cause) => new AgentToolFailedError({ detail: cause.detail })));
+  });
+
+type Handler<Input, Result> = (input: Input) => Effect.Effect<Result, AgentToolError>;
+export interface ManagerHandlers {
+  readonly cp_agent_create: Handler<AgentCreateInput, AgentCreateResult>;
+  readonly cp_agent_list: Handler<AgentListInput, AgentListResult>;
+  readonly cp_agent_read: Handler<AgentReadInput, AgentReadResult>;
+  readonly cp_agent_stop: Handler<AgentStopInput, AgentStopResult>;
+  readonly cp_agent_settle: Handler<AgentSettleInput, AgentSettleResult>;
+}
+
+/** Only these five tools cross the link. All other handlers retain their local capability checks. */
+export const wrapPlacedManagerHandlers = <H extends ManagerHandlers>(handlers: H) =>
+  Effect.gen(function* () {
+    const snapshots = yield* ProjectionSnapshotQuery;
+    const sql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
+    const reach = yield* Reach;
+    const route =
+      <Input, Result, Encoded>(
+        local: Handler<Input, Result>,
+        operation: (input: Input) => PlacedManagerOperation,
+        schema: Schema.Codec<Result, Encoded>,
+      ): Handler<Input, Result> =>
+      (input) =>
+        Effect.gen(function* () {
+          if (Option.isSome(yield* Effect.serviceOption(PlacedManagerAuthority)))
+            return yield* local(input);
+          const invocation = yield* Effect.serviceOption(McpInvocationContext);
+          if (Option.isNone(invocation)) return yield* new AgentsUnavailableError();
+          const { threadId } = yield* requireMcpCapability("agents").pipe(
+            Effect.provideService(McpInvocationContext, invocation.value),
+          );
+          if (!sql) return yield* local(input);
+          const thread = Option.getOrNull(
+            yield* snapshots
+              .getThreadShellById(threadId)
+              .pipe(Effect.mapError(() => new AgentsUnavailableError())),
+          );
+          if (!thread?.pinnedAt) return yield* local(input);
+          const home = yield* verifiedRemoteManager(sql, threadId);
+          if (!home) return yield* local(input);
+          return yield* callManagerHome(reach, thread, home, operation(input), schema);
+        });
+    return {
+      ...handlers,
+      cp_agent_create: route(
+        handlers.cp_agent_create,
+        (input) => ({ op: "create", input }),
+        AgentCreateResult,
+      ),
+      cp_agent_list: route(
+        handlers.cp_agent_list,
+        (input) => ({ op: "list", input }),
+        AgentListResult,
+      ),
+      cp_agent_read: route(
+        handlers.cp_agent_read,
+        (input) => ({ op: "read", input }),
+        AgentReadResult,
+      ),
+      cp_agent_stop: route(
+        handlers.cp_agent_stop,
+        (input) => ({ op: "stop", input }),
+        AgentStopResult,
+      ),
+      cp_agent_settle: route(
+        handlers.cp_agent_settle,
+        (input) => ({ op: "settle", input }),
+        AgentSettleResult,
+      ),
+    };
+  });

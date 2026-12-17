@@ -1,4 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import { publishCapacity, replaceDecision } from "../../../scripts/publish-agent-capacity.ts";
+import { G, office, mac, target as destination } from "../../../scripts/agent-capacity.fixtures.ts";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -6,6 +9,7 @@ import * as NodePath from "node:path";
 
 import {
   ApprovalRequestId,
+  EnvironmentId,
   EventId,
   CheckpointRef,
   CommandId,
@@ -21,6 +25,8 @@ import {
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as Clock from "effect/Clock";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Metric from "effect/Metric";
@@ -60,8 +66,23 @@ import {
   type OrchestrationProjectionPipelineShape,
 } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
+import { agentStopId } from "../agentProtocol.ts";
+import { PlacedManagerAuthority } from "../../mcp/toolkits/agents/placedManagerAuthority.ts";
+import { RemoteAgentStore } from "../../agentMachines/RemoteAgentStore.ts";
+import {
+  makePeerThread,
+  makeRecord,
+  MemoryRemoteAgentStore,
+  peerProject,
+} from "../../agentMachines/testFixtures.ts";
+import { verifiedRemoteManager } from "../../agentMachines/remoteManager.ts";
+import { AgentAdmission, admissionLayer } from "../../agentMachines/admission.ts";
+import { ServerEnvironment } from "../../environment/ServerEnvironment.ts";
 import { ServerConfig } from "../../config.ts";
 
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const liveClock = Clock.Clock.defaultValue();
+const wallTime = () => liveClock.currentTimeMillisUnsafe();
 const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asMessageId = (value: string): MessageId => MessageId.make(value);
 const asTurnId = (value: string): TurnId => TurnId.make(value);
@@ -96,6 +117,15 @@ function makeOrchestrationLayer(
           )
         : RepositoryIdentityResolver.layer,
     ),
+    Layer.provideMerge(
+      admissionLayer.pipe(
+        Layer.provide(
+          Layer.mock(ServerEnvironment)({
+            getEnvironmentId: Effect.succeed("test-host" as never),
+          }),
+        ),
+      ),
+    ),
     Layer.provideMerge(persistence),
     Layer.provideMerge(ServerConfigLayer),
     Layer.provideMerge(NodeServices.layer),
@@ -113,6 +143,8 @@ async function createOrchestrationSystem(
   const snapshotQuery = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
   return {
     engine,
+    admission: await runtime.runPromise(Effect.service(AgentAdmission)),
+    stateDir: (await runtime.runPromise(Effect.service(ServerConfig))).stateDir,
     readModel: () => runtime.runPromise(snapshotQuery.getSnapshot()),
     readThread: (threadId: ThreadId) =>
       runtime.runPromise(snapshotQuery.getThreadDetailById(threadId)),
@@ -137,6 +169,1007 @@ const hasMetricSnapshot = (
   );
 
 describe("OrchestrationEngine", () => {
+  effectIt.effect("limits a verified absent manager to its own live one-off children", () =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const store = yield* RemoteAgentStore;
+      const projectId = peerProject.id;
+      const parent = makeRecord({
+        manager: true,
+        homeProjectId: projectId,
+        peerProjectId: "destination",
+        creatorThreadId: "peer-coordinator",
+      });
+      yield* store.put(parent);
+      const caller = makePeerThread(parent.threadId, {
+        projectId,
+        createdAt: parent.createdAt,
+        pinnedAt: parent.createdAt,
+      });
+      const authority = {
+        validate: Effect.succeed({
+          machineId: parent.machineId,
+          peerProjectId: parent.peerProjectId,
+          project: peerProject,
+          environmentId: EnvironmentId.make("home"),
+          invocation: null,
+          role: "standing" as const,
+          caller,
+          revalidate: Effect.void,
+        }),
+      };
+      const asManager = (command: OrchestrationCommand) =>
+        engine.dispatch(command).pipe(Effect.provideService(PlacedManagerAuthority, authority));
+      yield* engine.dispatch({
+        type: "project.create",
+        projectId,
+        commandId: CommandId.make("home-project"),
+        title: peerProject.title,
+        workspaceRoot: peerProject.workspaceRoot,
+        createdAt: now(),
+      });
+      const create = (id: string) => ({
+        type: "thread.create" as const,
+        projectId,
+        threadId: ThreadId.make(id),
+        commandId: CommandId.make("create-" + id),
+        title: id,
+        createdAt: now(),
+        modelSelection: caller.modelSelection,
+        runtimeMode: caller.runtimeMode,
+        interactionMode: "default" as const,
+        branch: null,
+        worktreePath: null,
+      });
+      yield* engine.dispatch(create(parent.creatorThreadId));
+      yield* engine.dispatch({
+        type: "project.meta.update",
+        projectId,
+        commandId: CommandId.make("home-coordinator"),
+        assistant: { coordinatorThreadId: ThreadId.make(parent.creatorThreadId) },
+      });
+      yield* engine.dispatch(create("other"));
+      yield* asManager({ ...create("child"), createdByThreadId: caller.id });
+      const settle = (id: string, key: string) => ({
+        type: "thread.settle" as const,
+        commandId: CommandId.make(key),
+        threadId: ThreadId.make(id),
+        agentLifecycle: {
+          projectId,
+          createdAt: now(),
+          oneOffOnly: true,
+          localCaller: { id: caller.id, createdAt: caller.createdAt },
+        },
+      });
+      yield* Effect.flip(engine.dispatch(settle("child", "no-authority")));
+      yield* Effect.flip(asManager(settle("other", "unrelated")));
+      yield* asManager(settle("child", "owned"));
+      yield* store.put({ ...parent, manager: false });
+      yield* Effect.flip(asManager({ ...create("after-revocation"), createdByThreadId: caller.id }));
+    }).pipe(Effect.provide(makeOrchestrationLayer().pipe(Layer.provideMerge(MemoryRemoteAgentStore)))),
+  );
+
+  it("persists only a verified linked manager, preserves settlement and revokes on unpin", async () => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "manager-identity-"));
+    const db = NodePath.join(dir, "state.sqlite");
+    let system = await createOrchestrationSystem(db);
+    const projectId = ProjectId.make("workspace");
+    const manager = {
+      machineId: "home",
+      projectId: ProjectId.make("home-project"),
+      creatorThreadId: ThreadId.make("coordinator"),
+    };
+    const create = (id: string) => ({
+      type: "thread.create" as const,
+      projectId,
+      threadId: ThreadId.make(id),
+      commandId: CommandId.make(`cp-agent-create:coordinator:${id}`),
+      title: "manager: review",
+      createdAt: now(),
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+      runtimeMode: "approval-required" as const,
+      interactionMode: "default" as const,
+      branch: null,
+      worktreePath: null,
+    });
+    const dispatch = (command: OrchestrationCommand) => system.run(system.engine.dispatch(command));
+    const grant = (id: string) =>
+      system.run(system.engine.dispatch(create(id), { remoteManager: manager }));
+    const verify = (id: string) =>
+      system.run(Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        verifiedRemoteManager(sql, ThreadId.make(id)),
+      ));
+    const assign = (id: string, machineId = manager.machineId) =>
+      dispatch({
+        type: "thread.message.user.append",
+        threadId: ThreadId.make(id),
+        commandId: CommandId.make(`assign:${id}`),
+        message: {
+          messageId: MessageId.make(`cp-agent-message:coordinator:${id}`),
+          text: "Review",
+          attachments: [],
+          source: {
+            kind: "agent",
+            threadId: manager.creatorThreadId,
+            threadTitle: "Coordinator",
+            placementHome: { machineId, projectId: manager.projectId },
+          },
+        },
+        createdAt: now(),
+      });
+    try {
+      await dispatch({
+        type: "project.create",
+        projectId,
+        commandId: CommandId.make("project"),
+        title: "Workspace",
+        workspaceRoot: dir,
+        createdAt: now(),
+      });
+      const original = await dispatch(create("ordinary"));
+      await dispatch({
+        type: "thread.pin",
+        threadId: ThreadId.make("ordinary"),
+        commandId: CommandId.make("manual-pin"),
+      });
+      await assign("ordinary");
+      expect(await verify("ordinary")).toBeNull();
+      await expect(grant("ordinary")).rejects.toThrow(/placement/);
+      expect(await dispatch(create("ordinary"))).toEqual(original);
+      await grant("mismatch");
+      await assign("mismatch", "another-home");
+      expect(await verify("mismatch")).toBeNull();
+
+      const threadId = ThreadId.make("linked");
+      const receipt = await grant("linked");
+      expect(await grant("linked")).toEqual(receipt);
+      expect(await verify("linked")).toBeNull();
+      await assign("linked");
+      expect(await verify("linked")).toEqual(manager);
+      await expect(dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make("promote"),
+        projectId,
+        assistant: { coordinatorThreadId: threadId, scope: "global" },
+      })).rejects.toThrow(/Unpin linked managers/);
+      await dispatch({ type: "thread.settle", threadId, commandId: CommandId.make("settle") });
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      const settled = Option.getOrThrow(await system.readThread(threadId));
+      expect(settled.pinnedAt).toBe(now());
+      expect(settled.settledAt).not.toBeNull();
+      expect(await verify("linked")).toEqual(manager);
+      await dispatch({ type: "thread.unpin", threadId, commandId: CommandId.make("revoke") });
+      await dispatch({ type: "thread.pin", threadId, commandId: CommandId.make("repin") });
+      expect(await verify("linked")).toBeNull();
+      await expect(grant("linked")).rejects.toThrow(/placement/);
+    } finally {
+      await system.dispose();
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["Office-1", "Office-2", "Mac16,1"] as const)(
+    "admits simultaneous local and linked launches across Projects once, recovers and refills on %s",
+    async (machine) => {
+      const target = { ...destination, machine };
+      const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "agent-capacity-"));
+      const db = NodePath.join(dir, "state.sqlite");
+      let system = await createOrchestrationSystem(db);
+      const dispatch = (command: OrchestrationCommand) =>
+        system.run(system.engine.dispatch(command));
+      const demand = { bytes: 1024, millicores: 250 };
+      const publish = (state = "admit", age = 0) => {
+        const sampledAt = wallTime() - age;
+        return Promise.resolve().then(() =>
+          replaceDecision(
+            NodePath.join(system.stateDir, "agent-capacity.json"),
+            encodeJson({
+              boot: "fixture",
+              generation: "test",
+              machine: "fixture",
+              execution: { worker: true, manager: true, standing: true },
+              environmentId: "test-host",
+              state,
+              sampledAt,
+              expiresAt: sampledAt + 15000,
+              available: demand,
+              projects: { alpha: demand, beta: demand },
+              accounted: {},
+            }),
+          ),
+        );
+      };
+      const start = (id: string): OrchestrationCommand => ({
+        type: "thread.turn.start",
+        threadId: ThreadId.make(id),
+        commandId: CommandId.make((id === "alpha" ? "cp-agent-start:" : "cp-agent-message:") + id),
+        message: {
+          messageId: MessageId.make("cp-agent-message:" + id),
+          role: "user",
+          text: "Synthetic",
+          attachments: [],
+        },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdAt: now(),
+      });
+      try {
+        for (const id of ["alpha", "beta"]) {
+          const projectId = ProjectId.make(id);
+          await dispatch({
+            type: "project.create",
+            projectId,
+            commandId: CommandId.make("project-" + id),
+            title: id,
+            workspaceRoot: NodePath.join(dir, id),
+            createdAt: now(),
+          });
+          await dispatch({
+            type: "thread.create",
+            threadId: ThreadId.make(id),
+            projectId,
+            commandId: CommandId.make("create-" + id),
+            title: id,
+            createdAt: now(),
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+        }
+        await expect(dispatch(start("alpha"))).rejects.toThrow(/unavailable/);
+        await publish("admit", 16000);
+        await expect(dispatch(start("alpha"))).rejects.toThrow(/stale/);
+        await publish("hold");
+        await expect(dispatch(start("alpha"))).rejects.toThrow(/hold/);
+        await publish();
+        // Readiness is advisory. Revoke the destination after the claim
+        // is inserted but before the transaction can release a provider turn.
+        const reserve = system.admission.reserve;
+        const gate = vi
+          .spyOn(system.admission, "reserve")
+          .mockImplementationOnce((...args) =>
+            reserve(...args).pipe(Effect.tap(() => Effect.promise(() => publish("hold")))),
+          );
+        try {
+          await expect(dispatch(start("beta"))).rejects.toThrow(/hold/);
+          await system.run(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              expect(yield* sql`SELECT thread_id FROM agent_admission`).toEqual([]);
+              expect(
+                yield* sql`SELECT command_id FROM orchestration_command_receipts WHERE command_id = 'cp-agent-message:beta'`,
+              ).toEqual([]);
+              expect(
+                yield* sql`SELECT event_type FROM orchestration_events WHERE command_id = 'cp-agent-message:beta'`,
+              ).toEqual([]);
+            }),
+          );
+        } finally {
+          gate.mockRestore();
+        }
+        await publish();
+        // A linked shell has no local creation estimate. Enforce the forecast on the start itself.
+        await expect(
+          system.run(
+            system.engine.dispatch(start("beta"), {
+              agentEstimate: { workload: "review", bytes: 1, millicores: 501 },
+            }),
+          ),
+        ).rejects.toThrow(/insufficient CPU/);
+        const publishHost = () =>
+          publishCapacity(
+            system.stateDir,
+            target,
+            () => ({
+              ...(machine === "Mac16,1"
+                ? mac(wallTime())
+                : office(wallTime(), machine === "Office-2")),
+              envelope: { bytes: G / 2, millicores: 1000 },
+            }),
+            wallTime,
+          );
+        publishHost();
+        const transition = {
+          mode: "unavailable",
+          error: "admission transition",
+          cap: 0,
+          boot: target.boot,
+          mono: 0,
+          limits: [],
+        };
+        const evidence = office(wallTime());
+        expect(() =>
+          publishCapacity(
+            system.stateDir,
+            target,
+            () => ({
+              ...evidence,
+              source: { ...evidence.source, before: transition, after: transition },
+            }),
+            wallTime,
+          ),
+        ).toThrow();
+        await expect(dispatch(start("alpha"))).rejects.toThrow(/unsafe/);
+        publishHost();
+        const results = await Promise.allSettled(
+          ["alpha", "beta"].map((id) => dispatch(start(id))),
+        );
+        expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+        const [winner, other] =
+          results[0]?.status === "fulfilled"
+            ? (["alpha", "beta"] as const)
+            : (["beta", "alpha"] as const);
+        const receipt = await dispatch(start(winner));
+        await system.dispose();
+        system = await createOrchestrationSystem(db);
+        expect(await dispatch(start(winner))).toEqual(receipt);
+        publishHost();
+        await expect(dispatch(start(other))).rejects.toThrow(/insufficient memory/);
+        const session = (status: "ready" | "running" | "stopped", id: string) => {
+          const threadId = ThreadId.make(id);
+          return dispatch({
+            type: "thread.session.set",
+            threadId,
+            commandId: CommandId.make(status + id),
+            createdAt: now(),
+            session: {
+              threadId,
+              status,
+              providerName: "codex",
+              runtimeMode: "approval-required",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: now(),
+            },
+          });
+        };
+        await session("ready", winner);
+        await expect(dispatch(start(other))).rejects.toThrow(/insufficient memory/);
+        await session("running", winner);
+        await session("stopped", winner);
+        // Abort after admission, before an accepted command receipt can commit.
+        await system.run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`CREATE TRIGGER reject_test_claim BEFORE INSERT ON orchestration_command_receipts
+          BEGIN SELECT RAISE(ABORT,'synthetic rollback'); END`;
+          }),
+        );
+        await expect(dispatch(start(other))).rejects.toThrow();
+        await system.run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`DROP TRIGGER reject_test_claim`;
+            expect((yield* sql`SELECT thread_id FROM agent_admission`).length).toBe(0);
+          }),
+        );
+        expect(() =>
+          publishCapacity(
+            system.stateDir,
+            target,
+            () => {
+              throw new Error("collector unavailable");
+            },
+            wallTime,
+          ),
+        ).toThrow();
+        await expect(dispatch(start(other))).rejects.toThrow(/unsafe/);
+        publishHost();
+        await dispatch(start(other));
+        await dispatch({
+          type: "thread.activity.append",
+          commandId: CommandId.make("failed"),
+          threadId: ThreadId.make(other),
+          createdAt: now(),
+          activity: {
+            id: EventId.make("fail"),
+            kind: "provider.turn.start.failed",
+            tone: "error",
+            summary: "failed",
+            turnId: null,
+            createdAt: now(),
+            payload: { requestId: "cp-agent-message:" + other },
+          },
+        });
+        await system.run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            expect(yield* sql`SELECT thread_id FROM agent_admission`).toEqual([]);
+          }),
+        );
+        expect(await dispatch(start(winner))).toEqual(receipt);
+      } finally {
+        await system.dispose();
+        await NodeFSP.rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  effectIt.effect("uses original manager and forecast evidence for restored admission", () =>
+    Effect.gen(function* () {
+      const admission = yield* AgentAdmission;
+      const sql = yield* SqlClient.SqlClient;
+      const { stateDir } = yield* ServerConfig;
+      const sampledAt = Date.parse(now());
+      yield* TestClock.setTime(sampledAt);
+      const estimate = { workload: "review", bytes: 2048, millicores: 500 };
+      const insert = (id: string, restored: boolean, role?: string) => {
+        const payload = { threadId: id };
+        const metadata = {
+          remoteManager: {
+            machineId: "home",
+            projectId: "project",
+            creatorThreadId: "coordinator",
+          },
+          agentEstimate: estimate,
+          agentExecutionRole: role,
+        };
+        const event = { type: "thread.created", payload, metadata };
+        return sql`INSERT INTO orchestration_events
+          (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+          VALUES (${id},'thread',${id},1,${restored ? "thread.history-restored" : "thread.created"},
+            ${now()},'user',${encodeJson(restored ? { threadId: id, event } : payload)},
+            ${encodeJson(restored ? { historyImport: true } : metadata)})`;
+      };
+      yield* insert("direct", false);
+      yield* insert("restored", true);
+      yield* insert("conflict", true, "standing");
+      yield* insert("direct-conflict", false, "worker");
+      replaceDecision(
+        NodePath.join(stateDir, "agent-capacity.json"),
+        encodeJson({
+          boot: "fixture",
+          generation: "test",
+          machine: "fixture",
+          execution: { worker: true, manager: true, standing: true },
+          environmentId: "test-host",
+          sampledAt,
+          expiresAt: sampledAt + 15000,
+          state: "admit",
+          available: { bytes: 1024, millicores: 500 },
+          projects: { project: { bytes: 512, millicores: 250 } },
+          accounted: {},
+        }),
+      );
+      for (const id of ["direct", "restored"]) {
+        expect(yield* admission.creationRole(id)).toBe("manager");
+        expect(yield* admission.creationEstimate(id)).toEqual(estimate);
+        expect(yield* admission.reserve("project", id, "first")).toContain("insufficient memory");
+        expect(
+          yield* admission.reserve("project", id, "first", { ...estimate, bytes: 512 }),
+        ).toContain("original workload estimate");
+      }
+      for (const id of ["conflict", "direct-conflict"]) {
+        expect(yield* admission.reserve("project", id, "first")).toContain("Could not verify");
+      }
+      expect(yield* sql`SELECT * FROM agent_admission`).toEqual([]);
+    }).pipe(Effect.provide(makeOrchestrationLayer())),
+  );
+
+  it("restores a deferred shell's forecast and reserves the higher demand per resource once", async () => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "estimated-agent-"));
+    const db = NodePath.join(dir, "state.sqlite");
+    let system = await createOrchestrationSystem(db);
+    const projectId = ProjectId.make("project");
+    const threadId = ThreadId.make("worker");
+    const estimate = { workload: "review", bytes: 2048, millicores: 100 };
+    const publish = (
+      bytes: number,
+      execution = { worker: true, manager: true, standing: true },
+    ) => {
+      const sampledAt = wallTime();
+      return Promise.resolve().then(() =>
+        replaceDecision(
+          NodePath.join(system.stateDir, "agent-capacity.json"),
+          encodeJson({
+            boot: "fixture",
+            generation: "test",
+            machine: "fixture",
+            execution,
+            environmentId: "test-host",
+            sampledAt,
+            expiresAt: sampledAt + 15000,
+            state: "admit",
+            available: { bytes, millicores: 500 },
+            projects: { project: { bytes: 1024, millicores: 500 } },
+            accounted: {},
+          }),
+        ),
+      );
+    };
+    const start: OrchestrationCommand = {
+      type: "thread.turn.start",
+      threadId,
+      commandId: CommandId.make("cp-agent-start:worker"),
+      message: {
+        messageId: MessageId.make("cp-agent-message:worker"),
+        role: "user",
+        text: "Synthetic",
+        attachments: [],
+      },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      createdAt: now(),
+    };
+    try {
+      await system.run(
+        system.engine.dispatch({
+          type: "project.create",
+          projectId,
+          commandId: CommandId.make("project"),
+          title: "Project",
+          workspaceRoot: dir,
+          createdAt: now(),
+        }),
+      );
+      await system.run(
+        system.engine.dispatch(
+          {
+            type: "thread.create",
+            threadId,
+            projectId,
+            commandId: CommandId.make("cp-agent-create:worker"),
+            title: "Worker",
+            createdAt: now(),
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          },
+          { agentEstimate: estimate },
+        ),
+      );
+      const managerId = ThreadId.make("manager");
+      await system.run(
+        system.engine.dispatch(
+          {
+            type: "thread.create",
+            threadId: managerId,
+            projectId,
+            commandId: CommandId.make("cp-agent-create:manager"),
+            title: "Manager",
+            createdAt: now(),
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          },
+          { agentExecutionRole: "manager" },
+        ),
+      );
+      await publish(1024);
+      await expect(
+        system.run(system.engine.dispatch(start, { agentEstimate: estimate })),
+      ).rejects.toThrow(/insufficient memory/);
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      expect(await system.run(system.admission.creationRole(threadId))).toBeUndefined();
+      expect(await system.run(system.admission.creationRole(managerId))).toBe("manager");
+      await publish(2048, { worker: false, manager: true, standing: false });
+      await expect(system.run(system.engine.dispatch(start))).rejects.toThrow(
+        /verified development machine/,
+      );
+      await publish(2048, { worker: true, manager: false, standing: false });
+      await expect(
+        system.run(
+          system.engine.dispatch({
+            ...start,
+            threadId: managerId,
+            commandId: CommandId.make("cp-agent-start:manager"),
+            message: { ...start.message, messageId: MessageId.make("cp-agent-message:manager") },
+          }),
+        ),
+      ).rejects.toThrow(/verified development machine/);
+      await publish(2048, { worker: false, manager: false, standing: true });
+      await expect(system.run(system.engine.dispatch(start))).rejects.toThrow(
+        /verified development machine/,
+      );
+      await expect(
+        system.run(
+          system.engine.dispatch({
+            ...start,
+            threadId: managerId,
+            commandId: CommandId.make("cp-agent-start:manager"),
+            message: { ...start.message, messageId: MessageId.make("cp-agent-message:manager") },
+          }),
+        ),
+      ).rejects.toThrow(/verified development machine/);
+      await publish(1024);
+      await expect(system.run(system.engine.dispatch(start))).rejects.toThrow(
+        /insufficient memory/,
+      );
+      await publish(2048);
+      for (const id of ["cp-remote-send:worker", "cp-send:worker", "cp-agent-message:other"]) {
+        await expect(
+          system.run(
+            system.engine.dispatch({
+              ...start,
+              commandId: CommandId.make(id),
+              message: { ...start.message, messageId: MessageId.make(id) },
+            }),
+          ),
+        ).rejects.toThrow(/original admitted first turn/);
+      }
+      // A mismatched JSON file cannot stand in for the owner's committed generation.
+      const file = NodePath.join(system.stateDir, "agent-capacity.json");
+      const raw = await NodeFSP.readFile(file, "utf8");
+      await NodeFSP.writeFile(file, raw.replace('"generation":"test"', '"generation":"other"'));
+      await expect(system.run(system.engine.dispatch(start))).rejects.toThrow(/authority changed/);
+      await publish(2048);
+      const reserve = system.admission.reserve;
+      const change = vi
+        .spyOn(system.admission, "reserve")
+        .mockImplementationOnce((...args) =>
+          reserve(...args).pipe(
+            Effect.tap(() =>
+              Effect.sync(() =>
+                replaceDecision(file, raw.replace('"generation":"test"', '"generation":"new"')),
+              ),
+            ),
+          ),
+        );
+      try {
+        await expect(system.run(system.engine.dispatch(start))).rejects.toThrow(
+          /authority changed/,
+        );
+      } finally {
+        change.mockRestore();
+      }
+      const writer = new NodeSqlite.DatabaseSync(file + ".sqlite");
+      let held = false;
+      const spy = vi.spyOn(system.admission, "reserve").mockImplementationOnce((...args) =>
+        reserve(...args).pipe(
+          Effect.map((check) => {
+            if (typeof check === "string") return check;
+            return (pin: Parameters<typeof check>[0]) =>
+              check(pin).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    expect(() => writer.exec("BEGIN EXCLUSIVE")).toThrow(/locked/);
+                    held = true;
+                  }),
+                ),
+              );
+          }),
+        ),
+      );
+      const receipt = await system.run(system.engine.dispatch(start)).finally(() => {
+        spy.mockRestore();
+        try {
+          writer.exec("BEGIN EXCLUSIVE; ROLLBACK");
+        } finally {
+          writer.close();
+        }
+      });
+      expect(held).toBe(true);
+      expect(await system.run(system.engine.dispatch(start))).toEqual(receipt);
+      await system.run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          expect(yield* sql`SELECT peak_bytes, peak_millicores FROM agent_admission`).toEqual([
+            { peak_bytes: 2048, peak_millicores: 500 },
+          ]);
+        }),
+      );
+    } finally {
+      await system.dispose();
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  for (const { bytes, millicores, accepted, shortage } of [
+    { bytes: G / 2, millicores: 1000, accepted: 0, shortage: "memory" },
+    { bytes: G * 2, millicores: 250, accepted: 0, shortage: "CPU" },
+    { bytes: (3 * G) / 4, millicores: 1000, accepted: 1, shortage: "memory" },
+    { bytes: G * 2, millicores: 375, accepted: 1, shortage: "CPU" },
+    { bytes: (7 * G) / 4, millicores: 875, accepted: 3, shortage: "none" },
+  ]) {
+    effectIt.effect(
+      `one running to idle transition admits ${accepted} waiting Projects (binding resource: ${shortage})`,
+      () =>
+        Effect.gen(function* () {
+          const sampledAt = Date.parse(now());
+          yield* TestClock.setTime(sampledAt);
+          const engine = yield* OrchestrationEngineService;
+          const admission = yield* AgentAdmission;
+          const sql = yield* SqlClient.SqlClient;
+          const { stateDir } = yield* ServerConfig;
+          const waiting = ["alpha", "beta", "gamma"];
+          const projects = ["done", "resident", ...waiting];
+          const sample = office(sampledAt);
+          const peak = sample.forecasts.alpha;
+          const request = (id: string) => MessageId.make("cp-agent-message:" + id);
+          const publish = (memory: number, cpu: number, running = true) =>
+            publishCapacity(
+              stateDir,
+              destination,
+              () => ({
+                ...sample,
+                envelope: { bytes: memory, millicores: cpu },
+                forecasts: Object.fromEntries(projects.map((id) => [id, peak])),
+                attributed: running
+                  ? {
+                      resident: { requestId: request("resident"), bytes: G / 4, millicores: 125 },
+                    }
+                  : {},
+              }),
+              () => sampledAt,
+            );
+          const start = (id: string) =>
+            engine.dispatch({
+              type: "thread.turn.start",
+              threadId: ThreadId.make(id),
+              commandId: CommandId.make("cp-agent-start:" + id),
+              message: { messageId: request(id), role: "user", text: "Synthetic", attachments: [] },
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              createdAt: now(),
+            });
+          const session = (id: string, status: "running" | "idle") => {
+            const threadId = ThreadId.make(id);
+            return engine.dispatch({
+              type: "thread.session.set",
+              threadId,
+              commandId: CommandId.make(status + id),
+              createdAt: now(),
+              session: {
+                threadId,
+                status,
+                providerName: "codex",
+                runtimeMode: "approval-required",
+                activeTurnId: status === "running" ? TurnId.make("turn-" + id) : null,
+                lastError: null,
+                updatedAt: now(),
+              },
+            });
+          };
+          for (const id of projects) {
+            const projectId = ProjectId.make(id);
+            yield* engine.dispatch({
+              type: "project.create",
+              projectId,
+              commandId: CommandId.make("project-" + id),
+              title: id,
+              workspaceRoot: NodePath.join(stateDir, id),
+              createdAt: now(),
+            });
+            yield* engine.dispatch({
+              type: "thread.create",
+              projectId,
+              threadId: ThreadId.make(id),
+              commandId: CommandId.make("create-" + id),
+              title: id,
+              createdAt: now(),
+              modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            });
+          }
+
+          const sequences = new Map<string, number>();
+          const verify = Effect.gen(function* () {
+            const ids = [...sequences.keys()].sort();
+            for (const id of ids) {
+              expect(yield* start(id)).toEqual({ sequence: sequences.get(id) });
+            }
+            expect(
+              yield* sql`SELECT command_id, aggregate_id, result_sequence, status, error
+              FROM orchestration_command_receipts WHERE command_id LIKE 'cp-agent-start:%'
+              ORDER BY aggregate_id`,
+            ).toEqual(
+              ids.map((id) => ({
+                command_id: "cp-agent-start:" + id,
+                aggregate_id: id,
+                result_sequence: sequences.get(id),
+                status: "accepted",
+                error: null,
+              })),
+            );
+            expect(yield* sql`SELECT * FROM agent_admission ORDER BY thread_id`).toEqual(
+              ids
+                .filter((id) => id !== "done")
+                .map((id) => ({
+                  thread_id: id,
+                  request_id: request(id),
+                  peak_bytes: peak.bytes,
+                  peak_millicores: peak.millicores,
+                  running: id === "resident" ? 1 : 0,
+                })),
+            );
+          });
+
+          publish(G, 500, false);
+          for (const id of ["done", "resident"]) {
+            sequences.set(id, (yield* start(id)).sequence);
+            yield* session(id, "running");
+          }
+          const attempts = yield* Queue.unbounded<{ id: string; result: number | string }>();
+          for (const id of waiting) {
+            yield* admission.refill
+              .retry(
+                start(id).pipe(
+                  Effect.tap(({ sequence }) => Queue.offer(attempts, { id, result: sequence })),
+                  Effect.tapError((error) => Queue.offer(attempts, { id, result: error.message })),
+                ),
+                (error) => error._tag === "AgentCapacityDeferred",
+              )
+              .pipe(Effect.forkChild);
+          }
+          const checkRound = (ids: string[], count: number, reason: string) =>
+            Effect.gen(function* () {
+              const round = yield* Effect.forEach(ids, () => Queue.take(attempts));
+              expect(round.map(({ id }) => id).sort()).toEqual([...ids].sort());
+              expect(round.filter(({ result }) => typeof result === "number")).toHaveLength(count);
+              for (const { id, result } of round) {
+                if (typeof result === "number") sequences.set(id, result);
+                else expect(result).toContain("insufficient " + reason);
+              }
+            });
+          yield* checkRound(waiting, 0, "memory");
+          expect(yield* sql`SELECT running FROM agent_admission WHERE thread_id = 'done'`).toEqual([
+            { running: 1 },
+          ]);
+
+          // The clock stays frozen. Only the committed release can wake these callers.
+          publish(bytes, millicores);
+          yield* session("done", "idle");
+          yield* checkRound(waiting, accepted, shortage);
+          yield* verify;
+
+          const pending = waiting.filter((id) => !sequences.has(id));
+          if (pending.length) {
+            // The resident still needs half its peak. The new decision fits everyone exactly.
+            publish((7 * G) / 4, 875);
+            yield* TestClock.adjust("1 second");
+            yield* checkRound(pending, pending.length, "none");
+            yield* verify;
+          }
+        }).pipe(Effect.provide(makeOrchestrationLayer())),
+    );
+  }
+
+  it("refills a different Project after an owned pending Stop and fences a stopped shell across restart", async () => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "admission-stop-"));
+    const db = NodePath.join(dir, "state.sqlite");
+    let system = await createOrchestrationSystem(db);
+    const dispatch = (command: OrchestrationCommand) => system.run(system.engine.dispatch(command));
+    const manager = (id: string) => ThreadId.make("manager-" + id);
+    const demand = { bytes: 1024, millicores: 250 };
+    const publish = () => {
+      const sampledAt = wallTime();
+      return Promise.resolve().then(() =>
+        replaceDecision(
+          NodePath.join(system.stateDir, "agent-capacity.json"),
+          encodeJson({
+            boot: "fixture",
+            generation: "test",
+            machine: "fixture",
+            execution: { worker: true, manager: true, standing: true },
+            environmentId: "test-host",
+            state: "admit",
+            sampledAt,
+            expiresAt: sampledAt + 15000,
+            available: demand,
+            projects: { a: demand, b: demand, c: demand },
+            accounted: {},
+          }),
+        ),
+      );
+    };
+    const start = (id: string): OrchestrationCommand => ({
+      type: "thread.turn.start",
+      threadId: ThreadId.make(id),
+      commandId: CommandId.make("cp-agent-start:" + id),
+      message: {
+        messageId: MessageId.make("cp-agent-message:" + id),
+        role: "user",
+        text: "Synthetic",
+        attachments: [],
+        source: { kind: "agent", threadId: manager(id), replyTo: manager(id) },
+      },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      createdAt: now(),
+    });
+    try {
+      for (const id of ["a", "b", "c"]) {
+        const projectId = ProjectId.make(id);
+        await dispatch({
+          type: "project.create",
+          projectId,
+          commandId: CommandId.make("project-" + id),
+          title: id,
+          workspaceRoot: NodePath.join(dir, id),
+          createdAt: now(),
+        });
+        await dispatch({
+          type: "thread.create",
+          threadId: ThreadId.make(id),
+          projectId,
+          commandId: CommandId.make("create-" + id),
+          title: id,
+          createdAt: now(),
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        await dispatch({
+          type: "thread.create",
+          threadId: manager(id),
+          projectId,
+          commandId: CommandId.make("manager-create-" + id),
+          title: id,
+          createdAt: now(),
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        await dispatch({
+          type: "project.meta.update",
+          projectId,
+          commandId: CommandId.make("assistant-" + id),
+          assistant: { coordinatorThreadId: manager(id) },
+        });
+      }
+      await publish();
+      const first = await dispatch(start("a"));
+      await expect(dispatch(start("c"))).rejects.toThrow(/insufficient/);
+      await dispatch({
+        type: "thread.session.stop",
+        threadId: ThreadId.make("c"),
+        commandId: CommandId.make("stop-c"),
+        createdAt: now(),
+      });
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      await publish();
+      await expect(dispatch(start("c"))).rejects.toThrow(/stopped before/);
+      const stop = (owner: string) =>
+        dispatch({
+          type: "thread.turn.interrupt",
+          threadId: ThreadId.make("a"),
+          commandId: CommandId.make(agentStopId(owner, "a", "cp-agent-message:a")),
+          createdAt: now(),
+        });
+      await stop("other");
+      await expect(dispatch(start("b"))).rejects.toThrow(/insufficient/);
+      const refused = Promise.withResolvers<void>();
+      const waiting = system.run(
+        system.admission.refill.retry(
+          system.engine
+            .dispatch(start("b"))
+            .pipe(Effect.tapError(() => Effect.sync(() => refused.resolve()))),
+          (error) => error._tag === "AgentCapacityDeferred",
+        ),
+      );
+      await refused.promise;
+      await stop(manager("a"));
+      const second = await waiting;
+      expect(await dispatch(start("b"))).toEqual(second);
+      expect(await dispatch(start("a"))).toEqual(first);
+      await system.run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          expect(yield* sql`SELECT thread_id FROM agent_admission`).toEqual([{ thread_id: "b" }]);
+        }),
+      );
+    } finally {
+      await system.dispose();
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps a Project fenced across restart and retries the same command after rollback", async () => {
     const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "coordinator-fence-"));
     const db = NodePath.join(dir, "state.sqlite");
@@ -658,6 +1691,140 @@ describe("OrchestrationEngine", () => {
 
     await runtime.dispose();
   });
+
+  effectIt.effect(
+    "rechecks agent settlement at dispatch and permits retry after approval clears",
+    () =>
+      Effect.gen(function* () {
+        const engine = yield* OrchestrationEngineService;
+        const receipts = yield* OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository;
+        const projectId = ProjectId.make("project-blocked-settle");
+        const threadId = ThreadId.make("thread-blocked-settle");
+        const sql = yield* SqlClient.SqlClient;
+        const createdAt = now();
+
+        yield* engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("cmd-blocked-settle-project-create"),
+          projectId,
+          title: "Project",
+          workspaceRoot: "/tmp/project-blocked-settle",
+          createdAt,
+        });
+        yield* engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd-blocked-settle-thread-create"),
+          threadId,
+          projectId,
+          title: "Thread",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5-codex",
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "full-access",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        });
+        yield* sql`UPDATE projection_threads SET pending_approval_count = 1 WHERE thread_id = ${threadId}`;
+        const sequence = yield* engine.latestSequence;
+        for (const prefix of ["mcp-agent-settle:", "cp-remote-settle:"]) {
+          const commandId = CommandId.make(prefix + "blocked");
+          const error = yield* engine
+            .dispatch({ type: "thread.settle", commandId, threadId })
+            .pipe(Effect.flip);
+          expect(error).toMatchObject({ _tag: "OrchestrationThreadSettleBlockedError", threadId });
+          expect(Option.getOrNull(yield* receipts.getByCommandId({ commandId }))).toMatchObject({
+            status: "rejected",
+          });
+          expect(yield* engine.latestSequence).toBe(sequence);
+        }
+        yield* sql`UPDATE projection_threads SET pending_approval_count = 0 WHERE thread_id = ${threadId}`;
+        const guard = { projectId, createdAt, oneOffOnly: true };
+        yield* engine.dispatch({
+          type: "thread.pin",
+          commandId: CommandId.make("pin-after-read"),
+          threadId,
+        });
+        const dropId = CommandId.make("agent-delivery-start:preserved");
+        yield* engine
+          .dispatch({
+            type: "thread.activity.append",
+            threadId,
+            commandId: dropId,
+            agentLifecycle: guard,
+            createdAt,
+            activity: {
+              id: EventId.make("drop"),
+              kind: "agent-send.dropped",
+              tone: "info",
+              summary: "Dropped",
+              payload: {},
+              turnId: null,
+              createdAt,
+            },
+          })
+          .pipe(Effect.flip);
+        expect(Option.isNone(yield* receipts.getByCommandId({ commandId: dropId }))).toBe(true);
+        for (const type of ["thread.session.stop", "thread.settle", "thread.archive"] as const) {
+          const error = yield* engine
+            .dispatch({
+              type,
+              commandId: CommandId.make("stale-" + type),
+              threadId,
+              createdAt,
+              agentLifecycle: guard,
+            })
+            .pipe(Effect.flip);
+          expect(error).toMatchObject({ _tag: "OrchestrationCommandInvariantError" });
+        }
+        yield* engine.dispatch({
+          type: "thread.unpin",
+          commandId: CommandId.make("unpin-after-read"),
+          threadId,
+        });
+        const stale = yield* engine
+          .dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make("former-coordinator"),
+            threadId,
+            agentLifecycle: {
+              ...guard,
+              oneOffOnly: false,
+              localCaller: { id: ThreadId.make("former"), createdAt },
+            },
+          })
+          .pipe(Effect.flip);
+        expect(stale).toMatchObject({ _tag: "OrchestrationCommandInvariantError" });
+        yield* engine.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make("cp-remote-settle:cleared"),
+          threadId,
+        });
+        expect(yield* engine.latestSequence).toBeGreaterThan(sequence);
+        const archive = {
+          type: "thread.archive" as const,
+          commandId: CommandId.make("cp-remote-archive:worker:attempt"),
+          threadId,
+          agentLifecycle: guard,
+        };
+        const probe = { ...archive, archiveReceiptOnly: true as const };
+        yield* Effect.flip(engine.dispatch(probe));
+        expect(
+          Option.isNone(yield* receipts.getByCommandId({ commandId: archive.commandId })),
+        ).toBe(true);
+        const accepted = yield* engine.dispatch(archive);
+        expect(yield* engine.dispatch(probe)).toEqual(accepted);
+        yield* Effect.flip(
+          engine.dispatch({
+            ...probe,
+            agentLifecycle: { ...guard, createdAt: "2000-01-01T00:00:00.000Z" },
+          }),
+        );
+        expect(yield* engine.latestSequence).toBe(accepted.sequence);
+      }).pipe(Effect.provide(makeOrchestrationLayer())),
+  );
 
   effectIt.effect("preserves the blocked-settle error and persists its rejected receipt", () =>
     Effect.gen(function* () {

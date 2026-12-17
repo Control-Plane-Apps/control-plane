@@ -86,6 +86,8 @@ import { ProviderCommandReactorLive } from "./orchestration/Layers/ProviderComma
 import { CheckpointReactorLive } from "./orchestration/Layers/CheckpointReactor.ts";
 import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletionReactor.ts";
 import * as ThreadSettlementReactor from "./orchestration/ThreadSettlementReactor.ts";
+import { admissionLayer } from "./agentMachines/admission.ts";
+import { ManagerPhaseTurnoverLive } from "./orchestration/managerPhaseTurnover.ts";
 import { AgentMachineLinkRenewalLive, AgentMachinesLive } from "./agentMachines/AgentMachines.ts";
 import { RemoteAgentBridgeLive } from "./agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgentsLive } from "./agentMachines/RemoteAgents.ts";
@@ -96,6 +98,7 @@ import { TaskAuthorityLive } from "./reach/TaskAuthorityLive.ts";
 import { ProjectCoordinatorMoveLive } from "./reach/ProjectCoordinatorMove.ts";
 import { AssistantHomeLive } from "./reach/AssistantHome.ts";
 import { AssistantNeedsYouLive } from "./reach/AssistantNeedsYou.ts";
+import { PlacedManagerRpcLive, AgentCreateLockLive } from "./reach/placedManagerHost.ts";
 import { reachRouteLayer } from "./reach/route.ts";
 import { linkTokenRouteLayer } from "./agentMachines/linkTokenRoute.ts";
 import * as AgentCompletionReactor from "./orchestration/AgentCompletionReactor.ts";
@@ -290,7 +293,11 @@ const BaseReactorLayerLive = Layer.empty.pipe(
       MemoryLedgerSyncLive.pipe(Layer.provide(MemoryLedger.layer)),
     ).pipe(
       Layer.provideMerge(ReachLive),
-      Layer.provideMerge(AgentMachinesLive.pipe(Layer.provide(ServerSecretStore.layer))),
+      Layer.provideMerge(
+        AgentMachinesLive.pipe(
+          Layer.provide(Layer.mergeAll(ServerSecretStore.layer, ManagerPhaseTurnoverLive)),
+        ),
+      ),
     ),
   ),
   Layer.provideMerge(AgentCompletionReactor.layer),
@@ -552,7 +559,6 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   Layer.provideMerge(AntigravityInstallationRefreshLive),
   Layer.provideMerge(ProviderAuthServiceLive),
   // Core Services
-  Layer.provideMerge(ServerSettingsLayerLive),
   Layer.provideMerge(CheckpointingLayerLive),
   // `GitHubCli` is the registry's own instance, exposed because the asset route fetches
   // GitHub-hosted pull request media with the repository's credential.
@@ -562,6 +568,9 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   Layer.provideMerge(GitLayerLive),
   Layer.provideMerge(VcsLayerLive),
   Layer.provideMerge(ProviderRuntimeLayerLive),
+  // The snapshot query and command engine capture link settings at construction.
+  Layer.provideMerge(ServerSettingsLayerLive),
+  Layer.provideMerge(admissionLayer),
   Layer.provideMerge(Layer.mergeAll(TerminalLayerLive, PreviewLayerLive, DeviceLayerLive)),
   Layer.provideMerge(PersistenceLayerLive),
   // Both read a user-owned file out of the state directory and stream changes
@@ -645,8 +654,8 @@ export const makeRoutesLayer = Layer.mergeAll(
     assetRouteLayer,
     attachmentUploadRouteLayer,
     scheduleFireRouteLayer,
-    reachRouteLayer,
-    linkTokenRouteLayer,
+    reachRouteLayer.pipe(Layer.provide(PlacedManagerRpcLive)),
+    linkTokenRouteLayer.pipe(Layer.provide(PersistenceLayerLive)),
     pushDevicesRouteLayer,
     pushActionRouteLayer,
     deviceHubProxyRouteLayer,
@@ -655,6 +664,7 @@ export const makeRoutesLayer = Layer.mergeAll(
   ),
   McpHttpServer.layer.pipe(Layer.provide(McpSessionRegistry.layer)),
 ).pipe(
+  Layer.provide(AgentCreateLockLive),
   // Both transports consume the same service instance, so caches single-flight across clients
   // and mutations observed on WebSocket invalidate patches subsequently read over HTTP.
   Layer.provide(PullRequestServiceLive),

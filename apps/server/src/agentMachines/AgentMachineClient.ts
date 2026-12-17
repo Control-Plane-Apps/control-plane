@@ -1,3 +1,6 @@
+import { MANAGER_PROOF_PATH, type ManagerProof } from "./remoteManager.ts";
+import { AGENT_FIRST_MESSAGE_PREFIX } from "../orchestration/agentProtocol.ts";
+import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import { CLAUDE_PLAN_PEER_PATH, type ClaudePlanAssignment } from "../claudePlans/peer.ts";
 /**
  * The home server's HTTP client for a linked machine. It uses only the
@@ -8,6 +11,9 @@ import { CLAUDE_PLAN_PEER_PATH, type ClaudePlanAssignment } from "../claudePlans
  * @module AgentMachineClient
  */
 import {
+  type AgentWorkloadEstimate,
+  type RemoteManagerIdentity,
+  matchesAgentEstimate,
   AuthAccessTokenType,
   AuthEnvironmentBootstrapTokenType,
   AuthOrchestrationOperateScope,
@@ -16,6 +22,9 @@ import {
   EnvironmentHttpApi,
   ProjectId,
   ThreadId,
+  WS_METHODS,
+  WsRpcGroup,
+  type HostResourcesSnapshot,
   isGuardedHandoffCommand,
   type ClientOrchestrationCommand,
   type ExecutionEnvironmentDescriptor,
@@ -23,6 +32,10 @@ import {
   type OrchestrationThreadDetailSnapshot,
 } from "@t3tools/contracts";
 import { isLocalLoopbackHost, isPrivateNetworkHost } from "@t3tools/shared/hostClassification";
+import * as Clock from "effect/Clock";
+import * as Layer from "effect/Layer";
+import { RpcClient, RpcSerialization } from "effect/unstable/rpc";
+import * as Socket from "effect/unstable/socket/Socket";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -55,6 +68,7 @@ export class PeerError extends Schema.TaggedError<PeerError>()("PeerError", {
     "plan-forbidden",
     "rejected",
     "turn-refused",
+    "deferred",
   ]),
   detail: Schema.String,
   /** A machine-readable reason the peer gave, such as a link renewal refusal. */
@@ -148,6 +162,12 @@ export function classifyPeerFailure(error: unknown): PeerError {
       detail: "The linked machine refused the token's access.",
     });
   }
+  if (status === 404)
+    return new PeerError({
+      kind: "rejected",
+      code: "missing-route",
+      detail: "The linked server does not support this operation.",
+    });
   if (tag === "TimeoutError") {
     return new PeerError({
       kind: "timeout",
@@ -293,17 +313,61 @@ export const fetchPeerReadiness = (
   projectId: string,
   instanceId: string,
   model?: string,
+  estimate?: AgentWorkloadEstimate,
 ) =>
   call(
     Effect.gen(function* () {
       const client = yield* makeClient(baseUrl);
-      return yield* client.orchestration.projectReadiness({
+      const result = yield* client.orchestration.projectReadiness({
         headers: bearer(token),
         params: { projectId: ProjectId.make(projectId) },
-        payload: { instanceId, ...(model ? { model } : {}) },
+        payload: { instanceId, ...(model ? { model } : {}), ...(estimate ? { estimate } : {}) },
       });
+      if (estimate && !matchesAgentEstimate(result.estimate, estimate))
+        return yield* new PeerError({
+          kind: "incompatible",
+          detail: "Update Control Plane on the linked machine to support workload estimates.",
+        });
+      return result;
     }),
   );
+
+export function freshPeerResources(sample: HostResourcesSnapshot, now: number) {
+  const age = now - sample.sampledAt;
+  if (age < 0 || age > 60_000 || sample.availableMemoryBytes > sample.totalMemoryBytes) {
+    return undefined;
+  }
+  return {
+    availableBytes: sample.availableMemoryBytes,
+    resourcesSampledAt: sample.sampledAt,
+    ...(sample.cpuCount > 0 ? { cpuCount: sample.cpuCount } : {}),
+  };
+}
+
+/** Keep the ticket exchange and scoped socket inside one optional check budget. */
+export const fetchPeerHostResources = (baseUrl: string, token: string) =>
+  call(
+    Effect.gen(function* () {
+      const client = yield* makeClient(baseUrl);
+      const { ticket } = yield* client.auth.webSocketTicket({ headers: bearer(token) });
+      const url = new URL("/ws", baseUrl);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      url.searchParams.set("wsTicket", ticket);
+      const protocol = RpcClient.layerProtocolSocket().pipe(
+        Layer.provide(
+          Socket.layerWebSocket(url.href).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor)),
+        ),
+        Layer.provide(RpcSerialization.layerJson),
+      );
+      const sample = yield* RpcClient.make(WsRpcGroup).pipe(
+        Effect.flatMap((rpc) => rpc[WS_METHODS.serverGetHostResources]({})),
+        Effect.provide(protocol),
+        Effect.scoped,
+      );
+      return freshPeerResources(sample, yield* Clock.currentTimeMillis);
+    }),
+    Duration.seconds(1),
+  ).pipe(Effect.catch(() => Effect.succeed(undefined)));
 
 export const fetchPeerShell = (
   baseUrl: string,
@@ -353,27 +417,71 @@ export const fetchPeerThread = (
   >;
 
 /**
- * Sends one allowlisted command. The peer answers every failure with an opaque
- * 500, so a failure here means "unknown": read the thread to learn what
- * happened, and retry with the same command id.
+ * A matched capacity deferral can retry the same command. A matched durable
+ * refusal is terminal. Opaque delivery failures retain the original command ID.
  */
-export const dispatchPeerCommand = (baseUrl: string, token: string, command: PeerCommand) =>
+export const dispatchPeerCommand = (
+  baseUrl: string,
+  token: string,
+  command: PeerCommand,
+  estimate?: AgentWorkloadEstimate,
+  manager?: RemoteManagerIdentity,
+) =>
   isPeerCommand(command)
     ? call(
         Effect.gen(function* () {
           const client = yield* makeClient(baseUrl);
           // Older servers strip unknown optional fields. A distinct route makes a
           // downgrade fail closed instead of creating a runnable destination.
-          const dispatch = isGuardedHandoffCommand(command)
-            ? client.orchestration.handoffDispatch
-            : client.orchestration.dispatch;
-          yield* dispatch({
-            headers: bearer(token),
-            payload: command,
-          } as Parameters<typeof client.orchestration.dispatch>[0]).pipe(
-            Effect.catchTag("EnvironmentTurnRefusedError", (refusal) =>
+          const firstTurn =
+            command.type === "thread.turn.start" &&
+            command.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX);
+          if (estimate && !firstTurn)
+            return yield* new PeerError({
+              kind: "rejected",
+              detail: "Only an agent first turn accepts a workload estimate.",
+            });
+          if (manager) {
+            if (command.type !== "thread.create")
+              return yield* new PeerError({ kind: "rejected", detail: "Expected manager creation." });
+            yield* client.orchestration.remoteManagerCreate({
+              headers: bearer(token),
+              payload: { command, manager },
+            });
+            return;
+          }
+          const dispatch =
+            "agentLifecycle" in command && command.agentLifecycle
+              ? client.orchestration.agentLifecycle
+              : firstTurn
+                ? client.orchestration.agentStart
+                : isGuardedHandoffCommand(command)
+                  ? client.orchestration.handoffDispatch
+                  : client.orchestration.dispatch;
+          const request = { headers: bearer(token), payload: command } as Parameters<
+            typeof client.orchestration.dispatch
+          >[0];
+          yield* (
+            estimate && firstTurn
+              ? client.orchestration.estimatedAgentStart({
+                  headers: bearer(token),
+                  payload: { command, estimate },
+                })
+              : dispatch(request)
+          ).pipe(
+            Effect.catchTag("EnvironmentCapacityDeferredError", (error) =>
               Effect.fail(
                 command.type === "thread.turn.start" &&
+                  error.commandId === command.commandId &&
+                  error.threadId === command.threadId
+                  ? new PeerError({ kind: "deferred", detail: error.detail })
+                  : new PeerError({ kind: "unreachable", detail: "Mismatched capacity response." }),
+              ),
+            ),
+            Effect.catchTag("EnvironmentTurnRefusedError", (refusal) =>
+              Effect.fail(
+                (command.type === "thread.turn.start" ||
+                  ("agentLifecycle" in command && command.agentLifecycle)) &&
                   refusal.commandId === command.commandId &&
                   refusal.threadId === command.threadId
                   ? new PeerError({ kind: "turn-refused", detail: refusal.detail })
@@ -578,4 +686,12 @@ export const sendClaudePlanAssignment = (
         ? Effect.succeed(receipt.value)
         : Effect.fail(new PeerError({ kind: "rejected", detail: "Invalid Claude plan receipt." }));
     }),
+  );
+
+const isManagerProof = Schema.is(Schema.Struct({ verified: Schema.Literal(true) }));
+
+export const requestManagerProof = (baseUrl: string, token: string, proof: ManagerProof) =>
+  postLinkToken(baseUrl, MANAGER_PROOF_PATH, token, proof).pipe(
+    Effect.timeout(PEER_REQUEST_TIMEOUT),
+    Effect.map(isManagerProof),
   );

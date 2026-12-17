@@ -54,13 +54,17 @@ export interface ProviderServiceShape {
    */
   readonly sendTurn: (
     input: ProviderSendTurnInput,
-    options?: { readonly expectedTurnId: TurnId },
+    options?: {
+      readonly expectedTurnId?: TurnId;
+      readonly phaseAuthorized?: Effect.Effect<boolean>;
+    },
   ) => Effect.Effect<ProviderTurnStartResult, ProviderServiceError>;
 
   readonly compactThread: (
     threadId: ThreadId,
     modelSelection?: ProviderSendTurnInput["modelSelection"],
     requestId?: MessageId,
+    phaseAuthorized?: Effect.Effect<boolean>,
   ) => Effect.Effect<void, ProviderServiceError>;
 
   /**
@@ -90,6 +94,7 @@ export interface ProviderServiceShape {
   readonly stopSession: (
     input: ProviderStopSessionInput,
     reason?: "rotation",
+    beforeDispatch?: Effect.Effect<boolean>,
   ) => Effect.Effect<void, ProviderServiceError>;
 
   /**

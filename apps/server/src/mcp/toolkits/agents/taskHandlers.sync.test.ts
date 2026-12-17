@@ -54,6 +54,7 @@ import { ServerSettingsService } from "../../../serverSettings.ts";
 import { TaskSyncService } from "../../../taskSync/TaskSyncService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AgentsToolkitHandlersLive } from "./handlers.ts";
+import { AgentCreateLockLive } from "../../../reach/placedManagerHost.ts";
 import {
   AgentsToolkit,
   TaskBulkResult,
@@ -157,6 +158,7 @@ class FakeCloud implements TaskSyncCloudClient {
 let engine: TaskSyncEngine | null = null;
 
 const TestLayer = AgentsToolkitHandlersLive.pipe(
+  Layer.provideMerge(AgentCreateLockLive),
   Layer.provideMerge(makeProviderRegistryLayer()),
   Layer.provideMerge(RemoteAgentsLocalOnly),
   Layer.provideMerge(

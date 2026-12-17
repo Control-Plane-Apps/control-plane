@@ -10949,6 +10949,15 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  const bootstrapProjectQuery = {
+    getActiveProjectByWorkspaceRoot: (workspaceRoot: string) =>
+      Effect.succeed(
+        workspaceRoot === "/tmp/project"
+          ? Option.some({ ...makeDefaultOrchestrationReadModel().projects[0]!, workspaceRoot })
+          : Option.none(),
+      ),
+  };
+
   it.effect(
     "bootstraps first-send worktree turns on the server before dispatching turn start",
     () =>
@@ -11035,6 +11044,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
         yield* buildAppUnderTest({
           layers: {
+            projectionSnapshotQuery: bootstrapProjectQuery,
             vcsDriver: {
               isInsideWorkTree: () => Effect.succeed(true),
             },
@@ -11247,6 +11257,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       yield* buildAppUnderTest({
         layers: {
+          projectionSnapshotQuery: bootstrapProjectQuery,
           vcsDriver: {
             isInsideWorkTree: () => Effect.succeed(true),
           },
@@ -11349,6 +11360,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
         yield* buildAppUnderTest({
           layers: {
+            projectionSnapshotQuery: bootstrapProjectQuery,
             vcsDriver: {
               isInsideWorkTree: () => Effect.succeed(isRepository),
             },
@@ -11524,6 +11536,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       yield* buildAppUnderTest({
         layers: {
+          projectionSnapshotQuery: bootstrapProjectQuery,
           vcsDriver: {
             isInsideWorkTree: () => Effect.succeed(true),
           },
@@ -11632,6 +11645,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       yield* buildAppUnderTest({
         layers: {
+          projectionSnapshotQuery: bootstrapProjectQuery,
           vcsDriver: {
             isInsideWorkTree: () => Effect.succeed(true),
           },
@@ -11752,6 +11766,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       yield* buildAppUnderTest({
         layers: {
+          projectionSnapshotQuery: bootstrapProjectQuery,
           vcsDriver: {
             isInsideWorkTree: () => Effect.succeed(true),
           },
@@ -11898,6 +11913,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       yield* buildAppUnderTest({
         layers: {
+          projectionSnapshotQuery: bootstrapProjectQuery,
           vcsDriver: {
             isInsideWorkTree: () => Effect.succeed(true),
           },
@@ -12057,6 +12073,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       const config = yield* buildAppUnderTest({
         layers: {
+          projectionSnapshotQuery: bootstrapProjectQuery,
           vcsDriver: {
             isInsideWorkTree: () => Effect.succeed(true),
           },
@@ -12282,6 +12299,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       yield* buildAppUnderTest({
         layers: {
+          projectionSnapshotQuery: bootstrapProjectQuery,
           vcsDriver: {
             isInsideWorkTree: () => Effect.succeed(true),
           },

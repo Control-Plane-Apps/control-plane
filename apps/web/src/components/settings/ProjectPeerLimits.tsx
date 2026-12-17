@@ -1,23 +1,32 @@
 import {
   DEFAULT_PEER_MESSAGE_LIMITS,
   MAX_PEER_MESSAGES,
+  MAX_PEER_MESSAGES_PER_SENDER,
   type PeerMessageLimits,
 } from "@t3tools/contracts";
 import { useId, useState } from "react";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 
+const LEGACY_MAX_TOTAL = 100;
+
 function fields(value: PeerMessageLimits = DEFAULT_PEER_MESSAGE_LIMITS) {
   return { total: String(value.total), perSender: String(value.perSender) };
 }
 
 export function ProjectPeerLimits({
+  maxTotal = LEGACY_MAX_TOTAL,
   value,
   save,
 }: {
+  maxTotal: number | undefined;
   value: PeerMessageLimits | undefined;
   save: (next: PeerMessageLimits | null) => Promise<boolean>;
 }) {
+  const maxima = {
+    total: Math.min(maxTotal, MAX_PEER_MESSAGES),
+    perSender: MAX_PEER_MESSAGES_PER_SENDER,
+  };
   const errorId = useId();
   const [draft, setDraft] = useState(() => fields(value));
   const [saving, setSaving] = useState(false);
@@ -26,10 +35,11 @@ export function ProjectPeerLimits({
   const changed = draft.total !== current.total || draft.perSender !== current.perSender;
   const total = Number(draft.total);
   const perSender = Number(draft.perSender);
-  const invalid = Object.values(draft).some(
-    (text) => !/^\d+$/.test(text) || Number(text) < 1 || Number(text) > MAX_PEER_MESSAGES,
-  )
-    ? `Enter whole numbers from 1 to ${MAX_PEER_MESSAGES}.`
+  const invalid = (["total", "perSender"] as const).some((key) => {
+    const text = draft[key];
+    return !/^\d+$/.test(text) || Number(text) < 1 || Number(text) > maxima[key];
+  })
+    ? `Enter whole numbers from 1 to ${maxima.total} total and 1 to ${maxima.perSender} per sender.`
     : perSender > total
       ? "Per sender cannot exceed the total."
       : null;
@@ -65,7 +75,7 @@ export function ProjectPeerLimits({
               type="number"
               inputMode="numeric"
               min={1}
-              max={MAX_PEER_MESSAGES}
+              max={maxima[key]}
               step={1}
               size="sm"
               className="w-20"

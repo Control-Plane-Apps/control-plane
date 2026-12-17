@@ -1,11 +1,15 @@
 import {
+  OrchestrationAgentMessageSource,
   RemoteAgentRecord,
+  ProjectId,
+  EnvironmentId,
   ThreadId,
   TurnId,
   MessageId,
   type OrchestrationThreadDetailPage,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -14,18 +18,29 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { agentCreateIds, agentPeerMessageId } from "../orchestration/agentProtocol.ts";
+import { PeerError } from "./AgentMachineClient.ts";
 import { AgentMachines } from "./AgentMachines.ts";
-import { RemoteAgents, RemoteAgentsLive, type CreateRemoteInput } from "./RemoteAgents.ts";
+import {
+  RemoteAgentError,
+  RemoteAgents,
+  RemoteAgentsLive,
+  type CreateRemoteInput,
+} from "./RemoteAgents.ts";
 import { RemoteAgentStore } from "./RemoteAgentStore.ts";
 import {
   MemoryRemoteAgentStore,
   TEST_NOW,
   makeFakePeer,
+  peerProject,
   makePeerThread,
   makeRecord,
   type FakePeerOptions,
 } from "./testFixtures.ts";
 
+const encodeQuestionSource = Schema.encodeEffect(
+  Schema.fromJsonString(OrchestrationAgentMessageSource),
+);
+const decodeRemoteAgent = Schema.decodeUnknownSync(RemoteAgentRecord);
 const ids = agentCreateIds("coordinator", "request-1");
 
 const createInput = (overrides: Partial<CreateRemoteInput> = {}): CreateRemoteInput => ({
@@ -49,32 +64,71 @@ const createInput = (overrides: Partial<CreateRemoteInput> = {}): CreateRemoteIn
 });
 
 const harness = (
-  options?: FakePeerOptions,
+  options?: FakePeerOptions & {
+    bare?: boolean;
+    afterDispatch?: () => Effect.Effect<void>;
+    afterWorkspace?: () => void;
+    afterShell?: (machineId: string) => void;
+  },
   agentTurns?: OrchestrationThreadDetailPage["agentTurns"],
 ) => {
   const peer = makeFakePeer(options);
   const layer = RemoteAgentsLive.pipe(
     Layer.provideMerge(SqlitePersistenceMemory),
     Layer.provideMerge(
-      !agentTurns
-        ? peer.layer
-        : Layer.succeed(AgentMachines, {
+      options?.bare
+        ? Layer.succeed(AgentMachines, {
             ...peer.service,
-            thread: (...args) =>
-              peer.service.thread(...args).pipe(
-                Effect.map(
-                  Option.map((detail) => ({
-                    ...detail,
-                    page: {
-                      agentTurns,
-                      beforeCursor: null,
-                      hasMore: false,
-                      snapshotSequence: detail.snapshotSequence,
-                    },
-                  })),
+            dispatch: (...args) =>
+              peer.service.dispatch(...args).pipe(
+                Effect.tap(() => options.afterDispatch?.() ?? Effect.void),
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    const [, command, , manager] = args;
+                    if (command.type === "thread.create" && manager) {
+                      peer.threads.set(
+                        command.threadId,
+                        makePeerThread(command.threadId, {
+                          createdAt: command.createdAt,
+                          pinnedAt: command.createdAt,
+                        }),
+                      );
+                    }
+                  }),
                 ),
               ),
-          }),
+            workspace: (...args) =>
+              peer.service
+                .workspace(...args)
+                .pipe(Effect.tap(() => Effect.sync(() => options.afterWorkspace?.()))),
+            shell: (...args) =>
+              peer.service.shell(...args).pipe(
+                Effect.tap(() => Effect.sync(() => options.afterShell?.(args[0]))),
+                Effect.map((shell) => ({
+                  ...shell,
+                  projects: shell.projects.map((project) => ({ ...project, assistant: null })),
+                })),
+              ),
+          })
+        : !agentTurns
+          ? peer.layer
+          : Layer.succeed(AgentMachines, {
+              ...peer.service,
+              thread: (...args) =>
+                peer.service.thread(...args).pipe(
+                  Effect.map(
+                    Option.map((detail) => ({
+                      ...detail,
+                      page: {
+                        agentTurns,
+                        beforeCursor: null,
+                        hasMore: false,
+                        snapshotSequence: detail.snapshotSequence,
+                      },
+                    })),
+                  ),
+                ),
+            }),
     ),
     Layer.provideMerge(MemoryRemoteAgentStore),
   );
@@ -84,7 +138,409 @@ const harness = (
   return { peer, run };
 };
 
+describe("RemoteAgents.verifyRevision", () => {
+  for (const legacy of [false, true]) {
+    it.effect(
+      `checks the original child creation without changing state (legacy: ${legacy})`,
+      () => {
+        const otherTime = "1970-01-01T00:00:01.000Z";
+        const child = makeRecord(legacy ? {} : { peerCreatedAt: otherTime });
+        const requestId = MessageId.make("request");
+        const turnId = TurnId.make("turn");
+        const binding = {
+          peerCreatedAt: child.peerCreatedAt ?? child.createdAt,
+          machineId: child.machineId,
+          projectId: ProjectId.make(child.peerProjectId),
+          recipient: ThreadId.make(child.creatorThreadId),
+          requestId,
+          turnId,
+        };
+        const { peer, run } = harness(undefined, [
+          { requestId, turnId, state: "completed", verifiedEdit: true },
+        ]);
+        peer.details.set(child.threadId, {
+          messages: [
+            {
+              id: requestId,
+              role: "user",
+              text: "Review",
+              turnId,
+              createdAt: otherTime,
+              updatedAt: otherTime,
+              streaming: false,
+              source: { kind: "agent", threadId: binding.recipient },
+            },
+          ],
+        });
+        return run(
+          Effect.gen(function* () {
+            const remote = yield* RemoteAgents;
+            const store = yield* RemoteAgentStore;
+            const sql = yield* SqlClient.SqlClient;
+            yield* store.put(child);
+            const before = yield* sql`SELECT total_changes() AS writes`;
+            const verify = (createdAt: string) => {
+              peer.threads.set(child.threadId, makePeerThread(child.threadId, { createdAt }));
+              return remote.verifyRevision(child, binding);
+            };
+            expect(yield* verify(legacy ? TEST_NOW : otherTime)).toBe(true);
+            const details = peer.details.get(child.threadId);
+            peer.details.set(child.threadId, { ...details, settledAt: otherTime });
+            expect(yield* verify(legacy ? TEST_NOW : otherTime)).toBe(false);
+            peer.details.set(child.threadId, { ...details, settledAt: null });
+            expect(yield* verify(legacy ? otherTime : TEST_NOW)).toBe(false);
+            const replacement = makeRecord(
+              legacy ? { createdAt: otherTime } : { peerCreatedAt: TEST_NOW },
+            );
+            yield* store.put(replacement);
+            expect(yield* remote.verifyRevision(replacement, binding)).toBe(false);
+            const { peerCreatedAt: _missing, ...oldProof } = binding;
+            expect(yield* remote.verifyRevision(replacement, oldProof)).toBe(false);
+            expect(yield* store.list).toEqual([replacement]);
+            expect(yield* sql`SELECT total_changes() AS writes`).toEqual(before);
+            expect(peer.commands).toEqual([]);
+          }),
+        );
+      },
+    );
+  }
+});
+
+describe("remote revision delivery", () => {
+  const later = "1970-01-01T00:00:01.000Z";
+  const input = {
+    text: "Revise",
+    sender: { id: "coordinator", title: "Coordinator" },
+    replyTo: "coordinator",
+    runtimeMode: "approval-required" as const,
+    revisionOf: TurnId.make("edit"),
+  };
+  const child = makeRecord({ peerCreatedAt: later });
+  const live = makePeerThread(child.threadId, { createdAt: later });
+  for (const change of ["settled", "peer receipt", "workspace"] as const) {
+    it.effect(`refuses a stale revision before changing ${change}`, () => {
+      const { peer, run } = harness({
+        bare: true,
+        afterShell: () => {
+          if (change !== "settled")
+            peer.threads.set(child.threadId, makePeerThread(child.threadId));
+        },
+      });
+      const record =
+        change === "workspace"
+          ? {
+              ...child,
+              resumeCheckpoint: { root: "/work/acme", branch: "feature", commit: "a".repeat(40) },
+            }
+          : child;
+      peer.threads.set(child.threadId, {
+        ...live,
+        hasPendingApprovals: change === "peer receipt",
+        settledAt: change === "settled" ? later : null,
+      });
+      return run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          yield* store.put(record);
+          yield* Effect.flip(remote.send(record, { ...input, peer: change === "peer receipt" }));
+          expect(yield* store.list).toEqual([record]);
+          expect(peer.commands).toEqual([]);
+        }),
+      );
+    });
+  }
+
+  it.effect("keeps an accepted peer revision queued until the current child is free", () => {
+    const { peer, run } = harness();
+    peer.threads.set(child.threadId, { ...live, hasPendingUserInput: true });
+    return run(
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const remote = yield* RemoteAgents;
+        yield* store.put(child);
+        const result = yield* remote.send(child, { ...input, peer: true });
+        expect(result.queued).toBe(true);
+        const queued = Option.getOrThrow(yield* store.get(child.threadId));
+        expect(queued.peerReceipts).toHaveLength(1);
+        peer.threads.set(child.threadId, live);
+        const settled = { ...live, settledAt: later };
+        yield* Effect.flip(remote.startQueued(queued, settled));
+        expect(peer.commands).toEqual([]);
+        expect(yield* store.list).toEqual([queued]);
+        yield* remote.startQueued(queued, live);
+        expect(peer.commands).toHaveLength(1);
+        expect(Option.getOrThrow(yield* store.get(child.threadId)).queuedSends).toEqual([]);
+      }),
+    );
+  });
+
+  for (const state of ["lost", "settled"] as const) {
+    it.effect(`does not reopen a child marked ${state} during revision dispatch`, () => {
+      let finish = Effect.void;
+      const { peer, run } = harness({ bare: true, afterDispatch: () => finish });
+      peer.threads.set(child.threadId, live);
+      return run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          yield* store.put(child);
+          const terminal = { ...child, state, endedAt: later };
+          finish = store.put(terminal).pipe(Effect.orDie);
+          yield* Effect.result(remote.send(child, input));
+          expect(peer.commands).toHaveLength(1);
+          expect(yield* store.list).toEqual([terminal]);
+        }),
+      );
+    });
+  }
+
+  for (const change of [
+    { hasPendingApprovals: true },
+    { hasPendingUserInput: true },
+    { settledAt: later },
+  ]) {
+    it.effect(`preserves the queued revision on late ${Object.keys(change)[0]}`, () => {
+      let changeOnRead = false;
+      const { peer, run } = harness({
+        bare: true,
+        afterShell: () => {
+          if (changeOnRead) peer.threads.set(child.threadId, { ...live, ...change });
+        },
+      });
+      peer.threads.set(child.threadId, { ...live, hasPendingApprovals: true });
+      return run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          yield* store.put(child);
+          yield* remote.send(child, input);
+          const queued = Option.getOrThrow(yield* store.get(child.threadId));
+          peer.threads.set(child.threadId, live);
+          changeOnRead = true;
+          yield* Effect.result(remote.startQueued(queued, live));
+          expect(peer.commands).toEqual([]);
+          expect(yield* store.list).toEqual([queued]);
+        }),
+      );
+    });
+  }
+
+  for (const legacy of [false, true]) {
+    const record = makeRecord(legacy ? {} : { peerCreatedAt: later });
+    const original = makePeerThread(record.threadId, { createdAt: legacy ? TEST_NOW : later });
+    const replaced = { ...original, createdAt: legacy ? later : TEST_NOW };
+
+    it.effect(
+      `refuses a replacement between the initial read and revision dispatch (legacy: ${legacy})`,
+      () => {
+        const { peer, run } = harness({
+          bare: true,
+          afterShell: () => {
+            peer.threads.set(record.threadId, replaced);
+          },
+        });
+        peer.threads.set(record.threadId, original);
+        return run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            yield* store.put(record);
+            yield* Effect.flip(remote.send(record, input));
+            expect(peer.commands).toEqual([]);
+            expect(yield* store.list).toEqual([record]);
+          }),
+        );
+      },
+    );
+
+    for (const replay of [false, true]) {
+      it.effect(
+        `checks the queued revision before mutation (legacy: ${legacy}, replay: ${replay})`,
+        () => {
+          let replaceAfterRead = false;
+          const { peer, run } = harness({
+            bare: true,
+            afterShell: () => {
+              if (replaceAfterRead) peer.threads.set(record.threadId, replaced);
+            },
+          });
+          peer.threads.set(record.threadId, { ...original, hasPendingApprovals: true });
+          return run(
+            Effect.gen(function* () {
+              const store = yield* RemoteAgentStore;
+              const remote = yield* RemoteAgents;
+              yield* store.put(record);
+              expect(yield* remote.send(record, input)).toEqual({ queued: true });
+              const saved = decodeRemoteAgent(Option.getOrThrow(yield* store.get(record.threadId)));
+              const queued = replay
+                ? {
+                    ...saved,
+                    queuedSends: saved.queuedSends.map((q) => ({ ...q, baselineTurnId: null })),
+                  }
+                : saved;
+              const refuse = Effect.fnUntraced(function* (current: RemoteAgentRecord) {
+                yield* store.put(current);
+                yield* Effect.flip(remote.startQueued(current, original));
+                expect(yield* store.list).toEqual([current]);
+                expect(peer.commands).toEqual([]);
+              });
+              peer.threads.set(record.threadId, original);
+              replaceAfterRead = true;
+              yield* refuse(queued);
+              replaceAfterRead = false;
+              yield* refuse(queued);
+              yield* refuse({
+                ...queued,
+                ...(legacy ? { createdAt: later } : { peerCreatedAt: TEST_NOW }),
+              });
+              peer.threads.set(record.threadId, original);
+              yield* refuse({
+                ...queued,
+                queuedSends: queued.queuedSends.map(({ revisionPlacement: _old, ...q }) => q),
+              });
+              yield* store.put(queued);
+              yield* remote.startQueued(queued, original);
+              expect(peer.commands).toMatchObject([
+                {
+                  type: "thread.turn.start",
+                  message: { source: { revisionOf: input.revisionOf } },
+                },
+              ]);
+              expect(Option.getOrThrow(yield* store.get(record.threadId)).queuedSends).toEqual([]);
+            }),
+          );
+        },
+      );
+    }
+  }
+});
+
 describe("RemoteAgents.reserve and start", () => {
+  it.effect("pins the pending placement when authority is revoked after marking dispatch", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      const input = createInput();
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const { record } = yield* remote.reserve(input);
+          const revoked = new RemoteAgentError({ detail: "Caller lost authority" });
+          const recheck = Effect.gen(function* () {
+            const current = Option.getOrThrow(yield* remote.get(record.threadId));
+            if (current.createAttempted) return yield* revoked;
+          });
+          expect(yield* Effect.flip(remote.start(input, record, recheck))).toBe(revoked);
+          expect(peer.commands).toEqual([]);
+          const pending = { ...record, state: "pending", createAttempted: true };
+          expect(yield* store.list).toEqual([pending]);
+
+          const retry = yield* remote.reserve(input);
+          expect(retry).toEqual({ existed: true, record: pending });
+          const started = yield* remote.start(input, retry.record, Effect.void);
+          expect(started.state).toBe("open");
+          expect(peer.commands.map((command) => command.type)).toEqual([
+            "thread.create",
+            "thread.turn.start",
+          ]);
+        }),
+      );
+    }),
+  );
+
+  for (const manager of [false, true]) {
+    it.effect(`refuses stale creation retries under the lock (manager: ${manager})`, () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness({ bare: true });
+        const input = createInput({ manager, home: { ...createInput().home, machineId: "home" } });
+        yield* run(
+          Effect.gen(function* () {
+            const remote = yield* RemoteAgents;
+            const store = yield* RemoteAgentStore;
+            const { record } = yield* remote.reserve(input);
+            yield* store.remove(record.threadId);
+            yield* Effect.flip(remote.start(input, record));
+            const changes: Partial<RemoteAgentRecord>[] = [
+              { manager: !manager },
+              { creatorThreadId: "replacement" },
+              { homeProjectId: "other" },
+              { machineId: "other" },
+              { peerProjectId: "other" },
+              { createdAt: "other" },
+              { peerCreatedAt: "other" },
+              { stoppingAt: TEST_NOW },
+              { state: "lost" },
+              { state: "settled", firstMessageAccepted: true },
+              { waitId: "hold" },
+            ];
+            for (const change of changes) {
+              yield* store.put({ ...record, ...change });
+              yield* Effect.flip(remote.start(input, record));
+            }
+            const retry = { ...record, createAttempted: true };
+            yield* store.put(retry);
+            peer.threads.set(
+              record.threadId,
+              makePeerThread(record.threadId, { pinnedAt: manager ? null : TEST_NOW }),
+            );
+            yield* Effect.flip(remote.start(input, retry));
+            expect(peer.commands).toEqual([]);
+          }),
+        );
+      }),
+    );
+  }
+
+  it.effect("leaves a replacement untouched if ownership changes during model resolution", () =>
+    Effect.gen(function* () {
+      let replace: Effect.Effect<void> = Effect.void;
+      const { peer, run } = harness({
+        resolveModel: () => replace.pipe(Effect.as(createInput().baseModel)),
+      });
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const input = createInput();
+          const { record } = yield* remote.reserve(input);
+          const replacement = { ...record, creatorThreadId: "new-owner" };
+          replace = store.put(replacement).pipe(Effect.orDie);
+          yield* Effect.flip(remote.start(input, record));
+          expect(Option.getOrThrow(yield* store.get(record.threadId))).toEqual(replacement);
+          expect(peer.commands).toEqual([]);
+        }),
+      );
+    }),
+  );
+
+  it.effect("records the explicit role and refuses retries that change it", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness({ bare: true });
+      const input = createInput({
+        manager: true,
+        home: { ...createInput().home, machineId: "home" },
+      });
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const { record } = yield* remote.reserve(input);
+          expect(record.manager).toBe(true);
+          expect((yield* Effect.flip(remote.reserve(createInput()))).detail).toContain("role");
+          yield* Effect.flip(remote.start(createInput(), record));
+          expect(peer.commands).toEqual([]);
+          const started = yield* remote.start(input, record);
+          expect(started).toMatchObject({ manager: true, state: "open" });
+          expect((yield* Effect.flip(remote.reserve(createInput()))).detail).toContain("role");
+          const worker = createInput({ threadId: "plain", title: "manager: only a title" });
+          const ordinary = yield* remote.reserve(worker);
+          expect(ordinary.record.manager).toBeUndefined();
+          yield* Effect.flip(remote.reserve({ ...input, threadId: "plain" }));
+        }),
+      );
+    }),
+  );
+
   it.effect("ships the home's Project context on the first message only", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();
@@ -226,13 +682,16 @@ describe("RemoteAgents.reserve and start", () => {
     "keeps the record pending when only the first message failed, and a retry finishes it",
     () =>
       Effect.gen(function* () {
+        const estimate = { workload: "review", bytes: 2048, millicores: 500 };
         const { peer, run } = harness({ failOn: ["thread.turn.start"] });
         const result = yield* run(
           Effect.gen(function* () {
             const remote = yield* RemoteAgents;
             const store = yield* RemoteAgentStore;
-            const reserved = yield* remote.reserve(createInput());
-            const failure = yield* Effect.flip(remote.start(createInput(), reserved.record));
+            const reserved = yield* remote.reserve(createInput({ estimate }));
+            const failure = yield* Effect.flip(
+              remote.start(createInput({ estimate }), reserved.record),
+            );
             const pending = yield* store.get("remote-1");
             return { failure, pending };
           }),
@@ -247,7 +706,12 @@ describe("RemoteAgents.reserve and start", () => {
             const remote = yield* RemoteAgents;
             const store = yield* RemoteAgentStore;
             yield* store.put(Option.getOrThrow(result.pending));
+            const conflict = yield* Effect.flip(
+              remote.reserve(createInput({ estimate: { ...estimate, bytes: 1 } })),
+            );
+            expect(conflict.detail).toContain("original workload estimate");
             const again = yield* remote.reserve(createInput());
+            expect(again.record.estimate).toEqual(estimate);
             expect(again.existed).toBe(true);
             return yield* remote.start(createInput(), again.record);
           }),
@@ -275,6 +739,8 @@ describe("RemoteAgents.reserve and start", () => {
         const result = yield* run(
           Effect.gen(function* () {
             const remote = yield* RemoteAgents;
+            yield* (yield* RemoteAgentStore).put(record);
+            peer.threads.set(record.threadId, makePeerThread(record.threadId));
             return yield* remote.start(createInput(), record);
           }),
         );
@@ -284,39 +750,7 @@ describe("RemoteAgents.reserve and start", () => {
   );
 });
 
-describe("RemoteAgents.openCount, find, list", () => {
-  it.effect("counts pending agents and open agents with a request in flight, per Project", () =>
-    Effect.gen(function* () {
-      const { run } = harness();
-      const inFlight = {
-        messageId: "m",
-        replyTo: "coordinator",
-        sentAt: TEST_NOW,
-        baselineTurnId: null,
-        suppressed: false,
-      };
-      const counts = yield* run(
-        Effect.gen(function* () {
-          const store = yield* RemoteAgentStore;
-          const remote = yield* RemoteAgents;
-          yield* store.put(makeRecord({ threadId: "a", state: "pending" }));
-          yield* store.put(makeRecord({ threadId: "b", state: "open", inFlight }));
-          yield* store.put(makeRecord({ threadId: "c", state: "open", inFlight: null }));
-          yield* store.put(makeRecord({ threadId: "d", state: "settled" }));
-          yield* store.put(makeRecord({ threadId: "e", state: "lost", inFlight }));
-          yield* store.put(
-            makeRecord({ threadId: "f", state: "pending", homeProjectId: "project-2" }),
-          );
-          return {
-            first: yield* remote.openCount("project-1"),
-            other: yield* remote.openCount("project-2"),
-          };
-        }),
-      );
-      expect(counts).toEqual({ first: 2, other: 1 });
-    }),
-  );
-
+describe("RemoteAgents.find, list", () => {
   it.effect("finds by id in any Project and by title only in the given Project", () =>
     Effect.gen(function* () {
       const { run } = harness();
@@ -489,6 +923,14 @@ describe("RemoteAgents.stop", () => {
           expect(saved.queuedSends).toEqual(record.queuedSends);
           expect(saved.inFlight).toEqual(inFlight);
           expect(saved.stoppingAt).toBeTruthy();
+          let checks = 0;
+          const authorize = Effect.suspend(() =>
+            ++checks === 1
+              ? Effect.void
+              : Effect.fail(new RemoteAgentError({ detail: "transferred" })),
+          );
+          yield* Effect.flip(remote.stop(saved, { archive: false, authorize }));
+          expect(Option.getOrThrow(yield* store.get(record.threadId))).toEqual(saved);
         }),
       );
     }),
@@ -510,6 +952,72 @@ describe("RemoteAgents.stop", () => {
     }),
   );
 
+  it.effect("reconciles a lost archive response after restart without restarting the queue", () =>
+    Effect.gen(function* () {
+      const peer = makeFakePeer();
+      const record = makeRecord({
+        creatorThreadId: "manager",
+        inFlight,
+        queuedSends: [{ messageId: "held", text: "later", replyTo: "manager", queuedAt: TEST_NOW }],
+      });
+      peer.threads.set(record.threadId, makePeerThread(record.threadId));
+      const options = { archive: true, oneOffOnly: true };
+      let accepted: string | undefined;
+      const restart = () =>
+        RemoteAgentsLive.pipe(
+          Layer.provideMerge(SqlitePersistenceMemory),
+          Layer.provideMerge(MemoryRemoteAgentStore),
+          Layer.provideMerge(
+            Layer.succeed(AgentMachines, {
+              ...peer.service,
+              dispatch: (machine, command) =>
+                Effect.gen(function* () {
+                  yield* peer.service.dispatch(machine, command);
+                  if (command.type !== "thread.archive") return;
+                  if (command.archiveReceiptOnly && command.commandId === accepted) return;
+                  accepted = command.commandId;
+                  peer.threads.delete(record.threadId);
+                  return yield* new PeerError({ kind: "timeout", detail: "Lost archive response" });
+                }),
+            }),
+          ),
+        );
+      const persisted = yield* Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const remote = yield* RemoteAgents;
+        yield* store.put(record);
+        yield* Effect.flip(remote.stop(record, options));
+        return Option.getOrThrow(yield* store.get(record.threadId));
+      }).pipe(Effect.provide(restart()));
+      expect(persisted.stoppingAt).toBeTruthy();
+      expect(persisted.queuedSends).toEqual(record.queuedSends);
+      expect(accepted).toBe(`cp-remote-archive:${record.threadId}:${persisted.stoppingAt}`);
+      yield* Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const remote = yield* RemoteAgents;
+        yield* store.put(persisted);
+        yield* Effect.flip(remote.stop({ ...persisted, creatorThreadId: "other" }, options));
+        expect(yield* remote.stop(persisted, options)).toEqual({ stopped: true, archived: true });
+        expect(Option.getOrThrow(yield* store.get(record.threadId))).toMatchObject({
+          state: "settled",
+          stoppingAt: null,
+          inFlight: null,
+          queuedSends: [],
+        });
+        expect(peer.commands.map((c) => c.type)).toEqual([
+          "thread.turn.interrupt",
+          "thread.session.stop",
+          "thread.archive",
+          "thread.archive",
+        ]);
+        expect(peer.commands.at(-1)).toMatchObject({
+          archiveReceiptOnly: true,
+          commandId: accepted,
+        });
+      }).pipe(Effect.provide(restart()));
+    }),
+  );
+
   it.effect("archives on request and settles the record", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();
@@ -528,6 +1036,442 @@ describe("RemoteAgents.stop", () => {
       ]);
       expect(record.state).toBe("settled");
       expect(record.endedAt).not.toBeNull();
+    }),
+  );
+});
+
+describe("placed manager follow-ups", () => {
+  const owner = makeRecord({
+    threadId: "manager",
+    creatorThreadId: "peer-coordinator",
+    manager: true,
+    machineId: "owner-machine",
+  });
+  const placement = {
+    createdAt: owner.createdAt,
+    peerCreatedAt: owner.createdAt,
+    machineId: owner.machineId,
+    peerProjectId: owner.peerProjectId,
+  };
+  const child = makeRecord({ creatorThreadId: owner.threadId, creatorPlacement: placement });
+  const input = {
+    text: "Follow up",
+    sender: { id: owner.threadId, title: "Manager" },
+    replyTo: owner.threadId,
+    runtimeMode: child.runtimeMode,
+    managedOneOff: true,
+  };
+  const view = makePeerThread(child.threadId);
+  const actor = makePeerThread(owner.threadId, { pinnedAt: TEST_NOW });
+
+  const asManager = <A, E, R>(
+    operation: Effect.Effect<A, E, R>,
+    before: Effect.Effect<void> = Effect.void,
+  ) =>
+    operation.pipe(
+      Effect.provideService(PlacedManagerAuthority, {
+        validate: before.pipe(
+          Effect.as({
+            machineId: owner.machineId,
+            peerProjectId: owner.peerProjectId,
+            project: { ...peerProject, id: ProjectId.make(owner.homeProjectId) },
+            environmentId: EnvironmentId.make("home"),
+            invocation: null,
+            role: "standing" as const,
+            caller: { ...actor, projectId: ProjectId.make(owner.homeProjectId) },
+            revalidate: Effect.void,
+          }),
+        ),
+      }),
+    );
+
+  it.effect(
+    "persists the original creator placement only on an authenticated first reservation",
+    () =>
+      harness().run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          const manager = {
+            ...owner,
+            createdAt: "1969-12-31T23:59:59.000Z",
+            peerCreatedAt: TEST_NOW,
+          };
+          yield* store.put(manager);
+          const request = createInput({ creator: input.sender });
+          const { record } = yield* asManager(remote.reserve(request));
+          const saved = Option.getOrThrow(yield* store.get(record.threadId));
+          expect(decodeRemoteAgent(saved).creatorPlacement).toEqual({
+            ...placement,
+            createdAt: manager.createdAt,
+          });
+          expect(yield* asManager(remote.reserve(request))).toEqual({ record, existed: true });
+          yield* Effect.flip(remote.reserve(request));
+          for (const change of [
+            { createdAt: TEST_NOW },
+            { peerCreatedAt: "other" },
+            { machineId: "other" },
+            { peerProjectId: "other" },
+            { stoppingAt: TEST_NOW },
+            { waitId: "hold" },
+            { preservedMoveWaitId: "hold" },
+            { unreachableSince: TEST_NOW },
+          ]) {
+            yield* store.put({ ...manager, ...change });
+            yield* Effect.flip(asManager(remote.reserve(request)));
+            yield* Effect.flip(asManager(remote.start(request, record)));
+          }
+          expect(Option.getOrThrow(yield* store.get(record.threadId))).toEqual(saved);
+
+          yield* store.put(manager);
+          const held = { ...saved, waitId: "held" };
+          yield* Effect.flip(
+            asManager(remote.reserve(request), store.put(held).pipe(Effect.orDie)),
+          );
+          expect(Option.getOrThrow(yield* store.get(record.threadId))).toEqual(held);
+        }),
+      ),
+  );
+
+  it.effect("never adopts a local namesake or an older unbound worker on retry", () =>
+    harness().run(
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const remote = yield* RemoteAgents;
+        yield* store.put(owner);
+        const request = createInput({ creator: input.sender });
+        const { record } = yield* remote.reserve(request);
+        expect(record.creatorPlacement).toBeUndefined();
+        yield* Effect.flip(asManager(remote.reserve(request)));
+        yield* Effect.flip(asManager(remote.start(request, record)));
+        expect(Option.getOrThrow(yield* store.get(record.threadId))).toEqual(record);
+      }),
+    ),
+  );
+
+  it.effect(
+    "refuses a changed or held creator during initial authorization without writing a child",
+    () =>
+      harness().run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          const request = createInput({ creator: input.sender });
+          for (const change of [
+            { createdAt: "replacement", peerCreatedAt: TEST_NOW },
+            { waitId: "hold" },
+          ]) {
+            yield* store.put(owner);
+            yield* Effect.flip(
+              asManager(
+                remote.reserve(request),
+                store.put({ ...owner, ...change }).pipe(Effect.orDie),
+              ),
+            );
+            expect(Option.isNone(yield* store.get(request.threadId))).toBe(true);
+          }
+        }),
+      ),
+  );
+
+  for (const change of ["pinned", "replaced"] as const) {
+    it.effect(
+      `refuses the first turn if the new child was ${change} during the workspace probe`,
+      () =>
+        Effect.gen(function* () {
+          const { peer, run } = harness({
+            bare: true,
+            afterWorkspace: () => {
+              peer.threads.set(
+                child.threadId,
+                makePeerThread(
+                  child.threadId,
+                  change === "pinned"
+                    ? { pinnedAt: TEST_NOW }
+                    : { createdAt: "2026-01-01T00:00:00.000Z" },
+                ),
+              );
+            },
+          });
+          peer.threads.set(owner.threadId, actor);
+          yield* run(
+            Effect.gen(function* () {
+              const store = yield* RemoteAgentStore;
+              const remote = yield* RemoteAgents;
+              yield* store.put(owner);
+              const request = createInput({
+                creator: input.sender,
+                ids: agentCreateIds(owner.threadId, "child"),
+              });
+              const { record } = yield* asManager(remote.reserve(request));
+              expect(record.createAttempted).toBe(false);
+              yield* Effect.flip(asManager(remote.start(request, record)));
+              expect(peer.commands.map((c) => c.type)).toEqual(["thread.create"]);
+              expect(Option.getOrThrow(yield* store.get(child.threadId))).toMatchObject({
+                state: "pending",
+                createAttempted: true,
+                inFlight: null,
+              });
+            }),
+          );
+        }),
+    );
+  }
+
+  for (const retry of [false, true]) {
+    it.effect(
+      `refuses a queued turn when the manager loses its pin during the child read (retry: ${retry})`,
+      () =>
+        Effect.gen(function* () {
+          let replay = false;
+          const { peer, run } = harness({
+            bare: true,
+            afterShell: (machineId) => {
+              if (replay && machineId === child.machineId)
+                peer.threads.set(owner.threadId, { ...actor, pinnedAt: null });
+            },
+          });
+          peer.threads.set(owner.threadId, actor);
+          peer.threads.set(child.threadId, { ...view, hasPendingApprovals: true });
+          yield* run(
+            Effect.gen(function* () {
+              const store = yield* RemoteAgentStore;
+              const remote = yield* RemoteAgents;
+              yield* store.put(owner);
+              yield* store.put(child);
+              expect(yield* asManager(remote.send(child, input))).toEqual({ queued: true });
+              const saved = Option.getOrThrow(yield* store.get(child.threadId));
+              const queued = retry
+                ? {
+                    ...saved,
+                    queuedSends: saved.queuedSends.map((entry) => ({
+                      ...entry,
+                      baselineTurnId: null,
+                    })),
+                  }
+                : saved;
+              yield* store.put(queued);
+              peer.threads.set(child.threadId, view);
+              replay = true;
+              yield* Effect.flip(remote.startQueued(queued, view));
+              expect(peer.commands).toEqual([]);
+              const current = Option.getOrThrow(yield* store.get(child.threadId));
+              expect(current.inFlight).toBeNull();
+              expect(current.queuedSends[0]?.messageId).toBe(queued.queuedSends[0]?.messageId);
+            }),
+          );
+        }),
+    );
+  }
+
+  for (const stage of ["model", "marked", "created", "retry"] as const) {
+    it.effect(`rejects a manager replaced during child creation at ${stage}`, () =>
+      Effect.gen(function* () {
+        let replace: Effect.Effect<void> = Effect.void;
+        const { peer, run } = harness({
+          bare: true,
+          resolveModel: () => replace.pipe(Effect.as(createInput().baseModel)),
+        });
+        peer.threads.set(owner.threadId, actor);
+        yield* run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            yield* store.put(owner);
+            const request = createInput({
+              creator: input.sender,
+              ids: agentCreateIds(owner.threadId, "child"),
+            });
+            const { record } = yield* asManager(remote.reserve(request));
+            const swap = store
+              .put({ ...owner, createdAt: "2026-01-01T00:00:00.000Z", peerCreatedAt: TEST_NOW })
+              .pipe(Effect.orDie);
+            if (stage === "model") replace = swap;
+            if (stage === "retry") {
+              yield* store.put(child);
+              peer.threads.set(child.threadId, view);
+            }
+            const onCheck = Effect.gen(function* () {
+              const current = Option.getOrThrow(
+                yield* store.get(record.threadId).pipe(Effect.orDie),
+              );
+              if (
+                stage === "retry" ||
+                (stage === "marked" && current.createAttempted) ||
+                (stage === "created" && peer.commands.length > 0)
+              )
+                yield* swap;
+            });
+            yield* Effect.flip(asManager(remote.start(request, record), onCheck));
+            expect(peer.commands.map((c) => c.type)).toEqual(
+              stage === "created" ? ["thread.create"] : [],
+            );
+          }),
+        );
+      }),
+    );
+  }
+
+  it.effect("keeps a valid placed creator and refuses an immediate send after a manager swap", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness({ bare: true });
+      peer.threads.set(owner.threadId, actor);
+      yield* run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          yield* store.put(owner);
+          const request = createInput({
+            creator: input.sender,
+            ids: agentCreateIds(owner.threadId, "child"),
+          });
+          const { record } = yield* asManager(remote.reserve(request));
+          yield* Effect.flip(remote.start(request, record));
+          const active = yield* asManager(remote.start(request, record));
+          expect(active.state).toBe("open");
+          yield* asManager(remote.start(request, active));
+          yield* store.put(child);
+          yield* Effect.flip(remote.send(child, input));
+          const swap = store
+            .put({ ...owner, createdAt: "replacement", peerCreatedAt: TEST_NOW })
+            .pipe(Effect.orDie);
+          yield* Effect.flip(asManager(remote.send(child, input), swap));
+          expect(peer.commands.map((c) => c.type)).toEqual(["thread.create", "thread.turn.start"]);
+        }),
+      );
+    }),
+  );
+
+  it.effect(
+    "rejects replaced, stopped or pinned children and revoked managers before sending",
+    () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness({ bare: true });
+        peer.threads.set(owner.threadId, actor);
+        peer.threads.set(child.threadId, view);
+        yield* run(
+          Effect.gen(function* () {
+            const remote = yield* RemoteAgents;
+            const store = yield* RemoteAgentStore;
+            yield* store.put(owner);
+            const changes: Partial<RemoteAgentRecord>[] = [
+              { creatorThreadId: "other" },
+              { homeProjectId: "other" },
+              { manager: true },
+              { machineId: "other" },
+              { peerProjectId: "other" },
+              { peerCreatedAt: "other" },
+              { stoppingAt: TEST_NOW },
+              { state: "lost" },
+            ];
+            for (const change of changes) {
+              yield* store.put({ ...child, ...change });
+              yield* Effect.flip(asManager(remote.send(child, input)));
+            }
+            yield* store.put(child);
+            for (const changed of [
+              { pinnedAt: TEST_NOW },
+              { createdAt: "2026-01-01T00:00:00.000Z" },
+              { archivedAt: TEST_NOW },
+            ]) {
+              peer.threads.set(child.threadId, { ...view, ...changed });
+              yield* Effect.flip(asManager(remote.send(child, input)));
+            }
+            peer.threads.set(child.threadId, view);
+            yield* store.put({ ...owner, manager: false });
+            yield* Effect.flip(asManager(remote.send(child, input)));
+            expect(peer.commands).toEqual([]);
+            yield* store.put(owner);
+            expect(yield* asManager(remote.send(child, input))).toEqual({ queued: false });
+            expect(peer.commands).toHaveLength(1);
+          }),
+        );
+      }),
+  );
+
+  it.effect("binds FIFO delivery to the original live child and manager across queue reloads", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness({ bare: true });
+      peer.threads.set(owner.threadId, actor);
+      peer.threads.set(child.threadId, { ...view, hasPendingApprovals: true });
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          yield* store.put(owner);
+          yield* store.put(child);
+          expect(yield* asManager(remote.send(child, input))).toEqual({ queued: true });
+          const queued = Option.getOrThrow(yield* store.get(child.threadId));
+          expect(queued.queuedSends[0]).toMatchObject({
+            managedOneOff: true,
+            managedManagerCreatedAt: owner.createdAt,
+            managedManagerPeerCreatedAt: owner.createdAt,
+            managedManagerMachineId: owner.machineId,
+            managedManagerPeerProjectId: owner.peerProjectId,
+            managedMachineId: child.machineId,
+            managedPeerProjectId: child.peerProjectId,
+            managedPeerCreatedAt: child.createdAt,
+          });
+          const missing = {
+            ...queued,
+            queuedSends: queued.queuedSends.map(
+              ({ managedManagerCreatedAt: _created, ...entry }) => entry,
+            ),
+          };
+          yield* store.put(missing);
+          yield* Effect.flip(remote.startQueued(missing, view));
+          yield* store.put(queued);
+          yield* store.remove(owner.threadId);
+          yield* Effect.flip(remote.startQueued(queued, view));
+          for (const change of [
+            { createdAt: "replacement", peerCreatedAt: TEST_NOW },
+            { peerCreatedAt: "replacement" },
+            { machineId: "replacement" },
+            { peerProjectId: "replacement" },
+          ]) {
+            yield* store.put({ ...owner, ...change });
+            yield* Effect.flip(remote.startQueued(queued, view));
+          }
+          yield* store.put(owner);
+          peer.threads.set(child.threadId, { ...view, pinnedAt: TEST_NOW });
+          yield* Effect.flip(remote.startQueued(queued, view));
+          peer.threads.set(child.threadId, view);
+          peer.threads.set(owner.threadId, { ...actor, pinnedAt: null });
+          yield* Effect.flip(remote.startQueued(queued, view));
+          peer.threads.set(owner.threadId, actor);
+          yield* store.put({ ...owner, stoppingAt: TEST_NOW });
+          yield* Effect.flip(remote.startQueued(queued, view));
+          yield* store.put(owner);
+          for (const change of [
+            { machineId: "replacement" },
+            { peerProjectId: "other" },
+            { peerCreatedAt: "other" },
+            { creatorThreadId: "other" },
+            { manager: true },
+          ]) {
+            const replaced = { ...queued, ...change };
+            yield* store.put(replaced);
+            yield* Effect.flip(remote.startQueued(replaced, view));
+          }
+          const malformed = {
+            ...queued,
+            queuedSends: queued.queuedSends.map((entry) => ({
+              ...entry,
+              managedMachineId: "unrelated",
+            })),
+          };
+          yield* store.put(malformed);
+          yield* Effect.flip(remote.startQueued(malformed, view));
+          yield* store.put(child);
+          yield* Effect.flip(asManager(remote.send(queued, input)));
+          yield* remote.startQueued(queued, view);
+          expect(peer.commands).toEqual([]);
+          yield* store.put(queued);
+          yield* remote.startQueued(queued, view);
+          expect(peer.commands).toHaveLength(1);
+          expect(Option.getOrThrow(yield* store.get(child.threadId)).queuedSends).toEqual([]);
+        }),
+      );
     }),
   );
 });
@@ -617,6 +1561,64 @@ describe("RemoteAgents.send and startQueued", () => {
         }
       }),
   );
+  it.effect("counts queued messages at the advertised total and rechecks downgraded workers", () =>
+    Effect.gen(function* () {
+      for (const total of [100, 1000]) {
+        const { peer, run } = harness({
+          projectPeerMessageLimits: true,
+          ...(total === 1000 ? { projectPeerMessageMaxTotal: total } : {}),
+        });
+        const view = makePeerThread("remote-1");
+        peer.threads.set("remote-1", view);
+        yield* run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            const record = makeRecord({
+              peerReceipts: Array.from({ length: total - 2 }, (_, index) => ({
+                messageId: String(index),
+                senderThreadId: "other-" + Math.floor(index / 100),
+                text: String(index),
+              })),
+            });
+            yield* store.put(record);
+            const send = (text: string) =>
+              remote.send(record, {
+                text,
+                sender,
+                peer: true,
+                peerMessageLimits: { total: 1000, perSender: 100 },
+                replyTo: null,
+                runtimeMode: "approval-required",
+              });
+            yield* send("first");
+            const queued = yield* send("last");
+            expect(queued.queued).toBe(true);
+            expect(yield* send("last")).toMatchObject({
+              duplicate: true,
+              queued: true,
+              messageId: queued.messageId,
+            });
+            const error = yield* Effect.flip(send("overflow"));
+            expect(error.detail).toContain(`(${total} total)`);
+            expect(error.detail.includes("Update Control Plane")).toBe(total === 100);
+            const saved = Option.getOrThrow(yield* store.get(record.threadId));
+            expect(saved.peerReceipts).toHaveLength(total);
+            expect(saved.queuedSends).toHaveLength(1);
+            expect(saved.queuedSends[0]?.peerMessageLimits).toEqual({ total, perSender: 100 });
+            expect(peer.commands[0]).toMatchObject({ remotePeerLimits: { total, perSender: 100 } });
+            const idle = { ...saved, inFlight: null };
+            yield* store.put(idle);
+            yield* remote.startQueued(idle, view, { projectPeerMessageLimits: true });
+            expect(peer.commands[1]).toMatchObject({
+              remotePeerLimits: { total: 100, perSender: 100 },
+            });
+          }),
+        );
+      }
+    }),
+  );
+
   it.effect("deduplicates linked deliveries across a retry and enforces the sender budget", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();
@@ -864,10 +1866,63 @@ describe("RemoteAgents.send and startQueued", () => {
     state: "running" as const,
     guardedAnswer: true as const,
   };
+  it.effect(
+    "rejects a revision steer with replacement detail despite matching turn evidence",
+    () => {
+      const { peer, run } = harness(undefined, [runningEvidence]);
+      peer.threads.set(
+        "remote-1",
+        makePeerThread("remote-1", {
+          latestTurn: {
+            turnId: runningEvidence.turnId,
+            state: "running",
+            requestedAt: TEST_NOW,
+            startedAt: TEST_NOW,
+            completedAt: null,
+            assistantMessageId: null,
+          },
+        }),
+      );
+      return run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          yield* store.put(runningRequest);
+          const questionSource = yield* encodeQuestionSource({
+            kind: "agent",
+            threadId: ThreadId.make(runningRequest.threadId),
+          });
+          const question = agentPeerMessageId(sender.id, runningRequest.threadId, "question");
+          yield* sql`INSERT INTO projection_thread_messages
+        (message_id, thread_id, role, text, is_streaming, created_at, updated_at, source_json)
+        VALUES (${question}, ${sender.id}, 'user', 'Which plan?', 0, ${TEST_NOW}, ${TEST_NOW},
+        ${questionSource})`;
+          const send = remote.send(runningRequest, {
+            sender,
+            replyTo: sender.id,
+            runtimeMode: "approval-required",
+            text: "Revise",
+            revisionOf: TurnId.make("edit"),
+          });
+          peer.details.set("remote-1", { createdAt: "1970-01-01T00:00:01.000Z" });
+          yield* Effect.result(send);
+          expect(peer.commands).toEqual([]);
+          expect(yield* store.list).toEqual([runningRequest]);
+          peer.details.clear();
+          yield* send;
+          expect(peer.commands).toMatchObject([
+            { message: { source: { answerTurnId: runningEvidence.turnId } } },
+          ]);
+        }),
+      );
+    },
+  );
+
   for (const peerMessage of [false, true]) {
     it.effect(`guards an inferred answer (peer: ${peerMessage})`, () =>
       Effect.gen(function* () {
-        const { peer, run } = harness(undefined, [runningEvidence]);
+        const { peer, run } = harness({ projectPeerMessageLimits: true }, [runningEvidence]);
         peer.threads.set(
           "remote-1",
           makePeerThread("remote-1", {
@@ -892,16 +1947,22 @@ describe("RemoteAgents.send and startQueued", () => {
               workspaceCheckpoint: { root: "/work/acme", branch: "main", commit: "a".repeat(40) },
             };
             yield* store.put(legacyHold);
+            const questionSource = yield* encodeQuestionSource({
+              kind: "agent",
+              threadId: ThreadId.make(runningRequest.threadId),
+              threadTitle: "Pricing",
+            });
             const questionId = agentPeerMessageId(sender.id, runningRequest.threadId, "question");
             yield* sql`INSERT INTO projection_thread_messages
             (message_id, thread_id, role, text, is_streaming, created_at, updated_at, source_json)
             VALUES (${questionId}, ${sender.id}, 'user', 'Which plan?', 0, ${TEST_NOW}, ${TEST_NOW},
-              ${JSON.stringify({ kind: "agent", threadId: runningRequest.threadId, threadTitle: "Pricing" })})`;
+              ${questionSource})`;
             const send = (text: string) =>
               remote.send(runningRequest, {
                 text,
                 sender,
                 peer: peerMessage,
+                ...(peerMessage ? { peerMessageLimits: { total: 1000, perSender: 100 } } : {}),
                 replyTo: sender.id,
                 runtimeMode: "approval-required",
               });
@@ -910,6 +1971,7 @@ describe("RemoteAgents.send and startQueued", () => {
               {
                 type: "thread.turn.start",
                 threadId: "remote-1",
+                ...(peerMessage ? { remotePeerLimits: { total: 100, perSender: 100 } } : {}),
                 runtimeMode: "approval-required",
                 message: {
                   text: "Compare annual.",
@@ -1202,6 +2264,134 @@ describe("RemoteAgents.send and startQueued", () => {
         }),
       );
       expect(peer.commands).toEqual([]);
+    }),
+  );
+});
+
+describe("RemoteAgents.settle", () => {
+  const stale = makeRecord({ creatorThreadId: "sales", lastPhase: "completed" });
+  const changed = {
+    creator: { creatorThreadId: "research" },
+    project: { homeProjectId: "other" },
+    stop: { stoppingAt: TEST_NOW },
+    approval: { lastPhase: "waiting_for_approval" },
+    input: { lastPhase: "waiting_for_input" },
+    queued: {
+      queuedSends: [{ messageId: "q", text: "Review", replyTo: "sales", queuedAt: TEST_NOW }],
+    },
+    active: {
+      inFlight: {
+        messageId: "new",
+        replyTo: "sales",
+        sentAt: TEST_NOW,
+        baselineTurnId: null,
+        suppressed: false,
+      },
+    },
+  } satisfies Record<string, Partial<typeof stale>>;
+
+  for (const [name, change] of Object.entries(changed)) {
+    it.effect(`rejects a stale idle snapshot when the locked record changed (${name})`, () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness();
+        peer.threads.set(stale.threadId, makePeerThread(stale.threadId));
+        yield* run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            yield* store.put(stale);
+            const snapshot = Option.getOrThrow(yield* store.get(stale.threadId));
+            const current = { ...stale, ...change };
+            yield* store.put(current);
+            yield* Effect.flip(remote.settle(snapshot, { archive: true }));
+            if (name === "creator" || name === "project") {
+              yield* Effect.flip(remote.stop(snapshot, { archive: true }));
+            }
+            expect(peer.commands).toEqual([]);
+            expect(Option.getOrThrow(yield* store.get(stale.threadId))).toEqual(current);
+          }),
+        );
+      }),
+    );
+  }
+});
+
+describe("remote lifecycle identity", () => {
+  it.effect("uses the verified handoff identity and clears a refused Stop before retry", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const peerCreatedAt = "2026-11-22T11:22:33.000Z";
+          const record = makeRecord({ peerCreatedAt });
+          yield* store.put(record);
+          peer.threads.set(
+            record.threadId,
+            makePeerThread(record.threadId, { createdAt: peerCreatedAt }),
+          );
+          let checks = 0;
+          const authorize = Effect.suspend(() =>
+            ++checks === 1
+              ? Effect.void
+              : Effect.fail(new RemoteAgentError({ detail: "transferred" })),
+          );
+          yield* Effect.flip(remote.stop(record, { archive: false, oneOffOnly: true, authorize }));
+          expect(Option.getOrThrow(yield* store.get(record.threadId)).stoppingAt).toBeNull();
+          expect(peer.commands).toEqual([]);
+          yield* remote.settle(record, { archive: false, oneOffOnly: true });
+          expect(peer.commands).toMatchObject([
+            { type: "thread.settle", agentLifecycle: { createdAt: peerCreatedAt } },
+          ]);
+        }),
+      );
+    }),
+  );
+
+  for (const attempted of [false, true]) {
+    it.effect(`does not retry stopped pending work (attempted: ${attempted})`, () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness();
+        yield* run(
+          Effect.gen(function* () {
+            const remote = yield* RemoteAgents;
+            const store = yield* RemoteAgentStore;
+            const record = makeRecord({ state: "pending", createAttempted: attempted });
+            yield* store.put(record);
+            if (attempted) peer.threads.set(record.threadId, makePeerThread(record.threadId));
+            expect((yield* remote.stop(record, { archive: false, oneOffOnly: true })).stopped).toBe(
+              true,
+            );
+            yield* Effect.flip(remote.start(createInput(), record));
+            expect(peer.commands.map((c) => c.type)).toEqual(
+              attempted ? ["thread.session.stop"] : [],
+            );
+            expect(Option.getOrThrow(yield* store.get(record.threadId)).state).toBe("settled");
+          }),
+        );
+      }),
+    );
+  }
+  it.effect("refuses a recreated linked worker before issuing a command", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const record = makeRecord();
+          yield* store.put(record);
+          peer.threads.set(
+            record.threadId,
+            makePeerThread(record.threadId, { createdAt: "2026-11-22T11:22:33.000Z" }),
+          );
+          const options = { archive: true, oneOffOnly: true };
+          yield* Effect.flip(remote.stop(record, options));
+          yield* Effect.flip(remote.settle(record, options));
+          expect(peer.commands).toEqual([]);
+        }),
+      );
     }),
   );
 });

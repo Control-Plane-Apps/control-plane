@@ -1,0 +1,275 @@
+import {
+  CommandId,
+  MessageId,
+  ProjectId,
+  type RemoteAgentRecord,
+  type OrchestrationThreadShell,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { AgentMachines } from "../agentMachines/AgentMachines.ts";
+import { RemoteAgents } from "../agentMachines/RemoteAgents.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { makeAgentHandlers } from "../mcp/toolkits/agents/handlers.ts";
+import {
+  AgentCreateLock,
+  PlacedManagerAuthority,
+  type ManagerAuthority,
+} from "../mcp/toolkits/agents/placedManagerAuthority.ts";
+import type { ManagerHandlers } from "../mcp/toolkits/agents/placedManagerClient.ts";
+import {
+  AgentsUnavailableError,
+  StandingAgentNotAllowedError,
+} from "../mcp/toolkits/agents/tools.ts";
+import { AgentLineage } from "../orchestration/agentLineage.ts";
+import { stricterRuntimeMode } from "../mcp/toolkits/agents/agentScope.ts";
+import { agentSendId } from "../orchestration/agentProtocol.ts";
+import { isDeliveryIdle } from "../orchestration/agentPushes.ts";
+import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
+import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { ProjectionProjectRepositoryLive } from "../persistence/Layers/ProjectionProjects.ts";
+import { ProjectionThreadMessageRepositoryLive } from "../persistence/Layers/ProjectionThreadMessages.ts";
+import { ProjectionTurnRepositoryLive } from "../persistence/Layers/ProjectionTurns.ts";
+import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
+import {
+  PlacedManagerRpc,
+  type PlacedManagerOperation,
+  type PlacedManagerRequest,
+} from "./placedManagerProtocol.ts";
+import { projectMoveFenceOwner } from "./projectMoveFence.ts";
+import { opFailed, type ReachRequest } from "./reachProtocol.ts";
+
+function matchesManagerPlacement(
+  input: PlacedManagerRequest,
+  machineId: string,
+  projectId: string,
+  record: RemoteAgentRecord | null,
+  thread: OrchestrationThreadShell | undefined,
+) {
+  return (
+    record?.manager === true &&
+    record.state === "open" &&
+    !record.stoppingAt &&
+    !record.waitId &&
+    !record.handoff &&
+    record.homeProjectId === projectId &&
+    record.creatorThreadId === input.creatorThreadId &&
+    (record.placementOrigin?.projectId ?? projectId) === input.homeProjectId &&
+    record.threadId === input.threadId &&
+    record.machineId === machineId &&
+    record.peerProjectId === input.projectId &&
+    (record.peerCreatedAt ?? record.createdAt) === input.createdAt &&
+    thread?.id === input.threadId &&
+    thread.projectId === input.projectId &&
+    thread.createdAt === input.createdAt &&
+    thread.pinnedAt != null &&
+    thread.archivedAt === null &&
+    thread.settledAt === null
+  );
+}
+
+type Send = Extract<PlacedManagerOperation, { op: "send" }>["input"];
+
+/** Explicit dispatch keeps the other toolkit operations inaccessible from Reach. */
+const runManagerOperation = Effect.fn("PlacedManager.run")(function* (
+  handlers: ManagerHandlers,
+  operation: PlacedManagerOperation,
+  send: (input: Send) => Effect.Effect<unknown, Error>,
+) {
+  switch (operation.op) {
+    case "create":
+      if (
+        operation.input.standing === true ||
+        ("manager" in operation.input && operation.input.manager === true)
+      )
+        return yield* new StandingAgentNotAllowedError();
+      return yield* handlers.cp_agent_create(operation.input);
+    case "list":
+      return yield* handlers.cp_agent_list(operation.input);
+    case "read":
+      return yield* handlers.cp_agent_read(operation.input);
+    case "stop":
+      return yield* handlers.cp_agent_stop(operation.input);
+    case "settle":
+      return yield* handlers.cp_agent_settle(operation.input);
+    case "send":
+      return yield* send(operation.input);
+  }
+});
+
+export const makePlacedManagerRpc = Effect.gen(function* () {
+  const handlers = yield* makeAgentHandlers;
+  const machines = yield* AgentMachines;
+  const remote = yield* RemoteAgents;
+  const environment = yield* ServerEnvironment;
+  const sql = yield* SqlClient.SqlClient;
+  const snapshots = yield* ProjectionSnapshotQuery;
+  const engine = yield* OrchestrationEngineService;
+  const lineage = yield* AgentLineage;
+  const turns = yield* ProjectionTurnRepository;
+  const environmentId = yield* environment.getEnvironmentId;
+
+  return (request: ReachRequest, input: PlacedManagerRequest, projectId: string) => {
+    const check = Effect.gen(function* () {
+      const machineId = request.caller.environmentId;
+      const denied = new AgentsUnavailableError();
+      if (request.caller.threadId !== input.threadId) return yield* denied;
+      const shell = yield* machines.shell(machineId, { fresh: true });
+      const workspace = shell.projects.find((p) => p.id === input.projectId);
+      if (!workspace || workspace.assistant != null) return yield* denied;
+      const thread = shell.threads.find((t) => t.id === input.threadId);
+      const project = Option.getOrNull(
+        yield* snapshots.getProjectShellById(ProjectId.make(projectId)),
+      );
+      const record = Option.getOrNull(yield* remote.get(input.threadId));
+      if (
+        !project?.assistant ||
+        project.assistant.archivedAt != null ||
+        project.assistant.retiredAt != null ||
+        project.assistant.scope === "global" ||
+        project.assistant.coordinatorThreadId === input.threadId ||
+        !thread ||
+        !record ||
+        !matchesManagerPlacement(input, machineId, projectId, record, thread) ||
+        (yield* projectMoveFenceOwner(sql, projectId)) ||
+        Option.isSome(yield* snapshots.getThreadShellById(input.threadId))
+      )
+        return yield* denied;
+      return {
+        invocation: null,
+        machineId,
+        peerProjectId: thread.projectId,
+        role: "standing" as const,
+        environmentId,
+        project,
+        caller: {
+          id: thread.id,
+          projectId: project.id,
+          createdAt: thread.createdAt,
+          title: record.title,
+          runtimeMode: stricterRuntimeMode(thread.runtimeMode, record.runtimeMode),
+          modelSelection: thread.modelSelection,
+          pinnedAt: thread.pinnedAt,
+        },
+      };
+    }).pipe(Effect.mapError(() => new AgentsUnavailableError()));
+    const authority: ManagerAuthority = {
+      validate: check.pipe(
+        Effect.map((manager) => ({ ...manager, revalidate: Effect.asVoid(check) })),
+      ),
+    };
+
+    const send = Effect.fn("PlacedManager.send")(function* (target: Send) {
+      const { caller, project } = yield* authority.validate;
+      const denied = opFailed("Only a one-off agent you manage can receive this request.");
+      if (
+        target.threadId === caller.id ||
+        target.threadId === project.assistant?.coordinatorThreadId ||
+        target.replyPath.at(-1) !== caller.id
+      )
+        return yield* denied;
+      const record = Option.getOrNull(yield* remote.get(target.threadId));
+      const thread = Option.getOrNull(yield* snapshots.getThreadShellById(target.threadId));
+      if (record) {
+        if (
+          thread ||
+          record.homeProjectId !== project.id ||
+          record.creatorThreadId !== caller.id ||
+          record.manager ||
+          (record.state !== "open" && record.state !== "settled")
+        )
+          return yield* denied;
+        const shell = yield* machines.shell(record.machineId, { fresh: true });
+        const worker = shell.threads.find(
+          (t) => t.id === record.threadId && t.projectId === record.peerProjectId,
+        );
+        const workspace = shell.projects.find((p) => p.id === record.peerProjectId);
+        if (
+          !worker ||
+          !workspace ||
+          worker.archivedAt ||
+          worker.pinnedAt ||
+          workspace.assistant?.coordinatorThreadId === worker.id ||
+          worker.createdAt !== (record.peerCreatedAt ?? record.createdAt)
+        )
+          return yield* denied;
+        const delivery = {
+          text: target.message,
+          sender: { id: caller.id, title: caller.title },
+          replyTo: caller.id,
+          replyPath: target.replyPath,
+          runtimeMode: record.runtimeMode,
+          receiptId: request.requestId,
+          managedOneOff: true,
+        };
+        const { queued } = yield* remote.send(record, delivery);
+        return { threadId: target.threadId, threadTitle: record.title, queued };
+      }
+      if (
+        !thread ||
+        thread.projectId !== project.id ||
+        thread.archivedAt ||
+        thread.pinnedAt ||
+        (yield* lineage.creatorOf(thread.id)) !== caller.id
+      )
+        return yield* denied;
+      const createdAt = DateTime.formatIso(yield* DateTime.now);
+      const pending = Option.getOrNull(
+        yield* turns.getPendingTurnStartByThreadId({ threadId: thread.id }),
+      );
+      const queued = !isDeliveryIdle(thread.session, pending, createdAt);
+      const id = queued
+        ? agentSendId(thread.id, request.requestId)
+        : `agent-message:${thread.id}:${request.requestId}`;
+      const message = {
+        messageId: MessageId.make(id),
+        text: target.message,
+        attachments: [],
+        source: {
+          kind: "agent" as const,
+          threadId: caller.id,
+          threadTitle: caller.title,
+          replyPath: target.replyPath,
+          replyTo: caller.id,
+        },
+      };
+      const base = { commandId: CommandId.make(id), threadId: thread.id, createdAt };
+      yield* engine.dispatch(
+        queued
+          ? { ...base, type: "thread.message.user.append", message }
+          : {
+              ...base,
+              type: "thread.turn.start",
+              message: { ...message, role: "user" },
+              runtimeMode: thread.runtimeMode,
+              interactionMode: thread.interactionMode,
+            },
+      );
+      return { threadId: thread.id, threadTitle: thread.title, queued };
+    });
+    return runManagerOperation(handlers, input.operation, send).pipe(
+      Effect.provideService(PlacedManagerAuthority, authority),
+      Effect.mapError((error) => opFailed(error.message)),
+    );
+  };
+});
+
+export const PlacedManagerRpcLive = Layer.effect(PlacedManagerRpc, makePlacedManagerRpc).pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      AgentLineage.layer,
+      ProjectionTurnRepositoryLive,
+      ProjectionThreadMessageRepositoryLive,
+      ProjectionProjectRepositoryLive,
+    ),
+  ),
+);
+
+export const AgentCreateLockLive = Layer.effect(
+  AgentCreateLock,
+  Semaphore.make(1).pipe(Effect.map((lock) => ({ lock, active: new Set<string>() }))),
+);

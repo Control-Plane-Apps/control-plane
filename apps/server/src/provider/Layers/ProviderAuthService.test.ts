@@ -17,6 +17,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import {
+  ProviderAdapterRequestError,
   ProviderSessionDirectoryPersistenceError,
   ProviderValidationError,
   type ProviderServiceError,
@@ -110,6 +111,8 @@ const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* 
     bindings?: ReadonlyArray<ProviderRuntimeBindingWithMetadata>;
     sessions?: ReadonlyArray<ProviderSession>;
     directoryError?: ProviderSessionDirectoryPersistenceError;
+    onListSessions?: () => void;
+    onDispatch?: () => void;
     stopError?: ProviderServiceError;
     logoutError?: ProviderSetupError;
   } = {},
@@ -205,17 +208,25 @@ const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* 
             Effect.sync(() => {
               assert.isTrue(gateClosed);
               actions.push("list-sessions");
+              input.onListSessions?.();
               return [...sessions.values()];
             }),
-          stopSession: ({ threadId }) =>
-            Effect.suspend(() => {
+          stopSession: ({ threadId }, _reason, beforeDispatch) =>
+            Effect.gen(function* () {
+              input.onDispatch?.();
+              if (beforeDispatch && !(yield* beforeDispatch)) {
+                return yield* new ProviderAdapterRequestError({
+                  provider: driverKind,
+                  method: "stopSession",
+                  detail: "Stopped",
+                });
+              }
               assert.isTrue(gateClosed);
               actions.push(`stop:${threadId}`);
-              if (input.stopError) return Effect.fail(input.stopError);
+              if (input.stopError) return yield* Effect.fail(input.stopError);
               sessions.delete(threadId);
               const binding = bindings.get(threadId);
               if (binding) bindings.set(threadId, { ...binding, status: "stopped" });
-              return Effect.void;
             }),
         }),
       ),
@@ -473,6 +484,33 @@ describe("ProviderAuthService", () => {
       assert.deepStrictEqual(actions, []);
     }),
   );
+
+  for (const boundary of ["enumeration", "dispatch"] as const) {
+    it.effect(`phase logout stops during ${boundary} without dispatching`, () =>
+      Effect.gen(function* () {
+        let current = true;
+        const stop = () => {
+          current = false;
+        };
+        const { service, actions } = yield* makeHarness(
+          boundary === "enumeration"
+            ? { onListSessions: stop }
+            : { sessions: [makeSession("active")], onDispatch: stop },
+        );
+        const error = yield* Effect.flip(
+          service.tryHandlePromptCommand({
+            instanceId,
+            text: "/logout",
+            hasAttachments: false,
+            phaseAuthorized: Effect.sync(() => current),
+          }),
+        );
+        assert.instanceOf(error, ProviderSetupError);
+        assert.strictEqual(error.operation, "authorizePhaseLogout");
+        assert.deepStrictEqual(actions, ["close-gate", "list-bindings", "list-sessions"]);
+      }),
+    );
+  }
 
   it.effect("stops active and persisted sessions once before native logout", () =>
     Effect.gen(function* () {

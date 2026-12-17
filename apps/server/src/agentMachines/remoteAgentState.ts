@@ -1,18 +1,13 @@
 /**
  * Pure rules for agents that run on a linked machine: when a request is done,
- * what phase an agent reads as, and how busy a machine is. Everything reads
+ * and what phase an agent reads as. Everything reads
  * the peer's own timestamps, never the home clock. Fork-owned; see
  * docs/internals/multi-machine-agents.md.
  *
  * @module remoteAgentState
  */
-import {
-  isRunningAgent,
-  type OrchestrationShellSnapshot,
-  type OrchestrationThreadShell,
-} from "@t3tools/contracts";
+import { isRunningAgent, type OrchestrationThreadShell } from "@t3tools/contracts";
 
-import { isAgentCountedRunning } from "../mcp/toolkits/agents/agentScope.ts";
 import type { AgentResultOutcome } from "../orchestration/agentPushes.ts";
 import type { AgentPhase } from "./agentPhase.ts";
 
@@ -117,30 +112,6 @@ export function remotePhase(input: {
   if (thread.latestTurn?.state === "error") return "failed";
   if (thread.latestTurn?.state === "completed") return "completed";
   return "idle";
-}
-
-/** How long a placement counts toward a machine's load before its snapshot must show it. */
-export const PLACEMENT_GRACE_MS = 120_000;
-
-/**
- * Running agents on a machine: every non-archived thread the snapshot counts
- * as running, judged at the snapshot's own time, plus this home's recent
- * placements the snapshot does not show running yet (so a burst of creates
- * spreads before the peer catches up).
- */
-export function machineLoad(input: {
-  readonly snapshot: Pick<OrchestrationShellSnapshot, "threads" | "updatedAt">;
-  readonly recentPlacements: ReadonlyArray<{ readonly threadId: string }>;
-}): number {
-  const { snapshot } = input;
-  const running = new Set<string>();
-  for (const thread of snapshot.threads) {
-    if (thread.archivedAt === null && isAgentCountedRunning(thread, snapshot.updatedAt)) {
-      running.add(thread.id);
-    }
-  }
-  const unseen = input.recentPlacements.filter((placement) => !running.has(placement.threadId));
-  return running.size + unseen.length;
 }
 
 /** For the local machine, whose threads carry the home clock. */

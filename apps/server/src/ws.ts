@@ -40,6 +40,8 @@ import {
   type EditorId,
   type FileManagerRevealKind,
   type OrchestrationClientOrigin,
+  AuthAccessWriteScope,
+  type ManagerPhaseApproval,
   type OrchestrationCommand,
   type GitActionProgressEvent,
   VcsRepositoryDetectionError,
@@ -92,6 +94,7 @@ import {
   type WorktreeSetupSnapshot,
   AgentMachinesError,
   AssistantEnsureError,
+  MAX_PEER_MESSAGES,
 } from "@t3tools/contracts";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import { HttpRouter, HttpServerRequest, HttpServerRespondable } from "effect/unstable/http";
@@ -169,7 +172,9 @@ import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { requiredScopeForRpcMethod } from "./auth/RpcAuthorization.ts";
+import { AutomaticCheckout, officeHost } from "./agentMachines/officeLaunch.ts";
 import { AgentMachines } from "./agentMachines/AgentMachines.ts";
+import { agentMachinesRpcResult } from "./agentMachines/rpc.ts";
 import { mintRelinkPairing, revokeIssuedLinkTokens } from "./agentMachines/linkTokenIssuer.ts";
 import { AssistantHome } from "./reach/AssistantHome.ts";
 import { AssistantNeedsYou } from "./reach/AssistantNeedsYou.ts";
@@ -551,11 +556,12 @@ const makeWsRpcLayer = (
         clientOrigin.surface !== undefined || clientOrigin.appVersion !== undefined;
       const dispatchFromClient: OrchestrationEngine.OrchestrationEngineShape["dispatch"] = (
         command,
+        options,
       ) =>
-        orchestrationEngine.dispatch(
-          command,
-          hasClientOrigin ? { origin: clientOrigin } : undefined,
-        );
+        orchestrationEngine.dispatch(command, {
+          ...options,
+          ...(hasClientOrigin ? { origin: clientOrigin } : {}),
+        });
       const recordClientCommandAnalytics = (command: OrchestrationCommand) => {
         switch (command.type) {
           case "thread.create":
@@ -1391,6 +1397,17 @@ const makeWsRpcLayer = (
             let worktreeBaseRef = prepareWorktree?.baseBranch ?? null;
 
             if (prepareWorktree && shouldPrepareWorktree) {
+              if (yield* officeHost) {
+                const project = yield* projectionSnapshotQuery
+                  .getActiveProjectByWorkspaceRoot(prepareWorktree.projectCwd)
+                  .pipe(Effect.map(Option.getOrUndefined), Effect.orElseSucceed(() => undefined));
+                if (!project || (targetProjectId && project.id !== targetProjectId)) {
+                  return yield* new OrchestrationDispatchCommandError({
+                    message: "Cannot verify the Office checkout project for this workspace.",
+                  });
+                }
+                targetProjectId = project.id;
+              }
               // "Start from origin" is a stored default; repos without the
               // requested remote branch fall back to the local base branch.
               const startFromOrigin =
@@ -1401,11 +1418,13 @@ const makeWsRpcLayer = (
                 }));
               if (startFromOrigin) {
                 yield* track(worktreeSetupTracker.stageStatus(threadId, "fetch", "running"));
-                yield* gitWorkflow.fetchRemote({
-                  cwd: prepareWorktree.projectCwd,
-                  remoteName: "origin",
-                  refName: prepareWorktree.baseBranch,
-                });
+                yield* gitWorkflow
+                  .fetchRemote({
+                    cwd: prepareWorktree.projectCwd,
+                    remoteName: "origin",
+                    refName: prepareWorktree.baseBranch,
+                  })
+                  .pipe(Effect.provideService(AutomaticCheckout, { projectId: targetProjectId }));
                 const remoteBaseExists = yield* gitWorkflow.remoteBranchExists({
                   cwd: prepareWorktree.projectCwd,
                   refName: prepareWorktree.baseBranch,
@@ -1548,69 +1567,71 @@ const makeWsRpcLayer = (
               }
               yield* worktreeSetupTracker.stageStatus(threadId, "checkout", "running");
               let checkoutTotal: number | null = null;
-              const worktree = yield* gitWorkflow.createWorktree(
-                {
-                  cwd: prepareWorktree.projectCwd,
-                  refName: worktreeBaseRef,
-                  newRefName: prepareWorktree.branch,
-                  baseRefName: prepareWorktree.baseBranch,
-                  path: null,
-                },
-                {
-                  progress: {
-                    // Git has registered the directory at this point, so a
-                    // cancel during the submodule step can still remove it.
-                    onWorktreeClaimed: (path) =>
-                      Effect.sync(() => {
-                        targetWorktreePath = path;
-                      }),
-                    onCheckoutProgress: ({ percent, completed, total }) => {
-                      checkoutTotal = total;
-                      return worktreeSetupTracker.stage(threadId, "checkout", {
-                        percent,
-                        detail: `${completed.toLocaleString("en-US")} / ${total.toLocaleString("en-US")} files`,
-                      });
-                    },
-                    onSubmodulesStarted: () =>
-                      worktreeSetupTracker
-                        .stageStatus(
-                          threadId,
-                          "checkout",
-                          "done",
-                          checkoutTotal === null
-                            ? null
-                            : `${checkoutTotal.toLocaleString("en-US")} files`,
-                        )
-                        .pipe(
-                          Effect.andThen(
-                            worktreeSetupTracker.stageStatus(threadId, "submodules", "running"),
-                          ),
-                        ),
-                    onSubmodulesDisabled: () =>
-                      worktreeSetupTracker.stageStatus(
-                        threadId,
-                        "submodules",
-                        "skipped",
-                        "disabled in t3.json",
-                      ),
-                    onSubmoduleLine: (line) => {
-                      const submodulePath = /Submodule path '([^']+)'/.exec(line)?.[1];
-                      return submodulePath === undefined
-                        ? Effect.void
-                        : worktreeSetupTracker.stage(threadId, "submodules", {
-                            detail: submodulePath,
-                          });
-                    },
-                    onSubmodulesFinished: ({ ok, detail }) =>
-                      worktreeSetupTracker.stageStatus(
-                        threadId,
-                        "submodules",
-                        ok ? "done" : "warning",
-                        ok ? undefined : (detail ?? "submodule checkout failed"),
-                      ),
+              const worktree = yield* gitWorkflow
+                .createWorktree(
+                  {
+                    cwd: prepareWorktree.projectCwd,
+                    refName: worktreeBaseRef,
+                    newRefName: prepareWorktree.branch,
+                    baseRefName: prepareWorktree.baseBranch,
+                    path: null,
                   },
-                },
-              );
+                  {
+                    progress: {
+                      // Git has registered the directory at this point, so a
+                      // cancel during the submodule step can still remove it.
+                      onWorktreeClaimed: (path) =>
+                        Effect.sync(() => {
+                          targetWorktreePath = path;
+                        }),
+                      onCheckoutProgress: ({ percent, completed, total }) => {
+                        checkoutTotal = total;
+                        return worktreeSetupTracker.stage(threadId, "checkout", {
+                          percent,
+                          detail: `${completed.toLocaleString("en-US")} / ${total.toLocaleString("en-US")} files`,
+                        });
+                      },
+                      onSubmodulesStarted: () =>
+                        worktreeSetupTracker
+                          .stageStatus(
+                            threadId,
+                            "checkout",
+                            "done",
+                            checkoutTotal === null
+                              ? null
+                              : `${checkoutTotal.toLocaleString("en-US")} files`,
+                          )
+                          .pipe(
+                            Effect.andThen(
+                              worktreeSetupTracker.stageStatus(threadId, "submodules", "running"),
+                            ),
+                          ),
+                      onSubmodulesDisabled: () =>
+                        worktreeSetupTracker.stageStatus(
+                          threadId,
+                          "submodules",
+                          "skipped",
+                          "disabled in t3.json",
+                        ),
+                      onSubmoduleLine: (line) => {
+                        const submodulePath = /Submodule path '([^']+)'/.exec(line)?.[1];
+                        return submodulePath === undefined
+                          ? Effect.void
+                          : worktreeSetupTracker.stage(threadId, "submodules", {
+                              detail: submodulePath,
+                            });
+                      },
+                      onSubmodulesFinished: ({ ok, detail }) =>
+                        worktreeSetupTracker.stageStatus(
+                          threadId,
+                          "submodules",
+                          ok ? "done" : "warning",
+                          ok ? undefined : (detail ?? "submodule checkout failed"),
+                        ),
+                    },
+                  },
+                )
+                .pipe(Effect.provideService(AutomaticCheckout, { projectId: targetProjectId }));
               const checkoutEndedAt = yield* nowIso;
               yield* worktreeSetupTracker.update(threadId, (snapshot) => ({
                 ...snapshot,
@@ -1826,11 +1847,15 @@ const makeWsRpcLayer = (
 
       const dispatchNormalizedCommand = (
         normalizedCommand: OrchestrationCommand,
+        approval?: ManagerPhaseApproval,
       ): Effect.Effect<{ readonly sequence: number }, OrchestrationDispatchCommandError> => {
         const dispatchEffect =
           normalizedCommand.type === "thread.turn.start" && normalizedCommand.bootstrap
             ? dispatchBootstrapTurnStart(normalizedCommand)
-            : dispatchFromClient(normalizedCommand).pipe(
+            : dispatchFromClient(
+                normalizedCommand,
+                approval ? { managerPhaseApproval: approval } : undefined,
+              ).pipe(
                 Effect.tap(({ sequence }) =>
                   // Returning from thread.create is the handoff point at which
                   // clients may start resources for the new incarnation. Use
@@ -1906,6 +1931,7 @@ const makeWsRpcLayer = (
             shellResumeCompletionMarker: true,
             projectAgentLimit: true,
             projectPeerMessageLimits: true,
+            projectPeerMessageMaxTotal: MAX_PEER_MESSAGES,
             ...(fileManagerRevealKind === undefined
               ? {}
               : {
@@ -1929,6 +1955,19 @@ const makeWsRpcLayer = (
             ORCHESTRATION_WS_METHODS.dispatchCommand,
             Effect.gen(function* () {
               yield* ProjectCloneTracker.rejectCommandsDuringClone(projectCloneTracker, command);
+              const approval =
+                command.type === "thread.turn.start" ? command.managerPhaseApproval : undefined;
+              if (
+                approval &&
+                (!currentSession.scopes.includes(AuthAccessWriteScope) ||
+                  command.type !== "thread.turn.start" ||
+                  command.bootstrap ||
+                  command.message.source)
+              ) {
+                return yield* new OrchestrationDispatchCommandError({
+                  message: "Phase approval requires a direct administrative coordinator turn.",
+                });
+              }
               const normalizedCommand = yield* normalizeDispatchCommand(command);
               // Archive removes the thread from the client, so this transport
               // closes its session and terminals after the command lands.
@@ -1956,7 +1995,7 @@ const makeWsRpcLayer = (
                     ),
                   )
                 : false;
-              const result = yield* dispatchNormalizedCommand(normalizedCommand).pipe(
+              const result = yield* dispatchNormalizedCommand(normalizedCommand, approval).pipe(
                 Effect.tapError(() => cleanupFailedUploadedAttachments(command, normalizedCommand)),
               );
               yield* recordClientCommandAnalytics(normalizedCommand);
@@ -1998,7 +2037,7 @@ const makeWsRpcLayer = (
                   ),
                 );
               }
-              return result;
+              return approval ? { ...result, managerPhaseDecisionId: command.commandId } : result;
             }).pipe(
               Effect.mapError((cause) =>
                 isOrchestrationDispatchCommandError(cause)
@@ -2854,7 +2893,7 @@ const makeWsRpcLayer = (
                       ),
                     ),
             { "rpc.aggregate": "server" },
-          ),
+          ).pipe(Effect.map((result) => agentMachinesRpcResult(input, result))),
         [WS_METHODS.serverAgentMachinePairing]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverAgentMachinePairing,

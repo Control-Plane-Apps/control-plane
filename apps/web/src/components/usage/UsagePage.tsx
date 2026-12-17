@@ -49,7 +49,6 @@ import {
   MenuTrigger,
 } from "../ui/menu";
 import { ScrollArea } from "../ui/scroll-area";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { SidebarInset } from "../ui/sidebar";
 import { Skeleton } from "../ui/skeleton";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
@@ -72,9 +71,9 @@ import {
 
 type UsageMetric = UsageChartMetric | "limits";
 const METRIC_OPTIONS = [
-  { value: "cost", label: "Cost" },
   { value: "tokens", label: "Tokens" },
   { value: "limits", label: "Limits" },
+  { value: "cost", label: "Cost" },
 ] as const satisfies readonly { value: UsageMetric; label: string }[];
 
 function isUsageMetric(value: string | null | undefined): value is UsageMetric {
@@ -87,10 +86,6 @@ const WINDOW_OPTIONS = [
   { days: 30, label: "30 days" },
   { days: 90, label: "90 days" },
 ] as const;
-
-function isUsageWindowDays(value: number): value is UsagePagePreferences["windowDays"] {
-  return WINDOW_OPTIONS.some((option) => option.days === value);
-}
 
 export function UsagePage() {
   const [preferences, setPreferences] = useState(readUsagePagePreferences);
@@ -150,8 +145,7 @@ export function UsagePage() {
   const activeProviders = useMemo(() => providersWithUsage(merged.providers), [merged.providers]);
   const timeValueColumnWidth = `${60 / (activeProviders.length + 2)}%`;
 
-  const selectWindow = (days: number) => {
-    if (!isUsageWindowDays(days)) return;
+  const selectWindow = (days: UsagePagePreferences["windowDays"]) => {
     const nextPreferences = { metric, windowDays: days };
     setPreferences(nextPreferences);
     saveUsagePagePreferences(nextPreferences);
@@ -235,7 +229,7 @@ export function UsagePage() {
       : `${formatDayShort(window.sinceDay)} to ${formatDayShort(window.untilDay)}`;
   const topbarContent = (
     <div className="grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 py-2 xl:flex">
-      <WorkspaceBreadcrumb ariaLabel="Usage breadcrumb" className="col-span-2 min-w-0">
+      <WorkspaceBreadcrumb ariaLabel="Usage breadcrumb" className="min-w-0">
         <WorkspaceBreadcrumbItem>
           <h1>Usage</h1>
         </WorkspaceBreadcrumbItem>
@@ -258,7 +252,7 @@ export function UsagePage() {
           {windowLabel}
         </span>
       ) : null}
-      <div className="ms-auto hidden min-w-0 items-center justify-end gap-2 xl:flex">
+      <div className="col-span-2 ms-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
         <ToggleGroup
           aria-label="Usage metric"
           variant="segmented"
@@ -274,25 +268,8 @@ export function UsagePage() {
             </Toggle>
           ))}
         </ToggleGroup>
-        <Select
-          value={String(windowDays)}
-          disabled={showingLimits}
-          onValueChange={(value) => selectWindow(Number(value))}
-        >
-          <SelectTrigger aria-label="Usage period" size="compact" className="w-auto">
-            <SelectValue>
-              {WINDOW_OPTIONS.find((option) => option.days === windowDays)?.label}
-            </SelectValue>
-          </SelectTrigger>
-          <SelectPopup align="end" alignItemWithTrigger={false}>
-            {WINDOW_OPTIONS.map((option) => (
-              <SelectItem key={option.days} value={String(option.days)}>
-                {option.label}
-              </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
         <Button
+          className="hidden xl:inline-flex"
           onClick={refreshWindow}
           aria-label={showingLimits ? "Refresh limits" : "Refresh usage"}
           aria-busy={isRefreshing}
@@ -303,54 +280,7 @@ export function UsagePage() {
           <RefreshIcon className="size-3.5" refreshing={isRefreshing} />
         </Button>
       </div>
-      <div className="col-span-2 ms-auto flex min-w-0 items-center justify-end gap-1 xl:hidden">
-        <Select
-          value={metric}
-          onValueChange={(value) => {
-            if (isUsageMetric(value)) selectMetric(value);
-          }}
-        >
-          <SelectTrigger
-            aria-label="Usage metric"
-            size="compact"
-            variant="ghost"
-            className="w-auto min-w-0"
-          >
-            <SelectValue>
-              {METRIC_OPTIONS.find((option) => option.value === metric)?.label}
-            </SelectValue>
-          </SelectTrigger>
-          <SelectPopup align="end" alignItemWithTrigger={false}>
-            {METRIC_OPTIONS.map((option) => (
-              <SelectItem key={option.value} value={option.value}>
-                {option.label}
-              </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
-        <Select
-          value={String(windowDays)}
-          disabled={showingLimits}
-          onValueChange={(value) => selectWindow(Number(value))}
-        >
-          <SelectTrigger
-            aria-label="Usage period"
-            size="compact"
-            variant="ghost"
-            className="w-auto min-w-0"
-          >
-            <SelectValue>
-              {WINDOW_OPTIONS.find((option) => option.days === windowDays)?.label}
-            </SelectValue>
-          </SelectTrigger>
-          <SelectPopup align="end" alignItemWithTrigger={false}>
-            {WINDOW_OPTIONS.map((option) => (
-              <SelectItem key={option.days} value={String(option.days)}>
-                {option.label}
-              </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
+      <div className="row-start-1 col-start-2 xl:hidden">
         <Button
           onClick={refreshWindow}
           aria-label={showingLimits ? "Refresh limits" : "Refresh usage"}
@@ -374,6 +304,21 @@ export function UsagePage() {
 
         <ScrollArea className="min-h-0 flex-1">
           <WorkspacePageContainer width="expanded" className="gap-4">
+            {!showingLimits ? (
+              <div role="group" aria-label="Usage period" className="flex flex-wrap gap-2">
+                {WINDOW_OPTIONS.map(({ days, label }) => (
+                  <Button
+                    key={days}
+                    size="compact"
+                    variant={days === windowDays ? "default" : "ghost"}
+                    aria-pressed={days === windowDays}
+                    onClick={() => selectWindow(days)}
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </div>
+            ) : null}
             {selectedEnvironments.length === 0 ? (
               <p className="text-sm text-muted-foreground">
                 {environments.length === 0
@@ -386,10 +331,6 @@ export function UsagePage() {
               <UsageSkeleton />
             ) : (
               <>
-                <UsageLimitsSection
-                  selectedEnvironmentIds={selectedEnvironmentIds}
-                  now={limitsNow}
-                />
                 <section className="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-5">
                   <h2 className="text-sm font-medium text-foreground">
                     {isPast24Hours ? "Hourly" : "Daily"}{" "}
@@ -409,9 +350,9 @@ export function UsagePage() {
                 </section>
 
                 <div className="grid items-start gap-4 xl:grid-cols-2">
-                  <section className="flex h-full flex-col gap-3 rounded-xl border border-border bg-card p-5">
+                  <section className="@container flex h-full min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-5">
                     <h2 className="text-sm font-medium text-foreground">Totals</h2>
-                    <div className="grid grid-cols-2 gap-x-4 gap-y-4 py-1 2xl:grid-cols-4">
+                    <div className="grid grid-cols-1 gap-4 py-1 @min-[25rem]:grid-cols-2 @min-[51rem]:grid-cols-4">
                       <Metric label="Cost" value={formatUsd(merged.costUsd)} />
                       <Metric label="Processed tokens" value={formatTokens(merged.totalTokens)} />
                       <Metric
@@ -625,7 +566,7 @@ function Metric({ label, value }: { readonly label: string; readonly value: stri
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
       <span className="text-xs text-muted-foreground">{label}</span>
-      <span className="text-2xl font-semibold text-foreground tabular-nums">{value}</span>
+      <span className="text-2xl font-semibold wrap-anywhere text-foreground tabular-nums">{value}</span>
     </div>
   );
 }
