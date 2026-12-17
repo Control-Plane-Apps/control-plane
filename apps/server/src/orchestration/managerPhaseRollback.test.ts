@@ -103,7 +103,8 @@ const fixture = Effect.gen(function* () {
     yield* sql`CREATE TABLE project_move_fences(project_id)`;
     yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY,aggregate_kind,stream_id,event_type,command_id,payload_json,metadata_json)`;
     yield* sql`CREATE TABLE projection_thread_messages(message_id)`;
-    yield* sql`CREATE TABLE projection_turns(pending_message_id,thread_id,turn_id)`;
+    yield* sql`CREATE TABLE projection_turns(pending_message_id,thread_id,turn_id,state)`;
+    yield* sql`CREATE TABLE projection_thread_activities(thread_id,kind,payload_json)`;
     yield* sql`INSERT INTO manager_phases(request_id,project_id,manager_id,coordinator_id,assignment_id,phase_id,
       decision_id,destination_id,action,results_json,approved_sequence,next_worker_id,source_json)
       VALUES (${commandId},'p','manager','coord','a','phase','decision','office','work','[]',1,'worker','{}')`;
@@ -139,7 +140,7 @@ const fixture = Effect.gen(function* () {
         (2,'thread','worker','thread.turn-start-requested',${commandId},json_object('messageId',${commandId},'threadId','worker'),'{}'),
         (3,'thread','worker','thread.session-set','session',json_object('threadId','worker','session',
          json_object('status','running','activeTurnId','turn','updatedAt',${accepted.acceptedAt})),'{"delivery":"original"}')`;
-        yield* sql`INSERT INTO projection_turns VALUES (${commandId},'worker','turn')`;
+        yield* sql`INSERT INTO projection_turns VALUES (${commandId},'worker','turn','completed')`;
         yield* sql`UPDATE manager_phases SET attempt=1,attempt_sequence=2,adopted_sequence=3,
         adopted_turn_id='turn',adopted_at=${accepted.acceptedAt},adopted_delivery='original',blocker=NULL`;
       }).pipe(Effect.provide(services()));

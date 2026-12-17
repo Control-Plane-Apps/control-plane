@@ -1,3 +1,6 @@
+import * as NodeSqlite from "node:sqlite";
+import * as FileSystem from "effect/FileSystem";
+import { backupDatabaseOnce, restoreDatabaseBackup } from "../serviceLauncher.ts";
 import { livePhaseDelivery } from "./managerPhaseDelivery.ts";
 import { managerPhases } from "./managerPhases.ts";
 import { AgentAdmission } from "../agentMachines/admission.ts";
@@ -22,7 +25,7 @@ import {
   type OrchestrationSessionStatus,
 } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { replaceDecision } from "../../scripts/publish-agent-capacity.ts";
@@ -727,8 +730,76 @@ describe("AgentCompletionReactor", () => {
                 },
               ],
             );
-            yield* f.finishTurn(manager, T("verify-turn"), "Verified");
+            // Exercise rollback on the engine's own approval, claim, receipt and
+            // projected turn. Manager requests never populate worker adoption fields.
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const checkRestore = (
+              scenario: "accepted" | "running" | "completed" | "ambiguous" | "mismatched",
+            ) =>
+              Effect.gen(function* () {
+                const base = yield* fs.makeTempDirectoryScoped({ prefix: "manager-rollback-" });
+                const dbPath = path.join(base, "state.sqlite");
+                yield* sql`VACUUM INTO ${dbPath}`;
+                const pending = {
+                  id: scenario,
+                  dbPath,
+                  fromVersion: "0.0.121",
+                  targetVersion: "0.0.122",
+                  status: "pending",
+                } as const;
+                yield* Effect.promise(async () => {
+                  const db = new NodeSqlite.DatabaseSync(dbPath);
+                  try {
+                    const phase = db
+                      .prepare(
+                        "SELECT next_worker_id,adopted_sequence,adopted_at FROM manager_phases WHERE request_id=?",
+                      )
+                      .get(id);
+                    assert.ok(
+                      phase &&
+                        phase.next_worker_id === null &&
+                        phase.adopted_sequence === null &&
+                        phase.adopted_at === null,
+                    );
+                    if (scenario === "ambiguous") {
+                      assert.equal(
+                        db
+                          .prepare(
+                            "UPDATE projection_turns SET pending_message_id=? WHERE thread_id=? AND turn_id='first-turn'",
+                          )
+                          .run(id, manager).changes,
+                        1,
+                      );
+                    } else if (scenario === "mismatched") {
+                      assert.equal(
+                        db
+                          .prepare(
+                            "UPDATE projection_turns SET turn_id='wrong-turn' WHERE thread_id=? AND pending_message_id=?",
+                          )
+                          .run(manager, id).changes,
+                        1,
+                      );
+                    }
+                  } finally {
+                    db.close();
+                  }
+                  await backupDatabaseOnce(base, pending);
+                  if (scenario === "completed") await restoreDatabaseBackup(base, pending);
+                  else
+                    await expect(restoreDatabaseBackup(base, pending)).rejects.toThrow(
+                      /unresolved phase claim/,
+                    );
+                });
+              });
+            yield* checkRestore("accepted");
+            yield* f.beginTurn(manager, T("verify-turn"));
+            yield* checkRestore("running");
+            yield* f.endTurn(manager, T("verify-turn"), "Verified");
             yield* drain;
+            yield* checkRestore("completed");
+            yield* checkRestore("ambiguous");
+            yield* checkRestore("mismatched");
           }),
         );
         yield* f.withReactor((drain) => drain);

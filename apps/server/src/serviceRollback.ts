@@ -200,7 +200,7 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
             AND json_extract(a.payload_json,'$.threadId')=c.target_id
             AND json_extract(a.payload_json,'$.messageId')=p.request_id
             AND json_extract(a.metadata_json,'$.historyImport') IS NULL
-          JOIN orchestration_events e ON e.sequence=p.adopted_sequence
+          LEFT JOIN orchestration_events e ON e.sequence=p.adopted_sequence
             AND e.aggregate_kind='thread' AND e.stream_id=c.target_id AND e.event_type='thread.session-set'
             AND json_extract(e.payload_json,'$.threadId')=c.target_id
             AND json_extract(e.payload_json,'$.session.status')='running'
@@ -217,15 +217,45 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
                 OR h.phase_id<>c.phase_id OR h.manager_id<>c.manager_id OR h.decision_id<>c.decision_id
                 OR h.destination_id<>c.destination_id OR h.target_id<>c.target_id))
             AND p.manager_id=c.manager_id AND p.destination_id=c.destination_id
-            AND p.decision_id=c.decision_id AND p.next_worker_id=c.target_id
+            AND p.decision_id=c.decision_id AND COALESCE(p.next_worker_id,p.manager_id)=c.target_id
             AND p.hold IS NULL AND p.stopped IS NULL AND p.source_json IS NOT NULL
-            AND p.attempt_sequence>p.approved_sequence AND p.adopted_sequence>p.attempt_sequence
-            AND length(trim(p.adopted_turn_id))>0 AND length(trim(p.adopted_at))>0
-            AND p.adopted_delivery IN ('original','delayed','stale','replay')
+            AND p.attempt_sequence>p.approved_sequence
             AND (SELECT count(*) FROM projection_turns t WHERE t.thread_id=c.target_id
               AND t.pending_message_id=c.request_id)=1
-            AND EXISTS (SELECT 1 FROM projection_turns t WHERE t.thread_id=c.target_id
-              AND t.pending_message_id=c.request_id AND t.turn_id=p.adopted_turn_id)
+            AND (
+              (p.next_worker_id IS NOT NULL AND e.sequence>p.attempt_sequence
+                AND length(trim(p.adopted_turn_id))>0 AND length(trim(p.adopted_at))>0
+                AND p.adopted_delivery IN ('original','delayed','stale','replay')
+                AND EXISTS (SELECT 1 FROM projection_turns t WHERE t.thread_id=c.target_id
+                  AND t.pending_message_id=c.request_id AND t.turn_id=p.adopted_turn_id))
+              OR
+              -- Only worker requests populate adopted_*. Manager adoption is
+              -- projected against the coordinator's request, with failure taking precedence.
+              (p.next_worker_id IS NULL AND p.adopted_sequence IS NULL AND p.adopted_turn_id IS NULL
+                AND p.adopted_at IS NULL AND p.adopted_delivery IS NULL
+                AND p.manager_id<>p.coordinator_id AND json_array_length(p.results_json)>0
+                AND json_extract(p.source_json,'$.kind')='agent'
+                AND json_extract(p.source_json,'$.replyPath[#-1]')=p.coordinator_id
+                AND json_extract(p.source_json,'$.threadId')=p.coordinator_id
+                AND json_extract(p.source_json,'$.replyTo')=p.coordinator_id
+                AND NOT EXISTS (SELECT 1 FROM projection_thread_activities f
+                  WHERE f.thread_id=c.target_id AND f.kind='provider.turn.start.failed'
+                    AND json_extract(f.payload_json,'$.requestId')=c.request_id)
+                AND EXISTS (SELECT 1 FROM projection_turns t
+                  WHERE t.thread_id=c.target_id AND t.pending_message_id=c.request_id
+                    AND t.state='completed' AND length(trim(t.turn_id))>0
+                    AND EXISTS (SELECT 1 FROM orchestration_events s
+                      WHERE s.sequence>p.attempt_sequence AND s.aggregate_kind='thread'
+                        AND s.stream_id=t.thread_id AND s.event_type='thread.session-set'
+                        AND json_extract(s.payload_json,'$.threadId')=t.thread_id
+                        AND json_extract(s.payload_json,'$.session.status')='running'
+                        AND json_extract(s.payload_json,'$.session.activeTurnId')=t.turn_id
+                        AND json_extract(s.metadata_json,'$.historyImport') IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM orchestration_events other
+                          WHERE other.aggregate_kind='thread' AND other.stream_id=t.thread_id
+                            AND other.event_type='thread.turn-start-requested'
+                            AND other.sequence>p.attempt_sequence AND other.sequence<s.sequence))))
+            )
         ) LIMIT 1`)
         .get()
     )
@@ -233,7 +263,15 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
     if (
       has("manager_phases") &&
       db
-        .prepare("SELECT 1 FROM manager_phases WHERE accepted=1 AND adopted_at IS NULL LIMIT 1")
+        .prepare(
+          has("manager_phase_claims")
+            ? `SELECT 1 FROM manager_phases p WHERE accepted=1 AND (
+                (next_worker_id IS NOT NULL AND adopted_at IS NULL)
+                OR (next_worker_id IS NULL AND NOT EXISTS (
+                SELECT 1 FROM manager_phase_claims c WHERE c.request_id=p.request_id AND c.not_delivered IS NULL
+              ))) LIMIT 1`
+            : "SELECT 1 FROM manager_phases WHERE accepted=1 AND adopted_at IS NULL LIMIT 1",
+        )
         .get()
     )
       throw blocked("unresolved phase acceptance");
@@ -257,6 +295,13 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
       "SELECT command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status,error FROM orchestration_command_receipts ORDER BY command_id",
     );
     include("manager_phases", "SELECT * FROM manager_phases ORDER BY request_id");
+    if (has("manager_phase_claims"))
+      include(
+        "projection_turns",
+        `SELECT p.request_id,t.thread_id,t.turn_id FROM manager_phases p
+        JOIN projection_turns t ON t.thread_id=p.manager_id AND t.pending_message_id=p.request_id
+        WHERE p.next_worker_id IS NULL AND p.accepted=1 ORDER BY p.request_id`,
+      );
     include(
       "manager_phase_claims",
       "SELECT * FROM manager_phase_claims ORDER BY request_id, attempt",
