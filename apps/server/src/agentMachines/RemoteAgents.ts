@@ -1238,6 +1238,14 @@ const make = Effect.gen(function* () {
         }))
         .pipe(Effect.mapError(storeFailed));
       const key = `${record.threadId}:${record.stoppingAt ?? createdAt}`;
+      // Only a refusal of the first step can release the queue. Later refusals
+      // cannot undo an acknowledged interrupt or session stop.
+      const recoverFirstRefusal = (error: RemoteAgentError) =>
+        error.lifecycleRefused && (!record.stoppingAt || error.turnRefused)
+          ? store
+              .update(record.threadId, (latest) => ({ ...latest, stoppingAt: null }))
+              .pipe(Effect.mapError(storeFailed))
+          : Effect.void;
       if (working) {
         yield* sendLifecycle(
           options,
@@ -1248,7 +1256,7 @@ const make = Effect.gen(function* () {
             createdAt,
           },
           record,
-        );
+        ).pipe(Effect.tapError(recoverFirstRefusal));
       }
       yield* sendLifecycle(
         options,
@@ -1259,7 +1267,7 @@ const make = Effect.gen(function* () {
           createdAt,
         },
         record,
-      );
+      ).pipe(Effect.tapError((error) => (working ? Effect.void : recoverFirstRefusal(error))));
       if (options.archive) {
         yield* sendLifecycle(
           options,
@@ -1791,17 +1799,7 @@ const make = Effect.gen(function* () {
                     .pipe(Effect.mapError(storeFailed));
                   return { stopped: true, archived: true };
                 });
-              return stop(current, options).pipe(
-                // A matched refusal is terminal for this attempt. A lost response
-                // keeps the marker so the same command can be reconciled.
-                Effect.tapError((error) =>
-                  error.lifecycleRefused && (!current.stoppingAt || error.turnRefused)
-                    ? store
-                        .update(current.threadId, (latest) => ({ ...latest, stoppingAt: null }))
-                        .pipe(Effect.mapError(storeFailed))
-                    : Effect.void,
-                ),
-              );
+              return stop(current, options);
             }),
           ),
         ),

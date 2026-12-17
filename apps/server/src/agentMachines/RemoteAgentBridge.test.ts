@@ -30,7 +30,7 @@ import { AgentMachines, type AgentMachinesShape } from "./AgentMachines.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { recoverOutageHold } from "./recoverOutageHold.ts";
 import { RemoteAgentBridge, makeRemoteAgentBridge } from "./RemoteAgentBridge.ts";
-import { RemoteAgents, RemoteAgentsLive } from "./RemoteAgents.ts";
+import { RemoteAgentError, RemoteAgents, RemoteAgentsLive } from "./RemoteAgents.ts";
 import { RemoteAgentStore, RemoteAgentRecord } from "./RemoteAgentStore.ts";
 import {
   MemoryRemoteAgentStore,
@@ -79,6 +79,7 @@ const completedTurn = (turnId = "turn-1") => ({
 });
 
 interface HarnessOptions {
+  readonly refuseStep?: "thread.session.stop" | "thread.archive";
   readonly loseFirstStopReply?: boolean;
   readonly settleReply?: Effect.Effect<void, PeerError>;
   readonly project?: OrchestrationProjectShell;
@@ -162,14 +163,17 @@ const harness = (options: HarnessOptions = {}) => {
     ...peer.service,
     thread,
     dispatch: (...args) =>
-      peer.service.dispatch(...args).pipe(
-        Effect.tap(() => {
-          if (args[1].type === "thread.settle" && options.settleReply) return options.settleReply;
-          if (!loseStopReply || args[1].type !== "thread.session.stop") return Effect.void;
-          loseStopReply = false;
-          return Effect.fail(new PeerError({ kind: "timeout", detail: "Lost Stop reply" }));
-        }),
-      ),
+      args[1].type === options.refuseStep
+        ? Effect.fail(new PeerError({ kind: "turn-refused", detail: "Step refused" }))
+        : peer.service.dispatch(...args).pipe(
+            Effect.tap(() => {
+              if (args[1].type === "thread.settle" && options.settleReply)
+                return options.settleReply;
+              if (!loseStopReply || args[1].type !== "thread.session.stop") return Effect.void;
+              loseStopReply = false;
+              return Effect.fail(new PeerError({ kind: "timeout", detail: "Lost Stop reply" }));
+            }),
+          ),
   });
   const appended: Array<OrchestrationCommand> = [];
   const enqueued: Array<string> = [];
@@ -244,6 +248,128 @@ const finishedMessages = [
 ];
 
 describe("RemoteAgentBridge delivery", () => {
+  for (const revokeBefore of ["thread.session.stop", "thread.archive"] as const) {
+    it.effect(`holds the queue after partial Stop revocation before ${revokeBefore}`, () =>
+      Effect.gen(function* () {
+        const h = harness();
+        const pending = yield* h.run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            const bridge = yield* RemoteAgentBridge;
+            const queued = {
+              messageId: "cp-remote-send:remote-1:held",
+              text: "Follow up",
+              replyTo: COORDINATOR,
+              queuedAt: TEST_NOW,
+            };
+            yield* seed(h, { queuedSends: [queued] }, {}, finishedMessages.slice(0, 1));
+            const record = Option.getOrThrow(yield* store.get("remote-1"));
+            const acknowledged =
+              revokeBefore === "thread.session.stop"
+                ? ["thread.turn.interrupt"]
+                : ["thread.turn.interrupt", "thread.session.stop"];
+            const authorize = Effect.suspend(() =>
+              h.peer.commands.length < acknowledged.length
+                ? Effect.void
+                : Effect.fail(new RemoteAgentError({ detail: "Caller revoked" })),
+            );
+            const refusal = yield* Effect.flip(remote.stop(record, { archive: true, authorize }));
+            expect(refusal.detail).toBe("Caller revoked");
+            expect(h.peer.commands.map((command) => command.type)).toEqual(acknowledged);
+            const afterStop = Option.getOrThrow(yield* store.get(record.threadId));
+            expect(afterStop.queuedSends).toEqual([queued]);
+            expect(afterStop.inFlight).toEqual(record.inFlight);
+            h.peer.threads.set(
+              record.threadId,
+              makePeerThread(record.threadId, {
+                latestTurn: { ...completedTurn(), state: "interrupted" },
+                session: {
+                  threadId: ThreadId.make(record.threadId),
+                  status: revokeBefore === "thread.archive" ? "stopped" : "ready",
+                  providerName: "codex",
+                  runtimeMode: "approval-required",
+                  activeTurnId: null,
+                  lastError: null,
+                  updatedAt: TEST_NOW,
+                },
+              }),
+            );
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            const afterPolls = Option.getOrThrow(yield* store.get(record.threadId));
+            expect({
+              marker: afterStop.stoppingAt,
+              commands: h.peer.commands.map((command) => command.type),
+              active: afterPolls.inFlight?.messageId,
+              queued: afterPolls.queuedSends.map((send) => send.messageId),
+              pushes: h.pushes().length,
+            }).toEqual({
+              marker: expect.any(String),
+              commands: acknowledged,
+              active: record.inFlight?.messageId,
+              queued: [queued.messageId],
+              pushes: 0,
+            });
+            expect(afterPolls.stoppingAt).toBe(afterStop.stoppingAt);
+            return afterPolls;
+          }),
+        );
+
+        // Replay the saved record in fresh services after the original clock tick.
+        yield* TestClock.adjust(Duration.minutes(1));
+        const key = `${pending.threadId}:${pending.stoppingAt}`;
+        const ids = [
+          `cp-remote-stop:${key}`,
+          `cp-remote-session-stop:${key}`,
+          `cp-remote-archive:${key}`,
+        ];
+        expect(h.peer.commands.map((c) => c.commandId)).toEqual(
+          ids.slice(0, h.peer.commands.length),
+        );
+        for (const refuseStep of [revokeBefore, undefined]) {
+          const restarted = harness(refuseStep ? { refuseStep } : {});
+          yield* restarted.run(
+            Effect.gen(function* () {
+              const store = yield* RemoteAgentStore;
+              const remote = yield* RemoteAgents;
+              const bridge = yield* RemoteAgentBridge;
+              yield* seed(
+                restarted,
+                pending,
+                h.peer.threads.get(pending.threadId),
+                finishedMessages,
+              );
+              yield* bridge.pollOnce;
+              const retry = remote.stop(pending, { archive: true, authorize: Effect.void });
+              if (refuseStep) {
+                expect((yield* Effect.flip(retry)).turnRefused).toBe(true);
+              } else {
+                expect(yield* retry).toEqual({ stopped: true, archived: true });
+              }
+              yield* bridge.pollOnce;
+              yield* bridge.pollOnce;
+              const saved = Option.getOrThrow(yield* store.get(pending.threadId));
+              expect(saved).toMatchObject(
+                refuseStep
+                  ? {
+                      stoppingAt: pending.stoppingAt,
+                      inFlight: pending.inFlight,
+                      queuedSends: pending.queuedSends,
+                    }
+                  : { state: "settled", stoppingAt: null, inFlight: null, queuedSends: [] },
+              );
+              expect(restarted.peer.commands.map((c) => c.commandId)).toEqual(
+                refuseStep ? ids.slice(0, h.peer.commands.length) : ids,
+              );
+              expect(restarted.pushes()).toEqual([]);
+            }),
+          );
+        }
+      }),
+    );
+  }
+
   it.effect("refreshes a Project with no Status rows when its placements change or disappear", () =>
     Effect.gen(function* () {
       const h = harness();
