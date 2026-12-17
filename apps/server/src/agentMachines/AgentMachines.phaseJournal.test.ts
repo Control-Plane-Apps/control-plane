@@ -14,6 +14,9 @@ import {
   HostProcessHomeDirectory,
   HostProcessPlatform,
 } from "@t3tools/shared/hostProcess";
+import * as NodeSqlite from "node:sqlite";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -25,6 +28,10 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { agentPushId } from "../orchestration/agentProtocol.ts";
+import { createManagerPhaseClaims } from "../orchestration/managerPhaseClaimSchema.ts";
+import createAdmission from "../persistence/Migrations/066_AgentAdmission.ts";
+import { makeAdmission } from "./admission.ts";
+import { MEMORY_SHORTAGE } from "./admissionRefill.ts";
 import { makeManagerPhaseTurnover } from "../orchestration/managerPhaseTurnover.ts";
 import { managerPhases, recordPhaseEvent } from "../orchestration/managerPhases.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -314,25 +321,30 @@ it.effect(
     }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
 );
 
+const triggered = Effect.gen(function* () {
+  const { sql, compile, verify, phases } = yield* approved;
+  const push = agentPushId(first, compile);
+  // Synthetic durable receipts for the completed predecessor. The successor is unclaimed.
+  const claim = (worker: ThreadId, request: string, sequence: number) =>
+    Effect.gen(function* () {
+      yield* sql`INSERT INTO orchestration_command_receipts VALUES (${request},'thread',${worker},'accepted',${sequence})`;
+      yield* sql`INSERT INTO orchestration_events VALUES (${sequence},'thread',${worker},${"claim-" + sequence},'thread.turn-start-requested',${request},
+          json_object('threadId',${worker},'messageId',${request}),'{}')`;
+      yield* sql`UPDATE manager_phases SET accepted=1,attempt=1,attempt_sequence=${sequence},blocker='Awaiting manager start proof' WHERE request_id=${request}`;
+    });
+  yield* claim(first, compile, 5);
+  yield* sql`INSERT INTO orchestration_events VALUES (6,'thread',${managerId},'result','thread.message-sent',${push},
+      json_object('threadId',${managerId},'messageId',${push},'source',json_object('kind','agent','threadId',${first},'replyPath',json_array(${managerId},${first}))),'{"delivery":"original"}')`;
+  yield* sql`UPDATE manager_phases SET trigger_worker_id=${first},trigger_request_id=${compile},trigger_turn_id='t1',
+      trigger_completed_at=${completed},trigger_sequence=6,trigger_delivery='original' WHERE request_id=${verify}`;
+  return { sql, verify, phases, claim };
+});
+
 it.effect(
   "keeps a recorded capacity wait separate from live activity until verified adoption",
   () =>
     Effect.gen(function* () {
-      const { sql, compile, verify, phases } = yield* approved;
-      const push = agentPushId(first, compile);
-      // Synthetic durable receipts for the completed predecessor. The successor is unclaimed.
-      const claim = (worker: ThreadId, request: string, sequence: number) =>
-        Effect.gen(function* () {
-          yield* sql`INSERT INTO orchestration_command_receipts VALUES (${request},'thread',${worker},'accepted',${sequence})`;
-          yield* sql`INSERT INTO orchestration_events VALUES (${sequence},'thread',${worker},${"claim-" + sequence},'thread.turn-start-requested',${request},
-          json_object('threadId',${worker},'messageId',${request}),'{}')`;
-          yield* sql`UPDATE manager_phases SET accepted=1,attempt=1,attempt_sequence=${sequence},blocker='Awaiting manager start proof' WHERE request_id=${request}`;
-        });
-      yield* claim(first, compile, 5);
-      yield* sql`INSERT INTO orchestration_events VALUES (6,'thread',${managerId},'result','thread.message-sent',${push},
-      json_object('threadId',${managerId},'messageId',${push},'source',json_object('kind','agent','threadId',${first},'replyPath',json_array(${managerId},${first}))),'{"delivery":"original"}')`;
-      yield* sql`UPDATE manager_phases SET trigger_worker_id=${first},trigger_request_id=${compile},trigger_turn_id='t1',
-      trigger_completed_at=${completed},trigger_sequence=6,trigger_delivery='original' WHERE request_id=${verify}`;
+      const { sql, verify, phases, claim } = yield* triggered;
       yield* Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(started));
         const secrets = yield* ServerSecretStore.ServerSecretStore;
@@ -380,4 +392,101 @@ it.effect(
         expect(yield* check).toBeUndefined();
       }).pipe(Effect.provide(machinesLayer(makeManagerPhaseTurnover(sql))));
     }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+);
+
+it.effect(
+  "stops reporting a capacity wait only for the matching pending message before turn assignment",
+  () =>
+    Effect.gen(function* () {
+      const { sql, verify, phases } = yield* triggered;
+      yield* createAdmission;
+      yield* createManagerPhaseClaims;
+      const now = Date.parse(started);
+      yield* TestClock.setTime(now);
+      const fs = yield* FileSystem.FileSystem;
+      const file = (yield* Path.Path).join(
+        (yield* ServerConfig.ServerConfig).stateDir,
+        "agent-capacity.json",
+      );
+      const scope = {
+        projectId,
+        peerProjectId: peerProject.id,
+        owner: managerId,
+        assignmentId: "build",
+        phaseId: "verify",
+        workerId: second,
+        decisionId: "two",
+        requestId: verify,
+        destinationId: "env-mini",
+        attempt: 1,
+      };
+      const publication = encode({
+        environmentId: scope.destinationId,
+        machine: "Mini",
+        execution: { worker: true, manager: true, standing: false },
+        boot: "boot",
+        generation: "one",
+        sampledAt: now,
+        expiresAt: now + 5000,
+        state: "admit",
+        available: { bytes: 512, millicores: 500 },
+        projects: { [projectId]: { bytes: 1024, millicores: 500 } },
+        accounted: {},
+      });
+      yield* fs.writeFileString(file, publication);
+      const gate = new NodeSqlite.DatabaseSync(file + ".sqlite");
+      try {
+        gate.exec("PRAGMA journal_mode=DELETE; CREATE TABLE authority(id PRIMARY KEY,decision)");
+        gate.prepare("INSERT INTO authority VALUES(1,?)").run(publication);
+      } finally {
+        gate.close();
+      }
+      const admission = yield* makeAdmission;
+      expect(yield* admission.inspectPhase(scope)).toEqual({ reason: MEMORY_SHORTAGE });
+      const restarted = yield* makeAdmission;
+      yield* phases.block(verify, MEMORY_SHORTAGE);
+      const reader = makeManagerPhaseTurnover(sql, undefined, restarted.phaseCapacitySource);
+      yield* Effect.gen(function* () {
+        const secrets = yield* ServerSecretStore.ServerSecretStore;
+        yield* secrets.set(
+          agentMachineSecretName(scope.destinationId),
+          new TextEncoder().encode(
+            encode({ token: "peer-token", expiresAt: "2026-10-29T00:00:00.000Z" }),
+          ),
+        );
+        const machines = yield* AgentMachines;
+        const check = Effect.gen(function* () {
+          const machine = decodeResult(yield* machines.manage({ action: "check" })).machines[0];
+          expect(machine?.status).toBe("connected");
+          return machine?.activity?.turnover;
+        });
+
+        const waiting = yield* check;
+        expect(waiting).toMatchObject([
+          { phaseId: "compile", state: "unknown", completedAt: completed },
+          { phaseId: "verify", state: "waiting", reason: "capacity", attempt: 1 },
+        ]);
+        yield* sql`INSERT INTO projection_turns VALUES (${second},'unrelated',null,'pending',null)`;
+        expect(yield* check).toEqual(waiting);
+        yield* sql`INSERT INTO projection_turns VALUES (${second},${verify},null,'pending',null)`;
+        const pending = yield* check;
+        expect(pending).toMatchObject([
+          { phaseId: "compile", state: "unknown", completedAt: completed },
+        ]);
+        for (const key of ["reason", "releasedAt", "startedAt"])
+          expect(pending?.[0]).not.toHaveProperty(key);
+        yield* sql`DELETE FROM projection_turns WHERE pending_message_id=${verify}`;
+        expect(yield* check).toEqual(waiting);
+      }).pipe(Effect.provide(machinesLayer(reader)));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          NodeSqliteClient.layerMemory(),
+          ServerConfig.layerTest(".", { prefix: "activity-admission-" }),
+          Layer.mock(ServerEnvironment.ServerEnvironment)({
+            getEnvironmentId: Effect.succeed(EnvironmentId.make("env-mini")),
+          }),
+        ).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
 );
