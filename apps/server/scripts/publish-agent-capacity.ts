@@ -5,9 +5,12 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { buildAgentDemand } from "./agent-demand.ts";
 
+const now = () => Effect.runSync(Clock.currentTimeMillis);
 const G = 2 ** 30;
 const n = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const positive = Schema.Int.check(Schema.isGreaterThan(0));
@@ -355,7 +358,7 @@ export function publishCapacity(
     replace(decision);
     return decision;
   } catch (error) {
-    let sampledAt = Date.now();
+    let sampledAt = now();
     try {
       const timestamp = clock();
       if (Number.isSafeInteger(timestamp) && timestamp > 0) sampledAt = timestamp;
@@ -385,9 +388,9 @@ if (import.meta.main) {
   if (stateDir === "--evaluate") {
     // The controller owner still holds its reservation lock. Only the owner
     // may publish, after its final identity, authority and freshness checks.
-    const decision = buildCapacity(target, collect(), Date.now());
+    const decision = buildCapacity(target, collect(), now());
     process.stdout.write(JSON.stringify(decision));
   } else {
-    publishCapacity(stateDir, target, collect, Date.now);
+    publishCapacity(stateDir, target, collect, now);
   }
 }

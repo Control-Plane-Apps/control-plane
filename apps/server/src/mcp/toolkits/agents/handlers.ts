@@ -111,6 +111,7 @@ const readFailed = (cause: unknown) =>
 // Only typed deferrals can park a live tool invocation. An uncertain peer
 // response, a durable rejection and a closed safety gate always return.
 class CapacityWait extends AgentToolFailedError {}
+const isCapacityWait = Schema.is(Schema.instanceOf(CapacityWait));
 
 const START_FAILED = "Could not start the agent.";
 
@@ -655,7 +656,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
               .pipe(
                 Effect.tapError((error) =>
                   Effect.sync(() => {
-                    if (error instanceof CapacityWait) dispatchedTo = LOCAL_AGENT_MACHINE;
+                    if (isCapacityWait(error)) dispatchedTo = LOCAL_AGENT_MACHINE;
                   }),
                 ),
                 Effect.map((result) => ({
@@ -935,7 +936,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
         // Keep both generated and caller-supplied IDs stable across retries.
         if (!admission) return yield* attempt;
         return yield* admission.refill.retry(attempt, (error) => {
-          if (!(error instanceof CapacityWait)) return false;
+          if (!isCapacityWait(error)) return false;
           retrying = true;
           return true;
         });
