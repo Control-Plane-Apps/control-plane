@@ -102,15 +102,24 @@ class Lifecycle(unittest.TestCase):
             owner.peer(800, prior, self.fail)
         with self.assertRaises(ValueError):
             owner.issue(self.config)
-        self.now = original["validUntilMono"] + 1
+        self.now = original["validUntilMono"] - 1
         self.assertEqual(owner.recover(), original)
         self.assert_charge(True)
         self.sample["writer"] = [10, 33]
         renewed = owner.renew(self.config, original["reservationId"])
         self.assertEqual(renewed["reservationId"], original["reservationId"])
         self.assertEqual(renewed["writer"], [10, 33])
-        self.assertGreater(renewed["validUntilMono"], self.now)
+        self.assertGreater(renewed["validUntilMono"], original["validUntilMono"])
         self.assertEqual(self.restart().recover(), renewed)
+        self.assert_charge(True)
+
+        self.now = renewed["validUntilMono"] + 1
+        restarted = self.restart()
+        self.assertEqual(restarted.recover(), renewed)
+        self.assert_charge(True)
+        with self.assertRaises(ValueError):
+            restarted.renew(self.config, renewed["reservationId"])
+        self.assertEqual(restarted.recover(), renewed)
         self.assert_charge(True)
 
     def test_stale_or_insufficient_capacity_cannot_issue_or_extend(self):
