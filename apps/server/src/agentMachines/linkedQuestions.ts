@@ -150,7 +150,7 @@ const omission = "\n[Middle omitted. Verify the full text before acting.]\n";
 
 function fitSection(text: string, limit: number) {
   if (text.length <= limit) return text;
-  if (limit <= omission.length) return text.slice(0, Math.max(0, limit)).toWellFormed();
+  if (limit <= omission.length) return "";
   const available = limit - omission.length;
   const head = Math.ceil(available / 2);
   return (
@@ -169,23 +169,36 @@ export function linkedResultInput(
   note: string,
 ) {
   const sections = questions.filter(Boolean);
-  const budget =
-    PROVIDER_SEND_TURN_MAX_INPUT_CHARS -
-    note.length -
-    2 * (sections.length + Number(Boolean(note)));
-  const needed = sections.reduce((sum, section) => sum + section.length, 0);
+  const budget = PROVIDER_SEND_TURN_MAX_INPUT_CHARS - (note ? note.length + 2 : 0);
+  const needed = sections.reduce((sum, section) => sum + 2 + section.length, 0);
   if (body.length + needed <= budget) return [body, ...sections, note].filter(Boolean).join("\n\n");
-  // Normal result batches are capped at 32 KiB. Keep them intact and let
-  // shorter questions release unused space to the longer ones.
+  // Count only separators for questions actually included. Even a very large
+  // queue must leave room for the result and the final Status instruction.
   const result = fitSection(withoutDigest, Math.max(Math.floor(budget / 2), budget - needed));
-  let remaining = budget - result.length;
   const byLength = sections
     .map((text, index) => ({ text, index }))
     .sort((a, b) => a.text.length - b.text.length);
+  let remaining = budget - result.length;
   for (const [position, { text, index }] of byLength.entries()) {
-    const section = fitSection(text, Math.floor(remaining / (sections.length - position)));
+    const limit = Math.floor(remaining / (sections.length - position)) - 2;
+    const bullet = text.indexOf("\n- ");
+    const heading = bullet < 0 ? 0 : bullet + 3;
+    // A split needs the entire heading and some question text on both
+    // sides of the marker. Otherwise keep whole questions in original order.
+    if (text.length > limit && limit - omission.length < 2 * (heading + 1)) {
+      const notice = "[Additional questions omitted. Verify the full text before acting.]";
+      let space = budget - result.length - notice.length - 2;
+      sections.fill("");
+      for (const question of byLength) {
+        if (question.text.length + 2 > space) break;
+        sections[question.index] = question.text;
+        space -= question.text.length + 2;
+      }
+      return [result, ...sections, notice, note].filter(Boolean).join("\n\n");
+    }
+    const section = fitSection(text, limit);
     sections[index] = section;
-    remaining -= section.length;
+    remaining -= section.length + 2;
   }
   return [result, ...sections, note].filter(Boolean).join("\n\n");
 }
