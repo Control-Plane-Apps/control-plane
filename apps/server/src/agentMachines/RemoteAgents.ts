@@ -10,6 +10,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import {
   type AgentWorkloadEstimate,
+  type RemoteManagerIdentity,
   matchesAgentEstimate,
   CommandId,
   MessageId,
@@ -107,6 +108,7 @@ export interface PlanResult {
 }
 
 export interface CreateRemoteInput {
+  readonly manager?: boolean | undefined;
   readonly estimate?: AgentWorkloadEstimate | undefined;
   readonly machineId: string;
   readonly machineLabel: string;
@@ -261,8 +263,9 @@ const make = Effect.gen(function* () {
     command: PeerCommand,
     record: RemoteAgentRecord,
     estimate?: AgentWorkloadEstimate,
+    manager?: RemoteManagerIdentity,
   ) =>
-    machines.dispatch(record.machineId, command, estimate).pipe(
+    machines.dispatch(record.machineId, command, estimate, manager).pipe(
       Effect.tapError((error) =>
         error.kind === "unauthorized" ? machines.markNeedsRelink(record.machineId) : Effect.void,
       ),
@@ -520,8 +523,12 @@ const make = Effect.gen(function* () {
 
   const reserve: RemoteAgentsShape["reserve"] = (input) =>
     Effect.gen(function* () {
+      if (input.manager === true && !input.home.machineId)
+        return yield* new RemoteAgentError({ detail: "A linked manager requires a home machine." });
       const existing = yield* store.get(input.threadId).pipe(Effect.mapError(storeFailed));
       if (Option.isSome(existing)) {
+        if ((input.manager === true) !== (existing.value.manager === true))
+          return yield* new RemoteAgentError({ detail: "Retry with the original agent role." });
         const original = existing.value.estimate;
         if (input.estimate && !matchesAgentEstimate(original, input.estimate))
           return yield* new RemoteAgentError({
@@ -531,6 +538,7 @@ const make = Effect.gen(function* () {
       }
       const record: RemoteAgentRecord = {
         threadId: input.threadId,
+        ...(input.manager === true ? { manager: true } : {}),
         machineId: input.machineId,
         machineLabel: input.machineLabel,
         peerProjectId: input.peerProjectId,
@@ -554,6 +562,17 @@ const make = Effect.gen(function* () {
 
   const start: RemoteAgentsShape["start"] = (input, record) =>
     Effect.gen(function* () {
+      if (
+        (input.manager === true) !== (record.manager === true) ||
+        (record.manager &&
+          (!input.home.machineId ||
+            input.creator.id !== record.creatorThreadId ||
+            input.home.project.id !== record.homeProjectId ||
+            input.threadId !== record.threadId ||
+            input.machineId !== record.machineId ||
+            input.peerProjectId !== record.peerProjectId))
+      )
+        return yield* new RemoteAgentError({ detail: "Retry with the original agent identity." });
       // A retry after a start that landed finds the request already in flight.
       if (record.stoppingAt || (record.state === "settled" && !record.firstMessageAccepted))
         return yield* new RemoteAgentError({ detail: "This pending creation was stopped." });
@@ -615,6 +634,14 @@ const make = Effect.gen(function* () {
           createdAt: record.createdAt,
         },
         record,
+        undefined,
+        record.manager && input.home.machineId
+          ? {
+              machineId: input.home.machineId,
+              projectId: ProjectId.make(record.homeProjectId),
+              creatorThreadId: ThreadId.make(record.creatorThreadId),
+            }
+          : undefined,
       ).pipe(
         // A lost response can follow a successful create. Keep the original placement.
         Effect.mapError((error) => new RemoteAgentError({ detail: error.detail, stage: "start" })),
@@ -723,6 +750,8 @@ const make = Effect.gen(function* () {
     options: LifecycleOptions,
     settling: boolean,
   ) {
+    if (options.oneOffOnly && record.manager)
+      return yield* new RemoteAgentError({ detail: "Only the coordinator can manage this role." });
     let reconcileArchive = false;
     // The registry owns lineage. The peer owns current pins and live requests.
     if (options.oneOffOnly && !(record.state === "pending" && record.createAttempted === false)) {
@@ -777,6 +806,7 @@ const make = Effect.gen(function* () {
       current.peerCreatedAt !== record.peerCreatedAt ||
       current.homeProjectId !== record.homeProjectId ||
       current.creatorThreadId !== record.creatorThreadId ||
+      current.manager !== record.manager ||
       current.createdAt !== record.createdAt ||
       current.lastRecoveredWaitId !== record.lastRecoveredWaitId ||
       current.lastResumedWaitId !== record.lastResumedWaitId

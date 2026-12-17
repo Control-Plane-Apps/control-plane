@@ -2724,7 +2724,15 @@ export const OrchestrationClientOrigin = Schema.Struct({
 });
 export type OrchestrationClientOrigin = typeof OrchestrationClientOrigin.Type;
 
+export const RemoteManagerIdentity = Schema.Struct({
+  machineId: TrimmedNonEmptyString,
+  projectId: ProjectId,
+  creatorThreadId: ThreadId,
+});
+export type RemoteManagerIdentity = typeof RemoteManagerIdentity.Type;
+
 export const OrchestrationEventMetadata = Schema.Struct({
+  remoteManager: Schema.optionalKey(RemoteManagerIdentity),
   agentEstimate: Schema.optionalKey(AgentWorkloadEstimate),
   providerTurnId: Schema.optional(TrimmedNonEmptyString),
   providerItemId: Schema.optional(ProviderItemId),

@@ -10,6 +10,7 @@ import { CLAUDE_PLAN_PEER_PATH, type ClaudePlanAssignment } from "../claudePlans
  */
 import {
   type AgentWorkloadEstimate,
+  type RemoteManagerIdentity,
   matchesAgentEstimate,
   AuthAccessTokenType,
   AuthEnvironmentBootstrapTokenType,
@@ -373,6 +374,7 @@ export const dispatchPeerCommand = (
   token: string,
   command: PeerCommand,
   estimate?: AgentWorkloadEstimate,
+  manager?: RemoteManagerIdentity,
 ) =>
   isPeerCommand(command)
     ? call(
@@ -388,6 +390,15 @@ export const dispatchPeerCommand = (
               kind: "rejected",
               detail: "Only an agent first turn accepts a workload estimate.",
             });
+          if (manager) {
+            if (command.type !== "thread.create")
+              return yield* new PeerError({ kind: "rejected", detail: "Expected manager creation." });
+            yield* client.orchestration.remoteManagerCreate({
+              headers: bearer(token),
+              payload: { command, manager },
+            });
+            return;
+          }
           const dispatch =
             "agentLifecycle" in command && command.agentLifecycle
               ? client.orchestration.agentLifecycle

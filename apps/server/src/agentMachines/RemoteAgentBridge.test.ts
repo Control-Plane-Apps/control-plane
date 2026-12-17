@@ -14,9 +14,13 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { AgentCompletionReactor } from "../orchestration/AgentCompletionReactor.ts";
+import {
+  AgentCompletionReactor,
+  queueManagerResult,
+} from "../orchestration/AgentCompletionReactor.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { PeerError } from "./AgentMachineClient.ts";
@@ -24,7 +28,7 @@ import { AgentMachines, type AgentMachinesShape } from "./AgentMachines.ts";
 import { recoverOutageHold } from "./recoverOutageHold.ts";
 import { RemoteAgentBridge, makeRemoteAgentBridge } from "./RemoteAgentBridge.ts";
 import { RemoteAgents, RemoteAgentsLive } from "./RemoteAgents.ts";
-import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts";
+import { RemoteAgentStore, RemoteAgentRecord } from "./RemoteAgentStore.ts";
 import {
   MemoryRemoteAgentStore,
   TEST_NOW,
@@ -184,7 +188,17 @@ const harness = (options: HarnessOptions = {}) => {
     Layer.provideMerge(services),
   );
   const run = <A, E>(
-    effect: Effect.Effect<A, E, RemoteAgentBridge | RemoteAgentStore | RemoteAgents>,
+    effect: Effect.Effect<
+      A,
+      E,
+      | RemoteAgentBridge
+      | RemoteAgentStore
+      | RemoteAgents
+      | AgentMachines
+      | OrchestrationEngineService
+      | ProjectionSnapshotQuery
+      | AgentCompletionReactor
+    >,
   ) => effect.pipe(Effect.provide(layer));
   const pushes = () => appended.filter((command) => command.type === "thread.message.user.append");
   return { peer, detail, run, appended, enqueued, pushes, threads };
@@ -979,6 +993,256 @@ describe("RemoteAgentBridge delivery", () => {
 });
 
 describe("RemoteAgentBridge routing", () => {
+  it.effect("rejects a replacement manager even when it has the same result receipt", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const engine = yield* OrchestrationEngineService;
+          const manager = makeRecord({ threadId: "linked-manager", manager: true });
+          const pushId = "cp-push:child:request";
+          const later = "1970-01-01T00:00:01.000Z";
+          for (const replacement of [
+            { ...manager, peerCreatedAt: later },
+            { ...manager, peerCreatedAt: later, resultReceipts: [pushId] },
+            { ...manager, createdAt: later, peerCreatedAt: TEST_NOW, resultReceipts: [pushId] },
+          ]) {
+            yield* store.put(replacement);
+            const accepted = yield* queueManagerResult(store, engine, manager, {
+              pushId,
+              replyPath: [ThreadId.make("child")],
+              sender: { id: "child", title: "Helper" },
+              text: "Ready for review.",
+              createdAt: TEST_NOW,
+            });
+            expect(accepted).toBe(false);
+            expect(Option.getOrThrow(yield* store.get(manager.threadId))).toEqual(replacement);
+          }
+          expect(h.appended).toEqual([]);
+        }),
+      );
+    }),
+  );
+
+  const assignmentMessages = (manager: string) => [
+    { ...finishedMessages[0]!, source: { kind: "agent", threadId: manager } },
+    finishedMessages[1]!,
+  ];
+
+  it.effect(
+    "retains the linked request until the exact assignment and its manager are verified",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const store = yield* RemoteAgentStore;
+            const manager = ThreadId.make("linked-manager");
+            const replyPath = [COORDINATOR, ThreadId.make("prior"), manager];
+            const inFlight = request({ replyTo: manager, replyPath });
+            const later = "1970-01-01T00:00:01.000Z";
+            const child = { creatorThreadId: manager, inFlight, peerCreatedAt: later };
+            const shell = { latestTurn: completedTurn(), createdAt: later };
+            const messages = assignmentMessages(manager);
+            const owner = makeRecord({ threadId: manager, manager: true });
+            yield* store.put({ ...owner, state: "pending" });
+            h.peer.threads.set(
+              manager,
+              makePeerThread(manager, { pinnedAt: TEST_NOW, hasPendingUserInput: true }),
+            );
+            yield* seed(h, child, shell, messages);
+            const stillPending = Effect.gen(function* () {
+              yield* bridge.pollOnce;
+              expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toEqual(inFlight);
+              expect(Option.getOrThrow(yield* store.get(manager)).queuedSends).toEqual([]);
+              expect(h.pushes()).toEqual([]);
+              expect(h.enqueued).toEqual([]);
+            });
+            yield* stillPending;
+            yield* store.put(owner);
+            const detail = h.peer.details.get("remote-1")!;
+            for (const changed of [
+              { createdAt: TEST_NOW },
+              { projectId: ProjectId.make("wrong") },
+              { id: ThreadId.make("wrong") },
+            ]) {
+              h.peer.details.set("remote-1", { ...detail, ...changed });
+              yield* stillPending;
+            }
+            for (const changed of [
+              { id: "other-request" },
+              { source: undefined },
+              { source: { kind: "agent", threadId: "other-manager" } },
+              { source: { kind: "agent", threadId: manager, replyTo: "other-manager" } },
+            ]) {
+              yield* seed(h, child, shell, [{ ...messages[0]!, ...changed }, messages[1]!]);
+              yield* stillPending;
+            }
+            // A matching sender does not make a later legacy answer attributable.
+            yield* seed(h, child, shell, [
+              ...messages,
+              { id: "newer", role: "user", text: "Different assignment" },
+              { id: "newer-answer", role: "assistant", text: "Unrelated." },
+            ]);
+            yield* stillPending;
+            h.peer.details.set("remote-1", detail);
+            yield* bridge.pollOnce;
+            expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+            const saved = Option.getOrThrow(yield* store.get(manager));
+            expect(saved.queuedSends).toHaveLength(1);
+            expect(saved.queuedSends[0]?.replyPath).toEqual([...replyPath, "remote-1"]);
+            expect(h.pushes()).toEqual([]);
+            expect(h.peer.commands).toEqual([]);
+          }),
+        );
+      }),
+  );
+
+  for (const action of ["consumption", "Stop"] as const) {
+    it.effect(`does not replay a linked child's completion after ${action} and restart`, () =>
+      Effect.gen(function* () {
+        const h = harness();
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const store = yield* RemoteAgentStore;
+            const manager = "linked-manager";
+            const child = { creatorThreadId: manager, inFlight: request({ replyTo: manager }) };
+            yield* seed(h, child, { latestTurn: completedTurn() }, assignmentMessages(manager));
+            yield* store.put(makeRecord({ threadId: manager, manager: true }));
+            h.peer.threads.set(
+              manager,
+              makePeerThread(manager, { pinnedAt: TEST_NOW, hasPendingApprovals: true }),
+            );
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            expect(h.peer.commands).toEqual([]);
+            const queued = Option.getOrThrow(yield* store.get(manager));
+            expect(queued.queuedSends).toHaveLength(1);
+            const pushId = "cp-push:remote-1:cp-agent-message:coordinator:r1";
+            expect(queued.resultReceipts).toEqual([pushId]);
+            expect(h.appended).toContainEqual(
+              expect.objectContaining({
+                type: "thread.activity.append",
+                threadId: COORDINATOR,
+                commandId: pushId,
+              }),
+            );
+            if (action === "Stop") {
+              const remote = yield* RemoteAgents;
+              yield* remote.stop(queued, { archive: false });
+            }
+            h.peer.threads.set(manager, makePeerThread(manager, { pinnedAt: TEST_NOW }));
+            yield* bridge.pollOnce;
+            if (action === "consumption") {
+              expect(h.peer.commands).toHaveLength(1);
+              expect(h.peer.commands[0]).toMatchObject({
+                type: "thread.turn.start",
+                threadId: manager,
+                commandId: `cp-remote-send:${manager}:result:${encodeURIComponent(pushId)}`,
+                message: {
+                  text: expect.stringContaining("Plan B wins."),
+                  source: { threadId: "remote-1" },
+                },
+              });
+            }
+            const persisted = Option.getOrThrow(yield* store.get(manager));
+            const codec = Schema.fromJsonString(RemoteAgentRecord);
+            const restored = Schema.decodeUnknownSync(codec)(Schema.encodeSync(codec)(persisted));
+            expect(restored.resultReceipts).toEqual([pushId]);
+            expect(restored.queuedSends).toEqual([]);
+            yield* store.put(restored);
+            // Recreate the crash window where the manager has drained the queue
+            // but the child still points to the completed assignment.
+            yield* store.put(makeRecord(child));
+            const restarted = yield* makeRemoteAgentBridge;
+            yield* restarted.pollOnce;
+            yield* restarted.pollOnce;
+            expect(
+              h.peer.commands.filter((command) => command.type === "thread.turn.start"),
+            ).toHaveLength(action === "Stop" ? 0 : 1);
+            expect(Option.getOrThrow(yield* store.get(manager)).queuedSends).toEqual([]);
+            expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+            expect(h.pushes()).toEqual([]);
+          }),
+        );
+      }),
+    );
+  }
+
+  for (const invalid of [
+    { manager: false },
+    { manager: true, homeProjectId: "other-project" },
+    { manager: true, creatorThreadId: "other-coordinator" },
+    { manager: true, stoppingAt: TEST_NOW },
+  ]) {
+    it.effect(
+      `blocks a linked handoff and alerts the coordinator for ${JSON.stringify(invalid)}`,
+      () =>
+        Effect.gen(function* () {
+          const h = harness();
+          yield* h.run(
+            Effect.gen(function* () {
+              const bridge = yield* RemoteAgentBridge;
+              const store = yield* RemoteAgentStore;
+              const manager = "blocked-manager";
+              yield* seed(
+                h,
+                { creatorThreadId: manager, inFlight: request({ replyTo: manager }) },
+                { latestTurn: completedTurn() },
+                assignmentMessages(manager),
+              );
+              yield* store.put(makeRecord({ threadId: manager, ...invalid }));
+              h.peer.threads.set(manager, makePeerThread(manager, { pinnedAt: TEST_NOW }));
+              yield* bridge.pollOnce;
+              expect(Option.getOrThrow(yield* store.get(manager)).queuedSends).toEqual([]);
+              expect(h.pushes()).toHaveLength(1);
+              expect(h.pushes()[0]).toMatchObject({ threadId: COORDINATOR });
+              expect(h.pushes()[0]?.message.text).toContain("Handoff blocked");
+            }),
+          );
+        }),
+    );
+  }
+
+  it.effect(
+    "keeps held work behind a linked creator and refuses a direct coordinator assignment",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const store = yield* RemoteAgentStore;
+            const manager = "linked-manager";
+            yield* seed(h, {
+              creatorThreadId: manager,
+              inFlight: null,
+              queuedSends: [COORDINATOR, manager].map((replyTo) => ({
+                messageId: `cp-remote-send:remote-1:${replyTo}`,
+                text: "Revise",
+                replyTo,
+                queuedAt: TEST_NOW,
+              })),
+            });
+            yield* store.put(makeRecord({ threadId: manager, manager: true }));
+            h.peer.threads.set(manager, makePeerThread(manager, { pinnedAt: TEST_NOW }));
+            yield* bridge.pollOnce;
+            expect(h.peer.commands).toEqual([]);
+            yield* bridge.pollOnce;
+            expect(h.peer.commands).toHaveLength(1);
+            expect(h.peer.commands[0]).toMatchObject({
+              type: "thread.turn.start",
+              threadId: "remote-1",
+              commandId: "cp-remote-send:remote-1:linked-manager",
+            });
+          }),
+        );
+      }),
+  );
+
   it.effect("blocks legacy direct queued assignments to a linked manager's worker", () =>
     Effect.gen(function* () {
       const h = harness();

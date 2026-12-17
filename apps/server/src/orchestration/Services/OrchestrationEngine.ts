@@ -12,6 +12,7 @@
  */
 import type {
   AgentWorkloadEstimate,
+  RemoteManagerIdentity,
   MessageId,
   OrchestrationClientOrigin,
   OrchestrationCommand,
@@ -75,6 +76,8 @@ export interface OrchestrationEngineShape {
   readonly dispatch: (
     command: OrchestrationCommand,
     options?: {
+      /** Authenticated machine link only. Never decoded as an orchestration command field. */
+      readonly remoteManager?: RemoteManagerIdentity;
       readonly agentEstimate?: AgentWorkloadEstimate;
       readonly origin?: OrchestrationClientOrigin;
       /** Server-only. Commit these result deliveries in the head command's transaction. */

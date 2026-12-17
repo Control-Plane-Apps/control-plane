@@ -45,7 +45,11 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
-import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
+import {
+  RemoteAgentStore,
+  type RemoteAgentStoreShape,
+  type RemoteAgentRecord,
+} from "../agentMachines/RemoteAgentStore.ts";
 import { ProjectionProjectRepositoryLive } from "../persistence/Layers/ProjectionProjects.ts";
 import { ProjectionThreadActivityRepositoryLive } from "../persistence/Layers/ProjectionThreadActivities.ts";
 import { ProjectionThreadRepositoryLive } from "../persistence/Layers/ProjectionThreads.ts";
@@ -83,7 +87,10 @@ import {
 } from "./agentPushes.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { agentStatusReminder } from "./statusFreshness.ts";
-import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
+import {
+  OrchestrationEngineService,
+  type OrchestrationEngineShape,
+} from "./Services/OrchestrationEngine.ts";
 
 /**
  * Cold process startup only, before any new starts can be dispatched. A
@@ -269,6 +276,109 @@ interface ActiveProject {
   readonly assistant: ProjectAssistant;
 }
 
+/** Only the home registry can confirm a nonlocal creator's management role. */
+export const linkedManager = Effect.fn("AgentCompletionReactor.linkedManager")(function* (
+  store: RemoteAgentStoreShape,
+  project: ActiveProject,
+  owner: string,
+) {
+  const manager = Option.getOrNull(yield* store.get(owner));
+  return manager?.manager === true &&
+    manager.homeProjectId === project.id &&
+    manager.creatorThreadId === project.assistant.coordinatorThreadId &&
+    project.assistant.scope !== "global"
+    ? manager
+    : null;
+});
+
+/** A failed registry write or a temporary hold is not proof that the handoff is blocked.
+ * Even after Stop, acknowledge any receipt already committed before the interruption. */
+export const managerResultBlocked = (manager: RemoteAgentRecord, pushId: string) =>
+  !manager.resultReceipts?.includes(pushId) &&
+  (manager.state === "lost" || manager.state === "settled" || !!manager.stoppingAt);
+
+/**
+ * Persist the receipt and the FIFO entry in the same registry write. The child
+ * can still owe this result after a crash, even after the manager consumed it
+ * or Stop discarded the queue. Do not start a turn here. The bridge checks
+ * the peer's approval, input and workspace holds before starting the head.
+ */
+export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManagerResult")(function* (
+  store: RemoteAgentStoreShape,
+  engine: OrchestrationEngineShape,
+  manager: RemoteAgentRecord,
+  input: {
+    readonly pushId: string;
+    readonly replyPath: ReadonlyArray<ThreadId>;
+    readonly sender: { readonly id: string; readonly title: string };
+    readonly text: string;
+    readonly createdAt: string;
+  },
+) {
+  const sameManager = (current: RemoteAgentRecord) =>
+    current.manager === true &&
+    current.threadId === manager.threadId &&
+    current.homeProjectId === manager.homeProjectId &&
+    current.creatorThreadId === manager.creatorThreadId &&
+    current.createdAt === manager.createdAt &&
+    current.machineId === manager.machineId &&
+    current.peerProjectId === manager.peerProjectId &&
+    (current.peerCreatedAt ?? current.createdAt) === (manager.peerCreatedAt ?? manager.createdAt);
+  const saved = yield* store.update(manager.threadId, (current) => {
+    if (
+      !sameManager(current) ||
+      current.state !== "open" ||
+      current.stoppingAt ||
+      current.handoff ||
+      current.resultReceipts?.includes(input.pushId)
+    )
+      return current;
+    return {
+      ...current,
+      resultReceipts: [...(current.resultReceipts ?? []), input.pushId],
+      queuedSends: [
+        ...current.queuedSends,
+        {
+          messageId: `cp-remote-send:${manager.threadId}:result:${encodeURIComponent(input.pushId)}`,
+          sender: input.sender,
+          replyPath: input.replyPath,
+          text: input.text,
+          replyTo: current.creatorThreadId,
+          queuedAt: input.createdAt,
+        },
+      ],
+    };
+  });
+  if (
+    Option.isNone(saved) ||
+    !sameManager(saved.value) ||
+    !saved.value.resultReceipts?.includes(input.pushId)
+  )
+    return false;
+  // A non-waking activity lets the coordinator see the handoff and consumes
+  // the local reactor's push receipt only after the durable queue write.
+  yield* engine.dispatch({
+    type: "thread.activity.append",
+    threadId: ThreadId.make(manager.creatorThreadId),
+    commandId: CommandId.make(input.pushId),
+    createdAt: input.createdAt,
+    activity: {
+      id: EventId.make(input.pushId),
+      tone: "info",
+      kind: "agent-results.queued",
+      summary: "Result queued for linked manager",
+      payload: {
+        detail: `${input.sender.title} reported to ${manager.title}.`,
+        agentThreadId: input.sender.id,
+        managerThreadId: manager.threadId,
+      },
+      turnId: null,
+      createdAt: input.createdAt,
+    },
+  });
+  return true;
+});
+
 /** Log and continue, so one bad request or recipient never blocks the rest. */
 const warnOnFailure =
   (message: string, annotations: Record<string, unknown>) =>
@@ -382,8 +492,16 @@ export const make = Effect.gen(function* () {
     ) {
       // Its pass starts the delivery; nothing in this Project's pass would.
       yield* enqueueOther(recipient.projectId);
-      return { target: replyTo, blockedManagerId: undefined };
+      return { target: replyTo, blockedManagerId: undefined, manager: null };
     }
+    const manager =
+      recipient === null &&
+      owner !== null &&
+      requested === owner &&
+      owner !== agent.threadId &&
+      Option.isSome(remoteStore)
+        ? yield* linkedManager(remoteStore.value, project, owner)
+        : null;
     const usable =
       recipient !== null &&
       recipient.deletedAt === null &&
@@ -395,6 +513,7 @@ export const make = Effect.gen(function* () {
           createdByThreadId: creator,
         }));
     return {
+      manager,
       target: usable ? requested : coordinatorId,
       blockedManagerId: !usable && owner !== null ? owner : undefined,
     };
@@ -447,7 +566,11 @@ export const make = Effect.gen(function* () {
       });
       return;
     }
-    const { target, blockedManagerId } = yield* resolveTarget(project, agent, owed.replyTo);
+    const { target, blockedManagerId, manager } = yield* resolveTarget(
+      project,
+      agent,
+      owed.replyTo,
+    );
     if (target === agentThreadId) {
       // Set as coordinator promoted the agent, so the result has nowhere to go.
       // The activity takes the push id, which marks the request handled.
@@ -466,6 +589,27 @@ export const make = Effect.gen(function* () {
     const questions = openMessageQuestions(
       yield* activities.listUserInputLifecycleByThreadId({ threadId: agentThreadId }),
     );
+    if (manager && Option.isSome(remoteStore) && !managerResultBlocked(manager, pushId)) {
+      yield* queueManagerResult(remoteStore.value, engine, manager, {
+        pushId,
+        replyPath: [
+          ...(owed.replyPath ?? (manager.threadId === owed.replyTo ? [owed.replyTo] : [])),
+          agentThreadId,
+        ],
+        sender: { id: agentThreadId, title: agent.title },
+        text: formatAgentResult({
+          agentTitle: agent.title,
+          agentThreadId,
+          outcome: result.outcome,
+          text: result.text,
+          questions,
+          statusNote: undefined,
+        }),
+        createdAt,
+      });
+      // Without a receipt the request remains owed for the next pass.
+      return;
+    }
     yield* engine
       .dispatch({
         type: "thread.message.user.append",
@@ -611,6 +755,19 @@ export const make = Effect.gen(function* () {
     const creator = target.pinnedAt === null ? yield* lineage.creatorOf(target.threadId) : null;
     if (source.threadId === coordinator) return creator !== null && creator !== coordinator;
     const sender = yield* getThread(source.threadId);
+    if (!sender && Option.isSome(remoteStore)) {
+      const remote = Option.getOrNull(yield* remoteStore.value.get(source.threadId));
+      if (remote || creator === source.threadId) {
+        return (
+          remote?.manager !== true ||
+          remote.homeProjectId !== project.id ||
+          remote.creatorThreadId !== coordinator ||
+          remote.threadId !== creator ||
+          remote.state !== "open" ||
+          !!remote.stoppingAt
+        );
+      }
+    }
     // Cross-Project Assistant requests are independent of this reporting line.
     if (!sender || sender.projectId !== project.id) return false;
     return (

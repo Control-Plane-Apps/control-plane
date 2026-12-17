@@ -13,6 +13,7 @@ import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import * as NodeCrypto from "node:crypto";
 import {
   type AgentWorkloadEstimate,
+  type RemoteManagerIdentity,
   supportsAssistantStatusActions,
   CommandId,
   HANDOFF_TRANSCRIPT_MAX_CHARS,
@@ -177,6 +178,7 @@ export interface AgentMachinesShape {
     machineId: string,
     command: PeerCommand,
     estimate?: AgentWorkloadEstimate,
+    manager?: RemoteManagerIdentity,
   ) => Effect.Effect<void, PeerError>;
   /** Marks a machine as needing a fresh link after the peer refused its token. */
   readonly markNeedsRelink: (machineId: string) => Effect.Effect<void>;
@@ -343,7 +345,7 @@ const make = Effect.gen(function* () {
       token: string;
       config: AgentMachineConfig;
     }) => Effect.Effect<A, PeerError, HttpClient.HttpClient>,
-    freshIdentity = false,
+    freshIdentity: boolean | "remoteManager" = false,
   ): Effect.Effect<A, PeerError> =>
     Effect.gen(function* () {
       const config = yield* machineConfig(machineId);
@@ -359,6 +361,11 @@ const make = Effect.gen(function* () {
       const now = yield* nowMs;
       if (freshIdentity || verifiedAt === undefined || now - verifiedAt > IDENTITY_TTL_MS) {
         const descriptor = yield* requirePeerIdentity(config.baseUrl, machineId);
+        if (freshIdentity === "remoteManager" && descriptor.capabilities.remoteManagerV1 !== true)
+          return yield* new PeerError({
+            kind: "incompatible",
+            detail: "Update Control Plane on this machine to place a manager there.",
+          });
         identities.set(machineId, {
           verifiedAt: now,
           statusActions: supportsAssistantStatusActions(descriptor),
@@ -1740,9 +1747,11 @@ const make = Effect.gen(function* () {
       withPeer(machineId, ({ baseUrl, token }) =>
         fetchPeerThread(baseUrl, token, threadId, turnLimit, beforeCursor),
       ),
-    dispatch: (machineId, command, estimate) =>
-      withPeer(machineId, ({ baseUrl, token }) =>
-        dispatchPeerCommand(baseUrl, token, command, estimate),
+    dispatch: (machineId, command, estimate, manager) =>
+      withPeer(
+        machineId,
+        ({ baseUrl, token }) => dispatchPeerCommand(baseUrl, token, command, estimate, manager),
+        manager ? "remoteManager" : false,
       ),
     markNeedsRelink: (machineId) =>
       record(machineId, {

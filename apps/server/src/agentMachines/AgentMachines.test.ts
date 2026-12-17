@@ -6,7 +6,7 @@ import {
   HostProcessPlatform,
 } from "@t3tools/shared/hostProcess";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
-import { ProjectId, type OrchestrationProjectShell } from "@t3tools/contracts";
+import { CommandId, ProjectId, ThreadId, type OrchestrationProjectShell } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 
@@ -890,6 +890,46 @@ describe("AgentMachines.manage unlink and check", () => {
         const { machines: statuses } = yield* machines.manage({ action: "check" });
         expect(statuses[0]).toMatchObject({ id: "env-mini", status: "wrong-environment" });
         expect(h.peer.requests.filter((r) => r.authorization !== undefined)).toEqual([]);
+      }),
+    );
+  });
+
+  it.effect("rechecks manager support before sending a create to a downgraded peer", () => {
+    const h = harness({ placement: linkedMini });
+    return h.run(
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        yield* storeToken();
+        h.peer.state.descriptor.capabilities = { remoteManagerV1: true };
+        yield* machines.shell("env-mini");
+        h.peer.state.descriptor.capabilities = {};
+        const thread = makePeerThread("manager");
+        const failure = yield* Effect.flip(
+          machines.dispatch(
+            "env-mini",
+            {
+              type: "thread.create",
+              commandId: CommandId.make("cp-agent-create:coordinator:1"),
+              threadId: thread.id,
+              projectId: thread.projectId,
+              title: thread.title,
+              modelSelection: thread.modelSelection,
+              runtimeMode: thread.runtimeMode,
+              interactionMode: thread.interactionMode,
+              branch: null,
+              worktreePath: null,
+              createdAt: thread.createdAt,
+            },
+            undefined,
+            {
+              machineId: "env-home",
+              projectId: HOME_PROJECT_ID,
+              creatorThreadId: ThreadId.make("coordinator"),
+            },
+          ),
+        );
+        expect(failure.kind).toBe("incompatible");
+        expect(h.peer.requests.some((r) => r.path.includes("remote-manager-create"))).toBe(false);
       }),
     );
   });

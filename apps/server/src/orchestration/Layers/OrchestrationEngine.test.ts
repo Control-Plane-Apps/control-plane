@@ -8,6 +8,7 @@ import * as NodePath from "node:path";
 
 import {
   ApprovalRequestId,
+  EnvironmentId,
   EventId,
   CheckpointRef,
   CommandId,
@@ -63,6 +64,15 @@ import {
 } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { agentStopId } from "../agentProtocol.ts";
+import { PlacedManagerAuthority } from "../../mcp/toolkits/agents/placedManagerAuthority.ts";
+import { RemoteAgentStore } from "../../agentMachines/RemoteAgentStore.ts";
+import {
+  makePeerThread,
+  makeRecord,
+  MemoryRemoteAgentStore,
+  peerProject,
+} from "../../agentMachines/testFixtures.ts";
+import { verifiedRemoteManager } from "../../agentMachines/remoteManager.ts";
 import { AgentAdmission, admissionLayer } from "../../agentMachines/admission.ts";
 import { ServerEnvironment } from "../../environment/ServerEnvironment.ts";
 import { ServerConfig } from "../../config.ts";
@@ -153,6 +163,186 @@ const hasMetricSnapshot = (
   );
 
 describe("OrchestrationEngine", () => {
+  effectIt.effect("limits a verified absent manager to its own live one-off children", () =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const store = yield* RemoteAgentStore;
+      const projectId = peerProject.id;
+      const parent = makeRecord({
+        manager: true,
+        homeProjectId: projectId,
+        peerProjectId: "destination",
+        creatorThreadId: "peer-coordinator",
+      });
+      yield* store.put(parent);
+      const caller = makePeerThread(parent.threadId, {
+        projectId,
+        createdAt: parent.createdAt,
+        pinnedAt: parent.createdAt,
+      });
+      const authority = {
+        validate: Effect.succeed({
+          machineId: parent.machineId,
+          peerProjectId: parent.peerProjectId,
+          project: peerProject,
+          environmentId: EnvironmentId.make("home"),
+          invocation: null,
+          role: "standing" as const,
+          caller,
+          revalidate: Effect.void,
+        }),
+      };
+      const asManager = (command: OrchestrationCommand) =>
+        engine.dispatch(command).pipe(Effect.provideService(PlacedManagerAuthority, authority));
+      yield* engine.dispatch({
+        type: "project.create",
+        projectId,
+        commandId: CommandId.make("home-project"),
+        title: peerProject.title,
+        workspaceRoot: peerProject.workspaceRoot,
+        createdAt: now(),
+      });
+      const create = (id: string) => ({
+        type: "thread.create" as const,
+        projectId,
+        threadId: ThreadId.make(id),
+        commandId: CommandId.make("create-" + id),
+        title: id,
+        createdAt: now(),
+        modelSelection: caller.modelSelection,
+        runtimeMode: caller.runtimeMode,
+        interactionMode: "default" as const,
+        branch: null,
+        worktreePath: null,
+      });
+      yield* engine.dispatch(create(parent.creatorThreadId));
+      yield* engine.dispatch({
+        type: "project.meta.update",
+        projectId,
+        commandId: CommandId.make("home-coordinator"),
+        assistant: { coordinatorThreadId: ThreadId.make(parent.creatorThreadId) },
+      });
+      yield* engine.dispatch(create("other"));
+      yield* asManager({ ...create("child"), createdByThreadId: caller.id });
+      const settle = (id: string, key: string) => ({
+        type: "thread.settle" as const,
+        commandId: CommandId.make(key),
+        threadId: ThreadId.make(id),
+        agentLifecycle: {
+          projectId,
+          createdAt: now(),
+          oneOffOnly: true,
+          localCaller: { id: caller.id, createdAt: caller.createdAt },
+        },
+      });
+      yield* Effect.flip(engine.dispatch(settle("child", "no-authority")));
+      yield* Effect.flip(asManager(settle("other", "unrelated")));
+      yield* asManager(settle("child", "owned"));
+      yield* store.put({ ...parent, manager: false });
+      yield* Effect.flip(asManager({ ...create("after-revocation"), createdByThreadId: caller.id }));
+    }).pipe(Effect.provide(makeOrchestrationLayer().pipe(Layer.provideMerge(MemoryRemoteAgentStore)))),
+  );
+
+  it("persists only a verified linked manager, preserves settlement and revokes on unpin", async () => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "manager-identity-"));
+    const db = NodePath.join(dir, "state.sqlite");
+    let system = await createOrchestrationSystem(db);
+    const projectId = ProjectId.make("workspace");
+    const manager = {
+      machineId: "home",
+      projectId: ProjectId.make("home-project"),
+      creatorThreadId: ThreadId.make("coordinator"),
+    };
+    const create = (id: string) => ({
+      type: "thread.create" as const,
+      projectId,
+      threadId: ThreadId.make(id),
+      commandId: CommandId.make(`cp-agent-create:coordinator:${id}`),
+      title: "manager: review",
+      createdAt: now(),
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+      runtimeMode: "approval-required" as const,
+      interactionMode: "default" as const,
+      branch: null,
+      worktreePath: null,
+    });
+    const dispatch = (command: OrchestrationCommand) => system.run(system.engine.dispatch(command));
+    const grant = (id: string) =>
+      system.run(system.engine.dispatch(create(id), { remoteManager: manager }));
+    const verify = (id: string) =>
+      system.run(Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        verifiedRemoteManager(sql, ThreadId.make(id)),
+      ));
+    const assign = (id: string, machineId = manager.machineId) =>
+      dispatch({
+        type: "thread.message.user.append",
+        threadId: ThreadId.make(id),
+        commandId: CommandId.make(`assign:${id}`),
+        message: {
+          messageId: MessageId.make(`cp-agent-message:coordinator:${id}`),
+          text: "Review",
+          attachments: [],
+          source: {
+            kind: "agent",
+            threadId: manager.creatorThreadId,
+            threadTitle: "Coordinator",
+            placementHome: { machineId, projectId: manager.projectId },
+          },
+        },
+        createdAt: now(),
+      });
+    try {
+      await dispatch({
+        type: "project.create",
+        projectId,
+        commandId: CommandId.make("project"),
+        title: "Workspace",
+        workspaceRoot: dir,
+        createdAt: now(),
+      });
+      const original = await dispatch(create("ordinary"));
+      await dispatch({
+        type: "thread.pin",
+        threadId: ThreadId.make("ordinary"),
+        commandId: CommandId.make("manual-pin"),
+      });
+      await assign("ordinary");
+      expect(await verify("ordinary")).toBeNull();
+      await expect(grant("ordinary")).rejects.toThrow(/placement/);
+      expect(await dispatch(create("ordinary"))).toEqual(original);
+      await grant("mismatch");
+      await assign("mismatch", "another-home");
+      expect(await verify("mismatch")).toBeNull();
+
+      const threadId = ThreadId.make("linked");
+      const receipt = await grant("linked");
+      expect(await grant("linked")).toEqual(receipt);
+      expect(await verify("linked")).toBeNull();
+      await assign("linked");
+      expect(await verify("linked")).toEqual(manager);
+      await expect(dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make("promote"),
+        projectId,
+        assistant: { coordinatorThreadId: threadId, scope: "global" },
+      })).rejects.toThrow(/Unpin linked managers/);
+      await dispatch({ type: "thread.settle", threadId, commandId: CommandId.make("settle") });
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      const settled = Option.getOrThrow(await system.readThread(threadId));
+      expect(settled.pinnedAt).toBe(now());
+      expect(settled.settledAt).not.toBeNull();
+      expect(await verify("linked")).toEqual(manager);
+      await dispatch({ type: "thread.unpin", threadId, commandId: CommandId.make("revoke") });
+      await dispatch({ type: "thread.pin", threadId, commandId: CommandId.make("repin") });
+      expect(await verify("linked")).toBeNull();
+      await expect(grant("linked")).rejects.toThrow(/placement/);
+    } finally {
+      await system.dispose();
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each(["Office-1", "Office-2", "Mac16,1"] as const)(
     "admits simultaneous local and linked launches across Projects once, recovers and refills on %s",
     async (machine) => {

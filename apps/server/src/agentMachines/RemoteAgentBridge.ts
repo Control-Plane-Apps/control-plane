@@ -30,7 +30,12 @@ import * as Struct from "effect/Struct";
 import * as Random from "effect/Random";
 import type * as Scope from "effect/Scope";
 
-import { AgentCompletionReactor } from "../orchestration/AgentCompletionReactor.ts";
+import {
+  AgentCompletionReactor,
+  linkedManager,
+  managerResultBlocked,
+  queueManagerResult,
+} from "../orchestration/AgentCompletionReactor.ts";
 import { isOrchestrationCommandRejection } from "../orchestration/Errors.ts";
 import { agentPushId } from "../orchestration/agentProtocol.ts";
 import { formatAgentResult, type AgentResultOutcome } from "../orchestration/agentPushes.ts";
@@ -48,7 +53,6 @@ import {
   remotePhase,
   remoteResultText,
   remoteStartFailureDetail,
-  type PeerThreadView,
 } from "./remoteAgentState.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts";
 
@@ -130,6 +134,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     const recipient = Option.getOrNull(
       yield* snapshots.getThreadShellById(ThreadId.make(requested)),
     );
+    const manager =
+      recipient === null &&
+      owner !== undefined &&
+      requested === owner &&
+      owner !== record.threadId &&
+      record.manager !== true
+        ? yield* linkedManager(store, { id: project.id, assistant }, owner)
+        : null;
     const usable =
       recipient !== null &&
       recipient.archivedAt === null &&
@@ -145,6 +157,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         }));
     return {
       project,
+      manager,
       target: usable ? recipient.id : coordinatorId,
       blockedManagerId: usable ? undefined : owner,
     };
@@ -200,20 +213,37 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   const deliver = Effect.fn("RemoteAgentBridge.deliver")(function* (
     record: RemoteAgentRecord,
     request: NonNullable<RemoteAgentRecord["inFlight"]>,
+    resolved: NonNullable<Effect.Success<ReturnType<typeof resolveRecipient>>>,
     outcome: AgentResultOutcome,
     text: string | null,
     idSuffix = "",
     resultTurnId?: TurnId,
   ) {
-    const resolved = yield* resolveRecipient(
-      record,
-      request.replyTo,
-      isRemotePeerRequestId(request.messageId),
-    );
-    // No live Project to deliver into: keep the request open and try again.
-    if (resolved === null) return false;
     const createdAt = yield* nowIso;
     const pushId = `${agentPushId(record.threadId, request.messageId)}${idSuffix}`;
+    if (resolved.manager && !managerResultBlocked(resolved.manager, pushId)) {
+      const title = `${record.title} (on ${record.machineLabel})`;
+      return yield* queueManagerResult(store, engine, resolved.manager, {
+        pushId,
+        replyPath: [
+          ...(request.replyPath ??
+            (resolved.manager.threadId === request.replyTo && !idSuffix
+              ? [ThreadId.make(request.replyTo)]
+              : [])),
+          ThreadId.make(record.threadId),
+        ],
+        sender: { id: record.threadId, title },
+        text: formatAgentResult({
+          agentTitle: title,
+          agentThreadId: record.threadId,
+          outcome,
+          text,
+          questions: [],
+          statusNote: undefined,
+        }),
+        createdAt,
+      });
+    }
     const appended = yield* engine
       .dispatch({
         type: "thread.message.user.append",
@@ -291,7 +321,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
 
   const finishRequest = Effect.fn("RemoteAgentBridge.finishRequest")(function* (
     record: RemoteAgentRecord,
-    view: PeerThreadView,
+    view: OrchestrationThreadShell,
     verdict: Extract<ReturnType<typeof judgeRequest>, { kind: "done" }>,
   ) {
     const request = record.inFlight;
@@ -320,10 +350,34 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         detail = yield* read(16);
       }
       const thread = Option.getOrNull(detail)?.thread;
+      const recipient = yield* resolveRecipient(
+        record,
+        request.replyTo,
+        isRemotePeerRequestId(request.messageId),
+      );
+      if (!recipient) return;
+      // A linked assignment carries its sender on the peer. Its return
+      // destination lives in the home registry, not necessarily on the wire.
+      const original = thread?.messages.find(
+        (m) => m.id === request.messageId && m.role === "user",
+      );
+      const verified =
+        !recipient.manager ||
+        (view.id === record.threadId &&
+          view.projectId === record.peerProjectId &&
+          view.createdAt === (record.peerCreatedAt ?? record.createdAt) &&
+          thread?.id === view.id &&
+          thread.projectId === view.projectId &&
+          thread.createdAt === view.createdAt &&
+          thread.deletedAt === null &&
+          thread.archivedAt === null &&
+          original?.source?.kind === "agent" &&
+          original.source.threadId === request.replyTo &&
+          (original.source.replyTo === undefined || original.source.replyTo === request.replyTo));
       let text: string | null | undefined;
       let resultTurnId: TurnId | undefined;
       let nextCursor: string | undefined;
-      if (verdict.startFailure) {
+      if (verdict.startFailure && verified) {
         const failure = remoteStartFailureDetail({
           activities: thread?.activities ?? [],
           requestMessageId: request.messageId,
@@ -353,7 +407,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         if (own?.state === "completed") resultTurnId = own.turnId;
         // Older peers supply no map. Only an unambiguous latest request
         // can use their shell outcome. An empty map explicitly proves less.
-        if ((!cursor && evidence === undefined) || (own && own.state !== "running")) {
+        if (verified && ((!cursor && evidence === undefined) || (own && own.state !== "running"))) {
           text = remoteResultText({
             messages: thread.messages,
             requestMessageId: request.messageId,
@@ -387,12 +441,6 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         else if (thread) delete pending.cursor;
         if (!wait) return;
         if (wait.notified || now - wait.since < REMOTE_AGENT_OUTAGE_GRACE_MS) return;
-        const recipient = yield* resolveRecipient(
-          record,
-          request.replyTo,
-          isRemotePeerRequestId(request.messageId),
-        );
-        if (!recipient) return;
         const id = `cp-detail-wait:${key}`;
         const createdAt = yield* nowIso;
         yield* engine.dispatch({
@@ -417,7 +465,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         wait.notified = true;
         return;
       }
-      const delivered = yield* deliver(record, request, outcome, text, "", resultTurnId);
+      const delivered = yield* deliver(record, request, recipient, outcome, text, "", resultTurnId);
       if (!delivered) return;
     }
     // Keep the agent open for follow-ups until its manager or coordinator settles it.
@@ -439,7 +487,21 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     const request = record.inFlight;
     if (request !== null && !request.suppressed && !request.noResult) {
       // Its own id: a real result that arrives if the machine returns still lands.
-      yield* deliver(record, request, { kind: "failed", lastError: reason }, null, ":lost");
+      const recipient = yield* resolveRecipient(
+        record,
+        request.replyTo,
+        isRemotePeerRequestId(request.messageId),
+      );
+      if (!recipient) return;
+      const delivered = yield* deliver(
+        record,
+        request,
+        recipient,
+        { kind: "failed", lastError: reason },
+        null,
+        ":lost",
+      );
+      if (!delivered) return;
     }
     yield* update(record, (current) => ({
       ...current,
@@ -625,11 +687,29 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         if (!next.noResult && !isRemotePeerRequestId(next.messageId)) {
           const route = yield* resolveRecipient(record, next.replyTo);
           if (!route) continue;
+          const result = next.messageId.startsWith(`cp-remote-send:${record.threadId}:result:`);
+          const manager = route.manager;
+          // A held assignment still belongs to its linked creator. Wait for
+          // temporary holds, but never let the coordinator skip that creator.
           if (
-            route.project.assistant?.scope !== "global" &&
-            (next.replyTo !== record.creatorThreadId ||
-              route.target !== next.replyTo ||
-              route.blockedManagerId !== undefined)
+            manager &&
+            next.replyTo === manager.threadId &&
+            (manager.waitId || manager.handoff || manager.state === "pending")
+          )
+            continue;
+          const permitted = manager
+            ? manager.state === "open" && !manager.stoppingAt && next.replyTo === manager.threadId
+            : route.target === next.replyTo && route.blockedManagerId === undefined;
+          if (
+            (result &&
+              (record.manager !== true ||
+                route.project.assistant?.scope === "global" ||
+                thread.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
+                thread.settledAt !== null ||
+                thread.pinnedAt === null ||
+                next.replyTo !== route.project.assistant?.coordinatorThreadId)) ||
+            (route.project.assistant?.scope !== "global" &&
+              (next.replyTo !== record.creatorThreadId || !permitted))
           ) {
             const id = "cp-queued-handoff-blocked:" + next.messageId;
             const createdAt = yield* nowIso;

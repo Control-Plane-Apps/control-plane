@@ -31,7 +31,7 @@ export interface AgentLineageShape {
   ) => Effect.Effect<ThreadId | null, ProjectionRepositoryError>;
 }
 
-const makeAgentLineage = Effect.gen(function* () {
+export const makeAgentLineage = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
   // The (aggregate_kind, stream_id, sequence) index narrows this to one

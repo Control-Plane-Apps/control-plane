@@ -91,6 +91,33 @@ const harness = (
 };
 
 describe("RemoteAgents.reserve and start", () => {
+  it.effect("records the explicit role and refuses retries that change it", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      const input = createInput({
+        manager: true,
+        home: { ...createInput().home, machineId: "home" },
+      });
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const { record } = yield* remote.reserve(input);
+          expect(record.manager).toBe(true);
+          expect((yield* Effect.flip(remote.reserve(createInput()))).detail).toContain("role");
+          yield* Effect.flip(remote.start(createInput(), record));
+          expect(peer.commands).toEqual([]);
+          const started = yield* remote.start(input, record);
+          expect(started).toMatchObject({ manager: true, state: "open" });
+          expect((yield* Effect.flip(remote.reserve(createInput()))).detail).toContain("role");
+          const worker = createInput({ threadId: "plain", title: "manager: only a title" });
+          const ordinary = yield* remote.reserve(worker);
+          expect(ordinary.record.manager).toBeUndefined();
+          yield* Effect.flip(remote.reserve({ ...input, threadId: "plain" }));
+        }),
+      );
+    }),
+  );
+
   it.effect("ships the home's Project context on the first message only", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();

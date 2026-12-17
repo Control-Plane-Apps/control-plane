@@ -373,7 +373,23 @@ const makeFixture = Effect.gen(function* () {
         AND json_extract(payload_json, '$.messageId') = ${messageId}
     `.pipe(Effect.map((rows) => rows[0]?.count ?? 0));
 
+  // Model an already accepted linked assignment at recovery. The creation
+  // and request admission checks run in the manager RPC tests.
+  const restoreLinkedAssignment = (
+    worker: ThreadId,
+    manager: ThreadId,
+    id: MessageId,
+    sender = manager,
+  ) =>
+    Effect.gen(function* () {
+      creators.set(worker, manager);
+      yield* sql`UPDATE projection_thread_messages
+        SET source_json = json_set(source_json, '$.threadId', ${sender}, '$.replyTo', ${sender})
+        WHERE thread_id = ${worker} AND message_id = ${id}`;
+    });
+
   return {
+    restoreLinkedAssignment,
     engine,
     dispatch,
     nextId,
@@ -618,6 +634,73 @@ describe("AgentCompletionReactor", () => {
       );
       assert.deepStrictEqual(yield* f.userMessages(COORDINATOR), []);
     }),
+  );
+
+  test(
+    "queues a local worker result once for its linked creator across reactor restarts",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      const store = yield* RemoteAgentStore;
+      yield* f.createProject;
+      const manager = A("linked-manager");
+      const worker = A("local-worker");
+      const request = M("local-request");
+      yield* store.put(
+        makeRecord({
+          threadId: manager,
+          homeProjectId: PROJECT,
+          manager: true,
+          state: "pending",
+          waitId: "workspace-hold",
+        }),
+      );
+      yield* f.createThread(worker, "Helper");
+      yield* f.request(worker, request, COORDINATOR);
+      yield* f.finishTurn(worker, T("local-turn"), "Ready to review.");
+      yield* f.restoreLinkedAssignment(worker, manager, request);
+      yield* f.withReactor((drain) => drain);
+      assert.deepStrictEqual(yield* f.receipts(pushIdOf(worker, request)), []);
+      assert.deepStrictEqual(yield* f.userMessages(COORDINATOR), []);
+      yield* store.update(manager, (current) => ({ ...current, state: "open" }));
+      yield* f.withReactor((drain) => drain);
+      yield* f.withReactor((drain) => drain);
+      const saved = Option.getOrThrow(yield* store.get(manager));
+      const pushId = pushIdOf(worker, request);
+      assert.deepStrictEqual(saved.resultReceipts, [pushId]);
+      assert.strictEqual(saved.waitId, "workspace-hold");
+      assert.lengthOf(saved.queuedSends, 1);
+      assert.strictEqual(saved.queuedSends[0]?.sender?.id, worker);
+      assert.deepStrictEqual(saved.queuedSends[0]?.replyPath, [manager, worker]);
+      assert.strictEqual(saved.queuedSends[0]?.replyTo, COORDINATOR);
+      assert.include(saved.queuedSends[0]!.text, "Ready to review.");
+      assert.deepStrictEqual(yield* f.receipts(pushId), [`accepted ${pushId}`]);
+      assert.deepStrictEqual(yield* f.userMessages(COORDINATOR), []);
+    }).pipe(Effect.provide(MemoryRemoteAgentStore)),
+  );
+
+  test(
+    "rejects held work from a linked thread other than the worker's manager",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      const store = yield* RemoteAgentStore;
+      yield* f.createProject;
+      const manager = A("linked-owner");
+      const other = A("other-linked-manager");
+      const worker = A("local-worker");
+      for (const id of [manager, other]) {
+        yield* store.put(makeRecord({ threadId: id, manager: true, homeProjectId: PROJECT }));
+      }
+      yield* f.createThread(worker, "Helper");
+      const wrong = M(agentSendId(worker, "wrong"));
+      const right = M(agentSendId(worker, "right"));
+      yield* f.holdSend(worker, wrong, COORDINATOR, "Wrong");
+      yield* f.holdSend(worker, right, COORDINATOR, "Right");
+      yield* f.restoreLinkedAssignment(worker, manager, wrong, other);
+      yield* f.restoreLinkedAssignment(worker, manager, right);
+      yield* f.withReactor((drain) => drain);
+      assert.strictEqual(yield* f.turnStartsOf(wrong), 0);
+      assert.strictEqual(yield* f.turnStartsOf(right), 1);
+    }).pipe(Effect.provide(MemoryRemoteAgentStore)),
   );
 
   test(
