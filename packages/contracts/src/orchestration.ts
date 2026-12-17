@@ -647,6 +647,13 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
     Schema.Struct({
       machineId: TrimmedNonEmptyString,
       projectId: ProjectId,
+      /** Legacy results omit this timestamp and cannot authorize a revision. */
+      peerCreatedAt: Schema.optionalKey(
+        IsoDateTime.check(
+          Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/),
+          Schema.makeFilter((value) => Number.isFinite(Date.parse(value))),
+        ),
+      ),
       requestId: MessageId,
       turnId: TurnId,
       recipient: ThreadId,
