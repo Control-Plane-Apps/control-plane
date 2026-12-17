@@ -1,3 +1,4 @@
+import { managerPhases } from "../managerPhases.ts";
 import { claudePlanThreadRole } from "../../claudePlans/threadRole.ts";
 import { claudeCursorAccount } from "../../claudePlans/cursor.ts";
 import {
@@ -2478,24 +2479,6 @@ const make = Effect.gen(function* () {
           yield* staleAnswer();
           return yield* Effect.interrupt;
         }
-        // A promotion can commit after the engine claims a phase while the
-        // provider session starts. The grant stays with its original coordinator.
-        if (event.payload.messageId.startsWith(MANAGER_PHASE_PREFIX)) {
-          const current = yield* sql`
-            SELECT 1 FROM manager_phases q JOIN projection_projects p ON p.project_id=q.project_id
-            WHERE q.request_id=${event.payload.messageId} AND q.project_id=${thread.projectId}
-              AND COALESCE(q.next_worker_id,q.manager_id)=${thread.id} AND q.accepted=1
-              AND p.deleted_at IS NULL AND json_extract(p.assistant_json,'$.archivedAt') IS NULL
-              AND json_extract(p.assistant_json,'$.coordinatorThreadId')=q.coordinator_id`;
-          if (!current.length) {
-            return yield* new ProviderAdapterRequestError({
-              provider: providerErrorLabel(thread.modelSelection.instanceId),
-              method: "thread.turn.start",
-              detail:
-                "Approved phase withheld because Project ownership changed or the original approval is unavailable.",
-            });
-          }
-        }
         // Keep the correction last, outside the optional digest and snapshot.
         // The provider's length check must reject an oversized whole request
         // rather than drop this instruction or trim any worker text.
@@ -2507,6 +2490,16 @@ const make = Effect.gen(function* () {
         const input = note
           ? { ...request, input: [request.input, note].filter(Boolean).join("\n\n") }
           : request;
+        if (event.payload.messageId.startsWith(MANAGER_PHASE_PREFIX)) {
+          return yield* providerService.sendTurn(input, {
+            phaseAuthorized: managerPhases(sql).canDeliver(
+              event.payload.messageId,
+              thread.projectId,
+              thread.id,
+            ),
+            ...(answerTurnId ? { expectedTurnId: answerTurnId } : {}),
+          });
+        }
         return yield* answerTurnId
           ? providerService.sendTurn(input, { expectedTurnId: answerTurnId })
           : providerService.sendTurn(input);

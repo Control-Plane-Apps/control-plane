@@ -54,7 +54,10 @@ export interface ProviderServiceShape {
    */
   readonly sendTurn: (
     input: ProviderSendTurnInput,
-    options?: { readonly expectedTurnId: TurnId },
+    options?: {
+      readonly expectedTurnId?: TurnId;
+      readonly phaseAuthorized?: Effect.Effect<boolean>;
+    },
   ) => Effect.Effect<ProviderTurnStartResult, ProviderServiceError>;
 
   readonly compactThread: (

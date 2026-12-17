@@ -1817,6 +1817,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                   "The original worker turn changed. The clarification was not sent.",
                 );
             }
+            // Routing and session recovery can outlive the phase's authority.
+            if (guard?.phaseAuthorized && !(yield* guard.phaseAuthorized))
+              return yield* toValidationError(
+                "ProviderService.sendTurn",
+                "Approved phase stopped or ownership changed before delivery.",
+              );
             const turn = yield* routed.adapter.sendTurn(input);
             yield* associateTurnAnalytics({
               providerInstanceId: routed.instanceId,

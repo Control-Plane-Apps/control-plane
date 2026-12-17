@@ -251,6 +251,29 @@ export function managerPhases(sql: SqlClient.SqlClient) {
     sql`UPDATE manager_phases SET hold=${reason},blocker=${reason} WHERE request_id=${id} AND accepted=0 AND stopped IS NULL`;
   const stop = (id: string, reason: string) =>
     sql`UPDATE manager_phases SET stopped=${reason},blocker=${reason} WHERE request_id=${id} AND accepted=0 AND stopped IS NULL`;
+  // Both checks use q for the grant, p for its Project and t for its manager.
+  // Acceptance changes the idle and pending predicates, never this authority.
+  const authority = sql`
+   WHEN p.project_id IS NULL OR p.deleted_at IS NOT NULL OR json_extract(p.assistant_json,'$.coordinatorThreadId') IS NOT q.coordinator_id
+     OR json_extract(p.assistant_json,'$.archivedAt') IS NOT NULL OR json_extract(p.assistant_json,'$.scope')='global' THEN 'Project ownership changed or archived'
+   WHEN t.thread_id IS NULL OR t.project_id!=q.project_id OR t.pinned_at IS NULL OR t.archived_at IS NOT NULL OR t.deleted_at IS NOT NULL
+     OR t.settled_at IS NOT NULL OR t.settled_override='settled' THEN 'Manager unavailable or settled'
+   WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id IN (q.manager_id,q.coordinator_id,q.next_worker_id)
+     AND e.sequence>q.approved_sequence AND (e.event_type='thread.created' OR (e.event_type='thread.history-restored'
+       AND json_extract(e.payload_json,'$.event.type')='thread.created'))) THEN 'Assignment owner or target recreated after approval'
+   WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id IN (q.manager_id,q.coordinator_id,q.next_worker_id)
+     AND e.sequence>q.approved_sequence AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested')) THEN 'Stopped after approval'`;
+  const canDeliver = (id: MessageId, project: ProjectId, target: ThreadId) =>
+    sql`SELECT 1 FROM manager_phases q
+      JOIN projection_projects p ON p.project_id=q.project_id
+      JOIN projection_threads t ON t.thread_id=q.manager_id
+      WHERE q.request_id=${id} AND q.project_id=${project} AND q.accepted=1
+        AND COALESCE(q.next_worker_id,q.manager_id)=${target}
+        AND q.stopped IS NULL AND q.hold IS NULL
+        AND (CASE ${authority} ELSE NULL END) IS NULL`.pipe(
+      Effect.map((rows) => rows.length === 1),
+      Effect.orDie,
+    );
   const reason = (id: string) =>
     Effect.gen(function* () {
       const [row] = yield* sql<{
@@ -264,15 +287,7 @@ export function managerPhases(sql: SqlClient.SqlClient) {
      THEN 'Phase identity already in use. Reconcile before continuing.'
    WHEN q.hold IS NOT NULL THEN q.hold
    WHEN q.source_json IS NULL THEN 'Waiting for guarded coordinator request'
-   WHEN p.project_id IS NULL OR p.deleted_at IS NOT NULL OR json_extract(p.assistant_json,'$.coordinatorThreadId') IS NOT q.coordinator_id
-     OR json_extract(p.assistant_json,'$.archivedAt') IS NOT NULL OR json_extract(p.assistant_json,'$.scope')='global' THEN 'Project ownership changed or archived'
-   WHEN t.thread_id IS NULL OR t.project_id!=q.project_id OR t.pinned_at IS NULL OR t.archived_at IS NOT NULL OR t.deleted_at IS NOT NULL
-     OR t.settled_at IS NOT NULL OR t.settled_override='settled' THEN 'Manager unavailable or settled'
-   WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id IN (q.manager_id,q.coordinator_id,q.next_worker_id)
-     AND e.sequence>q.approved_sequence AND (e.event_type='thread.created' OR (e.event_type='thread.history-restored'
-       AND json_extract(e.payload_json,'$.event.type')='thread.created'))) THEN 'Assignment owner or target recreated after approval'
-   WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id IN (q.manager_id,q.coordinator_id,q.next_worker_id)
-     AND e.sequence>q.approved_sequence AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested')) THEN 'Stopped after approval'
+   ${authority}
    WHEN NOT EXISTS(SELECT 1 FROM projection_threads owner WHERE owner.thread_id=q.coordinator_id
      AND owner.project_id=q.project_id AND owner.pending_approval_count=0 AND owner.pending_user_input_count=0
      AND owner.deleted_at IS NULL AND owner.archived_at IS NULL) THEN 'Coordinator unavailable or awaiting input'
@@ -322,5 +337,17 @@ export function managerPhases(sql: SqlClient.SqlClient) {
           Effect.orElseSucceed(() => "Could not verify pending manager deliveries"),
         );
     });
-  return { approve, matchApproval, bind, evidence, waiting, projects, block, hold, stop, reason };
+  return {
+    approve,
+    matchApproval,
+    bind,
+    evidence,
+    waiting,
+    projects,
+    block,
+    hold,
+    stop,
+    reason,
+    canDeliver,
+  };
 }
