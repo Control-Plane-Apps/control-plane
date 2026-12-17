@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { realpath, stat } from "node:fs/promises";
+import { hostname } from "node:os";
 import { dirname, isAbsolute } from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -12,6 +13,7 @@ type Request = {
   role: string;
   demand: Demand;
   launch: boolean;
+  ledger: string;
   providerPids?: readonly number[];
 };
 
@@ -42,7 +44,7 @@ export async function trustedController(file: string) {
     if (
       (entry === file ? !info.isFile() : !info.isDirectory()) ||
       (info.mode & 0o022) !== 0 ||
-      (info.uid !== 0 && info.uid !== process.getuid?.())
+      (info.uid !== 0 && (file.startsWith("/usr/local/lib/") || info.uid !== process.getuid?.()))
     )
       throw new Error("Untrusted controller");
     if (entry === dirname(entry)) return;
@@ -53,7 +55,7 @@ function command(file: string) {
   return (request: Request) =>
     Effect.tryPromise(async (signal) => {
       await trustedController(file);
-      return await new Promise<string>((resolve, reject) => {
+      const raw = await new Promise<string>((resolve, reject) => {
         const child = execFile(
           file,
           [],
@@ -71,6 +73,18 @@ function command(file: string) {
         child.stdin?.on("error", reject);
         child.stdin?.end(JSON.stringify(request));
       });
+      if (process.platform === "linux" && file.startsWith("/usr/local/lib/")) {
+        const result: unknown = JSON.parse(raw);
+        if (
+          !result ||
+          typeof result !== "object" ||
+          !("issuer" in result) ||
+          typeof result.issuer !== "string" ||
+          !result.issuer
+        )
+          throw new Error("Office allocation authority unavailable");
+      }
+      return raw;
     });
 }
 
@@ -79,6 +93,17 @@ export const DestinationController = Context.Reference<
 >("t3/agentMachines/DestinationController", {
   defaultValue: () => {
     const file = process.env.T3CODE_AGENT_CAPACITY_CONTROLLER;
+    if (process.platform === "linux") {
+      const host = hostname().toLowerCase();
+      const key =
+        host === "office-1"
+          ? "office1"
+          : host === "office-2" || host === "nickpc"
+            ? "nickpc"
+            : undefined;
+      if (key && file !== `/usr/local/lib/${key}-memory/agent_capacity_check.py`)
+        return () => Effect.fail(new Error("Missing Office allocation authority"));
+    }
     return file === undefined ? undefined : command(file);
   },
 });

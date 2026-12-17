@@ -43,7 +43,7 @@ class Consumption(unittest.TestCase):
         self.enterContext(patch.object(self.host, "identity", return_value=[44, 50]))
         self.enterContext(patch.object(self.host, "command", return_value=self.digest))
         self.enterContext(patch.object(self.host, "measure", return_value=800))
-        self.enterContext(patch("os.sched_getaffinity", return_value={0}))
+        self.enterContext(patch("os.sched_getaffinity", return_value={0}, create=True))
 
     def capacity(self, config, previous):
         self.assertEqual(config, self.host.publication_policy())

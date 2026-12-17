@@ -68,6 +68,7 @@ const decodeDirect = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
     Schema.Struct({
       ...decisionFields,
+      issuer: Schema.optionalKey(Schema.NonEmptyString),
       boot: Schema.NonEmptyString,
       generation: Schema.NonEmptyString,
       projects: Schema.optionalKey(decisionFields.projects),
@@ -163,7 +164,8 @@ export const makeAdmission = Effect.gen(function* () {
   const refill = yield* makeAdmissionRefill;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const file = path.join((yield* ServerConfig).stateDir, "agent-capacity.json");
+  const { stateDir, dbPath } = yield* ServerConfig;
+  const file = path.join(stateDir, "agent-capacity.json");
   const environmentId = yield* (yield* ServerEnvironment).getEnvironmentId;
 
   const controller = yield* DestinationController;
@@ -172,9 +174,10 @@ export const makeAdmission = Effect.gen(function* () {
     projectId: string,
     estimate?: AgentWorkloadEstimate | typeof resources.Type,
     role: ExecutionRole | "discovery" = "worker",
-    capture?: (raw: string, snapshot: CheckSnapshot) => void,
+    capture?: (raw: string, snapshot: CheckSnapshot, authority?: string) => void,
     reserved?: {
       original: string;
+      authority: string | undefined;
       threadId: string;
       requestId: string;
       hold: (db: NodeSqlite.DatabaseSync) => void;
@@ -222,13 +225,19 @@ export const makeAdmission = Effect.gen(function* () {
           role,
           demand,
           launch: !!reserved,
+          ledger: dbPath,
           ...(providers.length ? { providerPids: providers.map(({ root }) => root.pid) } : {}),
         });
         if (!(yield* stillRunning)) return { reason: "provider changed during admission" } as const;
         const answer = yield* decodeDirect(raw);
         const inspectedAt = yield* Clock.currentTimeMillis;
         if (answer.sampledAt < started) return { reason: "stale capacity decision" } as const;
-        const identity = JSON.stringify([answer.machine, answer.boot]);
+        const identity = JSON.stringify([
+          answer.machine,
+          answer.boot,
+          answer.issuer,
+          answer.execution,
+        ]);
         if (reserved?.original && reserved.original !== identity)
           return { reason: "destination authority changed during admission" } as const;
         const measured = answer.projects?.[projectId];
@@ -271,6 +280,11 @@ export const makeAdmission = Effect.gen(function* () {
       const raw = yield* fs.readFileString(file);
       const sample = yield* decode(raw);
 
+      const authorityFile = file + ".sqlite";
+      const authorityId = Effect.gen(function* () {
+        const stat = yield* fs.stat(authorityFile);
+        return JSON.stringify([stat.dev, Option.getOrThrow(stat.ino)]);
+      });
       if (reserved) {
         const current = yield* Effect.try(() => {
           const gate = new NodeSqlite.DatabaseSync(file + ".sqlite", { readOnly: true });
@@ -281,11 +295,16 @@ export const makeAdmission = Effect.gen(function* () {
             gate.prepare("SELECT decision FROM authority WHERE id=1").get()?.decision === raw
           );
         });
-        if (!current || !sample.boot || !sample.generation)
+        if (
+          !current ||
+          !sample.boot ||
+          !sample.generation ||
+          (reserved.authority && reserved.authority !== (yield* authorityId))
+        )
           return { reason: "destination authority changed during admission" } as const;
       }
       const inspectedAt = yield* Clock.currentTimeMillis;
-      capture?.(raw, { sample, claims: otherClaims, inspectedAt });
+      if (capture) capture(raw, { sample, claims: otherClaims, inspectedAt }, yield* authorityId);
       const result = evaluateCapacity(
         sample,
         environmentId,
@@ -295,8 +314,21 @@ export const makeAdmission = Effect.gen(function* () {
         estimate,
         role,
       );
-      if (reserved?.original && !("reason" in result) && reserved.original !== raw)
-        return { reason: "destination authority changed during admission" } as const;
+      if (reserved?.original && !("reason" in result) && reserved.original !== raw) {
+        // A refresh replaces the JSON, but the publisher keeps its SQLite gate.
+        // Re-evaluate all demand against the pinned generation above.
+        const prior = yield* decode(reserved.original);
+        if (
+          !prior.generation ||
+          prior.generation === sample.generation ||
+          prior.boot !== sample.boot ||
+          prior.machine !== sample.machine ||
+          prior.environmentId !== sample.environmentId ||
+          prior.sampledAt > sample.sampledAt ||
+          JSON.stringify(prior.execution) !== JSON.stringify(sample.execution)
+        )
+          return { reason: "destination authority changed during admission" } as const;
+      }
       return result;
     }).pipe(
       Effect.timeout(controller ? "5 seconds" : "1 second"),
@@ -408,9 +440,11 @@ export const makeAdmission = Effect.gen(function* () {
       if (existing && existing.request_id !== requestId)
         return "Previous agent turn has not drained.";
       let revision = "";
+      let authority: string | undefined;
       const decision = existing
         ? { peak: { bytes: existing.peak_bytes, millicores: existing.peak_millicores } }
-        : yield* checkCapacity(projectId, original ?? estimate, role, (raw) => {
+        : yield* checkCapacity(projectId, original ?? estimate, role, (raw, _snapshot, gate) => {
+            authority = gate;
             revision = raw;
           });
       if ("reason" in decision) return decision.reason;
@@ -423,6 +457,7 @@ export const makeAdmission = Effect.gen(function* () {
       return (hold: (db: NodeSqlite.DatabaseSync) => void) =>
         checkCapacity(projectId, decision.peak, role, undefined, {
           original: revision,
+          authority,
           threadId,
           requestId,
           hold,
@@ -447,6 +482,29 @@ export const makeAdmission = Effect.gen(function* () {
         const status = event.payload.session.status;
         if (status === "running") {
           yield* sql`UPDATE agent_admission SET running = 1 WHERE thread_id = ${event.aggregateId}`;
+          const root = providerRoot(event.aggregateId);
+          if (controller && process.platform === "linux" && root) {
+            // Only credit a live provider of this request. Without a stable
+            // identity its full forecast remains outstanding.
+            const pin = yield* Effect.gen(function* () {
+              const boot = (yield* fs.readFileString("/proc/sys/kernel/random/boot_id")).trim();
+              const stat = yield* fs.readFileString("/proc/" + root.pid + "/stat");
+              const birth = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+              if (
+                Number.isSafeInteger(birth) &&
+                birth > 0 &&
+                boot &&
+                (yield* root.isRunning) &&
+                providerRoot(event.aggregateId) === root
+              )
+                return { boot, birth };
+              return undefined;
+            }).pipe(Effect.orElseSucceed(() => undefined));
+            if (pin)
+              yield* sql`INSERT OR REPLACE INTO office_provider
+                SELECT thread_id,request_id,${pin.boot},${root.pid},${pin.birth}
+                FROM agent_admission WHERE thread_id=${event.aggregateId}`;
+          }
           return false;
         }
         if (status === "starting" || event.payload.session.activeTurnId !== null) return false;

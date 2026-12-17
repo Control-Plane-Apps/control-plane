@@ -28,7 +28,12 @@ import type {
   TaskId,
   ThreadId,
 } from "@t3tools/contracts";
-import { agentManagerRole, OrchestrationCommand, taskIntentKey } from "@t3tools/contracts";
+import {
+  agentManagerRole,
+  canManageAgent,
+  OrchestrationCommand,
+  taskIntentKey,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
@@ -801,8 +806,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               // start it before the original reserved first message.
               for (const event of eventBases) {
                 if (event.type !== "thread.turn-start-requested") continue;
-                const [shell] = yield* sql<{ command_id: string }>`
-                  SELECT created.command_id FROM orchestration_events created
+                const [shell] = yield* sql<{ command_id: string; creator: string | null }>`
+                  SELECT created.command_id, json_extract(created.payload_json,'$.createdByThreadId') AS creator
+                  FROM orchestration_events created
                   WHERE created.aggregate_kind = 'thread' AND created.stream_id = ${event.aggregateId}
                     AND created.event_type = 'thread.created'
                     AND created.command_id GLOB 'cp-agent-create:*'
@@ -824,6 +830,44 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   return yield* new OrchestrationCommandInvariantError({
                     commandType: command.type,
                     detail: "The agent is awaiting its original admitted first turn.",
+                  });
+                if (firstAgentTurn && envelope.localAgentSender) {
+                  const actor = commandReadModel.threads.find(
+                    (t) => t.id === envelope.localAgentSender,
+                  );
+                  const target = commandReadModel.threads.find((t) => t.id === event.aggregateId);
+                  const project = commandReadModel.projects.find((p) => p.id === target?.projectId);
+                  const prior = yield* sql`SELECT 1 WHERE
+                    EXISTS (SELECT 1 FROM agent_admission WHERE thread_id=${event.aggregateId})
+                    OR EXISTS (SELECT 1 FROM projection_turns WHERE thread_id=${event.aggregateId})
+                    OR EXISTS (SELECT 1 FROM projection_thread_messages WHERE thread_id=${event.aggregateId} AND role='user')
+                    OR EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id=${command.message.messageId})`;
+                  if (
+                    !shell ||
+                    !actor ||
+                    !target ||
+                    !project ||
+                    prior.length ||
+                    actor.deletedAt != null ||
+                    actor.archivedAt != null ||
+                    target.archivedAt != null ||
+                    target.deletedAt != null ||
+                    project.deletedAt != null ||
+                    shell.creator !== actor.id ||
+                    !canManageAgent(project, actor, { ...target, createdByThreadId: actor.id }) ||
+                    command.commandId !==
+                      "cp-agent-start:" + shell.command_id.slice("cp-agent-create:".length) ||
+                    command.message.source?.kind !== "agent" ||
+                    command.message.source.threadId !== actor.id ||
+                    command.message.source.replyTo !== actor.id
+                  )
+                    return yield* new AgentCapacityDeferred({
+                      detail: "The original first delivery is no longer available.",
+                    });
+                }
+                if (shell && (yield* deliveries.hasHeldDelivery(event.aggregateId)))
+                  return yield* new AgentCapacityDeferred({
+                    detail: "An earlier agent delivery is pending.",
                   });
               }
               let finalCheck: Effect.Effect<string | null> | undefined;

@@ -3,6 +3,7 @@ import { publishCapacity, replaceDecision } from "../../../scripts/publish-agent
 import { G, office, mac, target as destination } from "../../../scripts/agent-capacity.fixtures.ts";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -808,7 +809,7 @@ describe("OrchestrationEngine", () => {
           reserve(...args).pipe(
             Effect.tap(() =>
               Effect.sync(() =>
-                replaceDecision(file, raw.replace('"generation":"test"', '"generation":"new"')),
+                replaceDecision(file, raw.replace('"boot":"fixture"', '"boot":"reboot"')),
               ),
             ),
           ),
@@ -821,11 +822,15 @@ describe("OrchestrationEngine", () => {
         change.mockRestore();
       }
       const writer = new NodeSqlite.DatabaseSync(file + ".sqlite");
+      await publish(2048);
       let held = false;
       const spy = vi.spyOn(system.admission, "reserve").mockImplementationOnce((...args) =>
         reserve(...args).pipe(
           Effect.map((check) => {
             if (typeof check === "string") return check;
+            // The same publisher refreshes while the empty shell binds its first task.
+            const current = NodeFS.readFileSync(file, "utf8");
+            replaceDecision(file, current.replace('"generation":"test"', '"generation":"next"'));
             return (pin: Parameters<typeof check>[0]) =>
               check(pin).pipe(
                 Effect.tap(() =>

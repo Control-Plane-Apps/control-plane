@@ -93,7 +93,7 @@ def stock_access(local):
     return [(s.st_dev, s.st_ino, s.st_ctime_ns) for s in files]
 
 
-def linux_room():
+def linux_room(watchdog=None, records=None):
     import agent_capacity_office as office
     import office_launch as launch
     local = launch.broker.profile()
@@ -103,7 +103,9 @@ def linux_room():
     access = stock_access(local)
     office.require(not os.path.lexists(hold), "release hold")
     server = current_server()
-    start = office.counters(server)
+    def counters():
+        return office.counters(server) if watchdog is None else office.counters(server, watchdog)
+    start = counters()
     report = json.loads(office.read(local.status))
     host = json.loads(office.read(windows))
     inv = json.loads(office.read(inventory))
@@ -171,7 +173,7 @@ def linux_room():
                            "service limits changed")
         room = min(room, limits[0] - used, limits[1] - used - 2 * G)
     room -= office.uint(report["protected"]) + office.uint(report["swap_charge"])
-    cpu = office.idle_cpu(start, office.counters(server))
+    cpu = office.idle_cpu(start, counters())
     office.require(stock_access(local) == access, "reservation authority changed")
     office.require(not os.path.lexists(hold) and writer_birth(pid) == birth
                    and report == json.loads(office.read(local.status))
@@ -180,6 +182,8 @@ def linux_room():
     ttl = min(6 - (time.monotonic() - report["mono"]), 18 - (time.time() - host["ts"]),
               6 - (time.time() - inv["ts"]))
     office.require(min(room, cpu, int(ttl * 1000)) > 0, "expired or exhausted capacity")
+    if records is not None:
+        records.update(report=report, inventory=inv)
     return local.machine, boot, room, cpu, int(ttl * 1000)
 
 
@@ -224,16 +228,22 @@ def decide(request):
     at = time.time_ns() // 1000000
     pids = request.get("providerPids", [])
     observe = observe_providers(pids) if pids else None
-    machine, boot, memory, cpu, ttl = mac_room() if sys.platform == "darwin" else linux_room()
+    accounted = {}
+    issuer = "darwin"
+    if sys.platform == "darwin":
+        machine, boot, memory, cpu, ttl = mac_room()
+    else:
+        import office_allocator
+        machine, boot, memory, cpu, ttl, accounted, issuer = office_allocator.inspect(request, linux_room)
     expires = min(at + 6000, time.time_ns() // 1000000 + ttl)
     projects = {request["projectId"]: observe()} if observe else {}
     if min(memory, cpu) <= 0 or expires <= time.time_ns() // 1000000:
         raise ValueError("no fresh room")
     dev = machine != "Mac14,3"
-    return dict(environmentId=request["environmentId"], machine=machine, boot=boot,
+    return dict(environmentId=request["environmentId"], machine=machine, boot=boot, issuer=issuer,
                 execution=dict(worker=dev, manager=dev, standing=True),
                 generation=uuid.uuid4().hex, sampledAt=at, expiresAt=expires, state="admit",
-                available=dict(bytes=memory, millicores=cpu), **({"projects": projects} if projects else {}))
+                available=dict(bytes=memory, millicores=cpu), accounted=accounted, **({"projects": projects} if projects else {}))
 
 
 
@@ -246,6 +256,9 @@ def launch_stock(args):
         raise ValueError("no launch capacity")
     import office_launch as launch
     # Use the stock outer wrapper, which owns the ordinary broker handshake.
+    import office_allocator
+    office_allocator.policy(launch.broker.profile())
+    os.environ["CP_JOB_MILLICORES"] = str(int(cpu))
     os.execv(launch.MEMCAP, [launch.MEMCAP, str(int(memory) / G),
                              "5" if phase == "checkout" else "30", "--", *command])
 

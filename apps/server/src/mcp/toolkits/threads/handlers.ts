@@ -54,6 +54,7 @@ import {
 } from "../../../orchestration/agentPeers.ts";
 import {
   AGENT_CONTINUATION_PREFIX,
+  agentCreateIds,
   agentDeliveryStartId,
   agentPushId,
   agentPeerFyiId,
@@ -1453,13 +1454,57 @@ const make = Effect.gen(function* () {
         // A retry may see a busy worker because the first call started it. Use
         // one command receipt across both paths, scoped to the adopted request.
         const queued = !answer && route !== null && !route.idle;
-        const id = queued
-          ? agentSendId(target.id, yield* randomUuid)
-          : yield* mintId("agent-message", target.id);
+        // An interrupted local create may have committed just the shell.
+        // Bind only the creator's explicit send to its original receipt pair.
+        let binding: ReturnType<typeof agentCreateIds> | undefined;
+        if (
+          sql &&
+          !answer &&
+          workerId === null &&
+          route?.replyTo === sender.value.id &&
+          target.latestUserMessageAt === null &&
+          target.latestTurn == null
+        ) {
+          const [shell] = yield* toSendFailure(sql<{ command_id: string; creator: string }>`
+            SELECT command_id,json_extract(payload_json,'$.createdByThreadId') AS creator
+            FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=${target.id}
+            AND event_type='thread.created' AND command_id GLOB 'cp-agent-create:*'
+            ORDER BY sequence DESC LIMIT 1`);
+          if (shell) {
+            const prefix = "cp-agent-create:" + sender.value.id + ":";
+            const ids = agentCreateIds(sender.value.id, shell.command_id.slice(prefix.length));
+            const [prior] = yield* toSendFailure(sql`SELECT 1 WHERE
+              EXISTS (SELECT 1 FROM orchestration_command_receipts
+                WHERE command_id=${ids.startCommandId} OR command_id=${ids.messageId})
+              OR EXISTS (SELECT 1 FROM projection_turns WHERE thread_id=${target.id})
+              OR EXISTS (SELECT 1 FROM agent_admission WHERE thread_id=${target.id})
+              OR EXISTS (SELECT 1 FROM projection_thread_messages WHERE thread_id=${target.id} AND role='user')`);
+            if (
+              prior ||
+              queued ||
+              target.archivedAt != null ||
+              input.threadId !== target.id ||
+              shell.creator !== sender.value.id ||
+              !shell.command_id.startsWith(prefix) ||
+              shell.command_id.length === prefix.length
+            ) {
+              const detail = "Could not verify an empty owned agent for first delivery.";
+              return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+            }
+            binding = ids;
+          }
+        }
+        const id = binding
+          ? binding.messageId
+          : queued
+            ? agentSendId(target.id, yield* randomUuid)
+            : yield* mintId("agent-message", target.id);
         const parent = "parent" in reply ? reply.parent : undefined;
         const commandId = CommandId.make(
-          parent
-            ? "cp-managed-send:" +
+          binding
+            ? binding.startCommandId
+            : parent
+              ? "cp-managed-send:" +
                 (yield* crypto
                   .digest(
                     "SHA-256",
@@ -1477,9 +1522,9 @@ const make = Effect.gen(function* () {
                     Effect.map((bytes) => Buffer.from(bytes).toString("hex")),
                     Effect.orDie,
                   ))
-            : queued
-              ? id
-              : yield* mintId("mcp-thread-send", target.id),
+              : queued
+                ? id
+                : yield* mintId("mcp-thread-send", target.id),
         );
         // Keep the parent receipt stable across busy/idle retries. Only new
         // queued sends opt in to the parent-scoped delivery lookup.
@@ -1507,6 +1552,20 @@ const make = Effect.gen(function* () {
             { localAgentSender: sender.value.id, ...(answer ? { managedAnswer: answer } : {}) },
           ),
         );
+        if (binding) {
+          const delivered = yield* toSendFailure(
+            messageRows.getByMessageId({ messageId: message.messageId }),
+          );
+          if (
+            Option.isNone(delivered) ||
+            delivered.value.threadId !== target.id ||
+            delivered.value.text !== text
+          ) {
+            const detail = "A different first delivery already owns the agent.";
+            return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+          }
+          return { threadId: target.id, threadTitle: target.title, queued: false };
+        }
         if (!parent) return { threadId: target.id, threadTitle: target.title, queued };
         // Report the original outcome even if the worker has since changed state.
         const event = Option.getOrUndefined(

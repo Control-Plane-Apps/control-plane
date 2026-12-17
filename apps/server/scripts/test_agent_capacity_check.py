@@ -7,13 +7,14 @@ import agent_capacity_office as office
 from unittest.mock import patch
 import agent_capacity_check as check
 import office_launch
+import office_allocator
 
 
 class DirectCheck(unittest.TestCase):
     def test_cold_and_role(self):
         for host in ("Office-1", "Office-2", "Mac16,1", "Mac14,3"):
             with patch.object(check.sys, "platform", "linux"), patch.object(
-                    check, "linux_room", return_value=(host, "boot", 1 << 30, 500, 2000)):
+                    office_allocator, "inspect", return_value=(host, "boot", 1 << 30, 500, 2000, {}, "issuer")):
                 result = check.decide({"environmentId": "local"})
                 self.assertEqual(result["execution"]["worker"], host != "Mac14,3")
                 self.assertEqual(result["available"], {"bytes": 1 << 30, "millicores": 500})
@@ -23,13 +24,13 @@ class DirectCheck(unittest.TestCase):
     def test_no_positive_offer_on_failure(self):
         for patch_values in ((0, 500, 50), (1, 0, 50), (1, 500, -1)):
             with patch.object(check.sys, "platform", "linux"), patch.object(
-                    check, "linux_room", return_value=("Office-1", "boot", *patch_values)):
+                    office_allocator, "inspect", return_value=("Office-1", "boot", *patch_values, {}, "issuer")):
                 with self.assertRaises(ValueError):
                     check.decide({"environmentId": "local"})
 
     def test_stock_launch_rechecks_and_never_skips_wrapper(self):
         args = ["setup", "Office-1", str(1 << 30), "500", "--", "/bin/tool", "two words"]
-        with patch.object(check, "linux_room") as gate, patch.object(check.os, "execv") as execute:
+        with patch.dict(check.os.environ), patch.object(office_allocator, "policy"), patch.object(office_launch.broker, "profile"), patch.object(check, "linux_room") as gate, patch.object(check.os, "execv") as execute:
             for host, memory, cpu, ttl in (("Office-2", 1 << 30, 500, 500),
                                            ("Office-1", 1, 500, 500),
                                            ("Office-1", 1 << 30, 499, 500),

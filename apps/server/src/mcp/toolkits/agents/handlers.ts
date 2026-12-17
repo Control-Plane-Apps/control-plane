@@ -599,6 +599,25 @@ export const makeAgentHandlers = Effect.gen(function* () {
                       // The earlier call stopped after creating the thread (a cancel
                       // or a crash): finish it, or the agent never gets its message.
                       if (existing.value.latestUserMessageAt === null) {
+                        const shell = existing.value;
+                        if (
+                          shell.projectId !== project.id ||
+                          shell.archivedAt != null ||
+                          shell.latestTurn != null ||
+                          isRunningAgent(shell) ||
+                          (yield* lineage.creatorOf(threadId).pipe(Effect.mapError(readFailed))) !==
+                            caller.id ||
+                          (yield* turnRows
+                            .listByThreadId({ threadId })
+                            .pipe(Effect.mapError(readFailed))).length ||
+                          (deliveries &&
+                            (yield* deliveries
+                              .hasHeldDelivery(threadId)
+                              .pipe(Effect.mapError(readFailed))))
+                        )
+                          return yield* new AgentToolFailedError({
+                            detail: "The original agent is no longer an empty owned thread.",
+                          });
                         if (admission && !estimate)
                           estimate = yield* admission
                             .creationEstimate(threadId)

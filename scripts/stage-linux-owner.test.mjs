@@ -72,6 +72,7 @@ function checkArchive(fixture) {
     "manifest.json",
     "node_modules",
     "office-121c-launch.patch",
+    "office_allocator.py",
     "office_launch.py",
     "office_launch_broker.py",
     "publish-agent-capacity.ts",
@@ -88,6 +89,7 @@ function checkArchive(fixture) {
       "agent_capacity_check.py",
       "agent_capacity_office.py",
       "agent_capacity_processes.py",
+      "office_allocator.py",
       "office_launch.py",
       "office_launch_broker.py",
     ]) {

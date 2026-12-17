@@ -13,6 +13,7 @@ const sources = [
   "agent_capacity_processes.py",
   "agent_capacity_scheduler.py",
   "agent_capacity_supervisor.py",
+  "office_allocator.py",
   "office_launch.py",
   "office_launch_broker.py",
   "office-121c-launch.patch",
@@ -96,7 +97,7 @@ function stageLinuxOwner(repoRoot, output) {
       prerequisites: {
         runtime: "Python 3.12 and Node 24.13.1+ with TypeScript stripping and node:sqlite",
         installation:
-          "Trusted root-owned path outside node_modules. Install the Office adapter beside commitments.py. Only publisher mode requires the hook beside a patched 121C broker.",
+          "Trusted root-owned path outside node_modules. Install the Office adapter beside commitments.py. Direct mode requires the allocator patch on the exact stock 121C broker. Publisher mode uses separate hooks.",
         admission:
           "Publisher mode requires service and CPU backing, renewable receipt, policy feed, process registry and measured history",
         publication:
@@ -108,9 +109,9 @@ function stageLinuxOwner(repoRoot, output) {
             "T3CODE_AGENT_CAPACITY_CONTROLLER=/usr/local/lib/nickpc-memory/agent_capacity_check.py",
         },
         stock:
-          "For stock checkout and setup, use only the matching control-plane-agent.service environment setting (nickpc is Office-2). Keep agent_capacity_check.py executable beside agent_capacity_office.py, agent_capacity_processes.py, office_launch.py and office_launch_broker.py in the canonical root-owned directory. No symlinks or group/other writes along the path. Requires /home/cpagent/.local/bin/office-1-capacity or /home/cpagent/.local/bin/office-2-capacity respectively and /home/cpagent/tools/memcap.",
+          "Protocol 123 requires migration 73, root-owned allocator.json with machine, protocol, absolute ledger and measured jobMillicores, broker.py.stock and broker.py generated with office_allocator.py --render MACHINE STOCK. Install office_allocator.py alongside the adapter. For stock checkout and setup, use only the matching control-plane-agent.service environment setting (nickpc is Office-2). Keep agent_capacity_check.py executable beside agent_capacity_office.py, agent_capacity_processes.py, office_launch.py and office_launch_broker.py in the canonical root-owned directory. No symlinks or group/other writes along the path. Requires /home/cpagent/.local/bin/office-1-capacity or /home/cpagent/.local/bin/office-2-capacity respectively and /home/cpagent/tools/memcap.",
         launch:
-          "Legacy 121C: leave the controller variable unset. Route checkout, setup and test through office_launch.py with the matching Office capacity helper, memcap and broker socket.",
+          "The two Office hosts require direct mode. Do not mix this adapter with legacy publisher hooks. Route ordinary jobs through the stock memcap wrapper and matching patched broker.",
       },
       files,
     };

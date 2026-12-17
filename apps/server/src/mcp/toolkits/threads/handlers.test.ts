@@ -237,14 +237,17 @@ const makeHarness = Effect.fn("makeThreadsToolkitHarness")(function* (
         Effect.succeed(
           Option.map(Option.fromNullishOr(byId.get(threadId)), (thread) => ({
             ...thread,
-            latestTurn: {
-              turnId: TurnId.make("human-" + threadId),
-              state: "completed" as const,
-              requestedAt: NOW,
-              startedAt: NOW,
-              completedAt: NOW,
-              assistantMessageId: null,
-            },
+            latestTurn:
+              thread.latestUserMessageAt === null
+                ? null
+                : {
+                    turnId: TurnId.make("human-" + threadId),
+                    state: "completed" as const,
+                    requestedAt: NOW,
+                    startedAt: NOW,
+                    completedAt: NOW,
+                    assistantMessageId: null,
+                  },
           })),
         ),
       getProjectShellById: (projectId) =>
@@ -270,11 +273,21 @@ const makeHarness = Effect.fn("makeThreadsToolkitHarness")(function* (
     Layer.mock(ProjectionThreadMessageRepository)({
       resultBatch: () => Effect.succeed([]),
       getByMessageId: ({ messageId }) =>
-        Effect.succeed(
-          Option.some(
-            userMessage(ThreadId.make(messageId.slice("human-".length)), messageId, "User request"),
-          ),
-        ),
+        messageId.startsWith("cp-agent-message:")
+          ? messagesOf(ONE_OFF).pipe(
+              Effect.map((messages) =>
+                Option.fromNullishOr(messages.find((m) => m.messageId === messageId)),
+              ),
+            )
+          : Effect.succeed(
+              Option.some(
+                userMessage(
+                  ThreadId.make(messageId.slice("human-".length)),
+                  messageId,
+                  "User request",
+                ),
+              ),
+            ),
       listByThreadId: ({ threadId }) => messagesOf(threadId),
     }),
     Layer.mock(AgentLineage)({
@@ -414,6 +427,31 @@ const onlyCommand = (commands: Ref.Ref<ReadonlyArray<OrchestrationCommand>>) =>
   );
 
 describe("threads toolkit handlers", () => {
+  it.effect("binds an explicit owner send to the empty shell's original first receipt", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const h = yield* projectHarness({
+        threads: projectThreads.map((t) =>
+          t.id === ONE_OFF ? { ...t, latestUserMessageAt: null } : t,
+        ),
+      });
+      const input = { threadId: ONE_OFF, message: "First task" };
+      yield* sql`INSERT INTO orchestration_events
+        (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,command_id,payload_json,metadata_json)
+        VALUES ('shell','thread',${ONE_OFF},1,'thread.created',${NOW},'user','cp-agent-create:coordinator:original',
+          '{"createdByThreadId":"coordinator"}','{}')`;
+      yield* sql`INSERT INTO agent_admission VALUES (${ONE_OFF},'pending',10,10,0)`;
+      yield* h.send(input, COORDINATOR).pipe(Effect.flip);
+      expect(yield* Ref.get(h.commands)).toHaveLength(0);
+      yield* sql`DELETE FROM agent_admission`;
+      expect((yield* h.send(input, COORDINATOR)).queued).toBe(false);
+      expect(yield* onlyCommand(h.commands)).toMatchObject({
+        type: "thread.turn.start",
+        commandId: "cp-agent-start:coordinator:original",
+        message: { messageId: "cp-agent-message:coordinator:original", text: "First task" },
+      });
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
   it.effect("keeps the guarded route pending while its local Project moves", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
