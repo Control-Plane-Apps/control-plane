@@ -12,9 +12,13 @@ import office_launch as client
 import office_launch_broker as broker
 
 GEN = "ab" * 16
-SAMPLE = dict(safe=True, generation=GEN, mode="idle", monotonic=101, controllerMono=100,
+CLEAR = dict(hostAvg10=0, hostAvg60=0, serviceAvg10=0, serviceAvg60=0,
+             severe=False, sustained=False, reason="clear")
+SPIKE = dict(CLEAR, hostAvg10=18.34, reason="transient")
+SAMPLE = dict(safe=True, generation=GEN, mode="idle", monotonic=101, controllerMono=100, ioHistory={"at": 100},
               kernelLimits=[49, 50], reportedLimits=[49, 50], writer=[123, 456],
-              pressure={"cpu.some": 1, "memory.some": 0, "memory.full": 0, "io.full": .2})
+              ioPressureV1=CLEAR, measuredIo=CLEAR, headroomBytes=8 * client.office.G,
+              pressure={"cpu.some": 1, "memory.some": 0, "memory.full": 0})
 
 
 class Replaced(BaseException):
@@ -36,11 +40,11 @@ class Boundary(unittest.TestCase):
                 raise subprocess.CalledProcessError(75, "helper")
 
         @contextmanager
-        def guard(generation):
+        def guard(generation, history):
             self.assertEqual(generation, GEN)
             if fail_at == "broker":
                 raise TimeoutError()
-            def held():
+            def held(final):
                 if fail_at == "disconnect":
                     raise ValueError("disconnected")
             yield held
@@ -77,12 +81,35 @@ class Boundary(unittest.TestCase):
     def test_generation_and_pressure_at_every_boundary(self):
         for phase in ("checkout", "setup", "test"):
             for i in range(5):
-                for delta in ({"generation": "fe"*16}, {"safe": False}, {"monotonic": 106},
+                for delta in ({"generation": "fe"*16}, {"safe": False}, {"monotonic": 106}, {"ioHistory": {"at": 95}},
                               {"kernelLimits": [48, 49]}, {"writer": [123, 457]},
-                              {"pressure": {**SAMPLE["pressure"], "io.full": 5}}):
+                              {"measuredIo": dict(CLEAR, serviceAvg60=8)},
+                              {"measuredIo": dict(CLEAR, hostAvg10=25)},
+                              {"ioPressureV1": dict(SPIKE, sustained=True)}):
                     with self.subTest(phase=phase, stage=i, change=delta):
                         self.assertFalse(self.attempt(phase, {i: delta}))
             self.assertEqual(len(self.attempt(phase)), 1)
+
+    def test_independent_full_intervals(self):
+        host = "some avg10=99 avg60=95\nfull avg10=12.43 avg60=6.03 total=100"
+        service = "full avg10=0.24 avg60=0.19 total=3"
+        with patch.object(Path, "read_text", side_effect=[host, service]):
+            reading = client.office.live_io()
+        self.assertEqual(reading, dict(SPIKE, hostAvg10=12.43, hostAvg60=6.03,
+                                       serviceAvg10=.24, serviceAvg60=.19))
+        for bad in ("some avg10=0 avg60=0", "full avg10=0", "full avg10=nan avg60=0",
+                    "full avg10=1 avg10=0 avg60=0", service + "\n" + service):
+            with patch.object(Path, "read_text", side_effect=[host, bad]), self.assertRaises((ValueError, KeyError)):
+                client.office.io_transient(client.office.live_io())
+
+    def test_brief_spikes_at_launch(self):
+        for host in ("office-1", "office-2"):
+            for key in ("ioPressureV1", "measuredIo"):
+                changes = {i: {key: SPIKE} for i in range(5)}
+                self.assertTrue(self.attempt("test", changes, host=host))
+                for delta in changes.values():
+                    delta["headroomBytes"] = client.office.G // 2
+                self.assertFalse(self.attempt("test", changes, host=host))
 
     def test_broker_holds_lock_until_client_disconnects(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -97,16 +124,19 @@ class Boundary(unittest.TestCase):
                     return b""
                 sock.recv.side_effect = disconnect
                 with patch.object(broker, "verify_destination"), patch.object(broker, "authorize", return_value=dict(generation=GEN, deadline=1)):
-                    broker.guard(sock, 11, 12, {"launchGeneration": GEN}, d, Mock())
+                    broker.guard(sock, 11, 12, {"launchGeneration": GEN, "ioHistory": SAMPLE["ioHistory"]}, d, Mock())
                 sock.sendall.assert_called_once()
                 broker.fcntl.flock(contender, broker.fcntl.LOCK_EX | broker.fcntl.LOCK_NB)
 
-    def test_final_controller_recheck(self):
+    @contextmanager
+    def controller(self, host):
         d, c = Mock(), Mock(UID=1)
         report = dict(generation=GEN, protocol=121, mode="idle", pressure=False,
+                      ioPressureV1=CLEAR, ioHistory={"at": 100},
                       unknown=False, pending=False, hold=False, busy=False, active=[],
                       limits=[49, 50], boot="boot", budget=53, mono=100, host={"ts": 1000})
         d.read_json.return_value = report
+        d.open_report.return_value = True
         d.GUARD = 2
         d.limits.return_value = (49, 50)
         d.ACTIVE.is_file.return_value = True
@@ -115,14 +145,103 @@ class Boundary(unittest.TestCase):
         d.sample.return_value = dict(report, dev=10, used=12, protected=2, swap_charge=0)
         d.decide.return_value = ("idle", 50)
         def check():
-            return broker.authorize(d, c, 10, 1, GEN)
-        with patch.object(broker, "reserve_cpu_locked", return_value=dict(
+            return broker.authorize(d, c, 10, 1, GEN, report["ioHistory"])
+        with patch.object(broker.socket, "gethostname", return_value=host), \
+                patch.object(broker, "reserve_cpu_locked", return_value=dict(
                 millicores=100, deadline=102, expiresAt=1002000)), \
                 patch.object(broker, "parent_watchdog", return_value=(3, 5)), \
                 patch.object(broker.time, "time_ns", return_value=1001000000000), \
                 patch.object(broker.time, "time", return_value=1001), \
                 patch.object(broker.time, "monotonic", return_value=101):
+            yield report, d, c, check
+
+    def test_restored_history_never_reaches_booking(self):
+        for host in ("office-1", "office-2"):
+            for stream in ("host", "service"):
+                with self.subTest(host=host, stream=stream), self.controller(host) as (report, d, c, _):
+                    if host == "office-2":
+                        for row in (report, d.sample.return_value):
+                            del row["budget"]
+                            row["total"] = 32 * client.office.G
+                    initial = {"at": 100, stream: 100}
+                    report.update(ioHistory=initial, ioPressureV1=dict(CLEAR, reason="transient",
+                                                                      **{stream + "Avg10": 18.34}))
+                    with patch.dict(report, ioHistory={"at": 100, stream: 99}), self.assertRaises(ValueError):
+                        broker.authorize(d, c, 10, 1, GEN, initial)
+                    broker.reserve_cpu_locked.assert_not_called()
+                    self.assertEqual(broker.authorize(d, c, 10, 1, GEN, initial)["generation"], GEN)
+                    broker.reserve_cpu_locked.assert_called_once()
+
+    def test_history_request_schema(self):
+        for request in ({"launchGeneration": GEN}, {"launchGeneration": GEN, "ioHistory": {}, "peak": 1}):
+            with self.assertRaises(ValueError):
+                broker.guard(Mock(), 10, 1, request, Mock(), Mock())
+        with self.controller("office-1") as (report, d, c, _):
+            for history in (None, {}, {"at": 100, "extra": 1}, {"at": 100, "host": True},
+                            {"at": 100, "host": 101}, {"at": 100, "host": float("nan")}):
+                with patch.dict(report, ioHistory=history), self.assertRaises(ValueError):
+                    broker.authorize(d, c, 10, 1, GEN, history)
+            broker.reserve_cpu_locked.assert_not_called()
+
+    def test_history_rejected_before_resampling(self):
+        for host in ("office-1", "office-2"):
+            with self.subTest(host=host), self.controller(host) as (report, d, _, check):
+                report["ioPressureV1"] = SPIKE
+                d.open_report.return_value = False
+                with self.assertRaises(ValueError):
+                    check()
+                d.sample.assert_not_called()
+
+    def test_same_generation_history_drift(self):
+        for stream in ("host", "service"):
+            io = dict(CLEAR, reason="transient", **{stream + "Avg10": 18.34})
+            initial = {"at": 100, stream: 99}
+            changes = {i: dict(ioPressureV1=io, ioHistory=initial) for i in range(5)}
+            self.assertTrue(self.attempt("test", changes))
+            for stage in (1, 3, 4):
+                for history in ({"at": 100}, {"at": 100, stream: 98}, {"at": 100, stream: None}):
+                    with self.subTest(stream=stream, stage=stage, history=history):
+                        changed = dict(changes[stage], ioHistory=history)
+                        self.assertFalse(self.attempt("test", {**changes, stage: changed}))
+
+    def test_host_memory_evidence(self):
+        with self.controller("office-1") as (report, d, _, check):
+            for row in (report, d.sample.return_value):
+                with patch.dict(row, budget=52), self.assertRaises(ValueError):
+                    check()
+            for row in (report, d.sample.return_value):
+                del row["budget"]
+            with self.assertRaises(ValueError):
+                check()
+        for host in ("office-2", "nickpc"):
+            with self.subTest(host=host), self.controller(host) as (report, d, _, check):
+                for row in (report, d.sample.return_value):
+                    del row["budget"]
+                    row["total"] = 32 * client.office.G
+                self.assertEqual(check()["generation"], GEN)
+                with patch.dict(report, ioPressureV1=SPIKE):
+                    self.assertTrue(check()["transientFits"])
+                for row in (report, d.sample.return_value):
+                    for invalid in (dict(total=31 * client.office.G), dict(total=None), dict(budget=53)):
+                        with patch.dict(row, invalid), self.assertRaises(ValueError):
+                            check()
+                for row in (report, d.sample.return_value):
+                    row["total"] = 30 * client.office.G
+                with self.assertRaises(ValueError):
+                    check()
+
+    def test_final_controller_recheck(self):
+        with self.controller("office-1") as (report, d, c, check):
             self.assertEqual(check()["generation"], GEN)
+            for row in (report, d.sample.return_value):
+                with patch.dict(row, ioPressureV1=SPIKE):
+                    # Hard limit 50 less 12 used, 2 guard and 31 charged leaves 5.
+                    with patch.dict(d.sample.return_value, protected=31):
+                        self.assertTrue(check()["transientFits"])
+                    with patch.dict(d.sample.return_value, protected=32), self.assertRaises(ValueError):
+                        check()
+                with patch.dict(row, pressure=0), self.assertRaises(ValueError):
+                    check()
             for delta in (dict(pressure=True), dict(busy=True), dict(unknown=True),
                           dict(mono=94), dict(generation="ee"*16), dict(limits=[47, 48])):
                 with patch.dict(report, delta), self.assertRaises(ValueError):
@@ -171,11 +290,12 @@ sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
                         try:
                             with listener.accept()[0] as peer:
                                 request = json.loads(peer.recv(256))
-                                self.assertEqual(request, {"launchGeneration": GEN})
+                                self.assertEqual(request, {"launchGeneration": GEN, "ioHistory": SAMPLE["ioHistory"]})
                                 deadline = time.monotonic() + (-1 if outcome == "expired" else .5)
                                 proof = dict(generation=GEN, deadline=deadline, expiresAt=time.time_ns() // 1_000_000 + 500)
                                 if outcome != "legacy":
                                     proof["millicores"] = 100
+                                    proof["transientFits"] = True
                                 with patch.object(broker, "verify_destination"), patch.object(broker, "authorize", return_value=proof):
                                     broker.guard(peer, 10, 1, request, Mock(STATE=root), Mock())
                         except Exception as error:

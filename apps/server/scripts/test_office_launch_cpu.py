@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import agent_capacity_office as office
 import agent_capacity_scheduler as scheduler
 import office_launch_broker as broker
+from test_office_launch import CLEAR
 
 
 class LaunchCPU(unittest.TestCase):
@@ -23,11 +24,13 @@ class LaunchCPU(unittest.TestCase):
             receipt = root / "receipt"
             generation = "ab" * 16
             report = dict(generation=generation, protocol=121, mode="idle", pressure=False,
+                          ioPressureV1=CLEAR, ioHistory={"at": time.monotonic()},
                           unknown=False, pending=False, hold=False, busy=False, active=[],
                           limits=[49, 50], boot="boot", budget=53, mono=time.monotonic(),
                           host={"ts": time.time()})
             d = Mock(STATE=root, GUARD=2)
             d.read_json.return_value = report
+            d.open_report.return_value = True
             d.limits.return_value = (49, 50)
             d.ACTIVE.is_file.return_value = True
             d.HOLD.exists.return_value = False
@@ -63,7 +66,7 @@ class LaunchCPU(unittest.TestCase):
             def attempt(allowed=False):
                 sock = Mock()
                 def run():
-                    broker.guard(sock, 10, 1, {"launchGeneration": generation}, d, c)
+                    broker.guard(sock, 10, 1, {"launchGeneration": generation, "ioHistory": report["ioHistory"]}, d, c)
                 if allowed:
                     run()
                     self.assertEqual(json.loads(sock.sendall.call_args.args[0])["millicores"], 400)

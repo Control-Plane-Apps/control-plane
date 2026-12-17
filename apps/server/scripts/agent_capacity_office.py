@@ -53,8 +53,8 @@ ROOT = Path("/sys/fs/cgroup")
 DEV = ROOT / "system.slice/control-plane-agent.service"
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 HOSTS = {
-    "Office-1": ("office1", "C", "e81fec24015b1cb603892d0ef325b11475623f081cbf947af56ee0fea45e1c8f"),
-    "Office-2": ("nickpc", "D", "ff49826ba6db9dc9c818f54ab768ba1ef9e5b370b294a1e473da2e7662fd38bd"),
+    "Office-1": ("office1", "C", "f75d1e853f146a6b323f73887e5b7d65554882e644904326a8112088b0ba389b"),
+    "Office-2": ("nickpc", "D", "bbddf8899eaf64a37186ee3536870b6050aa52761ef74a20ee9760194cde2413"),
 }
 
 
@@ -266,8 +266,8 @@ def helper(machine):
     import subprocess
     user = pwd.getpwnam("cpagent")
     digest = {
-        "Office-1": "08efcdff137556789a5b3d98582ba1ece2c9b39c6570065779a3cdc95ad4d030",
-        "Office-2": "7f9a924604318a892367cb8a35e3bdcd348fc0b3b080229f760d958ed235d370",
+        "Office-1": "59b16faef334560f8d09483087d89786209431ed3ea7d2be75f0297f22d2bcab",
+        "Office-2": "28b57c26e1e20468c979db0c3c22b9da8d83fd9031892b616b47b94a529b884c",
     }[machine]
     check = """import hashlib, sys
 path, digest = sys.argv[1:]
@@ -306,6 +306,44 @@ def evidence(d, key):
     return report, host, inventory, limits
 
 
+def io_time(report):
+    at = report["ioHistory"]["at"]
+    require(type(at) in (int, float) and math.isfinite(at) and at > 0, "invalid I/O sample time")
+    return at
+
+
+def io_transient(io):
+    short, long = [], []
+    for stream in ("host", "service"):
+        for window, values in (("10", short), ("60", long)):
+            value = io[stream + "Avg" + window]
+            require(type(value) in (int, float) and 0 <= value <= 100, "invalid I/O PSI")
+            values.append(value)
+    require(max(short) < 25 and io["severe"] is False, "severe I/O pressure")
+    require(max(long) < 8 and io["sustained"] is False, "sustained I/O pressure")
+    transient = max(short) >= 5
+    require(io["reason"] == ("transient" if transient else "clear"), "inconsistent I/O reason")
+    return transient
+
+
+def live_io():
+    result = {}
+    for stream, path in (("host", Path("/proc/pressure/io")), ("service", DEV / "io.pressure")):
+        rows = [line.split()[1:] for line in path.read_text().splitlines()
+                if line.split()[:1] == ["full"]]
+        require(len(rows) == 1, "missing or ambiguous full I/O PSI")
+        fields = dict(item.split("=", 1) for item in rows[0])
+        require(len(fields) == len(rows[0]), "duplicate I/O PSI interval")
+        for window in ("10", "60"):
+            result[stream + "Avg" + window] = float(fields["avg" + window])
+    # History belongs to the controller. A repeated read is not another generation.
+    short = max(result["hostAvg10"], result["serviceAvg10"])
+    long = max(result["hostAvg60"], result["serviceAvg60"])
+    return dict(result, severe=short >= 25, sustained=long >= 8,
+                reason="severe" if short >= 25 else "sustained" if long >= 8 else
+                "transient" if short >= 5 else "clear")
+
+
 def inspect_live(d, c, report, host, inventory, backing):
     # Trusted inventory publication can lag a broker. Rescan all scopes,
     # watchdogs and active CI via the installed 121C code, still under flock.
@@ -320,7 +358,18 @@ def inspect_live(d, c, report, host, inventory, backing):
                 and uint(item["service"]["growth"]) == report["protected"]
                 and item["direct"]["count"] == report["direct"] == 0,
                 "inventory or backing changed")
-    sample = d.sample(host=host, other=live)
+    sample = d.sample(host=host, other=live, history=report["ioHistory"])
+    measured = live_io()
+    readings = (report["ioPressureV1"], sample["ioPressureV1"], measured)
+    reasons = [io["reason"] for io in readings]
+    if any(reason != "clear" for reason in reasons):
+        # Diagnostics stay off the capacity decision and its numeric credits.
+        print("Office I/O (controller, sample, kernel):",
+              *(reason if reason in ("clear", "transient", "sustained", "severe") else "invalid"
+                for reason in reasons), file=sys.stderr)
+    require(report["pressure"] is False and sample["pressure"] is False, "combined pressure")
+    for io in readings:
+        io_transient(io)
     mode, cap = d.decide(sample)
     require(mode == report["mode"] and mode in ("idle", "sharing")
             and all(sample[k] == report[k] for k in ("active", "busy", "peaks", "total"))
@@ -329,7 +378,7 @@ def inspect_live(d, c, report, host, inventory, backing):
             and 0 < sample["available"] <= sample["total"]
             and report["limits"][1] <= cap, "live policy or CI mismatch")
     for kind, field, threshold in (("cpu", "some", 35), ("memory", "some", 2),
-                                   ("memory", "full", .5), ("io", "full", 5)):
+                                   ("memory", "full", .5)):
         require(0 <= d.pressure(kind)[field] < threshold, "unsafe pressure")
     high, hard = report["limits"]
     parent = DEV.parent
@@ -340,7 +389,7 @@ def inspect_live(d, c, report, host, inventory, backing):
     # swap charge since publication and intersect live and reported headroom.
     room -= max(0, sample["swap_charge"] - report["swap_charge"])
     require(room >= report["protected"] + report["swap_charge"], "reservation no longer fits")
-    return room
+    return room, sample["ioPressureV1"], measured
 
 
 def collect(config, d, c, key, volume):
@@ -362,7 +411,7 @@ def collect(config, d, c, key, volume):
     start = counters(backing["server"])
     helper(machine)
     time.sleep(.2)
-    room = inspect_live(d, c, report, host, inventory, backing)
+    room, sampled_io, measured_io = inspect_live(d, c, report, host, inventory, backing)
     # Competing scheduler grants are excluded by the committed CPU share.
     # The caller still supplies any unscheduled, untracked future growth.
     idle = min(idle_cpu(start, counters(backing["server"])), backing["cpuReservedMillicores"])
@@ -372,15 +421,18 @@ def collect(config, d, c, key, volume):
     now = time.time()
     require(math.isfinite(backing["validUntilMono"]), "invalid reservation lifetime")
     ttl = min(ttl_ms / 1000, backing["validUntilMono"] - mono,
-              6 - (mono - report["mono"]), 6 - (now - inventory["ts"]),
+              6 - (mono - report["mono"]), 6 - (mono - io_time(report)),
+              6 - (now - inventory["ts"]),
               18 - (now - host["ts"]))
-    require(ttl >= .001 and 0 < report["mono"] <= mono and inventory["ts"] <= now
+    require(ttl >= .001 and 0 < report["mono"] <= mono and io_time(report) <= mono
+            and inventory["ts"] <= now
             and host["ts"] <= now, "expired or future evidence")
     backed = backing["envelope"]["bytes"]
     require(backed <= min(uint(report["protected"]), uint(inventory["service"]["growth"])),
             "uncovered service charge")
     source = dict(kind="wsl", before=report, after=last[0], monotonic=mono,
                   writer=d.controller_identity(report["writer"][0]), limits=limits,
+                  sampledIo=sampled_io, measuredIo=measured_io,
                   inventory=inventory, backedServiceBytes=backed, volume=volume,
                   idleMillicores=idle, ancestorHeadroom=[room], cpuPressureSafe=True)
     require(source["writer"] == report["writer"], "controller replaced")
