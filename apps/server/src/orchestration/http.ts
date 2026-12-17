@@ -1,4 +1,8 @@
-import { isLinkTokenScopes, linkSubjectHolder } from "../agentMachines/linkToken.ts";
+import {
+  isLinkTokenScopes,
+  linkSubjectHolder,
+  LINK_HOLDER_ID_PATTERN,
+} from "../agentMachines/linkToken.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
 import { inspectAdmission } from "../agentMachines/admission.ts";
 import {
@@ -19,6 +23,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as HttpEffect from "effect/unstable/http/HttpEffect";
+import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/unstable/httpapi/HttpApiBuilder";
 
 import { OrchestrationCommandReceiptRepository } from "../persistence/Services/OrchestrationCommandReceipts.ts";
@@ -328,7 +334,14 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         "projectReadiness",
         Effect.fn("environment.orchestration.projectReadiness")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          const principal = yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          yield* HttpEffect.appendPreResponseHandler((_request, response) =>
+            Effect.succeed(HttpServerResponse.setHeader(response, "cache-control", "no-store")),
+          );
+          const holder =
+            principal.method === "bearer-access-token" && isLinkTokenScopes([...principal.scopes])
+              ? linkSubjectHolder(principal.subject)
+              : null;
           const project = yield* projectionSnapshotQuery
             .getProjectShellById(args.params.projectId)
             .pipe(
@@ -355,6 +368,9 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           const capacity = yield* inspect(project.value.id, estimate);
           return {
             ...readiness,
+            ...(holder && LINK_HOLDER_ID_PATTERN.test(holder)
+              ? { boundHomeEnvironmentId: holder }
+              : {}),
             ...(estimate ? { estimate } : {}),
             ...("offer" in capacity
               ? { capacity: capacity.offer }

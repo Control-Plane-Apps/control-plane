@@ -609,6 +609,9 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
       },
       success: Schema.Struct({
         ...AgentProjectReadiness.fields,
+        boundHomeEnvironmentId: Schema.optionalKey(
+          Schema.String.check(Schema.isPattern(/^[A-Za-z0-9._:-]{1,128}$/)),
+        ),
         estimate: Schema.optionalKey(AgentWorkloadEstimate),
         capacity: Schema.optionalKey(
           Schema.Struct({
