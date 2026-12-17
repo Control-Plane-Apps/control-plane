@@ -1,3 +1,14 @@
+import { registerPhaseLogoutCases } from "../phaseLogoutCases.testHelper.ts";
+import { ProviderAuthServiceLive } from "../../provider/Layers/ProviderAuthService.ts";
+import { ProviderInstanceRegistry } from "../../provider/Services/ProviderInstanceRegistry.ts";
+import { registerFinalStopCases } from "../finalStopCases.testHelper.ts";
+import { makeProviderServiceLive } from "../../provider/Layers/ProviderService.ts";
+import * as ProviderEventLoggers from "../../provider/Layers/ProviderEventLoggers.ts";
+import * as AnalyticsService from "../../telemetry/AnalyticsService.ts";
+import { ProviderAdapterRegistry } from "../../provider/Services/ProviderAdapterRegistry.ts";
+import { makeAdapterRegistryMock } from "../../provider/testUtils/providerAdapterRegistryMock.ts";
+import { AgentAdmission } from "../../agentMachines/admission.ts";
+import { managerPhases } from "../managerPhases.ts";
 import * as AgentCompletionReactor from "../AgentCompletionReactor.ts";
 import { ledgerMemoryDirs } from "../../provider/projectMemory.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
@@ -196,6 +207,15 @@ describe("ProviderCommandReactor", () => {
   });
 
   async function createHarness(input?: {
+    readonly loseSessionBeforeRouting?: boolean;
+    readonly logoutStop?: (
+      check?: Effect.Effect<boolean>,
+    ) => Effect.Effect<void, ProviderAdapterRequestError>;
+    readonly afterLogout?: Effect.Effect<void>;
+    readonly phaseCommand?: "native" | "fallback" | "logout";
+    readonly commandEvents?: Stream.Stream<ProviderRuntimeEvent>;
+    readonly duringRouting?: Effect.Effect<void>;
+    readonly admission?: Layer.Layer<AgentAdmission>;
     readonly planFolders?: { old: string; next: string };
     readonly baseDir?: string;
     readonly initialTitle?: string;
@@ -440,6 +460,7 @@ describe("ProviderCommandReactor", () => {
     };
 
     const orchestrationLayer = OrchestrationEngineLive.pipe(
+      Layer.provide(input?.admission ?? Layer.empty),
       Layer.provide(OrchestrationProjectionSnapshotQueryLive),
       Layer.provide(ThreadBackgroundLiveness.layer),
       Layer.provide(ThreadPlanProgress.layer),
@@ -494,9 +515,12 @@ describe("ProviderCommandReactor", () => {
                 command.type === "thread.activity.append" &&
                 command.activity.kind === "provider.turn.start.failed"
                   ? (input?.afterStartFailure?.() ?? Effect.void)
-                  : isReplay
-                    ? (input?.afterTurnStartDispatch?.() ?? Effect.void)
-                    : Effect.void,
+                  : command.type === "thread.activity.append" &&
+                      command.activity.kind === "provider.auth.signed-out"
+                    ? (input?.afterLogout ?? Effect.void)
+                    : isReplay
+                      ? (input?.afterTurnStartDispatch?.() ?? Effect.void)
+                      : Effect.void,
               ),
             );
           },
@@ -508,6 +532,116 @@ describe("ProviderCommandReactor", () => {
         } satisfies OrchestrationEngineService["Service"];
       }),
     ).pipe(Layer.provide(orchestrationLayer));
+    const duringRouting = input?.duringRouting;
+    const logout = vi.fn((instanceId: ProviderInstanceId) =>
+      Effect.succeed({
+        instanceId,
+        phase: "idle" as const,
+        flowId: null,
+        authorizationUrl: null,
+        expiresAt: null,
+        message: null,
+      }),
+    );
+    const authLayer =
+      input?.phaseCommand === "logout"
+        ? ProviderAuthServiceLive.pipe(
+            Layer.provide(
+              Layer.mock(ProviderInstanceRegistry)({
+                getInstance: (instanceId) =>
+                  Effect.gen(function* () {
+                    if (duringRouting) yield* duringRouting;
+                    const driverKind = ProviderDriverKind.make("codex");
+                    return {
+                      instanceId,
+                      driverKind,
+                      enabled: true,
+                      displayName: undefined,
+                      continuationIdentity: { driverKind, continuationKey: instanceId },
+                      get snapshot(): never {
+                        return unsupported();
+                      },
+                      get adapter(): never {
+                        return unsupported();
+                      },
+                      get textGeneration(): never {
+                        return unsupported();
+                      },
+                      auth: {
+                        start: unsupported,
+                        complete: unsupported,
+                        cancel: unsupported,
+                        subscribe: () => Stream.empty,
+                        isLogoutPrompt: (text: string, attachments: boolean) =>
+                          !attachments && text.trim() === "/logout",
+                        logout: (stopSessions) =>
+                          stopSessions.pipe(Effect.andThen(() => logout(instanceId))),
+                      },
+                    };
+                  }),
+              }),
+            ),
+          )
+        : Layer.mock(ProviderAuthService, { tryHandlePromptCommand });
+    const providerLayer = duringRouting
+      ? makeProviderServiceLive().pipe(
+          Layer.provide(AnalyticsService.layerTest),
+          Layer.provide(
+            Layer.succeed(
+              ProviderEventLoggers.ProviderEventLoggers,
+              ProviderEventLoggers.NoOpProviderEventLoggers,
+            ),
+          ),
+          Layer.provide(
+            Layer.succeed(
+              ProviderAdapterRegistry,
+              makeAdapterRegistryMock({
+                [ProviderDriverKind.make("codex")]: {
+                  provider: ProviderDriverKind.make("codex"),
+                  capabilities: { sessionModelSwitch: "in-session" },
+                  ...(input?.phaseCommand === "native"
+                    ? {
+                        compaction: {
+                          type: "native" as const,
+                          start: (id: ThreadId) => compactThread(id).pipe(Effect.orDie),
+                        },
+                      }
+                    : input?.phaseCommand === "fallback"
+                      ? { compaction: { type: "slash-command" as const, command: "/compact" } }
+                      : {}),
+                  startSession: (request) =>
+                    startSession(request.threadId, request).pipe(Effect.orDie),
+                  sendTurn,
+                  interruptTurn,
+                  respondToRequest: unsupported,
+                  respondToUserInput: unsupported,
+                  stopSession: (id, _reason, check) =>
+                    (input?.logoutStop?.(check) ?? Effect.void).pipe(
+                      Effect.andThen(() => stopSession({ threadId: id }).pipe(Effect.orDie)),
+                    ),
+                  listSessions: () => Effect.succeed(runtimeSessions),
+                  hasSession: (id) =>
+                    Effect.gen(function* () {
+                      if (
+                        input?.loseSessionBeforeRouting &&
+                        id === "worker" &&
+                        startSession.mock.calls.length === 1
+                      )
+                        runtimeSessions.splice(0);
+                      const active = runtimeSessions.some((session) => session.threadId === id);
+                      if (id === "worker" && active) yield* duringRouting;
+                      return active;
+                    }),
+                  readThread: unsupported,
+                  rollbackThread: unsupported,
+                  stopAll: () => Effect.void,
+                  streamEvents: input?.commandEvents ?? Stream.never,
+                },
+              }),
+            ),
+          ),
+        )
+      : Layer.succeed(ProviderService, service);
     const layer = Layer.merge(ProviderCommandReactorLive, ProviderRuntimeIngestionLive).pipe(
       Layer.provide(
         Layer.mock(RemoteAgentStore, { listForStatus: input?.placements ?? Effect.succeed([]) }),
@@ -517,8 +651,8 @@ describe("ProviderCommandReactor", () => {
       Layer.provide(ThreadPlanProgress.layer),
       Layer.provideMerge(reactorOrchestrationLayer),
       Layer.provideMerge(projectionSnapshotLayer),
-      Layer.provideMerge(Layer.succeed(ProviderService, service)),
-      Layer.provide(Layer.mock(ProviderAuthService, { tryHandlePromptCommand })),
+      Layer.provide(authLayer),
+      Layer.provideMerge(providerLayer),
       Layer.provideMerge(makeProviderRegistryLayer(providerSnapshots as never)),
       Layer.provideMerge(
         Layer.mock(GitWorkflowService.GitWorkflowService)({
@@ -581,7 +715,7 @@ describe("ProviderCommandReactor", () => {
         commandId: CommandId.make("cmd-project-create"),
         projectId: asProjectId("project-1"),
         title: "Provider Project",
-        workspaceRoot: "/tmp/provider-project",
+        workspaceRoot: input?.duringRouting ? baseDir : "/tmp/provider-project",
         defaultModelSelection: modelSelection,
         createdAt: now,
       }),
@@ -694,6 +828,7 @@ describe("ProviderCommandReactor", () => {
           }),
         ),
       tryHandlePromptCommand,
+      logout,
       startSession,
       sendTurn,
       compactThread,
@@ -719,6 +854,478 @@ describe("ProviderCommandReactor", () => {
       },
     };
   }
+
+  const runPhase = (
+    timing:
+      | "before claim"
+      | "during startup"
+      | "during recovery"
+      | "during routing"
+      | "global"
+      | "unchanged"
+      | "coordinator"
+      | "manager"
+      | "worker"
+      | "pinned"
+      | "unpinned"
+      | "promotion"
+      | "human",
+    command?: "native" | "fallback" | "logout",
+    sessionStop?: "late Stop" | "ordinary error" | "human",
+  ) =>
+    Effect.gen(function* () {
+      const starting = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const outcome = yield* Deferred.make<string>();
+      const independent = yield* Deferred.make<void>();
+      const events = yield* PubSub.unbounded<ProviderRuntimeEvent>();
+      const compact = command === "native" || command === "fallback";
+      const threadId = ThreadId.make("worker");
+      const event = {
+        threadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: "2026-01-01T00:00:01.000Z",
+        eventId: EventId.make("compacted"),
+      };
+      let routes = 0;
+      const pause = Deferred.succeed(starting, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+      );
+      let starts = 0;
+      const harness = yield* Effect.promise(() =>
+        createHarness({
+          deferReactorStart: true,
+          admission: Layer.mock(AgentAdmission)({
+            refill: { notify: Effect.void, retry: (attempt) => attempt },
+            inspect: () =>
+              Effect.succeed({
+                offer: { environmentId: "local", expiresAt: 9999999999999, headroom: 1 },
+                peak: { bytes: 1, millicores: 1 },
+              }),
+            reserve: () => Effect.succeed(() => Effect.succeed(null)),
+            reconcile: () => Effect.succeed(false),
+          }),
+          ...(sessionStop
+            ? {
+                logoutStop: (check?: Effect.Effect<boolean>) =>
+                  Effect.gen(function* () {
+                    if (sessionStop === "human") {
+                      expect(check).toBeUndefined();
+                      return;
+                    }
+                    yield* pause;
+                    const allowed = check ? yield* check : true;
+                    if (allowed && sessionStop !== "ordinary error") return;
+                    return yield* new ProviderAdapterRequestError({
+                      provider: event.provider,
+                      method: "stopSession",
+                      detail: "Session stop failed",
+                    });
+                  }),
+              }
+            : {}),
+          afterLogout: Deferred.succeed(outcome, "logout").pipe(Effect.asVoid),
+          ...(command ? { phaseCommand: command, commandEvents: Stream.fromPubSub(events) } : {}),
+          ...(compact
+            ? {
+                compactThreadEffect: () =>
+                  PubSub.publish(events, {
+                    ...event,
+                    type: "thread.state.changed",
+                    payload: { state: "compacted" },
+                  }).pipe(Effect.asVoid),
+                afterReadySessionDispatch: () =>
+                  Deferred.succeed(outcome, "compacted").pipe(Effect.asVoid),
+              }
+            : {}),
+          loseSessionBeforeRouting: timing === "during recovery",
+          duringRouting:
+            sessionStop ||
+            timing === "human" ||
+            timing === "during startup" ||
+            timing === "during recovery"
+              ? Effect.void
+              : Effect.suspend(() =>
+                  command === "fallback" && ++routes === 1 ? Effect.void : pause,
+                ),
+          startSessionEffect: (session) =>
+            timing === "during startup" || (timing === "during recovery" && ++starts === 2)
+              ? Deferred.succeed(starting, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.as(session),
+                )
+              : Effect.succeed(session),
+          afterStartFailure: () => Deferred.succeed(outcome, "failed").pipe(Effect.asVoid),
+        }),
+      );
+      const projectId = asProjectId("project-1");
+      const coordinator = ThreadId.make("thread-1");
+      const replacement = ThreadId.make("replacement");
+      const managerId = ThreadId.make("manager");
+
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const { dispatch } = harness.engine;
+      harness.sendTurn.mockImplementation((input) => {
+        if (command === "fallback") {
+          const turnId = asTurnId("fallback");
+          return PubSub.publish(events, {
+            ...event,
+            turnId,
+            type: "turn.completed",
+            payload: { state: "completed" },
+          }).pipe(Effect.as({ threadId, turnId }));
+        }
+        if (
+          typeof input === "object" &&
+          input &&
+          "threadId" in input &&
+          input.threadId === replacement
+        )
+          return Deferred.succeed(independent, undefined).pipe(
+            Effect.as({ threadId: replacement, turnId: asTurnId("independent") }),
+          );
+        return Deferred.succeed(outcome, "sent").pipe(
+          Effect.as({ threadId, turnId: asTurnId("verified") }),
+        );
+      });
+      const promote = (coordinatorThreadId: ThreadId) =>
+        dispatch({
+          type: "project.meta.update",
+          commandId: CommandId.make("promote-" + coordinatorThreadId),
+          projectId,
+          assistant: { coordinatorThreadId },
+        });
+      yield* promote(coordinator);
+      for (const id of [replacement, managerId, threadId]) {
+        yield* dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-" + id),
+          threadId: id,
+          projectId,
+          title: id,
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+          interactionMode: "default",
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdByThreadId: id === threadId ? managerId : coordinator,
+          createdAt,
+        });
+      }
+      yield* dispatch({
+        type: "thread.pin",
+        commandId: CommandId.make("pin"),
+        threadId: managerId,
+      });
+      if (sessionStop) {
+        const active = {
+          threadId: replacement,
+          provider: event.provider,
+          providerInstanceId: event.providerInstanceId,
+          runtimeMode: "approval-required" as const,
+          status: "ready" as const,
+          createdAt,
+          updatedAt: createdAt,
+        };
+        harness.runtimeSessions.push(active);
+        yield* harness.sessionDirectory.upsert({ ...active, status: "running" });
+      }
+      const action = compact ? "/compact" : command === "logout" ? "/logout" : "Verify";
+      if (compact)
+        yield* dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make("history"),
+          threadId,
+          message: { messageId: asMessageId("history"), text: "Earlier work", attachments: [] },
+          createdAt,
+        });
+      const sql = yield* Effect.promise(() =>
+        harness.runEffect(Effect.service(SqlClient.SqlClient)),
+      );
+      const pinWorker = Effect.gen(function* () {
+        const commandId = CommandId.make("pin-worker");
+        yield* dispatch({ type: "thread.pin", commandId, threadId });
+        expect(
+          yield* sql`SELECT stream_id FROM orchestration_events WHERE command_id=${commandId}
+            AND event_type='thread.pinned'`,
+        ).toEqual([{ stream_id: threadId }]);
+      });
+      if (timing === "human") {
+        if (!command) yield* pinWorker;
+        yield* Effect.promise(harness.startReactor);
+        yield* dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("human"),
+          threadId,
+          message: { messageId: asMessageId("human"), role: "user", text: action, attachments: [] },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdAt,
+        });
+        expect(yield* Deferred.await(outcome)).toBe(
+          compact ? "compacted" : command === "logout" ? "logout" : "sent",
+        );
+        yield* Effect.promise(harness.drain);
+        if (sessionStop) expect(harness.stopSession).toHaveBeenCalledTimes(1);
+        expect(harness.logout).toHaveBeenCalledTimes(command === "logout" ? 1 : 0);
+        expect(harness.compactThread).toHaveBeenCalledTimes(command === "native" ? 1 : 0);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(!command || command === "fallback" ? 1 : 0);
+        if (command === "fallback")
+          expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+            threadId,
+            input: "/compact",
+          });
+        const pending =
+          yield* sql`SELECT 1 FROM projection_turns WHERE pending_message_id='human' AND state='pending'`;
+        if (command) expect(pending).toEqual([]);
+        else expect(yield* sql`SELECT 1 FROM manager_phase_claims`).toEqual([]);
+        return {
+          adapterCalls: harness.sendTurn.mock.calls.length,
+          pendingTurns: pending.length,
+          attempt: 0,
+          claimCount: 0,
+          logoutCalls: harness.logout.mock.calls.length,
+        };
+      }
+      const grant = {
+        projectId,
+        managerId,
+        nextWorkerId: threadId,
+        destinationId: "local",
+        assignmentId: "audit",
+        phaseId: "verify",
+        action,
+        results: [],
+      };
+      yield* dispatch(
+        {
+          type: "thread.turn.start",
+          commandId: CommandId.make("decision"),
+          threadId: coordinator,
+          message: {
+            messageId: asMessageId("approval"),
+            role: "user",
+            text: "Approve",
+            attachments: [],
+          },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdAt,
+        },
+        { managerPhaseApproval: grant },
+      );
+      const phases = managerPhases(sql);
+      const [entry] = yield* phases.evidence(projectId, coordinator);
+      if (!entry) throw new Error("Missing phase");
+      const messageId = asMessageId(entry.requestId);
+      expect(messageId).toBe('cp-manager-phase:["project-1","audit","verify"]');
+      const source = {
+        kind: "agent",
+        threadId: managerId,
+        threadTitle: "manager",
+        replyPath: [managerId],
+        replyTo: managerId,
+      } as const;
+      expect(yield* phases.bind(messageId, projectId, threadId, grant.action, source)).toBe(true);
+      expect(yield* phases.reason(messageId)).toBeNull();
+      yield* Effect.promise(harness.startReactor);
+      if (timing === "before claim") yield* promote(replacement);
+      const start = dispatch(
+        {
+          type: "thread.turn.start",
+          commandId: CommandId.make(messageId),
+          threadId,
+          message: { messageId, role: "user", text: grant.action, source, attachments: [] },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdAt,
+        },
+        { managerPhaseStart: true },
+      );
+      const claims = sql`SELECT attempt FROM manager_phase_claims WHERE request_id=${messageId}`;
+      if (timing === "before claim") {
+        expect(yield* Effect.flip(start)).toMatchObject({
+          _tag: "AgentCapacityDeferred",
+          detail: "Project ownership changed or archived",
+        });
+        expect(yield* claims).toEqual([]);
+        return { adapterCalls: 0, pendingTurns: 0, attempt: 0, claimCount: 0 };
+      }
+      yield* start;
+      yield* Effect.raceFirst(
+        Deferred.await(starting),
+        Deferred.await(outcome).pipe(
+          Effect.andThen(Effect.die("Delivery finished before the pause")),
+        ),
+      );
+      // The fallback must reach sendTurn's second lookup before authority changes.
+      if (command === "fallback") expect(routes).toBe(2);
+      expect(yield* claims).toEqual([{ attempt: 1 }]);
+      if (timing === "pinned" || timing === "unpinned") yield* pinWorker;
+      if (timing === "unpinned")
+        yield* dispatch({
+          type: "thread.unpin",
+          commandId: CommandId.make("unpin-worker"),
+          threadId,
+        });
+      if (timing === "during recovery") {
+        expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+          threadId,
+          resumeCursor: { opaque: "resume-1" },
+        });
+        yield* promote(replacement);
+      }
+      if (timing === "promotion" || timing === "during startup" || timing === "during routing")
+        yield* promote(replacement);
+      if (timing === "during routing") {
+        yield* dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("independent"),
+          threadId: replacement,
+          message: {
+            messageId: asMessageId("independent"),
+            role: "user",
+            text: "Independent work",
+            attachments: [],
+          },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdAt,
+        });
+        yield* Deferred.await(independent);
+        expect(harness.sendTurn.mock.calls).toEqual([
+          [expect.objectContaining({ threadId: replacement })],
+        ]);
+      }
+      if (timing === "global") {
+        // Scope is set only when creating the marker.
+        yield* dispatch({
+          type: "project.meta.update",
+          commandId: CommandId.make("clear"),
+          projectId,
+          assistant: null,
+        });
+        yield* dispatch({
+          type: "project.meta.update",
+          commandId: CommandId.make("global"),
+          projectId,
+          assistant: { coordinatorThreadId: coordinator, scope: "global" },
+        });
+        expect(
+          yield* sql`SELECT json_extract(assistant_json,'$.scope') AS scope FROM projection_projects WHERE project_id=${projectId}`,
+        ).toEqual([{ scope: "global" }]);
+      }
+      if (timing === "coordinator" || timing === "manager" || timing === "worker") {
+        const target = { coordinator, manager: managerId, worker: threadId }[timing];
+        const commandId = CommandId.make("stop-" + timing);
+        yield* dispatch({ type: "thread.session.stop", commandId, threadId: target, createdAt });
+        expect(
+          yield* sql`SELECT stream_id FROM orchestration_events WHERE command_id=${commandId}
+            AND event_type='thread.session-stop-requested'`,
+        ).toEqual([{ stream_id: target }]);
+      }
+      yield* Deferred.succeed(release, undefined);
+      const result = yield* Deferred.await(outcome);
+      yield* Effect.promise(harness.drain);
+      const eligible = !sessionStop && (timing === "unchanged" || timing === "unpinned");
+      expect(result).toBe(eligible ? "sent" : "failed");
+      expect(harness.logout).not.toHaveBeenCalled();
+      expect(harness.compactThread).not.toHaveBeenCalled();
+      if (timing === "worker") {
+        expect(
+          yield* sql`SELECT status FROM projection_thread_sessions WHERE thread_id=${threadId}`,
+        ).toEqual([{ status: "stopped" }]);
+      }
+      if (!eligible) {
+        expect(
+          yield* sql`SELECT thread_id FROM projection_thread_activities
+          WHERE kind='provider.turn.start.failed' AND json_extract(payload_json,'$.requestId')=${messageId}`,
+        ).toEqual([{ thread_id: threadId }]);
+      }
+      if (sessionStop) {
+        expect(harness.stopSession).not.toHaveBeenCalled();
+        const refused = sessionStop === "late Stop";
+        expect(
+          yield* sql`SELECT status FROM projection_thread_sessions WHERE thread_id=${threadId}`,
+        ).toEqual(refused ? [] : [{ status: "error" }]);
+        expect(
+          yield* sql`SELECT summary FROM projection_thread_activities
+          WHERE kind='provider.turn.start.failed' AND json_extract(payload_json,'$.requestId')=${messageId}`,
+        ).toEqual([
+          { summary: refused ? "Provider sign-out withheld" : "Provider turn start failed" },
+        ]);
+      }
+      const saved = yield* sql<{
+        attempt: number;
+      }>`SELECT request_id,attempt,project_id,assignment_id,phase_id,manager_id,decision_id,destination_id,target_id,not_delivered FROM manager_phase_claims WHERE request_id=${messageId}`;
+      expect(saved).toEqual([
+        {
+          request_id: messageId,
+          attempt: 1,
+          project_id: projectId,
+          assignment_id: "audit",
+          phase_id: "verify",
+          manager_id: managerId,
+          decision_id: "decision",
+          destination_id: "local",
+          target_id: threadId,
+          not_delivered: null,
+        },
+      ]);
+      const pending =
+        yield* sql`SELECT 1 FROM projection_turns WHERE pending_message_id=${messageId} AND state='pending'`;
+      expect(harness.sendTurn).toHaveBeenCalledTimes(
+        eligible || timing === "during routing" ? 1 : 0,
+      );
+      if (!eligible) expect(pending).toEqual([]);
+      return {
+        adapterCalls: harness.sendTurn.mock.calls.length,
+        pendingTurns: pending.length,
+        attempt: saved[0]?.attempt ?? 0,
+        claimCount: saved.length,
+        ...(command ? { logoutCalls: harness.logout.mock.calls.length } : {}),
+      };
+    });
+  effectIt.effect.each(["pinned", "unpinned", "human"] as const)(
+    "checks worker pin eligibility at delivery (%s)",
+    (change) => runPhase(change).pipe(Effect.asVoid),
+  );
+  registerFinalStopCases((role) => runPhase(role));
+  effectIt.effect.each(["late Stop", "ordinary error", "human"] as const)(
+    "logout session dispatch (%s)",
+    (scenario) =>
+      runPhase(
+        scenario === "human" ? "human" : scenario === "late Stop" ? "manager" : "unchanged",
+        "logout",
+        scenario,
+      ).pipe(Effect.asVoid),
+  );
+  registerPhaseLogoutCases((change) =>
+    runPhase(change, "logout").pipe(
+      Effect.map((result) => ({
+        adapterTurns: result.adapterCalls,
+        pendingTurns: result.pendingTurns,
+        logoutCalls: "logoutCalls" in result ? (result.logoutCalls ?? 0) : 0,
+      })),
+    ),
+  );
+  for (const command of ["native", "fallback"] as const) {
+    effectIt.effect.each(["promotion", "coordinator", "manager", "worker", "human"] as const)(
+      `phase command ${command} at delivery (%s)`,
+      (change) => runPhase(change, command).pipe(Effect.asVoid),
+    );
+  }
+  effectIt.effect.each([
+    "before claim",
+    "during startup",
+    "during routing",
+    "during recovery",
+    "global",
+    "unchanged",
+  ] as const)("checks approved phase ownership at provider delivery (%s)", (timing) =>
+    runPhase(timing).pipe(Effect.asVoid),
+  );
 
   effectIt.effect.each(["new", "ready", "stopped"] as const)(
     "handles sign-out for a %s thread before worktree repair, text helpers, or startup",

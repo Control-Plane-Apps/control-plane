@@ -2831,6 +2831,92 @@ routing.layer("ProviderServiceLive routing", (it) => {
     }),
   );
 
+  it.effect("rechecks phase session stop after refreshing the binding", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService.ProviderService;
+      const directory = yield* ProviderSessionDirectory.ProviderSessionDirectory;
+      const threadId = asThreadId("phase-stop-binding");
+      yield* provider.startSession(threadId, {
+        provider: CODEX_DRIVER,
+        providerInstanceId: codexInstanceId,
+        threadId,
+        cwd: fixtureCwd("phase-stop"),
+        runtimeMode: "full-access",
+      });
+      const original = Option.getOrThrow(yield* directory.getBinding(threadId));
+      routing.codex.updateSession(threadId, (session) => ({ ...session, resumeCursor: "updated" }));
+      routing.codex.stopSession.mockClear();
+      // Withdraw authority as soon as the new cursor becomes visible.
+      const beforeDispatch = directory.getBinding(threadId).pipe(
+        Effect.map((binding) => Option.getOrThrow(binding).resumeCursor !== "updated"),
+        Effect.orDie,
+      );
+      const error = yield* Effect.flip(
+        provider.stopSession({ threadId }, undefined, beforeDispatch),
+      );
+      assert.instanceOf(error, ProviderValidationError);
+      const binding = Option.getOrThrow(yield* directory.getBinding(threadId));
+      assert.equal(binding.resumeCursor, "updated");
+      assert.equal(binding.status, original.status);
+      assert.equal(routing.codex.stopSession.mock.calls.length, 0);
+      assert.isTrue(yield* routing.codex.hasSession(threadId));
+    }),
+  );
+
+  it.effect.each(["routing", "listing", "human", "authorized"] as const)(
+    "guards phase session stop during %s",
+    (mode) =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService.ProviderService;
+        const directory = yield* ProviderSessionDirectory.ProviderSessionDirectory;
+        const threadId = asThreadId("phase-stop-" + mode);
+        const session = yield* provider.startSession(threadId, {
+          provider: CODEX_DRIVER,
+          providerInstanceId: codexInstanceId,
+          threadId,
+          cwd: fixtureCwd("phase-stop"),
+          runtimeMode: "full-access",
+        });
+        const original = yield* directory.getBinding(threadId);
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const stopped = yield* Deferred.make<void>();
+        const beforeDispatch = Deferred.isDone(stopped).pipe(Effect.map((done) => !done));
+        const pause = Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+        );
+        if (mode === "routing") {
+          routing.codex.hasSession.mockImplementationOnce(() => pause.pipe(Effect.as(true)));
+        } else {
+          // A changed cursor makes an unauthorized binding refresh observable.
+          routing.codex.listSessions.mockImplementationOnce(() =>
+            pause.pipe(Effect.as([{ ...session, resumeCursor: { opaque: "late" } }])),
+          );
+        }
+        routing.codex.stopSession.mockClear();
+        const pending = yield* provider
+          .stopSession({ threadId }, undefined, mode === "human" ? undefined : beforeDispatch)
+          .pipe(Effect.result, Effect.forkChild);
+        yield* Deferred.await(entered);
+        if (mode !== "authorized") yield* Deferred.succeed(stopped, undefined);
+        yield* Deferred.succeed(release, undefined);
+        const result = yield* Fiber.join(pending);
+        const binding = yield* directory.getBinding(threadId);
+        if (mode === "human" || mode === "authorized") {
+          assert.equal(result._tag, "Success");
+          assert.deepStrictEqual(routing.codex.stopSession.mock.calls, [
+            mode === "human" ? [threadId] : [threadId, undefined, beforeDispatch],
+          ]);
+          assert.equal(Option.getOrThrow(binding).status, "stopped");
+        } else {
+          assert.equal(result._tag, "Failure");
+          assert.equal(routing.codex.stopSession.mock.calls.length, 0);
+          assert.deepStrictEqual(binding, original);
+          assert.isTrue(yield* routing.codex.hasSession(threadId));
+        }
+      }),
+  );
+
   it.effect.each(["same turn", "missing session", "human turn", "idle"] as const)(
     "guards a clarification at the adapter boundary with %s",
     (mode) =>

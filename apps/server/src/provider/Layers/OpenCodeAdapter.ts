@@ -3549,6 +3549,7 @@ export function makeOpenCodeAdapter(
     const compactThread = Effect.fn("compactThread")(function* (
       threadId: ThreadId,
       requestedModelSelection?: ProviderSendTurnInput["modelSelection"],
+      beforeDispatch?: Effect.Effect<boolean>,
     ) {
       const context = yield* ensureSessionContext(sessions, threadId);
       yield* awaitOpenCodeContextReady(context);
@@ -3594,6 +3595,16 @@ export function makeOpenCodeAdapter(
               { signal },
             ),
           ).pipe(
+            Effect.when(beforeDispatch ?? Effect.succeed(true)),
+            Effect.filterOrFail(
+              Option.isSome,
+              () =>
+                new ProviderAdapterRequestError({
+                  provider: PROVIDER,
+                  method: "session.summarize",
+                  detail: "OpenCode compaction is no longer authorized.",
+                }),
+            ),
             Effect.timeout("10 minutes"),
             Effect.catchTags({
               OpenCodeRuntimeError: (cause) => Effect.fail(toRequestError(cause)),

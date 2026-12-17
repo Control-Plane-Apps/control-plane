@@ -1,3 +1,4 @@
+import { managerPhases } from "../managerPhases.ts";
 import { claudePlanThreadRole } from "../../claudePlans/threadRole.ts";
 import { claudeCursorAccount } from "../../claudePlans/cursor.ts";
 import {
@@ -114,7 +115,12 @@ import {
 } from "../../textGeneration/ThreadTitleContext.ts";
 import { canReplaceThreadTitle, DEFAULT_THREAD_TITLE } from "../threadTitles.ts";
 import { resultBatch } from "../../persistence/Layers/ProjectionThreadMessages.ts";
-import { AGENT_PUSH_MESSAGE_PREFIX, agentPushId, agentStopId } from "../agentProtocol.ts";
+import {
+  AGENT_PUSH_MESSAGE_PREFIX,
+  MANAGER_PHASE_PREFIX,
+  agentPushId,
+  agentStopId,
+} from "../agentProtocol.ts";
 import { openStatusesForAgent } from "../statusFreshness.ts";
 import { AGENT_PEER_FYI_KIND, peerFyiDigest } from "../agentPeers.ts";
 import {
@@ -2168,6 +2174,11 @@ const make = Effect.gen(function* () {
         ),
       );
 
+    // Reuse the lazy check at each delivery boundary, including commands
+    // handled without a normal provider turn.
+    const phaseAuthorized = event.payload.messageId.startsWith(MANAGER_PHASE_PREFIX)
+      ? managerPhases(sql).canDeliver(event.payload.messageId, thread.projectId, thread.id)
+      : undefined;
     const authCommandHandled = yield* Effect.gen(function* () {
       // Native account commands belong to the thread's existing provider session.
       const instanceId =
@@ -2177,6 +2188,7 @@ const make = Effect.gen(function* () {
       const handled = yield* providerAuthService.tryHandlePromptCommand({
         instanceId,
         text: message.text,
+        ...(phaseAuthorized ? { phaseAuthorized } : {}),
         hasAttachments: (message.attachments?.length ?? 0) > 0,
       });
       if (!handled) {
@@ -2214,7 +2226,18 @@ const make = Effect.gen(function* () {
         createdAt: event.payload.createdAt,
       });
       return true;
-    }).pipe(Effect.catchCause((cause) => recoverTurnStartFailure(cause).pipe(Effect.as(true))));
+    }).pipe(
+      // An authorization refusal can precede session creation. A synthetic
+      // error session would make a queued Stop look for a nonexistent binding.
+      Effect.catchTag("ProviderSetupError", (error) =>
+        Effect.gen(function* () {
+          if (!phaseAuthorized || error.operation !== "authorizePhaseLogout") return yield* error;
+          yield* appendTurnStartFailure("Provider sign-out withheld", error.detail);
+          return true;
+        }),
+      ),
+      Effect.catchCause((cause) => recoverTurnStartFailure(cause).pipe(Effect.as(true))),
+    );
     if (authCommandHandled) {
       return;
     }
@@ -2348,6 +2371,7 @@ const make = Effect.gen(function* () {
             event.payload.threadId,
             event.payload.modelSelection,
             event.payload.messageId,
+            phaseAuthorized,
           );
         }),
         "provider",
@@ -2603,6 +2627,12 @@ const make = Effect.gen(function* () {
               }
             : request;
         if (linked) resultDelivery = "uncertain";
+        if (phaseAuthorized) {
+          return yield* providerService.sendTurn(input, {
+            phaseAuthorized,
+            ...(answerTurnId ? { expectedTurnId: answerTurnId } : {}),
+          });
+        }
         return yield* answerTurnId
           ? providerService.sendTurn(input, { expectedTurnId: answerTurnId })
           : providerService.sendTurn(input);

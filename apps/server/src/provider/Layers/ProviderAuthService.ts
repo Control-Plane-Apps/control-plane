@@ -8,6 +8,13 @@ import { ProviderInstanceRegistry } from "../Services/ProviderInstanceRegistry.t
 import { ProviderService } from "../Services/ProviderService.ts";
 import { ProviderSessionDirectory } from "../Services/ProviderSessionDirectory.ts";
 
+const phaseLogoutRefusal = (instanceId: ProviderInstanceId) =>
+  new ProviderSetupError({
+    instanceId,
+    operation: "authorizePhaseLogout",
+    detail: "Approved phase stopped or ownership changed before sign-out.",
+  });
+
 export const makeProviderAuthService = Effect.gen(function* () {
   const registry = yield* ProviderInstanceRegistry;
   const providers = yield* ProviderService;
@@ -32,6 +39,8 @@ export const makeProviderAuthService = Effect.gen(function* () {
 
   const stopSessions = Effect.fn("ProviderAuthService.stopSessions")(function* (
     instanceId: ProviderInstanceId,
+    checkPhase?: Effect.Effect<void, ProviderSetupError>,
+    beforeDispatch?: Effect.Effect<boolean>,
   ) {
     const bindings = yield* directory.listBindings().pipe(
       Effect.mapError(
@@ -59,18 +68,32 @@ export const makeProviderAuthService = Effect.gen(function* () {
     yield* Effect.forEach(
       threadIds,
       (threadId) =>
-        providers.stopSession({ threadId }).pipe(
-          Effect.mapError(
-            () =>
-              new ProviderSetupError({
-                instanceId,
-                operation: "stopSessions",
-                detail: "Could not stop all sessions for this provider. Try again.",
-              }),
-          ),
-        ),
+        Effect.gen(function* () {
+          if (checkPhase) yield* checkPhase;
+          // Routing and adapter locks can both delay dispatch. Preserve the actual
+          // refusal even if authority changes again before the stop error returns.
+          let refusal: ProviderSetupError | undefined;
+          const authorizeStop = beforeDispatch?.pipe(
+            Effect.map((allowed) => {
+              if (!allowed) refusal = phaseLogoutRefusal(instanceId);
+              return allowed;
+            }),
+          );
+          yield* providers.stopSession({ threadId }, undefined, authorizeStop).pipe(
+            Effect.mapError(
+              () =>
+                refusal ??
+                new ProviderSetupError({
+                  instanceId,
+                  operation: "stopSessions",
+                  detail: "Could not stop all sessions for this provider. Try again.",
+                }),
+            ),
+          );
+        }),
       { discard: true },
     );
+    if (checkPhase) yield* checkPhase;
   });
 
   return ProviderAuthService.of({
@@ -110,7 +133,16 @@ export const makeProviderAuthService = Effect.gen(function* () {
         if (!instance?.auth?.isLogoutPrompt?.(input.text, input.hasAttachments)) {
           return false;
         }
-        yield* instance.auth.logout(stopSessions(input.instanceId));
+        const checkPhase = input.phaseAuthorized?.pipe(
+          Effect.flatMap((allowed) =>
+            allowed ? Effect.void : Effect.fail(phaseLogoutRefusal(input.instanceId)),
+          ),
+        );
+        if (checkPhase) yield* checkPhase;
+        yield* instance.auth.logout(
+          stopSessions(input.instanceId, checkPhase, input.phaseAuthorized),
+          checkPhase,
+        );
         return true;
       },
     ),
