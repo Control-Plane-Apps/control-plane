@@ -38,6 +38,7 @@ import {
 import {
   AGENT_CONTINUATION_PREFIX,
   AGENT_DELIVERY_RETRY_PREFIX,
+  REGISTRY_RETRY_PREFIX,
   AGENT_DELIVERY_START_PREFIX,
   AGENT_PUSH_MESSAGE_PREFIX,
   MANAGER_PHASE_PREFIX,
@@ -80,6 +81,7 @@ export interface AgentDelivery {
   readonly text: string;
   readonly source: OrchestrationMessageSource | null;
   readonly started: boolean;
+  readonly deferredSequence: number | null;
   /** The exact delivery already has a completed recipient turn. */
   readonly handled: boolean;
   /** The receiving thread's modes, which its turn start carries. */
@@ -111,6 +113,7 @@ const AgentDeliveryRow = Schema.Struct({
   text: Schema.String,
   source: Schema.NullOr(Schema.fromJsonString(OrchestrationMessageSource)),
   started: Schema.BooleanFromBit,
+  deferredSequence: Schema.NullOr(Schema.Number),
   handled: Schema.BooleanFromBit,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
@@ -491,6 +494,21 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     WHERE c.command_id = ${AGENT_DELIVERY_START_PREFIX} || m.message_id
   )`;
 
+  // Only a registry failure after the ordinary retry can authorize another
+  // start. Its own sequence names a single-use receipt across restarts.
+  const deferredSequence = sql`(
+    SELECT f.sequence FROM projection_thread_activities f
+    JOIN orchestration_command_receipts retry
+      ON retry.command_id = ${AGENT_DELIVERY_RETRY_PREFIX} || m.message_id
+      AND retry.status = 'accepted' AND retry.result_sequence < f.sequence
+    WHERE f.thread_id = m.thread_id AND f.kind = 'provider.turn.start.failed'
+      AND json_extract(f.payload_json, '$.requestId') = m.message_id
+      AND json_extract(f.payload_json, '$.resultDelivery') = 'registry-deferred'
+      AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts used
+        WHERE used.command_id = ${REGISTRY_RETRY_PREFIX} || f.sequence)
+    ORDER BY f.sequence DESC LIMIT 1
+  )`;
+
   // Materialize failed ids once per scope before looking up turns. Most
   // historical pushes started successfully and need no further checks.
   const pendingDelivery = (scope: { threadId: string } | { projectId?: string }) => sql`(
@@ -520,9 +538,25 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         WHERE c.command_id = ${AGENT_DELIVERY_START_PREFIX} || m.message_id
           AND c.status = 'accepted'
       )
-      AND NOT EXISTS (
+      AND (NOT EXISTS (
         SELECT 1 FROM orchestration_command_receipts c
         WHERE c.command_id = ${AGENT_DELIVERY_RETRY_PREFIX} || m.message_id
+      ) OR ${deferredSequence} IS NOT NULL)
+      AND NOT EXISTS (
+        SELECT 1 FROM projection_thread_activities f
+        WHERE f.thread_id = m.thread_id AND f.kind = 'provider.turn.start.failed'
+          AND json_extract(f.payload_json, '$.requestId') = m.message_id
+          AND json_extract(f.payload_json, '$.resultDelivery') = 'uncertain'
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_events stop
+        WHERE stop.aggregate_kind = 'thread' AND stop.stream_id = m.thread_id
+          AND (stop.event_type = 'thread.session-stop-requested' OR
+            (stop.event_type = 'thread.turn-interrupt-requested' AND json_extract(stop.payload_json, '$.turnId') IS NULL))
+          AND stop.sequence > (SELECT MIN(f.sequence) FROM projection_thread_activities f
+            WHERE f.thread_id = m.thread_id AND f.kind = 'provider.turn.start.failed'
+              AND json_extract(f.payload_json, '$.requestId') = m.message_id
+              AND json_extract(f.payload_json, '$.resultDelivery') = 'registry-deferred')
       )
       -- A Stop during spawn also produces a start failure. A retry
       -- would acquire a new sequence and miss the original cancellation.
@@ -555,6 +589,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       SELECT m.thread_id AS "threadId", m.message_id AS "messageId", m.text,
              m.source_json AS "source",
              NOT ${notStarted} AS "started",
+             ${deferredSequence} AS "deferredSequence",
              -- A completed recipient turn for this exact message is proof,
              -- even when an old start used a different command id. A newer
              -- human reply, elapsed time or settlement proves nothing.
@@ -653,6 +688,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     threadId: ThreadId,
     messageIds: readonly MessageId[],
     retry: boolean,
+    recoveryId?: string,
   ): Effect.Effect<boolean, ProjectionRepositoryError> =>
     sql<{ count: number }>`
       SELECT count(*) AS count FROM projection_thread_messages m
@@ -661,6 +697,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         AND r.deleted_at IS NULL AND r.archived_at IS NULL
         AND m.message_id GLOB ${pushPattern} AND ${isDelivery}
         AND (${notStarted}) = ${retry ? 0 : 1}
+        AND ${recoveryId ? sql`${REGISTRY_RETRY_PREFIX} || ${deferredSequence} = ${recoveryId}` : sql`1`}
         AND ${pendingDelivery({ threadId })}
         AND NOT EXISTS (
           SELECT 1 FROM projection_turns t

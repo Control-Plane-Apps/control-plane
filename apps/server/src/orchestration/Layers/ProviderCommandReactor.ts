@@ -342,6 +342,7 @@ const make = Effect.gen(function* () {
     readonly detail: string;
     readonly turnId: TurnId | null;
     readonly createdAt: string;
+    readonly resultDelivery?: "registry-deferred" | "uncertain";
     readonly requestId?: string;
   }) =>
     Effect.all({
@@ -360,6 +361,7 @@ const make = Effect.gen(function* () {
             summary: input.summary,
             payload: {
               detail: input.detail,
+              ...(input.resultDelivery ? { resultDelivery: input.resultDelivery } : {}),
               ...(input.requestId ? { requestId: input.requestId } : {}),
             },
             turnId: input.turnId,
@@ -2077,6 +2079,7 @@ const make = Effect.gen(function* () {
       return;
     }
     const { message, hasOtherUserMessages, handoffTranscript } = turnStart.value;
+    let resultDelivery: "registry-deferred" | "uncertain" | undefined;
     const appendTurnStartFailure = (summary: string, detail: string) =>
       appendProviderFailureActivity({
         threadId: event.payload.threadId,
@@ -2085,6 +2088,7 @@ const make = Effect.gen(function* () {
         detail,
         turnId: null,
         createdAt: event.payload.createdAt,
+        ...(resultDelivery ? { resultDelivery } : {}),
         requestId: event.payload.messageId,
       });
     const answerTurnId = message.source?.kind === "agent" ? message.source.answerTurnId : undefined;
@@ -2523,6 +2527,7 @@ const make = Effect.gen(function* () {
           }
         }
         if (!records) {
+          resultDelivery = "registry-deferred";
           return yield* new RemoteAgentStoreError({ detail: "Linked agent registry unavailable." });
         }
         // Dispatch and provider delivery are asynchronous. Never move an old
@@ -2567,6 +2572,7 @@ const make = Effect.gen(function* () {
                   : [body(request.input ?? ""), note].filter(Boolean).join("\n\n"),
               }
             : request;
+        if (linked) resultDelivery = "uncertain";
         return yield* answerTurnId
           ? providerService.sendTurn(input, { expectedTurnId: answerTurnId })
           : providerService.sendTurn(input);

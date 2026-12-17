@@ -31,6 +31,8 @@ export const MANAGER_PHASE_PREFIX = "cp-manager-phase:";
 export const AGENT_DELIVERY_START_PREFIX = "cp-start:";
 /** Command id prefix of the single retry of a pushed delivery whose start failed. */
 export const AGENT_DELIVERY_RETRY_PREFIX = "cp-retry:";
+/** One recovery receipt per proven pre-send registry failure. */
+export const REGISTRY_RETRY_PREFIX = "cp-registry-retry:";
 /** Command id prefix of the interrupt `cp_agent_stop` sends. */
 export const AGENT_STOP_PREFIX = "cp-agent-stop:";
 

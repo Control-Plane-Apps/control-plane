@@ -75,6 +75,7 @@ import {
   AGENT_FIRST_MESSAGE_PREFIX,
   AGENT_DELIVERY_START_PREFIX,
   agentDeliveryRetryId,
+  REGISTRY_RETRY_PREFIX,
   agentDeliveryStartId,
   isAgentPushMessageId,
 } from "../agentProtocol.ts";
@@ -316,7 +317,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           managerReplay = true;
           const expected = envelope.remoteManager;
           const grant =
-            probe.type === "thread.create" ? yield* remoteManagerCreation(sql, probe.threadId) : null;
+            probe.type === "thread.create"
+              ? yield* remoteManagerCreation(sql, probe.threadId)
+              : null;
           if (
             probe.type !== "thread.create" ||
             !grant ||
@@ -545,13 +548,15 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 isAgentPushMessageId(command.message.messageId)
               ) {
                 const id = command.message.messageId;
-                const retry = command.commandId === agentDeliveryRetryId(id);
+                const recovery = command.commandId.startsWith(REGISTRY_RETRY_PREFIX);
+                const retry = recovery || command.commandId === agentDeliveryRetryId(id);
                 if (
                   (retry || command.commandId === agentDeliveryStartId(id)) &&
                   !(yield* deliveries.canStartResultBatch(
                     command.threadId,
                     [id, ...envelope.additionalAgentResults],
                     retry,
+                    recovery ? command.commandId : undefined,
                   ))
                 ) {
                   // A stopped follower must not consume an eligible head's start ID.
@@ -941,7 +946,12 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
-                yield* recordPhaseEvent(sql, savedEvent, phaseClaim, envelope.metadata?.phaseDelivery);
+                yield* recordPhaseEvent(
+                  sql,
+                  savedEvent,
+                  phaseClaim,
+                  envelope.metadata?.phaseDelivery,
+                );
                 if (admission && (yield* admission.reconcile(savedEvent))) releasedCapacity = true;
                 committedEvents.push(savedEvent);
               }
