@@ -134,54 +134,164 @@ const harness = (
 
 describe("RemoteAgents.verifyRevision", () => {
   for (const legacy of [false, true]) {
-    it.effect(`checks the original child creation without changing state (legacy: ${legacy})`, () => {
-      const otherTime = "1970-01-01T00:00:01.000Z";
-      const child = makeRecord(legacy ? {} : { peerCreatedAt: otherTime });
-      const requestId = MessageId.make("request");
-      const turnId = TurnId.make("turn");
-      const binding = {
-        machineId: child.machineId,
-        projectId: ProjectId.make(child.peerProjectId),
-        recipient: ThreadId.make(child.creatorThreadId),
-        requestId,
-        turnId,
-      };
-      const { peer, run } = harness(undefined, [
-        { requestId, turnId, state: "completed", verifiedEdit: true },
-      ]);
-      peer.details.set(child.threadId, {
-        messages: [
-          {
-            id: requestId,
-            role: "user",
-            text: "Review",
-            turnId,
-            createdAt: otherTime,
-            updatedAt: otherTime,
-            streaming: false,
-            source: { kind: "agent", threadId: binding.recipient },
+    it.effect(
+      `checks the original child creation without changing state (legacy: ${legacy})`,
+      () => {
+        const otherTime = "1970-01-01T00:00:01.000Z";
+        const child = makeRecord(legacy ? {} : { peerCreatedAt: otherTime });
+        const requestId = MessageId.make("request");
+        const turnId = TurnId.make("turn");
+        const binding = {
+          peerCreatedAt: child.peerCreatedAt ?? child.createdAt,
+          machineId: child.machineId,
+          projectId: ProjectId.make(child.peerProjectId),
+          recipient: ThreadId.make(child.creatorThreadId),
+          requestId,
+          turnId,
+        };
+        const { peer, run } = harness(undefined, [
+          { requestId, turnId, state: "completed", verifiedEdit: true },
+        ]);
+        peer.details.set(child.threadId, {
+          messages: [
+            {
+              id: requestId,
+              role: "user",
+              text: "Review",
+              turnId,
+              createdAt: otherTime,
+              updatedAt: otherTime,
+              streaming: false,
+              source: { kind: "agent", threadId: binding.recipient },
+            },
+          ],
+        });
+        return run(
+          Effect.gen(function* () {
+            const remote = yield* RemoteAgents;
+            const store = yield* RemoteAgentStore;
+            const sql = yield* SqlClient.SqlClient;
+            yield* store.put(child);
+            const before = yield* sql`SELECT total_changes() AS writes`;
+            const verify = (createdAt: string) => {
+              peer.threads.set(child.threadId, makePeerThread(child.threadId, { createdAt }));
+              return remote.verifyRevision(child, binding);
+            };
+            expect(yield* verify(legacy ? TEST_NOW : otherTime)).toBe(true);
+            expect(yield* verify(legacy ? otherTime : TEST_NOW)).toBe(false);
+            const replacement = makeRecord(
+              legacy ? { createdAt: otherTime } : { peerCreatedAt: TEST_NOW },
+            );
+            yield* store.put(replacement);
+            expect(yield* remote.verifyRevision(replacement, binding)).toBe(false);
+            const { peerCreatedAt: _missing, ...oldProof } = binding;
+            expect(yield* remote.verifyRevision(replacement, oldProof)).toBe(false);
+            expect(yield* store.list).toEqual([replacement]);
+            expect(yield* sql`SELECT total_changes() AS writes`).toEqual(before);
+            expect(peer.commands).toEqual([]);
+          }),
+        );
+      },
+    );
+  }
+});
+
+describe("remote revision delivery", () => {
+  const later = "1970-01-01T00:00:01.000Z";
+  const input = {
+    text: "Revise",
+    sender: { id: "coordinator", title: "Coordinator" },
+    replyTo: "coordinator",
+    runtimeMode: "approval-required" as const,
+    revisionOf: TurnId.make("edit"),
+  };
+  for (const legacy of [false, true]) {
+    const record = makeRecord(legacy ? {} : { peerCreatedAt: later });
+    const original = makePeerThread(record.threadId, { createdAt: legacy ? TEST_NOW : later });
+    const replaced = { ...original, createdAt: legacy ? later : TEST_NOW };
+
+    it.effect(
+      `refuses a replacement between the initial read and revision dispatch (legacy: ${legacy})`,
+      () => {
+        const { peer, run } = harness({
+          bare: true,
+          afterShell: () => {
+            peer.threads.set(record.threadId, replaced);
           },
-        ],
-      });
-      return run(
-        Effect.gen(function* () {
-          const remote = yield* RemoteAgents;
-          const store = yield* RemoteAgentStore;
-          const sql = yield* SqlClient.SqlClient;
-          yield* store.put(child);
-          const before = yield* sql`SELECT total_changes() AS writes`;
-          const verify = (createdAt: string) => {
-            peer.threads.set(child.threadId, makePeerThread(child.threadId, { createdAt }));
-            return remote.verifyRevision(child, binding);
-          };
-          expect(yield* verify(legacy ? TEST_NOW : otherTime)).toBe(true);
-          expect(yield* verify(legacy ? otherTime : TEST_NOW)).toBe(false);
-          expect(yield* store.list).toEqual([child]);
-          expect(yield* sql`SELECT total_changes() AS writes`).toEqual(before);
-          expect(peer.commands).toEqual([]);
-        }),
+        });
+        peer.threads.set(record.threadId, original);
+        return run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            yield* store.put(record);
+            yield* Effect.flip(remote.send(record, input));
+            expect(peer.commands).toEqual([]);
+            expect(yield* store.list).toEqual([record]);
+          }),
+        );
+      },
+    );
+
+    for (const replay of [false, true]) {
+      it.effect(
+        `checks the queued revision before mutation (legacy: ${legacy}, replay: ${replay})`,
+        () => {
+          let replaceAfterRead = false;
+          const { peer, run } = harness({
+            bare: true,
+            afterShell: () => {
+              if (replaceAfterRead) peer.threads.set(record.threadId, replaced);
+            },
+          });
+          peer.threads.set(record.threadId, { ...original, hasPendingApprovals: true });
+          return run(
+            Effect.gen(function* () {
+              const store = yield* RemoteAgentStore;
+              const remote = yield* RemoteAgents;
+              yield* store.put(record);
+              expect(yield* remote.send(record, input)).toEqual({ queued: true });
+              const saved = decodeRemoteAgent(Option.getOrThrow(yield* store.get(record.threadId)));
+              const queued = replay
+                ? {
+                    ...saved,
+                    queuedSends: saved.queuedSends.map((q) => ({ ...q, baselineTurnId: null })),
+                  }
+                : saved;
+              const refuse = Effect.fnUntraced(function* (current: RemoteAgentRecord) {
+                yield* store.put(current);
+                yield* Effect.flip(remote.startQueued(current, original));
+                expect(yield* store.list).toEqual([current]);
+                expect(peer.commands).toEqual([]);
+              });
+              peer.threads.set(record.threadId, original);
+              replaceAfterRead = true;
+              yield* refuse(queued);
+              replaceAfterRead = false;
+              yield* refuse(queued);
+              yield* refuse({
+                ...queued,
+                ...(legacy ? { createdAt: later } : { peerCreatedAt: TEST_NOW }),
+              });
+              peer.threads.set(record.threadId, original);
+              yield* refuse({
+                ...queued,
+                queuedSends: queued.queuedSends.map(({ revisionPlacement: _old, ...q }) => q),
+              });
+              yield* store.put(queued);
+              yield* remote.startQueued(queued, original);
+              expect(peer.commands).toMatchObject([
+                {
+                  type: "thread.turn.start",
+                  message: { source: { revisionOf: input.revisionOf } },
+                },
+              ]);
+              expect(Option.getOrThrow(yield* store.get(record.threadId)).queuedSends).toEqual([]);
+            }),
+          );
+        },
       );
-    });
+    }
   }
 });
 
