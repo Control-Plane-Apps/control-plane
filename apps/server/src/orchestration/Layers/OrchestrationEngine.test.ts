@@ -81,7 +81,8 @@ import { ServerEnvironment } from "../../environment/ServerEnvironment.ts";
 import { ServerConfig } from "../../config.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-const wallTime = () => Effect.runSync(Clock.currentTimeMillis);
+const liveClock = Clock.Clock.defaultValue();
+const wallTime = () => liveClock.currentTimeMillisUnsafe();
 const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asMessageId = (value: string): MessageId => MessageId.make(value);
 const asTurnId = (value: string): TurnId => TurnId.make(value);
