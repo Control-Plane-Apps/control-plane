@@ -36,6 +36,7 @@ import {
   type FakePeerOptions,
 } from "./testFixtures.ts";
 
+const decodeRemoteAgent = Schema.decodeUnknownSync(RemoteAgentRecord);
 const ids = agentCreateIds("coordinator", "request-1");
 
 const createInput = (overrides: Partial<CreateRemoteInput> = {}): CreateRemoteInput => ({
@@ -784,7 +785,7 @@ describe("placed manager follow-ups", () => {
           const request = createInput({ creator: input.sender });
           const { record } = yield* asManager(remote.reserve(request));
           const saved = Option.getOrThrow(yield* store.get(record.threadId));
-          expect(Schema.decodeUnknownSync(RemoteAgentRecord)(saved).creatorPlacement).toEqual({
+          expect(decodeRemoteAgent(saved).creatorPlacement).toEqual({
             ...placement,
             createdAt: manager.createdAt,
           });
