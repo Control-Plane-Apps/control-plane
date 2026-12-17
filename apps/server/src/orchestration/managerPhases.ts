@@ -8,6 +8,11 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import {
+  rememberPhaseRequest,
+  classifyPhaseDelivery,
+  type PhaseDelivery,
+} from "./managerPhaseDelivery.ts";
 import { type PhaseClaim, phaseDelivery, recordPhaseAttempt } from "./managerPhaseProvenance.ts";
 import { projectMoveFenceOwner } from "../reach/projectMoveFence.ts";
 import { makeAgentPushQueries } from "./agentPushes.ts";
@@ -25,10 +30,12 @@ export const recordPhaseEvent = (
   sql: SqlClient.SqlClient,
   event: OrchestrationEvent,
   claim?: PhaseClaim,
+  delivery?: PhaseDelivery,
 ) =>
   Effect.gen(function* () {
     if (event.metadata.historyImport) return;
     if (event.type === "thread.turn-start-requested") {
+      rememberPhaseRequest(event);
       if (
         claim &&
         Number.isSafeInteger(claim.attempt) &&
@@ -40,11 +47,14 @@ export const recordPhaseEvent = (
         yield* recordPhaseAttempt(sql, event, claim);
       return;
     }
+    const bound = delivery ? yield* classifyPhaseDelivery(sql, event, delivery) : undefined;
+    if (delivery && !bound) return;
     if (event.type === "thread.session-set") {
       const { session, threadId } = event.payload;
       if (session.status !== "running" || !session.activeTurnId) return;
       yield* sql`UPDATE manager_phases SET adopted_delivery=${phaseDelivery(sql, event)},adopted_at=${session.updatedAt},adopted_turn_id=${session.activeTurnId},adopted_sequence=${event.sequence}
-      WHERE next_worker_id=${threadId} AND accepted=1 AND adopted_at IS NULL
+      WHERE (${bound ?? null} IS NOT NULL OR ${phaseDelivery(sql, event)} IS NOT 'original')
+        AND (${bound ?? null} IS NULL OR request_id=${bound ?? null}) AND next_worker_id=${threadId} AND accepted=1 AND adopted_at IS NULL
         AND (attempt_sequence IS NULL OR attempt_sequence<${event.sequence})
         AND (SELECT count(*) FROM projection_turns t WHERE t.thread_id=${threadId}
           AND t.pending_message_id=manager_phases.request_id)=1
@@ -68,7 +78,8 @@ export const recordPhaseEvent = (
       trigger_turn_id=v.turn_id,trigger_completed_at=v.completed_at,trigger_sequence=${event.sequence}
     FROM projection_turns v JOIN projection_thread_messages m ON m.thread_id=v.thread_id AND m.message_id=v.pending_message_id
     JOIN projection_threads w ON w.thread_id=v.thread_id
-    WHERE v.thread_id=${worker} AND v.pending_message_id=${request} AND v.state='completed'
+    WHERE (${bound ?? null} IS NOT NULL OR ${phaseDelivery(sql, event)} IS NOT 'original')
+      AND (${bound ?? null} IS NULL OR q.request_id=${bound ?? null}) AND v.thread_id=${worker} AND v.pending_message_id=${request} AND v.state='completed'
       AND v.turn_id IS NOT NULL AND v.completed_at IS NOT NULL AND w.project_id=q.project_id
       AND json_extract(m.source_json,'$.replyTo')=${threadId} AND json_extract(m.source_json,'$.threadId')=${threadId}
       AND q.manager_id=${threadId} AND q.next_worker_id IS NOT NULL AND q.accepted=0
