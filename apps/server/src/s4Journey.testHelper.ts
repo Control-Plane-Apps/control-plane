@@ -33,6 +33,7 @@ import { makeWsRpcProtocolClient } from "../../../packages/client-runtime/src/rp
 import type { RpcSession } from "../../../packages/client-runtime/src/rpc/session.ts";
 import { createThreadEnvironmentAtoms } from "../../../packages/client-runtime/src/state/threadCommands.ts";
 import { dispatchLinkedFrame } from "./linkedManagerRpc.testHelper.ts";
+import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "./orchestration/Services/OrchestrationEngine.ts";
 
 const BaseEngineLayer = OrchestrationEngineLive.pipe(
@@ -64,7 +65,17 @@ const destination = Effect.fn("destination")(function* (
   environmentId: EnvironmentId,
   threadId: ThreadId,
 ) {
-  const engine = Context.get(yield* Layer.build(EngineLayer), OrchestrationEngineService);
+  const services = yield* Layer.build(EngineLayer);
+  const engine = Context.get(services, OrchestrationEngineService);
+  const projection = Context.get(services, ProjectionSnapshotQuery);
+  const commands: string[] = [];
+  const linkedEngine: typeof engine = {
+    ...engine,
+    dispatch(command, options) {
+      if (command.type === "thread.user-input.respond") commands.push(command.requestId);
+      return engine.dispatch(command, options);
+    },
+  };
   const projectId = ProjectId.make("reports");
   const createdAt = "2026-12-17T00:00:00.000Z";
   yield* engine.dispatch({
@@ -120,18 +131,43 @@ const destination = Effect.fn("destination")(function* (
       payload: prompt,
     },
   });
-  const seed = yield* Stream.runCollect(engine.readEvents(0));
-  const pending = derivePendingRequests(
-    seed.flatMap((event) =>
-      event.type === "thread.activity-appended" ? [event.payload.activity] : [],
-    ),
-  );
+  const readPending = projection
+    .getThreadDetailById(threadId)
+    .pipe(
+      Effect.map(
+        (detail) => derivePendingRequests(Option.getOrThrow(detail).activities).userInputs,
+      ),
+    );
+  const pendingUserInputs = yield* readPending;
+  const change = (kind: "user-input.resolved" | "user-input.requested") => {
+    const replacement = kind === "user-input.requested";
+    const at = replacement ? "2026-12-17T00:00:02.000Z" : "2026-12-17T00:00:01.000Z";
+    return Effect.runPromise(
+      engine.dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make(kind),
+        threadId,
+        createdAt: at,
+        activity: {
+          id: EventId.make(kind),
+          tone: "info",
+          kind,
+          summary: replacement ? "Choose direction" : "Direction resolved",
+          createdAt: at,
+          turnId: null,
+          payload: replacement
+            ? { ...prompt, createdAt: at, requestId: ApprovalRequestId.make("peer-replacement") }
+            : { requestId: prompt.requestId },
+        },
+      }),
+    );
+  };
   const frames: unknown[] = [];
   const replies = yield* Queue.unbounded<string>();
   const write: Socket.Writer["write"] = (frame) =>
     typeof frame === "string"
       ? Effect.sync(() => frames.push(JSON.parse(frame))).pipe(
-          Effect.andThen(dispatchLinkedFrame(engine, frame)),
+          Effect.andThen(dispatchLinkedFrame(linkedEngine, frame)),
           Effect.orDie,
           Effect.flatMap((reply) => Queue.offer(replies, reply)),
           Effect.asVoid,
@@ -166,7 +202,22 @@ const destination = Effect.fn("destination")(function* (
   return {
     supervisor,
     frames,
-    pendingUserInputs: pending.userInputs,
+    pendingUserInputs,
+    commands,
+    refresh: () => Effect.runPromise(readPending),
+    resolve: () => change("user-input.resolved"),
+    replace: () => change("user-input.requested"),
+    reconnect: () =>
+      Effect.runPromise(
+        SubscriptionRef.set(supervisor.session, Option.some({ client } as RpcSession)).pipe(
+          Effect.andThen(
+            SubscriptionRef.update(supervisor.state, (state) => ({
+              ...state,
+              phase: "connected" as const,
+            })),
+          ),
+        ),
+      ),
     disconnect: () =>
       Effect.runPromise(
         Effect.gen(function* () {

@@ -160,6 +160,7 @@ vi.mock("./chat/ComposerBanner", () => ({
 // React without loading the workspace, provider clients or a live provider.
 const lines = NodeFS.readFileSync(new URL("./ChatView.tsx", import.meta.url), "utf8").split("\n");
 const hooks = [
+  [601, 601],
   [2005, 2005],
   [3003, 3008],
   [3080, 3139],
@@ -207,6 +208,8 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { withJourneyConnections, type Connections } from "../../../server/src/s4Journey.testHelper";
 import { ThreadErrorBanner } from "./chat/ThreadErrorBanner";
+import { registerResolved } from "./s4Resolved";
+import { registerReplaced } from "./s4Replaced";
 import { registerLossCase } from "./s4LossCase";
 
 function useSubmit(command: Connections["command"]) {
@@ -267,10 +270,19 @@ function Thread({
   );
 }
 
-const runJourney = ({ disconnectDuringDelay }: { disconnectDuringDelay: boolean }) =>
+type Mode = "pending" | "resolved" | "replaced";
+const runJourney = ({
+  disconnectDuringDelay,
+  mode,
+}: {
+  disconnectDuringDelay: boolean;
+  mode?: Mode;
+}) =>
   withJourneyConnections(async (connections) => {
     const { home, peer } = connections;
     const attempts: Attempts = [];
+    const order: string[] = [];
+    let updatePending!: (pending: typeof peer.pendingUserInputs) => void;
     const root = createRootRoute();
     const route = createRoute({
       getParentRoute: () => root,
@@ -279,6 +291,8 @@ const runJourney = ({ disconnectDuringDelay }: { disconnectDuringDelay: boolean 
         const { environmentId, threadId } = route.useParams();
         const site = connections.lookup(environmentId);
         if (!site || site.threadId !== threadId) throw Error("Unknown thread");
+        const [pending, setPending] = useState(site.pendingUserInputs);
+        updatePending = setPending;
         return (
           <RegistryContext.Provider value={connections.registry}>
             <Sidebar />
@@ -286,7 +300,7 @@ const runJourney = ({ disconnectDuringDelay }: { disconnectDuringDelay: boolean 
               key={threadId}
               environmentId={environmentId}
               id={threadId}
-              pendingUserInputs={site.pendingUserInputs}
+              pendingUserInputs={pending}
               command={connections.command}
               attempts={attempts}
             />
@@ -353,13 +367,25 @@ const runJourney = ({ disconnectDuringDelay }: { disconnectDuringDelay: boolean 
       const selected = option().props["aria-pressed"] === true;
       expect(selected).toBe(true);
       expect(attempts).toHaveLength(0);
+      order.push("selected");
       const site = connections.lookup(view.root.findByType(Thread).props.environmentId)!;
-      if (disconnectDuringDelay) await site.disconnect();
+      expect(site).toBe(peer);
+      if (disconnectDuringDelay) {
+        await site.disconnect();
+        expect(site.disconnected()).toBe(true);
+        order.push("disconnected");
+      }
       const disconnectedBeforeSubmit = site.disconnected() && attempts.length === 0;
-      expect(timers.size).toBe(1);
+      const fire = () => {
+        expect(timers.size).toBe(1);
+        const callback = timers.get(1)!;
+        timers.delete(1);
+        callback();
+      };
       await act(async () => {
-        timers.get(1)!();
+        fire();
         expect(attempts).toHaveLength(1);
+        order.push("attempted");
         const result = await attempts[0]!;
         expect(result._tag).toBe(disconnectDuringDelay ? "Failure" : "Success");
       });
@@ -398,7 +424,7 @@ const runJourney = ({ disconnectDuringDelay }: { disconnectDuringDelay: boolean 
         spans
           .flatMap((node) => node.children)
           .find((child) => typeof child === "string" && child.includes("not connected")) ?? null;
-      return {
+      const loss = {
         selected,
         disconnectedBeforeSubmit,
         submitAttempts: attempts.length,
@@ -410,6 +436,102 @@ const runJourney = ({ disconnectDuringDelay }: { disconnectDuringDelay: boolean 
           .findAllByType("button")
           .some((node) => node.children.includes("Retry") || node.props["aria-label"] === "Retry"),
       };
+      if (!mode) return { ...loss, reconnect: null };
+      expect(loss.visibleError).toBe("peer is not connected.");
+      expect(loss.questionStillVisible).toBe(true);
+      const original = peer.pendingUserInputs[0]!;
+      const originalId = original.requestId;
+      const originalText = original.questions[0]!.question;
+      expect(await peer.refresh()).toEqual(peer.pendingUserInputs);
+      if (mode !== "pending") {
+        await peer.resolve();
+        if (mode === "replaced") await peer.replace();
+        expect(peer.disconnected()).toBe(true);
+        order.push("offline-change");
+      }
+      await peer.reconnect();
+      expect(peer.disconnected()).toBe(false);
+      order.push("reconnected");
+      const refresh = async () => {
+        const inputs = await peer.refresh();
+        await act(async () => updatePending(inputs));
+        expect(view.root.findByType(Thread).props.pendingUserInputs).toEqual(inputs);
+        return inputs.map((input) => ({ id: input.requestId, text: input.questions[0]!.question }));
+      };
+      const visible = () =>
+        view.root.findAllByType("span").some((node) => node.children.includes(originalText));
+      const drain = async () => {
+        await act(async () => {
+          if (timers.size) fire();
+          await Promise.all(attempts);
+        });
+        expect(timers.size).toBe(0);
+      };
+      const pending = await refresh();
+      order.push("refreshed");
+      await drain();
+      expect(attempts).toHaveLength(1);
+      expect(peer.frames).toEqual([]);
+      expect(peer.commands).toEqual([]);
+      expect(await peer.refresh()).toEqual(view.root.findByType(Thread).props.pendingUserInputs);
+      order.push("drained");
+      if (mode === "pending") {
+        expect(pending).toEqual([{ id: originalId, text: originalText }]);
+        expect(visible()).toBe(true);
+        await act(async () => view.root.findByProps({ "aria-keyshortcuts": "1" }).props.onClick());
+        expect(view.root.findByProps({ "aria-keyshortcuts": "1" }).props["aria-pressed"]).toBe(
+          true,
+        );
+        expect(attempts).toHaveLength(1);
+        order.push("fresh-selected");
+        await act(async () => {
+          fire();
+          expect(attempts).toHaveLength(2);
+          expect((await attempts[1]!)._tag).toBe("Success");
+        });
+        const answer = {
+          threadId: "manager",
+          requestId: originalId,
+          answers: { direction: "west" },
+        };
+        expect(peer.frames).toEqual([
+          expect.objectContaining({
+            tag: "orchestration.dispatchCommand",
+            payload: expect.objectContaining({ ...answer, type: "thread.user-input.respond" }),
+          }),
+        ]);
+        expect(await peer.events()).toEqual([
+          expect.objectContaining({
+            type: "thread.user-input-response-requested",
+            payload: expect.objectContaining(answer),
+          }),
+        ]);
+        order.push("applied");
+        // The synthetic provider acknowledges the observed response.
+        await peer.resolve();
+        expect(await refresh()).toEqual([]);
+        await drain();
+        expect(attempts).toHaveLength(2);
+        expect(visible()).toBe(false);
+        order.push("resolved");
+      }
+      expect(home.frames).toEqual([]);
+      expect(await home.events()).toEqual([]);
+      const appliedIds = (await peer.events()).flatMap((event) =>
+        event.type === "thread.user-input-response-requested" ? [event.payload.requestId] : [],
+      );
+      const reconnect = {
+        events: order,
+        originalId,
+        originalText,
+        pending,
+        homeCommands: home.commands.length,
+        peerCommands: peer.commands.length,
+        appliedIds,
+        visible: visible(),
+      };
+      console.info(mode, reconnect);
+      return { ...loss, reconnect };
     } finally {
       await act(async () => view?.unmount());
       useThreadSelectionStore.setState(selection, true);
@@ -421,3 +543,29 @@ it("routes the mounted Sidebar choice through the linked RPC to only the manager
   await runJourney({ disconnectDuringDelay: false });
 });
 registerLossCase(runJourney);
+
+const run = async (mode: Mode) => {
+  const { reconnect } = await runJourney({ disconnectDuringDelay: true, mode });
+  if (!reconnect) throw Error("Missing reconnect result");
+  return reconnect;
+};
+registerResolved(run);
+registerReplaced(run);
+it("requires a fresh choice after reconnect and applies only that choice to the peer", async () => {
+  const result = await run("pending");
+  expect(result.events).toEqual([
+    "selected",
+    "disconnected",
+    "attempted",
+    "reconnected",
+    "refreshed",
+    "drained",
+    "fresh-selected",
+    "applied",
+    "resolved",
+  ]);
+  expect(result.homeCommands).toBe(0);
+  expect(result.peerCommands).toBe(1);
+  expect(result.appliedIds).toEqual(["peer-request"]);
+  expect(result.visible).toBe(false);
+});
