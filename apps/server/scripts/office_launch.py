@@ -72,7 +72,7 @@ def kernel():
 
 def pressure():
     values = {}
-    for kind in ("cpu", "memory", "io"):
+    for kind in ("cpu", "memory"):
         for line in Path("/proc/pressure", kind).read_text().splitlines():
             name, avg, *_ = line.split()
             office.require(avg.startswith("avg10="), "missing pressure interval")
@@ -87,32 +87,42 @@ def helper():
 
 def observe():
     report = json.loads(office.read(broker.profile().status))
-    safe = (report["protocol"] == 121 and report["boot"] == office.BOOT.read_text().strip()
-                   and not any(report[k] for k in ("hold", "pending", "pressure", "unknown", "busy", "active"))
-                   and "error" not in report and "intended" not in report)
+    safe = (report["pressure"] is False and report["protocol"] == 121
+            and report["boot"] == office.BOOT.read_text().strip()
+            and not any(report[k] for k in ("hold", "pending", "unknown", "busy", "active"))
+            and "error" not in report and "intended" not in report)
     return dict(safe=safe, timeMs=time.time_ns() // 1000000, monotonic=time.monotonic(),
                 generation=report.get("generation"), reportedLimits=report.get("limits"),
                 kernelLimits=kernel(), pressure=pressure(), mode=report.get("mode"),
+                ioPressureV1=report["ioPressureV1"], measuredIo=office.live_io(),
+                ioMono=office.io_time(report),
+                headroomBytes=(min(office.uint(report["cap"]), office.uint(report["limits"][0]))
+                               - office.uint(report["dev"]) - office.uint(report["protected"])),
                 controllerMono=report.get("mono"), writer=report.get("writer"))
 
 
-def check(sample):
+def check(sample, peak):
     import re
     high, hard = sample["kernelLimits"]
     office.require(sample["safe"] and re.fullmatch("[0-9a-f]{32}", sample["generation"])
                    and sample["mode"] == "idle" and 0 < high <= hard
                    and sample["reportedLimits"] == [high, hard]
-                   and 0 <= sample["monotonic"] - sample["controllerMono"] < 6,
+                   and 0 <= sample["monotonic"] - sample["controllerMono"] < 6
+                   and 0 <= sample["monotonic"] - sample["ioMono"] < 6,
                    "stale, closed or inconsistent controller")
     for key, limit in (("cpu.some", 35), ("memory.some", 2),
-                       ("memory.full", .5), ("io.full", 5)):
+                       ("memory.full", .5)):
         office.require(0 <= sample["pressure"][key] < limit, "unsafe " + key)
+    transient = office.io_transient(sample["ioPressureV1"])
+    if office.io_transient(sample["measuredIo"]) or transient:
+        office.require(math.ceil(float(peak) * office.G) <= sample["headroomBytes"] // 2,
+                       "transient I/O growth exhausted")
 
 
-def same(before, after):
-    check(after)
+def same(before, after, peak):
+    check(after, peak)
     office.require(all(before[k] == after[k] for k in
-                       ("generation", "writer", "controllerMono", "kernelLimits")),
+                       ("generation", "writer", "controllerMono", "kernelLimits", "ioPressureV1", "ioMono", "headroomBytes")),
                    "generation or kernel limits changed")
 
 
@@ -131,12 +141,12 @@ def run(args, log):
                    and all(0 < float(x) < math.inf for x in (peak, minutes)), "invalid launch")
     log.update(machine=broker.profile().machine, phase=phase)
     before = log["before"] = observe()
-    check(before)
+    check(before, args[1])
     try:
         helper()
     finally:
         log["after"] = observe()
-    same(before, log["after"])
+    same(before, log["after"], args[1])
     # The broker must take admit.lock itself. Never enter memcap holding it.
     # The same generation must survive the reservation and the inner guard.
     script = str(Path(__file__).resolve())
@@ -160,7 +170,11 @@ def broker_guard(generation):
         expires = office.uint(proof["expiresAt"]) * 1_000_000
         office.require(type(deadline) in (int, float) and math.isfinite(deadline), "invalid deadline")
 
-        def still_held():
+        office.require(type(proof["transientFits"]) is bool, "missing broker I/O check")
+
+        def still_held(final=None):
+            if final and (office.io_transient(final["measuredIo"]) or office.io_transient(final["ioPressureV1"])):
+                office.require(proof["transientFits"] is True, "live I/O growth exhausted")
             office.require(not select.select([sock], [], [], 0)[0]
                            and time.monotonic() < deadline and time.time_ns() < expires,
                            "broker guard lost")
@@ -174,19 +188,19 @@ def launch(args, generation, log):
     log.update(machine=broker.profile().machine, phase=phase, expected=generation)
     verify_parent(args)
     before = log["before"] = observe()
-    check(before)
+    check(before, args[1])
     office.require(before["generation"] == generation, "reservation generation changed")
     try:
         helper()
     finally:
         log["after"] = observe()
-    same(before, log["after"])
+    same(before, log["after"], args[1])
     with broker_guard(generation) as still_held:
         final = log["final"] = observe()
-        same(before, final)
+        same(before, final, args[1])
         verify_parent(args)
         print(json.dumps({**log, "decision": "checked"}), file=sys.stderr, flush=True)
-        still_held()
+        still_held(final)
         os.execvp(command[0], command)
 
 

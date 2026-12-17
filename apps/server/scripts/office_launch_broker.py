@@ -91,7 +91,10 @@ def authorize(d, c, pid, uid, generation):
     watcher = parent_watchdog(pid, uid)
     inventory = c.collect(watcher)
     require(inventory["service"]["matched"] and inventory["boot"] == report["boot"])
-    sample = d.sample(other=inventory)
+    import agent_capacity_office as office
+    sample = d.sample(other=inventory, history=report["ioHistory"])
+    require(report["pressure"] is False and sample["pressure"] is False)
+    transient = office.io_transient(report["ioPressureV1"])
     mode, cap = d.decide(sample)
     high, hard = d.limits()
     require(mode == "idle" and 0 < high <= hard and [high, hard] == report["limits"]
@@ -100,13 +103,23 @@ def authorize(d, c, pid, uid, generation):
             and sample["dev"] + sample["protected"] <= min(high, cap)
             and sample["used"] + sample["protected"] + sample["swap_charge"] + d.GUARD <= hard)
 
+    # The matched watchdog is already in the service charge. Leaving the
+    # same amount free bounds the request at half the original net room.
+    residual = min(min(high, cap) - sample["dev"],
+                   hard - sample["used"] - sample["swap_charge"] - d.GUARD) - sample["protected"]
+    fits = residual >= watcher[1]
+    if office.io_transient(sample["ioPressureV1"]) or transient:
+        require(fits)
+
     def recheck():
         d.require_writer(report)
         require(d.ACTIVE.is_file() and not d.HOLD.exists() and d.read_json(d.STATUS) == report
                 and parent_watchdog(pid, uid) == watcher and d.limits() == (high, hard))
         # Do not keep a stalled client inside the global admission lock.
         now = time.monotonic()
-        deadline = min(now + .5, report["mono"] + 6, now + 18 - (time.time() - sample["host"]["ts"]))
+        require(office.io_time(report) <= now and report["mono"] <= now)
+        deadline = min(now + .5, report["mono"] + 6, office.io_time(report) + 6,
+                       now + 18 - (time.time() - sample["host"]["ts"]))
         require(now < deadline)
         return deadline
 
@@ -120,7 +133,7 @@ def authorize(d, c, pid, uid, generation):
     deadline = min(recheck(), limit, time.monotonic() + (expires * 1_000_000 - time.time_ns()) / 1e9)
     require(time.monotonic() < deadline and time.time_ns() < expires * 1_000_000)
     return dict(generation=generation, deadline=deadline, expiresAt=expires,
-                millicores=proof["millicores"])
+                millicores=proof["millicores"], transientFits=fits)
 
 
 def verify_destination(sock, d):

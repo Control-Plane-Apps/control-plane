@@ -14,7 +14,7 @@ import agent_capacity_scheduler as scheduler
 import office_launch as launcher
 import office_launch_broker as broker
 import test_capacity_supervisor_consumption as consumption
-from test_office_launch import GEN, SAMPLE
+from test_office_launch import CLEAR, GEN, SAMPLE
 
 
 class GrantBoundaries(unittest.TestCase):
@@ -73,6 +73,7 @@ class GrantBoundaries(unittest.TestCase):
     def authorize(self):
         case = self.case
         report = dict(generation=GEN, protocol=121, mode="idle", pressure=False,
+                      ioPressureV1=CLEAR, ioHistory={"at": time.monotonic()},
                       unknown=False, pending=False, hold=False, busy=False, active=[],
                       limits=[49, 50], boot=case.data["boot"], budget=53, mono=time.monotonic(),
                       host={"ts": time.time()})

@@ -12,9 +12,13 @@ import office_launch as client
 import office_launch_broker as broker
 
 GEN = "ab" * 16
-SAMPLE = dict(safe=True, generation=GEN, mode="idle", monotonic=101, controllerMono=100,
+CLEAR = dict(hostAvg10=0, hostAvg60=0, serviceAvg10=0, serviceAvg60=0,
+             severe=False, sustained=False, reason="clear")
+SPIKE = dict(CLEAR, hostAvg10=18.34, reason="transient")
+SAMPLE = dict(safe=True, generation=GEN, mode="idle", monotonic=101, controllerMono=100, ioMono=100,
               kernelLimits=[49, 50], reportedLimits=[49, 50], writer=[123, 456],
-              pressure={"cpu.some": 1, "memory.some": 0, "memory.full": 0, "io.full": .2})
+              ioPressureV1=CLEAR, measuredIo=CLEAR, headroomBytes=8 * client.office.G,
+              pressure={"cpu.some": 1, "memory.some": 0, "memory.full": 0})
 
 
 class Replaced(BaseException):
@@ -40,7 +44,7 @@ class Boundary(unittest.TestCase):
             self.assertEqual(generation, GEN)
             if fail_at == "broker":
                 raise TimeoutError()
-            def held():
+            def held(final):
                 if fail_at == "disconnect":
                     raise ValueError("disconnected")
             yield held
@@ -77,12 +81,35 @@ class Boundary(unittest.TestCase):
     def test_generation_and_pressure_at_every_boundary(self):
         for phase in ("checkout", "setup", "test"):
             for i in range(5):
-                for delta in ({"generation": "fe"*16}, {"safe": False}, {"monotonic": 106},
+                for delta in ({"generation": "fe"*16}, {"safe": False}, {"monotonic": 106}, {"ioMono": 95},
                               {"kernelLimits": [48, 49]}, {"writer": [123, 457]},
-                              {"pressure": {**SAMPLE["pressure"], "io.full": 5}}):
+                              {"measuredIo": dict(CLEAR, serviceAvg60=8)},
+                              {"measuredIo": dict(CLEAR, hostAvg10=25)},
+                              {"ioPressureV1": dict(SPIKE, sustained=True)}):
                     with self.subTest(phase=phase, stage=i, change=delta):
                         self.assertFalse(self.attempt(phase, {i: delta}))
             self.assertEqual(len(self.attempt(phase)), 1)
+
+    def test_independent_full_intervals(self):
+        host = "some avg10=99 avg60=95\nfull avg10=12.43 avg60=6.03 total=100"
+        service = "full avg10=0.24 avg60=0.19 total=3"
+        with patch.object(Path, "read_text", side_effect=[host, service]):
+            reading = client.office.live_io()
+        self.assertEqual(reading, dict(SPIKE, hostAvg10=12.43, hostAvg60=6.03,
+                                       serviceAvg10=.24, serviceAvg60=.19))
+        for bad in ("some avg10=0 avg60=0", "full avg10=0", "full avg10=nan avg60=0",
+                    "full avg10=1 avg10=0 avg60=0", service + "\n" + service):
+            with patch.object(Path, "read_text", side_effect=[host, bad]), self.assertRaises((ValueError, KeyError)):
+                client.office.io_transient(client.office.live_io())
+
+    def test_brief_spikes_at_launch(self):
+        for host in ("office-1", "office-2"):
+            for key in ("ioPressureV1", "measuredIo"):
+                changes = {i: {key: SPIKE} for i in range(5)}
+                self.assertTrue(self.attempt("test", changes, host=host))
+                for delta in changes.values():
+                    delta["headroomBytes"] = client.office.G // 2
+                self.assertFalse(self.attempt("test", changes, host=host))
 
     def test_broker_holds_lock_until_client_disconnects(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -104,6 +131,7 @@ class Boundary(unittest.TestCase):
     def test_final_controller_recheck(self):
         d, c = Mock(), Mock(UID=1)
         report = dict(generation=GEN, protocol=121, mode="idle", pressure=False,
+                      ioPressureV1=CLEAR, ioHistory={"at": 100},
                       unknown=False, pending=False, hold=False, busy=False, active=[],
                       limits=[49, 50], boot="boot", budget=53, mono=100, host={"ts": 1000})
         d.read_json.return_value = report
@@ -123,6 +151,15 @@ class Boundary(unittest.TestCase):
                 patch.object(broker.time, "time", return_value=1001), \
                 patch.object(broker.time, "monotonic", return_value=101):
             self.assertEqual(check()["generation"], GEN)
+            for row in (report, d.sample.return_value):
+                with patch.dict(row, ioPressureV1=SPIKE):
+                    # Hard limit 50 less 12 used, 2 guard and 31 charged leaves 5.
+                    with patch.dict(d.sample.return_value, protected=31):
+                        self.assertTrue(check()["transientFits"])
+                    with patch.dict(d.sample.return_value, protected=32), self.assertRaises(ValueError):
+                        check()
+                with patch.dict(row, pressure=0), self.assertRaises(ValueError):
+                    check()
             for delta in (dict(pressure=True), dict(busy=True), dict(unknown=True),
                           dict(mono=94), dict(generation="ee"*16), dict(limits=[47, 48])):
                 with patch.dict(report, delta), self.assertRaises(ValueError):
@@ -176,6 +213,7 @@ sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
                                 proof = dict(generation=GEN, deadline=deadline, expiresAt=time.time_ns() // 1_000_000 + 500)
                                 if outcome != "legacy":
                                     proof["millicores"] = 100
+                                    proof["transientFits"] = True
                                 with patch.object(broker, "verify_destination"), patch.object(broker, "authorize", return_value=proof):
                                     broker.guard(peer, 10, 1, request, Mock(STATE=root), Mock())
                         except Exception as error:

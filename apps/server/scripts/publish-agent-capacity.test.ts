@@ -5,6 +5,59 @@ import { G, mac, office, target } from "./agent-capacity.fixtures.ts";
 
 const now = 1800000000000;
 describe("controller publication", () => {
+  it("bounds a brief I/O spike against remaining aggregate growth on either Office host", () => {
+    for (const second of [false, true]) {
+      for (const reading of [
+        { hostAvg10: 18.34 },
+        { hostAvg10: 12.43, hostAvg60: 6.03, serviceAvg10: 0.24, serviceAvg60: 0.19 },
+        { serviceAvg10: 5 },
+      ]) {
+        const input = office(now, second, 0.75 * G);
+        const { before, measuredIo, sampledIo } = input.source;
+        input.pending.bytes = G / 8;
+        const clearBytes = buildCapacity(input, input, now).available.bytes;
+        for (const io of [before.ioPressureV1, measuredIo, sampledIo]) {
+          const clear = { ...io };
+          Object.assign(io, reading, { reason: "transient" });
+          input.source.after = structuredClone(before);
+          expect(buildCapacity(input, input, now).available.bytes).toBe(Math.floor(clearBytes / 2));
+          input.envelope.bytes = 3;
+          expect(buildCapacity(input, input, now).available.bytes).toBe(1);
+          input.envelope.bytes = 1;
+          expect(() => buildCapacity(input, input, now)).toThrow();
+          input.envelope.bytes = 55 * G;
+          Object.assign(io, clear);
+        }
+        expect(buildCapacity(input, input, now).available.bytes).toBe(clearBytes);
+      }
+    }
+  });
+
+  it("refuses legacy, inconsistent and unsafe I/O evidence even with another transient", () => {
+    for (const invalid of [
+      { hostAvg10: "5" },
+      { serviceAvg10: 25 },
+      { serviceAvg60: 8 },
+      { hostAvg60: Number.NaN },
+      { hostAvg10: -1 },
+      { hostAvg10: 5 },
+      { sustained: true },
+      { severe: true },
+      { reason: "transient" },
+    ]) {
+      const input = office(now);
+      Object.assign(input.source.measuredIo, invalid);
+      Object.assign(input.source.sampledIo, { hostAvg10: 18.34, reason: "transient" });
+      expect(() => buildCapacity(input, input, now)).toThrow();
+    }
+    for (const invalid of [{ ioPressureV1: undefined }, { pressure: true }, { pressure: 0 }]) {
+      const input = office(now);
+      Object.assign(input.source.before, invalid);
+      input.source.after = structuredClone(input.source.before);
+      expect(() => buildCapacity(input, input, now)).toThrow();
+    }
+  });
+
   it("publishes roles from the bound owner even when a report claims development", () => {
     const mini = {
       ...mac(now),

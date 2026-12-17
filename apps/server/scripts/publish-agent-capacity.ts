@@ -20,6 +20,26 @@ const resources = Schema.Struct({ bytes: n, millicores: n });
 const readTimes = Schema.decodeUnknownSync(
   Schema.Struct({ sampledAt: positive, expiresAt: positive }),
 );
+const ioPressure = Schema.Struct({
+  hostAvg10: Schema.Number,
+  hostAvg60: Schema.Number,
+  serviceAvg10: Schema.Number,
+  serviceAvg60: Schema.Number,
+  sustained: Schema.Literal(false),
+  severe: Schema.Literal(false),
+  reason: Schema.Literals(["clear", "transient"]),
+});
+
+function transientIo(io: typeof ioPressure.Type) {
+  const short = [io.hostAvg10, io.serviceAvg10];
+  const long = [io.hostAvg60, io.serviceAvg60];
+  requireSafe(short.every((value) => value >= 0 && value < 25), "invalid or severe I/O PSI");
+  requireSafe(long.every((value) => value >= 0 && value < 8), "invalid or sustained I/O PSI");
+  const transient = short.some((value) => value >= 5);
+  requireSafe(io.reason === (transient ? "transient" : "clear"), "inconsistent I/O reason");
+  return transient;
+}
+
 const decode = Schema.decodeUnknownSync(
   Schema.Struct({
     machine: id,
@@ -75,6 +95,8 @@ const decode = Schema.decodeUnknownSync(
         // Includes the physical volume checked by the host-specific helper.
         volume: id,
         cpuPressureSafe: Schema.Literal(true),
+        sampledIo: ioPressure,
+        measuredIo: ioPressure,
       }),
     ]),
   }),
@@ -103,6 +125,8 @@ const report121 = Schema.decodeUnknownSync(
     used: n,
     dev: n,
     pressure: Schema.Literal(false),
+    ioPressureV1: ioPressure,
+    ioHistory: Schema.Struct({ at: Schema.Number }),
     unknown: Schema.Literal(false),
     pending: Schema.Literal(false),
     hold: Schema.Literal(false),
@@ -190,6 +214,7 @@ export function buildCapacity(target: Destination, raw: unknown, now: number) {
   );
   let expiresAt = Math.min(input.expiresAt, deadline(sampledAt, now, 6000));
   let bytes: number;
+  let transient = false;
   let millicores: number;
   if (source.kind === "mac") {
     requireSafe(machine === "Mac16,1" || machine === "Mac14,3", "Mac identity mismatch");
@@ -229,8 +254,13 @@ export function buildCapacity(target: Destination, raw: unknown, now: number) {
         inv.scopes === r.scopes,
       "incoherent controller snapshot",
     );
-    const age = source.monotonic - r.mono;
-    requireSafe(r.mono > 0 && age >= 0 && age < 6, "controller heartbeat expired");
+    const age = source.monotonic - Math.min(r.mono, r.ioHistory.at);
+    requireSafe(
+      Math.min(r.mono, r.ioHistory.at) > 0 &&
+        Math.max(r.mono, r.ioHistory.at) <= source.monotonic &&
+        age < 6,
+      "controller heartbeat expired",
+    );
     expiresAt = Math.min(
       expiresAt,
       Math.floor(sampledAt + 6000 - age * 1000),
@@ -288,9 +318,12 @@ export function buildCapacity(target: Destination, raw: unknown, now: number) {
     bytes =
       Math.min(cap - r.dev, high - r.used, hard - r.used - 2 * G, ...source.ancestorHeadroom) -
       protectedGrowth;
+    // Validate every reading, even if the first already indicates a spike.
+    transient = [r.ioPressureV1, source.sampledIo, source.measuredIo].map(transientIo).includes(true);
     millicores = source.idleMillicores;
   }
   bytes = Math.min(bytes - input.pending.bytes, input.envelope.bytes);
+  if (transient) bytes = Math.floor(bytes / 2);
   millicores = Math.min(millicores - input.pending.millicores, input.envelope.millicores);
   requireSafe(expiresAt > now && bytes > 0 && millicores > 0, "no current resource authority");
   const projects = Object.fromEntries(

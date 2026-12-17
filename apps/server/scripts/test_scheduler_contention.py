@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 import agent_capacity_office as office
 import agent_capacity_scheduler as scheduler
 import office_launch_broker as broker
+from test_office_launch import CLEAR
 
 
 MACHINE = "Office-1"
@@ -192,6 +193,7 @@ sys.exit(client.main(['--reserved', GEN, 'test', '.3', '1', '--',
                 sock.settimeout(3)
                 request = json.loads(sock.recv(256))
                 report = dict(generation=generation, protocol=121, mode="idle", pressure=False,
+                              ioPressureV1=CLEAR, ioHistory={"at": time.monotonic()},
                               unknown=False, pending=False, hold=False, busy=False, active=[],
                               limits=[49, 50], boot=BOOT, budget=53, mono=time.monotonic(),
                               host=dict(ts=time.time()))

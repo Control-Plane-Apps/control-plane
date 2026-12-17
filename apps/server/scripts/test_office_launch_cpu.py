@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import agent_capacity_office as office
 import agent_capacity_scheduler as scheduler
 import office_launch_broker as broker
+from test_office_launch import CLEAR
 
 
 class LaunchCPU(unittest.TestCase):
@@ -23,6 +24,7 @@ class LaunchCPU(unittest.TestCase):
             receipt = root / "receipt"
             generation = "ab" * 16
             report = dict(generation=generation, protocol=121, mode="idle", pressure=False,
+                          ioPressureV1=CLEAR, ioHistory={"at": time.monotonic()},
                           unknown=False, pending=False, hold=False, busy=False, active=[],
                           limits=[49, 50], boot="boot", budget=53, mono=time.monotonic(),
                           host={"ts": time.time()})

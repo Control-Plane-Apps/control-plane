@@ -65,6 +65,10 @@ function expectRefusal(remote: PlacementCandidate, at: number, reason: string) {
 describe("routing from a controller publication", () => {
   const host = office(now).source.before.host;
   for (const [name, change] of [
+    ["I/O evidence expires", { ioHistory: { at: 95 } }],
+    ["combined pressure closes", { pressure: true }],
+    ["I/O evidence is missing", { ioPressureV1: undefined }],
+    ["I/O persists", { ioPressureV1: { ...office(now).source.before.ioPressureV1, sustained: true } }],
     ["gaming starts", { host: { ...host, game: 1 } }],
     ["CI requests the host", { pending: true }],
     ["the host sample is from another boot", { host: { ...host, boot: "old" } }],
@@ -95,7 +99,11 @@ describe("routing from a controller publication", () => {
         const source = { ...input.source, before: report, after: structuredClone(report) };
         expect(() => publish({ ...input, source })).toThrow();
         const revoked = read();
-        expect(revoked).toMatchObject({ state: "unsafe", sampledAt: now });
+        expect(revoked).toMatchObject({
+          state: "unsafe",
+          sampledAt: now,
+          available: { bytes: 0, millicores: 0 },
+        });
         expectRefusal(candidate(revoked, now), now, "unsafe");
       } finally {
         NodeFS.rmSync(dir, { recursive: true, force: true });

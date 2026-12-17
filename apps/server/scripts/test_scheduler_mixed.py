@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import office_launch_broker as broker
 import test_scheduler_contention as fixture
+from test_office_launch import CLEAR
 
 
 class MixedProjects(unittest.TestCase):
@@ -51,11 +52,12 @@ class MixedProjects(unittest.TestCase):
         demand.limits.return_value = (3 * gib, 5 * gib)
         demand.decide.return_value = ("idle", 3 * gib)
         report = dict(generation=generation, protocol=121, mode="idle", pressure=False,
+                      ioPressureV1=CLEAR, ioHistory={"at": time.monotonic()},
                       unknown=False, pending=False, hold=False, busy=False, active=[],
                       limits=list(demand.limits()), boot=fixture.BOOT, budget=6 * gib,
                       mono=time.monotonic(), host=dict(ts=time.time()))
         demand.read_json.return_value = report
-        demand.sample.side_effect = lambda other: dict(
+        demand.sample.side_effect = lambda other, history: dict(
             report, dev=gib, used=gib, protected=other["service"]["growth"], swap_charge=0)
 
         def attempt(pid):

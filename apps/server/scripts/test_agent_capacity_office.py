@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import agent_capacity_office as office
+from test_office_launch import CLEAR
 
 G = office.G
 
@@ -34,6 +35,7 @@ class Fixture(unittest.TestCase):
                       available=50 * G, used=G, dev=G, swap_charge=0, swap=5 * G,
                       protected=G + G // 2, external=0, scopes=0, direct=0, ci_growth=0,
                       hold=False, active=[], busy=False, pending=False, pressure=False,
+                      ioPressureV1=CLEAR, ioHistory={"at": 98},
                       unknown=False, peaks={}, charged={}, cap=48 * G, limits=[47 * G, 48 * G])
         self.d = Mock(STATUS=Path("/fixture/status"), HOST=Path("/fixture/host"))
         self.d.HOLD.lstat.side_effect = FileNotFoundError
@@ -45,6 +47,7 @@ class Fixture(unittest.TestCase):
         self.d.decide.side_effect = lambda s: ("idle", self.r["cap"])
         self.d.sample.side_effect = lambda **kw: self.r.copy()
         self.c = Mock()
+        self.mock(office, "live_io", lambda: CLEAR)
         self.mock(office, "BOOT", Mock(read_text=lambda: self.boot))
         self.mock(office.socket, "gethostname", lambda: self.owner["machine"])
         self.mock(office, "read", self.read)
