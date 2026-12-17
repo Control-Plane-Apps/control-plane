@@ -1,18 +1,19 @@
 import { assert, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
+import { MessageId, ProjectId, ThreadId, TurnId } from "./baseSchemas.ts";
 import { OrchestrationAgentMessageSource } from "./orchestration.ts";
 
 const source = {
   kind: "agent",
-  threadId: "worker",
+  threadId: ThreadId.make("worker"),
   linkedResult: {
     machineId: "machine",
-    projectId: "project",
-    requestId: "request",
-    turnId: "turn",
-    recipient: "manager",
+    projectId: ProjectId.make("project"),
+    requestId: MessageId.make("request"),
+    turnId: TurnId.make("turn"),
+    recipient: ThreadId.make("manager"),
   },
-};
+} satisfies OrchestrationAgentMessageSource;
 
 const wire = Schema.fromJsonString(OrchestrationAgentMessageSource);
 const decode = Schema.decodeUnknownSync(wire);
