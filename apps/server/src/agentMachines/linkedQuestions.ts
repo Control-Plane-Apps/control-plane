@@ -109,9 +109,9 @@ const refreshQuestions = Effect.fnUntraced(function* (
   const detail = Option.getOrUndefined(yield* machines.thread(binding.machineId, worker, 2));
   if (!detail || !(yield* matches)) return "";
   const open = linkedQuestions(worker, binding, detail);
-  return open.length
-    ? ["Questions for the user from " + worker + ":", ...open.map((q) => "- " + q)].join("\n")
-    : "";
+  // Keep each question separate so a large sibling cannot hide it in a
+  // truncated block or splice the text of two different questions together.
+  return open.map((question) => `Questions for the user from ${worker}:\n- ${question}`);
 });
 
 // Each deadline covers both placement reads and the peer RPC. One stalled
@@ -143,7 +143,7 @@ export function refreshBatchQuestions(
         Effect.orElseSucceed(() => ""),
       ),
     { concurrency: "unbounded" },
-  );
+  ).pipe(Effect.map((groups) => groups.flat()));
 }
 
 const omission = "\n[Middle omitted. Verify the full text before acting.]\n";
@@ -161,7 +161,7 @@ function fitSection(text: string, limit: number) {
 }
 
 // A refreshed question can be much longer than its queued snapshot. Count the
-// final correction and all separators before sharing space among workers.
+// final correction and all separators before sharing space among questions.
 export function linkedResultInput(
   body: string,
   withoutDigest: string,
