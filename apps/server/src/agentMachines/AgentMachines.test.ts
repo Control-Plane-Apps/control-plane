@@ -521,7 +521,15 @@ describe("AgentMachines.manage unlink and check", () => {
     },
   );
 
-  it.effect("keeps managers on the original machine even when a worker handoff is pending", () => {
+  const ordinarySend = {
+    messageId: "ordinary",
+    text: "Continue",
+    replyTo: "coordinator",
+    queuedAt: TEST_NOW,
+  };
+  const managedSend = { ...ordinarySend, messageId: "managed", managedOneOff: true };
+
+  it.effect("blocks moves for managers and workers with pending managed sends", () => {
     const h = harness({
       placement: {
         agentPlacement: {
@@ -599,6 +607,27 @@ describe("AgentMachines.manage unlink and check", () => {
           }
           expect(h.peer.requests).toHaveLength(before);
           expect(Option.getOrThrow(yield* store.get(threadId))).toEqual(record);
+
+          const worker = { ...record, manager: false, queuedSends: [ordinarySend, managedSend] };
+          yield* store.put(worker);
+          const waiting = (yield* machines.manage({ action: "check" })).waitingAgents?.[0];
+          expect(waiting).toMatchObject({ destinations: [], canResume: phase !== "committed" });
+          expect(waiting?.activationDestination).toBeUndefined();
+          const requestCount = h.peer.requests.length;
+          expect(yield* Effect.result(move)).toMatchObject({
+            _tag: "Failure",
+            failure: { detail: expect.stringContaining("queued manager messages") },
+          });
+          expect(h.peer.requests).toHaveLength(requestCount);
+          expect(Option.getOrThrow(yield* store.get(threadId))).toEqual(worker);
+          if (!phase) {
+            yield* machines.manage({ action: "resume", threadId, waitId });
+            expect(Option.getOrThrow(yield* store.get(threadId))).toMatchObject({
+              machineId: "env-mini",
+              waitId: null,
+              queuedSends: worker.queuedSends,
+            });
+          }
         }
         yield* store.put(manager);
         yield* machines.manage({ action: "resume", threadId, waitId });
@@ -838,6 +867,7 @@ describe("AgentMachines.manage unlink and check", () => {
             makeRecord({
               machineId: "env-mini",
               homeProjectId: project.id,
+              queuedSends: [ordinarySend],
               waitId,
               workspacePosition: { root: "/source", branch: "feature", commit: "a".repeat(40) },
             }),
@@ -934,6 +964,7 @@ describe("AgentMachines.manage unlink and check", () => {
           expect((yield* get).waitId).toBeNull();
           expect((yield* get).lastResumedWaitId).toBe(waitId);
           expect((yield* get).handoffContext).toBeNull();
+          expect((yield* get).queuedSends).toEqual([ordinarySend]);
           expect(commandIds).toEqual([
             `cp-handoff-fence:${waitId}:${shell.updatedAt}`,
             `cp-handoff-create:${waitId}`,

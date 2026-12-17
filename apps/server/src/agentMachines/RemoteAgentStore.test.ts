@@ -202,6 +202,10 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
         managedPeerCreatedAt: iso(NOW - DAY_MS),
         managedMachineId: "env-mini",
         managedPeerProjectId: "peer-project",
+        managedManagerCreatedAt: iso(NOW - 2 * DAY_MS),
+        managedManagerPeerCreatedAt: iso(NOW - 2 * DAY_MS + 500),
+        managedManagerMachineId: "manager-machine",
+        managedManagerPeerProjectId: "manager-project",
         messageId: "cp-remote:req-2",
         text: "Then run the tests",
         replyTo: "coordinator",
@@ -276,6 +280,10 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
             { managedPeerCreatedAt: 123 },
             { managedMachineId: false },
             { managedPeerProjectId: null },
+            { managedManagerCreatedAt: 123 },
+            { managedManagerPeerCreatedAt: false },
+            { managedManagerMachineId: null },
+            { managedManagerPeerProjectId: [] },
           ].map((fields) => ({ ...original, queuedSends: [{ ...legacySend, ...fields }] })),
         ];
         for (const agent of invalid) {
