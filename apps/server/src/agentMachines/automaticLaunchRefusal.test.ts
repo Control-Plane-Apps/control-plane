@@ -16,7 +16,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { TerminalManager } from "../terminal/Manager.ts";
 import { makeGitVcsDriverCore } from "../vcs/GitVcsDriverCore.ts";
 import { AgentAdmission, evaluateCapacity } from "./admission.ts";
-import { AutomaticCheckout, officeLaunch } from "./officeLaunch.ts";
+import { AutomaticCheckout, OfficeLaunchPreflight, officeLaunch } from "./officeLaunch.ts";
 
 const hostname = vi.hoisted(() => vi.fn(() => "office-1"));
 afterEach(() => {
@@ -40,6 +40,8 @@ const refusals = [
 ] as const;
 
 function fixture(refusal: (typeof refusals)[number], machine = "Office-1") {
+  const prefix = machine === "Office-1" ? "office1" : "nickpc";
+  const launcher = `/usr/local/lib/${prefix}-memory/office_launch.py`;
   let recovered = false;
   const atBroker = refusal === "broker denied" || refusal === "generation changed";
   const inspect = (id: string) =>
@@ -73,7 +75,7 @@ function fixture(refusal: (typeof refusals)[number], machine = "Office-1") {
       const { args } = command;
       const wrapped = command.command === "/usr/bin/python3";
       if (wrapped) {
-        expect(args.slice(0, 2)).toEqual(["-IB", "/usr/local/lib/office1-memory/office_launch.py"]);
+        expect(args.slice(0, 2)).toEqual(["-IB", launcher]);
         expect(args.slice(2, 7)).toEqual(["checkout", "1", "5", "--", "/usr/bin/git"]);
         attempts.push("checkout");
       }
@@ -110,7 +112,7 @@ function fixture(refusal: (typeof refusals)[number], machine = "Office-1") {
         expect(argv).toEqual([
           "/usr/bin/python3",
           "-IB",
-          "/usr/local/lib/office1-memory/office_launch.py",
+          launcher,
           "setup",
           "1",
           "30",
@@ -140,6 +142,11 @@ function fixture(refusal: (typeof refusals)[number], machine = "Office-1") {
   );
   const layer = Layer.mergeAll(
     Layer.succeed(HostProcessPlatform, "linux"),
+    Layer.succeed(OfficeLaunchPreflight, (profile) =>
+      Effect.sync(() => {
+        expect(profile).toEqual({ machine, launcher, socket: `/run/${prefix}-reserve.sock` });
+      }),
+    ),
     Layer.mock(AgentAdmission)({ inspect }),
     Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
     Layer.mock(TerminalManager)({ open, write }),
@@ -216,35 +223,20 @@ describe("Office launch command construction", () => {
 
 describe("Office automatic launch boundaries", () => {
   for (const host of ["office-2", "nickpc"]) {
-    it.effect(`fails closed on ${host} without a supported broker even with a fresh offer`, () => {
+    it.effect(`guards checkout and setup on ${host} with a supported broker`, () => {
       hostname.mockReturnValue(host);
       const f = fixture("missing", "Office-2");
       f.recover();
       return Effect.gen(function* () {
         const git = yield* makeGitVcsDriverCore();
         const runner = yield* Setup.make;
-        const checkoutResult = yield* git
+        yield* git
           .createWorktree(checkout)
-          .pipe(
-            Effect.provideService(AutomaticCheckout, { projectId: setup.projectId }),
-            Effect.result,
-          );
-        const setupResult = yield* Effect.result(runner.runForThread(setup));
-        expect(checkoutResult).toMatchObject({
-          _tag: "Failure",
-          failure: { _tag: "GitCommandError" },
-        });
-        expect(setupResult).toMatchObject({
-          _tag: "Failure",
-          failure: { _tag: "ProjectSetupScriptOperationError" },
-        });
-        expect(f.mutations).toEqual([]);
-        expect(f.attempts).toEqual([]);
-        expect(f.open).not.toHaveBeenCalled();
-        expect(f.write).not.toHaveBeenCalled();
-        expect(f.scripts).toEqual([]);
-        yield* git.createWorktree(checkout);
-        expect(f.mutations).toEqual(["manual"]);
+          .pipe(Effect.provideService(AutomaticCheckout, { projectId: setup.projectId }));
+        expect(yield* runner.runForThread(setup)).toMatchObject({ status: "started" });
+        expect(f.mutations).toEqual(["guarded"]);
+        expect(f.attempts).toEqual(["checkout"]);
+        expect(f.scripts).toEqual(["guarded"]);
       }).pipe(Effect.provide(f.layer));
     });
   }
