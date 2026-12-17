@@ -506,10 +506,7 @@ describe("ProviderAuthService", () => {
           }),
         );
         assert.instanceOf(error, ProviderSetupError);
-        assert.strictEqual(
-          error.operation,
-          boundary === "dispatch" ? "stopSessions" : "authorizePhaseLogout",
-        );
+        assert.strictEqual(error.operation, "authorizePhaseLogout");
         assert.deepStrictEqual(actions, ["close-gate", "list-bindings", "list-sessions"]);
       }),
     );

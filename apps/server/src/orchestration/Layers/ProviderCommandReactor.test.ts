@@ -208,6 +208,9 @@ describe("ProviderCommandReactor", () => {
 
   async function createHarness(input?: {
     readonly loseSessionBeforeRouting?: boolean;
+    readonly logoutStop?: (
+      check?: Effect.Effect<boolean>,
+    ) => Effect.Effect<void, ProviderAdapterRequestError>;
     readonly afterLogout?: Effect.Effect<void>;
     readonly phaseCommand?: "native" | "fallback" | "logout";
     readonly commandEvents?: Stream.Stream<ProviderRuntimeEvent>;
@@ -571,7 +574,8 @@ describe("ProviderCommandReactor", () => {
                         subscribe: () => Stream.empty,
                         isLogoutPrompt: (text: string, attachments: boolean) =>
                           !attachments && text.trim() === "/logout",
-                        logout: () => logout(instanceId),
+                        logout: (stopSessions) =>
+                          stopSessions.pipe(Effect.andThen(() => logout(instanceId))),
                       },
                     };
                   }),
@@ -611,7 +615,10 @@ describe("ProviderCommandReactor", () => {
                   interruptTurn,
                   respondToRequest: unsupported,
                   respondToUserInput: unsupported,
-                  stopSession: (id) => stopSession({ threadId: id }).pipe(Effect.orDie),
+                  stopSession: (id, _reason, check) =>
+                    (input?.logoutStop?.(check) ?? Effect.void).pipe(
+                      Effect.andThen(() => stopSession({ threadId: id }).pipe(Effect.orDie)),
+                    ),
                   listSessions: () => Effect.succeed(runtimeSessions),
                   hasSession: (id) =>
                     Effect.gen(function* () {
@@ -864,6 +871,7 @@ describe("ProviderCommandReactor", () => {
       | "promotion"
       | "human",
     command?: "native" | "fallback" | "logout",
+    sessionStop?: "late Stop" | "ordinary error" | "human",
   ) =>
     Effect.gen(function* () {
       const starting = yield* Deferred.make<void>();
@@ -898,6 +906,25 @@ describe("ProviderCommandReactor", () => {
             reserve: () => Effect.succeed(() => Effect.succeed(null)),
             reconcile: () => Effect.succeed(false),
           }),
+          ...(sessionStop
+            ? {
+                logoutStop: (check?: Effect.Effect<boolean>) =>
+                  Effect.gen(function* () {
+                    if (sessionStop === "human") {
+                      expect(check).toBeUndefined();
+                      return;
+                    }
+                    yield* pause;
+                    const allowed = check ? yield* check : true;
+                    if (allowed && sessionStop !== "ordinary error") return;
+                    return yield* new ProviderAdapterRequestError({
+                      provider: event.provider,
+                      method: "stopSession",
+                      detail: "Session stop failed",
+                    });
+                  }),
+              }
+            : {}),
           afterLogout: Deferred.succeed(outcome, "logout").pipe(Effect.asVoid),
           ...(command ? { phaseCommand: command, commandEvents: Stream.fromPubSub(events) } : {}),
           ...(compact
@@ -914,7 +941,10 @@ describe("ProviderCommandReactor", () => {
             : {}),
           loseSessionBeforeRouting: timing === "during recovery",
           duringRouting:
-            timing === "human" || timing === "during startup" || timing === "during recovery"
+            sessionStop ||
+            timing === "human" ||
+            timing === "during startup" ||
+            timing === "during recovery"
               ? Effect.void
               : Effect.suspend(() =>
                   command === "fallback" && ++routes === 1 ? Effect.void : pause,
@@ -988,6 +1018,19 @@ describe("ProviderCommandReactor", () => {
         commandId: CommandId.make("pin"),
         threadId: managerId,
       });
+      if (sessionStop) {
+        const active = {
+          threadId: replacement,
+          provider: event.provider,
+          providerInstanceId: event.providerInstanceId,
+          runtimeMode: "approval-required" as const,
+          status: "ready" as const,
+          createdAt,
+          updatedAt: createdAt,
+        };
+        harness.runtimeSessions.push(active);
+        yield* harness.sessionDirectory.upsert({ ...active, status: "running" });
+      }
       const action = compact ? "/compact" : command === "logout" ? "/logout" : "Verify";
       if (compact)
         yield* dispatch({
@@ -1024,6 +1067,7 @@ describe("ProviderCommandReactor", () => {
           compact ? "compacted" : command === "logout" ? "logout" : "sent",
         );
         yield* Effect.promise(harness.drain);
+        if (sessionStop) expect(harness.stopSession).toHaveBeenCalledTimes(1);
         expect(harness.logout).toHaveBeenCalledTimes(command === "logout" ? 1 : 0);
         expect(harness.compactThread).toHaveBeenCalledTimes(command === "native" ? 1 : 0);
         expect(harness.sendTurn).toHaveBeenCalledTimes(!command || command === "fallback" ? 1 : 0);
@@ -1184,7 +1228,7 @@ describe("ProviderCommandReactor", () => {
       yield* Deferred.succeed(release, undefined);
       const result = yield* Deferred.await(outcome);
       yield* Effect.promise(harness.drain);
-      const eligible = timing === "unchanged" || timing === "unpinned";
+      const eligible = !sessionStop && (timing === "unchanged" || timing === "unpinned");
       expect(result).toBe(eligible ? "sent" : "failed");
       expect(harness.logout).not.toHaveBeenCalled();
       expect(harness.compactThread).not.toHaveBeenCalled();
@@ -1198,6 +1242,19 @@ describe("ProviderCommandReactor", () => {
           yield* sql`SELECT thread_id FROM projection_thread_activities
           WHERE kind='provider.turn.start.failed' AND json_extract(payload_json,'$.requestId')=${messageId}`,
         ).toEqual([{ thread_id: threadId }]);
+      }
+      if (sessionStop) {
+        expect(harness.stopSession).not.toHaveBeenCalled();
+        const refused = sessionStop === "late Stop";
+        expect(
+          yield* sql`SELECT status FROM projection_thread_sessions WHERE thread_id=${threadId}`,
+        ).toEqual(refused ? [] : [{ status: "error" }]);
+        expect(
+          yield* sql`SELECT summary FROM projection_thread_activities
+          WHERE kind='provider.turn.start.failed' AND json_extract(payload_json,'$.requestId')=${messageId}`,
+        ).toEqual([
+          { summary: refused ? "Provider sign-out withheld" : "Provider turn start failed" },
+        ]);
       }
       const saved = yield* sql<{
         attempt: number;
@@ -1235,6 +1292,15 @@ describe("ProviderCommandReactor", () => {
     (change) => runPhase(change).pipe(Effect.asVoid),
   );
   registerFinalStopCases((role) => runPhase(role));
+  effectIt.effect.each(["late Stop", "ordinary error", "human"] as const)(
+    "logout session dispatch (%s)",
+    (scenario) =>
+      runPhase(
+        scenario === "human" ? "human" : scenario === "late Stop" ? "manager" : "unchanged",
+        "logout",
+        scenario,
+      ).pipe(Effect.asVoid),
+  );
   registerPhaseLogoutCases((change) =>
     runPhase(change, "logout").pipe(
       Effect.map((result) => ({

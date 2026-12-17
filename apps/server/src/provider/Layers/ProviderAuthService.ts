@@ -8,6 +8,13 @@ import { ProviderInstanceRegistry } from "../Services/ProviderInstanceRegistry.t
 import { ProviderService } from "../Services/ProviderService.ts";
 import { ProviderSessionDirectory } from "../Services/ProviderSessionDirectory.ts";
 
+const phaseLogoutRefusal = (instanceId: ProviderInstanceId) =>
+  new ProviderSetupError({
+    instanceId,
+    operation: "authorizePhaseLogout",
+    detail: "Approved phase stopped or ownership changed before sign-out.",
+  });
+
 export const makeProviderAuthService = Effect.gen(function* () {
   const registry = yield* ProviderInstanceRegistry;
   const providers = yield* ProviderService;
@@ -63,9 +70,19 @@ export const makeProviderAuthService = Effect.gen(function* () {
       (threadId) =>
         Effect.gen(function* () {
           if (checkPhase) yield* checkPhase;
-          yield* providers.stopSession({ threadId }, undefined, beforeDispatch).pipe(
+          // Routing and adapter locks can both delay dispatch. Preserve the actual
+          // refusal even if authority changes again before the stop error returns.
+          let refusal: ProviderSetupError | undefined;
+          const authorizeStop = beforeDispatch?.pipe(
+            Effect.map((allowed) => {
+              if (!allowed) refusal = phaseLogoutRefusal(instanceId);
+              return allowed;
+            }),
+          );
+          yield* providers.stopSession({ threadId }, undefined, authorizeStop).pipe(
             Effect.mapError(
               () =>
+                refusal ??
                 new ProviderSetupError({
                   instanceId,
                   operation: "stopSessions",
@@ -118,15 +135,7 @@ export const makeProviderAuthService = Effect.gen(function* () {
         }
         const checkPhase = input.phaseAuthorized?.pipe(
           Effect.flatMap((allowed) =>
-            allowed
-              ? Effect.void
-              : Effect.fail(
-                  new ProviderSetupError({
-                    instanceId: input.instanceId,
-                    operation: "authorizePhaseLogout",
-                    detail: "Approved phase stopped or ownership changed before sign-out.",
-                  }),
-                ),
+            allowed ? Effect.void : Effect.fail(phaseLogoutRefusal(input.instanceId)),
           ),
         );
         if (checkPhase) yield* checkPhase;
