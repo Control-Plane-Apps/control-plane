@@ -21,6 +21,7 @@ import * as Effect from "effect/Effect";
 import { replaceDecision } from "../../scripts/publish-agent-capacity.ts";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { TestClock } from "effect/testing";
@@ -40,6 +41,7 @@ import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
 
+const encodeDecision = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const peak = 256 * 1024 ** 2;
 const environmentId = EnvironmentId.make("reactor-test");
 
@@ -50,7 +52,7 @@ const publish = (bytes: number, millicores: number) =>
     const sampledAt = DateTime.toEpochMillis(yield* DateTime.now);
     replaceDecision(
       path.join(stateDir, "agent-capacity.json"),
-      JSON.stringify({
+      encodeDecision({
         environmentId,
         machine: "fixture",
         boot: "fixture",
