@@ -490,7 +490,7 @@ else if (context.childVersion === "3.0.0") {
     15_000,
   );
 
-  it.effect("commits only after the trial reports prepared", () =>
+  it.effect("delivers acceptance before shutdown and commits after preparation", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -509,8 +509,13 @@ if (context.update?.status === "pending") {
     if (message.type === "committed") process.exit(0);
   });
 } else if (context.update === undefined) {
+  process.on("message", (message) => {
+    if (message.type !== "update-accepted") process.exit(1);
+    setImmediate(() => {
+      require("node:fs").writeFileSync(${encodedDatabasePath} + ".complete", message.updateId);
+    });
+  });
   process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: ${encodedDatabasePath} });
-  setInterval(() => {}, 1_000);
 } else {
   process.exit(0);
 }
@@ -541,6 +546,7 @@ if (context.update?.status === "pending") {
       const state = yield* Effect.promise(() => readServiceState(statePath));
       assert.equal(state.activeVersion, "1.1.0");
       assert.equal(state.update?.status, "committed");
+      assert.equal(yield* fs.readFileString(databasePath + ".complete"), state.update?.id);
     }),
   );
 
