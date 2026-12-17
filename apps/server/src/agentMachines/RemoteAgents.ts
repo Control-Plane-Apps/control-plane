@@ -39,7 +39,7 @@ import { PeerError, type PeerCommand } from "./AgentMachineClient.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
-import { isCapacityShortage } from "./admissionRefill.ts";
+import { capacityWake } from "./admissionRefill.ts";
 import { placeAgent, type PlacementDecision } from "./placement.ts";
 import {
   isThreadBusy,
@@ -58,7 +58,7 @@ import { agentPeerMessageId, type agentCreateIds } from "../orchestration/agentP
 
 export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("RemoteAgentError", {
   detail: Schema.String,
-  capacityDeferred: Schema.optionalKey(Schema.Literal(true)),
+  capacityDeferred: Schema.optional(Schema.Literals([true, "publication"])),
   lifecycleRefused: Schema.optionalKey(Schema.Literal(true)),
   turnRefused: Schema.optionalKey(Schema.Literal(true)),
   /**
@@ -84,9 +84,7 @@ export function isRemotePeerRequestId(messageId: string): boolean {
 
 const unavailable = (label: string, error: PeerError) =>
   new RemoteAgentError({
-    ...(error.kind === "deferred" && isCapacityShortage(error.detail)
-      ? { capacityDeferred: true as const }
-      : {}),
+    ...(error.kind === "deferred" ? { capacityDeferred: capacityWake(error.detail) } : {}),
     ...(error.kind === "unauthorized" ||
     error.code === "missing-route" ||
     error.kind === "turn-refused"
@@ -1219,7 +1217,7 @@ const make = Effect.gen(function* () {
             new RemoteAgentError({
               detail: error.detail,
               stage: "start",
-              ...(error.capacityDeferred ? { capacityDeferred: true as const } : {}),
+              ...(error.capacityDeferred ? { capacityDeferred: error.capacityDeferred } : {}),
             }),
         ),
       );

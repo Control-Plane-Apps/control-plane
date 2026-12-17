@@ -325,20 +325,20 @@ describe("priority order", () => {
 describe("placement deferral", () => {
   it("only waits for shortages within the allowed destinations", () => {
     const busy = { ...local(), ineligibleReason: CPU_SHORTAGE, capacity: null };
-    const unsafe = { ...local(), ineligibleReason: "capacity controller: unsafe", capacity: null };
+    const held = { ...local(), ineligibleReason: "capacity controller: hold", capacity: null };
     const peer = mini(0, MEMORY_SHORTAGE);
     for (const decision of [
       place({ mode: "local" }, [busy]),
-      place({ mode: "balanced" }, [unsafe, peer]),
-      place({ mode: "single", singleMachineId: "mini", allowLocalFallback: false }, [unsafe, peer]),
-      place({ mode: "priority", machineOrder: ["mini"] }, [unsafe, peer]),
+      place({ mode: "balanced" }, [held, peer]),
+      place({ mode: "single", singleMachineId: "mini", allowLocalFallback: false }, [held, peer]),
+      place({ mode: "priority", machineOrder: ["mini"] }, [held, peer]),
       place({ mode: "balanced" }, [local(), peer], "mini"),
     ])
       expect(decision).toMatchObject({ kind: "rejected", capacityDeferred: true });
     for (const decision of [
-      place({ mode: "local" }, [unsafe, peer]),
-      place({ mode: "balanced", machines: { mini: machine("Mac Mini", 0) } }, [unsafe, peer]),
-      place({ mode: "priority", machineOrder: ["local"] }, [unsafe, peer]),
+      place({ mode: "local" }, [held, peer]),
+      place({ mode: "balanced", machines: { mini: machine("Mac Mini", 0) } }, [held, peer]),
+      place({ mode: "priority", machineOrder: ["local"] }, [held, peer]),
       place({ mode: "single", singleMachineId: "mini", allowLocalFallback: false }, [
         busy,
         mini(0, "offline"),

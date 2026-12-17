@@ -31,7 +31,7 @@ import { AgentCreateLock, PlacedManagerAuthority, type ValidatedPlacedManager } 
 import { McpServer } from "effect/unstable/ai";
 
 import { AgentAdmission } from "../../../agentMachines/admission.ts";
-import { isCapacityShortage } from "../../../agentMachines/admissionRefill.ts";
+import { capacityWake } from "../../../agentMachines/admissionRefill.ts";
 import { type RemoteAgentRecord } from "../../../agentMachines/RemoteAgentStore.ts";
 import {
   RemoteAgentError,
@@ -109,8 +109,16 @@ const readFailed = (cause: unknown) =>
   new AgentToolFailedError({ detail: "Could not read this Project's threads.", cause });
 
 // Only typed deferrals can park a live tool invocation. An uncertain peer
-// response, a durable rejection and a closed safety gate always return.
-class CapacityWait extends AgentToolFailedError {}
+// response, a durable rejection and an explicit hold always return.
+class CapacityWait extends AgentToolFailedError {
+  readonly wake: true | "publication";
+  constructor(detail: string, wake: true | "publication") {
+    super({ detail });
+    this.wake = wake;
+  }
+}
+const capacityFailure = (detail: string, wake?: true | "publication") =>
+  wake ? new CapacityWait(detail, wake) : new AgentToolFailedError({ detail });
 const isCapacityWait = Schema.is(Schema.instanceOf(CapacityWait));
 
 const START_FAILED = "Could not start the agent.";
@@ -173,11 +181,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
       Effect.catchCause((cause) => {
         const error = Cause.findErrorOption(cause);
         if (Option.isSome(error) && error.value._tag === "AgentCapacityDeferred")
-          return Effect.fail(
-            isCapacityShortage(error.value.detail)
-              ? new CapacityWait({ detail: error.value.detail })
-              : new AgentToolFailedError({ detail: error.value.detail }),
-          );
+          return Effect.fail(capacityFailure(error.value.detail, capacityWake(error.value.detail)));
         return Option.isSome(error) && isPreviouslyRejected(error.value)
           ? Effect.fail(
               new AgentToolFailedError({
@@ -374,9 +378,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
   });
 
   const toolFailed = (error: RemoteAgentError) =>
-    error.capacityDeferred
-      ? new CapacityWait({ detail: error.detail })
-      : new AgentToolFailedError({ detail: error.detail });
+    capacityFailure(error.detail, error.capacityDeferred);
 
   /** The Project's coordinator, or the caller when it is the coordinator or the thread is gone. */
   const resolveCoordinator = Effect.fn("AgentsToolkit.resolveCoordinator")(function* (
@@ -755,11 +757,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
                 requested: named,
               })
               .pipe(Effect.mapError((error) => new AgentToolFailedError({ detail: error.detail })));
-            if (plan.decision.kind === "rejected") {
-              if (plan.decision.capacityDeferred)
-                return yield* new CapacityWait({ detail: plan.decision.detail });
-              return yield* new AgentToolFailedError({ detail: plan.decision.detail });
-            }
+            if (plan.decision.kind === "rejected")
+              return yield* capacityFailure(plan.decision.detail, plan.decision.capacityDeferred);
             if (
               recorded &&
               (plan.decision.machineId !== recorded ||
@@ -945,7 +944,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
         return yield* admission.refill.retry(attempt, (error) => {
           if (!isCapacityWait(error)) return false;
           retrying = true;
-          return true;
+          return error.wake;
         });
       }),
 

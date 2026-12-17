@@ -5,7 +5,7 @@
  *
  * @module placement
  */
-import { isCapacityShortage } from "./admissionRefill.ts";
+import { isCapacityShortage, needsPublication } from "./admissionRefill.ts";
 import type { Offer } from "./admission.ts";
 import { LOCAL_AGENT_MACHINE, type AgentPlacementSettings } from "@t3tools/contracts";
 
@@ -26,9 +26,13 @@ export type PlacementDecision =
       /** Set when the choice is not what the settings asked for. */
       readonly note?: string;
     }
-  | { readonly kind: "rejected"; readonly detail: string; readonly capacityDeferred?: true };
+  | {
+      readonly kind: "rejected";
+      readonly detail: string;
+      readonly capacityDeferred?: true | "publication";
+    };
 
-// Only consider shortages on destinations the caller could actually use.
+// Only consider temporary refusals on destinations the caller could actually use.
 // Never classify the final user-facing detail, which may include peer labels.
 function rejected(detail: string, allowed: readonly PlacementCandidate[]): PlacementDecision {
   return {
@@ -36,7 +40,9 @@ function rejected(detail: string, allowed: readonly PlacementCandidate[]): Place
     detail,
     ...(allowed.some((entry) => isCapacityShortage(entry.ineligibleReason))
       ? { capacityDeferred: true as const }
-      : {}),
+      : allowed.some((entry) => needsPublication(entry.ineligibleReason))
+        ? { capacityDeferred: "publication" as const }
+        : {}),
   };
 }
 
