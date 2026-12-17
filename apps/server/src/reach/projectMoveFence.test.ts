@@ -8,7 +8,9 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
-import { CommandId, ProjectId } from "@t3tools/contracts";
+import { managerPhases } from "../orchestration/managerPhases.ts";
+import * as Client from "@t3tools/shared/nodeSqliteClient";
+import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts";
 
 import {
   makeScheduleEngineLayer,
@@ -188,4 +190,44 @@ it.effect(
         ]);
       }).pipe(Effect.provide(makeSqlitePersistenceLive(dbPath)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("serializes a manager approval on another connection against a Project move", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "phase-fence-" });
+    const filename = path.join(dir, "synthetic.sqlite");
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const id = ProjectId.make("moving");
+      const approve = (projectId: ProjectId) =>
+        Effect.flatMap(SqlClient.SqlClient, (writer) =>
+          managerPhases(writer).approve({
+            projectId,
+            assignmentId: "assignment",
+            phaseId: "phase",
+            decisionId: "decision",
+            managerId: ThreadId.make("manager"),
+            coordinatorId: ThreadId.make("coordinator"),
+            nextWorkerId: ThreadId.make("worker"),
+            destinationId: "office",
+            action: "work",
+            results: [],
+          }),
+        ).pipe(Effect.provide(Client.layer({ filename })));
+      yield* acquireProjectMoveFence(id, "move");
+      expect((yield* Effect.result(approve(id)))._tag).toBe("Failure");
+      expect(yield* approve(ProjectId.make("other"))).toBeTruthy();
+      expect(yield* sql`SELECT project_id FROM manager_phases`).toEqual([{ project_id: "other" }]);
+      yield* releaseProjectMoveFence(id, "move");
+      expect(yield* approve(id)).toBeTruthy();
+      const rows = yield* sql`SELECT * FROM manager_phases ORDER BY project_id`;
+      expect((yield* Effect.flip(acquireProjectMoveFence(id, "retry"))).message).toMatch(
+        /manager phase history/,
+      );
+      expect(yield* isProjectMoveFenced(id)).toBe(false);
+      expect(yield* sql`SELECT * FROM manager_phases ORDER BY project_id`).toEqual(rows);
+    }).pipe(Effect.provide(makeSqlitePersistenceLive(filename)));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

@@ -42,6 +42,7 @@ import { makeMoveProgress } from "./projectMoveProgress.ts";
 import { makeProjectMoveData } from "./projectMoveData.ts";
 import {
   acquireProjectMoveFence,
+  guardManagerPhases,
   releaseProjectMoveFence,
   projectMoveFenceOwner,
 } from "./projectMoveFence.ts";
@@ -496,6 +497,14 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
           );
           return { phase: "preparing", offset };
         }
+        // A receipt may have been fenced by an earlier server without phase guards.
+        // Reverse preflight first releases a tentative return fence on the active owner.
+        if (
+          r &&
+          !["active", "rolled-back"].includes(r.phase) &&
+          !(r.phase === "checking-return" && input.action === "reversePreflight")
+        )
+          yield* guardManagerPhases(sql, projectId);
         const newReceipt: Receipt = {
           project_id: projectId,
           move_id: moveId,
@@ -1011,6 +1020,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
               return yield* refusal("This request does not match the selected checkouts.");
             if (r.phase !== "rolled-back" && (yield* projectMoveFenceOwner(sql, id)) !== r.move_id)
               return yield* refusal("The source fence cannot be confirmed.");
+            if (r.phase !== "rolled-back") yield* guardManagerPhases(sql, id);
             const binding = { projectId: r.peer_project_id, peerProjectId: id, moveId: r.move_id };
             const download = (snapshot: MoveSnapshot) =>
               Effect.gen(function* () {

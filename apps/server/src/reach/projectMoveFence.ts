@@ -315,6 +315,36 @@ const reconcileProjectWriters = (sql: SqlClient.SqlClient, projectId: string) =>
     }
   });
 
+// Phase approvals and trigger/adoption sequences belong to the local event log.
+// Even a terminal row cannot be reconstructed from a portable Project archive.
+export const assertNoManagerPhases = (sql: SqlClient.SqlClient, projectId: string) =>
+  Effect.gen(function* () {
+    const [phase] = yield* sql`SELECT 1 FROM manager_phases WHERE project_id=${projectId} LIMIT 1`;
+    if (phase)
+      return yield* new ProjectMoveFenceError({
+        message: "This Project has manager phase history that cannot be transferred.",
+      });
+  });
+
+// Approval can write directly to SQLite outside the orchestration queue. Install
+// the guard in the fence transaction so it also covers other connections and restarts.
+export const guardManagerPhases = (sql: SqlClient.SqlClient, projectId: string) =>
+  sql.withTransaction(
+    Effect.gen(function* () {
+      yield* sql`CREATE TRIGGER IF NOT EXISTS project_move_phase_insert
+        BEFORE INSERT ON manager_phases
+        WHEN EXISTS (SELECT 1 FROM project_move_fences
+          WHERE project_id=NEW.project_id AND checkout_for_project IS NULL)
+        BEGIN SELECT RAISE(ABORT, 'Project move blocks manager phase approval'); END`;
+      yield* sql`CREATE TRIGGER IF NOT EXISTS project_move_phase_reassign
+        BEFORE UPDATE OF project_id ON manager_phases
+        WHEN EXISTS (SELECT 1 FROM project_move_fences
+          WHERE project_id=NEW.project_id AND checkout_for_project IS NULL)
+        BEGIN SELECT RAISE(ABORT, 'Project move blocks manager phase reassignment'); END`;
+      yield* assertNoManagerPhases(sql, projectId);
+    }),
+  );
+
 export const acquireProjectMoveFence = Effect.fn("projectMoveFence.acquire")(function* (
   projectId: string,
   moveId: string,
@@ -334,6 +364,7 @@ export const acquireProjectMoveFence = Effect.fn("projectMoveFence.acquire")(fun
           message: "Another move holds the Project fence.",
         });
       }
+      if (checkoutForProject === null) yield* guardManagerPhases(sql, projectId);
       yield* reconcileProjectWriters(sql, projectId);
       if (heldSchedules.get(sql)?.(projectId)) {
         return yield* new ProjectMoveFenceError({
