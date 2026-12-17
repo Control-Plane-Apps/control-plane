@@ -11,7 +11,8 @@ import * as Option from "effect/Option";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
-import { ServerConfig } from "../config.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { layerTest as configLayerTest } from "../config.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as Setup from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -80,7 +81,10 @@ function fixture(machine: string) {
   const write = vi.fn(() => Effect.die("Unexpected setup command"));
   const layer = Layer.mergeAll(
     Layer.succeed(HostProcessPlatform, "linux"),
-    Layer.mock(AgentAdmission)({ inspect }),
+    Layer.mock(AgentAdmission)({
+      inspect,
+      refill: { notify: Effect.void, retry: (attempt) => attempt },
+    }),
     Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
     Layer.mock(TerminalManager)({ open, write }),
     Layer.mock(ProjectionSnapshotQuery)({
@@ -107,7 +111,9 @@ function fixture(machine: string) {
         ),
     }),
     ServerSettings.layerTest(),
-    Layer.mock(ServerConfig)({ worktreesDir: "/synthetic" }),
+    configLayerTest("/synthetic", { prefix: "checkout-test" }).pipe(
+      Layer.provide(NodeServices.layer),
+    ),
     NodeCrypto.layer,
     Path.layer,
     FileSystem.layerNoop({}),

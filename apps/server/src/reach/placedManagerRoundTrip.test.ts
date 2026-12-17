@@ -66,6 +66,9 @@ import { AgentCreateLockLive, makePlacedManagerRpc } from "./placedManagerHost.t
 import { PlacedManagerRpc } from "./placedManagerProtocol.ts";
 import { Reach, ReachError, type ReachShape, unlinkedReach } from "./Reach.ts";
 
+const decodeCommand = Schema.decodeUnknownEffect(OrchestrationCommand);
+const encodeDecision = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
 const homeId = ProjectId.make("home-project");
 const peerId = ProjectId.make("peer-project");
 const coordinator = ThreadId.make("coordinator");
@@ -84,7 +87,7 @@ const server = (dir: string, machine: string) =>
                 const demand = { bytes: 1024, millicores: 100 };
                 replaceDecision(
                   `${stateDir}/agent-capacity.json`,
-                  JSON.stringify({
+                  encodeDecision({
                     machine,
                     environmentId: machine,
                     boot: "fixture",
@@ -158,7 +161,7 @@ const toolsFor = Effect.fn("toolsFor")(function* (machine: string, threadId: Thr
         environmentId: EnvironmentId.make(machine),
         providerInstanceId: codex,
         providerSessionId: "synthetic",
-        capabilities: new Set(["agents"]),
+        capabilities: new Set(["agents"] as const),
         issuedAt: 1,
         threadId,
       }),
@@ -221,7 +224,9 @@ const connect = Effect.fn("connect")(function* (
         dispatched.push(command.type);
         if (manager && !capabilities.remoteManagerV1)
           return yield* new PeerError({ kind: "incompatible", detail: "Update Control Plane" });
-        const decoded = Schema.decodeUnknownSync(OrchestrationCommand)(command);
+        const decoded = yield* decodeCommand(command).pipe(
+          Effect.orDie,
+        );
         yield* peerEngine
           .dispatch(decoded, manager ? { remoteManager: manager } : {})
           .pipe(Effect.orDie);

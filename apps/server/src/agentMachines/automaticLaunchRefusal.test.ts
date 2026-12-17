@@ -6,6 +6,7 @@ import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
@@ -18,6 +19,7 @@ import { makeGitVcsDriverCore } from "../vcs/GitVcsDriverCore.ts";
 import { AgentAdmission, evaluateCapacity } from "./admission.ts";
 import { AutomaticCheckout, OfficeLaunchPreflight, officeLaunch } from "./officeLaunch.ts";
 
+const decodeArgs = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 const hostname = vi.hoisted(() => vi.fn(() => "office-1"));
 afterEach(() => {
   hostname.mockReset();
@@ -108,7 +110,7 @@ function fixture(refusal: (typeof refusals)[number], machine = "Office-1") {
         expect(data).not.toContain("synthetic-install");
         const encoded = /'([A-Za-z0-9+/=]+)'\r$/.exec(data)?.[1];
         if (!encoded) throw new Error("Missing setup launch payload");
-        const argv: unknown = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+        const argv = decodeArgs(Buffer.from(encoded, "base64").toString("utf8"));
         expect(argv).toEqual([
           "/usr/bin/python3",
           "-IB",
@@ -147,7 +149,10 @@ function fixture(refusal: (typeof refusals)[number], machine = "Office-1") {
         expect(profile).toEqual({ machine, launcher, socket: `/run/${prefix}-reserve.sock` });
       }),
     ),
-    Layer.mock(AgentAdmission)({ inspect }),
+    Layer.mock(AgentAdmission)({
+      inspect,
+      refill: { notify: Effect.void, retry: (attempt) => attempt },
+    }),
     Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
     Layer.mock(TerminalManager)({ open, write }),
     Layer.mock(ProjectionSnapshotQuery)({

@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import {
   buildTurnoverEvidence,
@@ -6,7 +7,7 @@ import {
 } from "./turnoverEvidence.ts";
 
 function at(seconds: number) {
-  return new Date(Date.UTC(2026, 11, 16, 12, 0, seconds)).toISOString();
+  return DateTime.formatIso(DateTime.makeUnsafe(Date.UTC(2026, 11, 16, 12, 0, seconds)));
 }
 
 function handoff(projectId: string, assignmentId: string, seconds: number) {

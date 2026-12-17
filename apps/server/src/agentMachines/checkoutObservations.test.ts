@@ -8,7 +8,8 @@ import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
-import { ServerConfig } from "../config.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { layerTest as configLayerTest } from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { makeGitVcsDriverCore } from "../vcs/GitVcsDriverCore.ts";
 import {
@@ -81,7 +82,9 @@ it.effect("detects worktree creation and checkout through the Git driver", () =>
         Layer.succeed(HostProcessPlatform, "linux"),
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
         ServerSettings.layerTest(),
-        Layer.mock(ServerConfig)({ worktreesDir: "/synthetic" }),
+        configLayerTest("/synthetic", { prefix: "checkout-test" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
         NodeCrypto.layer,
         Path.layer,
         FileSystem.layerNoop({}),
