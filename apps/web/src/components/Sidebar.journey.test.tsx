@@ -1,4 +1,8 @@
-import { makeRecordingProvider } from "./s4RecordingProvider.testHelper";
+import {
+  makeRecordingProvider,
+  type Connections,
+  type JourneyFixture,
+} from "@t3tools/client-runtime/testing/s4-journey";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
@@ -230,7 +234,6 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type { Connections, JourneyFixture } from "./s4Journey.contract";
 
 // Load the real server fixture through Vitest without compiling the server
 // and its private dependencies as part of the composite web project.

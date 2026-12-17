@@ -1,9 +1,11 @@
 import type { DispatchResult, OrchestrationEvent, ThreadId } from "@t3tools/contracts";
 import type { Context, Fiber } from "effect";
-import type { PendingUserInput } from "@t3tools/client-runtime/pending-requests";
-import type { createThreadEnvironmentAtoms } from "@t3tools/client-runtime/state/threads";
+import type { PendingUserInput } from "../pendingRequests.ts";
+import type { createThreadEnvironmentAtoms } from "../state/threads.ts";
 import type { AtomRegistry } from "effect/unstable/reactivity";
-import type { makeRecordingProvider } from "./s4RecordingProvider.testHelper.ts";
+import { makeRecordingProvider } from "./s4RecordingProvider.testHelper.ts";
+
+export { makeRecordingProvider };
 
 type Destination = {
   threadId: ThreadId;

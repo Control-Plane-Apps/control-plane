@@ -1,5 +1,7 @@
-import type { JourneyFixture } from "../../web/src/components/s4Journey.contract.ts";
-import type { makeRecordingProvider } from "../../web/src/components/s4RecordingProvider.testHelper.ts";
+import type {
+  JourneyFixture,
+  makeRecordingProvider,
+} from "../../../packages/client-runtime/src/testing/s4Journey.ts";
 import type { ProviderServiceShape } from "./provider/Services/ProviderService.ts";
 
 // Check the dynamic Vitest import here so the web project never compiles server source.
