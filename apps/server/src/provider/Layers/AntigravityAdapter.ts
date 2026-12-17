@@ -207,6 +207,10 @@ interface SessionContext {
   readonly turns: Array<{ id: TurnId; items: Array<unknown> }>;
   session: ProviderSession;
   activeTurnId: TurnId | undefined;
+  pendingDispatch?: {
+    readonly interrupt: Deferred.Deferred<void>;
+    readonly dispatched: Deferred.Deferred<void>;
+  };
   promptFiber:
     | Fiber.Fiber<
         EffectAcpSchema.PromptResponse,
@@ -460,6 +464,8 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
           if (checkDispatch) yield* checkDispatch;
           if (context.closed) return;
           context.stopped = true;
+          if (context.pendingDispatch)
+            yield* Deferred.succeed(context.pendingDispatch.interrupt, undefined);
           yield* Effect.gen(function* () {
             yield* cancelRequests(context);
             if (context.promptFiber && !context.disconnected) {
@@ -1010,20 +1016,17 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
 
   const traceTurn = Effect.fn("AntigravityAdapter.runTurn");
   const runTurn: Adapter["sendTurn"] = traceTurn(function* (input, beforeDispatch) {
-    const checkDispatch = beforeDispatch?.pipe(
-      Effect.flatMap((allowed) =>
-        allowed
-          ? Effect.void
-          : Effect.fail(
-              new ProviderAdapterRequestError({
-                provider: PROVIDER,
-                method: "session/prompt",
-                detail: "Approved phase stopped or ownership changed before prompt dispatch.",
-              }),
-            ),
-      ),
-    );
-    if (checkDispatch) yield* checkDispatch;
+    const requireAuthorization = (allowed: boolean) =>
+      allowed
+        ? Effect.void
+        : Effect.fail(
+            new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "session/prompt",
+              detail: "Approved phase stopped or ownership changed before prompt dispatch.",
+            }),
+          );
+    if (beforeDispatch) yield* requireAuthorization(yield* beforeDispatch);
     const context = yield* requireSession(input.threadId);
     if (input.modelSelection && input.modelSelection.instanceId !== options.instanceId) {
       return yield* new ProviderAdapterValidationError({
@@ -1129,9 +1132,25 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             updatedAt: yield* nowIso,
           };
           const dispatched = yield* Deferred.make<void>();
+          const pending = beforeDispatch
+            ? { interrupt: yield* Deferred.make<void>(), dispatched }
+            : undefined;
+          if (pending) context.pendingDispatch = pending;
+          const authorize =
+            beforeDispatch && pending
+              ? Effect.raceFirst(beforeDispatch, Deferred.await(pending.interrupt)).pipe(
+                  Effect.flatMap((allowed) =>
+                    requireAuthorization(
+                      allowed === true &&
+                        !context.stopped &&
+                        !Deferred.isDoneUnsafe(pending.interrupt),
+                    ),
+                  ),
+                )
+              : undefined;
           // Recheck inside the prompt fiber after all queue and configuration waits.
           const fiber = yield* Effect.gen(function* () {
-            if (checkDispatch) yield* checkDispatch;
+            if (authorize) yield* authorize;
             return yield* context.runtime.prompt(
               {
                 prompt: [
@@ -1149,9 +1168,9 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
               },
               {
                 dispatched,
-                ...(checkDispatch
+                ...(authorize
                   ? {
-                      checkDispatch: checkDispatch.pipe(
+                      checkDispatch: authorize.pipe(
                         Effect.mapError((error) =>
                           EffectAcpErrors.AcpRequestError.invalidRequest(error.detail),
                         ),
@@ -1160,7 +1179,16 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                   : {}),
               },
             );
-          }).pipe(Effect.forkIn(context.scope));
+          }).pipe(
+            Effect.catch((error) =>
+              pending &&
+              Deferred.isDoneUnsafe(pending.interrupt) &&
+              !Deferred.isDoneUnsafe(dispatched)
+                ? Effect.succeed({ stopReason: "cancelled" } as const)
+                : Effect.fail(error),
+            ),
+            Effect.forkIn(context.scope),
+          );
           context.promptFiber = fiber;
           // Fiber.join can skip a scope-close waiter when the child is interrupted.
           // Unwrap the Exit after Fiber.await returns.
@@ -1170,8 +1198,14 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
               Effect.flatMap((exit) => exit),
               Effect.asVoid,
             ),
+          ).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                delete context.pendingDispatch;
+              }),
+            ),
           );
-          context.projectBlockSent = true;
+          if (yield* Deferred.isDone(dispatched)) context.projectBlockSent = true;
           return { turn, fiber };
         }),
       );
@@ -1241,9 +1275,15 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
   const interruptTurn: Adapter["interruptTurn"] = (threadId) =>
     Effect.gen(function* () {
       const context = yield* requireSession(threadId);
+      // The send owns promptLock until dispatch. Wake its guard before waiting for that lock.
+      const pending = context.pendingDispatch;
+      const generation = context.generation;
+      if (pending) yield* Deferred.succeed(pending.interrupt, undefined);
       yield* context.promptLock
         .withPermit(
           Effect.gen(function* () {
+            if (context.stopped || (pending && generation !== context.generation)) return;
+            if (pending && !(yield* Deferred.isDone(pending.dispatched))) return;
             yield* cancelRequests(context);
             yield* context.runtime.cancel;
           }),
