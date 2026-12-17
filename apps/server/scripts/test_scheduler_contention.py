@@ -168,7 +168,8 @@ class Contention(unittest.TestCase):
 import sys, office_launch as client
 from test_office_launch import SAMPLE, GEN
 client.socket.gethostname = lambda: 'office-1'
-client.observe = lambda: SAMPLE
+at = float(sys.argv[3])
+client.observe = lambda: dict(SAMPLE, ioHistory={"at": at}, monotonic=at, controllerMono=at)
 client.helper = lambda: None
 client.verify_parent = lambda args: None
 client.preflight = lambda expected: None
@@ -188,12 +189,12 @@ sys.exit(client.main(['--reserved', GEN, 'test', '.3', '1', '--',
         commitments.collect.side_effect = lambda watcher: office.protect(
             dict(service=dict(matched=True, growth=0), unknown=False, boot=BOOT))
 
-        def serve():
+        def serve(at):
             with listener.accept()[0] as sock:
                 sock.settimeout(3)
                 request = json.loads(sock.recv(256))
                 report = dict(generation=generation, protocol=121, mode="idle", pressure=False,
-                              ioPressureV1=CLEAR, ioHistory={"at": time.monotonic()},
+                              ioPressureV1=CLEAR, ioHistory={"at": at},
                               unknown=False, pending=False, hold=False, busy=False, active=[],
                               limits=[49, 50], boot=BOOT, budget=53, mono=time.monotonic(),
                               host=dict(ts=time.time()))
@@ -207,8 +208,9 @@ sys.exit(client.main(['--reserved', GEN, 'test', '.3', '1', '--',
                 return True
 
         def launch(project, allowed):
-            guard = pool.submit(serve)
-            result = subprocess.run([sys.executable, "-B", "-c", program, address, project],
+            at = time.monotonic()
+            guard = pool.submit(serve, at)
+            result = subprocess.run([sys.executable, "-B", "-c", program, address, project, str(at)],
                                     capture_output=True, text=True, timeout=5,
                                     cwd=Path(broker.__file__).parent)
             self.assertEqual(guard.result(), allowed, result.stderr)

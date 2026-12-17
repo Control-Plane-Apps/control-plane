@@ -40,7 +40,7 @@ class Boundary(unittest.TestCase):
                 raise subprocess.CalledProcessError(75, "helper")
 
         @contextmanager
-        def guard(generation):
+        def guard(generation, history):
             self.assertEqual(generation, GEN)
             if fail_at == "broker":
                 raise TimeoutError()
@@ -124,7 +124,7 @@ class Boundary(unittest.TestCase):
                     return b""
                 sock.recv.side_effect = disconnect
                 with patch.object(broker, "verify_destination"), patch.object(broker, "authorize", return_value=dict(generation=GEN, deadline=1)):
-                    broker.guard(sock, 11, 12, {"launchGeneration": GEN}, d, Mock())
+                    broker.guard(sock, 11, 12, {"launchGeneration": GEN, "ioHistory": SAMPLE["ioHistory"]}, d, Mock())
                 sock.sendall.assert_called_once()
                 broker.fcntl.flock(contender, broker.fcntl.LOCK_EX | broker.fcntl.LOCK_NB)
 
@@ -145,7 +145,7 @@ class Boundary(unittest.TestCase):
         d.sample.return_value = dict(report, dev=10, used=12, protected=2, swap_charge=0)
         d.decide.return_value = ("idle", 50)
         def check():
-            return broker.authorize(d, c, 10, 1, GEN)
+            return broker.authorize(d, c, 10, 1, GEN, report["ioHistory"])
         with patch.object(broker.socket, "gethostname", return_value=host), \
                 patch.object(broker, "reserve_cpu_locked", return_value=dict(
                 millicores=100, deadline=102, expiresAt=1002000)), \
@@ -154,6 +154,34 @@ class Boundary(unittest.TestCase):
                 patch.object(broker.time, "time", return_value=1001), \
                 patch.object(broker.time, "monotonic", return_value=101):
             yield report, d, c, check
+
+    def test_restored_history_never_reaches_booking(self):
+        for host in ("office-1", "office-2"):
+            for stream in ("host", "service"):
+                with self.subTest(host=host, stream=stream), self.controller(host) as (report, d, c, _):
+                    if host == "office-2":
+                        for row in (report, d.sample.return_value):
+                            del row["budget"]
+                            row["total"] = 32 * client.office.G
+                    initial = {"at": 100, stream: 100}
+                    report.update(ioHistory=initial, ioPressureV1=dict(CLEAR, reason="transient",
+                                                                      **{stream + "Avg10": 18.34}))
+                    with patch.dict(report, ioHistory={"at": 100, stream: 99}), self.assertRaises(ValueError):
+                        broker.authorize(d, c, 10, 1, GEN, initial)
+                    broker.reserve_cpu_locked.assert_not_called()
+                    self.assertEqual(broker.authorize(d, c, 10, 1, GEN, initial)["generation"], GEN)
+                    broker.reserve_cpu_locked.assert_called_once()
+
+    def test_history_request_schema(self):
+        for request in ({"launchGeneration": GEN}, {"launchGeneration": GEN, "ioHistory": {}, "peak": 1}):
+            with self.assertRaises(ValueError):
+                broker.guard(Mock(), 10, 1, request, Mock(), Mock())
+        with self.controller("office-1") as (report, d, c, _):
+            for history in (None, {}, {"at": 100, "extra": 1}, {"at": 100, "host": True},
+                            {"at": 100, "host": 101}, {"at": 100, "host": float("nan")}):
+                with patch.dict(report, ioHistory=history), self.assertRaises(ValueError):
+                    broker.authorize(d, c, 10, 1, GEN, history)
+            broker.reserve_cpu_locked.assert_not_called()
 
     def test_history_rejected_before_resampling(self):
         for host in ("office-1", "office-2"):
@@ -262,7 +290,7 @@ sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
                         try:
                             with listener.accept()[0] as peer:
                                 request = json.loads(peer.recv(256))
-                                self.assertEqual(request, {"launchGeneration": GEN})
+                                self.assertEqual(request, {"launchGeneration": GEN, "ioHistory": SAMPLE["ioHistory"]})
                                 deadline = time.monotonic() + (-1 if outcome == "expired" else .5)
                                 proof = dict(generation=GEN, deadline=deadline, expiresAt=time.time_ns() // 1_000_000 + 500)
                                 if outcome != "legacy":

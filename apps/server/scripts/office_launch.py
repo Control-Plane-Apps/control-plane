@@ -159,13 +159,14 @@ def run(args, log):
 
 
 @contextlib.contextmanager
-def broker_guard(generation):
+def broker_guard(generation, history):
     # Stock 121C has no final gate and must never accept this as a legacy
     # reservation. The connection closes on exec, releasing the broker lock.
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(2)
         sock.connect(broker.profile().address)
-        sock.sendall(json.dumps({"launchGeneration": generation}).encode())
+        request = {"launchGeneration": generation, "ioHistory": history}
+        sock.sendall(json.dumps(request, allow_nan=False).encode())
         line = sock.recv(256)
         proof = json.loads(line)
         office.require(proof["generation"] == generation and office.uint(proof["millicores"]) > 0,
@@ -199,7 +200,7 @@ def launch(args, generation, log):
     finally:
         log["after"] = observe()
     same(before, log["after"], args[1])
-    with broker_guard(generation) as still_held:
+    with broker_guard(generation, before["ioHistory"]) as still_held:
         final = log["final"] = observe()
         same(before, final, args[1])
         verify_parent(args)

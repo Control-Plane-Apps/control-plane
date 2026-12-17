@@ -82,9 +82,20 @@ def reserve_cpu_locked(pid, watcher, inventory):
     return scheduler.peer_locked(office.uint(capacity["idleMillicores"]), inventory, grant)
 
 
-def authorize(d, c, pid, uid, generation):
+def checked_history(history):
+    require(type(history) is dict and "at" in history and history.keys() <= {"at", "host", "service"})
+    at = history["at"]
+    require(type(at) in (int, float) and math.isfinite(at) and at > 0)
+    require(all(type(value) in (int, float) and 0 <= value <= at for value in history.values()))
+    return history
+
+
+def authorize(d, c, pid, uid, generation, expected_history):
     require(uid == c.UID and re.fullmatch("[0-9a-f]{32}", generation))
     report = d.read_json(d.STATUS)
+    # Bind the locked read to the client observation even if the same
+    # generation is restored before the client checks again.
+    require(checked_history(report["ioHistory"]) == checked_history(expected_history))
     require(report["generation"] == generation and report["protocol"] == 121
             and report["mode"] == "idle" and "error" not in report and "intended" not in report
             and not any(report[k] for k in ("pressure", "unknown", "pending", "hold", "busy", "active")))
@@ -156,11 +167,11 @@ def verify_destination(sock, d):
 
 
 def guard(sock, pid, uid, request, d, c):
-    require(set(request) == {"launchGeneration"})
+    require(type(request) is dict and set(request) == {"launchGeneration", "ioHistory"})
     verify_destination(sock, d)
     with (d.STATE / "admit.lock").open() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        proof = authorize(d, c, pid, uid, request["launchGeneration"])
+        proof = authorize(d, c, pid, uid, request["launchGeneration"], request["ioHistory"])
         sock.settimeout(1)
         sock.sendall(json.dumps(proof).encode())
         # The client never sends more input. Successful exec and failure both

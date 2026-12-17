@@ -90,7 +90,7 @@ class GrantBoundaries(unittest.TestCase):
         d.decide.return_value = ("idle", 50)
         with case.client.locked(), patch.object(office, "installed", return_value=scheduler), \
                 patch.object(broker, "parent_watchdog", return_value=(44, 42)):
-            return broker.authorize(d, c, 10, 1, GEN)
+            return broker.authorize(d, c, 10, 1, GEN, report["ioHistory"])
 
     def test_monotonic_receipt_policy_and_command_limits(self):
         case = self.case
@@ -113,7 +113,7 @@ class GrantBoundaries(unittest.TestCase):
         with patch.object(launcher.socket, "socket") as connect:
             proof = dict(generation=GEN, deadline=time.monotonic() + .5, millicores=300)
             connect.return_value.__enter__.return_value.recv.return_value = json.dumps(proof).encode()
-            with self.assertRaises(KeyError), launcher.broker_guard(GEN):
+            with self.assertRaises(KeyError), launcher.broker_guard(GEN, SAMPLE["ioHistory"]):
                 self.fail("legacy response permitted execution")
 
     def test_policy_expiry_caps_grant_even_if_host_is_fresh(self):

@@ -66,7 +66,7 @@ class LaunchCPU(unittest.TestCase):
             def attempt(allowed=False):
                 sock = Mock()
                 def run():
-                    broker.guard(sock, 10, 1, {"launchGeneration": generation}, d, c)
+                    broker.guard(sock, 10, 1, {"launchGeneration": generation, "ioHistory": report["ioHistory"]}, d, c)
                 if allowed:
                     run()
                     self.assertEqual(json.loads(sock.sendall.call_args.args[0])["millicores"], 400)

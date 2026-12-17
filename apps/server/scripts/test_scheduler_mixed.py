@@ -64,7 +64,7 @@ class MixedProjects(unittest.TestCase):
         def attempt(pid):
             sock = Mock()
             try:
-                broker.guard(sock, pid, 1, dict(launchGeneration=generation), demand, commitments)
+                broker.guard(sock, pid, 1, dict(launchGeneration=generation, ioHistory=report["ioHistory"]), demand, commitments)
             except BlockingIOError:
                 sock.sendall.assert_not_called()
                 return "busy"
