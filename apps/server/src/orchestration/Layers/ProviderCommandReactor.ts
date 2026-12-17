@@ -54,6 +54,7 @@ import {
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
+import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -263,6 +264,10 @@ function buildGeneratedWorktreeBranchName(raw: string): string {
   const safeFragment = branchFragment.length > 0 ? branchFragment : "update";
   return `${WORKTREE_BRANCH_PREFIX}/${safeFragment}`;
 }
+
+class LinkedRegistryUnavailable extends Data.TaggedError("LinkedRegistryUnavailable")<{
+  message: string;
+}> {}
 
 const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
@@ -734,10 +739,19 @@ const make = Effect.gen(function* () {
     });
   });
 
+  // Only registry I/O can defer a delivery. A changed manager or a failed
+  // permission check must still follow the ordinary rotation failure path.
+  const registryUnavailable = () =>
+    new LinkedRegistryUnavailable({ message: "Linked agent registry unavailable." });
+  const readLinkedRegistry = placements
+    ? Effect.suspend(() => placements.listForStatus).pipe(
+        Effect.timeout("2 seconds"),
+        Effect.mapError(registryUnavailable),
+      )
+    : Effect.fail(registryUnavailable());
+
   const linkedWorkersFor = Effect.fnUntraced(function* (threadId: ThreadId, projectId: ProjectId) {
-    if (!placements)
-      return yield* new RemoteAgentStoreError({ detail: "Linked agent registry unavailable." });
-    const records = yield* placements.listForStatus;
+    const records = yield* readLinkedRegistry;
     const current = yield* resolveThreadShell(threadId);
     const project = yield* resolveProject(projectId);
     if (
@@ -2366,6 +2380,9 @@ const make = Effect.gen(function* () {
         )
       : [];
     if (!results) return;
+    const linked = results.some(
+      (item) => item.source?.kind === "agent" && item.source.linkedResult,
+    );
     const batched = results.length > 1;
     const renderBatch = (members: typeof results) =>
       members
@@ -2410,7 +2427,15 @@ const make = Effect.gen(function* () {
       createdAt: event.payload.createdAt,
     }).pipe(
       Effect.map(Option.some),
-      Effect.catchCause((cause) => handleTurnStartFailure(cause).pipe(Effect.as(Option.none()))),
+      Effect.catchCause((cause) => {
+        if (
+          linked &&
+          cause.reasons.find(Cause.isFailReason)?.error instanceof LinkedRegistryUnavailable
+        ) {
+          resultDelivery = "registry-deferred";
+        }
+        return handleTurnStartFailure(cause).pipe(Effect.as(Option.none()));
+      }),
     );
 
     if (Option.isNone(sendTurnRequest)) {
@@ -2448,16 +2473,8 @@ const make = Effect.gen(function* () {
         // one atomic registry snapshot after all refreshes, before delivery.
         // A failed read is a known pre-send failure. Let the existing bounded
         // start recovery reconstruct the original batch and refresh it again.
-        const linked = results.some(
-          (item) => item.source?.kind === "agent" && item.source.linkedResult,
-        );
         const records = linked
-          ? placements
-            ? yield* placements.listForStatus.pipe(
-                Effect.timeout("2 seconds"),
-                Effect.orElseSucceed(() => null),
-              )
-            : null
+          ? yield* readLinkedRegistry.pipe(Effect.orElseSucceed(() => null))
           : [];
         const eligible = records?.length
           ? results.filter((item) => !archivedResult(item, thread.projectId, records))
@@ -2528,7 +2545,7 @@ const make = Effect.gen(function* () {
         }
         if (!records) {
           resultDelivery = "registry-deferred";
-          return yield* new RemoteAgentStoreError({ detail: "Linked agent registry unavailable." });
+          return yield* registryUnavailable();
         }
         // Dispatch and provider delivery are asynchronous. Never move an old
         // answer to the next human turn, or mark that turn as failed.
