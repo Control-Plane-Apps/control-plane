@@ -59,6 +59,9 @@ class Hooks(unittest.TestCase):
         args = [b"build", b"--worker", b""]
         self.refresh(reservationId=active["reservationId"],
                      profiles=evidence_fixture.profile(hooks, self.data, hooks.profile_hash(args), 300))
+        with patch.object(owner, "private", return_value=True), patch("os.fchown"):
+            owner.replace(self.root, dict(state="admit", environmentId=self.data["environmentId"],
+                                          sampledAt=self.data["sampledAt"], expiresAt=self.data["expiresAt"]))
         inventory = dict(self.env.inventory(), unknown=False)
         with self.client.locked(), patch.object(office, "service_cpus", return_value={0}), \
                 patch.object(os, "sched_getaffinity", return_value={0}), \

@@ -257,21 +257,25 @@ def main():
 
                     def load():
                         policy = scheduler.host.publication_policy()
-                        require(supervisor.revision(policy) == supervisor.revision(source()),
+                        current = supervisor.bound(scheduler, source())
+                        require(supervisor.revision(policy) == supervisor.revision(current),
                                 "supervisor authority changed")
                         return policy
 
                 args.node = str(Path(args.node).resolve(strict=True))
                 office.check_evaluator(args.node)
 
-                def acquire(config):
+                def ensure(config):
                     def authority():
                         latest = load()
                         require(latest == config, "owner policy changed")
                         validate(latest, target, now_ms())
 
                     require(config["publicationDirectory"] == str(directory), "wrong publisher")
-                    expected = scheduler.ensure(config, authority)
+                    return scheduler.ensure(config, authority)
+
+                def acquire(config):
+                    expected = ensure(config) if args.supervisor_input is None else debit
                     return office.acquire(config, expected)
             else:
                 from functools import partial
@@ -288,6 +292,21 @@ def main():
                             time.sleep(1)
                             continue
                     try:
+                        if args.supervisor_input is not None:
+                            debit = ensure(policy)
+                            if policy["reservationId"] is None:
+                                # Re-read the trusted input after debit. A crash here
+                                # leaves a charged receipt and an unsafe offer.
+                                issued = dict(policy, reservationId=debit["reservationId"])
+
+                                def confirmed():
+                                    current = source()
+                                    require(supervisor.revision(supervisor.bound(scheduler, current))
+                                            == supervisor.revision(issued), "issuance authority changed")
+                                    return current
+
+                                supervisor.publish_locked(scheduler, directory, target, confirmed,
+                                                          sys.modules[__name__])
                         decision = refresh(directory, target, load, acquire, collect,
                                            lambda t, s: evaluate(args.node, t, s))
                     except BaseException:

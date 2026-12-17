@@ -95,6 +95,8 @@ class Scheduler:
         def verify():
             check()
             require(self.current() == old)
+            if not old.get("released") and not new.get("released") and not new.get("cancelling"):
+                require(old["validUntilMono"] > time.monotonic())
             for proof in proofs:
                 fresh(proof, old["boot"])
 
@@ -132,7 +134,8 @@ class Scheduler:
                 and not old.get("cancelling"))
         issuing = old.get("released") is True
         if not issuing:
-            require(all(old[k] == v for k, v in identity.items()))
+            require(old["validUntilMono"] > time.monotonic()
+                    and all(old[k] == v for k, v in identity.items()))
         measured = time.monotonic()
         sample = self.host.capacity(config, old)
         fresh(sample, old["boot"])
@@ -152,7 +155,7 @@ class Scheduler:
             if "authorityHash" in sample:
                 new["authorityHash"] = sample["authorityHash"]
         else:
-            require(server == old["server"])
+            require(server == old["server"] and old["validUntilMono"] > now)
             # Allow inventory and controller to acknowledge a stable revision.
             if reuse and writer == old["writer"] and old["validUntilMono"] > now + 2:
                 check()

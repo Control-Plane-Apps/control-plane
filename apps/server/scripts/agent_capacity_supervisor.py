@@ -25,6 +25,15 @@ def source(host, path):
     return json.loads(host.private_bytes(path), object_pairs_hook=host.unique)
 
 
+def bound(client, data):
+    # Only the ID comes from the debit. All approvals and identity fields
+    # remain mandatory in the independently supplied supervisor revision.
+    receipt = client.current()
+    if data["reservationId"] is None and not receipt.get("released"):
+        return dict(data, reservationId=receipt["reservationId"])
+    return data
+
+
 def validate(client, directory, target, data, owner):
     require = owner.require
     host = client.host
@@ -51,6 +60,7 @@ def validate(client, directory, target, data, owner):
     if grant:
         owner.validate(data, target, owner.now_ms())
         host.validate_policy(data, grant=True)
+        host.validate_history(data)
         for field in ("bytes", "millicores"):
             client.office.uint(data["pending"][field])
         for digest, pins in data["profiles"].items():
@@ -92,15 +102,16 @@ def commit(client, directory, target, load, owner, check):
     try:
         check()
         original = revision(load())
-        data = json.loads(original)
+        data = bound(client, json.loads(original))
         grant = validate(client, directory, target, data, owner)
         # Drain any previous admission readers before changing their authority.
         owner.revoke(directory, target)
         check()
+        validate(client, directory, target, data, owner)
         owner.require(revision(load()) == original, "supervisor changed")
         client.host.publish_policy(data)
         installed = client.host.publication_policy() if grant else client.host.policy(grant=False)
-        owner.require(revision(installed) == original == revision(load()), "supervisor changed")
+        owner.require(revision(installed) == revision(data) and revision(load()) == original, "supervisor changed")
         validate(client, directory, target, installed, owner)
         check()
         return installed

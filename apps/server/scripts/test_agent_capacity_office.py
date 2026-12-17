@@ -146,7 +146,7 @@ class Fixture(unittest.TestCase):
         with office.acquire(self.owner) as sample:
             self.assertEqual(sample["expiresAt"], 1001500)
 
-    def test_expiry_or_restart_retains_charge_until_reacknowledged(self):
+    def test_expiry_retains_charge_and_requires_cancellation(self):
         self.backing["validUntilMono"] = 99
         raw = dict(boot=self.boot, service=dict(growth=23))
         charged = office.protect(raw)
@@ -155,6 +155,12 @@ class Fixture(unittest.TestCase):
         self.inv["agentEnvelope"] = self.backing
         self.c.collect.return_value = deepcopy(self.inv)
         self.denied()
+        with self.assertRaises(ValueError):
+            office.renewal(self.backing, [12, 45], 120)
+        self.assertEqual(office.protect(raw), charged)
+
+    def test_active_writer_restart_requires_reacknowledgement(self):
+        raw = dict(boot=self.boot, service=dict(growth=23))
         self.backing = office.renewal(self.backing, [12, 45], 120)
         self.assertEqual(self.backing["committedMono"], 100)
         self.assertEqual(office.protect(raw)["service"]["growth"], G + 23)

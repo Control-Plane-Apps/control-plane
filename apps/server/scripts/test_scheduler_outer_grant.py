@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import capacity_policy_fixture as evidence_fixture
 import agent_capacity_office as office
+import agent_capacity_owner as owner
 import agent_capacity_scheduler as scheduler
 import office_launch_broker as broker
 
@@ -56,13 +57,17 @@ class OuterGrant(unittest.TestCase):
         self.free = 1000
         self.proc = root / "proc"
         stack.enter_context(patch.object(hooks, "Path", side_effect=self.proc_path))
+        self.root = root
+        self.ledger = root / "ledger"
+        self.ledger.touch()
         self.command = b"worker\0task\0"
         self.policy()
         for pid in (10, 11, 12):
             self.watchdog(pid, 42)
 
     def proc_path(self, base, *parts):
-        self.assertEqual(base, "/proc")
+        if base != "/proc":
+            return Path(base, *parts)
         return self.proc.joinpath(*parts)
 
     def watchdog(self, pid, start):
@@ -74,17 +79,32 @@ class OuterGrant(unittest.TestCase):
 
     def counters(self, server):
         self.tick += 1
-        return self.tick / 4, {0: (1000 * self.tick, self.free * self.tick)}, {0}, [], 0
+        # The active destination debit consumes one additional millicore.
+        return self.tick / 4, {0: (1000 * self.tick, self.free * self.tick),
+                               1: (1000 * self.tick, self.tick)}, {0, 1}, [], 0
 
     def policy(self, *drained):
         data = evidence_fixture.policy(self.hooks, "boot", [2, 2])
         digest = hashlib.sha256(self.command).hexdigest()
         data.update(drainedPeers=list(drained),
                     profiles=evidence_fixture.profile(self.hooks, data, digest, 500))
+        meta = self.ledger.stat()
+        data.update(publicationDirectory=str(self.root), ledger=str(self.ledger),
+                    ledgerIdentity=[meta.st_dev, meta.st_ino], reservationId="a" * 32)
+        receipt = office.receipt_path("Office-1")
+        if office.receipt("Office-1", allow_released=True).get("released"):
+            active = {key: data[key] for key in ("machine", "boot", "environmentId", "server",
+                                                  "envelope", "reservationId")}
+            active.update(cpuReservedMillicores=1, writer=[10, 42], committedMono=data["mono"],
+                          validUntilMono=data["mono"] + 6, authorityHash=self.hooks.binding(data))
+            receipt.write_text(json.dumps(active))
+        with patch.object(owner, "private", return_value=True), patch("os.fchown"):
+            owner.replace(self.root, dict(state="admit", environmentId=data["environmentId"],
+                                          sampledAt=data["sampledAt"], expiresAt=data["expiresAt"]))
         self.hooks.publish_policy(data)
 
     def inventory(self):
-        return self.hooks.protect_inventory(dict(boot="boot", unknown=False))
+        return self.hooks.protect_inventory(dict(boot="boot", unknown=False, service=dict(growth=0)))
 
     def grant(self, pid):
         self.assertTrue(self.hooks.book_peer(pid, office.G, self.inventory()))

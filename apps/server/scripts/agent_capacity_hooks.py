@@ -199,7 +199,10 @@ def capture_history(expires_at):
 
 
 def publication_policy():
-    data = policy()
+    return validate_history(policy())
+
+
+def validate_history(data):
     pins = data["processHistory"]
     require(type(pins) is list and pins)
     for pin in pins:
@@ -283,11 +286,16 @@ def measured(data, digest, peak):
 
 
 def peer_authority(data, receipt):
-    if receipt.get("released") is True:
-        return
-    require(not receipt.get("cancelling") and receipt["validUntilMono"] > time.monotonic()
+    require(not receipt.get("released") and receipt == office.receipt(local.machine)
+            and not receipt.get("cancelling") and receipt["validUntilMono"] > time.monotonic()
             and all(receipt[k] == data[k] for k in ("environmentId", "server", "envelope", "reservationId"))
             and binding(data) == receipt["authorityHash"])
+    # A policy can survive a killed publisher. Only the controller-backed
+    # publication committed after evaluation opens peer ingress.
+    decision = committed_decision(data)
+    require(decision["state"] == "admit" and decision["environmentId"] == data["environmentId"]
+            and data["sampledAt"] <= office.uint(decision["sampledAt"])
+            <= time.time_ns() // 1_000_000 < office.uint(decision["expiresAt"]) <= data["expiresAt"])
 
 
 def book_peer(pid, peak, inventory):
@@ -309,6 +317,7 @@ def book_peer(pid, peak, inventory):
 
     def verify():
         scheduler.fresh(data, inventory["boot"])
+        peer_authority(data, inventory["agentEnvelope"])
         require(identity(pid) == watcher and policy() == data and command(pid) == digest
                 and measured(data, digest, peak) == required)
 
@@ -361,19 +370,21 @@ def authority(receipt):
     return data
 
 
-def exclude(receipt):
-    # owner.main holds the single-writer lock and has completed revoke's
-    # EXCLUSIVE transaction, which waits for prior admission readers.
-    data = authority(receipt)
+def committed_decision(data):
     offer = Path(data["publicationDirectory"]) / "agent-capacity.json"
     raw = office.read(offer).decode()
-    decision = json.loads(raw)
-    require(decision["state"] == "unsafe" and decision["environmentId"] == receipt["environmentId"])
+    decision = json.loads(raw, object_pairs_hook=unique)
     gate = offer.with_suffix(".json.sqlite")
     office.trusted(gate)
     with closing(sqlite3.connect(gate.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         require(db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
                 and db.execute("SELECT decision FROM authority WHERE id=1").fetchone() == (raw,))
+    return decision
+
+
+def exclude(receipt):
+    decision = committed_decision(authority(receipt))
+    require(decision["state"] == "unsafe" and decision["environmentId"] == receipt["environmentId"])
     return proof(receipt, excluded=True)
 
 

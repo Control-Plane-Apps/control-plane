@@ -136,7 +136,8 @@ def renewal(previous, writer, valid_until_mono):
     """
     current = receipt(previous["machine"])
     now = time.monotonic()
-    require(current == previous and len(writer) == 2 and all(uint(v) > 0 for v in writer)
+    require(current == previous and current["validUntilMono"] > now
+            and len(writer) == 2 and all(uint(v) > 0 for v in writer)
             and math.isfinite(valid_until_mono) and now < valid_until_mono
             and valid_until_mono >= current["validUntilMono"], "invalid renewal")
     committed = current["committedMono"] if writer == current["writer"] else now

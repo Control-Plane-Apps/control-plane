@@ -124,10 +124,13 @@ class Consumption(unittest.TestCase):
             self.assertTrue(self.host.launch_grant(7, (44, 42), 300)["durable"])
         self.outstanding()
 
-    def test_first_issue_requires_source_acknowledgement_before_next_cycle(self):
+    def test_first_issue_binds_receipt_and_rejects_foreign_acknowledgement(self):
         self.assertEqual(self.run_owner(), 0)
         issued = self.client.recover()
-        self.assertEqual(self.run_owner(), 1)
+        self.assertEqual(self.host.publication_policy()["reservationId"], issued["reservationId"])
+        self.assertEqual(self.run_owner(), 0)
+        self.assertEqual(self.client.recover(), issued)
+        self.assertEqual(self.run_owner(reservationId="foreign"), 1)
         self.env.assert_revoked()
         self.assertFalse(self.host.POLICY.exists())
         self.assertEqual(self.client.recover(), issued)
