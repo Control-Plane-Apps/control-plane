@@ -23,6 +23,7 @@ import {
 } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { TestClock } from "effect/testing";
@@ -307,6 +308,7 @@ for (const action of ["Stop", "Archive"] as const) {
             }
           }).pipe(Effect.orDie);
           yield* TestClock.adjust("1 second");
+          const sent = yield* Deferred.make<void>();
           const prompts: string[] = [];
           const sessions = [old];
           const projection = yield* ProjectionSnapshotQuery;
@@ -332,7 +334,7 @@ for (const action of ["Stop", "Archive"] as const) {
                 assert.strictEqual(input.threadId, COORDINATOR);
                 prompts.push(input.input ?? "");
                 return { threadId: input.threadId, turnId: turn };
-              }),
+              }).pipe(Effect.tap(() => Deferred.succeed(sent, undefined))),
           });
           const commands = ProviderCommandReactorLive.pipe(
             Layer.provide(
@@ -356,6 +358,7 @@ for (const action of ["Stop", "Archive"] as const) {
             yield* release;
             yield* completion.drain;
             yield* reactor.drain;
+            yield* Deferred.await(sent);
             assert.lengthOf(prompts, 1);
             const prompt = prompts[0]!;
             assert.deepStrictEqual(

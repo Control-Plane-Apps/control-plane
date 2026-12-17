@@ -20,6 +20,7 @@ import {
 } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { TestClock } from "effect/testing";
@@ -314,6 +315,7 @@ it.effect(
           yield* remote.stop(yield* record, { archive: true });
         }).pipe(Effect.orDie);
         yield* TestClock.adjust("1 second");
+        const sent = yield* Deferred.make<void>();
         const prompts: string[] = [];
         const sessions = [old];
         const projection = yield* ProjectionSnapshotQuery;
@@ -339,7 +341,7 @@ it.effect(
               assert.strictEqual(input.threadId, COORDINATOR);
               prompts.push(input.input ?? "");
               return { threadId: input.threadId, turnId: turn };
-            }),
+            }).pipe(Effect.tap(() => Deferred.succeed(sent, undefined))),
         });
         const commands = ProviderCommandReactorLive.pipe(
           Layer.provide(
@@ -362,6 +364,7 @@ it.effect(
           yield* (yield* OrchestrationEngineService).dispatch(release);
           yield* completion.drain;
           yield* reactor.drain;
+          yield* Deferred.await(sent);
 
           const events = yield* readTrace(sql, pushes);
           const receipts = yield* sql<{ id: string; seq: number }>`
@@ -371,15 +374,6 @@ it.effect(
             results: workers.filter((w) => text.includes(result(w))),
             questions: workers.filter((w) => text.includes(pending(w))),
           }));
-          if (process.env.MIXED_TRACE)
-            process.stdout.write(
-              JSON.stringify({
-                events,
-                receipts,
-                calls,
-                controls: peer.commands.map((c) => c.type),
-              }) + "\n",
-            );
           assert.strictEqual((yield* record).state, "settled");
           assert.deepStrictEqual(events.slice(0, 2), queued);
           assert.deepStrictEqual(

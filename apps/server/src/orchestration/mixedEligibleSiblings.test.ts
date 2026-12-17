@@ -12,6 +12,7 @@ import {
   TurnId,
   type ProviderSession,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -118,7 +119,6 @@ const prepareRecipient = Effect.gen(function* () {
   yield* engine.dispatch({
     type: "project.meta.update",
     commandId: CommandId.make("owner"),
-    createdAt,
     projectId,
     assistant: { coordinatorThreadId: threadId },
   });
@@ -154,7 +154,7 @@ const prepareRecipient = Effect.gen(function* () {
 
 type Call = { recipient: ThreadId; prompt: string };
 
-function providerLayer(calls: Call[]) {
+function providerLayer(calls: Call[], sent: Deferred.Deferred<void>) {
   return ProviderCommandReactorLive.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -176,7 +176,7 @@ function providerLayer(calls: Call[]) {
             Effect.sync(() => {
               calls.push({ recipient: input.threadId, prompt: input.input ?? "" });
               return { threadId, turnId: TurnId.make("review-results") };
-            }),
+            }).pipe(Effect.tap(() => Deferred.succeed(sent, undefined))),
         }),
         Layer.mock(ProviderAuthService, { tryHandlePromptCommand: () => Effect.succeed(false) }),
         makeProviderRegistryLayer(),
@@ -273,6 +273,7 @@ for (const { name, removed, oversized } of [
   it.effect(name, () => {
     const peer = makeFakePeer({ agentTurns: true });
     const calls: Call[] = [];
+    const sent = Deferred.makeUnsafe<void>();
     let duringRefresh: Effect.Effect<void> = Effect.void;
     const machines = Layer.succeed(AgentMachines, {
       ...peer.service,
@@ -285,7 +286,7 @@ for (const { name, removed, oversized } of [
           }),
         ),
     });
-    const runtime = Layer.mergeAll(providerLayer(calls), completion, RemoteAgentsLive).pipe(
+    const runtime = Layer.mergeAll(providerLayer(calls, sent), completion, RemoteAgentsLive).pipe(
       Layer.provideMerge(machines),
       Layer.provideMerge(RemoteAgentStoreLive),
       Layer.provideMerge(Layer.merge(engineLayer, directory)),
@@ -352,6 +353,7 @@ for (const { name, removed, oversized } of [
       yield* results.enqueueProject(projectId);
       yield* results.drain;
       yield* commands.drain;
+      if (removed.length < siblings.length) yield* Deferred.await(sent);
       const sequences = new Set<number>();
       for (const [index, item] of siblings.entries()) {
         const record = Option.getOrThrow(yield* store.get(item.worker));
