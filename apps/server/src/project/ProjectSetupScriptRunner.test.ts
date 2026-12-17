@@ -1,11 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "@effect/vitest";
 import { type OrchestrationProject, ProjectId, type TerminalEvent } from "@t3tools/contracts";
 import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import * as NodeChildProcess from "node:child_process";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as ChildProcess from "effect/unstable/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import * as OfficeLaunch from "../agentMachines/officeLaunch.ts";
 import * as ProjectionSnapshotQuery from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -18,6 +21,7 @@ beforeEach(() => {
   return () => launch.mockRestore();
 });
 
+const encodeCommand = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 const isProjectSetupScriptOperationError = Schema.is(
   ProjectSetupScriptRunner.ProjectSetupScriptOperationError,
 );
@@ -157,22 +161,24 @@ describe("ProjectSetupScriptRunner", () => {
           return Effect.succeed(() => undefined);
         },
         write: ({ data }) =>
-          Effect.suspend(() => {
-            const output = NodeChildProcess.execFileSync(
-              "/bin/bash",
-              ["-c", data.replaceAll("\r", "\n")],
-              {
-                encoding: "utf8",
-              },
+          Effect.gen(function* () {
+            const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+            const handle = yield* spawner.spawn(
+              ChildProcess.make("/bin/bash", ["-c", data.replaceAll("\r", "\n")]),
             );
-            expect(output.split("\n")[0]).toBe(JSON.stringify(command));
-            return emit({
+            const [output, shellExitCode] = yield* Effect.all(
+              [handle.stdout.pipe(Stream.decodeText(), Stream.mkString), handle.exitCode],
+              { concurrency: "unbounded" },
+            );
+            expect(output.split("\n")[0]).toBe(encodeCommand(command));
+            expect(shellExitCode).toBe(0);
+            return yield* emit({
               type: "output",
               threadId: "thread-1",
               terminalId: "setup-setup",
               data: output,
             });
-          }),
+          }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.orDie),
       };
       return Effect.gen(function* () {
         const runner = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;

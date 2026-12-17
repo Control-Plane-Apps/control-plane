@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import { assert, it } from "@effect/vitest";
 import { MessageId, ProjectId, ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -6,6 +7,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { agentPushId, agentStopId, agentDeliveryStartId } from "./agentProtocol.ts";
 import { makeAgentPushQueries } from "./agentPushes.ts";
 
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const layer = it.layer(NodeSqliteClient.layerMemory());
 const recipient = ThreadId.make("manager");
 const project = ProjectId.make("project");
@@ -66,11 +68,11 @@ layer("queued result reconciliation", (it) => {
       yield* append(next, 8);
       yield* check([next]);
       yield* receipt(agentDeliveryStartId(next), 9);
-      const failure = JSON.stringify({
+      const failure = encodeJson({
         activity: { kind: "provider.turn.start.failed", payload: { requestId: next } },
       });
       yield* sql`INSERT INTO orchestration_events VALUES (10,'thread','manager','thread.activity-appended','failed',${failure})`;
-      yield* sql`INSERT INTO projection_thread_activities VALUES ('manager','provider.turn.start.failed',${JSON.stringify({ requestId: next })})`;
+      yield* sql`INSERT INTO projection_thread_activities VALUES ('manager','provider.turn.start.failed',${encodeJson({ requestId: next })})`;
       yield* check([next]);
       assert.isFalse(yield* batch([next]));
       assert.isTrue(yield* batch([next], true));

@@ -41,7 +41,7 @@ import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSna
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
-const encodeRequestBody = Schema.encodeUnknownSync(Schema.UnknownFromJsonString);
+const encodeRequestBody = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const BaseEngineLayer = OrchestrationEngineLive.pipe(
   Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
   Layer.provideMerge(ThreadBackgroundLiveness.layer),

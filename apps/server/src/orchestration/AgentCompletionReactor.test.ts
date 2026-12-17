@@ -28,6 +28,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { replaceDecision } from "../../scripts/publish-agent-capacity.ts";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -84,6 +85,7 @@ import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
 
 // Publish a synthetic decision for the clock used by makeFixture. The real
 // admission layer reads it and records claims in each test's own database.
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const environmentId = EnvironmentId.make("reactor-test");
 const capacityFixture = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -92,7 +94,7 @@ const capacityFixture = Layer.effectDiscard(
     const sampledAt = Date.parse(NOW);
     replaceDecision(
       path.join(stateDir, "agent-capacity.json"),
-      JSON.stringify({
+      encodeJson({
         environmentId,
         machine: "fixture",
         boot: "fixture",
