@@ -116,7 +116,8 @@ class Boundary(unittest.TestCase):
         d.decide.return_value = ("idle", 50)
         def check():
             return broker.authorize(d, c, 10, 1, GEN)
-        with patch.object(broker, "parent_watchdog", return_value=(3, 5)), \
+        with patch.object(broker, "reserve_cpu_locked", return_value=100), \
+                patch.object(broker, "parent_watchdog", return_value=(3, 5)), \
                 patch.object(broker.time, "time", return_value=1001), \
                 patch.object(broker.time, "monotonic", return_value=101):
             self.assertEqual(check()["generation"], GEN)
@@ -150,7 +151,7 @@ client.verify_parent = lambda args: None
 client.preflight = lambda expected: None
 client.broker.Profile.address = property(lambda self: sys.argv[1])
 sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
-    sys.executable, '-B', '-c', 'import sys; open(sys.argv[1], "a").write("x")', sys.argv[3]]))
+    sys.executable, '-B', '-c', 'import sys; print(sys.argv[1])', sys.argv[2]]))
 """
         with tempfile.TemporaryDirectory() as temp, socket.socket(socket.AF_UNIX) as listener:
             root = Path(temp)
@@ -160,8 +161,8 @@ sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
             listener.settimeout(3)
             (root / "admit.lock").touch()
             for phase in ("checkout", "setup", "test"):
-                marker = root / phase
-                for allowed in (False, True):
+                for outcome in ("expired", "legacy", "approved"):
+                    allowed = outcome == "approved"
                     errors = []
 
                     def serve():
@@ -169,7 +170,10 @@ sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
                             with listener.accept()[0] as peer:
                                 request = json.loads(peer.recv(256))
                                 self.assertEqual(request, {"launchGeneration": GEN})
-                                proof = dict(generation=GEN, deadline=time.monotonic() + (.5 if allowed else -1))
+                                deadline = time.monotonic() + (-1 if outcome == "expired" else .5)
+                                proof = dict(generation=GEN, deadline=deadline)
+                                if outcome != "legacy":
+                                    proof["millicores"] = 100
                                 with patch.object(broker, "verify_destination"), patch.object(broker, "authorize", return_value=proof):
                                     broker.guard(peer, 10, 1, request, Mock(STATE=root), Mock())
                         except Exception as error:
@@ -177,13 +181,12 @@ sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
 
                     thread = threading.Thread(target=serve)
                     thread.start()
-                    result = subprocess.run([sys.executable, "-B", "-c", program, address, phase,
-                                             str(marker)], cwd=Path(__file__).parent,
+                    result = subprocess.run([sys.executable, "-B", "-c", program, address, phase], cwd=Path(__file__).parent,
                                             capture_output=True, timeout=5)
                     thread.join()
                     self.assertFalse(errors, errors)
                     self.assertEqual(result.returncode, 0 if allowed else 75, result.stderr)
-                    self.assertEqual(marker.read_text() if marker.exists() else "", "x" if allowed else "")
+                    self.assertEqual(result.stdout.strip(), phase.encode() if allowed else b"")
 
     def test_profiles_and_parent_reservation(self):
         for host, machine, key in (("Office-1", "Office-1", "office1"),

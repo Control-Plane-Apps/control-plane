@@ -49,7 +49,8 @@ def preflight(expected):
                    and report["boot"] == office.BOOT.read_text().strip(),
                    "unsupported or stale Office controller")
     office.check_evaluator_package(root)
-    for name in ("commitments.py", "memcap", "agent_capacity_owner.py", "agent_capacity_processes.py"):
+    for name in ("commitments.py", "memcap", "agent_capacity_owner.py", "agent_capacity_processes.py",
+                 "agent_capacity_scheduler.py", "agent_capacity_hooks.py"):
         office.trusted(root / name)
     office.require(hashlib.sha256(office.read(root / "demand.py")).hexdigest()
                    == office.HOSTS[expected][2], "unexpected controller version")
@@ -153,7 +154,8 @@ def broker_guard(generation):
         sock.sendall(json.dumps({"launchGeneration": generation}).encode())
         line = sock.recv(256)
         proof = json.loads(line)
-        office.require(proof["generation"] == generation, "broker refused generation")
+        office.require(proof["generation"] == generation and office.uint(proof["millicores"]) > 0,
+                       "broker refused generation or CPU booking")
         def still_held():
             office.require(time.monotonic() < proof["deadline"]
                            and not select.select([sock], [], [], 0)[0], "broker guard lost")

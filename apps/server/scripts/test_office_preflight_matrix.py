@@ -47,7 +47,7 @@ class PreflightMatrix(unittest.TestCase):
         for name in ("Clock", "Effect", "Schema"):
             (package / "dist" / (name + ".js")).touch()
 
-        for name in ("commitments.py", "memcap"):
+        for name in ("commitments.py", "memcap", "agent_capacity_scheduler.py", "agent_capacity_hooks.py"):
             (root / name).touch()
         demand = root / "demand.py"
         demand.write_bytes(b"fixture")
@@ -106,7 +106,8 @@ class PreflightMatrix(unittest.TestCase):
                 for changes in (dict(boot="f063b254-630b-4b7a-bcf8-59f20dfc5ac0"), dict(protocol=122)):
                     with self.subTest(**changes):
                         check(75, **changes)
-                for missing in ("agent_capacity_owner.py", "agent_capacity_processes.py",
+                for missing in ("agent_capacity_scheduler.py", "agent_capacity_hooks.py",
+                                "agent_capacity_owner.py", "agent_capacity_processes.py",
                                 "publish-agent-capacity.ts", "agent-demand.ts",
                                 EFFECT / "package.json", EFFECT / "dist/Schema.js"):
                     with self.subTest(missing=str(missing)):

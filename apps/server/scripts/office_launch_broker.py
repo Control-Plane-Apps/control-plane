@@ -54,6 +54,32 @@ def parent_watchdog(pid, uid):
     return parent, peak
 
 
+def reserve_cpu_locked(pid, watcher, inventory):
+    # The installed host measures demand and owns the booking through watchdog
+    # drain, including disconnect or failed exec. Never trust client CPU input.
+    import agent_capacity_office as office
+    local = profile()
+    adapter = office.installed(local.key, "agent_capacity_scheduler")
+    scheduler = adapter.installed(office, local.machine)
+    capacity = scheduler.host.launch_capacity(pid, watcher)
+    adapter.fresh(capacity, inventory["boot"])
+    require(capacity["safe"] is True)
+    required = office.uint(capacity["requiredMillicores"])
+
+    def grant(remaining):
+        require(0 < required <= remaining)
+        proof = scheduler.host.launch_grant(pid, watcher, required)
+        adapter.fresh(capacity, inventory["boot"])
+        adapter.fresh(proof, inventory["boot"])
+        require(proof["durable"] is True
+                and office.uint(proof["pid"]) == pid and office.uint(proof["watchdog"]) == watcher[0]
+                and office.uint(proof["millicores"]) == required
+                and capacity["mono"] <= proof["mono"])
+        return required
+
+    return scheduler.peer_locked(office.uint(capacity["idleMillicores"]), inventory, grant)
+
+
 def authorize(d, c, pid, uid, generation):
     require(uid == c.UID and re.fullmatch("[0-9a-f]{32}", generation))
     report = d.read_json(d.STATUS)
@@ -71,14 +97,21 @@ def authorize(d, c, pid, uid, generation):
             and not inventory["unknown"] and not sample["pressure"]
             and sample["dev"] + sample["protected"] <= min(high, cap)
             and sample["used"] + sample["protected"] + sample["swap_charge"] + d.GUARD <= hard)
-    d.require_writer(report)
-    require(d.ACTIVE.is_file() and not d.HOLD.exists() and d.read_json(d.STATUS) == report
-            and parent_watchdog(pid, uid) == watcher and d.limits() == (high, hard))
-    # Do not keep a stalled client inside the global admission lock.
-    now = time.monotonic()
-    deadline = min(now + .5, report["mono"] + 6, now + 18 - (time.time() - sample["host"]["ts"]))
-    require(now < deadline)
-    return dict(generation=generation, deadline=deadline)
+
+    def recheck():
+        d.require_writer(report)
+        require(d.ACTIVE.is_file() and not d.HOLD.exists() and d.read_json(d.STATUS) == report
+                and parent_watchdog(pid, uid) == watcher and d.limits() == (high, hard))
+        # Do not keep a stalled client inside the global admission lock.
+        now = time.monotonic()
+        deadline = min(now + .5, report["mono"] + 6, now + 18 - (time.time() - sample["host"]["ts"]))
+        require(now < deadline)
+        return deadline
+
+    recheck()
+    millicores = reserve_cpu_locked(pid, watcher, inventory)
+    deadline = recheck()
+    return dict(generation=generation, deadline=deadline, millicores=millicores)
 
 
 def verify_destination(sock, d):
