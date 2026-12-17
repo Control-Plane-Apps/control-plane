@@ -1,11 +1,14 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import * as NodeChildProcess from "node:child_process";
-import * as NodeFSP from "node:fs/promises";
-import * as NodePath from "node:path";
-import * as NodeUtil from "node:util";
 import * as NodeOS from "node:os";
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
+import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 import { inspectAdmission } from "./admission.ts";
 
 // Scope only app-owned preparation. A missing project is distinct from a manual command.
@@ -26,43 +29,83 @@ type OfficeProfile = {
   readonly socket: string;
 };
 
-const run = NodeUtil.promisify(NodeChildProcess.execFile);
+class OfficeLaunchError extends Data.TaggedError("OfficeLaunchError")<{
+  readonly message: string;
+  readonly cause?: unknown;
+}> {}
+
 const python = "/usr/bin/python3";
 
 function preflight({ machine, launcher, socket }: OfficeProfile) {
-  return Effect.tryPromise({
-    try: async (signal) => {
-      // Check each parent before following it. Python imports its installed siblings.
-      const directory = NodePath.dirname(launcher);
-      for (const path of ["/", "/usr", "/usr/local", "/usr/local/lib", directory, "/run"]) {
-        const entry = await NodeFSP.lstat(path);
-        if (!entry.isDirectory() || entry.uid !== 0 || (entry.mode & 0o022) !== 0) {
-          throw new Error("Untrusted Office launch directory.");
-        }
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const paths = yield* Path.Path;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const directory = paths.dirname(launcher);
+
+    // stat follows links. Require canonical paths and check trusted parents first.
+    const verify = Effect.fnUntraced(function* (
+      path: string,
+      type: "Directory" | "File" | "Socket",
+      message: string,
+    ) {
+      if ((yield* fs.realPath(path)) !== path) return yield* new OfficeLaunchError({ message });
+      const entry = yield* fs.stat(path);
+      if (
+        entry.type !== type ||
+        Option.getOrUndefined(entry.uid) !== 0 ||
+        (type !== "Socket" && (entry.mode & 0o022) !== 0)
+      ) {
+        return yield* new OfficeLaunchError({ message });
       }
-      for (const path of [
-        launcher,
-        directory + "/office_launch_broker.py",
-        directory + "/agent_capacity_office.py",
-      ]) {
-        const entry = await NodeFSP.lstat(path);
-        if (!entry.isFile() || entry.uid !== 0 || (entry.mode & 0o022) !== 0) {
-          throw new Error("Untrusted Office launch package.");
-        }
-      }
-      const broker = await NodeFSP.lstat(socket);
-      if (!broker.isSocket() || broker.uid !== 0) throw new Error("Invalid Office broker socket.");
-      await run(python, ["-IB", launcher, "--preflight", machine], {
+    });
+    for (const path of ["/", "/usr", "/usr/local", "/usr/local/lib", directory, "/run"]) {
+      yield* verify(path, "Directory", "Untrusted Office launch directory.");
+    }
+    for (const path of [
+      launcher,
+      directory + "/office_launch_broker.py",
+      directory + "/agent_capacity_office.py",
+    ]) {
+      yield* verify(path, "File", "Untrusted Office launch package.");
+    }
+    yield* verify(socket, "Socket", "Invalid Office broker socket.");
+
+    const child = yield* spawner.spawn(
+      ChildProcess.make(python, ["-IB", launcher, "--preflight", machine], {
         cwd: "/",
         env: { PATH: "/usr/bin:/bin" },
-        timeout: 10000,
-        maxBuffer: 4096,
-        signal,
+        extendEnv: false,
+        stdin: "ignore",
+      }),
+    );
+    const drain = (output: typeof child.stdout) => {
+      let bytes = 0;
+      return Stream.runForEach(output, (chunk) => {
+        bytes += chunk.byteLength;
+        return bytes > 4096
+          ? Effect.fail(
+              new OfficeLaunchError({ message: "Office preflight output exceeded limit." }),
+            )
+          : Effect.void;
       });
-    },
-    catch: (cause) =>
-      new Error(`${machine} automatic launch prerequisites unavailable.`, { cause }),
-  });
+    };
+    const [code] = yield* Effect.all([child.exitCode, drain(child.stdout), drain(child.stderr)], {
+      concurrency: "unbounded",
+    });
+    if (code !== 0) return yield* new OfficeLaunchError({ message: "Office preflight failed." });
+  }).pipe(
+    Effect.scoped,
+    Effect.timeout("10 seconds"),
+    Effect.provide(NodeServices.layer),
+    Effect.mapError(
+      (cause) =>
+        new OfficeLaunchError({
+          message: `${machine} automatic launch prerequisites unavailable.`,
+          cause,
+        }),
+    ),
+  );
 }
 
 export const OfficeLaunchPreflight = Context.Reference<
@@ -83,12 +126,13 @@ export const officeLaunch = Effect.fnUntraced(function* (
     launcher: `/usr/local/lib/${prefix}-memory/office_launch.py`,
     socket: `/run/${prefix}-reserve.sock`,
   };
-  if (!projectId) return yield* Effect.fail(new Error("Missing Office launch project."));
+  if (!projectId)
+    return yield* new OfficeLaunchError({ message: "Missing Office launch project." });
   const inspect = yield* inspectAdmission;
   const decision = yield* inspect(projectId);
-  if ("reason" in decision) return yield* Effect.fail(new Error(decision.reason));
+  if ("reason" in decision) return yield* new OfficeLaunchError({ message: decision.reason });
   if (decision.offer.machine !== profile.machine) {
-    return yield* Effect.fail(new Error("Office launch destination mismatch."));
+    return yield* new OfficeLaunchError({ message: "Office launch destination mismatch." });
   }
 
   const check = yield* OfficeLaunchPreflight;
