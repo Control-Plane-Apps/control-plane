@@ -320,6 +320,7 @@ interface EnsureActiveAssistantSegmentResult {
 }
 
 interface AcpActivePrompt {
+  readonly cancellation: { requested: boolean };
   readonly fiber: Fiber.Fiber<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
   readonly completed: Deferred.Deferred<void>;
 }
@@ -979,6 +980,8 @@ export const make = (
         return;
       }
 
+      // The request fiber can still be authorizing when the adapter stops the session.
+      if (Option.isSome(activePrompt)) activePrompt.value.cancellation.requested = true;
       yield* acp.agent.cancel({ sessionId: started.sessionId });
       if (Option.isNone(activePrompt)) {
         return;
@@ -1043,6 +1046,7 @@ export const make = (
                   ...payload,
                 } satisfies EffectAcpSchema.PromptRequest;
                 const completed = yield* Deferred.make<void>();
+                const cancellation = { requested: false };
                 const fiber = yield* runLoggedRequest(
                   "session/prompt",
                   requestPayload,
@@ -1050,6 +1054,7 @@ export const make = (
                   checkDispatch
                     ? Effect.gen(function* () {
                         yield* checkDispatch;
+                        if (cancellation.requested) return { stopReason: "cancelled" } as const;
                         yield* Ref.set(assistantUpdatesOpenRef, true);
                         if (promptOptions?.dispatched) {
                           yield* Deferred.succeed(promptOptions.dispatched, undefined);
@@ -1058,7 +1063,7 @@ export const make = (
                       })
                     : acp.agent.prompt(requestPayload),
                 ).pipe(Effect.forkIn(runtimeScope));
-                const active = { fiber, completed } satisfies AcpActivePrompt;
+                const active = { fiber, completed, cancellation } satisfies AcpActivePrompt;
                 yield* Ref.set(activePromptRef, Option.some(active));
                 if (!checkDispatch && promptOptions?.dispatched) {
                   yield* Deferred.succeed(promptOptions.dispatched, undefined);
