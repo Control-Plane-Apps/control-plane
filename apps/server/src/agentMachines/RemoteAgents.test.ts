@@ -1,11 +1,14 @@
 import {
   RemoteAgentRecord,
+  ProjectId,
+  EnvironmentId,
   ThreadId,
   TurnId,
   MessageId,
   type OrchestrationThreadDetailPage,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -27,6 +30,7 @@ import {
   MemoryRemoteAgentStore,
   TEST_NOW,
   makeFakePeer,
+  peerProject,
   makePeerThread,
   makeRecord,
   type FakePeerOptions,
@@ -723,6 +727,105 @@ describe("placed manager follow-ups", () => {
   const view = makePeerThread(child.threadId);
   const actor = makePeerThread(owner.threadId, { pinnedAt: TEST_NOW });
 
+  const asManager = <A, E, R>(
+    operation: Effect.Effect<A, E, R>,
+    before: Effect.Effect<void> = Effect.void,
+  ) =>
+    operation.pipe(
+      Effect.provideService(PlacedManagerAuthority, {
+        validate: before.pipe(
+          Effect.as({
+            machineId: owner.machineId,
+            peerProjectId: owner.peerProjectId,
+            project: { ...peerProject, id: ProjectId.make(owner.homeProjectId) },
+            environmentId: EnvironmentId.make("home"),
+            invocation: null,
+            role: "standing" as const,
+            caller: { ...actor, projectId: ProjectId.make(owner.homeProjectId) },
+            revalidate: Effect.void,
+          }),
+        ),
+      }),
+    );
+
+  for (const stage of ["model", "marked", "created", "retry"] as const) {
+    it.effect(`rejects a manager replaced during child creation at ${stage}`, () =>
+      Effect.gen(function* () {
+        let replace: Effect.Effect<void> = Effect.void;
+        const { peer, run } = harness({
+          bare: true,
+          resolveModel: () => replace.pipe(Effect.as(createInput().baseModel)),
+        });
+        peer.threads.set(owner.threadId, actor);
+        yield* run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            yield* store.put(owner);
+            const request = createInput({
+              creator: input.sender,
+              ids: agentCreateIds(owner.threadId, "child"),
+            });
+            const { record } = yield* remote.reserve(request);
+            const swap = store
+              .put({ ...owner, createdAt: "2026-01-01T00:00:00.000Z", peerCreatedAt: TEST_NOW })
+              .pipe(Effect.orDie);
+            if (stage === "model") replace = swap;
+            if (stage === "retry") {
+              yield* store.put(child);
+              peer.threads.set(child.threadId, view);
+            }
+            const onCheck = Effect.gen(function* () {
+              const current = Option.getOrThrow(
+                yield* store.get(record.threadId).pipe(Effect.orDie),
+              );
+              if (
+                stage === "retry" ||
+                (stage === "marked" && current.createAttempted) ||
+                (stage === "created" && peer.commands.length > 0)
+              )
+                yield* swap;
+            });
+            yield* Effect.flip(asManager(remote.start(request, record), onCheck));
+            expect(peer.commands.map((c) => c.type)).toEqual(
+              stage === "created" ? ["thread.create"] : [],
+            );
+          }),
+        );
+      }),
+    );
+  }
+
+  it.effect("keeps a valid placed creator and refuses an immediate send after a manager swap", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness({ bare: true });
+      peer.threads.set(owner.threadId, actor);
+      yield* run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          yield* store.put(owner);
+          const request = createInput({
+            creator: input.sender,
+            ids: agentCreateIds(owner.threadId, "child"),
+          });
+          const { record } = yield* remote.reserve(request);
+          yield* Effect.flip(remote.start(request, record));
+          const active = yield* asManager(remote.start(request, record));
+          expect(active.state).toBe("open");
+          yield* asManager(remote.start(request, active));
+          yield* store.put(child);
+          yield* Effect.flip(remote.send(child, input));
+          const swap = store
+            .put({ ...owner, createdAt: "replacement", peerCreatedAt: TEST_NOW })
+            .pipe(Effect.orDie);
+          yield* Effect.flip(asManager(remote.send(child, input), swap));
+          expect(peer.commands.map((c) => c.type)).toEqual(["thread.create", "thread.turn.start"]);
+        }),
+      );
+    }),
+  );
+
   it.effect(
     "rejects replaced, stopped or pinned children and revoked managers before sending",
     () =>
@@ -747,7 +850,7 @@ describe("placed manager follow-ups", () => {
             ];
             for (const change of changes) {
               yield* store.put({ ...child, ...change });
-              yield* Effect.flip(remote.send(child, input));
+              yield* Effect.flip(asManager(remote.send(child, input)));
             }
             yield* store.put(child);
             for (const changed of [
@@ -756,14 +859,14 @@ describe("placed manager follow-ups", () => {
               { archivedAt: TEST_NOW },
             ]) {
               peer.threads.set(child.threadId, { ...view, ...changed });
-              yield* Effect.flip(remote.send(child, input));
+              yield* Effect.flip(asManager(remote.send(child, input)));
             }
             peer.threads.set(child.threadId, view);
             yield* store.put({ ...owner, manager: false });
-            yield* Effect.flip(remote.send(child, input));
+            yield* Effect.flip(asManager(remote.send(child, input)));
             expect(peer.commands).toEqual([]);
             yield* store.put(owner);
-            expect(yield* remote.send(child, input)).toEqual({ queued: false });
+            expect(yield* asManager(remote.send(child, input))).toEqual({ queued: false });
             expect(peer.commands).toHaveLength(1);
           }),
         );
@@ -781,14 +884,39 @@ describe("placed manager follow-ups", () => {
           const store = yield* RemoteAgentStore;
           yield* store.put(owner);
           yield* store.put(child);
-          expect(yield* remote.send(child, input)).toEqual({ queued: true });
+          expect(yield* asManager(remote.send(child, input))).toEqual({ queued: true });
           const queued = Option.getOrThrow(yield* store.get(child.threadId));
           expect(queued.queuedSends[0]).toMatchObject({
             managedOneOff: true,
+            managedManagerCreatedAt: owner.createdAt,
+            managedManagerPeerCreatedAt: owner.createdAt,
+            managedManagerMachineId: owner.machineId,
+            managedManagerPeerProjectId: owner.peerProjectId,
             managedMachineId: child.machineId,
             managedPeerProjectId: child.peerProjectId,
             managedPeerCreatedAt: child.createdAt,
           });
+          const missing = {
+            ...queued,
+            queuedSends: queued.queuedSends.map(
+              ({ managedManagerCreatedAt: _created, ...entry }) => entry,
+            ),
+          };
+          yield* store.put(missing);
+          yield* Effect.flip(remote.startQueued(missing, view));
+          yield* store.put(queued);
+          yield* store.remove(owner.threadId);
+          yield* Effect.flip(remote.startQueued(queued, view));
+          for (const change of [
+            { createdAt: "replacement", peerCreatedAt: TEST_NOW },
+            { peerCreatedAt: "replacement" },
+            { machineId: "replacement" },
+            { peerProjectId: "replacement" },
+          ]) {
+            yield* store.put({ ...owner, ...change });
+            yield* Effect.flip(remote.startQueued(queued, view));
+          }
+          yield* store.put(owner);
           peer.threads.set(child.threadId, { ...view, pinnedAt: TEST_NOW });
           yield* Effect.flip(remote.startQueued(queued, view));
           peer.threads.set(child.threadId, view);
@@ -819,7 +947,7 @@ describe("placed manager follow-ups", () => {
           yield* store.put(malformed);
           yield* Effect.flip(remote.startQueued(malformed, view));
           yield* store.put(child);
-          yield* Effect.flip(remote.send(queued, input));
+          yield* Effect.flip(asManager(remote.send(queued, input)));
           yield* remote.startQueued(queued, view);
           expect(peer.commands).toEqual([]);
           yield* store.put(queued);
