@@ -241,10 +241,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
     return current;
   });
 
-  const lifecycleOptions = (manager: Manager, archive: boolean) => ({
-    archive,
-    oneOffOnly: manager.role !== "coordinator",
-    authorize: (manager.invocation === null
+  const recheckAuthority = (manager: Manager) =>
+    (manager.invocation === null
       ? manager.revalidate
       : requireCurrentManager(manager).pipe(
           Effect.provideService(McpInvocationContext.McpInvocationContext, manager.invocation),
@@ -253,7 +251,12 @@ export const makeAgentHandlers = Effect.gen(function* () {
       Effect.mapError(
         () => new RemoteAgentError({ detail: "Agent management authority changed." }),
       ),
-    ),
+    );
+
+  const lifecycleOptions = (manager: Manager, archive: boolean) => ({
+    archive,
+    oneOffOnly: manager.role !== "coordinator",
+    authorize: recheckAuthority(manager),
   });
 
   /**
@@ -889,7 +892,11 @@ export const makeAgentHandlers = Effect.gen(function* () {
               if (!matchesRemoteReceipt(reserved.record)) return yield* roleConflict();
               if (!reserved.existed) createdHere = true;
               const record = yield* Effect.uninterruptible(
-                remote.start(request, reserved.record),
+                remote.start(
+                  request,
+                  reserved.record,
+                  manager.invocation === null ? undefined : recheckAuthority(manager),
+                ),
               ).pipe(
                 Effect.tapError((error) =>
                   Effect.sync(() => {
