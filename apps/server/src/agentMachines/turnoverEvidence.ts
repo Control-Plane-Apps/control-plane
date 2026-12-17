@@ -1,4 +1,5 @@
 import type { AgentMachineTurnover } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 
 export interface TurnoverAttempt {
   readonly projectId: string;
@@ -68,7 +69,7 @@ function validAttempt(row: TurnoverAttempt) {
 
 function time(value: string) {
   const ms = Date.parse(value);
-  return Number.isFinite(ms) && new Date(ms).toISOString() === value ? ms : NaN;
+  return Number.isFinite(ms) && DateTime.formatIso(DateTime.makeUnsafe(ms)) === value ? ms : NaN;
 }
 
 function extraReceipts(row: TurnoverRow | undefined, kind: "started" | "completed") {
