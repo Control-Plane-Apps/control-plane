@@ -132,7 +132,7 @@ export function buildTurnoverEvidence(
       duplicateReceipts === 0 &&
       delayedReceipts === 0;
 
-    if (clean && wait && !next && linked.length === 0) {
+    if (clean && wait && wait !== "capacity" && !next && linked.length === 0) {
       results.push({ ...base, state: "waiting", reason: wait });
       continue;
     }

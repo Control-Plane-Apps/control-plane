@@ -185,7 +185,13 @@ describe("mounted machine turnover", () => {
       assignmentId: "review",
       completedAt: new Date(now - 2000).toISOString(),
     } as const;
-    const sibling = { ...secondCompletion, state: "waiting", reason: "capacity" } as const;
+    const sibling = {
+      ...secondCompletion,
+      state: "waiting",
+      observedAt: "2026-12-16T12:00:00.000Z",
+      expiresAt: "2026-12-16T12:00:10.000Z",
+      reason: "capacity",
+    } as const;
     const other = {
       ...completion,
       projectId: "b",

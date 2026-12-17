@@ -76,7 +76,7 @@ describe("turnover evidence", () => {
     expect(buildTurnoverEvidence(rows, [unlinked], [start])).toMatchObject([{ state: "unknown" }]);
     expect(buildTurnoverEvidence(rows, [completion], [])).toMatchObject([{ state: "unknown" }]);
     expect(buildTurnoverEvidence(rows, [{ ...unlinked, wait: "capacity" }], [])).toMatchObject([
-      { state: "waiting", reason: "capacity" },
+      { state: "unknown" },
     ]);
   });
 

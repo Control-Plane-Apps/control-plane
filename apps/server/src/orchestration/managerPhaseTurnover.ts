@@ -8,7 +8,13 @@ import type {
   TurnoverCompletion,
   TurnoverStart,
 } from "../agentMachines/turnoverEvidence.ts";
+import { isCapacityShortage } from "../agentMachines/admissionRefill.ts";
 import { TurnoverReader } from "../agentMachines/turnoverReport.ts";
+import {
+  readPhaseObservation,
+  type CapacityObservation,
+  type PhaseCapacitySource,
+} from "./managerPhaseCapacity.ts";
 import { agentPushId } from "./agentProtocol.ts";
 
 interface Phase extends Omit<TurnoverAttempt, "attempt"> {
@@ -85,8 +91,11 @@ function delivery(value: string | null): value is TurnoverCompletion["delivery"]
 
 // Count the scoped journal before joining current owners. A failed join must
 // invalidate a mixed sample instead of silently dropping one handoff.
-export function makeManagerPhaseTurnover(sql: SqlClient.SqlClient): typeof TurnoverReader.Service {
-  return {
+export function makeManagerPhaseTurnover(
+  sql: SqlClient.SqlClient,
+  capacitySource?: (completionId: string, requestId: string) => PhaseCapacitySource | undefined,
+) {
+  const reader = {
     read: ({ destinationId, projects, asOf }) =>
       Effect.gen(function* () {
         if (
@@ -206,6 +215,7 @@ export function makeManagerPhaseTurnover(sql: SqlClient.SqlClient): typeof Turno
           return;
         const owners = [];
         const completions: TurnoverCompletion[] = [];
+        const capacityObservations: CapacityObservation[] = [];
         const starts: TurnoverStart[] = [];
         const rows = [];
         for (const p of phases) {
@@ -249,6 +259,42 @@ export function makeManagerPhaseTurnover(sql: SqlClient.SqlClient): typeof Turno
           if (!previous) return;
           owners.push({ projectId: p.projectId, peerProjectId, owner: p.owner });
           const reason = wait(p);
+          const evidence =
+            p.completionDelivery === "original"
+              ? capacitySource?.(p.completionId, p.requestId)
+              : undefined;
+          const observation =
+            evidence &&
+            (reason === "capacity" ||
+              (!p.accepted &&
+                !p.matches &&
+                !reason &&
+                p.adoptedSequence === null &&
+                p.startedAt === null &&
+                isCapacityShortage(p.blocker))) &&
+            (yield* readPhaseObservation(
+              sql,
+              {
+                projectId: p.projectId,
+                peerProjectId,
+                owner: p.owner,
+                assignmentId: p.assignmentId,
+                phaseId: p.phaseId,
+                destinationId,
+                decisionId: p.decisionId,
+                requestId: p.requestId,
+                workerId: p.worker,
+              },
+              evidence,
+              asOf,
+            ));
+          if (
+            observation &&
+            observation.reason === p.blocker &&
+            observation.observedAt >= DateTime.toEpochMillis(DateTime.makeUnsafe(p.completedAt))
+          ) {
+            capacityObservations.push(observation.receipt);
+          }
           completions.push({
             ...previous,
             eventId: p.completionId,
@@ -287,13 +333,15 @@ export function makeManagerPhaseTurnover(sql: SqlClient.SqlClient): typeof Turno
         return {
           destinationId,
           sampledAt: asOf,
+          ...(capacityObservations.length ? { capacityObservations } : {}),
           owners,
           rows,
           completions,
           starts,
         };
       }).pipe(Effect.orElseSucceed(() => undefined)),
-  };
+  } satisfies typeof TurnoverReader.Service;
+  return reader;
 }
 
 export const ManagerPhaseTurnoverLive = Layer.effect(

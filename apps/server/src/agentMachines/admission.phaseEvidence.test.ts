@@ -1,0 +1,249 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import { EnvironmentId, OrchestrationEvent } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeSqlite from "node:sqlite";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { layerTest, ServerConfig } from "../config.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { readPhaseObservation } from "../orchestration/managerPhaseCapacity.ts";
+import { createManagerPhaseClaims } from "../orchestration/managerPhaseClaimSchema.ts";
+import createAdmission from "../persistence/Migrations/066_AgentAdmission.ts";
+import { admissionLayer, AgentAdmission } from "./admission.ts";
+import { MEMORY_SHORTAGE } from "./admissionRefill.ts";
+
+const decodeEvent = Schema.decodeEffect(OrchestrationEvent);
+const pending = {
+  projectId: "project",
+  peerProjectId: "peer",
+  owner: "manager",
+  assignmentId: "build",
+  phaseId: "verify",
+  decisionId: "approved",
+  requestId: "verify",
+  workerId: "next",
+  destinationId: "office",
+};
+const scope = { ...pending, attempt: 2 };
+const now = 1000;
+const demand = { bytes: 1024, millicores: 500 };
+const publication = JSON.stringify({
+  environmentId: "office",
+  machine: "Office-1",
+  execution: { worker: true, manager: true, standing: true },
+  boot: "boot",
+  generation: "generation",
+  sampledAt: now,
+  expiresAt: now + 5000,
+  state: "admit",
+  available: demand,
+  projects: { project: demand },
+  accounted: {},
+});
+
+const predecessor = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`INSERT INTO agent_admission VALUES ('first','compile',1024,500,1)`;
+});
+
+const fixture = Effect.gen(function* () {
+  yield* TestClock.setTime(now);
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "phase-evidence-" });
+  const config = layerTest(".", baseDir);
+  const { stateDir } = yield* Effect.service(ServerConfig).pipe(Effect.provide(config));
+  const file = path.join(stateDir, "agent-capacity.json");
+  yield* fs.writeFileString(file, publication);
+  const authority = yield* Effect.acquireRelease(
+    Effect.sync(() => new NodeSqlite.DatabaseSync(file + ".sqlite")),
+    (db) => Effect.sync(() => db.close()),
+  );
+  authority.exec(
+    "PRAGMA journal_mode=DELETE; CREATE TABLE authority(id INTEGER PRIMARY KEY,decision TEXT)",
+  );
+  authority.prepare("INSERT INTO authority VALUES (1,?)").run(publication);
+
+  // Each provision opens a fresh connection and builds a new admission service.
+  const open = () =>
+    Effect.provide(
+      admissionLayer.pipe(
+        Layer.provideMerge(
+          NodeSqliteClient.layer({ filename: path.join(stateDir, "state.sqlite") }),
+        ),
+        Layer.provide(
+          Layer.mock(ServerEnvironment)({
+            getEnvironmentId: Effect.succeed(EnvironmentId.make("office")),
+          }),
+        ),
+        Layer.provide(config),
+      ),
+    );
+  yield* Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* createAdmission;
+    yield* predecessor;
+    yield* sql`CREATE TABLE manager_phases(request_id TEXT PRIMARY KEY)`;
+    yield* sql`INSERT INTO manager_phases VALUES ('verify')`;
+    yield* createManagerPhaseClaims;
+    yield* sql`INSERT INTO manager_phase_claims VALUES ('verify',1,'project','build','verify','manager','approved','office','next','not sent')`;
+  }).pipe(open());
+  return { open, authority };
+});
+
+const observe = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const admission = yield* AgentAdmission;
+  const source = yield* admission.phaseCapacitySource(pending);
+  return yield* readPhaseObservation(sql, pending, source, yield* Clock.currentTimeMillis);
+});
+
+const refuse = Effect.gen(function* () {
+  const admission = yield* AgentAdmission;
+  expect(yield* admission.inspectPhase(scope)).toEqual({ reason: MEMORY_SHORTAGE });
+  const proof = yield* observe;
+  expect(proof).toMatchObject({
+    reason: MEMORY_SHORTAGE,
+    observedAt: now,
+    receipt: {
+      projectId: "project",
+      peerProjectId: "peer",
+      owner: "manager",
+      assignmentId: "build",
+      phaseId: "verify",
+      decisionId: "approved",
+      destinationId: "office",
+      attempt: 2,
+      observedAt: "1970-01-01T00:00:01.000Z",
+      validUntil: "1970-01-01T00:00:06.000Z",
+      observationId: expect.any(String),
+      sequence: expect.any(Number),
+    },
+  });
+  if (!proof) return yield* Effect.die("Expected a scoped wait");
+  expect(proof.receipt).not.toHaveProperty("release");
+  return proof;
+});
+
+it.effect("reopens only the scoped wait and rejects an incomplete failed-attempt history", () =>
+  Effect.gen(function* () {
+    const { open } = yield* fixture;
+    const proof = yield* refuse.pipe(open());
+    yield* Effect.gen(function* () {
+      const admission = yield* AgentAdmission;
+      const sql = yield* SqlClient.SqlClient;
+      expect(yield* observe).toEqual(proof);
+      for (const mismatch of [
+        { attempt: 1 },
+        { attempt: 3 },
+        { workerId: "other" },
+        { peerProjectId: "other" },
+        { decisionId: "other" },
+      ]) {
+        const wrong = { ...scope, ...mismatch };
+        expect(yield* admission.phaseCapacitySource(wrong)).toEqual({});
+        yield* admission.inspectPhase(wrong);
+        expect(yield* observe).toEqual(proof);
+      }
+      yield* admission.refill.notify;
+      expect(yield* observe).toEqual(proof);
+      yield* sql`DELETE FROM manager_phase_claims`;
+      expect(yield* observe).toBeUndefined();
+    }).pipe(open());
+    expect(yield* observe.pipe(open())).toBeUndefined();
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("keeps a single latest proof across duplicate checks and rolls back a replacement", () =>
+  Effect.gen(function* () {
+    const { open } = yield* fixture;
+    const first = yield* refuse.pipe(open());
+    const latest = yield* refuse.pipe(open());
+    expect(latest.receipt.sequence).toBeGreaterThan(first.receipt.sequence);
+    expect(latest.receipt.observationId).not.toBe(first.receipt.observationId);
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      expect(
+        yield* sql`SELECT count(*) AS n FROM agent_phase_admission WHERE request_id='verify'`,
+      ).toEqual([{ n: 1 }]);
+      const result = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* sql`DELETE FROM agent_admission`;
+            const admission = yield* AgentAdmission;
+            expect(yield* admission.inspectPhase(scope)).toHaveProperty("offer");
+            expect(yield* observe).toBeUndefined();
+            return yield* Effect.fail("rollback");
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(result).toBe("rollback");
+    }).pipe(open());
+    expect(yield* observe.pipe(open())).toEqual(latest);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("cannot revive a wait after an unavailable inspection or renew it at expiry", () =>
+  Effect.gen(function* () {
+    const { open, authority } = yield* fixture;
+    yield* refuse.pipe(open());
+    authority.exec("DELETE FROM authority");
+    yield* Effect.gen(function* () {
+      const admission = yield* AgentAdmission;
+      expect(yield* observe).toBeUndefined();
+      expect(yield* admission.inspectPhase(scope)).toHaveProperty("reason");
+    }).pipe(open());
+    authority.prepare("INSERT INTO authority VALUES (1,?)").run(publication);
+    expect(yield* observe.pipe(open())).toBeUndefined();
+    yield* refuse.pipe(open());
+    yield* TestClock.setTime(now + 5000);
+    expect(yield* observe.pipe(open())).toBeUndefined();
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("predecessor recovery supplies no release and a successful check retires the wait", () =>
+  Effect.gen(function* () {
+    const { open } = yield* fixture;
+    yield* refuse.pipe(open());
+    yield* Effect.gen(function* () {
+      const admission = yield* AgentAdmission;
+      const occurredAt = "1970-01-01T00:00:01.000Z";
+      const idle = yield* decodeEvent({
+        sequence: 7,
+        eventId: "idle",
+        aggregateKind: "thread",
+        aggregateId: "first",
+        type: "thread.session-set",
+        occurredAt,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        payload: {
+          threadId: "first",
+          session: {
+            threadId: "first",
+            status: "idle",
+            providerName: null,
+            lastError: null,
+            activeTurnId: null,
+            updatedAt: occurredAt,
+          },
+        },
+      });
+      expect(yield* admission.reconcile(idle)).toBe(true);
+      yield* admission.refill.notify;
+      expect(yield* observe).toBeUndefined();
+      expect(yield* admission.inspectPhase(scope)).toHaveProperty("offer");
+      yield* predecessor;
+    }).pipe(open());
+    expect(yield* observe.pipe(open())).toBeUndefined();
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

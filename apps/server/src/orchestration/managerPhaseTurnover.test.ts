@@ -51,7 +51,7 @@ const fixture = Effect.gen(function* () {
   return sql;
 });
 
-const check = (name: string, body: (sql: SqlClient.SqlClient) => Effect.Effect<void, unknown>) =>
+const check = <E>(name: string, body: (sql: SqlClient.SqlClient) => Effect.Effect<void, E>) =>
   it.effect(name, () =>
     fixture.pipe(Effect.flatMap(body), Effect.provide(NodeSqliteClient.layerMemory())),
   );
@@ -255,5 +255,89 @@ check(
     assert.isDefined(yield* report(sql));
     yield* sql`UPDATE orchestration_command_receipts SET result_sequence=8 WHERE command_id='verify'`;
     assert.isUndefined(yield* report(sql));
+  }),
+);
+
+check(
+  "reports the pending attempt wait and its own causal release only",
+  Effect.fnUntraced(function* (sql) {
+    yield* sql`DELETE FROM projection_turns WHERE thread_id='second'`;
+    yield* sql`DELETE FROM orchestration_events WHERE sequence>=7`;
+    yield* sql`DELETE FROM orchestration_command_receipts WHERE command_id='verify'`;
+    yield* sql`UPDATE manager_phases SET accepted=0,attempt=null,attempt_sequence=null,
+      adopted_at=null,adopted_turn_id=null,adopted_sequence=null,adopted_delivery=null,
+      blocker='capacity controller: drain' WHERE request_id='verify'`;
+    yield* sql`CREATE TABLE manager_phase_claims(request_id,attempt,project_id,assignment_id,phase_id,manager_id,decision_id,destination_id,target_id,not_delivered, PRIMARY KEY(request_id,attempt))`;
+    const base = {
+      projectId: "project",
+      peerProjectId: "peer",
+      destinationId: "office",
+      assignmentId: "build",
+      owner: "manager",
+      decisionId: "decision",
+    };
+    const now = Date.parse(started);
+    const sample = {
+      environmentId: "office",
+      boot: "boot",
+      generation: "g",
+      sampledAt: now - 100,
+      expiresAt: now + 100,
+      state: "drain" as const,
+      available: { bytes: 0, millicores: 0 },
+      projects: {},
+      accounted: {},
+    };
+    const scope = {
+      ...base,
+      workerId: "second",
+      requestId: "verify",
+      phaseId: "verify",
+      attempt: 1,
+    };
+    const reader = makeManagerPhaseTurnover(sql, () => ({
+      current: sample,
+      inspection: {
+        sample,
+        scope,
+        observationId: "wait",
+        sequence: 10,
+        inspectedAt: now - 50,
+        claims: [],
+      },
+      release: {
+        scope,
+        observationId: "wait",
+        decisionId: "decision",
+        receiptId: "release",
+        sequence: 11,
+        releasedAt: "2026-12-16T10:00:01.975Z",
+      },
+    }));
+    const query = { destinationId: "office", projects, asOf: now };
+    const result = yield* reader.read(query);
+    assert.deepEqual(result?.capacityObservations, [
+      {
+        ...base,
+        phaseId: "verify",
+        attempt: 1,
+        observedAt: "2026-12-16T10:00:01.950Z",
+        validUntil: "2026-12-16T10:00:02.100Z",
+        observationId: "wait",
+        sequence: 10,
+        release: {
+          observationId: "wait",
+          decisionId: "decision",
+          receiptId: "release",
+          sequence: 11,
+          releasedAt: "2026-12-16T10:00:01.975Z",
+        },
+      },
+    ]);
+    assert.isUndefined((yield* makeManagerPhaseTurnover(sql).read(query))?.capacityObservations);
+    yield* sql`INSERT INTO manager_phase_claims VALUES ('verify',1,'project','build','verify','manager','decision','office','second',null)`;
+    const invalid = yield* reader.read(query);
+    assert.isDefined(invalid);
+    assert.isUndefined(invalid?.capacityObservations);
   }),
 );

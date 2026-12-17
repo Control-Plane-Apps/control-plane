@@ -124,9 +124,10 @@ const machinesLayer = (reader: typeof TurnoverReader.Service) =>
     Layer.provide(NodeServices.layer),
   );
 
-const journal = Effect.gen(function* () {
+const approved = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* migrate;
+  yield* sql`CREATE TABLE orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,status,result_sequence)`;
   yield* sql`CREATE TABLE project_move_fences(project_id TEXT PRIMARY KEY NOT NULL, move_id TEXT NOT NULL)`;
   yield* sql`CREATE TABLE projection_projects(project_id,deleted_at,assistant_json)`;
   yield* sql`INSERT INTO projection_projects VALUES (${projectId},null,'{"coordinatorThreadId":"coordinator"}')`;
@@ -179,6 +180,11 @@ const journal = Effect.gen(function* () {
   yield* sql`INSERT INTO projection_thread_messages VALUES (${first},${compile},${encode(source)})`;
   yield* sql`CREATE TABLE projection_turns(thread_id,pending_message_id,turn_id,state,completed_at)`;
   yield* sql`INSERT INTO projection_turns VALUES (${first},${compile},'t1','completed',${completed})`;
+  return { sql, compile, verify, phases };
+});
+
+const journal = Effect.gen(function* () {
+  const { sql, compile, verify } = yield* approved;
   const append = (input: unknown) =>
     Effect.gen(function* () {
       const event = yield* decodeEvent(input);
@@ -194,7 +200,7 @@ const journal = Effect.gen(function* () {
   const push = agentPushId(first, compile);
   yield* append({
     ...base,
-    sequence: 5,
+    sequence: 6,
     eventId: "result",
     aggregateId: managerId,
     occurredAt: completed,
@@ -203,7 +209,7 @@ const journal = Effect.gen(function* () {
     payload: {
       threadId: managerId,
       messageId: push,
-      source: { kind: "agent", threadId: first },
+      source: { kind: "agent", threadId: first, replyPath: [managerId, first] },
       role: "user",
       text: "done",
       turnId: null,
@@ -216,7 +222,7 @@ const journal = Effect.gen(function* () {
   yield* sql`INSERT INTO projection_turns VALUES (${second},${verify},'t2','running',null)`;
   yield* append({
     ...base,
-    sequence: 6,
+    sequence: 8,
     eventId: "adopt",
     aggregateId: second,
     occurredAt: started,
@@ -236,15 +242,15 @@ const journal = Effect.gen(function* () {
   });
   expect(
     yield* sql`SELECT trigger_sequence,adopted_sequence FROM manager_phases WHERE request_id=${verify}`,
-  ).toEqual([{ trigger_sequence: 5, adopted_sequence: 6 }]);
-  return sql;
+  ).toEqual([{ trigger_sequence: 6, adopted_sequence: 8 }]);
+  return { sql, compile, verify };
 });
 
 it.effect(
   "checks a linked machine against recorded phases without inventing attempts or delivery",
   () =>
     Effect.gen(function* () {
-      const sql = yield* journal;
+      const { sql, compile, verify } = yield* journal;
       const reader = makeManagerPhaseTurnover(sql);
       yield* Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(started) + 500);
@@ -265,14 +271,28 @@ it.effect(
         });
         expect(yield* check).toBeUndefined();
         // Synthetic controls only. The recorded events supplied neither claims nor delivery metadata.
-        yield* sql`UPDATE orchestration_events SET metadata_json='{"delivery":"original"}' WHERE sequence IN (5,6)`;
+        yield* sql`UPDATE orchestration_events SET metadata_json='{"delivery":"original"}' WHERE sequence IN (6,8)`;
         expect(yield* check).toBeUndefined();
-        yield* sql`UPDATE orchestration_events SET metadata_json='{}' WHERE sequence IN (5,6)`;
+        yield* sql`UPDATE orchestration_events SET metadata_json='{}' WHERE sequence IN (6,8)`;
         yield* sql`UPDATE manager_phases SET attempt=CASE WHEN phase_id='compile' THEN 3 ELSE 7 END`;
         expect(yield* check).toBeUndefined();
-        yield* sql`UPDATE orchestration_events SET metadata_json='{"delivery":"original"}' WHERE sequence=5`;
-        expect(yield* check).toMatchObject([{ state: "unknown", attempt: 3 }]);
         yield* sql`UPDATE orchestration_events SET metadata_json='{"delivery":"original"}' WHERE sequence=6`;
+        expect(yield* check).toBeUndefined();
+        // Both accepted attempts must be backed by their own request and receipt.
+        for (const [worker, request, sequence] of [
+          [first, compile, 5],
+          [second, verify, 7],
+        ] as const) {
+          yield* sql`INSERT INTO orchestration_command_receipts VALUES (${request},'thread',${worker},'accepted',${sequence})`;
+          yield* sql`INSERT INTO orchestration_events VALUES (${sequence},'thread',${worker},${"claim-" + sequence},'thread.turn-start-requested',${request},
+            json_object('threadId',${worker},'messageId',${request}),'{}')`;
+          yield* sql`UPDATE manager_phases SET attempt_sequence=${sequence} WHERE request_id=${request}`;
+        }
+        yield* sql`UPDATE manager_phases SET trigger_delivery='original',adopted_delivery='stale' WHERE request_id=${verify}`;
+        yield* sql`UPDATE orchestration_events SET metadata_json='{"delivery":"stale"}' WHERE sequence=8`;
+        expect(yield* check).toMatchObject([{ state: "unknown", attempt: 3 }]);
+        yield* sql`UPDATE manager_phases SET adopted_delivery='original' WHERE request_id=${verify}`;
+        yield* sql`UPDATE orchestration_events SET metadata_json='{"delivery":"original"}' WHERE sequence=8`;
         expect(yield* check).toEqual([
           {
             projectId,
@@ -288,8 +308,76 @@ it.effect(
             delayedReceipts: 0,
           },
         ]);
-        yield* sql`UPDATE orchestration_events SET metadata_json='{}' WHERE sequence=5`;
+        yield* sql`UPDATE orchestration_events SET metadata_json='{}' WHERE sequence=6`;
         expect(yield* check).toBeUndefined();
       }).pipe(Effect.provide(machinesLayer(reader)));
+    }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+);
+
+it.effect(
+  "keeps a recorded capacity wait separate from live activity until verified adoption",
+  () =>
+    Effect.gen(function* () {
+      const { sql, compile, verify, phases } = yield* approved;
+      const push = agentPushId(first, compile);
+      // Synthetic durable receipts for the completed predecessor. The successor is unclaimed.
+      const claim = (worker: ThreadId, request: string, sequence: number) =>
+        Effect.gen(function* () {
+          yield* sql`INSERT INTO orchestration_command_receipts VALUES (${request},'thread',${worker},'accepted',${sequence})`;
+          yield* sql`INSERT INTO orchestration_events VALUES (${sequence},'thread',${worker},${"claim-" + sequence},'thread.turn-start-requested',${request},
+          json_object('threadId',${worker},'messageId',${request}),'{}')`;
+          yield* sql`UPDATE manager_phases SET accepted=1,attempt=1,attempt_sequence=${sequence},blocker='Awaiting manager start proof' WHERE request_id=${request}`;
+        });
+      yield* claim(first, compile, 5);
+      yield* sql`INSERT INTO orchestration_events VALUES (6,'thread',${managerId},'result','thread.message-sent',${push},
+      json_object('threadId',${managerId},'messageId',${push},'source',json_object('kind','agent','threadId',${first},'replyPath',json_array(${managerId},${first}))),'{"delivery":"original"}')`;
+      yield* sql`UPDATE manager_phases SET trigger_worker_id=${first},trigger_request_id=${compile},trigger_turn_id='t1',
+      trigger_completed_at=${completed},trigger_sequence=6,trigger_delivery='original' WHERE request_id=${verify}`;
+      yield* Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(started));
+        const secrets = yield* ServerSecretStore.ServerSecretStore;
+        yield* secrets.set(
+          agentMachineSecretName("env-mini"),
+          new TextEncoder().encode(
+            encode({ token: "peer-token", expiresAt: "2026-10-29T00:00:00.000Z" }),
+          ),
+        );
+        const machines = yield* AgentMachines;
+        const check = Effect.gen(function* () {
+          const result = decodeResult(yield* machines.manage({ action: "check" }));
+          const activity = result.machines[0]?.activity;
+          expect(activity?.agents).toEqual([]);
+          expect(activity?.jobs).toBeUndefined();
+          expect(activity?.reason).toBeUndefined();
+          return activity?.turnover;
+        });
+        yield* phases.block(verify, "capacity controller: drain");
+        expect(yield* check).toMatchObject([{ state: "unknown", completedAt: completed }]);
+        yield* sql`UPDATE manager_phases SET trigger_delivery='stale' WHERE request_id=${verify}`;
+        yield* sql`UPDATE orchestration_events SET metadata_json='{"delivery":"stale"}' WHERE sequence=6`;
+        expect(yield* check).toMatchObject([{ state: "unknown" }]);
+        yield* sql`UPDATE manager_phases SET trigger_delivery='original' WHERE request_id=${verify}`;
+        yield* sql`UPDATE orchestration_events SET metadata_json='{"delivery":"original"}' WHERE sequence=6`;
+        yield* phases.hold(verify, "review");
+        expect(yield* check).toMatchObject([{ state: "waiting", reason: "hold" }]);
+        yield* phases.hold(verify, null);
+        const unknown = yield* check;
+        expect(unknown).toMatchObject([{ state: "unknown" }]);
+        expect(unknown?.[0]).not.toHaveProperty("reason");
+        yield* claim(second, verify, 7);
+        expect(yield* check).toEqual(unknown);
+        const delayed = "2026-09-01T10:02:00.000Z";
+        yield* TestClock.setTime(Date.parse(delayed));
+        expect(yield* check).toEqual(unknown);
+        yield* sql`INSERT INTO projection_turns VALUES (${second},${verify},'t2','running',null)`;
+        yield* sql`INSERT INTO orchestration_events VALUES (8,'thread',${second},'adoption','thread.session-set',null,
+        json_object('threadId',${second},'session',json_object('status','running','activeTurnId','t2','updatedAt',${delayed})),'{"delivery":"original"}')`;
+        yield* sql`UPDATE manager_phases SET adopted_sequence=8,adopted_at=${delayed},adopted_turn_id='t2',adopted_delivery='original',blocker=null WHERE request_id=${verify}`;
+        expect(yield* check).toMatchObject([
+          { state: "started", startedAt: delayed, elapsedMs: 120000 },
+        ]);
+        yield* sql`UPDATE projection_threads SET archived_at=${delayed} WHERE thread_id=${managerId}`;
+        expect(yield* check).toBeUndefined();
+      }).pipe(Effect.provide(machinesLayer(makeManagerPhaseTurnover(sql))));
     }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
 );

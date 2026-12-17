@@ -15,6 +15,17 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import type {
+  PhaseCapacityScope,
+  PhaseCapacitySource,
+} from "../orchestration/managerPhaseCapacity.ts";
+import {
+  beginInspection,
+  type CheckSnapshot,
+  matchesAuthority,
+  readInspection,
+  refusal,
+} from "./admissionEvidence.ts";
 import { AGENT_STOP_PREFIX } from "../orchestration/agentProtocol.ts";
 import { CPU_SHORTAGE, MEMORY_SHORTAGE, makeAdmissionRefill } from "./admissionRefill.ts";
 import { ServerConfig } from "../config.ts";
@@ -143,7 +154,7 @@ export const makeAdmission = Effect.gen(function* () {
     projectId: string,
     estimate?: AgentWorkloadEstimate | typeof resources.Type,
     role: ExecutionRole | "discovery" = "worker",
-    capture?: (raw: string) => void,
+    capture?: (raw: string, snapshot: CheckSnapshot) => void,
     reserved?: {
       original: string;
       threadId: string;
@@ -167,7 +178,7 @@ export const makeAdmission = Effect.gen(function* () {
         return { reason: "invalid capacity publication" } as const;
       const raw = yield* fs.readFileString(file);
       const sample = yield* decode(raw);
-      capture?.(raw);
+
       if (reserved) {
         const current = yield* Effect.try(() => {
           const gate = new NodeSqlite.DatabaseSync(file + ".sqlite", { readOnly: true });
@@ -181,11 +192,13 @@ export const makeAdmission = Effect.gen(function* () {
         if (!current || !sample.boot || !sample.generation)
           return { reason: "destination authority changed during admission" } as const;
       }
+      const inspectedAt = yield* Clock.currentTimeMillis;
+      capture?.(raw, { sample, claims: otherClaims, inspectedAt });
       const result = evaluateCapacity(
         sample,
         environmentId,
         projectId,
-        yield* Clock.currentTimeMillis,
+        inspectedAt,
         otherClaims,
         estimate,
         role,
@@ -200,6 +213,61 @@ export const makeAdmission = Effect.gen(function* () {
 
   const inspect = (projectId: string, estimate?: AgentWorkloadEstimate) =>
     checkCapacity(projectId, estimate, "discovery");
+
+  const phaseCheck = Effect.fnUntraced(function* (
+    projectId: string,
+    estimate?: AgentWorkloadEstimate,
+  ) {
+    let captured: { raw: string; snapshot: CheckSnapshot } | undefined;
+    const decision = yield* checkCapacity(projectId, estimate, "discovery", (raw, snapshot) => {
+      captured = { raw, snapshot };
+    });
+    if (captured && "reason" in decision && refusal(decision.reason)) {
+      const { sample, claims, inspectedAt } = captured.snapshot;
+      // The reader can only reproduce a refusal supported by approved demand.
+      const base = evaluateCapacity(
+        sample,
+        environmentId,
+        projectId,
+        inspectedAt,
+        claims,
+        undefined,
+        "discovery",
+      );
+      if (
+        sample.boot?.trim() &&
+        sample.generation?.trim() &&
+        "reason" in base &&
+        base.reason === decision.reason &&
+        matchesAuthority(file, captured.raw)
+      )
+        return { decision, snapshot: captured.snapshot };
+    }
+    return { decision, snapshot: undefined };
+  });
+
+  const inspectPhase = (scope: PhaseCapacityScope, estimate?: AgentWorkloadEstimate) =>
+    sql.withTransaction(
+      Effect.gen(function* () {
+        const save =
+          scope.destinationId === environmentId ? yield* beginInspection(sql, scope) : undefined;
+        if (!save) return { reason: "invalid phase capacity scope" } as const;
+        const { decision, snapshot } = yield* phaseCheck(scope.projectId, estimate);
+        if (snapshot) yield* save(snapshot);
+        return decision;
+      }),
+    );
+
+  const phaseCapacitySource = (
+    pending: Parameters<typeof readInspection>[1],
+  ): Effect.Effect<PhaseCapacitySource> =>
+    Effect.gen(function* () {
+      if (pending.destinationId !== environmentId) return {};
+      const { snapshot } = yield* phaseCheck(pending.projectId);
+      if (!snapshot) return {};
+      const inspection = yield* readInspection(sql, pending, snapshot);
+      return inspection ? { inspection, current: snapshot.sample } : {};
+    }).pipe(Effect.orElseSucceed(() => ({})));
 
   // Read the original creation, including its metadata, never the import envelope.
   // Execution role is for accounting and replay only. Roles verifies authority separately.
@@ -322,7 +390,16 @@ export const makeAdmission = Effect.gen(function* () {
         WHERE thread_id = ${event.aggregateId} RETURNING thread_id`;
       return released.length > 0;
     });
-  return { inspect, creationRole, creationEstimate, reserve, reconcile, refill };
+  return {
+    inspect,
+    inspectPhase,
+    phaseCapacitySource,
+    creationRole,
+    creationEstimate,
+    reserve,
+    reconcile,
+    refill,
+  };
 });
 
 export class AgentAdmission extends Context.Service<
