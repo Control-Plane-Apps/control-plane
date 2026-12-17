@@ -19,6 +19,13 @@ export const WorkerRoute = Schema.Struct({
     }),
   ),
   origin: Schema.Struct({ machineId: Schema.String, projectId: Schema.String }),
+  lineage: Schema.optionalKey(
+    Schema.Struct({
+      creatorThreadId: Schema.NonEmptyString,
+      createdAt: Schema.NonEmptyString,
+      manager: Schema.Boolean,
+    }),
+  ),
 });
 type WorkerRoute = typeof WorkerRoute.Type;
 // Only the bridge's outage IDs can be stale. Checkpoint and recovery holds
@@ -51,6 +58,11 @@ export function openWorkerRoutes(
   machineId: string,
   projectId: string,
 ) {
+  const managers = new Set(
+    records
+      .filter((record) => record.homeProjectId === projectId && record.manager)
+      .map((record) => record.threadId),
+  );
   return records
     .filter(
       (record) =>
@@ -64,12 +76,22 @@ export function openWorkerRoutes(
         ? { wait: { id: record.waitId, settled: record.state === "settled" } }
         : {}),
       origin: record.placementOrigin ?? { machineId, projectId },
+      ...(record.manager || managers.has(record.creatorThreadId)
+        ? {
+            lineage: {
+              creatorThreadId: record.creatorThreadId,
+              createdAt: record.peerCreatedAt ?? record.createdAt,
+              manager: record.manager === true,
+            },
+          }
+        : {}),
     }))
     .sort((a, b) => a.threadId.localeCompare(b.threadId));
 }
 
 const verified = Schema.Struct({
   verified: Schema.Literal(true),
+  lineageVerified: Schema.optionalKey(Schema.Literal(true)),
   completedWaitId: Schema.optionalKey(Schema.NonEmptyString),
 });
 const Binding = Schema.Struct({
@@ -138,6 +160,8 @@ export const verifyWorkers = (reach: ReachShape, routes: readonly WorkerRoute[])
         // Older workers only attest to idleness, even for an unknown wait field.
         if (route.wait && result.completedWaitId !== route.wait.id)
           return yield* opFailed("The worker did not confirm completion for this hold.");
+        if (route.lineage && !result.lineageVerified)
+          return yield* opFailed("The worker could not verify the linked agent's creator.");
       }),
     { discard: true },
   );
@@ -152,7 +176,10 @@ export const verifyMoveWaits = (
     const held = records.filter((record) => record.waitId != null);
     if (held.some((record) => record.homeProjectId !== projectId || !isMoveWaitCandidate(record)))
       return yield* opFailed("The linked agent hold is unresolved.");
-    yield* verifyWorkers(reach, openWorkerRoutes(held, machineId, projectId));
+    yield* verifyWorkers(
+      reach,
+      openWorkerRoutes(records, machineId, projectId).filter((route) => route.wait),
+    );
   });
 
 export const checkWorkerRoute = (
@@ -198,8 +225,8 @@ export const checkWorkerRoute = (
         )
           return yield* unverified();
 
-        const first = yield* sql`
-          SELECT 1 FROM projection_thread_messages
+        const [first] = yield* sql<{ creator: string | null }>`
+          SELECT json_extract(source_json, '$.threadId') AS creator FROM projection_thread_messages
           WHERE message_id = (
             SELECT message_id FROM projection_thread_messages
             WHERE thread_id = ${id} AND role = 'user' ORDER BY created_at, message_id LIMIT 1
@@ -208,7 +235,15 @@ export const checkWorkerRoute = (
           AND json_extract(source_json, '$.kind') = 'agent'
           AND json_extract(source_json, '$.placementHome.machineId') = ${input.origin.machineId}
           AND json_extract(source_json, '$.placementHome.projectId') = ${input.origin.projectId}`;
-        if (!first.length) return yield* unverified();
+        if (
+          !first ||
+          (input.lineage &&
+            (first.creator !== input.lineage.creatorThreadId ||
+              shell.createdAt !== input.lineage.createdAt ||
+              (input.lineage.manager && shell.pinnedAt !== shell.createdAt)))
+        )
+          return yield* unverified();
+        const proof = input.lineage ? { verified: true, lineageVerified: true } : { verified: true };
         const bind = Effect.gen(function* () {
           const binding = yield* decodeBinding(request.input);
           if (
@@ -227,7 +262,7 @@ export const checkWorkerRoute = (
               target=excluded.target, move_id=excluded.move_id`;
           return { bound: binding.moveId };
         });
-        if (!wait) return request.op === "agent.bindReturn" ? yield* bind : { verified: true };
+        if (!wait) return request.op === "agent.bindReturn" ? yield* bind : proof;
 
         const turn = shell.latestTurn;
         const refused = () => opFailed("The linked worker has no verified completed outcome.");
@@ -269,7 +304,7 @@ export const checkWorkerRoute = (
             )`;
         if (!rows.length) return yield* refused();
         if (request.op === "agent.bindReturn") return yield* bind;
-        return { verified: true, completedWaitId: wait.id };
+        return { ...proof, completedWaitId: wait.id };
       }),
     );
   });

@@ -313,6 +313,8 @@ const exerciseMove = (firstOffice: string, nextOffice: string, awake: boolean) =
                         JSON.stringify({
                           boot: "fixture",
                           generation: state + sampledAt,
+                          machine,
+                          execution: { worker: true, manager: true, standing: true },
                           environmentId: machine,
                           sampledAt,
                           expiresAt: sampledAt + 15000,

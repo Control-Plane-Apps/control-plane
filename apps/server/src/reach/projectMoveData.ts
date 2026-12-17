@@ -14,7 +14,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { verifyMoveWaits } from "./projectMoveAgentRoutes.ts";
+import { isMoveWaitCandidate, verifyMoveWaits } from "./projectMoveAgentRoutes.ts";
 import { exportAttachment, importAttachment } from "./projectMoveAttachments.ts";
 import { pageBytes, projectionDigest, readMovePage, retiredThrough } from "./projectMoveRead.ts";
 import {
@@ -61,6 +61,46 @@ class ProjectMoveDataError extends Data.TaggedError("ProjectMoveDataError")<{
   readonly message: string;
 }> {}
 const fail = (message: string) => new ProjectMoveDataError({ message });
+type LinkedAgent = ProjectMoveBundle["agents"][number];
+// Settled managers can be woken, but only open placements have a verified
+// forwarding route. Moving their registry entry would strand the next callback.
+export const checkManagerForwarding = (agents: readonly LinkedAgent[]) =>
+  agents.some((record) => record.manager && record.state === "settled")
+    ? Effect.fail(fail("Cannot move a settled linked manager without a verified forwarding route."))
+    : Effect.void;
+
+const hasPendingAgentWork = (record: LinkedAgent) =>
+  record.state === "pending" ||
+  record.inFlight ||
+  record.queuedSends.length ||
+  record.handoff ||
+  record.stoppingAt ||
+  (record.waitId != null && !isMoveWaitCandidate(record)) ||
+  record.abandonedHolds?.length ||
+  record.resumeCheckpoint;
+
+// Only the source registry records the role and creator. A linked manager
+// cannot create another manager, and both placements must share one home.
+function isManagedChild(
+  record: LinkedAgent,
+  manager: LinkedAgent | undefined,
+  coordinator: string | null,
+) {
+  return (
+    coordinator !== null &&
+    !record.manager &&
+    record.state === "open" &&
+    record.endedAt === null &&
+    manager?.manager === true &&
+    manager.state === "open" &&
+    manager.endedAt === null &&
+    manager.creatorThreadId === coordinator &&
+    manager.homeProjectId === record.homeProjectId &&
+    manager.placementOrigin?.machineId === record.placementOrigin?.machineId &&
+    manager.placementOrigin?.projectId === record.placementOrigin?.projectId
+  );
+}
+
 const io = <A>(fn: () => Promise<A>) =>
   Effect.tryPromise({
     try: fn,
@@ -396,15 +436,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
         placementOrigin: record.placementOrigin ?? { machineId: self.environmentId, projectId: id },
       }));
     for (const record of agents) {
-      if (
-        record.state === "pending" ||
-        record.inFlight ||
-        record.queuedSends.length ||
-        record.handoff ||
-        record.stoppingAt ||
-        record.abandonedHolds?.length ||
-        record.resumeCheckpoint
-      )
+      if (hasPendingAgentWork(record))
         return yield* fail(
           "Wait for linked agent work, holds and handoffs to finish before moving.",
         );
@@ -419,6 +451,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
       if (!owner || (yield* projectMoveFenceOwner(sql, id)) !== frozenMove)
         return yield* fail("The frozen source receipt is unavailable.");
     } else yield* verifyMoveWaits(reach, agents, self.environmentId, id);
+    yield* checkManagerForwarding(agents);
     const head = yield* engine.latestSequence;
     const ids = yield* sql<{ thread_id: string; deleted_at: string | null }>`
       SELECT thread_id, deleted_at FROM projection_threads WHERE project_id = ${id} ORDER BY thread_id
@@ -706,6 +739,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
       historyDigest: input.historyDigest,
       historyCount: input.historyCount,
     };
+    yield* checkManagerForwarding(bundle.agents);
     if (
       !Number.isSafeInteger(bundle.historyCount) ||
       bundle.historyCount < 0 ||
@@ -737,6 +771,8 @@ export const makeProjectMoveData = Effect.gen(function* () {
     const targetIds = new Set(bundle.threads.map((t) => t.id));
     if (targetIds.size !== bundle.threads.length)
       return yield* fail("Duplicate Project thread id.");
+    const linked = new Map(bundle.agents.map((record) => [record.threadId, record]));
+    if (linked.size !== bundle.agents.length) return yield* fail("Duplicate linked agent id.");
     const agentRecords = bundle.agents.map((record) => ({ ...record, homeProjectId: id }));
     yield* verifyMoveWaits(reach, agentRecords, (yield* reach.self).environmentId, id);
     for (const record of bundle.agents) {
@@ -744,9 +780,12 @@ export const makeProjectMoveData = Effect.gen(function* () {
         return yield* fail("The transfer must preserve the linked agent hold.");
       if (
         record.homeProjectId !== bundle.project.projectId ||
-        !record.placementOrigin ||
+        !record.placementOrigin?.machineId ||
+        !record.placementOrigin.projectId ||
+        hasPendingAgentWork(record) ||
         targetIds.has(ThreadId.make(record.threadId)) ||
-        !targetIds.has(ThreadId.make(record.creatorThreadId))
+        (!targetIds.has(ThreadId.make(record.creatorThreadId)) &&
+          !isManagedChild(record, linked.get(record.creatorThreadId), bundle.coordinator))
       )
         return yield* fail("A linked agent has an invalid Project or creator association.");
       const collision =
