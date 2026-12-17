@@ -1274,6 +1274,106 @@ describe("RemoteAgentBridge routing", () => {
     }),
   );
 
+  for (const scenario of [
+    "result only",
+    "ordinary follow-up",
+    "retired coordinator",
+    "pending Stop",
+  ] as const) {
+    it.effect(`reconciles a settled manager with a stopped provider: ${scenario}`, () =>
+      Effect.gen(function* () {
+        const h = harness({
+          project: homeProject({
+            coordinatorThreadId: COORDINATOR,
+            ...(scenario === "retired coordinator" ? { retiredAt: TEST_NOW } : {}),
+          }),
+        });
+        yield* h.run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const bridge = yield* RemoteAgentBridge;
+            const engine = yield* OrchestrationEngineService;
+            const manager = makeRecord({ threadId: "linked-manager", manager: true });
+            yield* store.put(manager);
+            const pushId = "cp-push:child:request";
+            yield* queueManagerResult(store, engine, manager, {
+              pushId,
+              replyPath: [ThreadId.make(manager.threadId), ThreadId.make("child")],
+              sender: { id: "child", title: "Helper" },
+              text: "Ready for review.",
+              createdAt: TEST_NOW,
+            });
+            const followUp = {
+              messageId: "cp-remote-send:linked-manager:follow-up",
+              replyTo: COORDINATOR,
+              queuedAt: TEST_NOW,
+              text: "Review the next assignment.",
+            };
+            if (scenario === "ordinary follow-up") {
+              yield* store.update(manager.threadId, (current) => ({
+                ...current,
+                queuedSends: [...current.queuedSends, followUp],
+              }));
+            }
+            if (scenario === "pending Stop") {
+              yield* store.update(manager.threadId, (current) => ({
+                ...current,
+                stoppingAt: TEST_NOW,
+              }));
+            }
+            h.peer.threads.set(
+              manager.threadId,
+              makePeerThread(manager.threadId, {
+                settledAt: TEST_NOW,
+                session: {
+                  threadId: ThreadId.make(manager.threadId),
+                  status: "stopped",
+                  providerName: "codex",
+                  runtimeMode: "approval-required",
+                  activeTurnId: null,
+                  lastError: null,
+                  updatedAt: TEST_NOW,
+                },
+              }),
+            );
+            yield* bridge.pollOnce;
+            const saved = Option.getOrThrow(yield* store.get(manager.threadId));
+            expect(saved.resultReceipts).toEqual([pushId]);
+            expect(h.peer.commands).toEqual([]);
+            if (scenario === "retired coordinator" || scenario === "pending Stop") {
+              expect(h.pushes()).toEqual([]);
+              expect(h.enqueued).toEqual([]);
+              expect(saved.queuedSends).toHaveLength(1);
+              return;
+            }
+            expect(h.pushes()).toMatchObject([
+              {
+                threadId: COORDINATOR,
+                message: { text: expect.stringContaining("Ready for review.") },
+              },
+            ]);
+            expect(saved.state).toBe(scenario === "ordinary follow-up" ? "open" : "settled");
+            expect(saved.queuedSends).toEqual(scenario === "ordinary follow-up" ? [followUp] : []);
+            yield* bridge.pollOnce;
+            expect(h.pushes()).toHaveLength(1);
+            if (scenario === "ordinary follow-up") {
+              expect(h.peer.commands).toMatchObject([
+                {
+                  type: "thread.turn.start",
+                  commandId: followUp.messageId,
+                  message: { text: followUp.text },
+                },
+              ]);
+              expect(
+                Option.getOrThrow(yield* store.get(manager.threadId)).inFlight?.messageId,
+              ).toBe(followUp.messageId);
+            } else expect(h.peer.commands).toEqual([]);
+          }),
+        );
+      }),
+    );
+  }
+
   for (const action of ["consumption", "Stop"] as const) {
     it.effect(`does not replay a linked child's completion after ${action} and restart`, () =>
       Effect.gen(function* () {

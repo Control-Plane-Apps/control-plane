@@ -126,7 +126,13 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     );
     const assistant = project?.assistant;
     // Archive holds everything; Unarchive delivers.
-    if (project === undefined || assistant == null || assistant.archivedAt != null) return null;
+    if (
+      project === undefined ||
+      assistant == null ||
+      assistant.archivedAt != null ||
+      assistant.retiredAt != null
+    )
+      return null;
     const coordinatorId = assistant.coordinatorThreadId;
     const owner =
       !peer && assistant.scope !== "global" && record.creatorThreadId !== coordinatorId
@@ -563,13 +569,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         )
           return;
         const shell = yield* machines.shell(current.machineId, { fresh: true });
+        // Settlement itself stops the provider. Explicit Stop is fenced by
+        // stoppingAt and clears the queue when acknowledged.
         const peer = shell.threads.find((t) => t.id === current.threadId);
         if (
           !peer ||
           peer.projectId !== current.peerProjectId ||
           peer.createdAt !== (current.peerCreatedAt ?? current.createdAt) ||
           peer.settledAt == null ||
-          peer.session?.status === "stopped" ||
           isThreadBusy(peer)
         )
           return;
@@ -582,6 +589,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           project.id !== current.homeProjectId ||
           !assistant ||
           assistant.archivedAt != null ||
+          assistant.retiredAt != null ||
           assistant.scope === "global"
         )
           return;
@@ -632,7 +640,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           const queuedSends = latest.queuedSends.filter(
             (send) => send.messageId !== head.messageId,
           );
-          return queuedSends.some((send) => send.messageId.startsWith(resultPrefix(latest)))
+          return queuedSends.length > 0
             ? { ...latest, queuedSends }
             : { ...latest, queuedSends, state: "settled", endedAt: peer.settledAt };
         });
