@@ -170,7 +170,7 @@ for (const [name, original, replay] of [
         events,
       );
       if (original === replay) {
-        assert.strictEqual(result._tag, "Success");
+        if (result._tag === "Failure") return assert.fail("Expected replay to succeed");
         assert.deepStrictEqual(result.success, first);
       } else assert.strictEqual(result._tag, "Failure");
     }).pipe(Effect.provide(EngineLayer)),
@@ -194,7 +194,7 @@ for (const endpoint of ["dispatch", "agent-start", "estimated-agent-start"]) {
                 sessionId: AuthSessionId.make("peer"),
                 subject: "peer",
                 method: "bearer-access-token",
-                scopes: new Set(["orchestration:operate"]),
+                scopes: new Set(["orchestration:operate"] as const),
               }),
             ),
           ),

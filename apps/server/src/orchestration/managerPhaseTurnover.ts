@@ -1,5 +1,7 @@
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import type {
   TurnoverAttempt,
@@ -69,8 +71,12 @@ function wait(p: Phase): TurnoverCompletion["wait"] {
 }
 
 function canonicalTime(value: string, asOf: number) {
-  const ms = Date.parse(value);
-  return ms <= asOf && new Date(ms).toISOString() === value;
+  const time = DateTime.make(value);
+  return (
+    Option.isSome(time) &&
+    DateTime.toEpochMillis(time.value) <= asOf &&
+    DateTime.formatIso(time.value) === value
+  );
 }
 
 function delivery(value: string | null): value is TurnoverCompletion["delivery"] {
