@@ -1,4 +1,10 @@
-import { EnvironmentId, ProviderInstanceId, USAGE_CONTRACT_VERSION } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProviderInstanceId,
+  USAGE_CONTRACT_VERSION,
+  type UsageSummaryInput,
+} from "@t3tools/contracts";
+import { enumerateDays, enumerateHourStarts } from "@t3tools/shared/usageFormat";
 import { mergeUsage } from "@t3tools/shared/usageMerge";
 import { StrictMode, act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
@@ -7,7 +13,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 const state = vi.hoisted(() => ({
   presentations: new Map(),
   refreshProviders: vi.fn(async () => undefined),
-  metric: "limits",
+  metric: "limits" as string | null,
 }));
 vi.mock("@effect/atom-react", () => ({ useAtomValue: () => state.presentations }));
 vi.mock("../../state/presentation", () => ({
@@ -24,34 +30,49 @@ vi.mock("../../hooks/useClaudePlans", () => ({
   }),
 }));
 vi.mock("../../state/usage", () => ({
-  useUsage: () => ({
-    merged: mergeUsage([], USAGE_CONTRACT_VERSION),
-    environments: [
-      {
-        environmentId: EnvironmentId.make("test"),
-        label: "Test",
-        isPending: false,
-        error: null,
-        summary: null,
+  useUsage: (window: UsageSummaryInput, selected: ReadonlySet<EnvironmentId> | null) => {
+    const environments = ["Studio", "Office"].map((label) => ({
+      environmentId: EnvironmentId.make(label),
+      label,
+      isPending: false,
+      error: null,
+      summary: null,
+    }));
+    const selectedEnvironments = environments.filter(
+      (e) => !selected || selected.has(e.environmentId),
+    );
+    const hourly = window.resolution === "hour";
+    const periods = hourly
+      ? enumerateHourStarts(window.sinceTime!, window.untilTime!)
+      : enumerateDays(window.sinceDay, window.untilDay);
+    const totals = { costUsd: 5, totalTokens: 1000 * selectedEnvironments.length };
+    const data = periods.map((period) => ({
+      day: period.slice(0, 10),
+      hourStart: period,
+      ...totals,
+      byProvider: new Map([["codex", totals]]),
+    }));
+    return {
+      merged: {
+        ...mergeUsage([], USAGE_CONTRACT_VERSION),
+        providers: [{ provider: "codex", ...totals }],
+        costUsd: totals.costUsd * periods.length,
+        totalTokens: totals.totalTokens * periods.length,
+        daily: hourly ? [] : data,
+        hourly: hourly ? data : [],
       },
-    ],
-    selectedEnvironments: [
-      {
-        environmentId: EnvironmentId.make("test"),
-        label: "Test",
-        isPending: false,
-        error: null,
-        summary: null,
-      },
-    ],
-    isPending: false,
-    isPartial: false,
-    refresh: async () => undefined,
-  }),
+      environments,
+      selectedEnvironments,
+      isPending: false,
+      isPartial: false,
+      refresh: async () => undefined,
+    };
+  },
 }));
-vi.mock("./usagePagePreferences", () => ({
-  readUsagePagePreferences: () => ({ metric: state.metric, windowDays: 30 }),
-  saveUsagePagePreferences: vi.fn(),
+vi.mock("../../hooks/useLocalStorage", () => ({
+  getLocalStorageItem: () =>
+    state.metric === null ? null : { metric: state.metric, windowDays: 30 },
+  setLocalStorageItem: vi.fn(),
 }));
 vi.mock("../ui/button", () => ({ Button: "button" }));
 vi.mock("../ui/scroll-area", () => ({ ScrollArea: "div" }));
@@ -81,7 +102,6 @@ vi.mock("../WorkspaceBreadcrumb", () => ({
 }));
 vi.mock("../WorkspacePageContainer", () => ({ WorkspacePageContainer: "main" }));
 vi.mock("../WorkspacePageHeader", () => ({ WorkspacePageHeader: "header" }));
-vi.mock("./UsageProviderChart", () => ({ UsageProviderChart: "div" }));
 vi.mock("./UsagePriceOverrides", () => ({ UsagePriceOverrides: () => null }));
 vi.mock("../chat/ProviderInstanceIcon", () => ({ ProviderInstanceIcon: () => null }));
 vi.mock("../settings/RedactedSensitiveText", () => ({ RedactedSensitiveText: "span" }));
@@ -275,4 +295,63 @@ it("keeps manual refresh busy until the already-running automatic check settles"
     });
   }
   expect(button().props["aria-busy"]).toBe(false);
+});
+
+it("opens on Tokens and keeps Limits separate from the trend", async () => {
+  state.metric = null;
+  await act(() => {
+    renderer = create(<UsagePage />);
+  });
+  const metrics = () => renderer.root.findByProps({ "aria-label": "Usage metric" });
+  const text = () =>
+    JSON.stringify(renderer.toJSON(), (key, value) => (key === "props" ? undefined : value));
+  expect(
+    metrics()
+      .findAllByType("button")
+      .map((button) => button.children.join("")),
+  ).toEqual(["Tokens", "Limits", "Cost"]);
+  expect(
+    renderer.root.findByProps({ "aria-label": "Daily processed tokens by provider" }),
+  ).toBeDefined();
+  expect(text()).not.toContain("in 2h 0m");
+  await act(() => metrics().props.onValueChange(["limits"]));
+  expect(text()).toContain("in 2h 0m");
+  expect(renderer.root.findAllByProps({ "aria-label": "Usage period" })).toHaveLength(0);
+  expect(
+    renderer.root.findAllByProps({ "aria-label": "Daily processed tokens by provider" }),
+  ).toHaveLength(0);
+});
+
+it("updates the trend for each period and retains the environment filter through hourly Cost", async () => {
+  state.metric = null;
+  await act(() => {
+    renderer = create(<UsagePage />);
+  });
+  const period = (label: string) =>
+    renderer.root.findByProps({ "aria-label": "Usage period" }).findByProps({ children: label });
+  const bars = (name: string) =>
+    renderer.root
+      .findByProps({ "aria-label": `${name} by provider` })
+      .findAllByType("rect")
+      .filter((bar) => bar.props.height > 0);
+  const office = renderer.root.find(
+    (node) =>
+      typeof node.props.onCheckedChange === "function" &&
+      node.findAllByProps({ children: "Office" }).length > 0,
+  );
+  await act(() => office.props.onCheckedChange(false));
+  for (const days of [7, 30, 90]) {
+    const label = `${days} days`;
+    await act(() => period(label).props.onClick());
+    expect(period(label).props["aria-pressed"]).toBe(true);
+    expect(bars("Daily processed tokens")).toHaveLength(days);
+    expect(renderer.root.findAllByProps({ children: `${days}K` }).length).toBeGreaterThan(0);
+  }
+  await act(() => period("Past 24h").props.onClick());
+  expect(bars("Hourly processed tokens")).toHaveLength(24);
+  await act(() =>
+    renderer.root.findByProps({ "aria-label": "Usage metric" }).props.onValueChange(["cost"]),
+  );
+  expect(bars("Hourly cost")).toHaveLength(24);
+  expect(renderer.root.findAllByProps({ children: "24K" }).length).toBeGreaterThan(0);
 });
