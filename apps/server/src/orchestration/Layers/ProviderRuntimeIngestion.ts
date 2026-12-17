@@ -42,7 +42,11 @@ import { ProjectionThreadMessageRepository } from "../../persistence/Services/Pr
 import { ProjectionThreadMessageRepositoryLive } from "../../persistence/Layers/ProjectionThreadMessages.ts";
 import { ProjectionThreadProposedPlanRepository } from "../../persistence/Services/ProjectionThreadProposedPlans.ts";
 import { ProjectionThreadProposedPlanRepositoryLive } from "../../persistence/Layers/ProjectionThreadProposedPlans.ts";
-import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
+import { livePhaseDelivery, type PhaseDelivery } from "../managerPhaseDelivery.ts";
+import {
+  OrchestrationEngineService,
+  type OrchestrationEngineShape,
+} from "../Services/OrchestrationEngine.ts";
 import { ThreadBackgroundLivenessService } from "../ThreadBackgroundLiveness.ts";
 import { ThreadPlanProgressService } from "../ThreadPlanProgress.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -126,6 +130,83 @@ type TurnStartRequestedDomainEvent = Extract<
   { type: "thread.turn-start-requested" }
 >;
 
+type PhaseOptions = NonNullable<Parameters<OrchestrationEngineShape["dispatch"]>[1]> & {
+  readonly metadata: { readonly phaseDelivery: PhaseDelivery };
+};
+
+export function makeLivePhaseRequests() {
+  const pending = new Map<ThreadId, TurnStartRequestedDomainEvent>();
+  const active = new Map<
+    ThreadId,
+    {
+      request: TurnStartRequestedDomainEvent;
+      start: Extract<ProviderRuntimeEvent, { type: "turn.started" }>;
+    }
+  >();
+  function clear(id: ThreadId) {
+    pending.delete(id);
+    active.delete(id);
+  }
+  return {
+    request(event: TurnStartRequestedDomainEvent) {
+      clear(event.payload.threadId);
+      if (!event.metadata.historyImport) pending.set(event.payload.threadId, event);
+    },
+    clear,
+    delivery(
+      event: ProviderRuntimeEvent,
+      pendingId: MessageId | undefined,
+      expected: TurnId | null | undefined,
+    ): PhaseOptions | undefined {
+      const id = event.threadId;
+      if (event.type === "turn.started") {
+        const request = pending.get(id);
+        if (
+          !request ||
+          !event.turnId ||
+          expected !== event.turnId ||
+          pendingId !== request.payload.messageId
+        )
+          return;
+        pending.delete(id);
+        const phaseDelivery = livePhaseDelivery(request, event);
+        if (!phaseDelivery) return;
+        active.set(id, { request, start: event });
+        return { metadata: { phaseDelivery } };
+      }
+      if (event.type === "turn.completed") {
+        const bound = active.get(id);
+        if (
+          !bound ||
+          !event.turnId ||
+          event.turnId !== expected ||
+          event.turnId !== bound.start.turnId ||
+          event.provider !== bound.start.provider ||
+          event.providerInstanceId !== bound.start.providerInstanceId
+        )
+          return;
+        clear(id);
+        if (event.payload.state !== "completed") return;
+        const phaseDelivery = livePhaseDelivery(bound.request, event);
+        if (phaseDelivery) return { metadata: { phaseDelivery } };
+      }
+      if (event.type === "turn.aborted" || event.type === "session.exited") clear(id);
+    },
+  };
+}
+
+type PhaseDomainEvent =
+  | TurnStartRequestedDomainEvent
+  | Extract<
+      OrchestrationEvent,
+      {
+        type:
+          | "thread.deleted"
+          | "thread.session-stop-requested"
+          | "thread.turn-interrupt-requested";
+      }
+    >;
+
 type ProviderDiffEvent = Extract<ProviderRuntimeEvent, { type: "turn.diff.updated" }>;
 
 type RuntimeIngestionInput =
@@ -135,7 +216,7 @@ type RuntimeIngestionInput =
     }
   | {
       source: "domain";
-      event: TurnStartRequestedDomainEvent;
+      event: PhaseDomainEvent;
     }
   | {
       /** A diff whose workspace the diff worker confirmed is a Git repository. */
@@ -1696,20 +1777,7 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const getSourceProposedPlanReferenceForAcceptedTurnStart = Effect.fn(
-    "getSourceProposedPlanReferenceForAcceptedTurnStart",
-  )(function* (threadId: ThreadId, eventTurnId: TurnId | undefined) {
-    if (eventTurnId === undefined) {
-      return null;
-    }
-
-    const expectedTurnId = yield* getExpectedProviderTurnIdForThread(threadId);
-    if (!sameId(expectedTurnId, eventTurnId)) {
-      return null;
-    }
-
-    return yield* getSourceProposedPlanReferenceForPendingTurnStart(threadId);
-  });
+  const phaseRequests = makeLivePhaseRequests();
 
   const markSourceProposedPlanImplemented = Effect.fn("markSourceProposedPlanImplemented")(
     function* (
@@ -1838,9 +1906,16 @@ const make = Effect.gen(function* () {
             return true;
         }
       })();
+      const expectedTurnId =
+        event.type === "turn.started" && shouldApplyThreadLifecycle && eventTurnId !== undefined
+          ? yield* getExpectedProviderTurnIdForThread(thread.id)
+          : activeTurnId;
       const acceptedTurnStartedSourcePlan =
-        event.type === "turn.started" && shouldApplyThreadLifecycle
-          ? yield* getSourceProposedPlanReferenceForAcceptedTurnStart(thread.id, eventTurnId)
+        event.type === "turn.started" &&
+        shouldApplyThreadLifecycle &&
+        eventTurnId !== undefined &&
+        sameId(expectedTurnId, eventTurnId)
+          ? yield* getSourceProposedPlanReferenceForPendingTurnStart(thread.id)
           : null;
 
       // Finalize the turn's buffered text before the session-set below ends it, so
@@ -1996,24 +2071,31 @@ const make = Effect.gen(function* () {
             );
           }
 
-          yield* orchestrationEngine.dispatch({
-            type: "thread.session.set",
-            commandId: yield* providerCommandId(event, "thread-session-set"),
-            threadId: thread.id,
-            session: {
+          yield* orchestrationEngine.dispatch(
+            {
+              type: "thread.session.set",
+              commandId: yield* providerCommandId(event, "thread-session-set"),
               threadId: thread.id,
-              status,
-              providerName: event.provider,
-              ...(event.providerInstanceId !== undefined
-                ? { providerInstanceId: event.providerInstanceId }
-                : {}),
-              runtimeMode: thread.session?.runtimeMode ?? "full-access",
-              activeTurnId: nextActiveTurnId,
-              lastError,
-              updatedAt: now,
+              session: {
+                threadId: thread.id,
+                status,
+                providerName: event.provider,
+                ...(event.providerInstanceId !== undefined
+                  ? { providerInstanceId: event.providerInstanceId }
+                  : {}),
+                runtimeMode: thread.session?.runtimeMode ?? "full-access",
+                activeTurnId: nextActiveTurnId,
+                lastError,
+                updatedAt: now,
+              },
+              createdAt: now,
             },
-            createdAt: now,
-          });
+            phaseRequests.delivery(
+              event,
+              Option.getOrUndefined(pendingTurnStart)?.messageId,
+              expectedTurnId,
+            ),
+          );
         }
       }
 
@@ -2599,7 +2681,11 @@ const make = Effect.gen(function* () {
       ).pipe(Effect.asVoid);
     });
 
-  const processDomainEvent = (_event: TurnStartRequestedDomainEvent) => Effect.void;
+  const processDomainEvent = (event: PhaseDomainEvent) =>
+    Effect.sync(() => {
+      if (event.type === "thread.turn-start-requested") phaseRequests.request(event);
+      else phaseRequests.clear(event.payload.threadId);
+    });
 
   // Records a mid-turn placeholder checkpoint for a provider diff. Runs on the
   // lifecycle worker, after repository detection, so the running-turn check
@@ -2699,7 +2785,12 @@ const make = Effect.gen(function* () {
       );
       yield* forkParked(
         Stream.runForEach(orchestrationEngine.streamDomainEvents, (event) => {
-          if (event.type !== "thread.turn-start-requested") {
+          if (
+            event.type !== "thread.turn-start-requested" &&
+            event.type !== "thread.deleted" &&
+            event.type !== "thread.session-stop-requested" &&
+            event.type !== "thread.turn-interrupt-requested"
+          ) {
             return Effect.void;
           }
           return worker.enqueue({ source: "domain", event });
