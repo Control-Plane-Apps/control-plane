@@ -95,7 +95,7 @@ def observe():
                 generation=report.get("generation"), reportedLimits=report.get("limits"),
                 kernelLimits=kernel(), pressure=pressure(), mode=report.get("mode"),
                 ioPressureV1=report["ioPressureV1"], measuredIo=office.live_io(),
-                ioMono=office.io_time(report),
+                ioHistory=report["ioHistory"],
                 headroomBytes=(min(office.uint(report["cap"]), office.uint(report["limits"][0]))
                                - office.uint(report["dev"]) - office.uint(report["protected"])),
                 controllerMono=report.get("mono"), writer=report.get("writer"))
@@ -108,11 +108,14 @@ def check(sample, peak):
                    and sample["mode"] == "idle" and 0 < high <= hard
                    and sample["reportedLimits"] == [high, hard]
                    and 0 <= sample["monotonic"] - sample["controllerMono"] < 6
-                   and 0 <= sample["monotonic"] - sample["ioMono"] < 6,
+                   and 0 <= sample["monotonic"] - office.io_time(sample) < 6,
                    "stale, closed or inconsistent controller")
     for key, limit in (("cpu.some", 35), ("memory.some", 2),
                        ("memory.full", .5)):
         office.require(0 <= sample["pressure"][key] < limit, "unsafe " + key)
+    history = sample["ioHistory"]
+    office.require(all(type(value) in (int, float) and 0 <= value <= history["at"]
+                       for value in history.values()), "invalid I/O history")
     transient = office.io_transient(sample["ioPressureV1"])
     if office.io_transient(sample["measuredIo"]) or transient:
         office.require(math.ceil(float(peak) * office.G) <= sample["headroomBytes"] // 2,
@@ -122,8 +125,9 @@ def check(sample, peak):
 def same(before, after, peak):
     check(after, peak)
     office.require(all(before[k] == after[k] for k in
-                       ("generation", "writer", "controllerMono", "kernelLimits", "ioPressureV1", "ioMono", "headroomBytes")),
-                   "generation or kernel limits changed")
+                       ("generation", "writer", "controllerMono", "kernelLimits",
+                        "ioPressureV1", "ioHistory", "headroomBytes")),
+                   "generation, I/O history or kernel limits changed")
 
 
 def verify_parent(args):

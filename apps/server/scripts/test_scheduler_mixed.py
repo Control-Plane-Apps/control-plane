@@ -57,6 +57,7 @@ class MixedProjects(unittest.TestCase):
                       limits=list(demand.limits()), boot=fixture.BOOT, budget=6 * gib,
                       mono=time.monotonic(), host=dict(ts=time.time()))
         demand.read_json.return_value = report
+        demand.open_report.return_value = True
         demand.sample.side_effect = lambda other, history: dict(
             report, dev=gib, used=gib, protected=other["service"]["growth"], swap_charge=0)
 

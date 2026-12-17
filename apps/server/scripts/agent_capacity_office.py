@@ -53,8 +53,8 @@ ROOT = Path("/sys/fs/cgroup")
 DEV = ROOT / "system.slice/control-plane-agent.service"
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 HOSTS = {
-    "Office-1": ("office1", "C", "c108d0868dd48bd4b120e1eda18b6ab2893ee169f5f1be98b1fa1caff3a50d33"),
-    "Office-2": ("nickpc", "D", "8db0a3cdc7c78b2c1fe6f84106dd59095d3637f7f3351cb09f9aecfbf58a9eaa"),
+    "Office-1": ("office1", "C", "f75d1e853f146a6b323f73887e5b7d65554882e644904326a8112088b0ba389b"),
+    "Office-2": ("nickpc", "D", "bbddf8899eaf64a37186ee3536870b6050aa52761ef74a20ee9760194cde2413"),
 }
 
 

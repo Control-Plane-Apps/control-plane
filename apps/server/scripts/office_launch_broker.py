@@ -92,6 +92,8 @@ def authorize(d, c, pid, uid, generation):
     inventory = c.collect(watcher)
     require(inventory["service"]["matched"] and inventory["boot"] == report["boot"])
     import agent_capacity_office as office
+    # Sampling with an incomplete history would restart the persistence clock.
+    require(d.open_report(report, time.monotonic()) is True)
     sample = d.sample(other=inventory, history=report["ioHistory"])
     require(report["pressure"] is False and sample["pressure"] is False)
     transient = office.io_transient(report["ioPressureV1"])

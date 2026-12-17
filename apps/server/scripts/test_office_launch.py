@@ -15,7 +15,7 @@ GEN = "ab" * 16
 CLEAR = dict(hostAvg10=0, hostAvg60=0, serviceAvg10=0, serviceAvg60=0,
              severe=False, sustained=False, reason="clear")
 SPIKE = dict(CLEAR, hostAvg10=18.34, reason="transient")
-SAMPLE = dict(safe=True, generation=GEN, mode="idle", monotonic=101, controllerMono=100, ioMono=100,
+SAMPLE = dict(safe=True, generation=GEN, mode="idle", monotonic=101, controllerMono=100, ioHistory={"at": 100},
               kernelLimits=[49, 50], reportedLimits=[49, 50], writer=[123, 456],
               ioPressureV1=CLEAR, measuredIo=CLEAR, headroomBytes=8 * client.office.G,
               pressure={"cpu.some": 1, "memory.some": 0, "memory.full": 0})
@@ -81,7 +81,7 @@ class Boundary(unittest.TestCase):
     def test_generation_and_pressure_at_every_boundary(self):
         for phase in ("checkout", "setup", "test"):
             for i in range(5):
-                for delta in ({"generation": "fe"*16}, {"safe": False}, {"monotonic": 106}, {"ioMono": 95},
+                for delta in ({"generation": "fe"*16}, {"safe": False}, {"monotonic": 106}, {"ioHistory": {"at": 95}},
                               {"kernelLimits": [48, 49]}, {"writer": [123, 457]},
                               {"measuredIo": dict(CLEAR, serviceAvg60=8)},
                               {"measuredIo": dict(CLEAR, hostAvg10=25)},
@@ -136,6 +136,7 @@ class Boundary(unittest.TestCase):
                       unknown=False, pending=False, hold=False, busy=False, active=[],
                       limits=[49, 50], boot="boot", budget=53, mono=100, host={"ts": 1000})
         d.read_json.return_value = report
+        d.open_report.return_value = True
         d.GUARD = 2
         d.limits.return_value = (49, 50)
         d.ACTIVE.is_file.return_value = True
@@ -153,6 +154,27 @@ class Boundary(unittest.TestCase):
                 patch.object(broker.time, "time", return_value=1001), \
                 patch.object(broker.time, "monotonic", return_value=101):
             yield report, d, c, check
+
+    def test_history_rejected_before_resampling(self):
+        for host in ("office-1", "office-2"):
+            with self.subTest(host=host), self.controller(host) as (report, d, _, check):
+                report["ioPressureV1"] = SPIKE
+                d.open_report.return_value = False
+                with self.assertRaises(ValueError):
+                    check()
+                d.sample.assert_not_called()
+
+    def test_same_generation_history_drift(self):
+        for stream in ("host", "service"):
+            io = dict(CLEAR, reason="transient", **{stream + "Avg10": 18.34})
+            initial = {"at": 100, stream: 99}
+            changes = {i: dict(ioPressureV1=io, ioHistory=initial) for i in range(5)}
+            self.assertTrue(self.attempt("test", changes))
+            for stage in (1, 3, 4):
+                for history in ({"at": 100}, {"at": 100, stream: 98}, {"at": 100, stream: None}):
+                    with self.subTest(stream=stream, stage=stage, history=history):
+                        changed = dict(changes[stage], ioHistory=history)
+                        self.assertFalse(self.attempt("test", {**changes, stage: changed}))
 
     def test_host_memory_evidence(self):
         with self.controller("office-1") as (report, d, _, check):

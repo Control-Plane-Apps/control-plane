@@ -30,6 +30,7 @@ class LaunchCPU(unittest.TestCase):
                           host={"ts": time.time()})
             d = Mock(STATE=root, GUARD=2)
             d.read_json.return_value = report
+            d.open_report.return_value = True
             d.limits.return_value = (49, 50)
             d.ACTIVE.is_file.return_value = True
             d.HOLD.exists.return_value = False

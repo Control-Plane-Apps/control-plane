@@ -198,6 +198,7 @@ sys.exit(client.main(['--reserved', GEN, 'test', '.3', '1', '--',
                               limits=[49, 50], boot=BOOT, budget=53, mono=time.monotonic(),
                               host=dict(ts=time.time()))
                 demand.read_json.return_value = report
+                demand.open_report.return_value = True
                 demand.sample.return_value = dict(report, dev=10, used=12, protected=2, swap_charge=0)
                 try:
                     broker.guard(sock, 11, 1, request, demand, commitments)
