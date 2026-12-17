@@ -8,6 +8,7 @@ import {
   isStandingAgent,
   LOCAL_AGENT_MACHINE,
   MessageId,
+  ProjectId,
   type AgentManagerRole,
   type OrchestrationCommand,
   type OrchestrationProjectShell,
@@ -232,10 +233,10 @@ const make = Effect.gen(function* () {
       });
   });
 
-  const remoteAsManaged = (manager: Manager, record: RemoteAgentRecord) => ({
+  const remoteAsManaged = (record: RemoteAgentRecord) => ({
     id: ThreadId.make(record.threadId),
-    projectId: manager.project.id,
-    pinnedAt: null,
+    projectId: ProjectId.make(record.homeProjectId),
+    pinnedAt: "manager" in record && record.manager === true ? record.createdAt : null,
     createdByThreadId: ThreadId.make(record.creatorThreadId),
   });
 
@@ -252,7 +253,7 @@ const make = Effect.gen(function* () {
     const managed = found.filter(
       (record) =>
         record.homeProjectId === manager.project.id &&
-        canManageAgent(manager.project, manager.caller, remoteAsManaged(manager, record)),
+        canManageAgent(manager.project, manager.caller, remoteAsManaged(record)),
     );
     const snapshot = yield* snapshots.getShellSnapshot().pipe(Effect.mapError(readFailed));
     const candidates = agentRefCandidates(ref, {
@@ -416,6 +417,36 @@ const make = Effect.gen(function* () {
           if (pin && manager.role !== "coordinator")
             return yield* new StandingAgentNotAllowedError();
 
+          const requireLocalReceipt = Effect.fnUntraced(function* (
+            thread: OrchestrationThreadShell,
+          ) {
+            const original = admission
+              ? yield* admission.creationRole(threadId).pipe(Effect.mapError(readFailed))
+              : undefined;
+            if (
+              (admission && (original ?? "worker") !== role) ||
+              (!admission && role === "manager")
+            )
+              return yield* roleConflict();
+            if (
+              role === "manager" &&
+              (thread.projectId !== project.id ||
+                thread.archivedAt != null ||
+                !isStandingAgent(project, thread) ||
+                (yield* lineage.creatorOf(threadId).pipe(Effect.mapError(readFailed))) !==
+                  caller.id)
+            )
+              return yield* roleConflict();
+          });
+          const matchesRemoteReceipt = (record: RemoteAgentRecord) =>
+            record.threadId === threadId &&
+            record.homeProjectId === project.id &&
+            record.creatorThreadId === caller.id &&
+            role !== "standing" &&
+            ("manager" in record && record.manager === true) === (role === "manager");
+          let replayLocal = false;
+          let replayRemote = false;
+
           const createLocal = (note: string | undefined) =>
             createLock
               .withPermits(1)(
@@ -431,7 +462,10 @@ const make = Effect.gen(function* () {
                     const existing = yield* snapshots
                       .getThreadShellById(threadId)
                       .pipe(Effect.mapError(readFailed));
-                    if (dispatchedTo === LOCAL_AGENT_MACHINE && Option.isNone(existing))
+                    if (
+                      (replayLocal || dispatchedTo === LOCAL_AGENT_MACHINE) &&
+                      Option.isNone(existing)
+                    )
                       return yield* new AgentToolFailedError({
                         detail: "The original local agent is no longer available.",
                       });
@@ -442,12 +476,7 @@ const make = Effect.gen(function* () {
                           threadId,
                         });
                       }
-                      if (admission) {
-                        const originalRole = yield* admission
-                          .creationRole(threadId)
-                          .pipe(Effect.mapError(readFailed));
-                        if ((originalRole ?? "worker") !== role) return yield* roleConflict();
-                      }
+                      yield* requireLocalReceipt(existing.value);
                       // The earlier call stopped after creating the thread (a cancel
                       // or a crash): finish it, or the agent never gets its message.
                       if (existing.value.latestUserMessageAt === null) {
@@ -463,7 +492,7 @@ const make = Effect.gen(function* () {
                             ids,
                             threadId,
                             estimate,
-                            pin: pin && existing.value.pinnedAt == null,
+                            pin: role === "standing" && existing.value.pinnedAt == null,
                             message: input.message,
                             runtimeMode: existing.value.runtimeMode,
                             createdAt,
@@ -577,11 +606,8 @@ const make = Effect.gen(function* () {
                 estimate ??= linked.value.estimate;
 
                 const record = linked.value;
-                if (
-                  role === "standing" ||
-                  ("manager" in record && record.manager === true) !== (role === "manager")
-                )
-                  return yield* roleConflict();
+                if (!matchesRemoteReceipt(record)) return yield* roleConflict();
+                replayRemote = true;
                 // Historical open records may predate firstMessageAccepted.
                 // RemoteAgents.start only returns the record for these states.
                 if (!retrying && (record.firstMessageAccepted || record.state !== "pending"))
@@ -604,12 +630,8 @@ const make = Effect.gen(function* () {
                   .getThreadShellById(threadId)
                   .pipe(Effect.mapError(readFailed));
                 if (Option.isSome(local)) {
-                  if (admission) {
-                    const recordedRole = yield* admission
-                      .creationRole(threadId)
-                      .pipe(Effect.mapError(readFailed));
-                    if ((recordedRole ?? "worker") !== role) return yield* roleConflict();
-                  }
+                  yield* requireLocalReceipt(local.value);
+                  replayLocal = true;
                   if (!retrying && local.value.latestUserMessageAt !== null)
                     return { kind: "local", note: undefined } as const;
                   if (admission && !estimate)
@@ -748,7 +770,9 @@ const make = Effect.gen(function* () {
                       threadId,
                     });
                   }
-                  if (retrying || Option.isNone(found)) yield* requireCurrentManager(manager);
+                  if (Option.isSome(found) && !matchesRemoteReceipt(found.value))
+                    return yield* roleConflict();
+                  yield* requireCurrentManager(manager);
                   if (
                     Option.isSome(found) &&
                     found.value.state === "pending" &&
@@ -762,7 +786,7 @@ const make = Effect.gen(function* () {
                         "The linked destination changed or stopped while waiting for capacity.",
                     });
                   if (Option.isNone(found)) {
-                    if (dispatchedTo !== undefined)
+                    if (replayRemote || dispatchedTo !== undefined)
                       return yield* new AgentToolFailedError({
                         detail: "The original linked destination is no longer available.",
                       });
@@ -788,8 +812,7 @@ const make = Effect.gen(function* () {
                     );
                 }),
               );
-              if (("manager" in reserved.record && reserved.record.manager === true) !== (role === "manager"))
-                return yield* roleConflict();
+              if (!matchesRemoteReceipt(reserved.record)) return yield* roleConflict();
               if (!reserved.existed) createdHere = true;
               const record = yield* Effect.uninterruptible(
                 remote.start(request, reserved.record),
@@ -817,6 +840,7 @@ const make = Effect.gen(function* () {
               return yield* new AgentToolFailedError({
                 detail: "The original linked destination is no longer available.",
               });
+            if (!matchesRemoteReceipt(record.value)) return yield* roleConflict();
             return yield* createRemote(record.value).pipe(
               Effect.catchTag("RemoteAgentError", (error) => Effect.fail(toolFailed(error))),
             );
@@ -872,7 +896,7 @@ const make = Effect.gen(function* () {
               (input.includeSettled === true ||
                 record.state === "open" ||
                 record.state === "pending") &&
-              canManageAgent(manager.project, manager.caller, remoteAsManaged(manager, record)),
+              canManageAgent(manager.project, manager.caller, remoteAsManaged(record)),
           )
           .map(({ record, phase }) => ({
             threadId: ThreadId.make(record.threadId),

@@ -133,6 +133,11 @@ const mini = {
 
 interface HarnessInput {
   readonly stopDuringPlan?: boolean;
+  readonly onPlan?: () => void;
+  readonly changeReceipt?: (
+    record: ReturnType<typeof makeRecord>,
+    stage: "get" | "reserve",
+  ) => ReturnType<typeof makeRecord>;
   readonly refuseReservation?: boolean;
   readonly project?: OrchestrationProjectShell;
   readonly caller: ThreadId;
@@ -166,6 +171,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
       Effect.gen(function* () {
         planned.push(home.estimate);
         plans++;
+        input.onPlan?.();
         if (input.stopDuringPlan) threads.delete(input.caller);
         const snapshot = { ...input.placement, candidates: [...input.placement.candidates] };
         if (snapshot.candidates.some((c) => c.ineligibleReason === MEMORY_SHORTAGE))
@@ -205,11 +211,20 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
   const remoteLayer = Layer.mergeAll(
     Layer.succeed(RemoteAgents, {
       ...remote,
+      get: (id) =>
+        remote
+          .get(id)
+          .pipe(Effect.map(Option.map((record) => input.changeReceipt?.(record, "get") ?? record))),
       reserve: (request) => {
         reservations.push(request);
         return input.refuseReservation
           ? Effect.fail(new RemoteAgentError({ detail: "fixture refused", stage: "create" }))
-          : remote.reserve(request);
+          : remote.reserve(request).pipe(
+              Effect.map((result) => ({
+                ...result,
+                record: input.changeReceipt?.(result.record, "reserve") ?? result.record,
+              })),
+            );
       },
     }),
     Layer.succeed(RemoteAgentStore, store),
@@ -305,6 +320,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
     store.put(makeRecord({ homeProjectId: PROJECT_ID, ...overrides }));
   return {
     commands,
+    creators,
     roles,
     attempts,
     planned,
@@ -878,6 +894,101 @@ describe("cp_agent_create placement", () => {
     }),
   );
 
+  it.effect("never repins a revoked manager or replays a moved or replaced local receipt", () =>
+    Effect.gen(function* () {
+      const home = localCandidate();
+      let duringPlan = () => {};
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        onPlan: () => duringPlan(),
+        placement: placement({}, [
+          { ...home, capacity: { ...home.capacity, managerCapable: true } },
+        ]),
+      });
+      const request = {
+        title: "Review",
+        message: "go",
+        clientRequestId: "manager-retry",
+        manager: true,
+        standing: true,
+      };
+      const { threadId } = yield* h.create(request);
+      const pinned = homeThread(threadId, { title: request.title, pinnedAt: LONG_AGO });
+      for (const latestUserMessageAt of [null, LONG_AGO]) {
+        for (const change of [
+          { pinnedAt: null },
+          { archivedAt: TEST_NOW },
+          { projectId: ProjectId.make("other") },
+        ]) {
+          h.threads.set(threadId, { ...pinned, latestUserMessageAt, ...change });
+          yield* Effect.flip(h.create(request));
+        }
+        h.threads.set(threadId, { ...pinned, latestUserMessageAt });
+        h.creators.set(threadId, STANDING_ID);
+        yield* Effect.flip(h.create(request));
+        h.creators.set(threadId, COORDINATOR_ID);
+      }
+      h.threads.set(threadId, { ...pinned, latestUserMessageAt: null });
+      duringPlan = () => {
+        h.threads.set(threadId, { ...pinned, pinnedAt: null });
+      };
+      yield* Effect.flip(h.create(request));
+      expect(types(h.commands)).toEqual(["thread.create", "thread.pin", "thread.turn.start"]);
+      h.threads.set(threadId, { ...pinned, latestUserMessageAt: TEST_NOW });
+      expect((yield* h.create(request)).created).toBe(false);
+      expect(h.attempts).toHaveLength(1);
+      duringPlan = () => {};
+      h.threads.set(threadId, { ...pinned, latestUserMessageAt: null });
+      expect((yield* h.create(request)).created).toBe(false);
+      expect(types(h.commands.slice(3))).toEqual(["thread.turn.start"]);
+    }),
+  );
+
+  it.effect(
+    "checks remote ownership at lookup, locked replay and reservation before starting",
+    () =>
+      Effect.gen(function* () {
+        for (const change of [{ creatorThreadId: "other" }, { homeProjectId: "other" }]) {
+          for (const [stage, pending] of [
+            ["lookup", false],
+            ["lookup", true],
+            ["locked", false],
+            ["locked", true],
+            ["reserve", false],
+          ] as const) {
+            let reads = 0;
+            let checking = stage === "reserve";
+            const h = yield* makeHarness({
+              caller: COORDINATOR_ID,
+              peerHold: pending,
+              placement: placement({ mode: "balanced", machines: { mini } }, [
+                localCandidate(3),
+                miniCandidate(),
+              ]),
+              changeReceipt: (record, at) => {
+                if (!checking) return record;
+                if (at === "get") reads++;
+                const replace =
+                  stage === "reserve" ? at === "reserve" : reads === (stage === "lookup" ? 1 : 3);
+                return replace ? { ...record, ...change } : record;
+              },
+            });
+            const request = { title: "Review", message: "go", clientRequestId: "owner-retry" };
+            if (pending) yield* Effect.flip(h.create(request));
+            else if (!checking) yield* h.create(request);
+            checking = true;
+            const before = h.peer.commands.length;
+            expect((yield* Effect.flip(h.create(request))).message).toContain(
+              "original agent role",
+            );
+            expect(h.peer.commands).toHaveLength(before);
+            expect(h.commands).toEqual([]);
+            expect(h.reservations).toHaveLength(1);
+          }
+        }
+      }),
+  );
+
   it.effect("rejects manager intent changes on accepted, pending and legacy local receipts", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness({
@@ -1149,7 +1260,15 @@ describe("cp_agent_list, cp_agent_read and cp_agent_stop with remote agents", ()
       const h = yield* seededHarness(STANDING_ID);
       yield* h.seedRecord({ threadId: "mine", title: "Mine", creatorThreadId: "standing" });
       yield* h.seedRecord({ threadId: "theirs", title: "Theirs", creatorThreadId: "coordinator" });
+      const protectedManager = {
+        threadId: "pinned",
+        title: "Pinned",
+        creatorThreadId: "standing",
+        manager: true as const,
+      };
+      yield* h.seedRecord(protectedManager);
       const titles = (yield* h.list()).agents.map((agent) => agent.title);
+      expect(titles).not.toContain("Pinned");
       expect(titles).toContain("Mine");
       expect(titles).not.toContain("Theirs");
     }),
