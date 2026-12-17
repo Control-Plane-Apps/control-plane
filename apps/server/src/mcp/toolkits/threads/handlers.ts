@@ -141,6 +141,7 @@ const make = Effect.gen(function* () {
     target: ThreadId,
     turnId: TurnId,
     proof: { editTurn: TurnId } | { question: MessageId },
+    refusal?: string,
   ) {
     const id = EventId.make(yield* randomUuid);
     const createdAt = DateTime.formatIso(yield* DateTime.now);
@@ -151,7 +152,9 @@ const make = Effect.gen(function* () {
         commandId: CommandId.make(
           "editTurn" in proof
             ? `cp-revision:${target}:${proof.editTurn}`
-            : `cp-clarification:${target}:${proof.question}`,
+            : refusal
+              ? `cp-clarification-retry:${refusal}`
+              : `cp-clarification:${target}:${proof.question}`,
         ),
         activity: {
           id,
@@ -171,7 +174,9 @@ const make = Effect.gen(function* () {
     const event = Option.getOrUndefined(
       yield* toSendFailure(engine.readEvents(receipt.sequence - 1, 1).pipe(Stream.runHead)),
     );
-    return event?.type === "thread.activity-appended" && event.payload.activity.id === id;
+    return event?.type === "thread.activity-appended" && event.payload.activity.id === id
+      ? id
+      : null;
   });
 
   // Follow the adopted message, never a newer queued message or transcript
@@ -323,10 +328,34 @@ const make = Effect.gen(function* () {
           request.replyTo === sender.id &&
           !request.suppressed &&
           !request.noResult &&
-          request.answeredPeerMessageId !== messageId &&
-          (yield* claimReply(sender.id, target, active, { question: messageId }))
+          request.answeredPeerMessageId !== messageId
         ) {
-          return { route: { replyPath, requiredAnswer: { assignment, question: messageId } } };
+          // Each confirmed refusal grants one new claim. Concurrent callers
+          // compete for the same durable command even after a restart.
+          const [refusal] = sql
+            ? yield* toSendFailure(sql<{ activity_id: string }>`
+            SELECT a.activity_id FROM projection_thread_activities a
+            JOIN orchestration_command_receipts r ON r.command_id = a.activity_id
+            WHERE a.thread_id = ${sender.id} AND a.kind = 'agent-reply.clarification-refused'
+              AND json_extract(a.payload_json, '$.target') = ${target}
+              AND json_extract(a.payload_json, '$.question') = ${messageId}
+              AND json_extract(a.payload_json, '$.assignment') = ${assignment}
+              AND r.status = 'accepted' AND r.aggregate_id = a.thread_id
+            ORDER BY r.result_sequence DESC LIMIT 1
+          `)
+            : [];
+          const claim = yield* claimReply(
+            sender.id,
+            target,
+            active,
+            { question: messageId },
+            refusal?.activity_id,
+          );
+          if (claim)
+            return {
+              claim: { id: claim, turnId: active },
+              route: { replyPath, requiredAnswer: { assignment, question: messageId } },
+            };
         }
       }
     }
@@ -887,9 +916,10 @@ const make = Effect.gen(function* () {
       // A linked machine cannot call back into this one, so its reply comes back as a result.
       const text = formatPeerMessage({ ...header, resultReturns: true });
       const receiptId = yield* randomUuid;
+      const reply = yield* resolveReply(sender, toId, record.title, undefined, target);
       const { queued, duplicate, messageId } = yield* remote
         .send(record, {
-          ...(yield* replyRoute(sender, toId, record.title, undefined, target)),
+          ...reply.route,
           text,
           sender: { id: sender.id, title: sender.title },
           replyTo: sender.id,
@@ -899,6 +929,29 @@ const make = Effect.gen(function* () {
           receiptId,
         })
         .pipe(
+          // Only a matched rejected turn receipt or a cached pre-dispatch
+          // refusal proves nonacceptance. Never reopen on transport failure.
+          Effect.tapError((error) => {
+            if (!("claim" in reply) || !error.turnRefused) return Effect.void;
+            const id = `cp-clarification-refused:${reply.claim.id}`;
+            return toSendFailure(
+              engine.dispatch({
+                type: "thread.activity.append",
+                threadId: sender.id,
+                commandId: CommandId.make(id),
+                activity: {
+                  id: EventId.make(id),
+                  kind: "agent-reply.clarification-refused",
+                  tone: "info",
+                  summary: "Worker clarification was refused before delivery",
+                  payload: { target: toId, ...reply.route.requiredAnswer },
+                  turnId: reply.claim.turnId,
+                  createdAt,
+                },
+                createdAt,
+              }),
+            );
+          }),
           Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
         );
       const coordinatorNotified =

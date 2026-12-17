@@ -34,6 +34,8 @@ import { TestClock } from "effect/testing";
 
 import { admissionLayer } from "../agentMachines/admission.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { formatPeerMessage } from "./agentPeers.ts";
+import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import * as Option from "effect/Option";
 import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
@@ -3756,6 +3758,11 @@ describe("Causal agent replies", () => {
   for (const mode of [
     "initial",
     "revision",
+    "cached",
+    "refused",
+    "uncertain",
+    "stopped",
+    "held",
     "ended",
     "human-t2",
     "missing",
@@ -3766,7 +3773,11 @@ describe("Causal agent replies", () => {
     it.effect(
       `answers only the exact linked clarification without queue fallback (${mode})`,
       () => {
-        const peer = makeFakePeer();
+        let attempts = 0;
+        const refused = mode === "refused" || mode === "stopped" || mode === "held";
+        const peer = makeFakePeer({
+          refuseTurn: () => ++attempts === 1 && refused,
+        });
         const linked = A("linked");
         const assignment = M(
           mode === "initial"
@@ -3787,9 +3798,22 @@ describe("Causal agent replies", () => {
             },
           }),
         );
-        const allowed = mode === "initial" || mode === "revision";
+        const recover = mode === "refused" || mode === "cached";
+        const allowed = mode === "initial" || mode === "revision" || recover;
         const machine = Layer.succeed(AgentMachines, {
           ...peer.service,
+          dispatch: (...args) =>
+            peer.service
+              .dispatch(...args)
+              .pipe(
+                Effect.flatMap(() =>
+                  mode === "uncertain"
+                    ? Effect.fail(
+                        new PeerError({ kind: "unreachable", detail: "Lost acknowledgment" }),
+                      )
+                    : Effect.void,
+                ),
+              ),
           thread: (...args) =>
             peer.service.thread(...args).pipe(
               Effect.map(
@@ -3824,6 +3848,23 @@ describe("Causal agent replies", () => {
               threadId: linked,
               homeProjectId: PROJECT,
               creatorThreadId: COORDINATOR,
+              peerReceipts:
+                mode === "cached"
+                  ? [
+                      {
+                        messageId: "cp-remote-send:linked:peer:earlier",
+                        senderThreadId: COORDINATOR,
+                        refusal: "Destination peer budget exhausted.",
+                        text: formatPeerMessage({
+                          senderTitle: "Personal",
+                          senderThreadId: COORDINATOR,
+                          senderIsCoordinator: true,
+                          resultReturns: true,
+                          message: "First answer",
+                        }),
+                      },
+                    ]
+                  : [],
               inFlight: {
                 messageId: assignment,
                 replyTo: COORDINATOR,
@@ -3862,7 +3903,28 @@ describe("Causal agent replies", () => {
           yield* f.beginTurn(COORDINATOR, T("question"));
           yield* f.send(COORDINATOR, linked, "Start another assignment").pipe(Effect.flip);
           const answer = f.peer(COORDINATOR, linked, "The annual plan");
-          if (!allowed) yield* answer.pipe(Effect.flip);
+          if (refused || mode === "cached") {
+            const error = yield* f.peer(COORDINATOR, linked, "First answer").pipe(Effect.flip);
+            assert.include(error.message, "Destination peer budget exhausted");
+            assert.lengthOf(peer.commands, 0);
+            yield* f.withReactor(() => Effect.void);
+            if (!recover) {
+              yield* store.update(linked, (record) => ({
+                ...record,
+                ...(mode === "stopped" ? { stoppingAt: NOW } : { waitId: "manual" }),
+              }));
+            }
+          }
+          if (recover) {
+            const results = yield* Effect.all(
+              [answer, f.peer(COORDINATOR, linked, "The annual plan instead")].map(Effect.result),
+              { concurrency: 2 },
+            );
+            assert.lengthOf(
+              results.filter((result) => result._tag === "Success"),
+              1,
+            );
+          } else if (!allowed) yield* answer.pipe(Effect.flip);
           else yield* answer;
           yield* f.peer(COORDINATOR, linked, "Another answer").pipe(Effect.flip);
           const stored = yield* store.get(linked);
@@ -3870,7 +3932,16 @@ describe("Causal agent replies", () => {
           if (stored._tag === "None") return;
           assert.isEmpty(stored.value.queuedSends);
           assert.strictEqual(stored.value.inFlight?.messageId, assignment);
-          assert.lengthOf(peer.commands, allowed ? 1 : 0);
+          assert.lengthOf(peer.commands, allowed || mode === "uncertain" ? 1 : 0);
+          if (mode === "uncertain" || mode === "stopped" || mode === "held")
+            assert.equal(attempts, 1);
+          if (recover) assert.equal(attempts, mode === "cached" ? 1 : 2);
+          if (mode === "held") assert.equal(stored.value.waitId, "manual");
+          if (mode === "stopped") assert.equal(stored.value.stoppingAt, NOW);
+          assert.lengthOf(
+            yield* f.activities(COORDINATOR, "agent-reply.clarification-refused"),
+            refused || mode === "cached" ? 1 : 0,
+          );
           if (!allowed) assert.isUndefined(stored.value.inFlight?.answeredPeerMessageId);
           if (allowed) {
             assert.strictEqual(
