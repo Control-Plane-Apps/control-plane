@@ -35,6 +35,7 @@ import {
 } from "./cloud/serviceProtocol.ts";
 
 const HANDOFF_DELAY_MS = 2_000;
+const RESPONSE_DELIVERY_GRACE_MS = 2_000;
 const PREPARED_TIMEOUT_MS = 120_000;
 const TERMINATE_GRACE_MS = 5_000;
 
@@ -601,6 +602,9 @@ export class Launcher {
     // Acceptance is final for the client. Keep its request open until drift
     // can no longer cancel the handoff and leave the same server running.
     await sendMessage(child.process, { type: "update-accepted", updateId: pending.id });
+    // The IPC callback only confirms the send. Give the child time to drain
+    // its update stream and write the terminal response before SIGTERM.
+    await new Promise<void>((resolve) => setTimeout(resolve, RESPONSE_DELIVERY_GRACE_MS));
     this.#child = null;
     await terminateChild(child.process);
     await this.#startTrial(pending);
