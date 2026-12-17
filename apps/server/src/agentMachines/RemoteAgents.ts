@@ -1803,6 +1803,7 @@ const make = Effect.gen(function* () {
           !detail ||
           detail.thread.id !== record.threadId ||
           detail.thread.projectId !== binding.projectId ||
+          detail.thread.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
           detail.thread.archivedAt !== null ||
           detail.thread.deletedAt !== null
         )

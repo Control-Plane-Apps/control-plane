@@ -132,6 +132,59 @@ const harness = (
   return { peer, run };
 };
 
+describe("RemoteAgents.verifyRevision", () => {
+  for (const legacy of [false, true]) {
+    it.effect(`checks the original child creation without changing state (legacy: ${legacy})`, () => {
+      const otherTime = "1970-01-01T00:00:01.000Z";
+      const child = makeRecord(legacy ? {} : { peerCreatedAt: otherTime });
+      const requestId = MessageId.make("request");
+      const turnId = TurnId.make("turn");
+      const binding = {
+        machineId: child.machineId,
+        projectId: ProjectId.make(child.peerProjectId),
+        recipient: ThreadId.make(child.creatorThreadId),
+        requestId,
+        turnId,
+      };
+      const { peer, run } = harness(undefined, [
+        { requestId, turnId, state: "completed", verifiedEdit: true },
+      ]);
+      peer.details.set(child.threadId, {
+        messages: [
+          {
+            id: requestId,
+            role: "user",
+            text: "Review",
+            turnId,
+            createdAt: otherTime,
+            updatedAt: otherTime,
+            streaming: false,
+            source: { kind: "agent", threadId: binding.recipient },
+          },
+        ],
+      });
+      return run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const sql = yield* SqlClient.SqlClient;
+          yield* store.put(child);
+          const before = yield* sql`SELECT total_changes() AS writes`;
+          const verify = (createdAt: string) => {
+            peer.threads.set(child.threadId, makePeerThread(child.threadId, { createdAt }));
+            return remote.verifyRevision(child, binding);
+          };
+          expect(yield* verify(legacy ? TEST_NOW : otherTime)).toBe(true);
+          expect(yield* verify(legacy ? otherTime : TEST_NOW)).toBe(false);
+          expect(yield* store.list).toEqual([child]);
+          expect(yield* sql`SELECT total_changes() AS writes`).toEqual(before);
+          expect(peer.commands).toEqual([]);
+        }),
+      );
+    });
+  }
+});
+
 describe("RemoteAgents.reserve and start", () => {
   for (const manager of [false, true]) {
     it.effect(`refuses stale creation retries under the lock (manager: ${manager})`, () =>
