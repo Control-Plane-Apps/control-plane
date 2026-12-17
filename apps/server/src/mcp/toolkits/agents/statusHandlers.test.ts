@@ -1,7 +1,13 @@
+import * as FileSystem from "effect/FileSystem";
+import { AgentMachines } from "../../../agentMachines/AgentMachines.ts";
+import { makeRemoteAgentBridge } from "../../../agentMachines/RemoteAgentBridge.ts";
+import { RemoteAgentsLive } from "../../../agentMachines/RemoteAgents.ts";
+import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import { RemoteAgentStore } from "../../../agentMachines/RemoteAgentStore.ts";
 import {
   MemoryRemoteAgentStore,
+  makeFakePeer,
   makeRecord,
   RemoteAgentsLocalOnly,
 } from "../../../agentMachines/testFixtures.ts";
@@ -15,6 +21,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  TurnId,
   statusReminderMessageId,
   statusReplyText,
   statusStallMessageId,
@@ -63,6 +70,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AgentsToolkitHandlersLive } from "./handlers.ts";
 import {
   AgentSettleResult,
+  AgentCreateResult,
   AgentsToolkit,
   StatusListResult,
   StatusSetInput,
@@ -81,28 +89,29 @@ const NOW = "2026-10-28T12:00:00.000Z";
 const THURSDAY = "2026-10-29T17:00:00.000Z";
 
 /** The real engine, projections and SQLite, so writes go through the decider as they do live. */
-const TestLayer = Layer.mergeAll(
+const TestHandlers = Layer.mergeAll(
   AgentsToolkitHandlersLive,
   StatusDeadlineReactor.layer.pipe(Layer.provide(ProjectionProjectRepositoryLive)),
   ProjectionThreadMessageRepositoryLive,
 ).pipe(
   Layer.provideMerge(makeProviderRegistryLayer()),
-  Layer.provideMerge(RemoteAgentsLocalOnly),
   Layer.provideMerge(ServerSettings.layerTest()),
-  Layer.provideMerge(
-    OrchestrationEngineLive.pipe(
-      Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
-      Layer.provide(ThreadBackgroundLiveness.layer),
-      Layer.provide(ThreadPlanProgress.layer),
-      Layer.provideMerge(OrchestrationProjectionPipelineLive),
-      Layer.provide(OrchestrationEventStoreLive),
-      Layer.provide(OrchestrationCommandReceiptRepositoryLive),
-      Layer.provide(RepositoryIdentityResolver.layer),
-      Layer.provideMerge(SqlitePersistenceMemory),
-      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-status-tools-" })),
-      Layer.provideMerge(NodeServices.layer),
-    ),
-  ),
+);
+const TestEngine = OrchestrationEngineLive.pipe(
+  Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
+  Layer.provide(ThreadBackgroundLiveness.layer),
+  Layer.provide(ThreadPlanProgress.layer),
+  Layer.provideMerge(OrchestrationProjectionPipelineLive),
+  Layer.provide(OrchestrationEventStoreLive),
+  Layer.provide(OrchestrationCommandReceiptRepositoryLive),
+  Layer.provide(RepositoryIdentityResolver.layer),
+  Layer.provideMerge(SqlitePersistenceMemory),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-status-tools-" })),
+  Layer.provideMerge(NodeServices.layer),
+);
+const TestLayer = TestHandlers.pipe(
+  Layer.provideMerge(RemoteAgentsLocalOnly),
+  Layer.provideMerge(TestEngine),
   Layer.provideMerge(MemoryRemoteAgentStore),
 );
 
@@ -213,6 +222,8 @@ const statusTools = Effect.gen(function* () {
     ) => run(toolkit.handle("cp_status_list", params), StatusListResult, caller, capabilities),
     set: (caller: ThreadId, params: Parameters<typeof toolkit.handle<"cp_status_set">>[1]) =>
       run(toolkit.handle("cp_status_set", params), StatusSetResult, caller, ["agents"]),
+    create: (caller: ThreadId, params: Parameters<typeof toolkit.handle<"cp_agent_create">>[1]) =>
+      run(toolkit.handle("cp_agent_create", params), AgentCreateResult, caller, ["agents"]),
     settle: (caller: ThreadId, params: Parameters<typeof toolkit.handle<"cp_agent_settle">>[1]) =>
       run(toolkit.handle("cp_agent_settle", params), AgentSettleResult, caller, ["agents"]),
   };
@@ -1818,6 +1829,123 @@ describe("Stalled rows", () => {
       ),
     );
   }
+
+  it.effect("projects a manager-created linked worker through peer loss and recovery", () => {
+    const peer = makeFakePeer();
+    const machines = Layer.succeed(AgentMachines, {
+      ...peer.service,
+      placementInputs: () =>
+        Effect.succeed({
+          settings: {
+            mode: "single",
+            singleMachineId: "mini",
+            localPreference: 50,
+            allowLocalFallback: false,
+            machines: {
+              mini: {
+                label: "Mini",
+                baseUrl: "https://example.test",
+                enabled: true,
+                preference: 50,
+              },
+            },
+          },
+          localOnly: false,
+          candidates: [
+            { id: "local", label: "Local", load: 0, ineligibleReason: null },
+            { id: "mini", label: "Mini", load: 0, ineligibleReason: null },
+          ],
+          peerProjectIds: new Map([["mini", "peer-project"]]),
+        }),
+    });
+    const linked = TestHandlers.pipe(
+      Layer.provide(
+        Layer.mock(FileSystem.FileSystem)({
+          readDirectory: () => Effect.succeed([]),
+          readFileString: () => Effect.succeed(""),
+        }),
+      ),
+      Layer.provideMerge(RemoteAgentsLive),
+      Layer.provideMerge(machines),
+      Layer.provideMerge(Layer.mock(AgentCompletionReactor)({ enqueueProject: () => Effect.void })),
+      Layer.provideMerge(TestEngine),
+      Layer.provideMerge(MemoryRemoteAgentStore),
+    );
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      yield* seed;
+      const manager = ThreadId.make("lead");
+      yield* createThread(manager, PROJECT_ID, "Lead", COORDINATOR);
+      yield* dispatch({ type: "thread.pin", commandId: nextCommandId(), threadId: manager });
+      const tools = yield* statusTools;
+      const worker = yield* tools.create(manager, {
+        title: "Check export",
+        message: "Verify the PDF.",
+        machine: "mini",
+      });
+      expect(worker.machineLabel).toBe("Mini");
+      const record = yield* (yield* RemoteAgentStore).list;
+      expect(record).toMatchObject([
+        { creatorThreadId: manager, threadId: worker.threadId, homeProjectId: PROJECT_ID },
+      ]);
+      const row = { ...PDF_ROW, agents: [worker.threadId] };
+      const saved = yield* tools.set(COORDINATOR, row);
+      expect(saved.status?.remoteAgents).toMatchObject([
+        { threadId: worker.threadId, phase: "starting" },
+      ]);
+      expect((yield* tools.set(OTHER_COORDINATOR, row).pipe(Effect.flip)).message).toContain(
+        "is not a thread in this Project",
+      );
+      const bridge = yield* makeRemoteAgentBridge;
+      const snapshots = yield* ProjectionSnapshotQuery;
+      const refresh = Effect.map(
+        snapshots.getProjectShells([PROJECT_ID]),
+        (projects) => projects[0]?.assistant?.statuses?.find((s) => s.id === row.id)?.remoteAgents,
+      );
+      const thread = peer.threads.get(worker.threadId);
+      if (!thread) throw new Error("Missing linked thread");
+      const turnId = TurnId.make("export-turn");
+      peer.threads.set(worker.threadId, {
+        ...thread,
+        updatedAt: NOW,
+        latestTurn: {
+          turnId,
+          state: "running",
+          requestedAt: NOW,
+          startedAt: NOW,
+          completedAt: null,
+          assistantMessageId: null,
+        },
+        session: {
+          threadId: worker.threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: worker.runtimeMode,
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: NOW,
+        },
+      });
+      yield* bridge.pollOnce;
+      expect(yield* refresh).toMatchObject([{ threadId: worker.threadId, phase: "running" }]);
+      peer.state.reachable = false;
+      yield* bridge.pollOnce;
+      expect(yield* refresh).toMatchObject([{ threadId: worker.threadId, unreachableSince: NOW }]);
+      peer.state.reachable = true;
+      yield* TestClock.adjust("6 seconds");
+      yield* bridge.pollOnce;
+      const recovered = yield* refresh;
+      expect(recovered).toMatchObject([{ threadId: worker.threadId, phase: "running" }]);
+      expect(recovered?.[0]?.unreachableSince).toBeUndefined();
+      expect(peer.commands.map((command) => command.type)).toEqual([
+        "thread.create",
+        "thread.turn.start",
+      ]);
+    }).pipe(
+      Effect.provide(linked),
+      Effect.provideService(HostTimeZoneSource, () => ({ zone: "UTC", processZone: "UTC" })),
+    );
+  });
 
   for (const managed of [false, true]) {
     it.effect(

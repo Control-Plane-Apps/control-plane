@@ -79,7 +79,8 @@ import {
   tokenLifetimeMs,
 } from "./linkToken.ts";
 import { normalizeMachineLabel, type PlacementCandidate } from "./placement.ts";
-import { buildNativeActivity } from "./nativeActivity.ts";
+import { TurnoverReader, turnoverForReport } from "./turnoverReport.ts";
+import { buildNativeReport } from "./nativeActivity.ts";
 import { matchPeerProject, type ProjectMatch } from "./projectMatch.ts";
 import { inspectAdmission, type Offer } from "./admission.ts";
 import { isThreadBusy } from "./remoteAgentState.ts";
@@ -261,6 +262,7 @@ interface Health {
 }
 
 const make = Effect.gen(function* () {
+  const turnoverReader = Option.getOrUndefined(yield* Effect.serviceOption(TurnoverReader));
   const projectReadiness = yield* makeProjectReadiness;
   const providers = yield* ProviderRegistry;
   const settingsService = yield* ServerSettings.ServerSettingsService;
@@ -596,9 +598,13 @@ const make = Effect.gen(function* () {
             const snapshot = yield* fetchPeerShell(baseUrl, token);
             // updatedAt is the last mutation. A quiet Project can still have a live turn.
             const atMs = yield* nowMs;
-            const activity = buildNativeActivity(homeProjects, snapshot);
-            const resources = activity ? yield* fetchPeerHostResources(baseUrl, token) : undefined;
-            return { snapshot, atMs, activity, resources };
+            // Publish the observation before optional reads can finish out of order across clients.
+            const reportedAt = DateTime.formatIso(DateTime.makeUnsafe(atMs));
+            shells.set(machineId, { snapshot, atMs });
+            lastReports.set(machineId, reportedAt);
+            const report = buildNativeReport(homeProjects, snapshot);
+            const resources = report ? yield* fetchPeerHostResources(baseUrl, token) : undefined;
+            return { snapshot, atMs, reportedAt, report, resources };
           }),
         ),
       );
@@ -640,10 +646,11 @@ const make = Effect.gen(function* () {
           projectCount: homeProjects.length,
         } satisfies AgentMachineStatus;
       }
-      const { snapshot, atMs, activity, resources } = outcome.success;
-      shells.set(machineId, { snapshot, atMs });
-      const reportedAt = DateTime.formatIso(DateTime.makeUnsafe(atMs));
-      lastReports.set(machineId, reportedAt);
+      const { snapshot, atMs, reportedAt, report, resources } = outcome.success;
+      const turnover =
+        report && turnoverReader
+          ? yield* turnoverForReport(turnoverReader, machineId, report.projects, atMs)
+          : undefined;
       const matched = homeProjects.filter(
         (project) => matchPeerProject(project, snapshot.projects).kind === "matched",
       ).length;
@@ -651,7 +658,16 @@ const make = Effect.gen(function* () {
         id: machineId,
         status: "connected",
         lastReportedAt: reportedAt,
-        ...(activity ? { activity: { ...activity, reportedAt, ...resources } } : {}),
+        ...(report
+          ? {
+              activity: {
+                ...report.activity,
+                reportedAt,
+                ...resources,
+                ...(turnover && { turnover }),
+              },
+            }
+          : {}),
         ...token,
         matchedProjectCount: matched,
         projectCount: homeProjects.length,

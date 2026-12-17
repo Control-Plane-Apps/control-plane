@@ -1,6 +1,7 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type {
   AgentMachineStatus,
+  AgentMachineTurnover,
   AgentPlacementSettings,
   EnvironmentId,
   ThreadId,
@@ -84,6 +85,7 @@ export function activityPresentation(
     idle: activity?.agents.length === 0 && activity.jobs?.length === 0,
     projects,
     jobs: activity?.jobs,
+    turnover: activity ? (activity.turnover ?? null) : undefined,
     reason:
       activity?.reason ||
       (activity && status?.matchedProjectCount === 0 && status.projectCount > 0
@@ -99,6 +101,66 @@ export function activityForCheck(check: AgentMachinesCheckState, machineId: stri
     check.statuses.get(machineId),
     Math.max(now, check.checkedAt),
     check.phase === "failed" || check.error !== undefined,
+  );
+}
+
+function turnoverOutcome(row: AgentMachineTurnover) {
+  const { startedAt, completedAt, state, elapsedMs, reason } = row;
+  const unknown = reason ? `Next start unknown · ${reason}` : "Next start unknown";
+  if (row.duplicateReceipts || row.delayedReceipts) return unknown;
+  if (state === "waiting" && reason?.trim() && startedAt === undefined && elapsedMs === undefined) {
+    return `Waiting · ${reason === "no-ready-work" ? "No ready work" : reason}`;
+  }
+  if (
+    state === "started" &&
+    !reason &&
+    startedAt &&
+    elapsedMs !== undefined &&
+    elapsedMs >= 0 &&
+    Date.parse(startedAt) - Date.parse(completedAt) === elapsedMs
+  ) {
+    const duration = elapsedMs < 1000 ? `${elapsedMs} ms` : `${elapsedMs / 1000} s`;
+    return `Next start after ${duration}`;
+  }
+  return unknown;
+}
+
+function Turnover({ rows }: { rows: readonly AgentMachineTurnover[] | null }) {
+  if (!rows) return <p className="text-muted-foreground">Turnover unknown</p>;
+  if (!rows.length) return <p className="text-muted-foreground">No completions reported</p>;
+  return (
+    <div className="pt-1">
+      <h5 className="font-medium">Turnover</h5>
+      <ul className="space-y-1">
+        {rows.map((row, index) => (
+          <li
+            key={JSON.stringify([
+              row.projectId,
+              row.owner,
+              row.assignmentId,
+              row.phaseId,
+              row.attempt,
+              row.completedAt,
+              index,
+            ])}
+          >
+            <p>
+              Project {row.projectId} · {row.assignmentId} · {row.phaseId} · Attempt {row.attempt}
+            </p>
+            <p className="text-muted-foreground">
+              Owner {row.owner} · Completed{" "}
+              <time dateTime={row.completedAt}>{new Date(row.completedAt).toLocaleString()}</time>
+            </p>
+            <p>{turnoverOutcome(row)}</p>
+            {(row.duplicateReceipts > 0 || row.delayedReceipts > 0) && (
+              <p className="text-warning">
+                Receipts · {row.duplicateReceipts} duplicate · {row.delayedReceipts} delayed
+              </p>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
@@ -203,6 +265,7 @@ export function MachineActivityView({
                 </ul>
               </div>
             ))}
+            {report.turnover !== undefined && <Turnover rows={report.turnover} />}
             {report.jobs && (
               <div className="pt-1">
                 <h5 className="font-medium">Supervised jobs ({report.jobs.length})</h5>
