@@ -93,9 +93,13 @@ def read(path):
         return data
 
 
-def receipt(machine, allow_released=False):
+def receipt_path(machine):
     key = HOSTS[machine][0]
-    r = json.loads(read(Path(f"/run/{key}-agent-envelope.json")))
+    return Path(f"/run/{key}-agent-envelope.json")
+
+
+def receipt(machine, allow_released=False):
+    r = json.loads(read(receipt_path(machine)))
     require(r["machine"] == machine and r["boot"] == BOOT.read_text().strip()
             and socket.gethostname().lower() == machine.lower(), "foreign receipt")
     if allow_released and set(r) == {"machine", "boot", "released"} and r["released"] is True:
@@ -105,6 +109,15 @@ def receipt(machine, allow_released=False):
             and uint(r["envelope"]["bytes"]) > 0
             and uint(r["envelope"]["millicores"]) == uint(r["cpuReservedMillicores"]) > 0,
             "uncommitted envelope")
+    for pair in (r["server"], r["writer"]):
+        require(isinstance(pair, list) and len(pair) == 2 and all(uint(n) > 0 for n in pair),
+                "invalid reservation identity")
+    start, end = r["committedMono"], r["validUntilMono"]
+    require(all(type(t) in (float, int) and math.isfinite(t) for t in (start, end))
+            and 0 < start <= time.monotonic()
+            and (("cancelling" not in r and end > start) or
+                 (allow_released and r.get("cancelling") is True and end == 0)),
+            "invalid or cancelled reservation")
     return r
 
 
@@ -140,7 +153,7 @@ def protect(inventory):
 def peer_cpu(idle, inventory):
     """Remaining millicores for other schedulers, under the same lock."""
     r = receipt(socket.gethostname().title(), allow_released=True)
-    require(inventory["agentEnvelope"] == r, "stale CPU charge")
+    require(inventory["boot"] == r["boot"] and inventory["agentEnvelope"] == r, "stale CPU charge")
     return uint(idle) if r.get("released") else max(0, uint(idle) - r["cpuReservedMillicores"])
 
 
@@ -378,12 +391,14 @@ def owner_gates(config):
 
 
 @contextmanager
-def acquire(config):
+def acquire(config, expected=None):
     owner_gates(config)
     key, volume, digest = HOSTS[config["machine"]]
     lock = Path(f"/var/lib/{key}-ci/admit.lock")
     with opened(lock) as f:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if expected is not None:
+            require(receipt(config["machine"]) == expected, "reservation changed before publication")
         d = installed(key, "demand", digest)
         c = installed(key, "commitments")
         snapshot = collect(config, d, c, key, volume)

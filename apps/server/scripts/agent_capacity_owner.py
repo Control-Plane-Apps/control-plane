@@ -37,7 +37,8 @@ def private(metadata):
 
 def sibling(name):
     """Load the installed source under -I without changing the import search path."""
-    require(name in ("agent_capacity_processes", "agent_capacity_office", "agent_capacity_mac"),
+    require(name in ("agent_capacity_processes", "agent_capacity_office", "agent_capacity_mac",
+                     "agent_capacity_scheduler"),
             "unknown owner module")
     directory = Path(__file__).resolve(strict=True).parent
     require(private(directory.stat()), "untrusted owner installation")
@@ -199,7 +200,12 @@ def main():
     for arg in ("environment-id", "boot", "owner", "config", "directory", "node"):
         parser.add_argument("--" + arg, required=True)
     parser.add_argument("--once", action="store_true")
+    lifecycle = parser.add_mutually_exclusive_group()
+    lifecycle.add_argument("--cancel", metavar="RESERVATION_ID")
+    lifecycle.add_argument("--handback", metavar="RESERVATION_ID")
     args = parser.parse_args()
+    if (args.cancel is not None or args.handback is not None) and not args.machine.startswith("Office"):
+        parser.error("reservation operations require Office")
     target = dict(machine=args.machine, environmentId=args.environment_id,
                   boot=args.boot, owner=args.owner)
     require(all(v.strip() for v in target.values()), "empty destination")
@@ -216,9 +222,27 @@ def main():
             collect = sibling("agent_capacity_processes").collect
             if args.machine.startswith("Office"):
                 office = sibling("agent_capacity_office")
+                scheduler = sibling("agent_capacity_scheduler").installed(office, args.machine)
+                if args.cancel is not None or args.handback is not None:
+                    current = scheduler.recover()
+                    require(all(current[k] == target[k] for k in IDENTITY), "foreign reservation")
+                    revoke(directory, target)
+                    if args.cancel is not None:
+                        scheduler.cancel(args.cancel)
+                    else:
+                        scheduler.handback(args.handback)
+                    return 0
                 args.node = str(Path(args.node).resolve(strict=True))
                 office.check_evaluator(args.node)
-                acquire = office.acquire
+
+                def acquire(config):
+                    def authority():
+                        latest = read_config(args.config)
+                        require(latest == config, "owner policy changed")
+                        validate(latest, target, now_ms())
+
+                    expected = scheduler.ensure(config, authority)
+                    return office.acquire(config, expected)
             else:
                 from functools import partial
                 reserve_mac = sibling("agent_capacity_mac").acquire
