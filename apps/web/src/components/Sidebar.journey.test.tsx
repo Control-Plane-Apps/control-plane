@@ -230,49 +230,13 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type { DispatchResult, OrchestrationEvent, ThreadId } from "@t3tools/contracts";
-import type { Context, Fiber } from "effect";
-import type { threadEnvironment } from "../state/threads";
-
-type Destination = {
-  threadId: ThreadId;
-  pendingUserInputs: Props["pendingUserInputs"];
-  frames: unknown[];
-  commands: string[];
-  recording:
-    | undefined
-    | Pick<ReturnType<typeof makeRecordingProvider>, "assertEmpty" | "assertAnswer">;
-  events(): Promise<readonly OrchestrationEvent[]>;
-  refresh(): Promise<Props["pendingUserInputs"]>;
-  disconnect(): Promise<void>;
-  disconnected(): boolean;
-  resolve(): Promise<DispatchResult>;
-  replace(): Promise<DispatchResult>;
-  reconnect(): Promise<void>;
-};
-type Connections = {
-  home: Destination;
-  peer: Destination;
-  lookup(id: string): Destination | undefined;
-  registry: React.ContextType<typeof RegistryContext>;
-  command: typeof threadEnvironment.respondToUserInput;
-  drainRecordings(): Promise<void>;
-};
+import type { Connections, JourneyFixture } from "./s4Journey.contract";
 
 // Load the real server fixture through Vitest without compiling the server
 // and its private dependencies as part of the composite web project.
-const { JourneyForks, withJourneyConnections } = await vi.importActual<{
-  JourneyForks: Context.Reference<
-    | {
-        active: boolean;
-        fibers: Fiber.Fiber<unknown, unknown>[];
-      }
-    | undefined
-  >;
-  withJourneyConnections(
-    record?: typeof makeRecordingProvider,
-  ): <A>(render: (connections: Connections) => Promise<A>) => Promise<A>;
-}>("../../../server/src/s4Journey.testHelper.ts");
+const { JourneyForks, withJourneyConnections } = await vi.importActual<JourneyFixture>(
+  "../../../server/src/s4Journey.testHelper.ts",
+);
 import { ThreadErrorBanner } from "./chat/ThreadErrorBanner";
 import { registerResolved } from "./s4Resolved";
 import { registerReplaced } from "./s4Replaced";

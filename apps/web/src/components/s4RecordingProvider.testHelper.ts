@@ -9,7 +9,7 @@ import {
   type ThreadId,
   TurnId,
 } from "@t3tools/contracts";
-import { Deferred, Effect, Exit, Fiber, Stream } from "effect";
+import { DateTime, Deferred, Effect, Exit, Fiber, Stream } from "effect";
 
 type RecordedCall =
   | { method: "sendTurn"; input: ProviderSendTurnInput }
@@ -28,7 +28,7 @@ export function makeRecordingProvider({
   const completed: Fiber.Fiber<unknown, unknown>[] = [];
   const outcomes: Exit.Exit<unknown, unknown>[] = [];
   const driverKind = ProviderDriverKind.make("codex");
-  const now = new Date().toISOString();
+  const now = DateTime.formatIso(DateTime.nowUnsafe());
   const session: ProviderSession = {
     threadId,
     provider: driverKind,
