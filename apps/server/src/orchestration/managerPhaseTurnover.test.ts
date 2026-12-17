@@ -1,10 +1,73 @@
-import { assert, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
-import { turnoverForReport } from "../agentMachines/turnoverReport.ts";
+import { TurnoverReader, turnoverForReport } from "../agentMachines/turnoverReport.ts";
 import { agentPushId } from "./agentProtocol.ts";
 import { makeManagerPhaseTurnover } from "./managerPhaseTurnover.ts";
+import { MEMORY_SHORTAGE } from "../agentMachines/admissionRefill.ts";
+import { AgentLineage } from "./agentLineage.ts";
+import { livePhaseDelivery } from "./managerPhaseDelivery.ts";
+import { managerPhases } from "./managerPhases.ts";
+import {
+  AgentMachinesResult,
+  ExecutionEnvironmentDescriptor,
+  CommandId,
+  EnvironmentId,
+  EventId,
+  MessageId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+  TurnId,
+  type OrchestrationCommand,
+} from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as DateTime from "effect/DateTime";
+import { replaceDecision } from "../../scripts/publish-agent-capacity.ts";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import { TestClock } from "effect/testing";
+import { AgentAdmission, admissionLayer } from "../agentMachines/admission.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { ServerConfig } from "../config.ts";
+import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
+import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
+import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
+import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
+import { OrchestrationProjectionPipeline } from "./Services/ProjectionPipeline.ts";
+import {
+  ORCHESTRATION_PROJECTOR_NAMES,
+  OrchestrationProjectionPipelineLive,
+} from "./Layers/ProjectionPipeline.ts";
+import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
+import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
+import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
+import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
+import {
+  HostProcessEnvironment,
+  HostProcessHomeDirectory,
+  HostProcessPlatform,
+} from "@t3tools/shared/hostProcess";
+import * as HttpClient from "effect/unstable/http/HttpClient";
+import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
+import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { AGENT_MACHINE_PROTOCOL_VERSION } from "../agentMachines/AgentMachineClient.ts";
+import {
+  AgentMachines,
+  AgentMachinesLive,
+  agentMachineSecretName,
+} from "../agentMachines/AgentMachines.ts";
+import { MemoryRemoteAgentStore, peerProject, TEST_NOW } from "../agentMachines/testFixtures.ts";
+
+import { issuePhaseClaim, pendingPhaseClaim } from "./managerPhaseClaim.ts";
 
 const completed = "2026-12-16T10:00:00.000Z";
 const started = "2026-12-16T10:00:02.000Z";
@@ -28,6 +91,7 @@ const fixture = Effect.gen(function* () {
     yield* sql`INSERT INTO projection_threads VALUES (${id},'project',${id === "manager" ? 1 : null},null,null)`;
     yield* sql`INSERT INTO orchestration_events VALUES (null,'thread',${id},${id},'thread.created',null,json_object('createdByThreadId',${creator}),'{}')`;
   }
+  yield* sql`CREATE TABLE projection_thread_messages(message_id PRIMARY KEY)`;
   yield* sql`CREATE TABLE projection_turns(thread_id,pending_message_id,turn_id,state,completed_at)`;
   yield* sql`INSERT INTO projection_turns VALUES ('first','compile','t1','completed',${completed}),('second','verify','t2','running',null)`;
   // Explicit attempts and delivery provenance model the fields required by Activity.
@@ -113,11 +177,19 @@ check(
   "reports scoped waits only before acceptance and respects Stop",
   Effect.fnUntraced(function* (sql) {
     yield* sql`DELETE FROM projection_turns WHERE thread_id='second'`;
-    yield* sql`DELETE FROM orchestration_events WHERE sequence=8`;
+    yield* sql`DELETE FROM orchestration_events WHERE sequence>=7`;
+    yield* sql`DELETE FROM orchestration_command_receipts WHERE command_id='verify'`;
     yield* sql`UPDATE manager_phases SET accepted=0,attempt=null,attempt_sequence=null,adopted_delivery=null,adopted_at=null,adopted_turn_id=null,adopted_sequence=null,blocker='Waiting for verified worker results' WHERE request_id='verify'`;
     assert.equal((yield* report(sql))?.[0]?.reason, "dependency");
     yield* sql`UPDATE manager_phases SET blocker='capacity controller: drain' WHERE request_id='verify'`;
-    assert.equal((yield* report(sql))?.[0]?.reason, "capacity");
+    const sample = yield* makeManagerPhaseTurnover(sql).read({
+      destinationId: "office",
+      projects,
+      asOf: Date.parse(started) + 500,
+    });
+    assert.equal(sample?.completions[0]?.wait, "capacity");
+    // A blocker alone provides no current capacity observation.
+    assert.equal((yield* report(sql))?.[0]?.state, "unknown");
     yield* sql`UPDATE manager_phases SET blocker='unrecognized' WHERE request_id='verify'`;
     assert.equal((yield* report(sql))?.[0]?.state, "unknown");
     yield* sql`UPDATE manager_phases SET hold='approval' WHERE request_id='verify'`;
@@ -340,4 +412,437 @@ check(
     assert.isDefined(invalid);
     assert.isUndefined(invalid?.capacityObservations);
   }),
+);
+
+const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const peak = 256 * 1024 ** 2;
+const environmentId = EnvironmentId.make("env-mini");
+
+const publish = (bytes: number, millicores: number) =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const { stateDir } = yield* ServerConfig;
+    const sampledAt = DateTime.toEpochMillis(yield* DateTime.now);
+    replaceDecision(
+      path.join(stateDir, "agent-capacity.json"),
+      encode({
+        environmentId,
+        machine: "fixture",
+        boot: "fixture",
+        generation: "test",
+        execution: { worker: true, manager: true, standing: true },
+        sampledAt,
+        expiresAt: sampledAt + 15_000,
+        state: "admit",
+        available: { bytes, millicores },
+        projects: { [PROJECT]: { bytes: peak, millicores: 500 } },
+        accounted: {},
+      }),
+    );
+  });
+// A fresh in-memory database per test.
+const withEngineDependencies = <A, E, R>(layer: Layer.Layer<A, E, R>) =>
+  layer.pipe(
+    Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
+    Layer.provideMerge(ThreadBackgroundLiveness.layer),
+    Layer.provide(ThreadPlanProgress.layer),
+    Layer.provideMerge(OrchestrationProjectionPipelineLive),
+    Layer.provide(OrchestrationEventStoreLive),
+    Layer.provide(OrchestrationCommandReceiptRepositoryLive),
+    Layer.provide(RepositoryIdentityResolver.layer),
+    Layer.provideMerge(SqlitePersistenceMemory),
+    Layer.provideMerge(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-completion-reactor-" }),
+    ),
+    Layer.provideMerge(NodeServices.layer),
+  );
+const EngineLayer = withEngineDependencies(
+  OrchestrationEngineLive.pipe(
+    Layer.provideMerge(
+      admissionLayer.pipe(
+        Layer.provide(
+          Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(environmentId) }),
+        ),
+      ),
+    ),
+  ),
+);
+
+const NOW = "2026-09-28T12:00:00.000Z";
+const PROJECT = peerProject.id;
+const COORDINATOR = ThreadId.make("coordinator");
+const CODEX = ProviderInstanceId.make("codex");
+
+const decodeDescriptor = Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor);
+const decodeResult = Schema.decodeUnknownSync(AgentMachinesResult);
+const shell = { snapshotSequence: 1, projects: [peerProject], threads: [], updatedAt: TEST_NOW };
+const descriptor = (environmentId: string) => ({
+  environmentId,
+  label: "Mini",
+  platform: { os: "darwin", arch: "arm64" },
+  serverVersion: "0.0.40",
+  orchestrationProtocolVersion: AGENT_MACHINE_PROTOCOL_VERSION,
+  capabilities: {},
+});
+
+const machinesLayer = (reader: typeof TurnoverReader.Service) =>
+  AgentMachinesLive.pipe(
+    Layer.provide(Layer.succeed(TurnoverReader, reader)),
+    Layer.provide(SqlitePersistenceMemory),
+    Layer.provide(Layer.succeed(HostProcessPlatform, "linux")),
+    Layer.provide(Layer.succeed(HostProcessEnvironment, {})),
+    Layer.provide(Layer.succeed(HostProcessHomeDirectory, "/synthetic-placement/home")),
+    Layer.provide(Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([]) })),
+    Layer.provide(MemoryRemoteAgentStore),
+    Layer.provide(
+      Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request, url) => {
+          const body =
+            url.pathname === "/api/orchestration/shell"
+              ? shell
+              : url.pathname === "/.well-known/t3/environment"
+                ? descriptor("env-mini")
+                : null;
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(request, Response.json(body, { status: body ? 200 : 404 })),
+          );
+        }),
+      ),
+    ),
+    Layer.provide(
+      ServerSettings.layerTest({
+        agentPlacement: {
+          machines: {
+            "env-mini": {
+              label: "Mini",
+              baseUrl: "http://100.101.102.103:4000",
+              enabled: true,
+              preference: 50,
+            },
+          },
+        },
+      }),
+    ),
+    Layer.provideMerge(ServerSecretStore.layer),
+    Layer.provide(
+      Layer.mock(ServerEnvironment)({
+        getEnvironmentId: Effect.succeed(EnvironmentId.make("env-home")),
+        getDescriptor: Effect.succeed(decodeDescriptor(descriptor("env-home"))),
+      }),
+    ),
+    Layer.provide(
+      Layer.mock(ProjectionSnapshotQuery)({
+        getShellSnapshot: () =>
+          Effect.succeed({
+            ...shell,
+            projects: [
+              {
+                ...peerProject,
+                id: PROJECT,
+                workspaceRoot: "/work/acme",
+                assistant: { coordinatorThreadId: COORDINATOR },
+              },
+            ],
+          }),
+      }),
+    ),
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-phase-consumer-" })),
+    Layer.provide(NodeServices.layer),
+  );
+
+it.effect("compares linked capacity with claim eligibility across thread message collisions", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse(NOW));
+    const engine = yield* OrchestrationEngineService;
+    const sql = yield* SqlClient.SqlClient;
+    const creators = new Map<ThreadId, ThreadId>();
+    let counter = 0;
+    const nextId = (label: string) => `test:${label}:${++counter}`;
+    const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
+    const dispatch = (command: OrchestrationCommand) =>
+      engine.dispatch(command).pipe(Effect.asVoid);
+
+    const reactorLayer = AgentCompletionReactor.layerWithoutLineage.pipe(
+      Layer.provide(
+        Layer.mock(AgentLineage)({
+          creatorOf: (threadId) => Effect.succeed(creators.get(threadId) ?? null),
+        }),
+      ),
+    );
+
+    /** Runs `body` with a started reactor, then stops it. */
+    const withReactor = <A, E, R>(body: (drain: Effect.Effect<void>) => Effect.Effect<A, E, R>) =>
+      Effect.gen(function* () {
+        const reactor = yield* AgentCompletionReactor.AgentCompletionReactor;
+        yield* reactor.start();
+        yield* reactor.drain;
+        return yield* body(reactor.drain);
+      }).pipe(Effect.scoped, Effect.provide(reactorLayer));
+
+    const createThread = (
+      threadId: ThreadId,
+      title: string,
+      options: { readonly createdBy?: ThreadId; readonly pinned?: boolean } = {},
+    ) =>
+      Effect.gen(function* () {
+        yield* dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(nextId("create")),
+          threadId,
+          projectId: PROJECT,
+          title,
+          modelSelection: { instanceId: CODEX, model: "gpt-5-codex" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdAt: yield* now,
+          ...(options.createdBy !== undefined ? { createdByThreadId: options.createdBy } : {}),
+        });
+        if (options.createdBy !== undefined) creators.set(threadId, options.createdBy);
+        if (options.pinned === true) {
+          yield* dispatch({
+            type: "thread.pin",
+            commandId: CommandId.make(nextId("pin")),
+            threadId,
+          });
+        }
+      });
+
+    const createProject = Effect.gen(function* () {
+      yield* dispatch({
+        type: "project.create",
+        commandId: CommandId.make(nextId("project")),
+        projectId: PROJECT,
+        title: "Personal",
+        workspaceRoot: "/tmp/project-personal",
+        createdAt: yield* now,
+      });
+      yield* createThread(COORDINATOR, "Personal");
+      yield* dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make(nextId("marker")),
+        projectId: PROJECT,
+        assistant: { coordinatorThreadId: COORDINATOR },
+      });
+    });
+
+    const phases = managerPhases(sql);
+    const manager = ThreadId.make("manager");
+    yield* createProject;
+    yield* createThread(manager, "Owner", { pinned: true, createdBy: COORDINATOR });
+    const first = ThreadId.make("first");
+    const second = ThreadId.make("second");
+    const other = ThreadId.make("other");
+    for (const id of [first, second, other]) yield* createThread(id, id, { createdBy: manager });
+    const approve = (target: ThreadId, results: { workerId: ThreadId; requestId: MessageId }[]) =>
+      Effect.gen(function* () {
+        const id = yield* phases.approve({
+          projectId: PROJECT,
+          managerId: manager,
+          coordinatorId: COORDINATOR,
+          assignmentId: "build",
+          phaseId: target,
+          decisionId: "grant-" + target,
+          destinationId: environmentId,
+          action: "Implement",
+          results,
+          nextWorkerId: target,
+        });
+        assert.ok(id);
+        assert.isTrue(
+          yield* phases.bind(id, PROJECT, target, "Implement", {
+            kind: "agent",
+            threadId: manager,
+            threadTitle: "Owner",
+            replyPath: [manager],
+            replyTo: manager,
+          }),
+        );
+        return id;
+      });
+    const compile = yield* approve(first, []);
+    const verify = yield* approve(second, [{ workerId: first, requestId: compile }]);
+    yield* publish(peak, 500);
+    const events = yield* engine.subscribeDomainEvents;
+    yield* withReactor((drain) =>
+      Effect.gen(function* () {
+        const [request] = yield* events.pipe(
+          Stream.filter((e) => e.type === "thread.turn-start-requested"),
+          Stream.take(1),
+          Stream.runCollect,
+        );
+        assert.ok(request && request.type === "thread.turn-start-requested");
+        assert.equal(request.payload.messageId, compile);
+        const turnId = TurnId.make("compile-turn");
+        const session = (running: boolean) =>
+          Effect.gen(function* () {
+            const eventId = EventId.make(nextId("provider"));
+            const createdAt = yield* now;
+            const base = {
+              eventId,
+              threadId: first,
+              turnId,
+              provider: ProviderDriverKind.make("codex"),
+              providerInstanceId: CODEX,
+              createdAt,
+            };
+            const delivery = livePhaseDelivery(
+              request,
+              running
+                ? { ...base, type: "turn.started", payload: {} }
+                : { ...base, type: "turn.completed", payload: { state: "completed" } },
+            );
+            assert.ok(delivery);
+            yield* engine.dispatch(
+              {
+                type: "thread.session.set",
+                commandId: CommandId.make(`provider:${eventId}:thread-session-set:live`),
+                threadId: first,
+                session: {
+                  threadId: first,
+                  status: running ? "running" : "ready",
+                  providerName: "codex",
+                  providerInstanceId: CODEX,
+                  runtimeMode: "full-access",
+                  activeTurnId: running ? turnId : null,
+                  lastError: null,
+                  updatedAt: createdAt,
+                },
+                createdAt,
+              },
+              { metadata: { phaseDelivery: delivery } },
+            );
+            yield* drain;
+          });
+        yield* session(true);
+        yield* TestClock.adjust(100);
+        const messageId = MessageId.make("compile-result");
+        yield* dispatch({
+          type: "thread.message.assistant.delta",
+          commandId: CommandId.make("delta"),
+          threadId: first,
+          messageId,
+          turnId,
+          delta: "Done",
+          createdAt: yield* now,
+        });
+        yield* dispatch({
+          type: "thread.message.assistant.complete",
+          commandId: CommandId.make("complete"),
+          threadId: first,
+          messageId,
+          turnId,
+          createdAt: yield* now,
+        });
+        yield* publish(peak - 1, 500);
+        yield* session(false);
+      }),
+    );
+    expect(
+      yield* sql`SELECT trigger_delivery,blocker FROM manager_phases WHERE request_id=${verify}`,
+    ).toEqual([{ trigger_delivery: "original", blocker: MEMORY_SHORTAGE }]);
+    const admission = yield* AgentAdmission;
+    const reader = makeManagerPhaseTurnover(sql, undefined, admission.phaseCapacitySource);
+    const route = {
+      requestId: verify,
+      projectId: PROJECT,
+      decisionId: "grant-second",
+      destinationId: environmentId,
+      targetId: second,
+    };
+    // Roll back even a successful issue so the registry and both claim paths
+    // observe the same unconsumed attempt.
+    const probe = Effect.gen(function* () {
+      const candidate = yield* pendingPhaseClaim(sql, route);
+      const issued = yield* Effect.flip(
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const value = yield* issuePhaseClaim(sql, route);
+            return yield* Effect.fail({ value });
+          }),
+        ),
+      );
+      assert.ok("value" in issued);
+      expect(issued.value?.claim).toEqual(candidate);
+      return issued.value;
+    });
+    yield* Effect.gen(function* () {
+      const secrets = yield* ServerSecretStore.ServerSecretStore;
+      yield* secrets.set(
+        agentMachineSecretName(environmentId),
+        new TextEncoder().encode(
+          encode({ token: "peer-token", expiresAt: "2026-10-29T00:00:00.000Z" }),
+        ),
+      );
+      const machines = yield* AgentMachines;
+      const check = Effect.gen(function* () {
+        const machine = decodeResult(yield* machines.manage({ action: "check" })).machines[0];
+        expect(machine?.status).toBe("connected");
+        return machine?.activity?.turnover;
+      });
+
+      const waiting = yield* check;
+      expect(waiting).toMatchObject([
+        { phaseId: "first", state: "unknown" },
+        { phaseId: "second", state: "waiting", reason: "capacity", attempt: 1 },
+      ]);
+      expect(yield* probe).toMatchObject({ fresh: true });
+      const append = (threadId: ThreadId, id: MessageId) =>
+        dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make(nextId("append")),
+          threadId,
+          message: { messageId: id, text: "Review", attachments: [] },
+          createdAt: NOW,
+        });
+      yield* append(COORDINATOR, MessageId.make("unrelated"));
+      expect(yield* probe).toMatchObject({ fresh: true });
+      expect(yield* check).toEqual(waiting);
+      const refused = yield* Effect.flip(
+        dispatch({
+          type: "thread.turn.start",
+          threadId: other,
+          commandId: CommandId.make(nextId("start")),
+          message: { messageId: verify, role: "user", text: "Review", attachments: [] },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt: NOW,
+        }),
+      );
+      expect(refused).toMatchObject({
+        _tag: "AgentCapacityDeferred",
+        detail: "Reserved manager phase request",
+      });
+      expect(yield* probe).toMatchObject({ fresh: true });
+      // Use the actual approved ID as the message ID only. The append command
+      // has its own ID and never creates a turn.
+      // Mirror the bootstrap send on a newly created thread.
+      const bootstrap = ThreadId.make("bootstrap");
+      yield* createThread(bootstrap, "Bootstrap");
+      expect(yield* check).toEqual(waiting);
+      expect(yield* probe).toMatchObject({ fresh: true, claim: { attempt: 1 } });
+      yield* append(bootstrap, verify);
+      const occupied = Effect.gen(function* () {
+        expect(yield* probe).toBeNull();
+        expect(yield* check).toEqual([waiting?.[0]]);
+      });
+      yield* occupied;
+      yield* dispatch({
+        type: "thread.delete",
+        commandId: CommandId.make(nextId("delete")),
+        threadId: bootstrap,
+      });
+      // Rebuild the message projection from events after deleting its owning thread.
+      yield* sql`DELETE FROM projection_thread_messages`;
+      yield* sql`DELETE FROM projection_state WHERE projector=${ORCHESTRATION_PROJECTOR_NAMES.threadMessages}`;
+      yield* (yield* OrchestrationProjectionPipeline).bootstrap;
+      yield* occupied;
+      yield* append(second, verify);
+      // A direct wait reason must respect the same occupancy as sampled capacity.
+      yield* sql`UPDATE manager_phases SET blocker='Waiting for verified worker results' WHERE request_id=${verify}`;
+      yield* occupied;
+    }).pipe(Effect.provide(machinesLayer(reader)));
+  }).pipe(Effect.provide(EngineLayer)),
 );
