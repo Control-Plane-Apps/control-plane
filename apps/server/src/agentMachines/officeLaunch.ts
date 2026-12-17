@@ -61,14 +61,17 @@ export function runOfficePreflight(args: readonly string[]) {
           : Effect.void;
       });
     };
-    const [code] = yield* Effect.all([child.exitCode, drain(child.stdout), drain(child.stderr)], {
+    yield* Effect.all([child.exitCode, drain(child.stdout), drain(child.stderr)], {
       concurrency: "unbounded",
     }).pipe(
-      // A launcher can exit while a descendant still holds its output pipes open.
-      // Scoped release alone skips an already exited leader.
+      Effect.flatMap(([code]) =>
+        code === 0
+          ? Effect.void
+          : Effect.fail(new OfficeLaunchError({ message: "Office preflight failed." })),
+      ),
+      // Descendants can outlive the leader even after closing both output pipes.
       Effect.onError(() => Effect.ignore(child.kill(termination))),
     );
-    if (code !== 0) return yield* new OfficeLaunchError({ message: "Office preflight failed." });
   });
 }
 
