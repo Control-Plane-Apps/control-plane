@@ -21,6 +21,7 @@ import stat
 import time
 import uuid
 
+from agent_capacity_fence import first_use
 import agent_capacity_office as office
 import agent_capacity_scheduler as scheduler
 import agent_capacity_processes as processes

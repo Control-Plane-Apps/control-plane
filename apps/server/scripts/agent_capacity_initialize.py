@@ -6,12 +6,14 @@ file absence, read durable claims and attest a full drain including peer trees.
 Ordinary handback proofs depend on an existing receipt and peer inventory and
 cannot establish these facts on an unprovisioned host.
 """
+from copy import deepcopy
 import json
 import os
 import stat
 import tempfile
 import time
 
+import agent_capacity_fence as fence
 import agent_capacity_scheduler as scheduler
 from agent_capacity_scheduler import fresh, require
 
@@ -36,9 +38,12 @@ def _publish(path, record, verify):
         return os.fstat(output.fileno())
 
 
-def initialize(client):
+def initialize(client, evidence=None):
     """Create an inactive envelope and empty inventory once, under the host lock."""
-    with client.locked() as check:
+    require(type(evidence) is dict and evidence["machine"] == client.machine)
+    data = deepcopy(evidence)
+    with (fence.publisher(data) as publisher_check, client.locked() as check,
+          client.host.first_use(data) as observe):
         office, machine = client.office, client.machine
         envelope, peers = client.path, client.host.PEERS
         require((client.lock, envelope) == scheduler.paths(machine))
@@ -48,12 +53,15 @@ def initialize(client):
         require(bool(boot) and office.local_machine() == machine)
         parent = office.trusted(envelope.parent, stat.S_ISDIR)
         released = dict(machine=machine, boot=boot, released=True)
-        created = None
+        created = inventory = None
 
         def verify():
             check()
             observed = time.monotonic()
-            proof = client.host.first_use()
+            publisher_check()
+            _absent(client.host.POLICY)
+            require(data == evidence)
+            proof = observe()
             require(proof["machine"] == machine and office.local_machine() == machine
                     and office.BOOT.read_text().strip() == boot)
             require(all(proof[key] is True for key in ("firstUse", "excluded", "durable", "drained"))
@@ -64,14 +72,17 @@ def initialize(client):
             else:
                 require(os.path.samestat(created, office.trusted(envelope))
                         and client.current() == released)
-            _absent(peers)
+            if inventory is None:
+                _absent(peers)
+            else:
+                require(os.path.samestat(inventory, office.trusted(peers))
+                        and client.host.peers() == dict(boot=boot, bookings={}))
             check()
             fresh(proof, boot)
             require(proof["mono"] >= observed)
 
         _absent(envelope)
         _absent(peers)
-        require(callable(getattr(client.host, "first_use", None)))
         directory = os.open(envelope.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
         try:
             require(os.path.samestat(parent, os.fstat(directory)))
@@ -79,8 +90,9 @@ def initialize(client):
             # Never roll it back or silently finish it on a later attempt.
             created = _publish(envelope, released, verify)
             os.fsync(directory)
-            _publish(peers, dict(boot=boot, bookings={}), verify)
+            inventory = _publish(peers, dict(boot=boot, bookings={}), verify)
             os.fsync(directory)
+            verify()
             return released
         finally:
             os.close(directory)
