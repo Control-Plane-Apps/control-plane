@@ -48,6 +48,24 @@ const makeClient = (host: FakeLauncherProcess, currentVersion: string) =>
     Effect.provideService(HostProcessEnvironment, host.env),
   );
 
+it.effect("refuses a trial under a protocol 3 launcher before reporting prepared", () =>
+  Effect.gen(function* () {
+    const host = new FakeLauncherProcess({
+      protocol: 3,
+      childVersion: "1.1.0",
+      update: {
+        id: "update-1",
+        fromVersion: "1.0.0",
+        targetVersion: "1.1.0",
+        dbPath: "/tmp/state.sqlite",
+        status: "pending",
+      },
+    });
+    expect((yield* makeClient(host, "1.1.0").pipe(Effect.flip)).operation).toBe("decode-context");
+    expect(host.sent).toEqual([]);
+  }),
+);
+
 it.effect("waits for the launcher to durably commit the trial update ID", () =>
   Effect.gen(function* () {
     const pending = {
