@@ -559,7 +559,6 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   Layer.provideMerge(AntigravityInstallationRefreshLive),
   Layer.provideMerge(ProviderAuthServiceLive),
   // Core Services
-  Layer.provideMerge(ServerSettingsLayerLive),
   Layer.provideMerge(CheckpointingLayerLive),
   // `GitHubCli` is the registry's own instance, exposed because the asset route fetches
   // GitHub-hosted pull request media with the repository's credential.
@@ -569,6 +568,8 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   Layer.provideMerge(GitLayerLive),
   Layer.provideMerge(VcsLayerLive),
   Layer.provideMerge(ProviderRuntimeLayerLive),
+  // The snapshot query and command engine capture link settings at construction.
+  Layer.provideMerge(ServerSettingsLayerLive),
   Layer.provideMerge(admissionLayer),
   Layer.provideMerge(Layer.mergeAll(TerminalLayerLive, PreviewLayerLive, DeviceLayerLive)),
   Layer.provideMerge(PersistenceLayerLive),
@@ -654,7 +655,7 @@ export const makeRoutesLayer = Layer.mergeAll(
     attachmentUploadRouteLayer,
     scheduleFireRouteLayer,
     reachRouteLayer.pipe(Layer.provide(PlacedManagerRpcLive)),
-    linkTokenRouteLayer,
+    linkTokenRouteLayer.pipe(Layer.provide(PersistenceLayerLive)),
     pushDevicesRouteLayer,
     pushActionRouteLayer,
     deviceHubProxyRouteLayer,

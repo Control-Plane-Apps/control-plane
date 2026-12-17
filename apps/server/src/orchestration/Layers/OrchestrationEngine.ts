@@ -79,6 +79,7 @@ import {
   isAgentPushMessageId,
 } from "../agentProtocol.ts";
 import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
+import { currentManagerCreator } from "../../agentMachines/verifiedManagerCreator.ts";
 import { makeStatusOwnership } from "../statusOwnership.ts";
 import { makeAgentPushQueries } from "../agentPushes.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
@@ -468,36 +469,36 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           (probe.type === "thread.settle" || probe.type === "thread.auto-settle") &&
           commandReadModel.threads.some((t) => t.id === probe.threadId && t.pinnedAt != null) &&
           (yield* remoteManagerCreation(sql, probe.threadId)) !== null;
+        const verifiedPlacements =
+          statusCommand?.change.kind === "upsert" && statusCommand.change.agents?.length
+            ? yield* statusOwnership(
+                [
+                  {
+                    projectId: statusCommand.projectId,
+                    assistant: commandReadModel.projects.find(
+                      (project) => project.id === statusCommand.projectId,
+                    )?.assistant,
+                  },
+                ],
+                statusCommand.change.agents,
+              ).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestrationCommandInvariantError({
+                      commandType: "project.status.set",
+                      detail: "Could not verify the linked agent placement.",
+                      cause,
+                    }),
+                ),
+              )
+            : undefined;
         const eventBase = yield* decideOrchestrationCommand({
           ...(envelope.remoteManager ? { remoteManager: envelope.remoteManager } : {}),
           managerSettlement,
           verifiedManager,
           command: envelope.command,
           readModel: commandReadModel,
-          ...(statusCommand?.change.kind === "upsert" && statusCommand.change.agents?.length
-            ? {
-                placements: yield* statusOwnership(
-                  [
-                    {
-                      projectId: statusCommand.projectId,
-                      assistant: commandReadModel.projects.find(
-                        (project) => project.id === statusCommand.projectId,
-                      )?.assistant,
-                    },
-                  ],
-                  statusCommand.change.agents,
-                ).pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new OrchestrationCommandInvariantError({
-                        commandType: "project.status.set",
-                        detail: "Could not verify the linked agent placement.",
-                        cause,
-                      }),
-                  ),
-                ),
-              }
-            : {}),
+          ...(verifiedPlacements ? { placements: verifiedPlacements } : {}),
           ...(handoffActivities ? { handoffActivities } : {}),
           ...(Option.isSome(userInputActivity)
             ? { userInputActivity: userInputActivity.value }
@@ -886,6 +887,49 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 finalCheck = reservation((db) => {
                   closeGate = () => db.close();
                 });
+              }
+              if (verifiedPlacements && statusCommand) {
+                const linked = verifiedPlacements.filter(
+                  (row) => row.statusOwnerId && row.creatorPlacement,
+                );
+                if (linked.length) {
+                  const changed = new OrchestrationCommandInvariantError({
+                    commandType: statusCommand.type,
+                    detail: "The Status caller or linked placement changed before dispatch.",
+                  });
+                  const actor = commandReadModel.threads.find(
+                    (thread) => thread.id === statusCommand.actorThreadId,
+                  );
+                  if (statusCommand.remoteActor) {
+                    const collision = yield* sql`SELECT 1 FROM projection_threads
+                      WHERE thread_id = ${statusCommand.actorThreadId}`;
+                    if (collision.length) return yield* changed;
+                  } else {
+                    const assistant = commandReadModel.projects.find(
+                      (project) => project.id === actor?.projectId,
+                    )?.assistant;
+                    if (!actor || !assistant) return yield* changed;
+                    const current = yield* sql`
+                      SELECT 1 FROM projection_threads t
+                      JOIN projection_projects p ON p.project_id = t.project_id
+                      WHERE t.thread_id = ${actor.id} AND t.created_at = ${actor.createdAt}
+                        AND t.project_id = ${actor.projectId} AND t.pinned_at IS ${actor.pinnedAt ?? null}
+                        AND t.deleted_at IS NULL AND t.settled_at IS NULL AND t.archived_at IS NULL
+                        AND p.deleted_at IS NULL AND json_extract(p.assistant_json, '$.archivedAt') IS NULL
+                        AND json_extract(p.assistant_json, '$.retiredAt') IS NULL
+                        AND json_extract(p.assistant_json, '$.scope') IS ${assistant.scope ?? null}
+                        AND json_extract(p.assistant_json, '$.coordinatorThreadId') = ${assistant.coordinatorThreadId}`;
+                    if (current.length !== 1) return yield* changed;
+                  }
+                  const records = yield* statusPlacements.pipe(Effect.mapError(() => changed));
+                  for (const child of linked) {
+                    const manager = verifiedPlacements.find(
+                      (r) => r.threadId === child.creatorThreadId,
+                    );
+                    if (!manager || !(yield* currentManagerCreator(sql, records, child, manager)))
+                      return yield* changed;
+                  }
+                }
               }
               const committedEvents: OrchestrationEvent[] = [];
               const attachmentCleanups: Effect.Effect<void>[] = [];

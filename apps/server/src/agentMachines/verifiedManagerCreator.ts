@@ -31,6 +31,7 @@ const matches = (record: RemoteAgentRecord, expected: RemoteAgentRecord) =>
   record.homeProjectId === expected.homeProjectId &&
   record.creatorThreadId === expected.creatorThreadId &&
   record.manager === expected.manager &&
+  record.runtimeMode === expected.runtimeMode &&
   record.placementOrigin?.machineId === expected.placementOrigin?.machineId &&
   record.placementOrigin?.projectId === expected.placementOrigin?.projectId &&
   record.createdAt === expected.createdAt &&
@@ -67,6 +68,40 @@ function bound(child: RemoteAgentRecord, manager: RemoteAgentRecord) {
   );
 }
 
+// Reuse only the local checks at commit. Never call the peer while holding SQLite.
+export const currentManagerCreator = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  records: readonly RemoteAgentRecord[],
+  child: RemoteAgentRecord,
+  manager: RemoteAgentRecord,
+) {
+  const { homeProjectId, creatorThreadId, threadId } = manager;
+  const [worker, extraWorker] = records.filter((r) => r.threadId === child.threadId);
+  const [creator, extraCreator] = records.filter((r) => r.threadId === threadId);
+  if (
+    !worker ||
+    extraWorker ||
+    !creator ||
+    extraCreator ||
+    records.some((r) => r.threadId === creatorThreadId) ||
+    !matches(worker, child) ||
+    !matches(creator, manager) ||
+    !bound(worker, creator)
+  )
+    return false;
+  const rows = yield* sql`SELECT 1 FROM projection_projects p
+    JOIN projection_threads t ON t.project_id = p.project_id
+    WHERE p.project_id = ${homeProjectId} AND p.deleted_at IS NULL
+      AND json_extract(p.assistant_json, '$.coordinatorThreadId') = ${creatorThreadId}
+      AND json_extract(p.assistant_json, '$.archivedAt') IS NULL
+      AND json_extract(p.assistant_json, '$.retiredAt') IS NULL
+      AND json_extract(p.assistant_json, '$.scope') IS NOT 'global'
+      AND t.thread_id = ${creatorThreadId} AND t.deleted_at IS NULL
+      AND t.archived_at IS NULL AND t.settled_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM projection_threads WHERE thread_id IN (${child.threadId}, ${threadId}))`;
+  return rows.length === 1;
+});
+
 // AgentMachines depends on the snapshot query itself. Use only its underlying link services here.
 export const makeVerifiedManagerCreator = Effect.gen(function* () {
   const sql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
@@ -98,30 +133,9 @@ export const makeVerifiedManagerCreator = Effect.gen(function* () {
             manager.placementOrigin.projectId !== homeProjectId))
       )
         return false;
-      const current = Effect.gen(function* () {
-        const records = yield* store.listForStatus;
-        const [worker, extraWorker] = records.filter((r) => r.threadId === child.threadId);
-        const [creator, extraCreator] = records.filter((r) => r.threadId === threadId);
-        if (
-          !worker ||
-          extraWorker ||
-          !creator ||
-          extraCreator ||
-          records.some((r) => r.threadId === creatorThreadId) ||
-          !matches(worker, child) ||
-          !matches(creator, manager) ||
-          !bound(worker, creator)
-        )
-          return false;
-        const rows = yield* sql`SELECT 1 FROM projection_projects p
-          JOIN projection_threads t ON t.project_id = p.project_id
-          WHERE p.project_id = ${homeProjectId} AND p.deleted_at IS NULL
-            AND json_extract(p.assistant_json, '$.coordinatorThreadId') = ${creatorThreadId}
-            AND t.thread_id = ${creatorThreadId} AND t.deleted_at IS NULL
-            AND t.archived_at IS NULL AND t.settled_at IS NULL
-            AND NOT EXISTS (SELECT 1 FROM projection_threads WHERE thread_id IN (${child.threadId}, ${threadId}))`;
-        return rows.length === 1;
-      });
+      const current = store.listForStatus.pipe(
+        Effect.flatMap((records) => currentManagerCreator(sql, records, child, manager)),
+      );
       const link = Effect.gen(function* () {
         const config = (yield* settings.getSettings).agentPlacement.machines[machineId];
         if (!config?.enabled) return null;

@@ -25,6 +25,7 @@ import { office } from "../../../../scripts/agent-capacity.fixtures.ts";
 import { buildCapacity } from "../../../../scripts/publish-agent-capacity.ts";
 import { evaluateCapacity } from "../../../agentMachines/admission.ts";
 import { AgentMachines, agentMachineSecretName } from "../../../agentMachines/AgentMachines.ts";
+import { encodeTokenSecret } from "../../../agentMachines/machineToken.ts";
 import { RemoteAgentsLive } from "../../../agentMachines/RemoteAgents.ts";
 import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
@@ -213,7 +214,7 @@ const link = {
   baseUrl: "https://manager.example.test",
   enabled: true,
   preference: 50,
-};
+} as const;
 
 const setupPeer = Effect.gen(function* () {
   const engine = yield* OrchestrationEngineService;
@@ -258,6 +259,7 @@ const setupPeer = Effect.gen(function* () {
   });
   const state: {
     mode: "online" | "outage" | "unsupported" | "replaced";
+    duringProof?: Effect.Effect<void>;
     proofs: number;
     descriptors: number;
   } = { mode: "online", proofs: 0, descriptors: 0 };
@@ -285,10 +287,11 @@ const setupPeer = Effect.gen(function* () {
         return answer(404, {});
       state.proofs++;
       if (state.mode === "outage") return answer(503, {});
-      const proof = Schema.decodeUnknownSync(Schema.fromJsonString(ManagerProof))(
+      const proof = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(ManagerProof))(
         new TextDecoder().decode(request.body.body),
-      );
+      ).pipe(Effect.orDie);
       const verified = yield* checkManagerProof(sql, home, managerHost, proof).pipe(Effect.orDie);
+      if (state.duringProof) yield* state.duringProof;
       return answer(200, { verified });
     }),
   );
@@ -316,7 +319,7 @@ it.effect(
         now,
       );
       const decision = evaluateCapacity(publication, machineId, projectId, now, []);
-      if ("reason" in decision) throw new Error(decision.reason);
+      if ("reason" in decision) return yield* Effect.die(decision.reason);
       const peer = makeFakePeer({ machineId });
       const machines = Layer.succeed(AgentMachines, {
         ...peer.service,
@@ -387,7 +390,7 @@ it.effect(
         yield* secrets.set(
           agentMachineSecretName(managerHost),
           new TextEncoder().encode(
-            JSON.stringify({
+            encodeTokenSecret({
               token: "synthetic",
               expiresAt: "2099-10-29T12:00:00.000Z",
               tagged: true,
@@ -434,7 +437,7 @@ it.effect(
           input,
           PROJECT_ID,
         );
-        const { threadId: worker } = Schema.decodeUnknownSync(AgentCreateResult)(result);
+        const { threadId: worker } = yield* Schema.decodeUnknownEffect(AgentCreateResult)(result);
         expect((yield* store.listForStatus).find((row) => row.threadId === worker)).toMatchObject({
           creatorThreadId: manager,
           machineId,
@@ -465,7 +468,7 @@ it.effect(
         const accept = Effect.fnUntraced(function* (summary: string) {
           const before = guest.state.proofs;
           const response = yield* set(COORDINATOR, update(summary));
-          expect(response.isError, JSON.stringify(response.content)).toBeFalsy();
+          expect(response.isError, response.content?.[0]?.text).toBeFalsy();
           expect(guest.state.proofs).toBeGreaterThan(before);
           expect((yield* readMarker(PROJECT_ID)).statuses).toContainEqual(
             expect.objectContaining({ id: "linked", summary, agents: [worker, manager] }),
@@ -484,6 +487,13 @@ it.effect(
         });
         const reject = (summary: string) =>
           deny(COORDINATOR, update(summary), "is not a thread in this Project");
+        // Replace the home caller while the peer is answering the first write.
+        guest.state.duringProof = sql`UPDATE projection_threads SET created_at = ${NOW}
+          WHERE thread_id = ${COORDINATOR}`.pipe(Effect.asVoid, Effect.orDie);
+        yield* deny(COORDINATOR, update("Replaced caller"), "changed before dispatch");
+        delete guest.state.duringProof;
+        yield* sql`UPDATE projection_threads SET created_at = ${SEEDED_AT}
+          WHERE thread_id = ${COORDINATOR}`;
         yield* accept("Initial");
         yield* accept("Fresh proof");
         const decisionRow = {
