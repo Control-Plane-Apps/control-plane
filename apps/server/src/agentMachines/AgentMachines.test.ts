@@ -226,7 +226,7 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
           capacity: {
             environmentId: "env-mini",
             machine: "Office-1",
-            hostCapability: "development",
+            execution: { worker: true, manager: true, standing: true },
             expiresAt: 10000,
             headroom: 4,
           },
@@ -1256,7 +1256,7 @@ describe("AgentMachines.placementInputs", () => {
                         capacity: {
                           environmentId: "env-home",
                           machine: "Mac16,1",
-                          hostCapability: "development" as const,
+                          execution: { worker: true, manager: true, standing: true },
                           managerCapable: true,
                           expiresAt: 10000,
                           headroom: 1,

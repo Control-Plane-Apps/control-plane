@@ -1,4 +1,5 @@
 import {
+  AgentExecutionCapabilities,
   AgentWorkloadEstimate,
   matchesAgentEstimate,
   type OrchestrationEvent,
@@ -28,7 +29,7 @@ const publication = Schema.fromJsonString(
   Schema.Struct({
     environmentId: Schema.String,
     machine: Schema.optionalKey(Schema.NonEmptyString),
-    hostCapability: Schema.optionalKey(Schema.Literals(["development", "service"])),
+    execution: Schema.optionalKey(AgentExecutionCapabilities),
     boot: Schema.optionalKey(Schema.NonEmptyString),
     generation: Schema.optionalKey(Schema.NonEmptyString),
     sampledAt: amount,
@@ -49,7 +50,7 @@ export type Offer = {
   expiresAt: number;
   headroom: number;
   machine?: string;
-  hostCapability?: "development" | "service";
+  execution?: AgentExecutionCapabilities;
   managerCapable?: boolean;
 };
 type ExecutionRole = "manager" | "worker" | "standing";
@@ -62,7 +63,7 @@ export function evaluateCapacity(
   now: number,
   claims: readonly Claim[],
   estimate?: AgentWorkloadEstimate | typeof resources.Type,
-  role: ExecutionRole = "worker",
+  role: ExecutionRole | "discovery" = "worker",
 ): Decision {
   if (sample.environmentId !== environmentId) return { reason: "wrong capacity controller" };
   if (
@@ -72,12 +73,13 @@ export function evaluateCapacity(
   )
     return { reason: "stale capacity decision" };
   if (sample.state !== "admit") return { reason: "capacity controller: " + sample.state };
+  const { execution } = sample;
   if (
     !sample.machine ||
-    (sample.hostCapability !== "development" &&
-      !(sample.hostCapability === "service" && role === "standing"))
+    !execution ||
+    (role === "discovery" ? !execution.worker && !execution.manager : !execution[role])
   )
-    return { reason: "not a verified development machine" };
+    return { reason: "not a verified development machine for this role" };
   const approved = Object.hasOwn(sample.projects, projectId)
     ? sample.projects[projectId]
     : undefined;
@@ -100,26 +102,26 @@ export function evaluateCapacity(
     offer: {
       environmentId,
       machine: sample.machine,
-      hostCapability: sample.hostCapability,
-      managerCapable: sample.hostCapability === "development",
+      execution,
+      managerCapable: execution.manager,
       expiresAt: sample.expiresAt,
       headroom: Math.min(bytes / peak.bytes, millicores / peak.millicores),
     },
   };
 }
 
-const decodeCreation = Schema.decodeUnknownEffect(
+const decodeCreationMetadata = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
     Schema.Struct({
-      payload: Schema.Struct({ manager: Schema.optionalKey(Schema.Literal(true)) }),
-      metadata: Schema.optionalKey(
+      remoteManager: Schema.optionalKey(
         Schema.Struct({
-          agentExecutionRole: Schema.optionalKey(
-            Schema.Literals(["manager", "standing", "worker"]),
-          ),
-          agentEstimate: Schema.optionalKey(AgentWorkloadEstimate),
+          machineId: Schema.NonEmptyString,
+          projectId: Schema.NonEmptyString,
+          creatorThreadId: Schema.NonEmptyString,
         }),
       ),
+      agentExecutionRole: Schema.optionalKey(Schema.Literals(["manager", "standing", "worker"])),
+      agentEstimate: Schema.optionalKey(AgentWorkloadEstimate),
     }),
   ),
 );
@@ -135,7 +137,7 @@ export const makeAdmission = Effect.gen(function* () {
   const checkCapacity = (
     projectId: string,
     estimate?: AgentWorkloadEstimate | typeof resources.Type,
-    role: ExecutionRole = "worker",
+    role: ExecutionRole | "discovery" = "worker",
     capture?: (raw: string) => void,
     reserved?: {
       original: string;
@@ -192,15 +194,15 @@ export const makeAdmission = Effect.gen(function* () {
     );
 
   const inspect = (projectId: string, estimate?: AgentWorkloadEstimate) =>
-    checkCapacity(projectId, estimate);
+    checkCapacity(projectId, estimate, "discovery");
 
   // Read the original creation, including its metadata, never the import envelope.
   // Execution role is for accounting and replay only. Roles verifies authority separately.
   const creation = Effect.fnUntraced(function* (threadId: string) {
     const [row] = yield* sql<{ original: string }>`
       SELECT CASE WHEN event_type = 'thread.history-restored'
-                  THEN json_extract(payload_json, '$.event')
-                  ELSE json_object('payload', json(payload_json), 'metadata', json(metadata_json))
+                  THEN coalesce(json_extract(payload_json, '$.event.metadata'), '{}')
+                  ELSE metadata_json
              END AS original
       FROM orchestration_events
       WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
@@ -209,12 +211,12 @@ export const makeAdmission = Effect.gen(function* () {
       ORDER BY sequence DESC LIMIT 1
     `;
     if (!row) return { role: undefined, estimate: undefined };
-    const { payload, metadata } = yield* decodeCreation(row.original);
-    const accounting = metadata?.agentExecutionRole;
-    if (payload.manager && accounting !== undefined && accounting !== "manager")
+    const metadata = yield* decodeCreationMetadata(row.original);
+    const accounting = metadata.agentExecutionRole;
+    if (metadata.remoteManager && accounting !== undefined && accounting !== "manager")
       return yield* Effect.fail(new Error("Conflicting agent creation roles."));
-    const role: ExecutionRole | undefined = payload.manager ? "manager" : accounting;
-    return { role, estimate: metadata?.agentEstimate };
+    const role: ExecutionRole | undefined = metadata.remoteManager ? "manager" : accounting;
+    return { role, estimate: metadata.agentEstimate };
   });
   const creationRole = (threadId: string) =>
     creation(threadId).pipe(Effect.map((record) => record.role));

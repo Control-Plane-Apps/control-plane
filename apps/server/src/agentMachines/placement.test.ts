@@ -27,7 +27,7 @@ const local = (load = 0): PlacementCandidate => ({
   label: "This Mac",
   ineligibleReason: null,
   capacity: {
-    hostCapability: "development" as const,
+    execution: { worker: true, manager: true, standing: true },
     machine: "Mac16,1",
     environmentId: "home",
     expiresAt: 100,
@@ -45,7 +45,7 @@ const remote = (
   label,
   ineligibleReason,
   capacity: {
-    hostCapability: "development" as const,
+    execution: { worker: true, manager: true, standing: true },
     machine: "Office-2",
     environmentId: id,
     expiresAt: 100,
@@ -359,7 +359,10 @@ describe("development placement", () => {
       ...(machine === "unknown"
         ? {}
         : {
-            hostCapability: machine === "Mac14,3" ? ("service" as const) : ("development" as const),
+            execution:
+              machine === "Mac14,3"
+                ? { worker: false, manager: false, standing: true }
+                : { worker: true, manager: true, standing: true },
           }),
       environmentId: id === "local" ? "z-home" : id,
       headroom,
@@ -381,6 +384,23 @@ describe("development placement", () => {
       expect(choose(offers.toReversed())).toMatchObject({ machineId: winner });
     });
   }
+
+  it("cannot route the other role to a larger single-role offer", () => {
+    for (const manager of [true, false]) {
+      const local = eligible("local", "Mac16,1", 2);
+      const remote = eligible("a", "Office-1", 9);
+      const restricted = {
+        ...remote,
+        capacity: {
+          ...remote.capacity!,
+          execution: { worker: manager, manager: !manager, standing: true },
+        },
+      };
+      expect(choose([local, restricted], undefined, manager)).toMatchObject({ machineId: "local" });
+      expect(choose([local, restricted], "a", manager)).toMatchObject({ kind: "rejected" });
+      expect(choose([local, restricted], undefined, !manager)).toMatchObject({ machineId: "a" });
+    }
+  });
 
   it("does not prefer the coordinator on equal offers", () => {
     expect(choose([eligible("local", "Mac16,1", 2), eligible("a", "Office-2", 2)]))

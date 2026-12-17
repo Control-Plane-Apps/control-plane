@@ -173,7 +173,7 @@ describe("OrchestrationEngine", () => {
               boot: "fixture",
               generation: "test",
               machine: "fixture",
-              hostCapability: "development",
+              execution: { worker: true, manager: true, standing: true },
               environmentId: "test-host",
               state,
               sampledAt,
@@ -402,8 +402,16 @@ describe("OrchestrationEngine", () => {
       yield* TestClock.setTime(sampledAt);
       const estimate = { workload: "review", bytes: 2048, millicores: 500 };
       const insert = (id: string, restored: boolean, role?: string) => {
-        const payload = { threadId: id, manager: true };
-        const metadata = { agentEstimate: estimate, agentExecutionRole: role };
+        const payload = { threadId: id };
+        const metadata = {
+          remoteManager: {
+            machineId: "home",
+            projectId: "project",
+            creatorThreadId: "coordinator",
+          },
+          agentEstimate: estimate,
+          agentExecutionRole: role,
+        };
         const event = { type: "thread.created", payload, metadata };
         return sql`INSERT INTO orchestration_events
           (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
@@ -421,7 +429,7 @@ describe("OrchestrationEngine", () => {
           boot: "fixture",
           generation: "test",
           machine: "fixture",
-          hostCapability: "development",
+          execution: { worker: true, manager: true, standing: true },
           environmentId: "test-host",
           sampledAt,
           expiresAt: sampledAt + 15000,
@@ -453,7 +461,10 @@ describe("OrchestrationEngine", () => {
     const projectId = ProjectId.make("project");
     const threadId = ThreadId.make("worker");
     const estimate = { workload: "review", bytes: 2048, millicores: 100 };
-    const publish = (bytes: number, hostCapability = "development") => {
+    const publish = (
+      bytes: number,
+      execution = { worker: true, manager: true, standing: true },
+    ) => {
       const sampledAt = Date.now();
       return Promise.resolve().then(() =>
         replaceDecision(
@@ -462,7 +473,7 @@ describe("OrchestrationEngine", () => {
             boot: "fixture",
             generation: "test",
             machine: "fixture",
-            hostCapability,
+            execution,
             environmentId: "test-host",
             sampledAt,
             expiresAt: sampledAt + 15000,
@@ -544,7 +555,22 @@ describe("OrchestrationEngine", () => {
       system = await createOrchestrationSystem(db);
       expect(await system.run(system.admission.creationRole(threadId))).toBeUndefined();
       expect(await system.run(system.admission.creationRole(managerId))).toBe("manager");
-      await publish(2048, "service");
+      await publish(2048, { worker: false, manager: true, standing: false });
+      await expect(system.run(system.engine.dispatch(start))).rejects.toThrow(
+        /verified development machine/,
+      );
+      await publish(2048, { worker: true, manager: false, standing: false });
+      await expect(
+        system.run(
+          system.engine.dispatch({
+            ...start,
+            threadId: managerId,
+            commandId: CommandId.make("cp-agent-start:manager"),
+            message: { ...start.message, messageId: MessageId.make("cp-agent-message:manager") },
+          }),
+        ),
+      ).rejects.toThrow(/verified development machine/);
+      await publish(2048, { worker: false, manager: false, standing: true });
       await expect(system.run(system.engine.dispatch(start))).rejects.toThrow(
         /verified development machine/,
       );
@@ -830,7 +856,7 @@ describe("OrchestrationEngine", () => {
             boot: "fixture",
             generation: "test",
             machine: "fixture",
-            hostCapability: "development",
+            execution: { worker: true, manager: true, standing: true },
             environmentId: "test-host",
             state: "admit",
             sampledAt,

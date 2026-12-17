@@ -4,7 +4,7 @@ import { evaluateCapacity } from "./admission.ts";
 const demand = { bytes: 1024, millicores: 500 };
 const sample = {
   machine: "Mac16,1",
-  hostCapability: "development" as const,
+  execution: { worker: true, manager: true, standing: true },
   environmentId: "host",
   sampledAt: 100,
   expiresAt: 200,
@@ -19,7 +19,14 @@ describe("host controller", () => {
   it("uses the owner identity at admission and keeps unrelated Mini services eligible", () => {
     const inspect = (machine: string, role: "standing" | "manager" | "worker") =>
       evaluateCapacity(
-        { ...sample, machine, hostCapability: machine === "Mac14,3" ? "service" : "development" },
+        {
+          ...sample,
+          machine,
+          execution:
+            machine === "Mac14,3"
+              ? { worker: false, manager: false, standing: true }
+              : { worker: true, manager: true, standing: true },
+        },
         "host",
         "project",
         150,
@@ -35,9 +42,31 @@ describe("host controller", () => {
     expect(inspect("Mac14,3", "standing")).toHaveProperty("offer");
   });
 
+  it("discovers either development role but admits only the requested role", () => {
+    for (const enabled of ["worker", "manager", "standing"] as const) {
+      const execution = { worker: false, manager: false, standing: false, [enabled]: true };
+      for (const role of ["worker", "manager", "standing", "discovery"] as const) {
+        const decision = evaluateCapacity(
+          { ...sample, execution },
+          "host",
+          "project",
+          150,
+          [],
+          demand,
+          role,
+        );
+        if (role === enabled || (role === "discovery" && enabled !== "standing"))
+          expect(decision).toMatchObject({
+            offer: { execution, managerCapable: enabled === "manager" },
+          });
+        else expect(decision).toHaveProperty("reason");
+      }
+    }
+  });
+
   it("cannot substitute a machine name or a workload estimate for controller capability", () => {
-    const { hostCapability, ...legacy } = sample;
-    expect(hostCapability).toBe("development");
+    const { execution, ...legacy } = sample;
+    expect(execution).toEqual({ worker: true, manager: true, standing: true });
     for (const role of ["manager", "worker", "standing"] as const)
       expect(evaluateCapacity(legacy, "host", "project", 150, [], demand, role)).toHaveProperty(
         "reason",

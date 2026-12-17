@@ -4,6 +4,13 @@ import * as Schema from "effect/Schema";
 import { IsoDateTime, NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 const positiveDemand = Schema.Int.check(Schema.isGreaterThan(0));
+export const AgentExecutionCapabilities = Schema.Struct({
+  worker: Schema.Boolean,
+  manager: Schema.Boolean,
+  standing: Schema.Boolean,
+});
+export type AgentExecutionCapabilities = typeof AgentExecutionCapabilities.Type;
+
 export const AgentWorkloadEstimate = Schema.Struct({
   workload: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
   bytes: positiveDemand,

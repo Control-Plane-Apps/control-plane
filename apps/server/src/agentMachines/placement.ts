@@ -109,7 +109,7 @@ export function placeAgent(input: {
       (candidate.id !== LOCAL_AGENT_MACHINE && offer.environmentId !== candidate.id)
     )
       return { ...candidate, ineligibleReason: "missing, stale or invalid capacity" };
-    if (!offer.machine || offer.hostCapability !== "development")
+    if (!offer.machine || offer.execution?.[input.manager ? "manager" : "worker"] !== true)
       return { ...candidate, ineligibleReason: "not a verified development machine" };
     if (input.manager && offer.managerCapable !== true)
       return { ...candidate, ineligibleReason: "manager capability not verified" };

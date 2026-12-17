@@ -6,15 +6,23 @@ import { G, mac, office, target } from "./agent-capacity.fixtures.ts";
 const now = 1800000000000;
 describe("controller publication", () => {
   it("publishes roles from the bound owner even when a report claims development", () => {
-    const mini = { ...mac(now), machine: "Mac14,3" as const, hostCapability: "development" };
+    const mini = {
+      ...mac(now),
+      machine: "Mac14,3" as const,
+      execution: { worker: true, manager: true, standing: true },
+    };
     const service = buildCapacity(mini, mini, now);
-    expect(service.hostCapability).toBe("service");
+    expect(service.execution).toEqual({ worker: false, manager: false, standing: true });
     for (const role of ["manager", "worker"] as const)
       expect(
         evaluateCapacity(service, mini.environmentId, "alpha", now, [], undefined, role),
       ).toHaveProperty("reason");
     for (const host of [mac(now), office(now), office(now, true)])
-      expect(buildCapacity(host, host, now).hostCapability).toBe("development");
+      expect(buildCapacity(host, host, now).execution).toEqual({
+        worker: true,
+        manager: true,
+        standing: true,
+      });
   });
 
   it("binds measured demand, attribution and profile expiry to the same host publication", () => {
