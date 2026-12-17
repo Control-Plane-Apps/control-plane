@@ -1594,9 +1594,7 @@ const make = Effect.gen(function* () {
             ),
           )
         : "";
-    const base = [brief ? undefined : input.peerDigest, normalizedInput]
-      .filter(Boolean)
-      .join("\n\n");
+    const base = [input.peerDigest, normalizedInput].filter(Boolean).join("\n\n");
     // Startup can outlive a permission change. The saved handoff proves
     // recoverability, but only a new snapshot may enter a provider prompt.
     const snapshot = brief ? yield* recoveryBrief(input.threadId, thread.projectId) : undefined;
