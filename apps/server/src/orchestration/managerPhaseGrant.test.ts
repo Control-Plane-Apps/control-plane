@@ -15,6 +15,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Etag from "effect/unstable/http/Etag";
 import * as HttpPlatform from "effect/unstable/http/HttpPlatform";
 import * as HttpRouter from "effect/unstable/http/HttpRouter";
@@ -40,6 +41,7 @@ import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSna
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
+const encodeRequestBody = Schema.encodeUnknownSync(Schema.UnknownFromJsonString);
 const BaseEngineLayer = OrchestrationEngineLive.pipe(
   Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
   Layer.provideMerge(ThreadBackgroundLiveness.layer),
@@ -230,7 +232,7 @@ for (const endpoint of ["dispatch", "agent-start", "estimated-agent-start"]) {
             new Request("http://localhost/api/orchestration/" + endpoint, {
               method: "POST",
               headers: { "content-type": "application/json" },
-              body: JSON.stringify(
+              body: encodeRequestBody(
                 endpoint === "estimated-agent-start"
                   ? { command: payload, estimate: { workload: "review", bytes: 1, millicores: 1 } }
                   : payload,
