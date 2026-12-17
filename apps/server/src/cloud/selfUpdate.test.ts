@@ -15,7 +15,7 @@ import * as ServerConfig from "../config.ts";
 import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
-import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
+import { SERVICE_LAUNCHER_CAPABILITY, SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 import * as ServerSelfUpdate from "./selfUpdate.ts";
 
 interface HarnessOptions {
@@ -74,6 +74,8 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
             stderrInvalidUtf8: false,
           };
         }
+        expect(input.args).toContain("--launcher-capability");
+        expect(input.args).toContain(SERVICE_LAUNCHER_CAPABILITY);
         order.push("preflight");
         const result =
           options.preflight === "blocked"
@@ -82,6 +84,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
                 status: "ready",
                 version: "1.1.0",
                 launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+                readerCapability: SERVICE_LAUNCHER_CAPABILITY,
               };
         return {
           // @effect-diagnostics-next-line preferSchemaOverJson:off - fake child-process stdout.

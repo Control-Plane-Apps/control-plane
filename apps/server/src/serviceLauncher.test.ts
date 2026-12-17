@@ -1,12 +1,12 @@
 import * as NodeAssert from "node:assert/strict";
+import * as NodeURL from "node:url";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it, vi } from "@effect/vitest";
+import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
-import * as reader from "./serviceReader.ts";
 import {
   backupDatabaseOnce,
   Launcher,
@@ -103,11 +103,33 @@ const writeFakeRuntime = (
   path: Path.Path,
   versionDir: string,
   childSource: string,
+  supported = true,
 ) =>
   Effect.gen(function* () {
     const entryPath = path.join(versionDir, "t3");
     yield* fs.makeDirectory(versionDir, { recursive: true });
-    yield* fs.writeFileString(entryPath, `#!${process.execPath}\n${childSource}`);
+    // @effect-diagnostics-next-line preferSchemaOverJson:off - embeds a path in fake child source.
+    const preflight = JSON.stringify(
+      NodeURL.fileURLToPath(new URL("./cloud/servicePreflight.ts", import.meta.url)),
+    );
+    yield* fs.writeFileString(
+      entryPath,
+      `#!${process.execPath}
+if (process.argv[2] === "__service-preflight") {
+  const version = "${path.basename(versionDir)}";
+  const flag = name => process.argv[process.argv.indexOf(name) + 1];
+  const result = ${supported} ? require(${preflight}).runServicePreflight({
+    version,
+    databasePath: flag("--database-path"),
+    launcherProtocol: Number(flag("--launcher-protocol")),
+    launcherCapability: flag("--launcher-capability"),
+  }) : { status: "ready", version, launcherProtocol: 4 };
+  console.log(JSON.stringify(result));
+  process.exit(0);
+}
+${childSource}`,
+    );
+
     yield* fs.chmod(entryPath, 0o755);
     yield* fs.writeFileString(
       path.join(versionDir, ".install-complete"),
@@ -237,6 +259,7 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
           path.join(root, "runtime", "versions", version),
           // @effect-diagnostics-next-line preferSchemaOverJson:off - embeds a path in fake child source.
           `require("node:fs").writeFileSync(${JSON.stringify(boot)}, "booted");`,
+          false,
         );
       }
       yield* Effect.promise(() => backupDatabaseOnce(root, update));
@@ -257,65 +280,131 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
     }),
   );
 
-  it.effect("a fresh trial checks its own reader and can return to a trusted previous reader", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped();
-      const dbPath = path.join(root, "state.sqlite");
-      prepareDatabase(dbPath);
-      const db = new NodeSqlite.DatabaseSync(dbPath);
-      try {
-        db.exec(`CREATE TABLE projection_thread_activities(thread_id,kind,payload_json);
-          INSERT INTO projection_thread_activities VALUES ('worker','provider.turn.start.failed','{"resultDelivery":"uncertain"}')`);
-      } finally {
-        db.close();
-      }
-      const statePath = path.join(root, "runtime", "service-state.json");
-      // @effect-diagnostics-next-line preferSchemaOverJson:off - embeds a path in fake child source.
-      const encoded = JSON.stringify(dbPath);
-      yield* writeFakeRuntime(
-        fs,
-        path,
-        path.join(root, "runtime", "versions", "1.0.0"),
-        `
+  for (const unsupported of ["1.0.0", "2.0.0"]) {
+    it.effect(
+      `rejects an unsupported ${unsupported} reader while the original child is still serving`,
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped();
+          const dbPath = path.join(root, "state.sqlite");
+          prepareDatabase(dbPath);
+          const db = new NodeSqlite.DatabaseSync(dbPath);
+          try {
+            db.exec(`CREATE TABLE projection_thread_activities(thread_id,kind,payload_json);
+            INSERT INTO projection_thread_activities VALUES ('worker','provider.turn.start.failed','{"resultDelivery":"uncertain"}')`);
+          } finally {
+            db.close();
+          }
+          // @effect-diagnostics-next-line preferSchemaOverJson:off - embeds a path in fake child source.
+          const encoded = JSON.stringify(dbPath);
+          for (const version of ["1.0.0", "2.0.0"]) {
+            yield* writeFakeRuntime(
+              fs,
+              path,
+              path.join(root, "runtime", "versions", version),
+              `
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
-if (!context.update) {
-  process.send({ type: "request-update", targetVersion: "2.0.0", dbPath: ${encoded} });
-  setInterval(() => {}, 1_000);
+if (context.update) process.exit(1);
+process.on("message", message => {
+  require("node:fs").writeFileSync(${encoded} + ".reply", message.type);
+  process.exit(0);
+});
+process.send({ type: "request-update", targetVersion: "2.0.0", dbPath: ${encoded} });
+`,
+              version !== unsupported,
+            );
+          }
+          const launcher = new Launcher(root, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+          });
+          yield* Effect.promise(() =>
+            NodeAssert.rejects(launcher.run(), /Active child exited unexpectedly/),
+          );
+          assert.equal(yield* fs.readFileString(dbPath + ".reply"), "update-rejected");
+          assert.isFalse(yield* fs.exists(path.join(root, "runtime", "service-state.json")));
+        }),
+    );
+  }
+
+  it.effect(
+    "a retained launcher restores B with its delivery, registry and admission receipts after C fails",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const dbPath = path.join(root, "state.sqlite");
+        prepareDatabase(dbPath);
+        // @effect-diagnostics-next-line preferSchemaOverJson:off - embeds a path in fake child source.
+        const encoded = JSON.stringify(dbPath);
+        for (const version of ["1.0.0", "2.0.0", "3.0.0"]) {
+          yield* writeFakeRuntime(
+            fs,
+            path,
+            path.join(root, "runtime", "versions", version),
+            `
+const { DatabaseSync } = require("node:sqlite");
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+const dbPath = ${encoded};
+const path = require("node:path");
+const registryFile = path.join(path.dirname(dbPath), "remote-agents.json");
+const request = targetVersion => process.send({ type: "request-update", targetVersion, dbPath });
+process.on("message", message => {
+  if (message.type === "update-rejected") process.exit(2);
+  if (message.type !== "committed") return;
+  const db = new DatabaseSync(dbPath);
+  db.exec("CREATE TABLE agent_phase_admission(request_id,scope_json,attempt,sequence,observation_id,inspection_json); INSERT INTO agent_phase_admission VALUES ('request','[]',1,1,'observation',NULL)");
+  db.exec("CREATE TABLE projection_thread_activities(thread_id,kind,payload_json); INSERT INTO projection_thread_activities VALUES ('worker','provider.turn.start.failed',json_object('resultDelivery','uncertain'))");
+  db.close();
+  require("node:fs").writeFileSync(registryFile, JSON.stringify({
+    version: 1, agents: [{
+      threadId: "manager", machineId: "office", machineLabel: "Office", peerProjectId: "peer",
+      homeProjectId: "p", title: "Manager", creatorThreadId: "coord", runtimeMode: "auto",
+      createdAt: "2026-12-16T00:00:00.000Z", state: "open", endedAt: null, inFlight: null,
+      queuedSends: [], lastPhase: "idle", lastActivityAt: null, manager: true, resultReceipts: ["result"]
+    }]
+  }));
+  request("3.0.0");
+});
+if (context.childVersion === "1.0.0") request("2.0.0");
+else if (context.childVersion === "3.0.0") {
+  require("node:fs").writeFileSync(dbPath + ".trial", context.childVersion);
+  process.exit(1);
+} else if (context.update.status === "pending") {
+  process.send({ type: "prepared", updateId: context.update.id });
 } else {
-  require("node:fs").writeFileSync(${encoded} + ".returned", context.update.status);
+  const db = new DatabaseSync(dbPath);
+  const row = db.prepare("SELECT observation_id, json_extract(payload_json,'$.resultDelivery') AS delivery FROM agent_phase_admission CROSS JOIN projection_thread_activities").get();
+  const registry = JSON.parse(require("node:fs").readFileSync(registryFile, "utf8"));
+  db.close();
+  require("node:fs").writeFileSync(dbPath + ".returned", [row.observation_id, row.delivery, registry.agents[0].resultReceipts[0]].join(","));
   process.exit(0);
 }
 `,
-      );
-      yield* writeFakeRuntime(
-        fs,
-        path,
-        path.join(root, "runtime", "versions", "2.0.0"),
-        `require("node:fs").writeFileSync(${encoded} + ".trial", "booted");`,
-      );
-      yield* Effect.acquireRelease(
-        Effect.sync(() =>
-          vi
-            .spyOn(reader, "trustedServiceReader")
-            .mockImplementation(async (base, version) => base === root && version === "1.0.0"),
-        ),
-        (spy) => Effect.sync(() => spy.mockRestore()),
-      );
-      const launcher = new Launcher(root, {
-        protocol: SERVICE_LAUNCHER_PROTOCOL,
-        activeVersion: "1.0.0",
-      });
-      yield* Effect.promise(() =>
-        NodeAssert.rejects(launcher.run(), /Active child exited unexpectedly/),
-      );
-      assert.isFalse(yield* fs.exists(dbPath + ".trial"));
-      assert.equal(yield* fs.readFileString(dbPath + ".returned"), "failed");
-      const state = yield* Effect.promise(() => readServiceState(statePath));
-      assert.equal(state.activeVersion, "1.0.0");
-      assert.equal(state.update?.status, "failed");
-    }),
+          );
+        }
+        const launcher = new Launcher(root, {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+        });
+        yield* Effect.promise(() =>
+          NodeAssert.rejects(launcher.run(), /Active child exited unexpectedly/),
+        );
+        assert.equal(yield* fs.readFileString(dbPath + ".trial"), "3.0.0");
+        assert.equal(
+          yield* fs.readFileString(dbPath + ".returned"),
+          "observation,uncertain,result",
+        );
+        const state = yield* Effect.promise(() =>
+          readServiceState(path.join(root, "runtime", "service-state.json")),
+        );
+        assert.equal(state.activeVersion, "2.0.0");
+        assert.equal(state.update?.status, "rolled-back");
+      }),
+    15_000,
   );
 
   it.effect("commits only after the trial reports prepared", () =>
@@ -439,7 +528,7 @@ if (context.update?.status === "pending") {
       // @effect-diagnostics-next-line preferSchemaOverJson:off - embeds a path in fake child source.
       const encodedDatabasePath = JSON.stringify(databasePath);
       const childSource = `
-import { DatabaseSync } from "node:sqlite";
+const { DatabaseSync } = require("node:sqlite");
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
 if (context.update?.status === "pending") {
   const db = new DatabaseSync(context.update.dbPath);

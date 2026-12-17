@@ -31,9 +31,9 @@ import {
   PinnedRuntimeInstallError,
   PinnedRuntimePreflightBlockedError,
 } from "./pinnedRuntime.ts";
-import { decodeServicePreflightResult } from "./servicePreflight.ts";
+import { decodeServicePreflightResult, servicePreflightArguments } from "./servicePreflight.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
-import { isExactServiceVersion, SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
+import { isExactServiceVersion } from "./serviceProtocol.ts";
 
 const PREFLIGHT_TIMEOUT = Duration.seconds(30);
 
@@ -239,11 +239,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
               command: pinnedRuntimeCommand(runtime).command,
               args: [
                 ...pinnedRuntimeCommand(runtime).args,
-                "__service-preflight",
-                "--database-path",
-                serverConfig.dbPath,
-                "--launcher-protocol",
-                String(SERVICE_LAUNCHER_PROTOCOL),
+                ...servicePreflightArguments(serverConfig.dbPath),
               ],
               timeout: PREFLIGHT_TIMEOUT,
             })

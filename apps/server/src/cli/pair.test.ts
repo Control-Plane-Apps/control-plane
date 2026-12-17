@@ -16,6 +16,7 @@ import { Command } from "effect/unstable/cli";
 
 import { cli } from "../bin.ts";
 import {
+  SERVICE_LAUNCHER_CAPABILITY,
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
 } from "../cloud/serviceProtocol.ts";
@@ -199,6 +200,7 @@ describe("t3 pair", () => {
         ...process.env,
         [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify({
           protocol: SERVICE_LAUNCHER_PROTOCOL,
+          launcherCapability: SERVICE_LAUNCHER_CAPABILITY,
           childVersion: packageJson.version,
         }),
       }),
