@@ -750,7 +750,8 @@ export const make = Effect.gen(function* () {
         if ("reason" in decision) return yield* phases.block(id, decision.reason);
         if (decision.offer.environmentId !== phase.destination_id)
           return yield* phases.block(id, "Approved destination unavailable");
-        const target = yield* getThread(phase.manager_id);
+        const targetId = phase.next_worker_id ?? phase.manager_id;
+        const target = yield* getThread(targetId);
         if (!target || !phase.source_json)
           return yield* phases.block(id, "Manager or route unavailable");
         const source = yield* decodeRoute(phase.source_json);
@@ -758,7 +759,7 @@ export const make = Effect.gen(function* () {
           {
             type: "thread.turn.start",
             commandId: CommandId.make(id),
-            threadId: phase.manager_id,
+            threadId: targetId,
             message: { messageId: id, role: "user", text: phase.action, attachments: [], source },
             runtimeMode: target.runtimeMode,
             interactionMode: target.interactionMode,

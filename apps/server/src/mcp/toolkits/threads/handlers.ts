@@ -1162,8 +1162,10 @@ const make = Effect.gen(function* () {
             !target ||
             target.id === sender.value.id ||
             target.projectId !== sender.value.projectId ||
-            !target.pinnedAt ||
-            project?.assistant?.coordinatorThreadId !== sender.value.id ||
+            !project?.assistant ||
+            (target.pinnedAt
+              ? project.assistant.coordinatorThreadId !== sender.value.id
+              : agentManagerRole(project, sender.value) !== "standing") ||
             (yield* placementHomeOf(target))
           )
             return yield* denied();

@@ -1633,7 +1633,10 @@ export const ManagerPhaseApproval = Schema.Struct({
   managerId: ThreadId,
   destinationId: TrimmedNonEmptyString,
   action: TrimmedNonEmptyString,
-  results: Schema.NonEmptyArray(Schema.Struct({ workerId: ThreadId, requestId: MessageId })),
+  // Optional local one-off already owned by this manager. A worker assignment
+  // may be ready immediately. Only its declared prerequisites are required.
+  nextWorkerId: Schema.optionalKey(ThreadId),
+  results: Schema.Array(Schema.Struct({ workerId: ThreadId, requestId: MessageId })),
 });
 export type ManagerPhaseApproval = typeof ManagerPhaseApproval.Type;
 
