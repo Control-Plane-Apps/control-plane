@@ -417,6 +417,7 @@ const runJourney = ({
         const result = await attempts[0]!;
         expect(result._tag).toBe(disconnectDuringDelay ? "Failure" : "Success");
       });
+      if (asyncChoice) await connections.drainRecordings();
       expect(home.frames).toEqual([]);
       expect(await home.events()).toEqual([]);
       const events = await peer.events();
@@ -476,9 +477,8 @@ const runJourney = ({
           expect(
             events.filter((event) => event.type === "thread.turn-start-requested"),
           ).toMatchObject([{ commandId, payload: { threadId: "manager", messageId } }]);
-          await Promise.all([peer.recording!.drain(), home.recording!.drain()]);
           expect(
-            (await peer.events()).filter(
+            events.filter(
               (event) =>
                 event.type === "thread.activity-appended" &&
                 event.payload.activity.tone === "error",

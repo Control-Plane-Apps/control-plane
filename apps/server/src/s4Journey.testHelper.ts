@@ -142,22 +142,23 @@ const startRecording = Effect.fn("startRecording")(function* (
   yield* reactor.start().pipe(Effect.provideService(ServerActivation, undefined));
   // Exclude the long-lived queue consumers created during layer startup.
   forks.active = true;
-  const drain = Effect.gen(function* () {
-    const sequence = yield* engine.latestSequence;
+  const progress = engine.latestSequence.pipe(
+    Effect.map((sequence) => ({ sequence, forks: forks.fibers.length })),
+  );
+  const drain = Effect.fn("drainRecording")(function* (sequence: number) {
     yield* SubscriptionRef.changes(observed).pipe(
       Stream.filter((value) => value >= sequence),
       Stream.runHead,
     );
-    // Worker completion proves scheduling, not delivery. Keep handles even for
-    // fibers that finish early and include any further forks made during a join.
     yield* reactor.drain;
     yield* recorder.release;
-    for (const fiber of forks.fibers) yield* Fiber.join(fiber);
+    // A finite batch keeps a chain of new forks from extending one pass forever.
+    for (const fiber of forks.fibers.slice()) yield* Fiber.join(fiber);
     for (const fiber of recorder.completed) {
       if (!forks.fibers.includes(fiber)) return yield* Effect.die("Untracked provider send");
     }
   });
-  return { ...recorder, drain: () => Effect.runPromise(drain) };
+  return { ...recorder, progress, drain };
 });
 
 const destination = Effect.fn("destination")(function* (
@@ -363,6 +364,29 @@ const destination = Effect.fn("destination")(function* (
 const journeyConnections = Effect.fn("journeyConnections")(function* (record?: RecordProvider) {
   const home = yield* destination(EnvironmentId.make("home"), ThreadId.make("coordinator"), record);
   const peer = yield* destination(EnvironmentId.make("peer"), ThreadId.make("manager"), record);
+  const drainRecordings = Effect.gen(function* () {
+    if (!home.recording || !peer.recording) return yield* Effect.die("Missing journey recorder");
+    const sites = [home.recording, peer.recording];
+    const snapshot = Effect.all(sites.map((site) => site.progress));
+    let before = yield* snapshot;
+    // Either destination can schedule work on the other during a join. Require
+    // one complete pass with no new engine events or scoped forks on either.
+    for (let pass = 0; pass < 8; pass++) {
+      yield* Effect.forEach(sites, (site, i) => site.drain(before[i]!.sequence), {
+        concurrency: 2,
+        discard: true,
+      });
+      const after = yield* snapshot;
+      if (
+        after.every(
+          (site, i) => site.sequence === before[i]!.sequence && site.forks === before[i]!.forks,
+        )
+      )
+        return;
+      before = after;
+    }
+    return yield* Effect.die("Journey reactors kept scheduling work after eight passes");
+  });
   const peers = new Map(
     [home, peer].map((site) => [site.supervisor.target.environmentId, site] as const),
   );
@@ -386,6 +410,7 @@ const journeyConnections = Effect.fn("journeyConnections")(function* (record?: R
   return {
     home,
     peer,
+    drainRecordings: () => Effect.runPromise(drainRecordings),
     lookup: (id: string) => peers.get(EnvironmentId.make(id)),
     command,
     registry,
