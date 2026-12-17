@@ -1,3 +1,4 @@
+import { livePhaseDelivery } from "./managerPhaseDelivery.ts";
 import { managerPhases } from "./managerPhases.ts";
 import { AgentAdmission } from "../agentMachines/admission.ts";
 import {
@@ -8,6 +9,7 @@ import {
   EventId,
   MessageId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   TaskId,
   ThreadId,
@@ -860,6 +862,7 @@ describe("AgentCompletionReactor", () => {
             for (const id of ids) assert.strictEqual(yield* f.turnStartsOf(id), 0);
             assert.strictEqual((yield* phases.waiting(PROJECT)).length, 3);
             yield* TestClock.adjust(100);
+            const events = yield* f.engine.subscribeDomainEvents;
             const endedAt = yield* f.now;
             yield* f.endTurn(first, T("turn-first"), "Done");
             yield* drain;
@@ -877,10 +880,53 @@ describe("AgentCompletionReactor", () => {
             );
             yield* TestClock.adjust(100);
             const adoptedAt = yield* f.now;
+            const request = Option.getOrThrow(
+              yield* events.pipe(
+                Stream.filter(
+                  (event) =>
+                    event.type === "thread.turn-start-requested" &&
+                    event.payload.messageId === ids[0],
+                ),
+                Stream.runHead,
+              ),
+            );
+            if (request.type !== "thread.turn-start-requested") throw new Error("Missing start");
             for (const target of targets.slice(0, 2)) {
-              yield* f.beginTurn(target, T("running-" + target));
+              const turnId = T("running-" + target);
+              if (target === targets[0]) {
+                const eventId = EventId.make("live-adoption");
+                const delivery = livePhaseDelivery(request, {
+                  type: "turn.started",
+                  eventId,
+                  threadId: target,
+                  turnId,
+                  provider: ProviderDriverKind.make("codex"),
+                  providerInstanceId: CODEX,
+                  createdAt: adoptedAt,
+                  payload: {},
+                });
+                assert.ok(delivery);
+                const command = {
+                  type: "thread.session.set",
+                  commandId: CommandId.make(`provider:${eventId}:thread-session-set:adopt`),
+                  threadId: target,
+                  session: {
+                    threadId: target,
+                    status: "running",
+                    providerName: "codex",
+                    providerInstanceId: CODEX,
+                    runtimeMode: "full-access",
+                    activeTurnId: turnId,
+                    lastError: null,
+                    updatedAt: adoptedAt,
+                  },
+                  createdAt: adoptedAt,
+                } as const;
+                const receipt = yield* f.engine.dispatch(command, { phaseDelivery: delivery });
+                assert.deepStrictEqual(yield* f.engine.dispatch(command), receipt);
+              } else yield* f.beginTurn(target, turnId);
               const [row] =
-                yield* sql`SELECT trigger_worker_id,trigger_request_id,trigger_turn_id,trigger_completed_at,adopted_at,adopted_turn_id,
+                yield* sql`SELECT trigger_worker_id,trigger_request_id,trigger_turn_id,trigger_completed_at,adopted_at,adopted_turn_id,adopted_delivery,
             trigger_sequence<adopted_sequence AS ordered FROM manager_phases WHERE next_worker_id=${target}`;
               assert.deepStrictEqual(
                 { ...row },
@@ -891,6 +937,7 @@ describe("AgentCompletionReactor", () => {
                   trigger_completed_at: endedAt,
                   adopted_at: adoptedAt,
                   adopted_turn_id: "running-" + target,
+                  adopted_delivery: target === targets[0] ? "original" : null,
                   ordered: 1,
                 },
               );

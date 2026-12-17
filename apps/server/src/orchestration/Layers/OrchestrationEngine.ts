@@ -1,3 +1,4 @@
+import type { PhaseDelivery } from "../managerPhaseDelivery.ts";
 import { issuePhaseClaim } from "../managerPhaseClaim.ts";
 import type { PhaseClaim } from "../managerPhaseProvenance.ts";
 import { permitsResultStatusWrite } from "../statusResultGuard.ts";
@@ -100,6 +101,7 @@ const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(S
 interface CommandEnvelope {
   managerPhaseApproval: ManagerPhaseApproval | undefined;
   managerPhaseStart: boolean;
+  phaseDelivery: PhaseDelivery | undefined;
   manager: ValidatedPlacedManager | undefined;
   remoteManager: RemoteManagerIdentity | undefined;
   agentExecutionRole: "standing" | "manager" | "worker" | undefined;
@@ -895,7 +897,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
-                yield* recordPhaseEvent(sql, savedEvent, phaseClaim);
+                yield* recordPhaseEvent(sql, savedEvent, phaseClaim, envelope.phaseDelivery);
                 if (admission && (yield* admission.reconcile(savedEvent))) releasedCapacity = true;
                 committedEvents.push(savedEvent);
               }
@@ -1118,6 +1120,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         command,
         managerPhaseApproval: options?.managerPhaseApproval,
         managerPhaseStart: options?.managerPhaseStart === true,
+        phaseDelivery: options?.phaseDelivery,
         manager,
         remoteManager: options?.remoteManager,
         agentExecutionRole: options?.agentExecutionRole,
