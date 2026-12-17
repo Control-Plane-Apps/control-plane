@@ -37,7 +37,8 @@ def private(metadata):
 
 def sibling(name):
     """Load the installed source under -I without changing the import search path."""
-    require(name in ("agent_capacity_processes", "agent_capacity_office", "agent_capacity_mac"),
+    require(name in ("agent_capacity_processes", "agent_capacity_office", "agent_capacity_mac",
+                     "agent_capacity_scheduler", "agent_capacity_supervisor"),
             "unknown owner module")
     directory = Path(__file__).resolve(strict=True).parent
     require(private(directory.stat()), "untrusted owner installation")
@@ -75,10 +76,12 @@ def exclusive(directory):
         require(stat.S_ISREG(meta.st_mode) and private(meta) and meta.st_nlink == 1,
                 "untrusted owner lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(os.path.samestat(meta, (directory / ".agent-capacity.lock").lstat()),
+                "publisher lock changed")
         yield
 
 
-def replace(directory, decision):
+def replace(directory, decision, verify=None):
     payload = json.dumps(decision, allow_nan=False, separators=(",", ":")).encode()
     require(len(payload) <= MAX_FILE, "oversize capacity decision")
     fd, name = tempfile.mkstemp(dir=directory, prefix=".agent-capacity-")
@@ -110,6 +113,8 @@ def replace(directory, decision):
             db.execute("BEGIN EXCLUSIVE")
             db.execute("CREATE TABLE IF NOT EXISTS authority(id INTEGER PRIMARY KEY, decision TEXT)")
             db.execute("INSERT OR REPLACE INTO authority VALUES(1, ?)", (payload.decode(),))
+            if verify is not None:
+                verify()
             os.replace(name, directory / "agent-capacity.json")
             db.commit()
     finally:
@@ -180,13 +185,17 @@ def refresh(directory, target, load, acquire, collect, evaluate_snapshot):
             # credits because the outstanding ledger spans every Project.
             decision["projects"] = {k: v for k, v in decision["projects"].items() if k in allowed}
             require(decision["projects"], "no measured authorized demand")
-            latest = load()
-            now = now_ms()
-            require(json.dumps(latest, sort_keys=True, allow_nan=False) == original
-                    and validate(latest, target, now) == allowed,
-                    "authority changed during sampling")
-            require(decision["sampledAt"] <= now < decision["expiresAt"], "expired publication")
-            replace(directory, decision)
+
+            def verify():
+                # BEGIN EXCLUSIVE can wait for readers past the input's lifetime.
+                latest = load()
+                now = now_ms()
+                require(json.dumps(latest, sort_keys=True, allow_nan=False) == original
+                        and validate(latest, target, now) == allowed,
+                        "authority changed during sampling")
+                require(decision["sampledAt"] <= now < decision["expiresAt"], "expired publication")
+
+            replace(directory, decision, verify)
             return decision
     except BaseException:
         revoke(directory, target)
@@ -199,7 +208,15 @@ def main():
     for arg in ("environment-id", "boot", "owner", "config", "directory", "node"):
         parser.add_argument("--" + arg, required=True)
     parser.add_argument("--once", action="store_true")
+    lifecycle = parser.add_mutually_exclusive_group()
+    lifecycle.add_argument("--supervisor-input", type=Path,
+                           help="Private Office supervisor input, separate from the policy feed")
+    lifecycle.add_argument("--cancel", metavar="RESERVATION_ID")
+    lifecycle.add_argument("--handback", metavar="RESERVATION_ID")
     args = parser.parse_args()
+    operations = (args.cancel, args.handback, args.supervisor_input)
+    if not args.machine.startswith("Office") and any(value is not None for value in operations):
+        parser.error("reservation and supervisor operations require Office")
     target = dict(machine=args.machine, environmentId=args.environment_id,
                   boot=args.boot, owner=args.owner)
     require(all(v.strip() for v in target.values()), "empty destination")
@@ -213,17 +230,87 @@ def main():
                 group = pwd.getpwnam("cpagent").pw_gid
                 require(os.geteuid() == 0 and directory.stat().st_gid == group and group != 0,
                         "expected root-owned service publication directory")
+            def load():
+                return read_config(args.config)
+
             collect = sibling("agent_capacity_processes").collect
             if args.machine.startswith("Office"):
-                acquire = sibling("agent_capacity_office").acquire
+                office = sibling("agent_capacity_office")
+                scheduler = sibling("agent_capacity_scheduler").installed(office, args.machine)
+                if args.cancel is not None or args.handback is not None:
+                    current = scheduler.recover()
+                    require(all(current[k] == target[k] for k in IDENTITY), "foreign reservation")
+                    revoke(directory, target)
+                    if args.cancel is not None:
+                        scheduler.cancel(args.cancel)
+                    else:
+                        scheduler.handback(args.handback)
+                    return 0
+                require(Path(args.config) == scheduler.host.POLICY, "wrong Office policy feed")
+                require(args.supervisor_input is not None, "Office grants require supervisor input")
+                supervisor = sibling("agent_capacity_supervisor")
+
+                def source():
+                    return supervisor.source(scheduler.host, args.supervisor_input)
+
+                def load():
+                    policy = scheduler.host.publication_policy()
+                    current = supervisor.bound(scheduler, source())
+                    require(supervisor.revision(policy) == supervisor.revision(current),
+                            "supervisor authority changed")
+                    return policy
+
+                args.node = str(Path(args.node).resolve(strict=True))
+                office.check_evaluator(args.node)
+
+                def ensure(config):
+                    def authority():
+                        latest = load()
+                        require(latest == config, "owner policy changed")
+                        validate(latest, target, now_ms())
+
+                    require(config["publicationDirectory"] == str(directory), "wrong publisher")
+                    return scheduler.ensure(config, authority)
+
+                def acquire(config):
+                    return office.acquire(config, debit)
             else:
                 from functools import partial
                 reserve_mac = sibling("agent_capacity_mac").acquire
                 acquire = partial(reserve_mac, ledger=directory / "state.sqlite")
             while True:
                 try:
-                    decision = refresh(directory, target, lambda: read_config(args.config),
-                                       acquire, collect, lambda t, s: evaluate(args.node, t, s))
+                    if args.supervisor_input is not None:
+                        policy = supervisor.publish_locked(scheduler, directory, target, source,
+                                                           sys.modules[__name__])
+                        if policy["hold"] is not None:
+                            if args.once:
+                                return 1
+                            time.sleep(1)
+                            continue
+                    try:
+                        if args.supervisor_input is not None:
+                            debit = ensure(policy)
+                            if policy["reservationId"] is None:
+                                # Re-read the trusted input after debit. A crash here
+                                # leaves a charged receipt and an unsafe offer.
+                                issued = dict(policy, reservationId=debit["reservationId"])
+
+                                def confirmed():
+                                    current = source()
+                                    require(supervisor.revision(supervisor.bound(scheduler, current))
+                                            == supervisor.revision(issued), "issuance authority changed")
+                                    return current
+
+                                supervisor.publish_locked(scheduler, directory, target, confirmed,
+                                                          sys.modules[__name__])
+                        decision = refresh(directory, target, load, acquire, collect,
+                                           lambda t, s: evaluate(args.node, t, s))
+                    except BaseException:
+                        if args.supervisor_input is not None:
+                            with scheduler.locked():
+                                supervisor.withdraw(scheduler.host)
+                        raise
                 except Exception as error:
                     # Avoid logging owner data, process identities and command arguments.
                     print("Capacity closed:", type(error).__name__, file=sys.stderr, flush=True)

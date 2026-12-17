@@ -1,15 +1,17 @@
-"""Office-1 destination entry point for each checkout, setup or test.
+"""Office destination entry point for each checkout, setup or test.
 
 Use office_launch.py checkout|setup|test PEAK_GIB MINUTES -- executable [args...].
 Only a fresh invocation may try again. No shell, retry or fallback.
 """
 import contextlib
-import select
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import select
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -19,12 +21,49 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import agent_capacity_office as office
+import office_launch_broker as broker
 
-HELPER = "/home/cpagent/.local/bin/office-1-capacity"
 MEMCAP = "/home/cpagent/tools/memcap"
-WATCHDOG = b"/usr/local/lib/office1-memory/memcap"
-BROKER = "/run/office1-reserve.sock"
 SERVICE = "0::/system.slice/control-plane-agent.service"
+
+
+def helper_path(local):
+    return f"/home/cpagent/.local/bin/{local.machine.lower()}-capacity"
+
+
+def preflight(expected):
+    # Inspect the installed files only. Never connect, reserve or run a helper.
+    local = broker.profile()
+    root = local.directory
+    office.require(expected == local.machine and office.HOSTS[expected][0] == local.key,
+                   "wrong destination")
+    for module, name in ((sys.modules[__name__], "office_launch.py"),
+                         (broker, "office_launch_broker.py"), (office, "agent_capacity_office.py")):
+        office.require(Path(module.__file__) == root / name, "foreign launcher sibling")
+        office.trusted(root / name)
+    office.trusted(Path(local.address), stat.S_ISSOCK)
+    office.trusted(Path(f"/var/lib/{local.key}-ci/admit.lock"))
+    office.trusted(Path(f"/etc/{local.key}-memory/active"))
+    report = json.loads(office.read(local.status))
+    office.require(type(report["protocol"]) is int and report["protocol"] == 121
+                   and report["boot"] == office.BOOT.read_text().strip(),
+                   "unsupported or stale Office controller")
+    office.check_evaluator_package(root)
+    for name in ("commitments.py", "memcap", "agent_capacity_owner.py", "agent_capacity_processes.py",
+                 "agent_capacity_scheduler.py", "agent_capacity_hooks.py"):
+        office.trusted(root / name)
+    office.require(hashlib.sha256(office.read(root / "demand.py")).hexdigest()
+                   == office.HOSTS[expected][2], "unexpected controller version")
+    source = office.read(root / "broker.py")
+    office.require(b'        if "launchGeneration" in request:\n'
+                   b'            from office_launch_broker import guard\n'
+                   b'            return guard(sock, pid, uid, request, d, c)\n' in source,
+                   "missing broker hook")
+    for path in (helper_path(local), MEMCAP):
+        office.require(Path(path).is_file() and os.access(path, os.X_OK), "missing " + path)
+    wrapper = Path(MEMCAP).read_bytes()
+    office.require(local.address.encode() in wrapper and bytes(root / "memcap") in wrapper,
+                   "foreign memcap wrapper")
 
 
 def kernel():
@@ -42,12 +81,12 @@ def pressure():
 
 
 def helper():
-    subprocess.run([HELPER], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    subprocess.run([helper_path(broker.profile())], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                    timeout=5, env={"PATH": "/usr/bin:/bin", "HOME": "/home/cpagent"})
 
 
 def observe():
-    report = json.loads(office.read(Path("/run/office1-memory/status.json")))
+    report = json.loads(office.read(broker.profile().status))
     safe = (report["protocol"] == 121 and report["boot"] == office.BOOT.read_text().strip()
                    and not any(report[k] for k in ("hold", "pending", "pressure", "unknown", "busy", "active"))
                    and "error" not in report and "intended" not in report)
@@ -80,7 +119,7 @@ def same(before, after):
 def verify_parent(args):
     parent = Path("/proc", str(os.getppid()))
     command = (parent / "cmdline").read_bytes().split(b"\0")
-    office.require(command[1:5] == [WATCHDOG, os.fsencode(args[1]), os.fsencode(args[2]), b"--"]
+    office.require(command[1:5] == [bytes(broker.profile().directory / "memcap"), os.fsencode(args[1]), os.fsencode(args[2]), b"--"]
                    and (parent / "cgroup").read_text().strip() == SERVICE
                    and Path("/proc/self/cgroup").read_text().strip() == SERVICE,
                    "missing service memcap reservation")
@@ -90,8 +129,7 @@ def run(args, log):
     phase, peak, minutes, separator, *command = args
     office.require(phase in ("checkout", "setup", "test") and command and separator == "--"
                    and all(0 < float(x) < math.inf for x in (peak, minutes)), "invalid launch")
-    office.require(socket.gethostname().lower() == "office-1", "wrong destination")
-    log.update(machine="Office-1", phase=phase)
+    log.update(machine=broker.profile().machine, phase=phase)
     before = log["before"] = observe()
     check(before)
     try:
@@ -112,23 +150,28 @@ def broker_guard(generation):
     # reservation. The connection closes on exec, releasing the broker lock.
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(2)
-        sock.connect(BROKER)
+        sock.connect(broker.profile().address)
         sock.sendall(json.dumps({"launchGeneration": generation}).encode())
         line = sock.recv(256)
         proof = json.loads(line)
-        office.require(proof["generation"] == generation, "broker refused generation")
+        office.require(proof["generation"] == generation and office.uint(proof["millicores"]) > 0,
+                       "broker refused generation or CPU booking")
+        deadline = proof["deadline"]
+        expires = office.uint(proof["expiresAt"]) * 1_000_000
+        office.require(type(deadline) in (int, float) and math.isfinite(deadline), "invalid deadline")
+
         def still_held():
-            office.require(time.monotonic() < proof["deadline"]
-                           and not select.select([sock], [], [], 0)[0], "broker guard lost")
+            office.require(not select.select([sock], [], [], 0)[0]
+                           and time.monotonic() < deadline and time.time_ns() < expires,
+                           "broker guard lost")
         still_held()
         yield still_held
 
 
 def launch(args, generation, log):
     phase, _, _, separator, *command = args
-    office.require(phase in ("checkout", "setup", "test") and command and separator == "--"
-                   and socket.gethostname().lower() == "office-1", "invalid destination")
-    log.update(machine="Office-1", phase=phase, expected=generation)
+    office.require(phase in ("checkout", "setup", "test") and command and separator == "--", "invalid destination")
+    log.update(machine=broker.profile().machine, phase=phase, expected=generation)
     verify_parent(args)
     before = log["before"] = observe()
     check(before)
@@ -150,6 +193,11 @@ def launch(args, generation, log):
 def main(args):
     log = {}
     try:
+        if args[:1] == ["--preflight"]:
+            _, expected = args
+            preflight(expected)
+            return 0
+        preflight(broker.profile().machine)
         if args[:1] == ["--reserved"]:
             launch(args[2:], args[1], log)
         else:

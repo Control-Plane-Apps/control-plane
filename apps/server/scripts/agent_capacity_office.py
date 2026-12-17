@@ -21,7 +21,8 @@ Integration contract for a separately reviewed host rollout, under admit.lock:
   destination server. committedMono uses time.monotonic(). Issue after the
   matching CPU debit across schedulers. Keep the debit and file through
   renewals, publisher failure and expiry until outstanding claims drain.
-  Use renewal() to prepare the replacement under the lock after confirming
+  The owner uses agent_capacity_scheduler.py and the installed host hooks
+  in agent_capacity_hooks.py. Use renewal() under the lock after confirming
   continued CPU backing. Publish it atomically, then wait for fresh inventory
   and a matching controller heartbeat before calling acquire again. An expired
   receipt closes publication but retains the charge even on controller restart.
@@ -93,11 +94,20 @@ def read(path):
         return data
 
 
-def receipt(machine, allow_released=False):
+def local_machine():
+    host = socket.gethostname().lower()
+    return "Office-2" if host == "nickpc" else host.title()
+
+
+def receipt_path(machine):
     key = HOSTS[machine][0]
-    r = json.loads(read(Path(f"/run/{key}-agent-envelope.json")))
+    return Path(f"/run/{key}-agent-envelope.json")
+
+
+def receipt(machine, allow_released=False):
+    r = json.loads(read(receipt_path(machine)))
     require(r["machine"] == machine and r["boot"] == BOOT.read_text().strip()
-            and socket.gethostname().lower() == machine.lower(), "foreign receipt")
+            and local_machine() == machine, "foreign receipt")
     if allow_released and set(r) == {"machine", "boot", "released"} and r["released"] is True:
         return r
     require("released" not in r and isinstance(r["environmentId"], str) and r["environmentId"]
@@ -105,6 +115,15 @@ def receipt(machine, allow_released=False):
             and uint(r["envelope"]["bytes"]) > 0
             and uint(r["envelope"]["millicores"]) == uint(r["cpuReservedMillicores"]) > 0,
             "uncommitted envelope")
+    for pair in (r["server"], r["writer"]):
+        require(isinstance(pair, list) and len(pair) == 2 and all(uint(n) > 0 for n in pair),
+                "invalid reservation identity")
+    start, end = r["committedMono"], r["validUntilMono"]
+    require(all(type(t) in (float, int) and math.isfinite(t) for t in (start, end))
+            and 0 < start <= time.monotonic()
+            and (("cancelling" not in r and end > start) or
+                 (allow_released and r.get("cancelling") is True and end == 0)),
+            "invalid or cancelled reservation")
     return r
 
 
@@ -117,7 +136,8 @@ def renewal(previous, writer, valid_until_mono):
     """
     current = receipt(previous["machine"])
     now = time.monotonic()
-    require(current == previous and len(writer) == 2 and all(uint(v) > 0 for v in writer)
+    require(current == previous and current["validUntilMono"] > now
+            and len(writer) == 2 and all(uint(v) > 0 for v in writer)
             and math.isfinite(valid_until_mono) and now < valid_until_mono
             and valid_until_mono >= current["validUntilMono"], "invalid renewal")
     committed = current["committedMono"] if writer == current["writer"] else now
@@ -127,7 +147,7 @@ def renewal(previous, writer, valid_until_mono):
 
 def protect(inventory):
     """Installed commitments.collect hook. Never silently drop a missing debit."""
-    r = receipt(socket.gethostname().title(), allow_released=True)
+    r = receipt(local_machine(), allow_released=True)
     require(inventory["boot"] == r["boot"] and "agentEnvelope" not in inventory,
             "duplicate or foreign charge")
     if r.get("released"):
@@ -139,8 +159,8 @@ def protect(inventory):
 
 def peer_cpu(idle, inventory):
     """Remaining millicores for other schedulers, under the same lock."""
-    r = receipt(socket.gethostname().title(), allow_released=True)
-    require(inventory["agentEnvelope"] == r, "stale CPU charge")
+    r = receipt(local_machine(), allow_released=True)
+    require(inventory["boot"] == r["boot"] and inventory["agentEnvelope"] == r, "stale CPU charge")
     return uint(idle) if r.get("released") else max(0, uint(idle) - r["cpuReservedMillicores"])
 
 
@@ -158,6 +178,27 @@ def installed(key, name, digest=None):
     finally:
         sys.path.pop(0)
     return module
+
+
+def check_evaluator(node):
+    """Require the local evaluator before acquiring host resources.
+
+    Node can otherwise resolve a missing Effect package from an ancestor.
+    Release stages the locked package directly beside the owner scripts.
+    """
+    trusted(Path(node))
+    check_evaluator_package(Path(__file__).resolve(strict=True).parent)
+
+
+def check_evaluator_package(directory):
+    trusted(directory / "publish-agent-capacity.ts")
+    trusted(directory / "agent-demand.ts")
+    package = directory / "node_modules/effect"
+    metadata = json.loads(read(package / "package.json"))
+    require(metadata["name"] == "effect" and metadata["version"] == "4.0.0-rc.115",
+            "unexpected evaluator dependency")
+    for name in ("Clock", "Effect", "Schema"):
+        trusted(package / "dist" / (name + ".js"))
 
 
 def cpus(value):
@@ -357,12 +398,14 @@ def owner_gates(config):
 
 
 @contextmanager
-def acquire(config):
+def acquire(config, expected=None):
     owner_gates(config)
     key, volume, digest = HOSTS[config["machine"]]
     lock = Path(f"/var/lib/{key}-ci/admit.lock")
     with opened(lock) as f:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if expected is not None:
+            require(receipt(config["machine"]) == expected, "reservation changed before publication")
         d = installed(key, "demand", digest)
         c = installed(key, "commitments")
         snapshot = collect(config, d, c, key, volume)

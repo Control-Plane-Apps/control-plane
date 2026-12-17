@@ -1,8 +1,40 @@
 --- a/broker.py
 +++ b/broker.py
-@@ -119,2 +119,5 @@
+@@ -78,6 +78,10 @@
+         if not probe and list((high,hard))!=status['limits']:
+             return False
++        from agent_capacity_hooks import book_peer
+         if group=='0::/system.slice/control-plane-agent.service':
+-            return s['dev']+other['service']['growth']<=min(high,cap) and other['service']['count']>0
++            if not (s['dev']+s['protected']<=min(high,cap) and other['service']['count']>0
++                    and s['used']+s['protected']+s['swap_charge']+d.GUARD<=hard):
++                return False
++            return book_peer(pid,peak,other)
+         # Reserve the entire new scope before returning permission to exec.
+         limit=((peak+4095)//4096)*4096+d.Q
+@@ -90,4 +94,6 @@
+                 return False
+             expected=(min(high,cap-limit-d.G),cap-limit)
++        if not book_peer(pid,peak,other):
++            return False
+         if not probe:
+             d.transition()
+@@ -118,4 +124,7 @@
+     with os.fdopen(os.pidfd_open(pid),'rb') as peer:
          request=json.loads(sock.recv(256))
 +        if "launchGeneration" in request:
 +            from office_launch_broker import guard
 +            return guard(sock, pid, uid, request, d, c)
          ok=accept(pid,uid,request['peak'],request.get('probe') is True)
+         sock.sendall(b'yes' if ok else b'no')
+--- a/commitments.py
++++ b/commitments.py
+@@ -66,3 +66,8 @@
++from agent_capacity_hooks import protect_inventory
++
+ def collect(expected=None):
++    return protect_inventory(_collect(expected))
++
++def _collect(expected=None):
+     direct=scan(DIRECT,expected)
+     service=scan(DEV,expected)

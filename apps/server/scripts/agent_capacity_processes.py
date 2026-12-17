@@ -252,10 +252,19 @@ def collect(config, sampled_at: int):
     may only apply CPU credit within the same accounting boundary.
     """
     target = {key: _name(config[key]) for key in ("machine", "environmentId", "boot")}
-    server = _identity(config["processServer"])
-    roots = _roots(config["processRoots"])
     reader = _reader(target["machine"])
     history = _history(config["processHistory"], target, reader.rate, _number(sampled_at, 1))
+    current = sample(config, sampled_at, reader)
+    now = time.time_ns() // 1_000_000
+    _require(all(window["expiresAt"] > now for window in history))
+    return {"history": history, "current": current}
+
+
+def sample(config, sampled_at, reader):
+    """A first supervised observation must not require preexisting history."""
+    target = {key: _name(config[key]) for key in ("machine", "environmentId", "boot")}
+    server = _identity(config["processServer"])
+    roots = _roots(config["processRoots"])
     started = time.monotonic_ns()
     wall = time.time_ns() // 1_000_000
     _require(sampled_at <= wall < sampled_at + 6000)
@@ -266,13 +275,9 @@ def collect(config, sampled_at: int):
     # inflate credit. Never use wall clock deltas for CPU rates.
     elapsed = (time.monotonic_ns() - started + 999_999) // 1_000_000
     now = time.time_ns() // 1_000_000
-    _require(250 <= elapsed <= 6000 and wall <= now < sampled_at + 6000
-             and all(window["expiresAt"] > now for window in history))
+    _require(250 <= elapsed <= 6000 and wall <= now < sampled_at + 6000)
     return {
-        "history": history,
-        "current": {
-            **target, "sampledAt": sampled_at, "elapsedMs": elapsed,
-            "ticksPerSecond": reader.rate, "complete": True,
-            "roots": roots, "processes": _processes(roots, first, last),
-        },
+        **target, "sampledAt": sampled_at, "elapsedMs": elapsed,
+        "ticksPerSecond": reader.rate, "complete": True,
+        "roots": roots, "processes": _processes(roots, first, last),
     }
