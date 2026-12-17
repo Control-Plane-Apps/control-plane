@@ -303,6 +303,7 @@ export interface RemoteAgentsShape {
   readonly start: (
     input: CreateRemoteInput,
     record: RemoteAgentRecord,
+    recheckLocalCaller?: Effect.Effect<void, RemoteAgentError>,
   ) => Effect.Effect<RemoteAgentRecord, RemoteAgentError>;
   readonly homeLabel: Effect.Effect<string>;
   readonly get: (threadId: string) => Effect.Effect<Option.Option<RemoteAgentRecord>>;
@@ -1880,7 +1881,7 @@ const make = Effect.gen(function* () {
     plan,
     homeLabel: machines.homeLabel,
     reserve: (input) => write(input.home.project.id, reserve(input)),
-    start: (input, record) =>
+    start: (input, record, recheckLocalCaller) =>
       write(
         record.homeProjectId,
         Effect.gen(function* () {
@@ -1909,7 +1910,7 @@ const make = Effect.gen(function* () {
                 if (Option.isSome(creator) && creator.value.manager)
                   return yield* placementChanged();
               }
-              return yield* start(input, latest, caller?.recheck);
+              return yield* start(input, latest, caller?.recheck ?? recheckLocalCaller);
             }),
           );
         }),
