@@ -33,6 +33,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { TestClock } from "effect/testing";
@@ -260,11 +261,13 @@ const setupPeer = Effect.gen(function* () {
   const state: {
     mode: "online" | "outage" | "unsupported" | "replaced";
     duringProof?: Effect.Effect<void>;
+    onRequest?: Effect.Effect<void>;
     proofs: number;
     descriptors: number;
   } = { mode: "online", proofs: 0, descriptors: 0 };
   const http = HttpClient.make((request, url) =>
     Effect.gen(function* () {
+      if (state.onRequest) yield* state.onRequest;
       const answer = (status: number, body: unknown) =>
         HttpClientResponse.fromWeb(request, Response.json(body, { status }));
       if (url.pathname === "/.well-known/t3/environment") {
@@ -494,6 +497,39 @@ it.effect(
         delete guest.state.duringProof;
         yield* sql`UPDATE projection_threads SET created_at = ${SEEDED_AT}
           WHERE thread_id = ${COORDINATOR}`;
+        // A's proof succeeds, then its placement changes while B's proof is in flight.
+        const first = Option.getOrThrow(yield* store.get(worker));
+        const second = ThreadId.make("second-linked-worker");
+        let requestsInTransaction = 0;
+        guest.state.onRequest = Effect.gen(function* () {
+          if (Option.isSome(yield* Effect.serviceOption(sql.transactionService)))
+            requestsInTransaction++;
+        });
+        for (const change of [{ waitId: "held" }, { state: "settled", endedAt: NOW }] as const) {
+          yield* store.put({ ...first, threadId: second });
+          const before = yield* snapshot;
+          const proofs = guest.state.proofs;
+          guest.state.duringProof = Effect.gen(function* () {
+            if (guest.state.proofs === proofs + 2)
+              yield* store.put({ ...first, ...change }).pipe(Effect.orDie);
+          });
+          const response = yield* set(COORDINATOR, {
+            ...update("Changed first worker"),
+            agents: [worker, second],
+          });
+          delete guest.state.duringProof;
+          expect(guest.state.proofs - proofs).toBe(2);
+          expect(requestsInTransaction).toBe(0);
+          expect(response.isError).toBe(true);
+          expect(response.content?.[0]?.text).toContain("changed before dispatch");
+          const after = yield* snapshot;
+          expect(after.marker).toEqual(before.marker);
+          expect(after.events).toEqual(before.events);
+          expect(after.records.find((row) => row.threadId === worker)).toMatchObject(change);
+          yield* store.remove(second);
+          yield* store.put(first);
+        }
+        delete guest.state.onRequest;
         yield* accept("Initial");
         yield* accept("Fresh proof");
         const decisionRow = {
