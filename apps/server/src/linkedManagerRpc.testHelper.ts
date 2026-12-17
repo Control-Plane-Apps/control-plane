@@ -153,6 +153,21 @@ export const dispatchLinked = (
   engine: OrchestrationEngine.OrchestrationEngineShape,
   payload: ClientOrchestrationCommand,
 ) =>
+  dispatchLinkedFrame(
+    engine,
+    JSON.stringify({
+      _tag: "Request",
+      id: "1",
+      tag: ORCHESTRATION_WS_METHODS.dispatchCommand,
+      headers: [],
+      payload,
+    }),
+  ).pipe(Effect.map((frame) => JSON.parse(frame) as unknown));
+
+export const dispatchLinkedFrame = (
+  engine: OrchestrationEngine.OrchestrationEngineShape,
+  frame: string,
+) =>
   Effect.gen(function* () {
     const route = yield* HttpRouter.toHttpEffect(websocketRpcRouteLayer);
     const frames = yield* Queue.unbounded<string>();
@@ -173,22 +188,13 @@ export const dispatchLinked = (
     });
     const request = HttpServerRequest.fromWeb(new Request("http://peer.invalid/ws"));
     Object.defineProperty(request, "upgrade", { value: Effect.succeed(socket) });
-    yield* Queue.offer(
-      frames,
-      JSON.stringify({
-        _tag: "Request",
-        id: "1",
-        tag: ORCHESTRATION_WS_METHODS.dispatchCommand,
-        headers: [],
-        payload,
-      }),
-    );
+    yield* Queue.offer(frames, frame);
     return yield* Effect.raceFirst(
       route.pipe(
         Effect.provideService(HttpServerRequest.HttpServerRequest, request),
         Effect.andThen(Effect.die("Socket closed before RPC receipt")),
       ),
-      Queue.take(replies).pipe(Effect.map((frame) => JSON.parse(frame) as unknown)),
+      Queue.take(replies),
     );
   }).pipe(
     Effect.scoped,

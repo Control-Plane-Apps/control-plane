@@ -26,6 +26,9 @@ export function registerLossCase(runJourney: LossJourney) {
       submitAttempts: 1,
       homeCommands: 0,
       peerCommands: 0,
+      visibleError: "peer is not connected.",
+      questionStillVisible: true,
+      retryVisible: false,
     });
   });
 }
