@@ -455,12 +455,11 @@ export class Launcher {
 
   async #startChild(version: string, role: ChildRole, update?: ServiceUpdateRecord): Promise<void> {
     if (this.#stopping) return;
-    const identity =
-      update !== undefined
-        ? await verifiedServiceReader(this.#baseDir, version)
-        : await runtimeIdentity(this.#baseDir, version);
+    const identity = await verifiedServiceReader(this.#baseDir, version);
     if (!identity) {
-      throw new Error(`Selected t3@${version} runtime is missing or incomplete.`);
+      throw new Error(
+        `Selected t3@${version} runtime is missing, incomplete or an unverified reader.`,
+      );
     }
     if (this.#stopping) return;
     const paths = runtimePaths(this.#baseDir, version);
@@ -570,7 +569,6 @@ export class Launcher {
     const next: ServiceState = { ...this.#state, update: pending };
     await writeServiceState(this.#statePath, next);
     this.#state = next;
-    await sendMessage(child.process, { type: "update-accepted", updateId: pending.id });
     this.#timer = setTimeout(
       () => this.#enqueue(() => this.#beginTrial(child, target)),
       HANDOFF_DELAY_MS,
@@ -594,8 +592,15 @@ export class Launcher {
       const next = { ...this.#state, update };
       await writeServiceState(this.#statePath, next);
       this.#state = next;
+      await sendMessage(child.process, {
+        type: "update-rejected",
+        reason: "A service runtime changed during handoff. Verify the installation and retry.",
+      });
       return;
     }
+    // Acceptance is final for the client. Keep its request open until drift
+    // can no longer cancel the handoff and leave the same server running.
+    await sendMessage(child.process, { type: "update-accepted", updateId: pending.id });
     this.#child = null;
     await terminateChild(child.process);
     await this.#startTrial(pending);

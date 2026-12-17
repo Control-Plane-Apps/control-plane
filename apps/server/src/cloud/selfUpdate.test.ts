@@ -407,6 +407,28 @@ it.layer(NodeServices.layer)("server self update", (it) => {
     }),
   );
 
+  it.effect(
+    "releases the update lock after a late handoff rejection so the same server can retry",
+    () =>
+      Effect.gen(function* () {
+        let attempts = 0;
+        const { selfUpdate } = yield* makeHarness({
+          requestUpdate: ({ targetVersion }) =>
+            ++attempts === 1
+              ? Effect.fail(
+                  new ServiceLauncherClient.ServiceLauncherRejectedError({
+                    targetVersion,
+                    reason: "runtime changed",
+                  }),
+                )
+              : Effect.succeed("retry-id"),
+        });
+        const input = { targetVersion: "1.1.0" };
+        expect((yield* selfUpdate.update(input).pipe(Effect.flip)).reason).toBe("runtime changed");
+        expect((yield* selfUpdate.update(input)).updateId).toBe("retry-id");
+      }),
+  );
+
   it.effect("allows only one update at a time", () =>
     Effect.gen(function* () {
       const requested = yield* Deferred.make<void>();

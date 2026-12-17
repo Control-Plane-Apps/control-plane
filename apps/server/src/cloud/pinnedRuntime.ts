@@ -19,6 +19,7 @@ import {
 } from "@t3tools/shared/cliRelease";
 
 import * as ProcessRunner from "../processRunner.ts";
+import { decodeServicePreflightResult, servicePreflightArguments } from "./servicePreflight.ts";
 
 /**
  * A pinned runtime is an exact t3 release archive unpacked into
@@ -98,6 +99,48 @@ export class PinnedRuntimePreflightBlockedError extends Schema.TaggedError<Pinne
     return this.reason;
   }
 }
+
+const decodePreflightOutput = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+
+// Local installs and remote handoffs must reject the same incompatible cache
+// entries, even when an older build reports the requested release version.
+export const validateServiceRuntime = Effect.fn("cloud.pinned_runtime.validate_service")(function* (
+  runner: ProcessRunner.ProcessRunner["Service"],
+  runtime: PinnedRuntimePaths,
+  version: string,
+  databasePath: string,
+) {
+  const { command, args } = pinnedRuntimeCommand(runtime);
+  const step = "running the staged service preflight";
+  const result = yield* runner
+    .run({
+      command,
+      args: [...args, ...servicePreflightArguments(databasePath)],
+      timeout: Duration.seconds(30),
+    })
+    .pipe(Effect.mapError((cause) => new PinnedRuntimeInstallError({ step, cause })));
+  if (result.code !== 0 || result.timedOut || result.stdoutTruncated || result.stdoutInvalidUtf8) {
+    return yield* new PinnedRuntimeInstallError({
+      step,
+      exitCode: Number(result.code),
+      stdoutLength: result.stdout.length,
+      stderrLength: result.stderr.length,
+    });
+  }
+  const parsed = yield* decodePreflightOutput(result.stdout).pipe(
+    Effect.mapError(
+      (cause) =>
+        new PinnedRuntimeInstallError({ step: "decoding the staged service preflight", cause }),
+    ),
+  );
+  const preflight = decodeServicePreflightResult(parsed);
+  if (preflight === undefined || preflight.version !== version) {
+    return yield* new PinnedRuntimeInstallError({ step: "verifying the staged service preflight" });
+  }
+  if (preflight.status === "blocked") {
+    return yield* new PinnedRuntimePreflightBlockedError({ version, reason: preflight.reason });
+  }
+});
 
 export type PinnedRuntimeProgress =
   | { readonly stage: "download"; readonly received: number; readonly total: number | undefined }
