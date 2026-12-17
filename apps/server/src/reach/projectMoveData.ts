@@ -44,7 +44,11 @@ import {
   reserveHistoryIdentities,
   releaseReturnIdentities,
 } from "./projectMoveHistoryIdentities.ts";
-import { projectMoveFenceOwner, withProjectMovePermit } from "./projectMoveFence.ts";
+import {
+  assertNoManagerPhases,
+  projectMoveFenceOwner,
+  withProjectMovePermit,
+} from "./projectMoveFence.ts";
 import { sha256Hex } from "./assistantHistory.ts";
 
 const encodeBundleJson = Schema.encodeEffect(Schema.fromJsonString(ProjectMoveBundle));
@@ -380,6 +384,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
     emit?: EmitHistory,
     frozenMove?: string,
   ) {
+    yield* assertNoManagerPhases(sql, id);
     const project = yield* projectOf(id);
     const self = yield* reach.self;
     const agents = (yield* remoteStore.listForMove)
@@ -695,6 +700,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
   ) {
     if ((yield* projectMoveFenceOwner(sql, id)) !== moveId)
       return yield* fail("The Project move fence is missing.");
+    yield* assertNoManagerPhases(sql, id);
     const bundle = {
       ...(yield* decodeBundle(input)),
       historyDigest: input.historyDigest,
