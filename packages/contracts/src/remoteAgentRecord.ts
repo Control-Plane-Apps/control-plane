@@ -129,6 +129,8 @@ export const RemoteAgentRecord = Schema.Struct({
       }),
     ),
   ),
+  /** An acknowledged peer archive, distinct from settling an idle worker. */
+  archiveConfirmed: Schema.optionalKey(Schema.Literal(true)),
   stoppingAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
   workspaceObservedFor: Schema.optionalKey(Schema.String),
   handoffContext: Schema.optionalKey(Schema.NullOr(Schema.String)),

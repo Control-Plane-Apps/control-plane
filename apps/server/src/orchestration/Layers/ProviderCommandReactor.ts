@@ -11,7 +11,8 @@ import {
 import { AgentMachines } from "../../agentMachines/AgentMachines.ts";
 import {
   linkedResultInput,
-  refreshBatchQuestions,
+  archivedResult,
+  refreshQuestionsByMessage,
   resultWithoutQuestions,
 } from "../../agentMachines/linkedQuestions.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
@@ -2361,13 +2362,15 @@ const make = Effect.gen(function* () {
       : [];
     if (!results) return;
     const batched = results.length > 1;
+    const renderBatch = (members: typeof results) =>
+      members
+        .map(
+          (item, index) =>
+            `[${index + 1}/${members.length}] ${resultWithoutQuestions(item.text, item.source)}`,
+        )
+        .join("\n\n");
     const providerText = batched
-      ? results
-          .map(
-            (item, index) =>
-              `[${index + 1}/${results.length}] ${resultWithoutQuestions(item.text, item.source)}`,
-          )
-          .join("\n\n")
+      ? renderBatch(results)
       : projectComposerContextForProvider({
           text: resultWithoutQuestions(message.text, message.source),
           records: message.context?.records ?? [],
@@ -2411,9 +2414,15 @@ const make = Effect.gen(function* () {
 
     // Never hold the Project writer while waiting for a peer. The final
     // Stop check below covers the entire refresh.
-    const questions =
+    const refreshed =
       machines && placements && results.length
-        ? yield* refreshBatchQuestions(machines, placements, thread.projectId, thread.id, results)
+        ? yield* refreshQuestionsByMessage(
+            machines,
+            placements,
+            thread.projectId,
+            thread.id,
+            results,
+          )
         : [];
     const deliveringRotation = sendTurnRequest.value.acknowledgeRotation !== undefined;
     if (deliveringRotation) sendingRotation.add(thread.id);
@@ -2430,8 +2439,22 @@ const make = Effect.gen(function* () {
               event.payload.messageId,
               message.source?.kind === "agent" ? message.source.threadId : undefined,
             );
+        // A sibling can be archived while another peer is answering. Read
+        // one atomic registry snapshot after all refreshes, before delivery.
+        const records =
+          placements &&
+          results.some((item) => item.source?.kind === "agent" && item.source.linkedResult)
+            ? yield* placements.listForStatus.pipe(
+                Effect.timeout("2 seconds"),
+                Effect.orElseSucceed(() => []),
+              )
+            : [];
+        const eligible = records.length
+          ? results.filter((item) => !archivedResult(item, thread.projectId, records))
+          : results;
+        const empty = results.length > 0 && !eligible.length;
         if (guard) yield* guard;
-        else {
+        if (!guard || empty) {
           // Stop may have committed while an ordinary session was spawning,
           // before its queued shutdown runs. Match only this managed request
           // or a shutdown after this start. For results, the same untargeted
@@ -2451,7 +2474,7 @@ const make = Effect.gen(function* () {
                     AND event_type = 'thread.turn-interrupt-requested'
                     AND json_extract(payload_json, '$.turnId') IS NULL))
               LIMIT 1`;
-            if (canceled.length) {
+            if (empty || canceled.length) {
               // A ready adapter is projected as starting until adoption. An
               // unsent result has no provider completion to release that slot.
               if (isAgentPushMessageId(event.payload.messageId)) {
@@ -2505,19 +2528,29 @@ const make = Effect.gen(function* () {
           : message.source?.kind === "agent" && !answerTurnId
             ? placedManagerTurnNote(thread.id, event.payload.messageId)
             : "";
+        const questions = refreshed.flatMap((group) =>
+          eligible.some((item) => item.messageId === group.messageId) ? group.questions : [],
+        );
+        // Session preparation only prepends context to this normalized suffix.
+        // Rebuild from the original member rows without searching worker text.
+        const reduced = eligible.length !== results.length;
+        const body = (prepared: string) =>
+          reduced
+            ? prepared.slice(0, -providerText.trim().length) + renderBatch(eligible).trim()
+            : prepared;
         const hasQuestions = questions.some(Boolean);
         const input =
-          note || hasQuestions
+          note || reduced || hasQuestions
             ? {
                 ...request,
                 input: hasQuestions
                   ? linkedResultInput(
-                      request.input ?? "",
-                      sendTurnRequest.value.withoutDigest,
+                      body(request.input ?? ""),
+                      body(sendTurnRequest.value.withoutDigest),
                       questions,
                       note,
                     )
-                  : [request.input, note].filter(Boolean).join("\n\n"),
+                  : [body(request.input ?? ""), note].filter(Boolean).join("\n\n"),
               }
             : request;
         return yield* answerTurnId

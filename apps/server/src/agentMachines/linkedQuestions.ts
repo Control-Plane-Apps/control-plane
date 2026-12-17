@@ -4,6 +4,7 @@ import type {
   OrchestrationMessageSource,
   OrchestrationThreadDetailSnapshot,
   ProjectId,
+  RemoteAgentRecord,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -114,9 +115,42 @@ const refreshQuestions = Effect.fnUntraced(function* (
   return open.map((question) => `Questions for the user from ${worker}:\n- ${question}`);
 });
 
+// A completed result survives an idle Stop. Suppress it only on positive
+// archive evidence for the original placement, never a replacement or an
+// ordinary settlement. The durable append and start receipts stay intact.
+export function archivedResult(
+  item: Pick<ProjectionThreadMessage, "threadId" | "messageId" | "source">,
+  project: ProjectId,
+  records: readonly RemoteAgentRecord[],
+) {
+  const source = item.source;
+  if (source?.kind !== "agent" || !source.threadId) return false;
+  const binding = source.linkedResult;
+  if (
+    !binding?.peerCreatedAt ||
+    binding.recipient !== item.threadId ||
+    item.messageId !== agentPushId(source.threadId, binding.requestId)
+  )
+    return false;
+  const snapshot = source.linkedQuestions;
+  return records.some(
+    (record) =>
+      record.archiveConfirmed &&
+      record.state === "settled" &&
+      record.threadId === source.threadId &&
+      record.homeProjectId === project &&
+      record.machineId === binding.machineId &&
+      record.peerProjectId === binding.projectId &&
+      (record.peerCreatedAt ?? record.createdAt) === binding.peerCreatedAt &&
+      (!snapshot ||
+        (record.createdAt === snapshot.workerCreatedAt &&
+          record.creatorThreadId === snapshot.creator)),
+  );
+}
+
 // Each deadline covers both placement reads and the peer RPC. One stalled
 // machine must not consume another result's opportunity to refresh.
-export function refreshBatchQuestions(
+export function refreshQuestionsByMessage(
   machines: Pick<AgentMachinesShape, "thread">,
   placements: Pick<RemoteAgentStoreShape, "get">,
   project: ProjectId,
@@ -141,9 +175,16 @@ export function refreshBatchQuestions(
       refreshQuestions(machines, placements, project, recipient, messageId, source).pipe(
         Effect.timeout("2 seconds"),
         Effect.orElseSucceed(() => ""),
+        Effect.map((questions) => ({ messageId, questions })),
       ),
     { concurrency: "unbounded" },
-  ).pipe(Effect.map((groups) => groups.flat()));
+  );
+}
+
+export function refreshBatchQuestions(...args: Parameters<typeof refreshQuestionsByMessage>) {
+  return refreshQuestionsByMessage(...args).pipe(
+    Effect.map((groups) => groups.flatMap((group) => group.questions)),
+  );
 }
 
 const omission = "\n[Middle omitted. Verify the full text before acting.]\n";
