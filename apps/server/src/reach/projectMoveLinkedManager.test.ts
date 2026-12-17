@@ -304,10 +304,8 @@ const scenario = (withChild = true) =>
                 Effect.provide(runtimeLayer),
               );
             const stop = invoke(toolkit.handle("cp_agent_stop", { agent: child }), AgentStopResult);
-            const settle = invoke(
-              toolkit.handle("cp_agent_settle", { agent: child }),
-              AgentSettleResult,
-            );
+            const settleAgent = (agent: ThreadId) =>
+              invoke(toolkit.handle("cp_agent_settle", { agent }), AgentSettleResult);
             const bridge = makeRemoteAgentBridge.pipe(
               Effect.provide(Completion.layer),
               Effect.provide(runtimeLayer),
@@ -329,7 +327,10 @@ const scenario = (withChild = true) =>
               );
             });
             const management = yield* ProjectCoordinatorMove;
-            const manage = (operation: "preflight" | "move", approvalDigest?: string) =>
+            const manage = (
+              operation: "preflight" | "move" | "rollback" | "status",
+              approvalDigest?: string,
+            ) =>
               management.manage({
                 action: "coordinatorMove",
                 operation,
@@ -347,7 +348,8 @@ const scenario = (withChild = true) =>
               save,
               issue,
               stop,
-              settle,
+              settle: settleAgent(child),
+              settleManager: settleAgent(manager),
               bridge,
               sample,
               manage,
@@ -434,7 +436,17 @@ const scenario = (withChild = true) =>
       expect(checked?.ready, checked?.detail).toBe(true);
       return (yield* src.manage("move", checked?.approvalDigest)).coordinatorMove;
     });
-    return { src, dst, guest, addresses, transfer, target, placementHome };
+    const snapshot = (home: typeof src) =>
+      Effect.gen(function* () {
+        return {
+          status: (yield* home.manage("status")).coordinatorMove,
+          fences: yield* home.sql`SELECT * FROM project_move_fences ORDER BY project_id`,
+          routes: yield* home.sql`SELECT * FROM project_move_agent_relays ORDER BY thread_id`,
+          records: yield* home.store.listForMove,
+        };
+      });
+    const ownership = Effect.all({ source: snapshot(src), destination: snapshot(dst) });
+    return { src, dst, guest, addresses, transfer, target, placementHome, ownership };
   });
 
 it.live("refuses pending linked children before ownership changes", () =>
@@ -563,3 +575,58 @@ it.live("reports a transferred manager's completion once across reconnect", () =
     }),
   ),
 );
+
+for (const direction of ["transfer", "rollback"] as const) {
+  it.live(`blocks linked manager ${direction} after settlement without proven forwarding`, () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { src, dst, guest, transfer, ownership } = yield* scenario(false);
+        const rollback = direction === "rollback";
+        if (rollback) expect((yield* transfer)?.phase).toBe("active");
+        const owner = rollback ? dst : src;
+        expect(yield* owner.settleManager).toMatchObject({ threadId: manager, settled: true });
+        expect(
+          yield* guest.sql`SELECT stream_id FROM orchestration_events
+          WHERE event_type='thread.settled'`,
+        ).toEqual([{ stream_id: manager }]);
+        const before = yield* ownership;
+        expect(before.source.status?.ownerId).toBe(rollback ? dst.machine : "local");
+        expect(before.source.fences).toHaveLength(rollback ? 1 : 0);
+        expect(before.source.routes).toHaveLength(rollback ? 1 : 0);
+        expect(before.destination.fences).toEqual([]);
+        expect((rollback ? before.destination : before.source).records).toMatchObject([
+          { threadId: manager, manager: true, state: "settled" },
+        ]);
+        const rejected = rollback
+          ? yield* Effect.flip(src.manage("rollback"))
+          : yield* Effect.flip(transfer);
+        expect(rejected.detail).toMatch(/settled linked manager/i);
+        expect(yield* ownership).toEqual(before);
+      }),
+    ),
+  );
+}
+
+for (const [problem, id, change, reason] of [
+  [
+    "split return origin",
+    child,
+    { placementOrigin: { machineId: "origin", projectId: "other" } },
+    /former home/,
+  ],
+  ["wrong creator", manager, { creatorThreadId: "other" }, /return route|creator/],
+  ["held manager", manager, { waitId: "pending-handoff" }, /linked agent work/],
+  ["nested manager", child, { manager: true }, /return route|manager/],
+] as const) {
+  it.live(`blocks linked manager transfer with ${problem}`, () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { src, transfer, ownership } = yield* scenario();
+        yield* src.store.update(id, (record) => ({ ...record, ...change }));
+        const before = yield* ownership;
+        expect((yield* Effect.flip(transfer)).detail).toMatch(reason);
+        expect(yield* ownership).toEqual(before);
+      }),
+    ),
+  );
+}
