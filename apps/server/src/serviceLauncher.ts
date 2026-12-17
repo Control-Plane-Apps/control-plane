@@ -9,6 +9,8 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+import { pairSeal, registryPath, retainedEvidence, verifyRollback } from "./serviceRollback.ts";
 
 import type {
   PendingServiceUpdate,
@@ -62,15 +64,10 @@ const runtimeSpawnArguments = (paths: ReturnType<typeof runtimePaths>) => ({
   args: ["serve"],
 });
 
-/** SQLite persists across the main file plus its WAL and shared-memory sidecars. */
-const DB_FILE_SUFFIXES = ["", "-wal", "-shm"] as const;
 const RESTORE_MARKER = ".restore-pending";
 
 const databaseBackupDir = (baseDir: string, updateId: string) =>
   NodePath.join(baseDir, "runtime", "db-backup", updateId);
-
-const databaseBackupFile = (backupDir: string, suffix: (typeof DB_FILE_SUFFIXES)[number]) =>
-  NodePath.join(backupDir, suffix === "" ? "database" : `database${suffix}`);
 
 async function pathExists(target: string): Promise<boolean> {
   try {
@@ -111,21 +108,40 @@ async function syncDirectory(directory: string): Promise<void> {
  * backup is never overwritten because a restarted launcher may be looking at
  * database writes from an earlier attempt by the same trial.
  */
-async function backupDatabaseOnce(baseDir: string, pending: PendingServiceUpdate): Promise<void> {
+export async function backupDatabaseOnce(
+  baseDir: string,
+  pending: PendingServiceUpdate,
+): Promise<void> {
   const backupDir = databaseBackupDir(baseDir, pending.id);
-  if (await pathExists(backupDir)) return;
+  if (await pathExists(backupDir)) {
+    // A previous launcher may have died after the trial accepted work.
+    await verifyRollback(backupDir, pending);
+    return;
+  }
+  if (await pathExists(backupDir + ".seal")) throw new Error("Missing sealed rollback snapshot.");
 
   const stagingDir = `${backupDir}.staging`;
   await NodeFSP.rm(stagingDir, { recursive: true, force: true });
   await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
   try {
-    for (const suffix of DB_FILE_SUFFIXES) {
-      const source = `${pending.dbPath}${suffix}`;
-      if (suffix !== "" && !(await pathExists(source))) continue;
-      const destination = databaseBackupFile(stagingDir, suffix);
-      await NodeFSP.copyFile(source, destination);
-      await syncFile(destination);
+    // SQLite backup folds committed WAL frames into one standalone image.
+    const source = new NodeSqlite.DatabaseSync(pending.dbPath, { readOnly: true });
+    const image = NodePath.join(stagingDir, "database");
+    try {
+      await NodeSqlite.backup(source, image);
+    } finally {
+      source.close();
     }
+    await syncFile(image);
+    const agents = registryPath(pending.dbPath);
+    if (await pathExists(agents)) {
+      await NodeFSP.copyFile(agents, registryPath(image));
+      await syncFile(registryPath(image));
+    }
+    await syncDirectory(stagingDir);
+    const seal = backupDir + ".seal";
+    await NodeFSP.writeFile(seal, await pairSeal(stagingDir, pending), { flag: "wx", mode: 0o600 });
+    await syncFile(seal);
     await NodeFSP.rename(stagingDir, backupDir);
     await syncDirectory(NodePath.dirname(backupDir));
   } catch (cause) {
@@ -141,45 +157,70 @@ const databaseRestorePending = (baseDir: string, pending: PendingServiceUpdate) 
   pathExists(restoreMarkerPath(baseDir, pending.id));
 
 /** Mark rollback before changing live files so launcher recovery cannot boot a partial restore. */
-async function markDatabaseRestorePending(backupDir: string): Promise<void> {
+async function markDatabaseRestorePending(
+  backupDir: string,
+  pending: PendingServiceUpdate,
+): Promise<string> {
   const markerPath = NodePath.join(backupDir, RESTORE_MARKER);
   if (!(await pathExists(markerPath))) {
     const handle = await NodeFSP.open(markerPath, "wx", 0o600);
     try {
+      await handle.writeFile(await retainedEvidence(pending));
       await handle.sync();
     } finally {
       await handle.close();
     }
     await syncDirectory(backupDir);
   }
+  return NodeFSP.readFile(markerPath, "utf8");
 }
 
 /** Restore is retryable after any process crash while the backup directory remains. */
-async function restoreDatabaseBackup(
+export async function restoreDatabaseBackup(
   baseDir: string,
   pending: PendingServiceUpdate,
 ): Promise<void> {
   const backupDir = databaseBackupDir(baseDir, pending.id);
-  if (!(await pathExists(backupDir))) return;
+  if (!(await pathExists(backupDir))) throw new Error("Missing sealed rollback snapshot.");
 
-  await markDatabaseRestorePending(backupDir);
-  for (const suffix of DB_FILE_SUFFIXES) {
-    const target = `${pending.dbPath}${suffix}`;
-    const source = databaseBackupFile(backupDir, suffix);
-    if (await pathExists(source)) {
-      await NodeFSP.copyFile(source, target);
-      await syncFile(target);
-    } else {
-      await NodeFSP.rm(target, { force: true });
+  const witness = await markDatabaseRestorePending(backupDir, pending);
+  await verifyRollback(backupDir, pending, undefined, witness);
+  // Leave the identical registry in place. Checkpoint the stopped trial before
+  // replacing the main file, so a crash leaves either complete image readable.
+  const target = pending.dbPath;
+  const stage = target + ".restore-" + pending.id;
+  try {
+    await NodeFSP.copyFile(NodePath.join(backupDir, "database"), stage);
+    await NodeFSP.chmod(stage, (await NodeFSP.stat(target)).mode & 0o777);
+    await syncFile(stage);
+    const db = new NodeSqlite.DatabaseSync(target);
+    try {
+      if (db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy !== 0)
+        throw new Error("Cannot checkpoint the trial database for rollback.");
+    } finally {
+      db.close();
     }
+    await verifyRollback(backupDir, pending, stage, witness);
+    if (
+      NodeFS.statSync(target + "-wal", { throwIfNoEntry: false })?.size ||
+      (await pathExists(target + "-journal"))
+    )
+      throw new Error("Trial database is no longer quiescent.");
+    for (const suffix of ["-wal", "-shm"]) {
+      await NodeFSP.rm(target + suffix, { force: true });
+    }
+    await NodeFSP.rename(stage, target);
+    await syncDirectory(NodePath.dirname(target));
+  } finally {
+    for (const suffix of ["", "-shm", "-wal"]) await NodeFSP.rm(stage + suffix, { force: true });
   }
-  await syncDirectory(NodePath.dirname(pending.dbPath));
 }
 
 async function discardDatabaseBackup(baseDir: string, updateId: string): Promise<void> {
   const backupDir = databaseBackupDir(baseDir, updateId);
   if (!(await pathExists(backupDir))) return;
   await NodeFSP.rm(backupDir, { recursive: true, force: true });
+  await NodeFSP.rm(backupDir + ".seal", { force: true });
   await syncDirectory(NodePath.dirname(backupDir));
 }
 
@@ -612,7 +653,12 @@ export class Launcher {
       this.#child = null;
       await terminateChild(child.process);
     }
-    await restoreDatabaseBackup(this.#baseDir, pending);
+    // Only failures before a trial can legitimately have no snapshot.
+    const backup = databaseBackupDir(this.#baseDir, pending.id);
+    const beforeTrial = reason === "db-backup-failed" || reason === "target-runtime-missing";
+    if (!beforeTrial || (await pathExists(backup)) || (await pathExists(backup + ".seal"))) {
+      await restoreDatabaseBackup(this.#baseDir, pending);
+    }
     const outcome = terminalUpdate({ pending, status, reason });
     const next: ServiceState = {
       ...this.#state,

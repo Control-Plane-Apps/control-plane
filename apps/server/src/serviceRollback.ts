@@ -1,0 +1,176 @@
+// @effect-diagnostics nodeBuiltinImport:off
+// The standalone launcher must still work when the server cannot load.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+import type { PendingServiceUpdate } from "./cloud/serviceProtocol.ts";
+
+const blocked = (reason: string) =>
+  new Error(`Service rollback blocked: ${reason}. Retain both copies for reconciliation.`);
+
+export const registryPath = (dbPath: string) =>
+  NodePath.join(NodePath.dirname(dbPath), "remote-agents.json");
+
+async function digest(file: string) {
+  const hash = NodeCrypto.createHash("sha256");
+  for await (const chunk of NodeFS.createReadStream(file)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+async function registry(file: string) {
+  try {
+    return await NodeFSP.readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+// Keep the seal outside the replaceable pair and bind it to this update and home.
+export async function pairSeal(
+  directory: string,
+  update: PendingServiceUpdate,
+  database = NodePath.join(directory, "database"),
+) {
+  const agents = await registry(NodePath.join(directory, "remote-agents.json"));
+  return NodeCrypto.createHash("sha256")
+    .update(
+      JSON.stringify([
+        update.id,
+        update.dbPath,
+        update.fromVersion,
+        update.targetVersion,
+        await digest(database),
+        agents,
+      ]),
+    )
+    .digest("hex");
+}
+
+function checkRegistry(raw: string | null) {
+  if (raw === null) return;
+  const value: unknown = JSON.parse(raw);
+  if (
+    !value ||
+    typeof value !== "object" ||
+    !("version" in value) ||
+    value.version !== 1 ||
+    !("agents" in value) ||
+    !Array.isArray(value.agents)
+  )
+    throw blocked("invalid placement registry");
+  const seen = new Set<string>();
+  for (const agent of value.agents) {
+    if (
+      !agent ||
+      typeof agent.threadId !== "string" ||
+      !agent.threadId ||
+      seen.has(agent.threadId) ||
+      !["open", "settled", "lost"].includes(agent.state) ||
+      agent.inFlight !== null ||
+      agent.handoff != null ||
+      agent.stoppingAt != null ||
+      !Array.isArray(agent.queuedSends) ||
+      agent.queuedSends.length ||
+      (agent.resultReceipts !== undefined &&
+        (!Array.isArray(agent.resultReceipts) ||
+          agent.resultReceipts.some((id: unknown) => typeof id !== "string" || !id)))
+    ) {
+      throw blocked("unresolved or invalid placement");
+    }
+    seen.add(agent.threadId);
+  }
+}
+
+// Compare all receipts, including changed payloads under an existing command ID.
+// Iterate instead of loading the command history into launcher memory.
+function evidence(file: string) {
+  const db = new NodeSqlite.DatabaseSync(file, { readOnly: true });
+  try {
+    const has = (table: string) =>
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table);
+    if (!has("orchestration_command_receipts")) throw blocked("missing command ledger");
+    if (
+      has("manager_phase_claims") &&
+      db.prepare("SELECT 1 FROM manager_phase_claims WHERE not_delivered IS NULL LIMIT 1").get()
+    )
+      throw blocked("unresolved phase claim");
+    if (
+      has("manager_phases") &&
+      db
+        .prepare("SELECT 1 FROM manager_phases WHERE accepted=1 AND adopted_at IS NULL LIMIT 1")
+        .get()
+    )
+      throw blocked("unresolved phase acceptance");
+    if (has("agent_admission") && db.prepare("SELECT 1 FROM agent_admission LIMIT 1").get())
+      throw blocked("unresolved admission");
+    const hash = NodeCrypto.createHash("sha256");
+    const include = (table: string, query: string) => {
+      if (!has(table)) return;
+      const statement = db.prepare(query);
+      statement.setReadBigInts(true);
+      for (const row of statement.iterate()) {
+        hash
+          .update(table)
+          .update(
+            JSON.stringify(row, (_, v: unknown) => (typeof v === "bigint" ? v.toString() : v)),
+          );
+      }
+    };
+    include(
+      "orchestration_command_receipts",
+      "SELECT command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status,error FROM orchestration_command_receipts ORDER BY command_id",
+    );
+    include("manager_phases", "SELECT * FROM manager_phases ORDER BY request_id");
+    include(
+      "manager_phase_claims",
+      "SELECT * FROM manager_phase_claims ORDER BY request_id, attempt",
+    );
+
+    include(
+      "orchestration_events",
+      "SELECT sequence FROM orchestration_events ORDER BY sequence DESC LIMIT 1",
+    );
+    return hash.digest("hex");
+  } finally {
+    db.close();
+  }
+}
+
+// Pin the stopped trial's independent evidence before the first replacement.
+// A later retry cannot authorize rollback by losing both newer acknowledgments.
+function fingerprint(id: string, file: string, agents: string | null) {
+  checkRegistry(agents);
+  return NodeCrypto.createHash("sha256")
+    .update(JSON.stringify([id, evidence(file), agents]))
+    .digest("hex");
+}
+
+export async function retainedEvidence(update: PendingServiceUpdate) {
+  return fingerprint(update.id, update.dbPath, await registry(registryPath(update.dbPath)));
+}
+
+export async function verifyRollback(
+  directory: string,
+  update: PendingServiceUpdate,
+  snapshot = NodePath.join(directory, "database"),
+  witness?: string,
+) {
+  for (const suffix of ["-wal", "-journal"]) {
+    const sidecar = NodeFS.statSync(snapshot + suffix, { throwIfNoEntry: false });
+    if (sidecar?.size) throw blocked("unexpected snapshot sidecar");
+  }
+  const seal = await NodeFSP.readFile(directory + ".seal", "utf8");
+  if (seal !== (await pairSeal(directory, update, snapshot)))
+    throw blocked("snapshot pair changed");
+  const retained = await registry(registryPath(update.dbPath));
+  if (retained !== (await registry(NodePath.join(directory, "remote-agents.json"))))
+    throw blocked("placement registry changed");
+  const current = fingerprint(update.id, update.dbPath, retained);
+  if (witness !== undefined && current !== witness)
+    throw blocked("retained evidence changed or missing");
+  const original = fingerprint(update.id, snapshot, retained);
+  if (current !== original) throw blocked("dispatch evidence changed");
+}

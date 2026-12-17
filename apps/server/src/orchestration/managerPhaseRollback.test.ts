@@ -1,3 +1,4 @@
+import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { CommandId, RemoteAgentRecord, ThreadId } from "@t3tools/contracts";
@@ -10,11 +11,13 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { RemoteAgentStore, RemoteAgentStoreLive } from "../agentMachines/RemoteAgentStore.ts";
+import { SERVICE_LAUNCHER_PROTOCOL } from "../cloud/serviceProtocol.ts";
 import * as ServerConfig from "../config.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
 import receipts from "../persistence/Migrations/002_OrchestrationCommandReceipts.ts";
 import phases from "../persistence/Migrations/067_ManagerPhases.ts";
 import { OrchestrationCommandReceiptRepository } from "../persistence/Services/OrchestrationCommandReceipts.ts";
+import { Launcher, backupDatabaseOnce, restoreDatabaseBackup } from "../serviceLauncher.ts";
 import { MANAGER_PHASE_PREFIX } from "./agentProtocol.ts";
 import { issuePhaseClaim } from "./managerPhaseClaim.ts";
 import { createManagerPhaseClaims } from "./managerPhaseClaimSchema.ts";
@@ -59,7 +62,10 @@ const fixture = Effect.gen(function* () {
       RemoteAgentStoreLive.pipe(Layer.provide(config)),
       OrchestrationCommandReceiptRepositoryLive,
     ).pipe(Layer.provideMerge(Client.layer({ filename: database })));
-  const writeRegistry = (resultReceipts: string[]) =>
+  const writeRegistry = (
+    resultReceipts: string[],
+    queuedSends: RemoteAgentRecord["queuedSends"] = [],
+  ) =>
     fs.writeFileString(
       registry,
       encode({
@@ -78,7 +84,7 @@ const fixture = Effect.gen(function* () {
             state: "open",
             endedAt: null,
             inFlight: null,
-            queuedSends: [],
+            queuedSends,
             lastPhase: "idle",
             lastActivityAt: null,
             manager: true,
@@ -102,21 +108,26 @@ const fixture = Effect.gen(function* () {
       VALUES (${commandId},'p','manager','coord','a','phase','decision','office','work','[]',1,'worker','{}')`;
   }).pipe(Effect.provide(services()));
 
-  // Each operation closes its SQLite connection before copying either file.
-  const snapshot = Effect.gen(function* () {
-    return { db: yield* fs.readFile(database), json: yield* fs.readFile(registry) };
-  });
-  const restore = (pair: { db: Uint8Array; json: Uint8Array }) =>
-    fs.writeFile(database, pair.db).pipe(Effect.andThen(fs.writeFile(registry, pair.json)));
+  const pending = {
+    id: "test",
+    fromVersion: "0.0.121",
+    targetVersion: "0.0.122",
+    dbPath: database,
+    status: "pending",
+  } as const;
+  const directory = path.join(base, "runtime", "db-backup", pending.id);
+  const backup = () => Effect.promise(() => backupDatabaseOnce(base, pending));
+  const restore = () => restoreDatabaseBackup(base, pending);
+  const blocked = (reason: RegExp) =>
+    Effect.promise(() => expect(restore()).rejects.toThrow(reason));
   const issue = () =>
     Effect.flatMap(SqlClient.SqlClient, (sql) => issuePhaseClaim(sql, route)).pipe(
       Effect.provide(services()),
     );
-  const acknowledge = () =>
-    Effect.flatMap(OrchestrationCommandReceiptRepository, (repo) => repo.upsert(accepted)).pipe(
-      Effect.provide(services()),
-      Effect.andThen(writeRegistry(["result-2"])),
-    );
+  const acceptCommand = (resultSequence: number = accepted.resultSequence) =>
+    Effect.flatMap(OrchestrationCommandReceiptRepository, (repo) =>
+      repo.upsert({ ...accepted, resultSequence }),
+    ).pipe(Effect.provide(services()));
   const inspect = () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -131,77 +142,165 @@ const fixture = Effect.gen(function* () {
         open,
       };
     }).pipe(Effect.provide(services()));
-  return { snapshot, restore, issue, acknowledge, inspect };
+  const acknowledge = () => acceptCommand().pipe(Effect.andThen(writeRegistry(["result-2"])));
+  return {
+    fs,
+    path,
+    registry,
+    recover: () =>
+      new Launcher(base, {
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: pending.fromVersion,
+        update: pending,
+      }).run(),
+    database,
+    directory,
+    backup,
+    restore,
+    blocked,
+    issue,
+    acknowledge,
+    acceptCommand,
+    writeRegistry,
+    inspect,
+  };
 });
-
-// Test-only comparison against independently retained evidence for this one request.
-// A restored pair cannot establish its own freshness.
-type Fixture = Effect.Success<typeof fixture>;
-type Evidence = Effect.Success<ReturnType<Fixture["inspect"]>>;
-const reconcile = (state: Evidence, retained: Evidence) => {
-  if (state.open.length || retained.open.length) return "unresolved claim";
-  if (!retained.results?.length || !retained.results.every((id) => state.results?.includes(id)))
-    return "missing result";
-  if (!state.receipt || retained.receipt?.status !== "accepted") return "missing acceptance";
-  expect(state.receipt).toEqual(retained.receipt);
-  return "already accepted";
-};
 
 it.layer(NodeServices.layer)("manager phase rollback", (it) => {
   it.effect(
-    "detects a missing acknowledgment on either side and preserves reconciled evidence",
+    "refuses a stale pair and both directions of acknowledgment skew before replacement",
     () =>
       Effect.gen(function* () {
-        const f = yield* fixture;
-        const before = yield* f.snapshot;
-        yield* f.acknowledge();
-        const after = yield* f.snapshot;
-        const retained = yield* f.inspect();
-        expect(retained.receipt).toEqual(accepted);
-        expect(retained.results).toEqual(["result-2"]);
-        const scratch = yield* fixture;
-        const guardedRestore = (pair: typeof after) =>
-          Effect.gen(function* () {
-            yield* scratch.restore(pair);
-            const verdict = reconcile(yield* scratch.inspect(), retained);
-            if (verdict === "already accepted") yield* f.restore(pair);
-            return verdict;
-          });
-        expect(yield* guardedRestore({ ...after, db: before.db })).toBe("missing acceptance");
-        expect(yield* f.inspect()).toEqual(retained);
-        expect(yield* guardedRestore({ ...after, json: before.json })).toBe("missing result");
-        expect(yield* f.inspect()).toEqual(retained);
-        expect(yield* guardedRestore(before)).toBe("missing result");
-        expect(yield* f.inspect()).toEqual(retained);
-        expect(yield* guardedRestore(after)).toBe("already accepted");
-        expect(yield* f.issue()).toBeNull();
-        expect(reconcile(yield* f.inspect(), retained)).toBe("already accepted");
+        for (const side of ["database", "registry", "both"]) {
+          const f = yield* fixture;
+          yield* f.backup();
+          if (side !== "registry") yield* f.acceptCommand();
+          if (side !== "database") yield* f.writeRegistry(["result-2"]);
+          const retained = yield* f.inspect();
+          yield* f.blocked(side === "database" ? /dispatch evidence changed/ : /registry changed/);
+          expect(yield* f.inspect()).toEqual(retained);
+          expect(yield* f.fs.exists(f.path.join(f.directory, ".restore-pending"))).toBe(true);
+          yield* f.blocked(/rollback blocked/);
+          if (side !== "registry") expect(yield* f.issue()).toBeNull();
+        }
       }),
   );
 
-  it.effect(
-    "keeps an open claim unresolved and exposes the risk of restoring both stale files",
-    () =>
-      Effect.gen(function* () {
-        const f = yield* fixture;
-        const before = yield* f.snapshot;
-        const first = yield* f.issue();
-        expect(first?.fresh).toBe(true);
-        const pending = yield* f.snapshot;
-        yield* f.acknowledge();
-        const retained = yield* f.inspect();
-        expect(retained.receipt).toEqual(accepted);
-        expect(retained.results).toEqual(["result-2"]);
-        const scratch = yield* fixture;
-        yield* scratch.restore(pending);
-        expect(reconcile(yield* scratch.inspect(), retained)).toBe("unresolved claim");
-        expect(yield* scratch.issue()).toEqual({ ...first, fresh: false });
-        yield* scratch.restore(before);
-        expect(yield* scratch.inspect()).toEqual({ receipt: null, results: [], open: [] });
-        expect(reconcile(yield* scratch.inspect(), retained)).toBe("unresolved claim");
-        // Negative control only. Bypassing the comparison can reissue the same ordinal.
-        expect(yield* scratch.issue()).toEqual(first);
-        expect(yield* f.inspect()).toEqual(retained);
-      }),
+  it.effect("never rewinds an outstanding ordinal even if a later receipt exists", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.backup();
+      const first = yield* f.issue();
+      expect(first?.fresh).toBe(true);
+      yield* f.acceptCommand();
+      yield* f.blocked(/unresolved phase claim/);
+      expect(yield* f.issue()).toEqual({ ...first, fresh: false });
+      expect((yield* f.inspect()).receipt).toEqual(accepted);
+    }),
+  );
+
+  it.effect("rejects a changed snapshot, missing seal and missing independent registry", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.acknowledge();
+      yield* f.backup();
+      const stored = f.path.join(f.directory, "remote-agents.json");
+      const original = yield* f.fs.readFile(stored);
+      yield* f.fs.writeFileString(stored, '{"version":1,"agents":[]}');
+      yield* f.blocked(/snapshot pair changed/);
+      yield* f.fs.writeFile(stored, original);
+      yield* f.fs.remove(f.registry);
+      yield* f.blocked(/registry changed/);
+      yield* f.fs.writeFile(f.registry, original);
+      yield* f.fs.remove(f.directory + ".seal");
+      yield* f.blocked(/ENOENT/);
+      expect((yield* f.inspect()).receipt).toEqual(accepted);
+    }),
+  );
+
+  it.effect("blocks recovery even when a retry sees the old pair again", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.acknowledge();
+      yield* f.backup();
+      yield* f.acceptCommand(3);
+      yield* f.blocked(/dispatch evidence changed/);
+      yield* Effect.promise(() => expect(f.recover()).rejects.toThrow(/dispatch evidence changed/));
+      expect((yield* f.inspect()).receipt?.resultSequence).toBe(3);
+      yield* f.acceptCommand(2);
+      yield* f.blocked(/retained evidence changed/);
+      expect(yield* f.issue()).toBeNull();
+    }),
+  );
+
+  it.effect("does not infer acceptance from an absent trial database or a damaged snapshot", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.acknowledge();
+      yield* f.backup();
+      yield* f.fs.writeFileString(f.path.join(f.directory, "database"), "invalid");
+      yield* f.blocked(/snapshot pair changed/);
+      expect((yield* f.inspect()).receipt).toEqual(accepted);
+      const missing = yield* fixture;
+      yield* missing.backup();
+      yield* missing.fs.remove(missing.database);
+      yield* missing.blocked(/unable to open database file/);
+      expect(yield* missing.fs.exists(missing.database)).toBe(false);
+    }),
+  );
+
+  it.effect("includes uncheckpointed receipts when checking a stopped trial", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.backup();
+      const writer = new NodeSqlite.DatabaseSync(f.database);
+      try {
+        writer.exec(
+          "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; BEGIN; SELECT count(*) FROM orchestration_command_receipts",
+        );
+        yield* f.acceptCommand();
+        expect(yield* f.fs.exists(f.database + "-wal")).toBe(true);
+        expect(
+          writer.prepare("SELECT 1 FROM orchestration_command_receipts").get(),
+        ).toBeUndefined();
+        yield* f.blocked(/dispatch evidence changed/);
+        expect((yield* f.inspect()).receipt).toEqual(accepted);
+      } finally {
+        writer.close();
+      }
+    }),
+  );
+
+  it.effect("blocks a queued send even when the registry matches the backup", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.writeRegistry(
+        [],
+        [
+          {
+            messageId: "cp-remote:queued",
+            text: "work",
+            replyTo: "manager",
+            queuedAt: accepted.acceptedAt,
+          },
+        ],
+      );
+      yield* f.backup();
+      yield* f.blocked(/unresolved or invalid placement/);
+    }),
+  );
+
+  it.effect("restores reconciled evidence and denies a repeat claim across restart", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.acknowledge();
+      const retained = yield* f.inspect();
+      yield* f.backup();
+      yield* Effect.promise(f.restore);
+      expect(yield* f.inspect()).toEqual(retained);
+      expect(yield* f.issue()).toBeNull();
+      yield* Effect.promise(f.restore);
+      expect(yield* f.issue()).toBeNull();
+    }),
   );
 });
