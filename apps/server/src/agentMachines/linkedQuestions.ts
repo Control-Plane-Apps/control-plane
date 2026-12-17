@@ -65,6 +65,37 @@ export function resultWithoutQuestions(
   return snapshot ? text.slice(0, snapshot.resultLength) : text;
 }
 
+export function matchesQuestionPlacement(
+  current: RemoteAgentRecord | undefined,
+  source: OrchestrationAgentMessageSource,
+  project: ProjectId,
+  recipient: ThreadId,
+) {
+  const worker = source.threadId;
+  const binding = source.linkedResult;
+  const snapshot = source.linkedQuestions;
+  return (
+    !!snapshot &&
+    !!binding &&
+    !!current &&
+    current.threadId === worker &&
+    current.state === "open" &&
+    !current.stoppingAt &&
+    !current.handoff &&
+    current.createdAt === snapshot.workerCreatedAt &&
+    current.creatorThreadId === snapshot.creator &&
+    current.homeProjectId === project &&
+    current.machineId === binding.machineId &&
+    current.peerProjectId === binding.projectId &&
+    (current.peerCreatedAt ?? current.createdAt) === binding.peerCreatedAt &&
+    (!current.inFlight ||
+      (current.inFlight.messageId === binding.requestId &&
+        current.inFlight.replyTo === recipient &&
+        !current.inFlight.suppressed &&
+        !current.inFlight.noResult))
+  );
+}
+
 const refreshQuestions = Effect.fnUntraced(function* (
   machines: Pick<AgentMachinesShape, "thread">,
   placements: Pick<RemoteAgentStoreShape, "get">,
@@ -86,25 +117,7 @@ const refreshQuestions = Effect.fnUntraced(function* (
     return "";
   const matches = placements.get(worker).pipe(
     Effect.map(Option.getOrUndefined),
-    Effect.map(
-      (current) =>
-        current &&
-        current.threadId === worker &&
-        current.state === "open" &&
-        !current.stoppingAt &&
-        !current.handoff &&
-        current.createdAt === snapshot.workerCreatedAt &&
-        current.creatorThreadId === snapshot.creator &&
-        current.homeProjectId === project &&
-        current.machineId === binding.machineId &&
-        current.peerProjectId === binding.projectId &&
-        (current.peerCreatedAt ?? current.createdAt) === binding.peerCreatedAt &&
-        (!current.inFlight ||
-          (current.inFlight.messageId === binding.requestId &&
-            current.inFlight.replyTo === recipient &&
-            !current.inFlight.suppressed &&
-            !current.inFlight.noResult)),
-    ),
+    Effect.map((current) => matchesQuestionPlacement(current, source, project, recipient)),
   );
   if (!(yield* matches)) return "";
   const detail = Option.getOrUndefined(yield* machines.thread(binding.machineId, worker, 2));
@@ -175,7 +188,7 @@ export function refreshQuestionsByMessage(
       refreshQuestions(machines, placements, project, recipient, messageId, source).pipe(
         Effect.timeout("2 seconds"),
         Effect.orElseSucceed(() => ""),
-        Effect.map((questions) => ({ messageId, questions })),
+        Effect.map((questions) => ({ messageId, source, questions })),
       ),
     { concurrency: "unbounded" },
   );

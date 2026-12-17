@@ -12,6 +12,7 @@ import { AgentMachines } from "../../agentMachines/AgentMachines.ts";
 import {
   linkedResultInput,
   archivedResult,
+  matchesQuestionPlacement,
   refreshQuestionsByMessage,
   resultWithoutQuestions,
 } from "../../agentMachines/linkedQuestions.ts";
@@ -2441,15 +2442,20 @@ const make = Effect.gen(function* () {
             );
         // A sibling can be archived while another peer is answering. Read
         // one atomic registry snapshot after all refreshes, before delivery.
-        const records =
-          placements &&
-          results.some((item) => item.source?.kind === "agent" && item.source.linkedResult)
+        // A failed read is a known pre-send failure. Let the existing bounded
+        // start recovery reconstruct the original batch and refresh it again.
+        const linked = results.some(
+          (item) => item.source?.kind === "agent" && item.source.linkedResult,
+        );
+        const records = linked
+          ? placements
             ? yield* placements.listForStatus.pipe(
                 Effect.timeout("2 seconds"),
-                Effect.orElseSucceed(() => []),
+                Effect.orElseSucceed(() => null),
               )
-            : [];
-        const eligible = records.length
+            : null
+          : [];
+        const eligible = records?.length
           ? results.filter((item) => !archivedResult(item, thread.projectId, records))
           : results;
         const empty = results.length > 0 && !eligible.length;
@@ -2516,6 +2522,9 @@ const make = Effect.gen(function* () {
             }
           }
         }
+        if (!records) {
+          return yield* new RemoteAgentStoreError({ detail: "Linked agent registry unavailable." });
+        }
         // Dispatch and provider delivery are asynchronous. Never move an old
         // answer to the next human turn, or mark that turn as failed.
         if (answerTurnId && !(yield* stillAnswering)) {
@@ -2529,7 +2538,12 @@ const make = Effect.gen(function* () {
             ? placedManagerTurnNote(thread.id, event.payload.messageId)
             : "";
         const questions = refreshed.flatMap((group) =>
-          eligible.some((item) => item.messageId === group.messageId) ? group.questions : [],
+          eligible.some((item) => item.messageId === group.messageId) &&
+          records.some((record) =>
+            matchesQuestionPlacement(record, group.source, thread.projectId, thread.id),
+          )
+            ? group.questions
+            : [],
         );
         // Session preparation only prepends context to this normalized suffix.
         // Rebuild from the original member rows without searching worker text.
