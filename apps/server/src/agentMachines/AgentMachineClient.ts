@@ -1,3 +1,4 @@
+import { MANAGER_PROOF_PATH, type ManagerProof } from "./remoteManager.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX } from "../orchestration/agentProtocol.ts";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import { CLAUDE_PLAN_PEER_PATH, type ClaudePlanAssignment } from "../claudePlans/peer.ts";
@@ -685,4 +686,12 @@ export const sendClaudePlanAssignment = (
         ? Effect.succeed(receipt.value)
         : Effect.fail(new PeerError({ kind: "rejected", detail: "Invalid Claude plan receipt." }));
     }),
+  );
+
+const isManagerProof = Schema.is(Schema.Struct({ verified: Schema.Literal(true) }));
+
+export const requestManagerProof = (baseUrl: string, token: string, proof: ManagerProof) =>
+  postLinkToken(baseUrl, MANAGER_PROOF_PATH, token, proof).pipe(
+    Effect.timeout(PEER_REQUEST_TIMEOUT),
+    Effect.map(isManagerProof),
   );

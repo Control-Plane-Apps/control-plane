@@ -1,4 +1,4 @@
-import { RemoteManagerIdentity, type ThreadId } from "@t3tools/contracts";
+import { RemoteManagerIdentity, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -75,3 +75,39 @@ export const verifiedRemoteManager = (sql: SqlClient.SqlClient, threadId: Thread
       ? identity
       : null;
   }).pipe(Effect.orElseSucceed(() => null));
+
+export const MANAGER_PROOF_PATH = "/api/agent-machine/manager-proof";
+export const ManagerProof = Schema.Struct({
+  threadId: Schema.String,
+  peerProjectId: Schema.String,
+  peerCreatedAt: Schema.String,
+  machineId: Schema.String,
+  homeProjectId: Schema.String,
+  creatorThreadId: Schema.String,
+});
+export type ManagerProof = typeof ManagerProof.Type;
+
+/** Use the grant and projection from one peer snapshot, without reading Status. */
+export const checkManagerProof = (
+  sql: SqlClient.SqlClient,
+  holder: string,
+  self: string,
+  proof: ManagerProof,
+) =>
+  sql.withTransaction(
+    Effect.gen(function* () {
+      if (proof.machineId !== self || holder === self) return false;
+      const grant = yield* verifiedRemoteManager(sql, ThreadId.make(proof.threadId));
+      if (
+        !grant ||
+        grant.machineId !== holder ||
+        grant.projectId !== proof.homeProjectId ||
+        grant.creatorThreadId !== proof.creatorThreadId
+      )
+        return false;
+      const rows = yield* sql`SELECT 1 FROM projection_threads
+      WHERE thread_id = ${proof.threadId} AND project_id = ${proof.peerProjectId}
+        AND created_at = ${proof.peerCreatedAt} AND settled_at IS NULL`;
+      return rows.length === 1;
+    }),
+  );

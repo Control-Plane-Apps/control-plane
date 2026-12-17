@@ -101,10 +101,30 @@ const unavailable = (label: string, error: PeerError) =>
           : `Could not reach ${label}: ${error.detail}`,
   });
 
+const creatorPlacement = (manager: RemoteAgentRecord) => ({
+  createdAt: manager.createdAt,
+  peerCreatedAt: manager.peerCreatedAt ?? manager.createdAt,
+  machineId: manager.machineId,
+  peerProjectId: manager.peerProjectId,
+});
+
+function sameCreator(
+  a: RemoteAgentRecord["creatorPlacement"],
+  b: RemoteAgentRecord["creatorPlacement"],
+) {
+  return (
+    a?.createdAt === b?.createdAt &&
+    a?.peerCreatedAt === b?.peerCreatedAt &&
+    a?.machineId === b?.machineId &&
+    a?.peerProjectId === b?.peerProjectId
+  );
+}
+
 const samePlacement = (current: RemoteAgentRecord, expected: RemoteAgentRecord) =>
   current.threadId === expected.threadId &&
   current.homeProjectId === expected.homeProjectId &&
   current.creatorThreadId === expected.creatorThreadId &&
+  sameCreator(current.creatorPlacement, expected.creatorPlacement) &&
   (current.manager === true) === (expected.manager === true) &&
   current.machineId === expected.machineId &&
   current.peerProjectId === expected.peerProjectId &&
@@ -364,7 +384,7 @@ const make = Effect.gen(function* () {
       detail: `Waiting for manual resume on ${record.machineLabel}. Open Settings > Connections > Agent machines > Waiting agents to verify the original workspace.`,
     });
 
-  const readManager = Effect.fnUntraced(function* (child: RemoteAgentRecord) {
+  const readManager = Effect.fnUntraced(function* (child: RemoteAgentRecord, reserving = false) {
     const manager = Option.getOrNull(
       yield* store.get(child.creatorThreadId).pipe(Effect.mapError(storeFailed)),
     );
@@ -372,7 +392,12 @@ const make = Effect.gen(function* () {
       !manager?.manager ||
       manager.threadId !== child.creatorThreadId ||
       manager.homeProjectId !== child.homeProjectId ||
+      (!reserving && !sameCreator(child.creatorPlacement, creatorPlacement(manager))) ||
       manager.state !== "open" ||
+      manager.endedAt !== null ||
+      manager.lastPhase === "stale" ||
+      manager.unreachableSince ||
+      manager.preservedMoveWaitId ||
       manager.stoppingAt ||
       manager.waitId ||
       manager.handoff ||
@@ -384,17 +409,19 @@ const make = Effect.gen(function* () {
 
   // Capture before waiting for the child lock. A new manager with the same thread id
   // must not inherit a request that was authorized for the previous placement.
-  const captureCaller = Effect.fnUntraced(function* (child: RemoteAgentRecord) {
+  const captureCaller = Effect.fnUntraced(function* (child: RemoteAgentRecord, reserving = false) {
     const authority = Option.getOrUndefined(yield* Effect.serviceOption(PlacedManagerAuthority));
     if (!authority) return undefined;
     if (child.manager) return yield* placementChanged();
-    const original = yield* readManager(child);
+    const original = yield* readManager(child, reserving);
     const recheck = Effect.gen(function* () {
       const grant = yield* authority.validate.pipe(Effect.mapError(placementChanged));
-      const latest = yield* readManager(child);
+      const latest = yield* readManager(child, reserving);
       if (
         !samePlacement(latest, original) ||
         grant.project.id !== child.homeProjectId ||
+        grant.project.assistant?.coordinatorThreadId !== original.creatorThreadId ||
+        grant.caller.projectId !== child.homeProjectId ||
         grant.caller.id !== original.threadId ||
         grant.caller.createdAt !== (original.peerCreatedAt ?? original.createdAt) ||
         grant.caller.pinnedAt !== grant.caller.createdAt ||
@@ -824,6 +851,30 @@ const make = Effect.gen(function* () {
           return yield* new RemoteAgentError({
             detail: "Retry with the original workload estimate.",
           });
+        const caller = yield* captureCaller(existing.value);
+        if (caller) {
+          yield* caller.recheck;
+          const current = Option.getOrNull(
+            yield* store.get(input.threadId).pipe(Effect.mapError(storeFailed)),
+          );
+          if (
+            !current ||
+            !samePlacement(current, existing.value) ||
+            input.creator.id !== current.creatorThreadId ||
+            input.home.project.id !== current.homeProjectId ||
+            input.machineId !== current.machineId ||
+            input.peerProjectId !== current.peerProjectId ||
+            current.waitId ||
+            current.stoppingAt ||
+            current.handoff ||
+            current.preservedMoveWaitId ||
+            current.unreachableSince ||
+            current.inFlight?.suppressed
+          )
+            return yield* placementChanged();
+          return { record: current, existed: true };
+        }
+        if (existing.value.creatorPlacement) return yield* placementChanged();
         return { record: existing.value, existed: true };
       }
       const record: RemoteAgentRecord = {
@@ -846,8 +897,13 @@ const make = Effect.gen(function* () {
         lastPhase: "starting",
         lastActivityAt: null,
       };
-      yield* store.put(record).pipe(Effect.mapError(storeFailed));
-      return { record, existed: false };
+      const caller = yield* captureCaller(record, true);
+      if (caller) yield* caller.recheck;
+      const reserved = caller
+        ? { ...record, creatorPlacement: creatorPlacement(caller.original) }
+        : record;
+      yield* store.put(reserved).pipe(Effect.mapError(storeFailed));
+      return { record: reserved, existed: false };
     });
 
   const start = (
@@ -1692,6 +1748,7 @@ const make = Effect.gen(function* () {
                   detail: "Retry with the original workload estimate.",
                 });
               if (!caller) {
+                if (latest.creatorPlacement) return yield* placementChanged();
                 const creator = yield* store
                   .get(latest.creatorThreadId)
                   .pipe(Effect.mapError(storeFailed));

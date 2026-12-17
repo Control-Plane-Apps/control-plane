@@ -42,7 +42,12 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
-import * as Schema from "effect/Schema";
+import {
+  agentMachineSecretName,
+  decodeTokenSecret,
+  encodeTokenSecret,
+  type TokenSecret,
+} from "./machineToken.ts";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
@@ -96,30 +101,10 @@ const SNAPSHOT_TTL_MS = 5_000;
 const OFFLINE_TTL_MS = 30_000;
 const IDENTITY_TTL_MS = 60_000;
 
-const TokenSecret = Schema.Struct({
-  token: Schema.String,
-  expiresAt: Schema.String,
-  /** Absent on tokens stored before renewal (0.0.91): their lifetime is assumed to be 30 days. */
-  issuedAt: Schema.optionalKey(Schema.String),
-  renewedAt: Schema.optionalKey(Schema.String),
-  /**
-   * The issuer is known to have tagged this token with this machine's id (it
-   * renewed, or the issuer said it was too early to). Until then the token is
-   * renewed at once, so a link from a general machine link or from 0.0.91 gets
-   * a tag the issuer's unlink can revoke.
-   */
-  tagged: Schema.optionalKey(Schema.Boolean),
-});
-type TokenSecret = typeof TokenSecret.Type;
-const TokenSecretJson = Schema.fromJsonString(TokenSecret);
-const decodeTokenSecret = Schema.decodeUnknownOption(TokenSecretJson);
-const encodeTokenSecret = Schema.encodeSync(TokenSecretJson);
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-/** Encoded like `usageLimitSourceSecretName`: the id comes from the peer and names a file. */
-export const agentMachineSecretName = (machineId: string): string =>
-  `agent-machine-token-${Buffer.from(machineId, "utf8").toString("base64url")}`;
+export { agentMachineSecretName };
 
 export interface HomeProject {
   readonly manager?: boolean;

@@ -36,6 +36,7 @@ import {
   type FakePeerOptions,
 } from "./testFixtures.ts";
 
+const decodeRemoteAgent = Schema.decodeUnknownSync(RemoteAgentRecord);
 const ids = agentCreateIds("coordinator", "request-1");
 
 const createInput = (overrides: Partial<CreateRemoteInput> = {}): CreateRemoteInput => ({
@@ -724,8 +725,19 @@ describe("RemoteAgents.stop", () => {
 });
 
 describe("placed manager follow-ups", () => {
-  const owner = makeRecord({ threadId: "manager", manager: true, machineId: "owner-machine" });
-  const child = makeRecord({ creatorThreadId: owner.threadId });
+  const owner = makeRecord({
+    threadId: "manager",
+    creatorThreadId: "peer-coordinator",
+    manager: true,
+    machineId: "owner-machine",
+  });
+  const placement = {
+    createdAt: owner.createdAt,
+    peerCreatedAt: owner.createdAt,
+    machineId: owner.machineId,
+    peerProjectId: owner.peerProjectId,
+  };
+  const child = makeRecord({ creatorThreadId: owner.threadId, creatorPlacement: placement });
   const input = {
     text: "Follow up",
     sender: { id: owner.threadId, title: "Manager" },
@@ -757,6 +769,95 @@ describe("placed manager follow-ups", () => {
       }),
     );
 
+  it.effect(
+    "persists the original creator placement only on an authenticated first reservation",
+    () =>
+      harness().run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          const manager = {
+            ...owner,
+            createdAt: "1969-12-31T23:59:59.000Z",
+            peerCreatedAt: TEST_NOW,
+          };
+          yield* store.put(manager);
+          const request = createInput({ creator: input.sender });
+          const { record } = yield* asManager(remote.reserve(request));
+          const saved = Option.getOrThrow(yield* store.get(record.threadId));
+          expect(decodeRemoteAgent(saved).creatorPlacement).toEqual({
+            ...placement,
+            createdAt: manager.createdAt,
+          });
+          expect(yield* asManager(remote.reserve(request))).toEqual({ record, existed: true });
+          yield* Effect.flip(remote.reserve(request));
+          for (const change of [
+            { createdAt: TEST_NOW },
+            { peerCreatedAt: "other" },
+            { machineId: "other" },
+            { peerProjectId: "other" },
+            { stoppingAt: TEST_NOW },
+            { waitId: "hold" },
+            { preservedMoveWaitId: "hold" },
+            { unreachableSince: TEST_NOW },
+          ]) {
+            yield* store.put({ ...manager, ...change });
+            yield* Effect.flip(asManager(remote.reserve(request)));
+            yield* Effect.flip(asManager(remote.start(request, record)));
+          }
+          expect(Option.getOrThrow(yield* store.get(record.threadId))).toEqual(saved);
+
+          yield* store.put(manager);
+          const held = { ...saved, waitId: "held" };
+          yield* Effect.flip(
+            asManager(remote.reserve(request), store.put(held).pipe(Effect.orDie)),
+          );
+          expect(Option.getOrThrow(yield* store.get(record.threadId))).toEqual(held);
+        }),
+      ),
+  );
+
+  it.effect("never adopts a local namesake or an older unbound worker on retry", () =>
+    harness().run(
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const remote = yield* RemoteAgents;
+        yield* store.put(owner);
+        const request = createInput({ creator: input.sender });
+        const { record } = yield* remote.reserve(request);
+        expect(record.creatorPlacement).toBeUndefined();
+        yield* Effect.flip(asManager(remote.reserve(request)));
+        yield* Effect.flip(asManager(remote.start(request, record)));
+        expect(Option.getOrThrow(yield* store.get(record.threadId))).toEqual(record);
+      }),
+    ),
+  );
+
+  it.effect(
+    "refuses a changed or held creator during initial authorization without writing a child",
+    () =>
+      harness().run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          const request = createInput({ creator: input.sender });
+          for (const change of [
+            { createdAt: "replacement", peerCreatedAt: TEST_NOW },
+            { waitId: "hold" },
+          ]) {
+            yield* store.put(owner);
+            yield* Effect.flip(
+              asManager(
+                remote.reserve(request),
+                store.put({ ...owner, ...change }).pipe(Effect.orDie),
+              ),
+            );
+            expect(Option.isNone(yield* store.get(request.threadId))).toBe(true);
+          }
+        }),
+      ),
+  );
+
   for (const change of ["pinned", "replaced"] as const) {
     it.effect(
       `refuses the first turn if the new child was ${change} during the workspace probe`,
@@ -786,7 +887,7 @@ describe("placed manager follow-ups", () => {
                 creator: input.sender,
                 ids: agentCreateIds(owner.threadId, "child"),
               });
-              const { record } = yield* remote.reserve(request);
+              const { record } = yield* asManager(remote.reserve(request));
               expect(record.createAttempted).toBe(false);
               yield* Effect.flip(asManager(remote.start(request, record)));
               expect(peer.commands.map((c) => c.type)).toEqual(["thread.create"]);
@@ -865,7 +966,7 @@ describe("placed manager follow-ups", () => {
               creator: input.sender,
               ids: agentCreateIds(owner.threadId, "child"),
             });
-            const { record } = yield* remote.reserve(request);
+            const { record } = yield* asManager(remote.reserve(request));
             const swap = store
               .put({ ...owner, createdAt: "2026-01-01T00:00:00.000Z", peerCreatedAt: TEST_NOW })
               .pipe(Effect.orDie);
@@ -908,7 +1009,7 @@ describe("placed manager follow-ups", () => {
             creator: input.sender,
             ids: agentCreateIds(owner.threadId, "child"),
           });
-          const { record } = yield* remote.reserve(request);
+          const { record } = yield* asManager(remote.reserve(request));
           yield* Effect.flip(remote.start(request, record));
           const active = yield* asManager(remote.start(request, record));
           expect(active.state).toBe("open");
