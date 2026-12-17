@@ -11,23 +11,37 @@ export const phaseDelivery = (sql: SqlClient.SqlClient, event: OrchestrationEven
       AND json_extract(e.metadata_json,'$.historyImport') IS NULL
       AND json_extract(e.metadata_json,'$.delivery') IN ('original','delayed','stale','replay'))`;
 
-// The guarded command is single-use per phase. Its transaction has appended
-// the start and projected the pending request but has not written its receipt.
-// A retry of admission never reaches this point. A second start with this
-// identity would be ambiguous, not evidence of a new authorized attempt.
+// Supplied only by the trusted claim owner for this exact dispatch. A
+// not-delivered claim consumes an ordinal without producing a native event.
+export interface PhaseClaim {
+  readonly requestId: string;
+  readonly projectId: string;
+  readonly assignmentId: string;
+  readonly phaseId: string;
+  readonly owner: string;
+  readonly decisionId: string;
+  readonly destinationId: string;
+  readonly attempt: number;
+}
+
 export const recordPhaseAttempt = (
   sql: SqlClient.SqlClient,
   event: Extract<OrchestrationEvent, { type: "thread.turn-start-requested" }>,
+  claim: PhaseClaim,
 ) => {
   const { messageId, threadId } = event.payload;
-  return sql`UPDATE manager_phases AS q SET attempt=n.ordinal,attempt_sequence=${event.sequence}
-    FROM (SELECT count(*) AS ordinal, max(sequence) AS seq FROM orchestration_events
-      WHERE command_id=${messageId} AND event_type='thread.turn-start-requested') n
+  return sql`UPDATE manager_phases AS q SET attempt=${claim.attempt},attempt_sequence=${event.sequence}
     WHERE q.request_id=${messageId} AND q.accepted=1 AND q.source_json IS NOT NULL
+      AND q.request_id=${claim.requestId} AND q.project_id=${claim.projectId}
+      AND q.assignment_id=${claim.assignmentId} AND q.phase_id=${claim.phaseId}
+      AND q.manager_id=${claim.owner} AND q.decision_id=${claim.decisionId}
+      AND q.destination_id=${claim.destinationId}
       AND q.stopped IS NULL AND q.hold IS NULL AND q.attempt IS NULL AND q.attempt_sequence IS NULL
-      AND COALESCE(q.next_worker_id,q.manager_id)=${threadId} AND q.approved_sequence<n.seq
-      AND n.ordinal=1 AND n.seq=${event.sequence}
-      AND EXISTS (SELECT 1 FROM orchestration_events e WHERE e.sequence=n.seq
+      AND COALESCE(q.next_worker_id,q.manager_id)=${threadId} AND q.approved_sequence<${event.sequence}
+      AND NOT EXISTS (SELECT 1 FROM orchestration_events other WHERE other.command_id=${messageId}
+        AND other.event_type='thread.turn-start-requested' AND other.sequence<>${event.sequence})
+      AND EXISTS (SELECT 1 FROM orchestration_events e WHERE e.sequence=${event.sequence}
+        AND e.command_id=${messageId} AND e.event_type='thread.turn-start-requested'
         AND e.event_id=${event.eventId} AND e.aggregate_kind='thread' AND e.stream_id=${threadId}
         AND json_extract(e.payload_json,'$.messageId')=q.request_id
         AND json_extract(e.metadata_json,'$.historyImport') IS NULL)

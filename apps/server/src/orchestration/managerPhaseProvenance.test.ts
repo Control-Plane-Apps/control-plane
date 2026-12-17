@@ -8,12 +8,24 @@ import migrate, {
   upgradeManagerPhaseProvenance,
 } from "../persistence/Migrations/067_ManagerPhases.ts";
 import { agentPushId, MANAGER_PHASE_PREFIX } from "./agentProtocol.ts";
+import type { PhaseClaim } from "./managerPhaseProvenance.ts";
 import { encodePhaseValue, recordPhaseEvent } from "./managerPhases.ts";
 
 const decodeEvent = Schema.decodeUnknownEffect(OrchestrationEvent);
 const at = "2026-12-16T10:00:00.000Z";
 const id = MANAGER_PHASE_PREFIX + "phase";
 const push = agentPushId("first", "request");
+// Claim 1 was not delivered. Claim 2 is the only one with a native start.
+const secondClaim: PhaseClaim = {
+  requestId: id,
+  projectId: "project",
+  assignmentId: "assignment",
+  phaseId: "phase",
+  owner: "manager",
+  decisionId: "decision",
+  destinationId: "office",
+  attempt: 2,
+};
 const fixture = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* migrate;
@@ -33,6 +45,7 @@ const fixture = Effect.gen(function* () {
     commandId: string,
     payload: { threadId: string } & Record<string, unknown>,
     metadata: object,
+    claim?: PhaseClaim,
   ) =>
     Effect.gen(function* () {
       const event = yield* decodeEvent({
@@ -49,7 +62,7 @@ const fixture = Effect.gen(function* () {
         metadata,
       });
       yield* sql`INSERT INTO orchestration_events VALUES (${sequence},${event.eventId},'thread',${payload.threadId},${type},${commandId},${yield* encodePhaseValue(payload)},${yield* encodePhaseValue(metadata)})`;
-      yield* recordPhaseEvent(sql, event);
+      yield* recordPhaseEvent(sql, event, claim);
       return event;
     });
   const result = (sequence: number, metadata: object) =>
@@ -70,13 +83,14 @@ const fixture = Effect.gen(function* () {
       },
       metadata,
     );
-  const start = (sequence: number) =>
+  const start = (sequence: number, claim?: PhaseClaim) =>
     append(
       sequence,
       "thread.turn-start-requested",
       id,
       { threadId: "second", messageId: id, createdAt: at },
       {},
+      claim,
     );
   const adopt = (sequence: number, metadata: object) =>
     append(
@@ -99,24 +113,24 @@ const fixture = Effect.gen(function* () {
   return { sql, result, start, adopt };
 });
 
-it.effect("binds a single guarded start and keeps native result and adoption on replay", () =>
+it.effect("persists claim 2 after a not-delivered first claim with only one native start", () =>
   Effect.gen(function* () {
     const { sql, result, start, adopt } = yield* fixture;
     const completion = yield* result(2, { delivery: "delayed" });
     yield* sql`UPDATE manager_phases SET accepted=1`;
-    const requested = yield* start(3);
+    const requested = yield* start(3, secondClaim);
     yield* sql`INSERT INTO orchestration_command_receipts VALUES (${id})`;
     yield* sql`UPDATE projection_turns SET state='running',turn_id='two' WHERE thread_id='second'`;
     yield* adopt(4, { delivery: "original" });
     yield* upgradeManagerPhaseProvenance;
     yield* recordPhaseEvent(sql, completion);
-    yield* recordPhaseEvent(sql, requested);
+    yield* recordPhaseEvent(sql, requested, { ...secondClaim, attempt: 1 });
     yield* adopt(5, { delivery: "replay" });
     assert.deepEqual(
       yield* sql`SELECT attempt,attempt_sequence,trigger_sequence,trigger_delivery,adopted_sequence,adopted_delivery FROM manager_phases`,
       [
         {
-          attempt: 1,
+          attempt: 2,
           attempt_sequence: 3,
           trigger_sequence: 2,
           trigger_delivery: "delayed",
@@ -143,7 +157,7 @@ it.effect(
       yield* result(4, {});
       yield* start(5);
       yield* sql`UPDATE manager_phases SET accepted=1`;
-      yield* start(6);
+      yield* start(6, secondClaim);
       yield* sql`UPDATE projection_turns SET state='running',turn_id='two' WHERE thread_id='second'`;
       yield* adopt(7, { delivery: "unknown" });
       assert.deepEqual(
@@ -184,7 +198,7 @@ it.effect("does not promote a held or stopped result or replay a receipted reque
     ]);
     yield* sql`UPDATE manager_phases SET stopped=NULL,accepted=1`;
     yield* sql`INSERT INTO orchestration_command_receipts VALUES (${id})`;
-    yield* start(4);
+    yield* start(4, secondClaim);
     assert.deepEqual(yield* sql`SELECT attempt FROM manager_phases`, [{ attempt: null }]);
   }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
 );
@@ -195,7 +209,7 @@ it.effect("keeps the first receipt for a request and rejects ambiguous adoptions
     yield* result(2, { delivery: "stale" });
     yield* result(3, { delivery: "replay" });
     yield* sql`UPDATE manager_phases SET accepted=1`;
-    yield* start(4);
+    yield* start(4, secondClaim);
     yield* sql`UPDATE projection_turns SET state='running',turn_id='two' WHERE thread_id='second'`;
     yield* sql`INSERT INTO projection_turns VALUES ('second',${id},'another','running',null)`;
     yield* adopt(5, { delivery: "original" });
@@ -203,5 +217,18 @@ it.effect("keeps the first receipt for a request and rejects ambiguous adoptions
       yield* sql`SELECT trigger_sequence,trigger_delivery,adopted_sequence FROM manager_phases`,
       [{ trigger_sequence: 2, trigger_delivery: "stale", adopted_sequence: null }],
     );
+  }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+);
+
+it.effect("leaves a single start unavailable without a matching authoritative claim", () =>
+  Effect.gen(function* () {
+    const { sql, start } = yield* fixture;
+    yield* sql`UPDATE manager_phases SET accepted=1`;
+    const event = yield* start(2);
+    yield* recordPhaseEvent(sql, event, { ...secondClaim, decisionId: "different" });
+    yield* recordPhaseEvent(sql, event, { ...secondClaim, attempt: 0 });
+    assert.deepEqual(yield* sql`SELECT attempt,attempt_sequence FROM manager_phases`, [
+      { attempt: null, attempt_sequence: null },
+    ]);
   }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
 );

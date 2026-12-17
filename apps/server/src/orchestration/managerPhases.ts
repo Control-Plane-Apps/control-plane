@@ -8,7 +8,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
-import { phaseDelivery, recordPhaseAttempt } from "./managerPhaseProvenance.ts";
+import { type PhaseClaim, phaseDelivery, recordPhaseAttempt } from "./managerPhaseProvenance.ts";
 import { makeAgentPushQueries } from "./agentPushes.ts";
 import {
   agentStopId,
@@ -20,16 +20,23 @@ import {
 
 // Pair only an exact completed request with a bound assignment. A result
 // append and an accepted turn are not proof that the next worker started.
-export const recordPhaseEvent = (sql: SqlClient.SqlClient, event: OrchestrationEvent) =>
+export const recordPhaseEvent = (
+  sql: SqlClient.SqlClient,
+  event: OrchestrationEvent,
+  claim?: PhaseClaim,
+) =>
   Effect.gen(function* () {
     if (event.metadata.historyImport) return;
     if (event.type === "thread.turn-start-requested") {
       if (
+        claim &&
+        Number.isSafeInteger(claim.attempt) &&
+        claim.attempt > 0 &&
         event.payload.messageId.startsWith(MANAGER_PHASE_PREFIX) &&
         String(event.commandId) === String(event.payload.messageId) &&
         event.aggregateId === event.payload.threadId
       )
-        yield* recordPhaseAttempt(sql, event);
+        yield* recordPhaseAttempt(sql, event, claim);
       return;
     }
     if (event.type === "thread.session-set") {
