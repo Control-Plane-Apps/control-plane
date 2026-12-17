@@ -2,11 +2,11 @@
 
 Provision the boot-bound peer file {boot, bookings: {}} alongside the inactive
 envelope only after a verified empty start. Never recreate it on recovery.
-The owner's atomic private policy in /run/<key>-agent-policy.json supplies
-boot, mono, server [pid,start], environmentId, publicationDirectory, ledger,
-ledgerIdentity [dev,ino], profiles, drainedPeers, processRoots and reservationId.
-profiles maps SHA256 of NUL-separated memcap arguments after -- (including
-trailing NUL, excluding volatile launch generation) to measured peak millicores.
+The supervisor atomically replaces the single private owner config at POLICY.
+It supplies mono, publicationDirectory, ledger, ledgerIdentity, reservationId,
+drainedPeers and profiles in addition to the publisher fields. Profiles map
+command digests to explicitly approved capture pins. Capturing a window grants
+nothing. Only the supervisor can select representative observations.
 drainedPeers lists booking IDs whose entire process trees the owner verified
 drained. A missing watchdog alone cannot release either resource.
 """
@@ -14,13 +14,16 @@ from contextlib import closing
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
+import stat
 import time
 import uuid
 
 import agent_capacity_office as office
 import agent_capacity_scheduler as scheduler
+import agent_capacity_processes as processes
 import office_launch_broker as broker
 
 require = scheduler.require
@@ -30,10 +33,47 @@ POLICY = Path(f"/run/{key}-agent-policy.json")
 PEERS = Path(f"/run/{key}-agent-peers.json")
 
 
-def policy():
-    data = json.loads(office.read(POLICY))
+def private_bytes(path):
+    with office.opened(path) as stream:
+        meta = os.fstat(stream.fileno())
+        require(meta.st_nlink == 1 and not meta.st_mode & 0o077)
+        raw = stream.read(1024 ** 2)
+        require(len(raw) < 1024 ** 2)
+        return raw
+
+
+def unique(items):
+    result = dict(items)
+    require(len(result) == len(items))
+    return result
+
+
+def validate_policy(data, grant):
+    start, end = office.uint(data["sampledAt"]), office.uint(data["expiresAt"])
+    require(start <= time.time_ns() // 1_000_000 < end <= start + 6000)
     scheduler.fresh(data, office.BOOT.read_text().strip())
+    require(data["machine"] == local.machine and data["supervised"] is True
+            and processes._name(data["environmentId"])
+            and type(data["drainedPeers"]) is list)
+    server = processes._identity(data["processServer"])
+    require(data["server"] == [server["pid"], int(server["start"])]
+            and all(type(n) is int for n in data["server"]))
+    processes._roots(data["processRoots"])
+    if grant:
+        office.owner_gates(data)
+        require(data["hold"] is None and office.service_cpus(data["server"]))
     return data
+
+
+def policy(grant=True):
+    return validate_policy(json.loads(private_bytes(POLICY), object_pairs_hook=unique), grant)
+
+
+def publish_policy(config):
+    """Called only by the root supervisor under admit.lock, including on hold."""
+    require(os.geteuid() == 0)
+    office.trusted(POLICY.parent, stat.S_ISDIR)
+    scheduler.persist(POLICY, config, lambda: validate_policy(config, False))
 
 
 def capabilities():
@@ -68,12 +108,12 @@ def outstanding(prune=False):
     dead = {token for token, row in data["bookings"].items()
             if identity(row["watchdog"][0]) != row["watchdog"]}
     if dead:
-        evidence = policy()
+        evidence = policy(grant=False)
         require(dead <= set(evidence["drainedPeers"]))
         for token in dead:
             del data["bookings"][token]
         if prune:
-            scheduler.persist(PEERS, data, lambda: scheduler.fresh(evidence, data["boot"]))
+            scheduler.persist(PEERS, data, lambda: require(policy(grant=False) == evidence))
     return data["bookings"]
 
 
@@ -109,8 +149,7 @@ def binding(data):
 def capacity(config, previous):
     data = policy()
     server = data["server"]
-    require(data["environmentId"] == config["environmentId"]
-            and data["publicationDirectory"] == config["publicationDirectory"])
+    require(data == config)
     bound = binding(data)
     require(previous.get("released") or previous["authorityHash"] == bound)
     d = office.installed(key, "demand", office.HOSTS[local.machine][2])
@@ -131,9 +170,123 @@ def capacity(config, previous):
 
 
 def profile_hash(args):
-    if len(args) >= 5 and args[2] == bytes(local.directory / "office_launch.py") and args[3] == b"--reserved":
+    require(len(args) >= 2 and args[0] and args[-1] == b"")
+    if len(args) >= 6 and args[2] == bytes(local.directory / "office_launch.py") and args[3] == b"--reserved":
+        require(args[:2] == [b"/usr/bin/python3", b"-IB"] and re.fullmatch(b"[0-9a-f]{32}", args[4]))
         args = args[:4] + args[5:]
     return hashlib.sha256(b"\0".join(args)).hexdigest()
+
+
+def command(pid):
+    args = Path("/proc", str(pid), "cmdline").read_bytes().split(b"\0")
+    require(len(args) > 6 and args[1] == bytes(local.directory / "memcap") and args[4] == b"--")
+    return profile_hash(args[5:])
+
+
+def capture_history(expires_at):
+    """Return a candidate processHistory pin for explicit supervisor review."""
+    require(os.geteuid() == 0)
+    data = policy()
+    require(data["processRoots"])
+    window = processes.sample(data, time.time_ns() // 1_000_000, processes._Linux())
+    require(office.uint(expires_at) > time.time_ns() // 1_000_000)
+    name = uuid.uuid4().hex
+    path = measurement_path(name)
+    record = dict(window, measurement=name, expiresAt=expires_at, server=data["server"])
+    scheduler.persist(path, record, lambda: require(policy() == data))
+    return dict(path=str(path), sha256=hashlib.sha256(private_bytes(path)).hexdigest())
+
+
+def publication_policy():
+    data = policy()
+    pins = data["processHistory"]
+    require(type(pins) is list and pins)
+    for pin in pins:
+        path = Path(pin["path"])
+        require(path == measurement_path(path.stem.rsplit("-", 1)[-1]))
+        raw = private_bytes(path)
+        require(hashlib.sha256(raw).hexdigest() == pin["sha256"])
+        window = json.loads(raw, object_pairs_hook=unique)
+        require(measurement_path(window["measurement"]) == path
+                and all(window[k] == data[k] for k in ("machine", "boot", "environmentId", "server"))
+                and office.uint(window["expiresAt"]) > time.time_ns() // 1_000_000)
+    return data
+
+
+def capture(pid, start):
+    """Root supervisor samples an existing memcap tree, outside admit.lock."""
+    require(os.geteuid() == 0)
+    data = policy()
+    reader = processes._Linux()
+    watcher = dict(pid=processes._pid(pid), start=str(office.uint(start)))
+    digest = command(pid)
+    roots = [watcher]
+    server = data["processServer"]
+    began = time.monotonic_ns()
+    first = processes._snapshot(reader, server, roots)
+    time.sleep(.25)
+    last = processes._snapshot(reader, server, roots)
+    end = time.monotonic_ns()
+    rows = processes._processes(roots, first, last)
+    require(len(rows) > 1 and command(pid) == digest and policy() == data)
+    record = dict(machine=local.machine, boot=data["boot"], environmentId=data["environmentId"],
+                  server=data["server"], command=digest, watcher=watcher, began=began, end=end,
+                  ticksPerSecond=reader.rate, processes=rows)
+    name = uuid.uuid4().hex
+    path = measurement_path(name)
+    scheduler.persist(path, record, lambda: require(policy() == data))
+    return dict(id=name, sha256=hashlib.sha256(private_bytes(path)).hexdigest())
+
+
+def measurement_path(name):
+    require(uuid.UUID(hex=name).hex == name)
+    return POLICY.with_name(f"{key}-agent-measurement-{name}.json")
+
+
+def measured(data, digest, peak):
+    pins = data["profiles"][digest]
+    require(type(pins) is list and pins and office.uint(peak) > 0)
+    required = 0
+    for pin in pins:
+        raw = private_bytes(measurement_path(pin["id"]))
+        require(hashlib.sha256(raw).hexdigest() == pin["sha256"])
+        record = json.loads(raw, object_pairs_hook=unique)
+        require(all(record[k] == data[k] for k in ("machine", "boot", "environmentId", "server"))
+                and record["command"] == digest)
+        end = office.uint(record["end"])
+        elapsed = end - office.uint(record["began"])
+        rate = office.uint(record["ticksPerSecond"])
+        require(250_000_000 <= elapsed <= 6_000_000_000 and rate == os.sysconf("SC_CLK_TCK")
+                and end <= time.monotonic_ns() < office.uint(pin["expiresMonoNs"]))
+        rows = record["processes"]
+        watcher = processes._identity(record["watcher"])
+        require(len(rows) > 1 and processes._identity(rows[0]) == watcher)
+        seen = {}
+        ticks = before = after = 0
+        for row in rows:
+            current = processes._identity(row)
+            old = row["before"]
+            require(current["pid"] not in seen and old["start"] == current["start"]
+                    and (row["parent"] is None if not seen else
+                         seen[row["parent"]["pid"]] == row["parent"]))
+            seen[current["pid"]] = current
+            delta = office.uint(row["cpu"]) - office.uint(old["cpu"])
+            require(delta >= 0)
+            ticks += delta
+            before += processes._number(old["rssBytes"], 1)
+            after += processes._number(row["rssBytes"], 1)
+        require(ticks > 0 and max(before, after) <= peak)
+        denominator = rate * elapsed
+        required = max(required, (ticks * 10**12 + denominator - 1) // denominator)
+    return required
+
+
+def peer_authority(data, receipt):
+    if receipt.get("released") is True:
+        return
+    require(not receipt.get("cancelling") and receipt["validUntilMono"] > time.monotonic()
+            and all(receipt[k] == data[k] for k in ("environmentId", "server", "envelope", "reservationId"))
+            and binding(data) == receipt["authorityHash"])
 
 
 def book_peer(pid, peak, inventory):
@@ -142,19 +295,21 @@ def book_peer(pid, peak, inventory):
     data = policy()
     watcher = identity(pid)
     require(watcher and inventory["unknown"] is False and inventory["boot"] == data["boot"])
-    args = Path("/proc", str(pid), "cmdline").read_bytes().split(b"\0")
-    require(len(args) > 5 and args[4] == b"--"
-            and os.sched_getaffinity(pid) >= office.service_cpus(data["server"]))
-    required = office.uint(data["profiles"][profile_hash(args[5:])])
+    peer_authority(data, inventory["agentEnvelope"])
+    require(os.sched_getaffinity(pid) >= office.service_cpus(data["server"]))
+    digest = command(pid)
+    required = measured(data, digest, peak)
     rows = outstanding(prune=True)
     require(not any(row["watchdog"] == watcher for row in rows.values()))
     idle = measure(data["server"], rows)
     require(0 < required <= office.peer_cpu(idle, inventory))
-    rows[uuid.uuid4().hex] = dict(watchdog=watcher, millicores=required, bytes=peak)
+    rows[uuid.uuid4().hex] = dict(watchdog=watcher, millicores=required, bytes=peak, command=digest,
+                                  profiles=data["profiles"][digest])
 
     def verify():
         scheduler.fresh(data, inventory["boot"])
-        require(identity(pid) == watcher and policy() == data)
+        require(identity(pid) == watcher and policy() == data and command(pid) == digest
+                and measured(data, digest, peak) == required)
 
     scheduler.persist(PEERS, dict(boot=data["boot"], bookings=rows), verify)
     return True
@@ -165,7 +320,12 @@ def booking(watcher):
     current = identity(pid)
     rows = outstanding()
     row, = [item for item in rows.values() if item["watchdog"] == current]
-    require(row["bytes"] == peak)
+    data = policy()
+    peer_authority(data, office.receipt(local.machine, allow_released=True))
+    digest = command(pid)
+    require(row["bytes"] == peak and row["command"] == digest
+            and row["profiles"] == data["profiles"][digest]
+            and measured(data, digest, peak) == row["millicores"])
     return rows, row
 
 
@@ -173,7 +333,7 @@ def launch_capacity(pid, watcher):
     data = policy()
     rows, row = booking(watcher)
     idle = measure(data["server"], rows, row["watchdog"])
-    scheduler.fresh(data, office.BOOT.read_text().strip())
+    require(policy() == data)
     return dict(boot=data["boot"], safe=True, mono=time.monotonic(),
                 idleMillicores=idle, requiredMillicores=row["millicores"])
 
@@ -192,7 +352,7 @@ def proof(receipt, **values):
 
 
 def authority(receipt):
-    data = policy()
+    data = policy(grant=False)
     require(binding(data) == receipt["authorityHash"]
             and data["environmentId"] == receipt["environmentId"]
             and data["reservationId"] == receipt["reservationId"]

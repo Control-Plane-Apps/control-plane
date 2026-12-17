@@ -219,6 +219,9 @@ def main():
                 group = pwd.getpwnam("cpagent").pw_gid
                 require(os.geteuid() == 0 and directory.stat().st_gid == group and group != 0,
                         "expected root-owned service publication directory")
+            def load():
+                return read_config(args.config)
+
             collect = sibling("agent_capacity_processes").collect
             if args.machine.startswith("Office"):
                 office = sibling("agent_capacity_office")
@@ -232,12 +235,14 @@ def main():
                     else:
                         scheduler.handback(args.handback)
                     return 0
+                require(Path(args.config) == scheduler.host.POLICY, "wrong Office policy feed")
+                load = scheduler.host.publication_policy
                 args.node = str(Path(args.node).resolve(strict=True))
                 office.check_evaluator(args.node)
 
                 def acquire(config):
                     def authority():
-                        latest = read_config(args.config)
+                        latest = load()
                         require(latest == config, "owner policy changed")
                         validate(latest, target, now_ms())
 
@@ -249,7 +254,7 @@ def main():
                 acquire = partial(reserve_mac, ledger=directory / "state.sqlite")
             while True:
                 try:
-                    decision = refresh(directory, target, lambda: read_config(args.config),
+                    decision = refresh(directory, target, load,
                                        acquire, collect, lambda t, s: evaluate(args.node, t, s))
                 except Exception as error:
                     # Avoid logging owner data, process identities and command arguments.

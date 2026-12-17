@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import capacity_policy_fixture as evidence_fixture
 import agent_capacity_office as office
 import agent_capacity_scheduler as scheduler
 import office_launch_broker as broker
@@ -21,6 +22,7 @@ class OuterGrant(unittest.TestCase):
         self.addCleanup(stack.close)
         root = Path(stack.enter_context(TemporaryDirectory()))
         stack.enter_context(patch("socket.gethostname", return_value="Office-1"))
+        stack.enter_context(patch("os.geteuid", return_value=0))
         spec = importlib.util.spec_from_file_location(
             "hooks", Path(scheduler.__file__).with_name("agent_capacity_hooks.py"))
         self.hooks = hooks = importlib.util.module_from_spec(spec)
@@ -38,7 +40,7 @@ class OuterGrant(unittest.TestCase):
         modules = dict(agent_capacity_hooks=hooks, agent_capacity_scheduler=scheduler)
         stack.enter_context(patch.object(office, "BOOT", boot))
         stack.enter_context(patch.object(office, "receipt_path", return_value=receipt))
-        stack.enter_context(patch.object(office, "trusted", side_effect=lambda path: path.stat()))
+        stack.enter_context(patch.object(office, "trusted", side_effect=lambda path, *args: path.stat()))
         stack.enter_context(patch.object(office, "installed", side_effect=lambda key, name: modules[name]))
         stack.enter_context(patch.object(scheduler, "paths", return_value=(lock, receipt)))
         # Installed source attestation is outside this isolated grant test.
@@ -48,7 +50,8 @@ class OuterGrant(unittest.TestCase):
         stack.enter_context(patch("os.sched_getaffinity", return_value={0}))
         stack.enter_context(patch.object(office, "counters", side_effect=self.counters))
         stack.enter_context(patch.object(hooks, "time", sleep=lambda _: None,
-                                  monotonic=time.monotonic))
+                                  monotonic=time.monotonic, time_ns=time.time_ns,
+                                  monotonic_ns=time.monotonic_ns))
         self.tick = 0
         self.free = 1000
         self.proc = root / "proc"
@@ -74,9 +77,11 @@ class OuterGrant(unittest.TestCase):
         return self.tick / 4, {0: (1000 * self.tick, self.free * self.tick)}, {0}, [], 0
 
     def policy(self, *drained):
-        self.hooks.POLICY.write_text(json.dumps(dict(
-            boot="boot", mono=time.monotonic(), server=[1, 2], drainedPeers=drained,
-            profiles={hashlib.sha256(self.command).hexdigest(): 500})))
+        data = evidence_fixture.policy(self.hooks, "boot", [2, 2])
+        digest = hashlib.sha256(self.command).hexdigest()
+        data.update(drainedPeers=list(drained),
+                    profiles=evidence_fixture.profile(self.hooks, data, digest, 500))
+        self.hooks.publish_policy(data)
 
     def inventory(self):
         return self.hooks.protect_inventory(dict(boot="boot", unknown=False))
@@ -119,3 +124,10 @@ class OuterGrant(unittest.TestCase):
         row, = rows.values()
         self.assertEqual(row["watchdog"], [10, 43])
         self.assertEqual(broker.reserve_cpu_locked(20, (10, office.G), self.inventory()), 500)
+
+    def test_replaced_approval_cannot_reuse_watchdog(self):
+        self.grant(10)
+        self.policy()
+        with self.assertRaises(ValueError):
+            broker.reserve_cpu_locked(20, (10, office.G), self.inventory())
+        self.assertEqual(len(self.hooks.peers()["bookings"]), 1)
