@@ -8,19 +8,25 @@ import { useId, useState } from "react";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 
-const maxima = { total: MAX_PEER_MESSAGES, perSender: MAX_PEER_MESSAGES_PER_SENDER };
+const LEGACY_MAX_TOTAL = 100;
 
 function fields(value: PeerMessageLimits = DEFAULT_PEER_MESSAGE_LIMITS) {
   return { total: String(value.total), perSender: String(value.perSender) };
 }
 
 export function ProjectPeerLimits({
+  maxTotal = LEGACY_MAX_TOTAL,
   value,
   save,
 }: {
+  maxTotal: number | undefined;
   value: PeerMessageLimits | undefined;
   save: (next: PeerMessageLimits | null) => Promise<boolean>;
 }) {
+  const maxima = {
+    total: Math.min(maxTotal, MAX_PEER_MESSAGES),
+    perSender: MAX_PEER_MESSAGES_PER_SENDER,
+  };
   const errorId = useId();
   const [draft, setDraft] = useState(() => fields(value));
   const [saving, setSaving] = useState(false);
