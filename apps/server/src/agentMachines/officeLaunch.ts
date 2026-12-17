@@ -36,11 +36,46 @@ class OfficeLaunchError extends Data.TaggedError("OfficeLaunchError")<{
 
 const python = "/usr/bin/python3";
 
+export function runOfficePreflight(args: readonly string[]) {
+  return Effect.gen(function* () {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const termination = { forceKillAfter: "500 millis" } as const;
+    const child = yield* spawner.spawn(
+      ChildProcess.make(python, args, {
+        cwd: "/",
+        env: { PATH: "/usr/bin:/bin" },
+        extendEnv: false,
+        stdin: "ignore",
+        detached: true,
+        ...termination,
+      }),
+    );
+    const drain = (output: typeof child.stdout) => {
+      let bytes = 0;
+      return Stream.runForEach(output, (chunk) => {
+        bytes += chunk.byteLength;
+        return bytes > 4096
+          ? Effect.fail(
+              new OfficeLaunchError({ message: "Office preflight output exceeded limit." }),
+            )
+          : Effect.void;
+      });
+    };
+    const [code] = yield* Effect.all([child.exitCode, drain(child.stdout), drain(child.stderr)], {
+      concurrency: "unbounded",
+    }).pipe(
+      // A launcher can exit while a descendant still holds its output pipes open.
+      // Scoped release alone skips an already exited leader.
+      Effect.onError(() => Effect.ignore(child.kill(termination))),
+    );
+    if (code !== 0) return yield* new OfficeLaunchError({ message: "Office preflight failed." });
+  });
+}
+
 function preflight({ machine, launcher, socket }: OfficeProfile) {
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const paths = yield* Path.Path;
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const directory = paths.dirname(launcher);
 
     // stat follows links. Require canonical paths and check trusted parents first.
@@ -71,29 +106,7 @@ function preflight({ machine, launcher, socket }: OfficeProfile) {
     }
     yield* verify(socket, "Socket", "Invalid Office broker socket.");
 
-    const child = yield* spawner.spawn(
-      ChildProcess.make(python, ["-IB", launcher, "--preflight", machine], {
-        cwd: "/",
-        env: { PATH: "/usr/bin:/bin" },
-        extendEnv: false,
-        stdin: "ignore",
-      }),
-    );
-    const drain = (output: typeof child.stdout) => {
-      let bytes = 0;
-      return Stream.runForEach(output, (chunk) => {
-        bytes += chunk.byteLength;
-        return bytes > 4096
-          ? Effect.fail(
-              new OfficeLaunchError({ message: "Office preflight output exceeded limit." }),
-            )
-          : Effect.void;
-      });
-    };
-    const [code] = yield* Effect.all([child.exitCode, drain(child.stdout), drain(child.stderr)], {
-      concurrency: "unbounded",
-    });
-    if (code !== 0) return yield* new OfficeLaunchError({ message: "Office preflight failed." });
+    yield* runOfficePreflight(["-IB", launcher, "--preflight", machine]);
   }).pipe(
     Effect.scoped,
     Effect.timeout("10 seconds"),
