@@ -4,9 +4,14 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 const sources = [
-  "agent_capacity_owner.py",
+  "agent_capacity_fence.py",
+  "agent_capacity_hooks.py",
+  "agent_capacity_initialize.py",
   "agent_capacity_office.py",
+  "agent_capacity_owner.py",
   "agent_capacity_processes.py",
+  "agent_capacity_scheduler.py",
+  "agent_capacity_supervisor.py",
   "office_launch.py",
   "office_launch_broker.py",
   "office-121c-launch.patch",

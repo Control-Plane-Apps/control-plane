@@ -60,9 +60,14 @@ function checkArchive(fixture) {
   NodeAssert.match(manifest.prerequisites.installation, /121C/);
   NodeAssert.deepEqual(NodeFS.readdirSync(extracted).sort(), [
     "agent-demand.ts",
+    "agent_capacity_fence.py",
+    "agent_capacity_hooks.py",
+    "agent_capacity_initialize.py",
     "agent_capacity_office.py",
     "agent_capacity_owner.py",
     "agent_capacity_processes.py",
+    "agent_capacity_scheduler.py",
+    "agent_capacity_supervisor.py",
     "manifest.json",
     "node_modules",
     "office-121c-launch.patch",
