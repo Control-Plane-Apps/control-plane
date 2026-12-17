@@ -1,3 +1,5 @@
+import { AgentAdmission } from "../../agentMachines/admission.ts";
+import { managerPhases } from "../managerPhases.ts";
 import * as AgentCompletionReactor from "../AgentCompletionReactor.ts";
 import { ledgerMemoryDirs } from "../../provider/projectMemory.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
@@ -196,6 +198,7 @@ describe("ProviderCommandReactor", () => {
   });
 
   async function createHarness(input?: {
+    readonly admission?: Layer.Layer<AgentAdmission>;
     readonly planFolders?: { old: string; next: string };
     readonly baseDir?: string;
     readonly initialTitle?: string;
@@ -440,6 +443,7 @@ describe("ProviderCommandReactor", () => {
     };
 
     const orchestrationLayer = OrchestrationEngineLive.pipe(
+      Layer.provide(input?.admission ?? Layer.empty),
       Layer.provide(OrchestrationProjectionSnapshotQueryLive),
       Layer.provide(ThreadBackgroundLiveness.layer),
       Layer.provide(ThreadPlanProgress.layer),
@@ -719,6 +723,159 @@ describe("ProviderCommandReactor", () => {
       },
     };
   }
+
+  effectIt.effect.each(["before claim", "during startup", "unchanged"] as const)(
+    "checks approved phase ownership at provider delivery (%s)",
+    (timing) =>
+      Effect.gen(function* () {
+        const starting = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const outcome = yield* Deferred.make<string>();
+        const harness = yield* Effect.promise(() =>
+          createHarness({
+            deferReactorStart: true,
+            admission: Layer.mock(AgentAdmission)({
+              refill: { notify: Effect.void, retry: (attempt) => attempt },
+              inspect: () =>
+                Effect.succeed({
+                  offer: { environmentId: "local", expiresAt: 9999999999999, headroom: 1 },
+                  peak: { bytes: 1, millicores: 1 },
+                }),
+              reserve: () => Effect.succeed(() => Effect.succeed(null)),
+              reconcile: () => Effect.succeed(false),
+            }),
+            startSessionEffect: (session) =>
+              Deferred.succeed(starting, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.as(session),
+              ),
+            afterStartFailure: () => Deferred.succeed(outcome, "failed").pipe(Effect.asVoid),
+          }),
+        );
+        const projectId = asProjectId("project-1");
+        const coordinator = ThreadId.make("thread-1");
+        const replacement = ThreadId.make("replacement");
+        const managerId = ThreadId.make("manager");
+        const threadId = ThreadId.make("worker");
+        const createdAt = "2026-01-01T00:00:00.000Z";
+        const { dispatch } = harness.engine;
+        harness.sendTurn.mockImplementation(() =>
+          Deferred.succeed(outcome, "sent").pipe(
+            Effect.as({ threadId, turnId: asTurnId("verified") }),
+          ),
+        );
+        const promote = (coordinatorThreadId: ThreadId) =>
+          dispatch({
+            type: "project.meta.update",
+            commandId: CommandId.make("promote-" + coordinatorThreadId),
+            projectId,
+            assistant: { coordinatorThreadId },
+          });
+        yield* promote(coordinator);
+        for (const id of [replacement, managerId, threadId]) {
+          yield* dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-" + id),
+            threadId: id,
+            projectId,
+            title: id,
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+            interactionMode: "default",
+            runtimeMode: "approval-required",
+            branch: null,
+            worktreePath: null,
+            createdByThreadId: id === threadId ? managerId : coordinator,
+            createdAt,
+          });
+        }
+        yield* dispatch({
+          type: "thread.pin",
+          commandId: CommandId.make("pin"),
+          threadId: managerId,
+        });
+        const grant = {
+          projectId,
+          managerId,
+          nextWorkerId: threadId,
+          destinationId: "local",
+          assignmentId: "audit",
+          phaseId: "verify",
+          action: "Verify",
+          results: [],
+        };
+        yield* dispatch(
+          {
+            type: "thread.turn.start",
+            commandId: CommandId.make("decision"),
+            threadId: coordinator,
+            message: {
+              messageId: asMessageId("approval"),
+              role: "user",
+              text: "Approve",
+              attachments: [],
+            },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            createdAt,
+          },
+          { managerPhaseApproval: grant },
+        );
+        const sql = yield* Effect.promise(() =>
+          harness.runEffect(Effect.service(SqlClient.SqlClient)),
+        );
+        const phases = managerPhases(sql);
+        const [entry] = yield* phases.evidence(projectId, coordinator);
+        if (!entry) throw new Error("Missing phase");
+        const messageId = asMessageId(entry.requestId);
+        const source = {
+          kind: "agent",
+          threadId: managerId,
+          threadTitle: "manager",
+          replyPath: [managerId],
+          replyTo: managerId,
+        } as const;
+        expect(yield* phases.bind(messageId, projectId, threadId, grant.action, source)).toBe(true);
+        expect(yield* phases.reason(messageId)).toBeNull();
+        yield* Effect.promise(harness.startReactor);
+        if (timing === "before claim") yield* promote(replacement);
+        const start = dispatch(
+          {
+            type: "thread.turn.start",
+            commandId: CommandId.make(messageId),
+            threadId,
+            message: { messageId, role: "user", text: grant.action, source, attachments: [] },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            createdAt,
+          },
+          { managerPhaseStart: true },
+        );
+        const claims = sql`SELECT attempt FROM manager_phase_claims WHERE request_id=${messageId}`;
+        if (timing === "before claim") {
+          expect(yield* Effect.flip(start)).toMatchObject({
+            _tag: "AgentCapacityDeferred",
+            detail: "Project ownership changed or archived",
+          });
+          expect(yield* claims).toEqual([]);
+          return;
+        }
+        yield* start;
+        yield* Deferred.await(starting);
+        expect(yield* claims).toEqual([{ attempt: 1 }]);
+        if (timing === "during startup") yield* promote(replacement);
+        yield* Deferred.succeed(release, undefined);
+        expect(yield* Deferred.await(outcome)).toBe(timing === "unchanged" ? "sent" : "failed");
+        expect(harness.sendTurn).toHaveBeenCalledTimes(timing === "unchanged" ? 1 : 0);
+        if (timing === "during startup") {
+          expect(yield* claims).toEqual([{ attempt: 1 }]);
+          expect(yield* phases.waiting(projectId)).toEqual([]);
+          expect(
+            yield* sql`SELECT 1 FROM projection_turns WHERE pending_message_id=${messageId}
+            AND state='pending'`,
+          ).toEqual([]);
+        }
+      }),
+  );
 
   effectIt.effect.each(["new", "ready", "stopped"] as const)(
     "handles sign-out for a %s thread before worktree repair, text helpers, or startup",
