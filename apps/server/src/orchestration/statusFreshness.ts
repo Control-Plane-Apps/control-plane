@@ -38,20 +38,24 @@ const EVENT_TEXT: Record<AgentLifecycleEvent, string> = {
 
 /**
  * The prompt to update the rows that list an agent, or undefined when none
- * does. Names each row by title and id so the coordinator can write it.
+ * does. Delayed evidence must not name a potentially reassigned row.
  */
 export function agentStatusReminder(
   statuses: ReadonlyArray<ProjectStatus> | null | undefined,
   agentId: string,
   event: AgentLifecycleEvent,
+  delayed = false,
 ): string | undefined {
   const rows = openStatusesForAgent(statuses, agentId);
   if (rows.length === 0) return undefined;
+  const review =
+    "Use cp_status_list to verify the current assignment, request and unchanged row revision before any cp_status_set. If uncertain, leave Status unchanged. Escalate unresolved failures and approvals separately.";
+  if (delayed) return EVENT_TEXT[event] + ". " + review;
   const named = rows
     .map((status) => `"${status.title}" [status:${status.id}] (${status.state})`)
     .join(", ");
   const plural = rows.length > 1;
-  return `${EVENT_TEXT[event]}, and ${plural ? "these Status workstreams list" : "Status workstream"} ${named} ${plural ? "it" : "lists it"}. Update ${plural ? "them" : "it"} with cp_status_set now: use kind done, queued or waiting (with waitingOn), or link the agent that takes over. A working row with no agent running shows the user as Stalled.`;
+  return `${EVENT_TEXT[event]}, and ${plural ? "these Status workstreams list" : "Status workstream"} ${named} ${plural ? "it" : "lists it"}. ${review}`;
 }
 
 export const STATUS_BOARD_SOFT_CAP = 15;
