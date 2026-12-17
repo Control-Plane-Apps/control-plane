@@ -1,3 +1,4 @@
+import * as NodeURL from "node:url";
 import * as NodeZlib from "node:zlib";
 
 import react, { reactCompilerPreset } from "@vitejs/plugin-react";
@@ -75,6 +76,11 @@ const unitTestProject = {
   extends: true,
   test: {
     name: "unit",
+    alias: {
+      "@t3tools/client-runtime/testing/s4-journey": NodeURL.fileURLToPath(
+        new URL("../../packages/client-runtime/src/testing/s4Journey.ts", import.meta.url),
+      ),
+    },
     include: ["src/**/*.test.{ts,tsx}"],
     // The web runtime suite exercises auth bootstrap, saved environments,
     // and websocket subscription lifecycles. Under the full monorepo test

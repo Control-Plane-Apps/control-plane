@@ -4,8 +4,7 @@
   "type": "module",
   "exports": {
     "./testing/s4-journey": {
-      "types": "./src/testing/s4Journey.ts",
-      "default": "./src/testing/s4Journey.ts"
+      "types": "./src/testing/s4Journey.ts"
     },
     "./claude-plans": {
       "types": "./src/claudePlans.ts",
