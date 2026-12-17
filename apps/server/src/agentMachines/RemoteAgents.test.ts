@@ -417,6 +417,38 @@ describe("remote revision delivery", () => {
 });
 
 describe("RemoteAgents.reserve and start", () => {
+  it.effect("pins the pending placement when authority is revoked after marking dispatch", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      const input = createInput();
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const { record } = yield* remote.reserve(input);
+          const revoked = new RemoteAgentError({ detail: "Caller lost authority" });
+          const recheck = Effect.gen(function* () {
+            const current = Option.getOrThrow(yield* remote.get(record.threadId));
+            if (current.createAttempted) return yield* revoked;
+          });
+          expect(yield* Effect.flip(remote.start(input, record, recheck))).toBe(revoked);
+          expect(peer.commands).toEqual([]);
+          const pending = { ...record, state: "pending", createAttempted: true };
+          expect(yield* store.list).toEqual([pending]);
+
+          const retry = yield* remote.reserve(input);
+          expect(retry).toEqual({ existed: true, record: pending });
+          const started = yield* remote.start(input, retry.record, Effect.void);
+          expect(started.state).toBe("open");
+          expect(peer.commands.map((command) => command.type)).toEqual([
+            "thread.create",
+            "thread.turn.start",
+          ]);
+        }),
+      );
+    }),
+  );
+
   for (const manager of [false, true]) {
     it.effect(`refuses stale creation retries under the lock (manager: ${manager})`, () =>
       Effect.gen(function* () {
