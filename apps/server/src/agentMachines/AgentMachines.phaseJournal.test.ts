@@ -127,6 +127,7 @@ const machinesLayer = (reader: typeof TurnoverReader.Service) =>
 const journal = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* migrate;
+  yield* sql`CREATE TABLE project_move_fences(project_id TEXT PRIMARY KEY NOT NULL, move_id TEXT NOT NULL)`;
   yield* sql`CREATE TABLE projection_projects(project_id,deleted_at,assistant_json)`;
   yield* sql`INSERT INTO projection_projects VALUES (${projectId},null,'{"coordinatorThreadId":"coordinator"}')`;
   yield* sql`CREATE TABLE projection_threads(thread_id,project_id,pinned_at,deleted_at,archived_at)`;
@@ -263,11 +264,10 @@ it.effect(
           return machine?.activity?.turnover;
         });
         expect(yield* check).toBeUndefined();
-        // Counterfactual controls only. Neither field is provided by the current journal.
+        // Synthetic controls only. The recorded events supplied neither claims nor delivery metadata.
         yield* sql`UPDATE orchestration_events SET metadata_json='{"delivery":"original"}' WHERE sequence IN (5,6)`;
         expect(yield* check).toBeUndefined();
         yield* sql`UPDATE orchestration_events SET metadata_json='{}' WHERE sequence IN (5,6)`;
-        yield* sql`ALTER TABLE manager_phases ADD COLUMN attempt INTEGER`;
         yield* sql`UPDATE manager_phases SET attempt=CASE WHEN phase_id='compile' THEN 3 ELSE 7 END`;
         expect(yield* check).toBeUndefined();
         yield* sql`UPDATE orchestration_events SET metadata_json='{"delivery":"original"}' WHERE sequence=5`;
