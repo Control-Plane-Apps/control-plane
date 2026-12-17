@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { vi } from "vite-plus/test";
+import { afterEach, vi } from "vite-plus/test";
 import { ProjectId } from "@t3tools/contracts";
 import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import * as Effect from "effect/Effect";
@@ -16,11 +16,15 @@ import * as ServerSettings from "../serverSettings.ts";
 import { TerminalManager } from "../terminal/Manager.ts";
 import { makeGitVcsDriverCore } from "../vcs/GitVcsDriverCore.ts";
 import { AgentAdmission, evaluateCapacity } from "./admission.ts";
-import { AutomaticCheckout } from "./officeLaunch.ts";
+import { AutomaticCheckout, officeLaunch } from "./officeLaunch.ts";
 
+const hostname = vi.hoisted(() => vi.fn(() => "office-1"));
+afterEach(() => {
+  hostname.mockReset();
+});
 vi.mock("node:os", async (original) => ({
   ...(await original<typeof import("node:os")>()),
-  hostname: () => "office-1",
+  hostname,
 }));
 
 const demand = { bytes: 2 ** 30, millicores: 500 };
@@ -35,7 +39,7 @@ const refusals = [
   "generation changed",
 ] as const;
 
-function fixture(refusal: (typeof refusals)[number]) {
+function fixture(refusal: (typeof refusals)[number], machine = "Office-1") {
   let recovered = false;
   const atBroker = refusal === "broker denied" || refusal === "generation changed";
   const inspect = (id: string) =>
@@ -45,7 +49,7 @@ function fixture(refusal: (typeof refusals)[number]) {
       return evaluateCapacity(
         {
           environmentId: "host",
-          machine: state === "changed destination" ? "Office-2" : "Office-1",
+          machine: state === "changed destination" ? "Office-2" : machine,
           execution: { worker: true, manager: true, standing: true },
           state: state === "unsafe" ? "unsafe" : "admit",
           sampledAt: 100,
@@ -179,7 +183,72 @@ function fixture(refusal: (typeof refusals)[number]) {
   };
 }
 
+describe("Office launch command construction", () => {
+  for (const phase of ["checkout", "setup"] as const) {
+    it.effect(`constructs a guarded ${phase} command without invoking the broker`, () => {
+      const f = fixture("broker denied");
+      return Effect.gen(function* () {
+        const launch = yield* officeLaunch(
+          phase,
+          "/synthetic/tool",
+          ["two words"],
+          setup.projectId,
+        );
+        expect(launch).toEqual({
+          executable: "/usr/bin/python3",
+          args: [
+            "-IB",
+            "/usr/local/lib/office1-memory/office_launch.py",
+            phase,
+            "1",
+            phase === "setup" ? "30" : "5",
+            "--",
+            "/synthetic/tool",
+            "two words",
+          ],
+        });
+        expect(f.attempts).toEqual([]);
+        expect(f.write).not.toHaveBeenCalled();
+      }).pipe(Effect.provide(f.layer));
+    });
+  }
+});
+
 describe("Office automatic launch boundaries", () => {
+  for (const host of ["office-2", "nickpc"]) {
+    it.effect(`fails closed on ${host} without a supported broker even with a fresh offer`, () => {
+      hostname.mockReturnValue(host);
+      const f = fixture("missing", "Office-2");
+      f.recover();
+      return Effect.gen(function* () {
+        const git = yield* makeGitVcsDriverCore();
+        const runner = yield* Setup.make;
+        const checkoutResult = yield* git
+          .createWorktree(checkout)
+          .pipe(
+            Effect.provideService(AutomaticCheckout, { projectId: setup.projectId }),
+            Effect.result,
+          );
+        const setupResult = yield* Effect.result(runner.runForThread(setup));
+        expect(checkoutResult).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "GitCommandError" },
+        });
+        expect(setupResult).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "ProjectSetupScriptOperationError" },
+        });
+        expect(f.mutations).toEqual([]);
+        expect(f.attempts).toEqual([]);
+        expect(f.open).not.toHaveBeenCalled();
+        expect(f.write).not.toHaveBeenCalled();
+        expect(f.scripts).toEqual([]);
+        yield* git.createWorktree(checkout);
+        expect(f.mutations).toEqual(["manual"]);
+      }).pipe(Effect.provide(f.layer));
+    });
+  }
+
   for (const refusal of refusals) {
     it.effect(`refuses checkout on ${refusal} and permits a fresh request once`, () => {
       const f = fixture(refusal);
