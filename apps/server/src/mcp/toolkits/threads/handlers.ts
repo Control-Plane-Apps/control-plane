@@ -1,3 +1,4 @@
+import { answerClaim } from "../../../orchestration/managedClarification.ts";
 import { managerPhases } from "../../../orchestration/managerPhases.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import {
@@ -156,7 +157,7 @@ const make = Effect.gen(function* () {
             ? `cp-revision:${target}:${proof.editTurn}`
             : refusal
               ? `cp-clarification-retry:${refusal}`
-              : `cp-clarification:${target}:${proof.question}`,
+              : answerClaim(target, proof.question),
         ),
         activity: {
           id,
@@ -189,6 +190,7 @@ const make = Effect.gen(function* () {
     title: string,
     managedRequest?: "local" | RemoteAgentRecord,
     peer?: PeerTarget,
+    directTarget?: OrchestrationThreadShell,
   ) {
     // An accepted prompt is not an adoption. During the gap neither a
     // previous human turn nor a pending human prompt can reset ancestry.
@@ -289,6 +291,38 @@ const make = Effect.gen(function* () {
       return { route: { replyPath, clarificationOf: messageId } };
     }
     const assignment = agent?.clarificationOf;
+    if (
+      valid &&
+      managedRequest === "local" &&
+      directTarget?.id === target &&
+      active &&
+      messageId &&
+      assignment &&
+      !push &&
+      from === target &&
+      path.length === 2 &&
+      path[0] === sender.id &&
+      !agent?.replyTo &&
+      !agent?.handoffWorkerId &&
+      !agent?.linkedResult &&
+      !agent?.placementHome &&
+      !agent?.scheduleId &&
+      !agent?.revisionOf &&
+      messageId.startsWith(agentPeerMessageId(sender.id, target, ""))
+    ) {
+      const askingTurn = directTarget.session?.activeTurnId ?? null;
+      return {
+        answer: {
+          sender: sender.id,
+          target,
+          assignment,
+          question: messageId,
+          answeringTurn: active,
+          askingTurn,
+        },
+        route: { replyPath, ...(askingTurn ? { answerTurnId: askingTurn } : {}) },
+      };
+    }
     if (
       valid &&
       peer &&
@@ -1032,23 +1066,35 @@ const make = Effect.gen(function* () {
     };
     yield* toSendFailure(
       idle
-        ? engine.dispatch({
-            type: "thread.turn.start",
-            commandId: CommandId.make(agentDeliveryStartId(id)),
-            threadId: recipient.id,
-            message: { messageId: MessageId.make(id), role: "user", text, attachments: [], source },
-            runtimeMode: recipient.runtimeMode,
-            interactionMode: recipient.interactionMode,
-            createdAt,
-          })
+        ? engine.dispatch(
+            {
+              type: "thread.turn.start",
+              commandId: CommandId.make(agentDeliveryStartId(id)),
+              threadId: recipient.id,
+              message: {
+                messageId: MessageId.make(id),
+                role: "user",
+                text,
+                attachments: [],
+                source,
+              },
+              runtimeMode: recipient.runtimeMode,
+              interactionMode: recipient.interactionMode,
+              createdAt,
+            },
+            { localAgentSender: sender.id },
+          )
         : // Held: the AgentCompletionReactor starts it once the recipient is idle.
-          engine.dispatch({
-            type: "thread.message.user.append",
-            commandId: CommandId.make(id),
-            threadId: recipient.id,
-            message: { messageId: MessageId.make(id), text, attachments: [], source },
-            createdAt,
-          }),
+          engine.dispatch(
+            {
+              type: "thread.message.user.append",
+              commandId: CommandId.make(id),
+              threadId: recipient.id,
+              message: { messageId: MessageId.make(id), text, attachments: [], source },
+              createdAt,
+            },
+            { localAgentSender: sender.id },
+          ),
     );
     const coordinatorNotified = shouldNotify
       ? yield* notifyCoordinator(
@@ -1392,18 +1438,21 @@ const make = Effect.gen(function* () {
           target.id,
           target.title,
           route?.replyTo === sender.value.id ? "local" : undefined,
+          undefined,
+          workerId === null ? target : undefined,
         );
+        const answer = "answer" in reply ? reply.answer : undefined;
         const source: OrchestrationAgentMessageSource = {
           kind: "agent",
           threadId: sender.value.id,
           threadTitle: sender.value.title,
           ...reply.route,
           ...(workerId !== null ? { handoffWorkerId: workerId } : {}),
-          ...(route?.replyTo !== undefined ? { replyTo: route.replyTo } : {}),
+          ...(!answer && route?.replyTo !== undefined ? { replyTo: route.replyTo } : {}),
         };
         // A retry may see a busy worker because the first call started it. Use
         // one command receipt across both paths, scoped to the adopted request.
-        const queued = route !== null && !route.idle;
+        const queued = !answer && route !== null && !route.idle;
         const id = queued
           ? agentSendId(target.id, yield* randomUuid)
           : yield* mintId("agent-message", target.id);
@@ -1455,6 +1504,7 @@ const make = Effect.gen(function* () {
                   interactionMode: target.interactionMode,
                   createdAt,
                 },
+            { localAgentSender: sender.value.id, ...(answer ? { managedAnswer: answer } : {}) },
           ),
         );
         if (!parent) return { threadId: target.id, threadTitle: target.title, queued };

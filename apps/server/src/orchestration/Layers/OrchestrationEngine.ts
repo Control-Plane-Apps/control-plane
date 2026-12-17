@@ -1,3 +1,4 @@
+import { answerClaim, verifyManagedAnswer, type ManagedAnswer } from "../managedClarification.ts";
 import { issuePhaseClaim } from "../managerPhaseClaim.ts";
 import type { PhaseClaim } from "../managerPhaseProvenance.ts";
 import { permitsResultStatusWrite } from "../statusResultGuard.ts";
@@ -101,6 +102,8 @@ const isOrchestrationCommandIdConflictError = Schema.is(OrchestrationCommandIdCo
 const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 interface CommandEnvelope {
+  localAgentSender: ThreadId | undefined;
+  managedAnswer: ManagedAnswer | undefined;
   managerPhaseApproval: ManagerPhaseApproval | undefined;
   managerPhaseStart: boolean;
   metadata: OrchestrationDispatchMetadata | undefined;
@@ -522,12 +525,18 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         // Stamp the dispatching client's origin onto every event the command
         // produced. The decider stays pure; attribution is an engine concern.
         const eventBases =
-          envelope.origin === undefined && !envelope.agentEstimate && !envelope.agentExecutionRole
+          !envelope.localAgentSender &&
+          envelope.origin === undefined &&
+          !envelope.agentEstimate &&
+          !envelope.agentExecutionRole
             ? plannedEvents
             : plannedEvents.map((planned) => ({
                 ...planned,
                 metadata: {
                   ...planned.metadata,
+                  ...(planned.type === "thread.message-sent" && envelope.localAgentSender
+                    ? { localAgentSender: envelope.localAgentSender }
+                    : {}),
                   ...(envelope.origin ? { origin: envelope.origin } : {}),
                   ...(planned.type === "thread.created" && envelope.agentExecutionRole
                     ? { agentExecutionRole: envelope.agentExecutionRole }
@@ -604,6 +613,22 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 return yield* new OrchestrationCommandInvariantError({
                   commandType: command.type,
                   detail: "The queued managed send changed before delivery.",
+                });
+              }
+              const answer = envelope.managedAnswer;
+              if (
+                answer &&
+                (command.type !== "thread.turn.start" ||
+                  command.threadId !== answer.target ||
+                  envelope.localAgentSender !== answer.sender ||
+                  command.message.source?.kind !== "agent" ||
+                  command.message.source.threadId !== answer.sender ||
+                  command.message.source.replyTo !== undefined ||
+                  !(yield* verifyManagedAnswer(sql, answer)))
+              ) {
+                return yield* new OrchestrationCommandInvariantError({
+                  commandType: command.type,
+                  detail: "The clarification has expired or was already answered.",
                 });
               }
               if (envelope.manager) {
@@ -880,6 +905,15 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               for (const start of starts) {
                 if (start.type !== "thread.turn-start-requested") continue;
                 const thread = commandReadModel.threads.find((t) => t.id === start.aggregateId);
+                if (
+                  !admission &&
+                  !firstAgentTurn &&
+                  !phaseTurn &&
+                  commandReadModel.projects.some(
+                    (p) => p.id === thread?.projectId && p.assistant == null,
+                  )
+                )
+                  continue;
                 const [destination] = yield* sql<{
                   project_id: string;
                   agent: number;
@@ -929,6 +963,23 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                       commandType: command.type,
                       detail: "The agent was stopped before its first turn.",
                     });
+                }
+                // A human prompt can fold an accepted start into the same
+                // pending provider turn. Transfer only that unadopted slot.
+                // The final check still charges its full peak before commit.
+                if (
+                  !firstAgentTurn &&
+                  !phaseTurn &&
+                  command.type === "thread.turn.start" &&
+                  !command.message.source &&
+                  !command.commandId.startsWith(AGENT_DELIVERY_START_PREFIX)
+                ) {
+                  yield* sql`UPDATE agent_admission SET request_id=${start.payload.messageId}
+                    WHERE thread_id=${start.aggregateId} AND running=0
+                      AND EXISTS (SELECT 1 FROM projection_turns pending
+                        WHERE pending.thread_id=agent_admission.thread_id
+                          AND pending.pending_message_id=agent_admission.request_id
+                          AND pending.turn_id IS NULL AND pending.state='pending')`;
                 }
                 const reservation =
                   admission && thread
@@ -1039,6 +1090,14 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 `;
               }
 
+              // Share the peer answer's durable key. A refused start or a
+              // competing claim rolls back the answer and its receipt together.
+              if (answer) {
+                yield* sql`INSERT INTO orchestration_command_receipts
+                  (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+                  VALUES (${answerClaim(answer.target, answer.question)},'thread',${answer.sender},
+                    ${lastSavedEvent.occurredAt},${lastSavedEvent.sequence},'accepted')`;
+              }
               if (finalCheck) {
                 const refusal = yield* finalCheck;
                 if (refusal) return yield* new AgentCapacityDeferred({ detail: refusal });
@@ -1224,6 +1283,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         : undefined;
       yield* Queue.offer(commandQueue, {
         command,
+        localAgentSender: options?.localAgentSender,
+        managedAnswer: options?.managedAnswer,
         managerPhaseApproval: options?.managerPhaseApproval,
         managerPhaseStart: options?.managerPhaseStart === true,
         metadata: options?.metadata,
