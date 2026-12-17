@@ -165,8 +165,8 @@ def measure(db, jobs, boot):
     pins = [(r[1], r[2]) for r in jobs] + [(r[2], r[3]) for r in providers]
     roots = dict(pins)
     require(len(roots) == len(pins), "duplicate process identity")
-    before = counters(roots)
     started = time.monotonic()
+    before = counters(roots)
 
     def finish():
         final = counters(roots)
@@ -189,6 +189,12 @@ def measure(db, jobs, boot):
 def remaining(rows, report, inventory, idle, usage):
     # Memory belongs to the stock watchdog/scope inventory. Until both
     # observations cover the booking, refuse instead of adding it twice.
+    scopes = sum(row[7] for row in rows)
+    service = [row for row in rows if not row[7]]
+    require(uint(inventory["scopes"]) >= scopes
+            and uint(inventory["service"]["count"]) >= len(service)
+            and uint(inventory["service"]["peak"]) >= sum(row[3] for row in service),
+            "stock inventory missing a live booking")
     for _, pid, _, _, cpu, generation, granted, _ in rows:
         require(report["generation"] != generation and report["mono"] > granted
                 and inventory["ts"] > time.time() - (time.monotonic() - granted),
@@ -208,13 +214,14 @@ def inspect(request, sample):
         jobs = active(db, local, boot)
         finish = measure(db, jobs, boot)
         machine, current, memory, idle, ttl = sample(records=records)
+        deadline = time.monotonic() + ttl / 1000
         require(boot == current, "boot changed")
         credit, usage = finish()
         idle = remaining(jobs, records["report"], records["inventory"], idle, usage)
         require(policy(local) == (ledger, floor), "authority changed")
         meta = ledger.stat()
         issuer = json.dumps([records["report"]["writer"], meta.st_dev, meta.st_ino, floor])
-        return machine, boot, memory, idle, ttl, credit, issuer
+        return machine, boot, memory, idle, int((deadline - time.monotonic()) * 1000), credit, issuer
 
 
 def reserve(db, local, pid, peak, direct, generation, residual, cpu, sample):
@@ -238,6 +245,7 @@ def reserve(db, local, pid, peak, direct, generation, residual, cpu, sample):
             residual -= max(0, memory - credit.get(thread, {}).get("bytes", 0))
             idle -= max(0, cores - credit.get(thread, {}).get("millicores", 0))
         require(residual >= 0 and idle >= cpu and birth(pid) == start, "capacity exhausted")
+        require(time.monotonic() < report["deadline"], "expired launch observation")
         db.execute("INSERT INTO office_admission VALUES(?,?,?,?,?,?,?,?)",
                    (boot, pid, start, peak, cpu, generation, time.monotonic(), int(direct)))
         db.commit()
@@ -260,7 +268,8 @@ def book(pid, peak, source, generation, residual):
 
     def sample():
         records = {}
-        _, boot, room, idle, _ = check.linux_room(watchdog=pid, records=records)
+        _, boot, room, idle, ttl = check.linux_room(watchdog=pid, records=records)
+        records["report"]["deadline"] = time.monotonic() + ttl / 1000
         require(policy(local) == (ledger, floor), "authority changed")
         records["report"]["checkedRoom"] = room
         return boot, records["report"], records["inventory"], idle

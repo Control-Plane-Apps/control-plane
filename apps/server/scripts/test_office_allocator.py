@@ -41,8 +41,8 @@ class Ledger(unittest.TestCase):
         self.local = PROFILES[0]
 
     def sample(self):
-        return ("boot", dict(boot="boot", checkedRoom=20<<30, writer=[2,1], generation=self.gen, mono=time.monotonic()),
-                dict(boot="boot", ts=time.time()), 1000)
+        return ("boot", dict(boot="boot", checkedRoom=20<<30, deadline=time.monotonic()+2, writer=[2,1], generation=self.gen, mono=time.monotonic()),
+                dict(boot="boot", scopes=1, service=dict(count=1, peak=2000), ts=time.time()), 1000)
 
     def grant(self, pid=51, cpu=600, memory=100, sample=None, direct=False):
         a.reserve(self.other, self.local, pid, 200, direct, self.gen, memory, cpu,
@@ -115,6 +115,22 @@ class Ledger(unittest.TestCase):
         self.assertEqual(len(a.active(self.db, self.local, "boot")), 1)
         (scope / "cgroup.procs").write_text("")
         self.assertFalse(a.active(self.db, self.local, "boot"))
+
+    def test_refuse_missing_stock_charge_and_expired_sample(self):
+        def expired():
+            boot, report, inv, cpu = self.sample()
+            report["deadline"] = 0
+            return boot, report, inv, cpu
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.grant(sample=expired)
+        self.grant()
+        self.gen = "c" * 32
+        def incomplete():
+            boot, report, inv, cpu = self.sample()
+            inv["service"]["peak"] = 0
+            return boot, report, inv, cpu
+        with self.assertRaisesRegex(ValueError, "missing a live booking"):
+            self.grant(52, sample=incomplete)
 
     def test_only_outstanding_cpu_is_charged(self):
         row = ("boot", 51, 42, 1000, 700, "old", time.monotonic()-1, 0)
