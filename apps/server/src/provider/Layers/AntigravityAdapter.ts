@@ -128,6 +128,7 @@ export interface AntigravityAdapterOptions {
   readonly makeRuntime: (
     input: Omit<AntigravityAcpRuntimeInput, "spawn" | "childProcessSpawner" | "onAuthorizationUrl">,
   ) => Effect.Effect<Runtime, EffectAcpErrors.AcpError | ProviderSetupError, Scope.Scope>;
+  readonly makeStopLock?: Effect.Effect<Pick<Semaphore.Semaphore, "withPermit">>;
   readonly withProcess: AntigravityAuth["withProcess"];
   readonly onSessionStarted?: (
     started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
@@ -196,7 +197,7 @@ interface SessionContext {
   readonly scope: Scope.Closeable;
   readonly runtime: Runtime;
   readonly promptLock: Semaphore.Semaphore;
-  readonly stopLock: Semaphore.Semaphore;
+  readonly stopLock: Pick<Semaphore.Semaphore, "withPermit">;
   readonly commandLock: Semaphore.Semaphore;
   readonly approvals: Map<ApprovalRequestId, PendingApproval>;
   readonly questions: Map<ApprovalRequestId, PendingQuestion>;
@@ -904,7 +905,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                 scope: sessionScope,
                 runtime,
                 promptLock: yield* Semaphore.make(1),
-                stopLock: yield* Semaphore.make(1),
+                stopLock: yield* (options.makeStopLock ?? Semaphore.make(1)),
                 commandLock: yield* Semaphore.make(1),
                 approvals: new Map(),
                 questions: new Map(),

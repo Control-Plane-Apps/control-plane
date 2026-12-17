@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 import * as AcpErrors from "effect-acp/errors";
@@ -72,6 +73,7 @@ function nativeToolUpdate(
 
 const makeHarness = Effect.fn("makeAntigravityAdapterHarness")(function* (options?: {
   readonly enabled?: boolean;
+  readonly makeStopLock?: AntigravityAdapterOptions["makeStopLock"];
   readonly holdCancel?: boolean;
   readonly holdClose?: boolean;
   readonly holdDispatch?: boolean;
@@ -223,6 +225,7 @@ const makeHarness = Effect.fn("makeAntigravityAdapterHarness")(function* (option
     decodeSettings({ enabled: options?.enabled ?? true }),
     {
       instanceId,
+      ...(options?.makeStopLock ? { makeStopLock: options.makeStopLock } : {}),
       makeRuntime: (input) =>
         Effect.gen(function* () {
           launches.push(input);
@@ -1320,6 +1323,58 @@ it.layer(layer)("AntigravityAdapter", (it) => {
       });
       expect(h.controls.closed).toBe(0);
       expect(yield* h.adapter.hasSession(threadId)).toBe(true);
+      yield* h.adapter.stopSession(threadId);
+      expect(h.controls.closed).toBe(1);
+      expect(yield* h.adapter.hasSession(threadId)).toBe(false);
+    }),
+  );
+
+  it.effect("rechecks phase Stop after waiting on the session stop lock", () =>
+    Effect.gen(function* () {
+      const lock = yield* Semaphore.make(1);
+      const waiting = yield* Deferred.make<void>();
+      const h = yield* makeHarness({
+        makeStopLock: Effect.succeed<Pick<Semaphore.Semaphore, "withPermit">>({
+          withPermit: (task) =>
+            Deferred.succeed(waiting, undefined).pipe(Effect.andThen(lock.withPermit(task))),
+        }),
+      });
+      yield* h.adapter.startSession({
+        threadId,
+        cwd: process.cwd(),
+        runtimeMode: "approval-required",
+      });
+      const human = yield* h.adapter.sendTurn({ threadId, input: "Human" }).pipe(Effect.forkChild);
+      const prompt = yield* h.nextPrompt;
+      const checks: boolean[] = [];
+      let allowed = true;
+      const check = Effect.sync(() => {
+        checks.push(allowed);
+        return allowed;
+      });
+      const queued = yield* lock.withPermit(
+        Effect.gen(function* () {
+          const stop = yield* h.adapter
+            .stopSession(threadId, undefined, check)
+            .pipe(Effect.result, Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(waiting);
+          expect(stop.pollUnsafe()).toBeUndefined();
+          expect(checks).toEqual([]);
+          allowed = false;
+          return stop;
+        }),
+      );
+      expect(yield* Fiber.join(queued)).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "ProviderAdapterRequestError", method: "stopSession" },
+      });
+      expect(checks).toEqual([false]);
+      expect(h.controls.closed).toBe(0);
+      expect(h.calls.some((call) => call.startsWith("cancel:"))).toBe(false);
+      expect(h.hasActivePrompt()).toBe(true);
+      expect(yield* h.adapter.hasSession(threadId)).toBe(true);
+      yield* Deferred.succeed(prompt.result, { stopReason: "end_turn" });
+      expect((yield* Fiber.join(human)).threadId).toBe(threadId);
       yield* h.adapter.stopSession(threadId);
       expect(h.controls.closed).toBe(1);
       expect(yield* h.adapter.hasSession(threadId)).toBe(false);
