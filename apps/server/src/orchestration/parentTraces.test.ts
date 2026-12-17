@@ -45,6 +45,8 @@ import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
 
+const encodeCapacityDecision = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
 // Publish a synthetic decision for the clock used by makeFixture. The real
 // admission layer reads it and records claims in each test's own database.
 const environmentId = EnvironmentId.make("reactor-test");
@@ -55,7 +57,7 @@ const capacityFixture = Layer.effectDiscard(
     const sampledAt = Date.parse(NOW);
     replaceDecision(
       path.join(stateDir, "agent-capacity.json"),
-      yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({
+      yield* encodeCapacityDecision({
         environmentId,
         machine: "fixture",
         boot: "fixture",
