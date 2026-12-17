@@ -508,6 +508,27 @@ export const makeAgentHandlers = Effect.gen(function* () {
         let createdHere = false;
         let dispatchedTo: string | undefined;
         let namedWait: { machineId: string; peerProjectId: string | null } | undefined;
+        const planFor = Effect.fnUntraced(function* (manager: Manager, requested: string | undefined) {
+          const { project } = manager;
+          const baseModel =
+            project.defaultModelSelection ?? (yield* resolveCoordinator(manager)).modelSelection;
+          return yield* remote
+            .plan({
+              project: {
+                id: project.id,
+                title: project.title,
+                workspaceRoot: project.workspaceRoot,
+                baseModel,
+                ...(role === "manager" ? { manager: true as const } : {}),
+                requestedModel: input.model,
+                estimate,
+                repositoryIdentity: project.repositoryIdentity,
+              },
+              requested,
+            })
+            .pipe(Effect.mapError((error) => new AgentToolFailedError({ detail: error.detail })));
+        });
+
         const attempt = Effect.gen(function* () {
           const manager = retrying ? yield* requireCurrentManager(initial) : initial;
           const { caller, project } = manager;
@@ -759,23 +780,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
               }
               return { kind: "local", note: undefined } as const;
             }
-            const baseModel =
-              project.defaultModelSelection ?? (yield* resolveCoordinator(manager)).modelSelection;
-            const plan = yield* remote
-              .plan({
-                project: {
-                  id: project.id,
-                  title: project.title,
-                  workspaceRoot: project.workspaceRoot,
-                  baseModel,
-                  ...(role === "manager" ? { manager: true as const } : {}),
-                  requestedModel: input.model,
-                  estimate,
-                  repositoryIdentity: project.repositoryIdentity,
-                },
-                requested: named,
-              })
-              .pipe(Effect.mapError((error) => new AgentToolFailedError({ detail: error.detail })));
+            const plan = yield* planFor(manager, named);
             if (plan.decision.kind === "rejected") {
               // Resolve the label once, even before a shell or receipt exists.
               namedWait ??= plan.namedWait;
@@ -982,6 +987,72 @@ export const makeAgentHandlers = Effect.gen(function* () {
         if (input.clientRequestId === undefined) return yield* run;
         // Only the owner retries capacity or dispatches. A matching caller can
         // observe success, but must still validate its own current authority.
+        const awaitCreate = Effect.fnUntraced(function* (current: PendingCreate) {
+          yield* requireCurrentManager(current.manager);
+          const accepted = yield* Deferred.await(current.result);
+          if (!accepted) return yield* new AgentToolFailedError({ detail: START_FAILED });
+
+          // Recheck the actual destination without reserving or dispatching. The
+          // owner can finish a committed start after a Stop or approval change.
+          const manager = yield* requireCurrentManager(initial);
+          const stopped = () =>
+            new AgentToolFailedError({ detail: "The agent changed or stopped while waiting." });
+          const linked = accepted.machineLabel !== null;
+          const record = linked ? Option.getOrNull(yield* remote.get(threadId)) : null;
+          if (linked && !record) return yield* stopped();
+          const destination = record?.machineId ?? LOCAL_AGENT_MACHINE;
+          const plan = yield* planFor(manager, destination);
+          // A fresh CPU or memory shortage still proves approved demand.
+          // The accepted start may itself have consumed the last headroom.
+          if (plan.decision.kind === "rejected" && plan.decision.capacityDeferred !== true)
+            return yield* new AgentToolFailedError({ detail: plan.decision.detail });
+          const target = plan.decision.kind === "placed"
+            ? { machineId: plan.decision.machineId, peerProjectId: plan.peerProjectId }
+            : plan.namedWait;
+          if (target?.machineId !== destination) return yield* stopped();
+          if (record) {
+            const latest = Option.getOrNull(yield* remote.get(threadId));
+            if (
+              !latest ||
+              latest.threadId !== threadId ||
+              isRemoteManager(latest) !== (role === "manager") ||
+              latest.homeProjectId !== manager.project.id ||
+              latest.creatorThreadId !== manager.caller.id ||
+              latest.machineId !== destination ||
+              latest.peerProjectId !== record.peerProjectId ||
+              latest.peerProjectId !== target.peerProjectId ||
+              latest.state !== "open" ||
+              latest.stoppingAt ||
+              latest.waitId ||
+              latest.handoff ||
+              latest.inFlight?.messageId !== ids.messageId ||
+              latest.inFlight.suppressed
+            ) return yield* stopped();
+          } else {
+            // A committed Stop precedes the provider's session projection.
+            if (Option.isSome(sql)) {
+              const stops = yield* sql.value`
+                SELECT 1 FROM orchestration_events
+                WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
+                  AND event_type IN ('thread.session-stop-requested', 'thread.turn-interrupt-requested')
+                LIMIT 1
+              `.pipe(Effect.mapError(readFailed));
+              if (stops.length > 0) return yield* stopped();
+            }
+            const child = Option.getOrNull(
+              yield* snapshots.getThreadShellById(threadId).pipe(Effect.mapError(readFailed)),
+            );
+            if (
+              !child ||
+              child.projectId !== manager.project.id ||
+              child.archivedAt != null ||
+              child.settledAt != null ||
+              child.session?.status === "stopped"
+            ) return yield* stopped();
+          }
+          yield* requireCurrentManager(initial);
+          return { ...accepted, created: false };
+        });
         const result = yield* Deferred.make<AgentCreateResult | null>();
         const owner = { input, manager: initial, result };
         return yield* Effect.acquireUseRelease(
@@ -998,11 +1069,14 @@ export const makeAgentHandlers = Effect.gen(function* () {
                 return yield* new AgentToolFailedError({
                   detail: "This clientRequestId already has a create in progress.",
                 });
-              yield* requireCurrentManager(current.manager);
-              const accepted = yield* Deferred.await(current.result);
-              if (!accepted) return yield* new AgentToolFailedError({ detail: START_FAILED });
-              yield* requireCurrentManager(initial);
-              return { ...accepted, created: false };
+              return yield* awaitCreate(current).pipe(
+                Effect.timeoutOrElse({
+                  duration: "6 seconds",
+                  orElse: () => Effect.fail(new AgentToolFailedError({
+                    detail: "Waiting for the original create timed out. Retry with the same clientRequestId.",
+                  })),
+                }),
+              );
             }),
           (current, exit) =>
             Effect.gen(function* () {

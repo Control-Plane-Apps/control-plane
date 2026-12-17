@@ -133,6 +133,7 @@ const mini = {
 } as const;
 
 interface HarnessInput {
+  readonly beforeStartReceipt?: Effect.Effect<void>;
   readonly stopDuringPlan?: boolean;
   readonly onPlan?: () => void;
   readonly changeReceipt?: (
@@ -221,6 +222,8 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
   const remoteLayer = Layer.mergeAll(
     Layer.succeed(RemoteAgents, {
       ...remote,
+      start: (...args) =>
+        remote.start(...args).pipe(Effect.tap(() => input.beforeStartReceipt ?? Effect.void)),
       get: (id) =>
         remote
           .get(id)
@@ -494,6 +497,61 @@ describe("cp_agent_create placement", () => {
       expect(h.commands).toEqual([]);
     }),
   );
+
+  for (const scenario of ["Stop", "approval", "manager", "expiry", "cancel", "shortage", "success"] as const) {
+    it.effect("checks duplicate waiter after delayed successful dispatch: " + scenario, () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const candidates = [localCandidate(), miniCandidate()];
+        const h = yield* makeHarness({
+          caller: COORDINATOR_ID,
+          placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+          beforeStartReceipt: Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+          ),
+        });
+        const owner = yield* h.create(pressureRequest).pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        const waiter = yield* h.create({ ...pressureRequest }).pipe(Effect.result, Effect.forkChild);
+        const finishedBeforeReceipt = yield* Effect.gen(function* () {
+          yield* TestClock.adjust("1 millis");
+          expect(waiter.pollUnsafe()).toBeUndefined();
+          const [record] = yield* h.records;
+          if (!record) return yield* Effect.die("Missing successful placement");
+          if (scenario === "Stop") yield* h.stop({ agent: record.threadId });
+          if (scenario === "approval") candidates[1] = miniCandidate(0, "no approved Project demand");
+          if (scenario === "shortage") candidates[1] = miniCandidate(0, MEMORY_SHORTAGE);
+          if (scenario === "manager") h.threads.delete(COORDINATOR_ID);
+          if (scenario === "cancel") yield* Fiber.interrupt(waiter);
+          if (scenario === "expiry") yield* TestClock.adjust("5999 millis");
+          return waiter.pollUnsafe() !== undefined;
+        }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+        const first = yield* Fiber.join(owner);
+        expect(first.created).toBe(true);
+        expect(h.reservations).toHaveLength(1);
+        expect(finishedBeforeReceipt).toBe(scenario === "expiry" || scenario === "cancel");
+        if (scenario !== "cancel") {
+          const second = yield* Fiber.join(waiter);
+          if (scenario === "success" || scenario === "shortage")
+            expect(second).toMatchObject({ success: { threadId: first.threadId, created: false } });
+          else {
+            expect(second._tag).toBe("Failure");
+            if (second._tag === "Failure") {
+              if (scenario === "manager") expect(second.failure._tag).toBe("AgentsUnavailableError");
+              else expect(second.failure.message).toContain(
+                scenario === "expiry" ? "timed out" : scenario === "Stop" ? "stopped" : "no approved Project demand",
+              );
+            }
+          }
+        }
+        if (scenario === "expiry" || scenario === "cancel" || scenario === "success")
+          expect(yield* h.create(pressureRequest)).toMatchObject({ threadId: first.threadId, created: false });
+        expect(h.attempts).toHaveLength(1);
+        expect(h.commands).toEqual([]);
+      }),
+    );
+  }
 
   it.effect("releases a duplicate guard on cancellation without replaying the cancelled call", () =>
     Effect.gen(function* () {
