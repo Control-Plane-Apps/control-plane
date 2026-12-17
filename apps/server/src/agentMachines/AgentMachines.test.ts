@@ -521,6 +521,97 @@ describe("AgentMachines.manage unlink and check", () => {
     },
   );
 
+  it.effect("keeps managers on the original machine even when a worker handoff is pending", () => {
+    const h = harness({
+      placement: {
+        agentPlacement: {
+          machines: {
+            ...linkedMini.agentPlacement.machines,
+            target: {
+              ...linkedMini.agentPlacement.machines["env-mini"],
+              baseUrl: "http://100.101.102.103:4001",
+            },
+          },
+        },
+      },
+    });
+    return h.run(
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        const store = yield* RemoteAgentStore;
+        yield* storeToken();
+        yield* storeToken("target");
+        const waitId = "manager-wait";
+        const manager = makeRecord({
+          machineId: "env-mini",
+          manager: true,
+          workspaceCheckpoint: { ...h.peer.state.workspace },
+          waitId,
+        });
+        const threadId = manager.threadId;
+        for (const phase of [
+          null,
+          "prepared",
+          "fencing",
+          "fenced",
+          "recovering",
+          "committed",
+        ] as const) {
+          const record = {
+            ...manager,
+            machineId: phase === "committed" ? "target" : manager.machineId,
+            handoff: phase
+              ? {
+                  phase,
+                  waitId,
+                  destinationId: "target",
+                  projectId: "target-project",
+                  sourceKey: "source-key",
+                  destinationKey: "destination-key",
+                  sourceRoot: "/source",
+                  targetRoot: "/target",
+                  branch: "feature",
+                  commit: "a".repeat(40),
+                  digest: "digest",
+                  createdAt: TEST_NOW,
+                }
+              : null,
+          };
+          yield* store.put(record);
+          const status = (yield* machines.manage({ action: "check" })).waitingAgents?.[0];
+          expect(status).toMatchObject({ destinations: [], canResume: phase === null });
+          expect(status?.activationDestination).toBeUndefined();
+          expect(status?.recoveryLabel).toBeUndefined();
+          const before = h.peer.requests.length;
+          const move = machines.manage({
+            action: "resume",
+            threadId,
+            waitId,
+            destinationId: "target",
+          });
+          expect(yield* Effect.result(move)).toMatchObject({
+            _tag: "Failure",
+            failure: { detail: expect.stringContaining("Managers") },
+          });
+          if (phase) {
+            const recover = machines.manage({ action: "recoverHandoff", threadId, waitId });
+            expect((yield* Effect.result(recover))._tag).toBe("Failure");
+          }
+          expect(h.peer.requests).toHaveLength(before);
+          expect(Option.getOrThrow(yield* store.get(threadId))).toEqual(record);
+        }
+        yield* store.put(manager);
+        yield* machines.manage({ action: "resume", threadId, waitId });
+        expect(Option.getOrThrow(yield* store.get(threadId))).toMatchObject({
+          manager: true,
+          machineId: "env-mini",
+          waitId: null,
+          resumeCheckpoint: manager.workspaceCheckpoint,
+        });
+      }),
+    );
+  });
+
   for (const scenario of [
     "pre-fence cancel",
     "post-fence recover",

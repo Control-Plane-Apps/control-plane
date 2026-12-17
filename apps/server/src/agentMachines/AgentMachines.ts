@@ -1001,14 +1001,13 @@ const make = Effect.gen(function* () {
 
   const storeFailure = () =>
     new AgentMachinesError({ detail: "Could not access the remote agent registry." });
+  // Worker handoffs cannot preserve a manager's original placement and pin.
+  const managerHandoffError = "Managers cannot use worker handoffs. Check the original machine.";
   const waitingStatus = (agent: RemoteAgentRecord, waitId: string) =>
     Effect.gen(function* () {
       if (agent.handoff) {
         const phase = agent.handoff.phase;
-        const labels = (yield* placementSettings).machines;
-        const destination = agent.handoff.destinationId;
-        const activating = phase === "committed";
-        return {
+        const handoffStatus = {
           threadId: agent.threadId,
           title: agent.title,
           machineId: agent.machineId,
@@ -1017,6 +1016,20 @@ const make = Effect.gen(function* () {
           branch: agent.handoff.branch,
           commit: agent.handoff.commit,
           ...(phase ? { handoffPhase: phase } : {}),
+        };
+        if (agent.manager === true) {
+          return {
+            ...handoffStatus,
+            canResume: false,
+            destinations: [],
+            detail: managerHandoffError,
+          } satisfies WaitingAgent;
+        }
+        const labels = (yield* placementSettings).machines;
+        const destination = agent.handoff.destinationId;
+        const activating = phase === "committed";
+        return {
+          ...handoffStatus,
           canResume: !!phase && !activating,
           ...(phase && !activating
             ? {
@@ -1049,6 +1062,7 @@ const make = Effect.gen(function* () {
         (agent.inFlight !== null ? "Wait for the outstanding result to be collected." : null);
       const enabled = (yield* placementSettings).machines;
       const destinations =
+        agent.manager !== true &&
         (agent.workspacePosition || agent.workspaceCheckpoint) &&
         probe?.idle &&
         agent.inFlight === null &&
@@ -1224,6 +1238,7 @@ const make = Effect.gen(function* () {
         const record = Option.getOrNull(
           yield* store.get(threadId).pipe(Effect.mapError(storeFailure)),
         );
+        if (record?.manager === true) return yield* moveError(managerHandoffError);
         if (record?.lastRecoveredWaitId === waitId) return;
         if (!record?.handoff) return yield* moveError("This handoff is no longer pending.");
         const intent = record.handoff;
@@ -1298,6 +1313,7 @@ const make = Effect.gen(function* () {
         const record = Option.getOrNull(
           yield* store.get(threadId).pipe(Effect.mapError(storeFailure)),
         );
+        if (record?.manager === true) return yield* moveError(managerHandoffError);
         if (
           record?.lastResumedWaitId === waitId &&
           record.machineId === destinationId &&
