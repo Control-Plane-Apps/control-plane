@@ -134,8 +134,9 @@ it.effect("persists claim 2 after a not-delivered first claim with only one nati
           attempt_sequence: 3,
           trigger_sequence: 2,
           trigger_delivery: "delayed",
-          adopted_sequence: 4,
-          adopted_delivery: "original",
+          // An injected original label cannot establish a live provider adoption.
+          adopted_sequence: 5,
+          adopted_delivery: "replay",
         },
       ],
     );
