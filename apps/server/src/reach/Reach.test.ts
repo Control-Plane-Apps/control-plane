@@ -2,6 +2,7 @@ import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Duration from "effect/Duration";
 import * as Layer from "effect/Layer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Schema from "effect/Schema";
@@ -15,13 +16,15 @@ import { reachInputHash, wasSent } from "./reachSent.ts";
 import type { OverviewResult } from "./reachProtocol.ts";
 
 let next: () => Effect.Effect<unknown, PeerError> = () => Effect.succeed({ ok: true, result: 1 });
+const deadlines: Array<number | undefined> = [];
 const bodies: Array<{ requestId: string }> = [];
 
 const TestLayer = Layer.mergeAll(
   Layer.mock(AgentMachines)({
     linked: Effect.succeed([{ id: "env-mini", label: "Mac mini" }]),
-    reach: (_id, body) =>
+    reach: (_id, body, options) =>
       Effect.suspend(() => {
+        deadlines.push(options?.timeout && Duration.toMillis(options.timeout));
         bodies.push(body as { requestId: string });
         return next();
       }),
@@ -50,6 +53,23 @@ const failure = (error: PeerError) =>
   }).pipe(Effect.provide(TestLayer));
 
 describe("Reach.call", () => {
+  it.effect("allows nested work delivery without extending reads or explicit deadlines", () =>
+    Effect.gen(function* () {
+      next = () => Effect.succeed({ ok: true, result: 1 });
+      const reach = yield* makeReach;
+      deadlines.length = 0;
+      const input = { action: "message" };
+      yield* reach.call(machine, "thread.send", {}, caller, Schema.Number);
+      yield* reach.call(machine, "agent.peerRelay", { original: { input } }, caller, Schema.Number);
+      yield* reach.call(machine, "agent.movedPeers", input, caller, Schema.Number);
+      yield* reach.call(machine, "agent.peers", { action: "read" }, caller, Schema.Number);
+      yield* reach.call(machine, "agent.peers", input, caller, Schema.Number, {
+        timeout: Duration.seconds(2),
+      });
+      expect(deadlines).toEqual([16000, 20000, 25000, undefined, 2000]);
+    }).pipe(Effect.provide(TestLayer)),
+  );
+
   it.effect("says offline only when the machine could not be reached", () =>
     Effect.gen(function* () {
       const error = yield* failure(new PeerError({ kind: "unreachable", detail: "down" }));

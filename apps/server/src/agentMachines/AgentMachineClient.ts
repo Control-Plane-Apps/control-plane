@@ -54,6 +54,10 @@ import {
 /** Orchestration protocol this build speaks; a peer that differs is refused. */
 export const AGENT_MACHINE_PROTOCOL_VERSION = 1;
 export const PEER_REQUEST_TIMEOUT = Duration.seconds(3);
+// A destination may spend five seconds on each controller read, including
+// process startup and parsing. A turn reserves and then rechecks before commit.
+const READINESS_TIMEOUT = Duration.seconds(8);
+export const TURN_DISPATCH_TIMEOUT = Duration.seconds(13);
 export const AGENT_MACHINE_SCOPE = `${AuthOrchestrationReadScope} ${AuthOrchestrationOperateScope}`;
 
 export class PeerError extends Schema.TaggedError<PeerError>()("PeerError", {
@@ -330,6 +334,7 @@ export const fetchPeerReadiness = (
         });
       return result;
     }),
+    READINESS_TIMEOUT,
   );
 
 export function freshPeerResources(sample: HostResourcesSnapshot, now: number) {
@@ -443,7 +448,10 @@ export const dispatchPeerCommand = (
             });
           if (manager) {
             if (command.type !== "thread.create")
-              return yield* new PeerError({ kind: "rejected", detail: "Expected manager creation." });
+              return yield* new PeerError({
+                kind: "rejected",
+                detail: "Expected manager creation.",
+              });
             yield* client.orchestration.remoteManagerCreate({
               headers: bearer(token),
               payload: { command, manager },
@@ -493,6 +501,7 @@ export const dispatchPeerCommand = (
             ),
           );
         }),
+        command.type === "thread.turn.start" ? TURN_DISPATCH_TIMEOUT : PEER_REQUEST_TIMEOUT,
       )
     : Effect.fail(
         new PeerError({

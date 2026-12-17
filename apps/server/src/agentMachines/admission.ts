@@ -28,7 +28,12 @@ import {
 } from "./admissionEvidence.ts";
 import { AGENT_STOP_PREFIX } from "../orchestration/agentProtocol.ts";
 import { CPU_SHORTAGE, MEMORY_SHORTAGE, makeAdmissionRefill } from "./admissionRefill.ts";
-import { DestinationController, initialDemand, type Demand } from "./onDemandCapacity.ts";
+import {
+  DestinationController,
+  initialDemand,
+  providerRoot,
+  type Demand,
+} from "./onDemandCapacity.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 
@@ -196,6 +201,20 @@ export const makeAdmission = Effect.gen(function* () {
             estimate?.millicores ?? 0,
           ),
         };
+        const registered = otherClaims.some((claim) => providerRoot(claim.thread_id));
+        const running = registered
+          ? yield* sql<{ thread_id: string }>`SELECT a.thread_id FROM agent_admission a
+              JOIN projection_threads t ON t.thread_id = a.thread_id
+              WHERE a.running=1 AND t.project_id=${projectId}`
+          : [];
+        const providers = running.flatMap(({ thread_id }) => {
+          const root = providerRoot(thread_id);
+          return root ? [{ threadId: thread_id, root }] : [];
+        });
+        const stillRunning = Effect.forEach(providers, ({ threadId, root }) =>
+          Effect.map(root.isRunning, (live) => live && providerRoot(threadId) === root),
+        ).pipe(Effect.map((states) => states.every(Boolean)));
+        if (!(yield* stillRunning)) return { reason: "provider changed during admission" } as const;
         const started = yield* Clock.currentTimeMillis;
         const raw = yield* controller({
           environmentId,
@@ -203,7 +222,9 @@ export const makeAdmission = Effect.gen(function* () {
           role,
           demand,
           launch: !!reserved,
+          ...(providers.length ? { providerPids: providers.map(({ root }) => root.pid) } : {}),
         });
+        if (!(yield* stillRunning)) return { reason: "provider changed during admission" } as const;
         const answer = yield* decodeDirect(raw);
         const inspectedAt = yield* Clock.currentTimeMillis;
         if (answer.sampledAt < started) return { reason: "stale capacity decision" } as const;
@@ -211,11 +232,13 @@ export const makeAdmission = Effect.gen(function* () {
         if (reserved?.original && reserved.original !== identity)
           return { reason: "destination authority changed during admission" } as const;
         const measured = answer.projects?.[projectId];
+        // Concurrent discovery may already have observed a higher peak.
+        const latest = observed.get(projectId);
         const peak = {
-          bytes: Math.max(initialDemand.bytes, prior?.bytes ?? 0, measured?.bytes ?? 0),
+          bytes: Math.max(initialDemand.bytes, latest?.bytes ?? 0, measured?.bytes ?? 0),
           millicores: Math.max(
             initialDemand.millicores,
-            prior?.millicores ?? 0,
+            latest?.millicores ?? 0,
             measured?.millicores ?? 0,
           ),
         };
@@ -233,7 +256,12 @@ export const makeAdmission = Effect.gen(function* () {
           demand,
           role,
         );
-        if ("offer" in result && measured) observed.set(projectId, peak);
+        // A valid measurement still raises the floor when room is insufficient.
+        if (
+          measured &&
+          ("offer" in result || result.reason === MEMORY_SHORTAGE || result.reason === CPU_SHORTAGE)
+        )
+          observed.set(projectId, peak);
         capture?.(identity, { sample, claims: otherClaims, inspectedAt });
         return result;
       }

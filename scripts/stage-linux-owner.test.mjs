@@ -60,6 +60,7 @@ function checkArchive(fixture) {
   NodeAssert.match(manifest.prerequisites.installation, /121C/);
   NodeAssert.deepEqual(NodeFS.readdirSync(extracted).sort(), [
     "agent-demand.ts",
+    "agent_capacity_check.py",
     "agent_capacity_fence.py",
     "agent_capacity_hooks.py",
     "agent_capacity_initialize.py",
@@ -75,6 +76,31 @@ function checkArchive(fixture) {
     "office_launch_broker.py",
     "publish-agent-capacity.ts",
   ]);
+  NodeAssert.match(manifest.prerequisites.stock, /control-plane-agent\.service/);
+  NodeAssert.deepEqual(manifest.prerequisites.controller, {
+    "Office-1":
+      "T3CODE_AGENT_CAPACITY_CONTROLLER=/usr/local/lib/office1-memory/agent_capacity_check.py",
+    "Office-2":
+      "T3CODE_AGENT_CAPACITY_CONTROLLER=/usr/local/lib/nickpc-memory/agent_capacity_check.py",
+  });
+  for (const directory of [NodePath.join(output, "linux-owner"), extracted]) {
+    for (const name of [
+      "agent_capacity_check.py",
+      "agent_capacity_office.py",
+      "agent_capacity_processes.py",
+      "office_launch.py",
+      "office_launch_broker.py",
+    ]) {
+      const file = NodePath.join(directory, name);
+      const info = NodeFS.lstatSync(file);
+      NodeAssert.ok(info.isFile());
+      NodeAssert.equal(info.mode & 0o7777, name === "agent_capacity_check.py" ? 0o755 : 0o644);
+      NodeAssert.deepEqual(
+        NodeFS.readFileSync(file),
+        NodeFS.readFileSync(NodePath.join(scripts, name)),
+      );
+    }
+  }
   const entries = NodeFS.readdirSync(extracted, { recursive: true });
   for (const entry of entries) {
     const info = NodeFS.lstatSync(NodePath.join(extracted, entry));
@@ -86,7 +112,9 @@ function checkArchive(fixture) {
   }
   for (const [name, digest] of Object.entries(manifest.files)) {
     const file = NodePath.join(extracted, name);
-    NodeAssert.equal(NodeFS.lstatSync(file).mode & 0o777, 0o644);
+    if (name !== "agent_capacity_check.py") {
+      NodeAssert.equal(NodeFS.lstatSync(file).mode & 0o777, 0o644);
+    }
     NodeAssert.equal(
       NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(file)).digest("hex"),
       digest,

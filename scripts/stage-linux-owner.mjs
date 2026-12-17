@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 const sources = [
+  "agent_capacity_check.py",
   "agent_capacity_fence.py",
   "agent_capacity_hooks.py",
   "agent_capacity_initialize.py",
@@ -58,7 +59,7 @@ function stageLinuxOwner(repoRoot, output) {
     const target = NodePath.join(stage, file);
     NodeFS.mkdirSync(NodePath.dirname(target), { recursive: true });
     NodeFS.writeFileSync(target, data, { flag: "wx" });
-    NodeFS.chmodSync(target, 0o644);
+    NodeFS.chmodSync(target, file === "agent_capacity_check.py" ? 0o755 : 0o644);
     files[file] = sha256(data);
   }
 
@@ -95,13 +96,21 @@ function stageLinuxOwner(repoRoot, output) {
       prerequisites: {
         runtime: "Python 3.12 and Node 24.13.1+ with TypeScript stripping and node:sqlite",
         installation:
-          "Trusted root-owned path outside node_modules. Install Office adapter beside commitments.py and broker hook beside patched 121C broker.",
+          "Trusted root-owned path outside node_modules. Install the Office adapter beside commitments.py. Only publisher mode requires the hook beside a patched 121C broker.",
         admission:
-          "Service and CPU backing, renewable receipt, policy feed, process registry and measured history",
+          "Publisher mode requires service and CPU backing, renewable receipt, policy feed, process registry and measured history",
         publication:
-          "Root-owned directory traversable by cpagent. Link agent-capacity.json and agent-capacity.json.sqlite read-only into server state.",
+          "Publisher mode requires a root-owned directory traversable by cpagent. Link agent-capacity.json and agent-capacity.json.sqlite read-only into server state.",
+        controller: {
+          "Office-1":
+            "T3CODE_AGENT_CAPACITY_CONTROLLER=/usr/local/lib/office1-memory/agent_capacity_check.py",
+          "Office-2":
+            "T3CODE_AGENT_CAPACITY_CONTROLLER=/usr/local/lib/nickpc-memory/agent_capacity_check.py",
+        },
+        stock:
+          "For stock checkout and setup, use only the matching control-plane-agent.service environment setting (nickpc is Office-2). Keep agent_capacity_check.py executable beside agent_capacity_office.py, agent_capacity_processes.py, office_launch.py and office_launch_broker.py in the canonical root-owned directory. No symlinks or group/other writes along the path. Requires /home/cpagent/.local/bin/office-1-capacity or /home/cpagent/.local/bin/office-2-capacity respectively and /home/cpagent/tools/memcap.",
         launch:
-          "Route checkout, setup and test through office_launch.py with the Office-1 capacity helper, memcap and broker socket.",
+          "Legacy 121C: leave the controller variable unset. Route checkout, setup and test through office_launch.py with the matching Office capacity helper, memcap and broker socket.",
       },
       files,
     };

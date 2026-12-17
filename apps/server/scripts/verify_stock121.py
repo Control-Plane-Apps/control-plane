@@ -1,6 +1,6 @@
 """Offline interoperability check. Requires the archived, pinned stock sources.
 
-Usage: python3 -IB verify_stock121.py ORIGINALS COHERENCE OFFICE1_KIT OFFICE2_KIT
+Usage: python3 -IB verify_stock121.py ORIGINALS COHERENCE OFFICE1_KIT OFFICE2_KIT [EXTRACTED_OWNER]
 Every path is local. Linux identity, counters and filesystem layout are synthetic.
 The stock helper runs its Linux branch in a child, never the Mac refresh branch.
 """
@@ -110,7 +110,7 @@ def child(machine, helper):
     runpy.run_path(helper, run_name="__main__")
 
 
-def verify(number, originals, coherence, kit):
+def verify(number, originals, coherence, kit, adapter):
     if any(Path.cwd().iterdir()):
         raise RuntimeError("fixture needs an empty temporary directory")
     machine = f"office-{number}"
@@ -131,7 +131,7 @@ def verify(number, originals, coherence, kit):
     runner.chmod(0o755)
     if number == 2:
         (runner.parent / helper).symlink_to(runner.name)
-    sys.path[:0] = [str(lib.resolve()), str(HERE.parent)]
+    sys.path[:0] = [str(lib.resolve()), str(adapter)]
     emulate(machine)
     import demand as d
     import broker
@@ -139,6 +139,8 @@ def verify(number, originals, coherence, kit):
     import agent_capacity_check as check
     import office_launch as launch
     import agent_capacity_office as office
+    for module in (check, launch, office, launch.broker):
+        assert Path(module.__file__).resolve().parent == adapter
     # Translate only executable path resolution. Run the production helper call.
     original = launch.helper_path
     launch.helper_path = lambda profile: str(LinuxPath(original(profile)).absolute())
@@ -163,7 +165,7 @@ def verify(number, originals, coherence, kit):
         write(f"proc/{pid}/cgroup", launch.SERVICE)
     Path("proc/self").symlink_to("42")
     # Give the reader its own virtual process, distinct from the writer.
-    check.os = SimpleNamespace(getpid=lambda: 42, path=os.path, access=os.access,
+    check.os = SimpleNamespace(getpid=lambda: 42, getppid=lambda: 43, path=os.path, access=os.access,
                                getuid=os.getuid, W_OK=os.W_OK, X_OK=os.X_OK)
     total = (55 if number == 1 else 32)*G
     mem = dict(MemTotal=total,MemAvailable=20*G,MemFree=G,Cached=G,Buffers=G,
@@ -240,20 +242,48 @@ def verify(number, originals, coherence, kit):
         assert broker.accept(99,c.UID,G)
     print(machine,"original broker lock, hold and service watchdog passed",flush=True)
     # Feed two real /proc reads different counter values. Mutate between reads.
-    def run(change=lambda: None):
+    def run(change=lambda: None, decision=None):
         write("proc/stat","cpu0 10 0 0 10 0 0 0 0")
         real = time.sleep
         def advance(seconds):
             change()
             write("proc/stat","cpu0 15 0 0 25 0 0 0 0")
             real(seconds)
-        with patch.object(check, "time", SimpleNamespace(sleep=advance, time=time.time, monotonic=time.monotonic)):
-            return check.linux_room()
+        with patch.object(check, "time", SimpleNamespace(sleep=advance, time=time.time, time_ns=time.time_ns, monotonic=time.monotonic)):
+            return check.decide(decision) if decision else check.linux_room()
     r = publish()
     room = run()
     assert room[:4] == (machine.title(),"fixture-boot",r["limits"][1]-4*G-G//2,750),room
     assert 0 < room[4] <= 6000
     print(machine,"original helper, inventory, policy, controller and linux_room",room[:4],flush=True)
+    # Exercise the same decision entry point the service executes. Kernel
+    # measurements are local fixture data, including an adopted descendant.
+    def process(pid, parent, start, mib, ticks=0, children=""):
+        fields = ["S", str(parent)] + ["0"] * 20
+        fields[11], fields[19], fields[21] = str(ticks), str(start), str(mib * 256)
+        write(f"proc/{pid}/stat", f"{pid} (fixture) " + " ".join(fields))
+        write(f"proc/{pid}/task/{pid}/children", children)
+
+    def measured(change, launch=False):
+        publish()
+        with patch.object(sys, "platform", "linux"), patch.object(
+                os, "sysconf", side_effect={"SC_CLK_TCK": 100, "SC_PAGE_SIZE": 4096}.__getitem__):
+            return run(change, dict(environmentId="fixture", projectId="p", providerPids=[44], launch=launch))
+
+    process(43, 1, 100, 80)
+    process(44, 43, 110, 530, children="45")
+    process(45, 44, 120, 300)
+    answer = measured(lambda: process(45, 44, 120, 370, ticks=40))
+    import agent_capacity_processes as processes
+    assert Path(processes.__file__).resolve().parent == adapter
+    peak = answer["projects"]["p"]
+    assert peak["bytes"] == 900 * 1024**2 and peak["millicores"] > 500 and "accounted" not in answer
+    recheck = measured(lambda: process(45, 44, 120, 470, ticks=160), launch=True)
+    higher = recheck["projects"]["p"]
+    assert higher["bytes"] == 1000 * 1024**2 and higher["millicores"] > peak["millicores"]
+    assert "accounted" not in recheck
+    print(machine, "bundled provider and descendant at admission and recheck", peak, higher, flush=True)
+
     def closed(label,action):
         try:
             action()
@@ -261,6 +291,7 @@ def verify(number, originals, coherence, kit):
             print(machine,label,"closed",type(e).__name__,str(e)[:100])
             return
         raise AssertionError(label)
+    closed("provider PID recycled", lambda: measured(lambda: process(45, 44, 121, 370, ticks=42)))
     for path,mode in ((runner,0o644),(Path("home/cpagent/tools/memcap"),0o666),(d.STATUS,0o666),(inv,0o000),(lock,0o666),(address,0o440)):
         old = path.stat().st_mode & 0o777
         path.chmod(mode)
@@ -324,8 +355,9 @@ if __name__ == "__main__":
     elif sys.argv[1] == "fixture":
         verify(int(sys.argv[2]),*map(Path,sys.argv[3:]))
     else:
-        originals,coherence,one,two = map(lambda s: Path(s).resolve(),sys.argv[1:])
+        originals,coherence,one,two = map(lambda s: Path(s).resolve(),sys.argv[1:5])
+        adapter = Path(sys.argv[5]).resolve() if len(sys.argv) == 6 else HERE.parent
         for n,kit in enumerate((one,two),1):
             with tempfile.TemporaryDirectory() as root:
-                subprocess.run([sys.executable,"-IB",HERE,"fixture",str(n),originals,coherence,kit],
+                subprocess.run([sys.executable,"-IB",HERE,"fixture",str(n),originals,coherence,kit,adapter],
                                cwd=root,check=True,timeout=25)

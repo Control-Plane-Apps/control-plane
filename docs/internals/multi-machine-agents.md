@@ -175,11 +175,23 @@ work outside this server's ledger. The server checks again under the destination
 database writer lock immediately before committing a work-starting turn and receipt.
 An active clarification, Stop or receipt replay does not start a second reservation.
 
+For running Codex claims in the requested Project, the server can also send
+`providerPids` from live child handles. The adapter checks ancestry and process
+birth and samples each tree twice. The highest observed tree RSS and CPU usage
+can raise the server's in-memory Project estimate. These observations grant no
+credit. If the last check exceeds the reservation, the transaction rolls back.
+Other providers and cold starts retain the configured estimate and minimum.
+Linked readiness allows eight seconds and turn dispatch allows thirteen seconds
+for two independent decisions and transport. A timeout does not retry a send.
+
 The bundled stock adapter is `apps/server/scripts/agent_capacity_check.py`.
 Keep its local Python siblings together in a trusted installation directory. On
-Office the configured path for stock checkout and setup is
-`/usr/local/lib/{office1,nickpc}-memory/agent_capacity_check.py`. The launcher
+Office set `T3CODE_AGENT_CAPACITY_CONTROLLER` on `control-plane-agent.service`
+to `/usr/local/lib/office1-memory/agent_capacity_check.py` on Office-1 or
+`/usr/local/lib/nickpc-memory/agent_capacity_check.py` on Office-2. The launcher
 checks live conditions again before handing off to the stock outer memcap wrapper.
+The stock broker rechecks memory under its own lock. It does not read the
+server's SQLite claims or atomically reserve CPU across independent launchers.
 Hosts with a separate publisher retain their existing guarded launcher. Neither
 sampling mode installs a service or modifies CI, gaming or host limits.
 

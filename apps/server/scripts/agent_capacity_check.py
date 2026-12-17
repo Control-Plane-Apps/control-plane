@@ -2,6 +2,7 @@
 """One destination decision. Install alongside the trusted adapter modules."""
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -182,17 +183,57 @@ def linux_room():
     return local.machine, boot, room, cpu, int(ttl * 1000)
 
 
+def observe_providers(pids):
+    """Return a sampler bound to this server and its live, distinct provider trees."""
+    import agent_capacity_processes as processes
+    if not isinstance(pids, list) or len(set(pids)) != len(pids):
+        raise ValueError("invalid provider roots")
+    reader = processes._Darwin() if sys.platform == "darwin" else processes._Linux()
+    parent = processes._pid(os.getppid())
+    server = {"pid": parent, "start": reader.read(parent).start}
+    started = time.monotonic()
+    seen = set()
+    trees = []
+    for pid in pids:
+        root = {"pid": processes._pid(pid), "start": reader.read(pid).start}
+        before = processes._snapshot(reader, server, [root])
+        if seen.intersection(before[1]):
+            raise ValueError("overlapping provider trees")
+        seen.update(before[1])
+        trees.append((root, before))
+
+    def finish():
+        memory = cpu = 0
+        elapsed = time.monotonic() - started
+        if not .15 <= elapsed <= 4 or os.getppid() != parent:
+            raise ValueError("invalid provider window")
+        for root, before in trees:
+            after = processes._snapshot(reader, server, [root])
+            rows = processes._processes([root], before, after)
+            # RSS can include shared pages. It raises a forecast only, and
+            # never offsets any outstanding admission or stock commitment.
+            memory = max(memory, sum(r["before"]["rssBytes"] for r in rows),
+                         sum(r["rssBytes"] for r in rows))
+            ticks = sum(r["cpu"] - r["before"]["cpu"] for r in rows)
+            cpu = max(cpu, math.ceil(ticks * 1000 / (elapsed * reader.rate)))
+        return dict(bytes=memory, millicores=cpu)
+    return finish
+
+
 def decide(request):
     at = time.time_ns() // 1000000
+    pids = request.get("providerPids", [])
+    observe = observe_providers(pids) if pids else None
     machine, boot, memory, cpu, ttl = mac_room() if sys.platform == "darwin" else linux_room()
     expires = min(at + 6000, time.time_ns() // 1000000 + ttl)
+    projects = {request["projectId"]: observe()} if observe else {}
     if min(memory, cpu) <= 0 or expires <= time.time_ns() // 1000000:
         raise ValueError("no fresh room")
     dev = machine != "Mac14,3"
     return dict(environmentId=request["environmentId"], machine=machine, boot=boot,
                 execution=dict(worker=dev, manager=dev, standing=True),
                 generation=uuid.uuid4().hex, sampledAt=at, expiresAt=expires, state="admit",
-                available=dict(bytes=memory, millicores=cpu))
+                available=dict(bytes=memory, millicores=cpu), **({"projects": projects} if projects else {}))
 
 
 

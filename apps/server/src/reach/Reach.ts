@@ -10,7 +10,7 @@ import type { OrchestrationShellSnapshot } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
-import type * as Duration from "effect/Duration";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -216,7 +216,33 @@ export const make = Effect.gen(function* () {
         } satisfies ReachCaller,
         input,
       };
-      const raw = yield* agentMachines.reach(machine.id, body, options).pipe(
+      // A managed message may traverse a former home, then dispatch to
+      // the worker. Bound each outer hop beyond the inner admission checks.
+      const message = (value: unknown) =>
+        typeof value === "object" &&
+        value !== null &&
+        "action" in value &&
+        value.action === "message";
+      const relay =
+        op === "agent.peerRelay" &&
+        typeof input === "object" &&
+        input !== null &&
+        "original" in input &&
+        typeof input.original === "object" &&
+        input.original !== null &&
+        "input" in input.original &&
+        message(input.original.input);
+      const seconds =
+        op === "thread.send"
+          ? 16
+          : relay
+            ? 20
+            : (op === "agent.peers" || op === "agent.movedPeers") && message(input)
+              ? 25
+              : undefined;
+      const budget =
+        seconds && !options?.timeout ? { ...options, timeout: Duration.seconds(seconds) } : options;
+      const raw = yield* agentMachines.reach(machine.id, body, budget).pipe(
         Effect.catch((error) =>
           Effect.gen(function* () {
             switch (error.kind) {

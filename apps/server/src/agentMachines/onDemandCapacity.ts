@@ -12,7 +12,26 @@ type Request = {
   role: string;
   demand: Demand;
   launch: boolean;
+  providerPids?: readonly number[];
 };
+
+// Only a live session handle from this server can supply a root. Never take
+// process identity from the tool caller, a launch estimate or a remote peer.
+type Root = { pid: number; isRunning: Effect.Effect<boolean, unknown> };
+const roots = new Map<string, Root>();
+export const trackProviderRoot = (threadId: string, root: Root) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      roots.set(threadId, root);
+      return root;
+    }),
+    (owned) =>
+      Effect.sync(() => {
+        if (roots.get(threadId) === owned) roots.delete(threadId);
+      }),
+  );
+
+export const providerRoot = (threadId: string) => roots.get(threadId);
 
 // Service configuration only. Never consult the checkout, a provider's PATH,
 // or the remote caller for the program to run.

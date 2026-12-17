@@ -18,7 +18,7 @@ import { createManagerPhaseClaims } from "../orchestration/managerPhaseClaimSche
 import createAdmission from "../persistence/Migrations/066_AgentAdmission.ts";
 import { admissionLayer, AgentAdmission } from "./admission.ts";
 import { MEMORY_SHORTAGE } from "./admissionRefill.ts";
-import { DestinationController, initialDemand } from "./onDemandCapacity.ts";
+import { DestinationController, initialDemand, trackProviderRoot } from "./onDemandCapacity.ts";
 
 const decodeEvent = Schema.decodeEffect(OrchestrationEvent);
 const pending = {
@@ -349,6 +349,76 @@ it.effect(
         expect(yield* admission.inspect("second")).toHaveProperty("offer");
         observations = { second: { ...initialDemand, millicores: initialDemand.millicores + 1 } };
         expect(yield* admission.inspect("second")).toHaveProperty("reason");
+      }).pipe(open(), direct);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "raises the cold floor from running Project providers and rolls back a growing recheck",
+  () =>
+    Effect.gen(function* () {
+      const { open } = yield* fixture;
+      const measured = { bytes: 900 * 1024 ** 2, millicores: 800 };
+      const larger = { bytes: measured.bytes + 100, millicores: 1100 };
+      const requests: Array<{
+        launch: boolean;
+        demand: typeof initialDemand;
+        providerPids?: readonly number[];
+      }> = [];
+      let live = true;
+      const direct = Effect.provideService(DestinationController, (request) =>
+        Effect.sync(() => {
+          requests.push(request);
+          return JSON.stringify({
+            ...JSON.parse(publication),
+            available: { bytes: 8 * 1024 ** 3, millicores: 5000 },
+            projects: request.providerPids ? { project: request.launch ? larger : measured } : {},
+          });
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE projection_threads(thread_id,project_id)`;
+        yield* sql`INSERT INTO projection_threads VALUES ('first','project')`;
+        yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY, aggregate_kind,stream_id,event_type,metadata_json,payload_json)`;
+        const admission = yield* AgentAdmission;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* trackProviderRoot("first", { pid: 44, isRunning: Effect.sync(() => live) });
+            const result = yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  const verify = yield* admission.reserve("project", "second", "request");
+                  if (typeof verify === "string") return yield* Effect.die(verify);
+                  expect(
+                    yield* sql`SELECT peak_bytes,peak_millicores FROM agent_admission WHERE thread_id='second'`,
+                  ).toEqual([{ peak_bytes: measured.bytes, peak_millicores: measured.millicores }]);
+                  const refusal = yield* verify(() => {});
+                  if (refusal) return yield* Effect.fail(refusal);
+                }),
+              )
+              .pipe(Effect.flip);
+            expect(result).toBe("destination demand changed during admission");
+            expect(requests[0]).toMatchObject({
+              providerPids: [44],
+              demand: initialDemand,
+              launch: false,
+            });
+            expect(requests[1]).toMatchObject({
+              providerPids: [44],
+              demand: measured,
+              launch: true,
+            });
+            expect(yield* sql`SELECT thread_id FROM agent_admission`).toEqual([
+              { thread_id: "first" },
+            ]);
+            live = false;
+            expect(yield* admission.inspect("project")).toHaveProperty("reason");
+            expect(yield* admission.inspect("other")).toMatchObject({ peak: initialDemand });
+          }),
+        );
+        expect(yield* admission.inspect("project")).toMatchObject({ peak: larger });
+        expect(requests.at(-1)?.providerPids).toBeUndefined();
       }).pipe(open(), direct);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
