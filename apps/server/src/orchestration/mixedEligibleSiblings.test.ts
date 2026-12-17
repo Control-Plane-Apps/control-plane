@@ -371,7 +371,7 @@ for (const { name, removed, oversized } of [
         // The command drain stops at the fork. Join the send that released
         // the canceled startup before checking that it never called the provider.
         const delivery = yield* Deferred.await(released);
-        yield* Fiber.join(delivery).pipe(Effect.orDie);
+        assert.strictEqual((yield* Fiber.await(delivery))._tag, "Success");
       } else {
         yield* Deferred.await(sent);
       }
