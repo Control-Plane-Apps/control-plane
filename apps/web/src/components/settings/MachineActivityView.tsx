@@ -37,6 +37,10 @@ function counts(agents: Activity["agents"]) {
   return `${managers} manager${managers === 1 ? "" : "s"} · ${workers} worker${workers === 1 ? "" : "s"}`;
 }
 
+function jobKey(job: NonNullable<Activity["jobs"]>[number]) {
+  return JSON.stringify([job.projectId, job.peerProjectId, job.ownerThreadId, job.id]);
+}
+
 export function activityPresentation(
   status: AgentMachineStatus | undefined,
   now: number,
@@ -98,7 +102,9 @@ export function activityPresentation(
     jobsUnknown: activity !== undefined && activity.jobs === undefined,
     idle: activity?.agents.length === 0 && activity.jobs?.length === 0,
     projects,
-    jobs: activity?.jobs,
+    jobs:
+      activity?.jobs &&
+      Array.from(new Map(activity.jobs.map((job) => [jobKey(job), job])).values()),
     jobProjectName(job: NonNullable<Activity["jobs"]>[number]) {
       const project = jobProjects.get(job.projectId);
       return project && project.peerProjectId === job.peerProjectId
@@ -125,28 +131,82 @@ export function activityForCheck(check: AgentMachinesCheckState, machineId: stri
   );
 }
 
-function turnoverOutcome(row: AgentMachineTurnover) {
+function duration(ms: number) {
+  return ms < 1000 ? `${ms} ms` : `${ms / 1000} s`;
+}
+
+function turnoverOutcome(row: AgentMachineTurnover, reported: number, now: number) {
   const { startedAt, completedAt, state, elapsedMs, reason } = row;
-  const unknown = reason ? `Next start unknown · ${reason}` : "Next start unknown";
-  if (row.duplicateReceipts || row.delayedReceipts) return unknown;
-  if (state === "waiting" && reason?.trim() && startedAt === undefined && elapsedMs === undefined) {
+  const unknown =
+    state === "unknown" && reason ? `Next start unknown · ${reason}` : "Next start unknown";
+  const completed = Date.parse(completedAt ?? row.observedAt ?? "");
+  if (row.duplicateReceipts || row.delayedReceipts || !(completed <= reported && reported <= now))
+    return unknown;
+  if (
+    state === "waiting" &&
+    reason &&
+    ["hold", "stopped", "dependency", "no-ready-work"].includes(reason) &&
+    row.observedAt === undefined &&
+    row.expiresAt === undefined &&
+    row.releasedAt === undefined &&
+    startedAt === undefined &&
+    elapsedMs === undefined
+  )
     return `Waiting · ${reason === "no-ready-work" ? "No ready work" : reason}`;
+  if (
+    state !== "released" &&
+    (row.observedAt !== undefined || row.expiresAt !== undefined || state === "waiting")
+  ) {
+    const observed = Date.parse(row.observedAt ?? "");
+    const expires = Date.parse(row.expiresAt ?? "");
+    if (
+      state !== "waiting" ||
+      !reason?.trim() ||
+      startedAt !== undefined ||
+      elapsedMs !== undefined ||
+      row.releasedAt !== undefined ||
+      !(completed <= observed && observed <= reported && now < expires)
+    )
+      return unknown;
+    return `Waiting · ${reason === "no-ready-work" ? "No ready work" : reason}`;
+  }
+  if (row.releasedAt !== undefined) {
+    const released = Date.parse(row.releasedAt);
+    if (
+      state !== "released" ||
+      !(Date.parse(row.observedAt ?? "") <= released && now < Date.parse(row.expiresAt ?? "")) ||
+      reason ||
+      startedAt !== undefined ||
+      elapsedMs !== undefined ||
+      !(completed <= released && released <= reported)
+    )
+      return unknown;
+    return `Delay since release at last report · ${duration(reported - released)} · Next start unknown`;
   }
   if (
     state === "started" &&
+    completedAt &&
     !reason &&
     startedAt &&
     elapsedMs !== undefined &&
     elapsedMs >= 0 &&
+    Date.parse(startedAt) <= reported &&
     Date.parse(startedAt) - Date.parse(completedAt) === elapsedMs
   ) {
-    const duration = elapsedMs < 1000 ? `${elapsedMs} ms` : `${elapsedMs / 1000} s`;
-    return `Next start after ${duration}`;
+    return `Next start after ${duration(elapsedMs)}`;
   }
   return unknown;
 }
 
-function Turnover({ rows }: { rows: readonly AgentMachineTurnover[] | null }) {
+function Turnover({
+  rows,
+  reported,
+  now,
+}: {
+  rows: readonly AgentMachineTurnover[] | null;
+  reported: number;
+  now: number;
+}) {
   if (!rows) return <p className="text-muted-foreground">Turnover unknown</p>;
   if (!rows.length) return <p className="text-muted-foreground">No completions reported</p>;
   return (
@@ -169,10 +229,18 @@ function Turnover({ rows }: { rows: readonly AgentMachineTurnover[] | null }) {
               Project {row.projectId} · {row.assignmentId} · {row.phaseId} · Attempt {row.attempt}
             </p>
             <p className="text-muted-foreground">
-              Owner {row.owner} · Completed{" "}
-              <time dateTime={row.completedAt}>{new Date(row.completedAt).toLocaleString()}</time>
+              Owner {row.owner}
+              {row.completedAt && (
+                <>
+                  {" "}
+                  · Completed{" "}
+                  <time dateTime={row.completedAt}>
+                    {new Date(row.completedAt).toLocaleString()}
+                  </time>
+                </>
+              )}
             </p>
-            <p>{turnoverOutcome(row)}</p>
+            <p>{turnoverOutcome(row, reported, now)}</p>
             {(row.duplicateReceipts > 0 || row.delayedReceipts > 0) && (
               <p className="text-warning">
                 Receipts · {row.duplicateReceipts} duplicate · {row.delayedReceipts} delayed
@@ -300,13 +368,19 @@ export function MachineActivityView({
                 </ul>
               </div>
             ))}
-            {report.turnover !== undefined && <Turnover rows={report.turnover} />}
+            {report.turnover !== undefined && (
+              <Turnover
+                rows={report.turnover}
+                reported={Date.parse(status?.activity?.reportedAt ?? "")}
+                now={time}
+              />
+            )}
             {report.jobs && (
               <div className="pt-1">
                 <h5 className="font-medium">Supervised jobs ({report.jobs.length})</h5>
                 <ul>
                   {report.jobs.map((job) => (
-                    <li key={job.id}>
+                    <li key={jobKey(job)}>
                       <ThreadTitle
                         machineId={machine.id}
                         peerProjectId={job.peerProjectId}

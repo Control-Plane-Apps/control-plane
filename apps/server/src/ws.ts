@@ -173,6 +173,7 @@ import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { requiredScopeForRpcMethod } from "./auth/RpcAuthorization.ts";
 import { AgentMachines } from "./agentMachines/AgentMachines.ts";
+import { agentMachinesRpcResult } from "./agentMachines/rpc.ts";
 import { mintRelinkPairing, revokeIssuedLinkTokens } from "./agentMachines/linkTokenIssuer.ts";
 import { AssistantHome } from "./reach/AssistantHome.ts";
 import { AssistantNeedsYou } from "./reach/AssistantNeedsYou.ts";
@@ -2876,7 +2877,7 @@ const makeWsRpcLayer = (
                       ),
                     ),
             { "rpc.aggregate": "server" },
-          ),
+          ).pipe(Effect.map((result) => agentMachinesRpcResult(input, result))),
         [WS_METHODS.serverAgentMachinePairing]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverAgentMachinePairing,

@@ -1,5 +1,6 @@
 import { managerPhases, decodeRoute } from "./managerPhases.ts";
-import { inspectAdmission } from "../agentMachines/admission.ts";
+import { pendingPhaseClaim } from "./managerPhaseClaim.ts";
+import { AgentAdmission, inspectAdmission } from "../agentMachines/admission.ts";
 /**
  * AgentCompletionReactor - delivers each agent request's result to the thread
  * that asked for it. Fork-owned.
@@ -537,6 +538,7 @@ export const make = Effect.gen(function* () {
 
   const phases = managerPhases(yield* SqlClient.SqlClient);
   const inspect = yield* inspectAdmission;
+  const admission = Option.getOrUndefined(yield* Effect.serviceOption(AgentAdmission));
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const getThread = (threadId: ThreadId) =>
     threads.getById({ threadId }).pipe(Effect.map(Option.getOrNull));
@@ -1062,15 +1064,44 @@ export const make = Effect.gen(function* () {
       yield* Effect.gen(function* () {
         const reason = yield* phases.reason(id);
         if (reason !== null) return yield* phases.block(id, reason);
-        const decision = yield* inspect(projectId);
+        const targetId = phase.next_worker_id ?? phase.manager_id;
+        const target = yield* getThread(targetId);
+        if (!target || target.projectId !== projectId || !phase.source_json)
+          return yield* phases.block(id, "Manager or route unavailable");
+        const source = yield* decodeRoute(phase.source_json);
+        // Commit discovery separately so a deferred dispatch cannot roll back
+        // its observation. The engine still owns admission and reservation.
+        const decision = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            if (!admission || !Object.hasOwn(admission, "inspectPhase"))
+              return yield* inspect(projectId);
+            const claim = yield* pendingPhaseClaim(sql, {
+              requestId: id,
+              projectId,
+              decisionId: phase.decision_id,
+              destinationId: phase.destination_id,
+              targetId,
+            });
+            if (!claim) return yield* inspect(projectId);
+            const blocked = yield* phases.reason(id);
+            if (blocked !== null) return { reason: blocked };
+            const [route] = yield* sql<{
+              project_id: string;
+            }>`SELECT t.project_id FROM manager_phases q
+            JOIN projection_threads t ON t.thread_id=COALESCE(q.next_worker_id,q.manager_id)
+            WHERE q.request_id=${id} AND t.project_id=q.project_id AND q.action=${phase.action}
+              AND q.source_json=${phase.source_json}`;
+            if (!route) return { reason: "Manager or route unavailable" };
+            return yield* admission.inspectPhase({
+              ...claim,
+              workerId: targetId,
+              peerProjectId: route.project_id,
+            });
+          }),
+        );
         if ("reason" in decision) return yield* phases.block(id, decision.reason);
         if (decision.offer.environmentId !== phase.destination_id)
           return yield* phases.block(id, "Approved destination unavailable");
-        const targetId = phase.next_worker_id ?? phase.manager_id;
-        const target = yield* getThread(targetId);
-        if (!target || !phase.source_json)
-          return yield* phases.block(id, "Manager or route unavailable");
-        const source = yield* decodeRoute(phase.source_json);
         yield* engine.dispatch(
           {
             type: "thread.turn.start",

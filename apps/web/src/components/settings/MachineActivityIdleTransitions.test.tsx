@@ -67,8 +67,20 @@ it("keeps waits local to each Project as an idle peer loses and recovers evidenc
   // A cleared wait without a proven native start is reported as unknown.
   const alpha = { ...completion, projectId: "Alpha", state: "unknown" } as const;
   const beta = { ...completion, projectId: "Beta", state: "unknown" } as const;
-  const capacity = { ...alpha, state: "waiting", reason: "capacity" } as const;
-  const dependency = { ...beta, state: "waiting", reason: "dependency" } as const;
+  const capacity = {
+    ...alpha,
+    state: "waiting",
+    observedAt: "2026-12-16T12:00:00.000Z",
+    expiresAt: "2026-12-16T12:00:10.000Z",
+    reason: "capacity",
+  } as const;
+  const dependency = {
+    ...beta,
+    state: "waiting",
+    observedAt: "2026-12-16T12:00:00.000Z",
+    expiresAt: "2026-12-16T12:00:10.000Z",
+    reason: "dependency",
+  } as const;
   let renderer!: ReactTestRenderer;
   act(() => {
     renderer = create(view([capacity, dependency]));

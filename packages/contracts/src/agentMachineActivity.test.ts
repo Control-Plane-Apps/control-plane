@@ -81,7 +81,14 @@ describe("machine turnover", () => {
     expect(decodeActivity({ ...report, turnover: [] }).turnover).toEqual([]);
     const turnover = [
       { ...completion, state: "unknown" },
-      { ...completion, state: "waiting", reason: "Capacity" },
+      {
+        ...completion,
+        state: "waiting",
+        reason: "capacity",
+        observedAt: report.reportedAt,
+        expiresAt: report.reportedAt,
+      },
+      { ...completion, state: "released", releasedAt: report.reportedAt },
       { ...completion, state: "started", startedAt: report.reportedAt, elapsedMs: 0 },
     ];
     expect(
@@ -96,6 +103,9 @@ describe("machine turnover", () => {
     for (const invalid of [
       { completedAt: "now" },
       { startedAt: "late" },
+      { observedAt: "now" },
+      { expiresAt: "later" },
+      { releasedAt: "unknown" },
       { state: "sent" },
       { duplicateReceipts: -1 },
       { delayedReceipts: 1.5 },

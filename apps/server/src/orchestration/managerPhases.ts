@@ -106,6 +106,7 @@ type Grant = {
   results: readonly { workerId: ThreadId; requestId: MessageId }[];
 };
 type Phase = {
+  decision_id: string;
   request_id: MessageId;
   project_id: ProjectId;
   manager_id: ThreadId;
