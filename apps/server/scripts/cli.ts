@@ -11,6 +11,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 
 import { resolveWebIconOverrides } from "../../../scripts/lib/release-brand-assets.ts";
 import { findEsmImportsOfExternalPackages } from "../../../scripts/lib/cli-executable-imports.ts";
+import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
   ServerCliBuildAssetMissingError,
@@ -89,7 +90,7 @@ const buildCmd = Command.make(
         }),
       );
 
-      if (process.platform === "linux") {
+      if ((yield* HostProcessPlatform) === "linux") {
         yield* runCommand(
           ChildProcess.make(
             process.execPath,
