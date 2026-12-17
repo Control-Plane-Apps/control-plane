@@ -451,6 +451,41 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
            FROM projection_threads WHERE thread_id IN (${recipients}) ORDER BY thread_id`,
         );
       }
+      // obsoleteRequest can discard a send ahead of a result in the same FIFO.
+      // Its authority depends on the sender, recipient and any handed-off worker.
+      const sendRoutes = `WITH sends AS (
+          SELECT thread_id,${messages.has("source_json") ? "source_json" : "NULL AS source_json"}
+          FROM projection_thread_messages m WHERE message_id GLOB 'cp-send:*'
+            AND EXISTS (SELECT 1 FROM orchestration_command_receipts
+              WHERE command_id=m.message_id AND status='accepted')
+            AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts
+              WHERE command_id='cp-start:' || m.message_id)
+        )
+        SELECT thread_id FROM sends
+        UNION SELECT json_extract(source_json,'$.threadId') FROM sends
+        UNION SELECT json_extract(source_json,'$.handoffWorkerId') FROM sends`;
+      if (threads.has("thread_id"))
+        include(
+          "projection_threads",
+          `SELECT thread_id${fields(threads, ["project_id", "deleted_at", "archived_at", "pinned_at", "settled_at"])}
+           FROM projection_threads WHERE thread_id IN (${sendRoutes}) ORDER BY thread_id`,
+        );
+      // Match agentLineage.creatorOf, including the latest restored creation.
+      if (eventColumns.has("aggregate_kind") && eventColumns.has("stream_id"))
+        include(
+          "orchestration_events",
+          `SELECT route.thread_id, (
+             SELECT CASE WHEN event_type='thread.history-restored'
+               THEN json_extract(payload_json,'$.event.payload.createdByThreadId')
+               ELSE json_extract(payload_json,'$.createdByThreadId') END
+             FROM orchestration_events
+             WHERE aggregate_kind='thread' AND stream_id=route.thread_id
+               AND (event_type='thread.created' OR (event_type='thread.history-restored'
+                 AND json_extract(payload_json,'$.event.type')='thread.created'))
+             ORDER BY sequence DESC LIMIT 1
+           ) AS creator FROM (${sendRoutes}) route
+           WHERE route.thread_id IS NOT NULL ORDER BY route.thread_id`,
+        );
       const sessions = columns("projection_thread_sessions");
       if (sessions.has("thread_id"))
         include(
@@ -463,7 +498,13 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
         include(
           "projection_projects",
           `SELECT project_id${fields(projects, ["deleted_at"])}
-           ${projects.has("assistant_json") ? ",json_extract(assistant_json,'$.archivedAt') AS archived_at" : ""}
+           ${
+             projects.has("assistant_json")
+               ? `,json_extract(assistant_json,'$.archivedAt') AS archived_at,
+             json_extract(assistant_json,'$.coordinatorThreadId') AS coordinator,
+             json_extract(assistant_json,'$.scope') AS scope`
+               : ""
+           }
          FROM projection_projects WHERE project_id IN
            (SELECT project_id FROM projection_threads WHERE thread_id IN (${recipients}))
          ORDER BY project_id`,

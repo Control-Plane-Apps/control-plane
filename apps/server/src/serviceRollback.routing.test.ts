@@ -121,7 +121,7 @@ for (const routing of [true, false]) {
   });
 }
 
-async function deliveryFixture(legacy = false) {
+async function deliveryFixture(legacy = false, setup = "") {
   const pair = await fixture(true, false);
   const db = new NodeSqlite.DatabaseSync(pair.update.dbPath);
   try {
@@ -148,6 +148,7 @@ async function deliveryFixture(legacy = false) {
       CREATE TABLE projection_turns(thread_id,pending_message_id,turn_id,state,requested_at,checkpoint_turn_count);
       INSERT INTO projection_turns VALUES ('manager','cp-push:worker:request','turn','completed','now',NULL);
     `);
+    if (setup) db.exec(setup);
     if (legacy) {
       db.exec(`
         ALTER TABLE orchestration_events DROP COLUMN command_id;
@@ -207,3 +208,83 @@ for (const legacy of [true, false]) {
     await verifyRollback(directory, update);
   });
 }
+
+// Both appends are accepted and unstarted. Dropping the handoff would expose
+// the result immediately, even though its own routing evidence is unchanged.
+const queuedHandoff = `
+  DELETE FROM projection_turns;
+  DELETE FROM projection_thread_activities;
+  DELETE FROM orchestration_command_receipts;
+  DELETE FROM orchestration_events;
+  INSERT INTO orchestration_command_receipts(command_id,status,result_sequence) VALUES
+    ('cp-send:handoff','accepted',2),('cp-push:worker:request','accepted',3);
+  INSERT INTO orchestration_events(sequence,event_type,stream_id,payload_json) VALUES
+    (1,'thread.created','worker','{"createdByThreadId":"manager"}'),
+    (2,'thread.message-sent','manager','{}'),(3,'thread.message-sent','manager','{}');
+  ALTER TABLE projection_threads ADD COLUMN pinned_at;
+  ALTER TABLE projection_threads ADD COLUMN settled_at;
+  UPDATE projection_threads SET pinned_at='2026-12-01T00:00:00Z';
+  INSERT INTO projection_threads(thread_id,project_id) VALUES ('worker','project'),('owner','project');
+  UPDATE projection_projects SET assistant_json='{"coordinatorThreadId":"owner"}';
+  UPDATE projection_thread_messages SET source_json='{"kind":"agent","threadId":"worker","threadTitle":"Worker"}'
+    WHERE message_id='cp-push:worker:request';
+  INSERT INTO projection_thread_messages(rowid,message_id,thread_id,role,text,source_json) VALUES
+    (0,'cp-send:handoff','manager','user','handoff',
+     '{"kind":"agent","threadId":"owner","threadTitle":"Owner","replyTo":"owner","handoffWorkerId":"worker"}');
+`;
+
+for (const change of [
+  "UPDATE projection_threads SET pinned_at=NULL WHERE thread_id='manager'",
+  "UPDATE projection_threads SET settled_at='now' WHERE thread_id='manager'",
+  "UPDATE projection_threads SET pinned_at='now' WHERE thread_id='worker'",
+  "UPDATE projection_threads SET project_id='other' WHERE thread_id='worker'",
+  "UPDATE projection_projects SET assistant_json=json_set(assistant_json,'$.coordinatorThreadId','other')",
+  "UPDATE projection_projects SET assistant_json=json_set(assistant_json,'$.scope','global')",
+  'UPDATE orchestration_events SET payload_json=\'{"createdByThreadId":"other"}\' WHERE sequence=1',
+  `UPDATE orchestration_events SET event_type='thread.history-restored',
+    payload_json='{"event":{"type":"thread.created","payload":{"createdByThreadId":"other"}}}' WHERE sequence=1`,
+]) {
+  it(`blocks FIFO handoff drift via ${change}`, async () => {
+    const { directory, update } = await deliveryFixture(false, queuedHandoff);
+    const db = new NodeSqlite.DatabaseSync(update.dbPath);
+    try {
+      db.exec(change);
+    } finally {
+      db.close();
+    }
+    await expect(verifyRollback(directory, update)).rejects.toThrow("dispatch evidence changed");
+  });
+}
+
+for (const legacy of [true, false]) {
+  it(`allows stable FIFO handoff routes (legacy = ${legacy})`, async () => {
+    const setup = legacy
+      ? queuedHandoff +
+        `
+      ALTER TABLE projection_threads DROP COLUMN pinned_at;
+      ALTER TABLE projection_threads DROP COLUMN settled_at;
+      ALTER TABLE projection_projects DROP COLUMN assistant_json;
+    `
+      : queuedHandoff;
+    const { directory, update } = await deliveryFixture(false, setup);
+    await verifyRollback(directory, update);
+  });
+}
+
+it("ignores an already started send's former FIFO handoff route", async () => {
+  const { directory, update } = await deliveryFixture(
+    false,
+    queuedHandoff +
+      `
+    INSERT INTO orchestration_command_receipts(command_id,status,result_sequence)
+      VALUES ('cp-start:cp-send:handoff','accepted',4);
+  `,
+  );
+  const db = new NodeSqlite.DatabaseSync(update.dbPath);
+  try {
+    db.exec("UPDATE projection_threads SET pinned_at='now' WHERE thread_id='worker'");
+  } finally {
+    db.close();
+  }
+  await verifyRollback(directory, update);
+});
