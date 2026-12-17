@@ -163,16 +163,22 @@ async function markDatabaseRestorePending(
 ): Promise<string> {
   const markerPath = NodePath.join(backupDir, RESTORE_MARKER);
   if (!(await pathExists(markerPath))) {
-    const handle = await NodeFSP.open(markerPath, "wx", 0o600);
+    const witness = await retainedEvidence(pending);
+    const temp = markerPath + "." + NodeCrypto.randomUUID();
     try {
-      await handle.writeFile(await retainedEvidence(pending));
-      await handle.sync();
+      await NodeFSP.writeFile(temp, witness, { flag: "wx", mode: 0o600 });
+      await syncFile(temp);
+      // Publish only a complete witness and never overwrite a competing decision.
+      await NodeFSP.link(temp, markerPath);
+      await syncDirectory(backupDir);
     } finally {
-      await handle.close();
+      await NodeFSP.rm(temp, { force: true });
     }
-    await syncDirectory(backupDir);
   }
-  return NodeFSP.readFile(markerPath, "utf8");
+  const witness = await NodeFSP.readFile(markerPath, "utf8");
+  if (!/^[a-f0-9]{64}$/.test(witness))
+    throw new Error("Service rollback blocked: invalid retained evidence marker.");
+  return witness;
 }
 
 /** Restore is retryable after any process crash while the backup directory remains. */
@@ -185,32 +191,36 @@ export async function restoreDatabaseBackup(
 
   const witness = await markDatabaseRestorePending(backupDir, pending);
   await verifyRollback(backupDir, pending, undefined, witness);
-  // Leave the identical registry in place. Checkpoint the stopped trial before
-  // replacing the main file, so a crash leaves either complete image readable.
+  // The registry writer also takes the SQLite writer lock. Leave the
+  // matching registry in place and hold this lock through the atomic swap.
   const target = pending.dbPath;
-  const stage = target + ".restore-" + pending.id;
+  const stage = target + ".restore-" + NodeCrypto.randomUUID();
   try {
     await NodeFSP.copyFile(NodePath.join(backupDir, "database"), stage);
-    await NodeFSP.chmod(stage, (await NodeFSP.stat(target)).mode & 0o777);
+    const original = await NodeFSP.lstat(target, { bigint: true });
+    if (!original.isFile() || original.nlink !== 1n)
+      throw new Error("Service rollback blocked: ambiguous database path.");
+    await NodeFSP.chmod(stage, Number(original.mode & 0o777n));
     await syncFile(stage);
     const db = new NodeSqlite.DatabaseSync(target);
     try {
-      if (db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy !== 0)
-        throw new Error("Cannot checkpoint the trial database for rollback.");
+      // An exclusive transaction in WAL mode still permits readers. Switching
+      // to DELETE requires all WAL users to leave and checkpoints via SQLite.
+      // Never unlink a live writer's sidecars or release the lock before rename.
+      if (db.prepare("PRAGMA journal_mode=DELETE").get()?.journal_mode !== "delete")
+        throw new Error("Service rollback blocked: cannot obtain exclusive journal access.");
+      db.exec("BEGIN EXCLUSIVE");
+      if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "delete")
+        throw new Error("Service rollback blocked: journal mode changed.");
+      await verifyRollback(backupDir, pending, stage, witness, db);
+      const current = await NodeFSP.lstat(target, { bigint: true });
+      if (current.dev !== original.dev || current.ino !== original.ino || current.nlink !== 1n)
+        throw new Error("Service rollback blocked: database identity changed.");
+      await NodeFS.promises.rename(stage, target);
+      await syncDirectory(NodePath.dirname(target));
     } finally {
       db.close();
     }
-    await verifyRollback(backupDir, pending, stage, witness);
-    if (
-      NodeFS.statSync(target + "-wal", { throwIfNoEntry: false })?.size ||
-      (await pathExists(target + "-journal"))
-    )
-      throw new Error("Trial database is no longer quiescent.");
-    for (const suffix of ["-wal", "-shm"]) {
-      await NodeFSP.rm(target + suffix, { force: true });
-    }
-    await NodeFSP.rename(stage, target);
-    await syncDirectory(NodePath.dirname(target));
   } finally {
     for (const suffix of ["", "-shm", "-wal"]) await NodeFSP.rm(stage + suffix, { force: true });
   }
@@ -428,6 +438,10 @@ export class Launcher {
       await this.#startChild(this.#state.activeVersion, "active", update);
       return;
     }
+    // Pending state alone cannot prove a trial never ran. Never recreate a
+    // missing snapshot from potentially newer data during launcher recovery.
+    if (!(await pathExists(databaseBackupDir(this.#baseDir, update.id))))
+      throw new Error("Missing sealed rollback snapshot during recovery.");
     if (await databaseRestorePending(this.#baseDir, update)) {
       await this.#returnToPrevious(update, "failed", "rollback-interrupted");
       return;
@@ -436,13 +450,14 @@ export class Launcher {
       await this.#returnToPrevious(update, "failed", "target-runtime-missing");
       return;
     }
-    await this.#startTrial(update);
+    await this.#startTrial(update, true);
   }
 
-  async #startTrial(pending: PendingServiceUpdate): Promise<void> {
+  async #startTrial(pending: PendingServiceUpdate, recovering = false): Promise<void> {
     // The previous child is dead here, so all three SQLite files are quiescent.
     try {
-      await backupDatabaseOnce(this.#baseDir, pending);
+      if (recovering) await verifyRollback(databaseBackupDir(this.#baseDir, pending.id), pending);
+      else await backupDatabaseOnce(this.#baseDir, pending);
     } catch {
       await this.#returnToPrevious(pending, "failed", "db-backup-failed");
       return;
@@ -653,12 +668,7 @@ export class Launcher {
       this.#child = null;
       await terminateChild(child.process);
     }
-    // Only failures before a trial can legitimately have no snapshot.
-    const backup = databaseBackupDir(this.#baseDir, pending.id);
-    const beforeTrial = reason === "db-backup-failed" || reason === "target-runtime-missing";
-    if (!beforeTrial || (await pathExists(backup)) || (await pathExists(backup + ".seal"))) {
-      await restoreDatabaseBackup(this.#baseDir, pending);
-    }
+    await restoreDatabaseBackup(this.#baseDir, pending);
     const outcome = terminalUpdate({ pending, status, reason });
     const next: ServiceState = {
       ...this.#state,

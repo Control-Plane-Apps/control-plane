@@ -49,6 +49,65 @@ export async function pairSeal(
     .digest("hex");
 }
 
+const text = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
+const nullableText = (v: unknown) => v === null || text(v);
+const optionalBool = (v: unknown) => v === undefined || typeof v === "boolean";
+
+// The standalone launcher cannot import the server's Effect schema.
+function hasTextFields(value: unknown, ...fields: string[]): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    fields.every((key) => key in value && text(Reflect.get(value, key)))
+  );
+}
+
+function validPlacement(agent: Record<string, unknown>) {
+  const { estimate, placementOrigin, creatorPlacement, abandonedHolds } = agent;
+  if (placementOrigin !== undefined && !hasTextFields(placementOrigin, "machineId", "projectId"))
+    return false;
+  if (
+    creatorPlacement !== undefined &&
+    !hasTextFields(creatorPlacement, "machineId", "peerProjectId", "peerCreatedAt", "createdAt")
+  )
+    return false;
+  if (
+    estimate !== undefined &&
+    (!hasTextFields(estimate, "workload") ||
+      !text(estimate.workload) ||
+      estimate.workload.length > 256 ||
+      ![estimate.bytes, estimate.millicores].every(
+        (v) => typeof v === "number" && Number.isSafeInteger(v) && v > 0,
+      ))
+  )
+    return false;
+  if (
+    abandonedHolds !== undefined &&
+    (!Array.isArray(abandonedHolds) ||
+      !abandonedHolds.every((v) => hasTextFields(v, "destinationId", "projectId", "waitId", "key")))
+  )
+    return false;
+  if (agent.workspaceRoot !== undefined && !nullableText(agent.workspaceRoot)) return false;
+  if (
+    ![agent.workspacePosition, agent.workspaceCheckpoint, agent.resumeCheckpoint].every(
+      (v) =>
+        v == null ||
+        (hasTextFields(v, "root", "branch", "commit") &&
+          (v.digest === undefined || text(v.digest))),
+    )
+  )
+    return false;
+  return [
+    agent.peerCreatedAt,
+    agent.workspaceObservedFor,
+    agent.handoffHomeMachine,
+    agent.notifiedCoordinatorId,
+    agent.notifiedWaitId,
+    agent.lastRecoveredWaitId,
+    agent.lastResumedWaitId,
+  ].every((v) => v === undefined || text(v));
+}
+
 function checkRegistry(raw: string | null) {
   if (raw === null) return;
   const value: unknown = JSON.parse(raw);
@@ -65,8 +124,39 @@ function checkRegistry(raw: string | null) {
   for (const agent of value.agents) {
     if (
       !agent ||
-      typeof agent.threadId !== "string" ||
-      !agent.threadId ||
+      !text(agent.threadId) ||
+      !validPlacement(agent) ||
+      ![
+        agent.machineId,
+        agent.machineLabel,
+        agent.peerProjectId,
+        agent.homeProjectId,
+        agent.title,
+        agent.creatorThreadId,
+        agent.createdAt,
+      ].every(text) ||
+      !["approval-required", "auto-accept-edits", "auto", "full-access"].includes(
+        agent.runtimeMode,
+      ) ||
+      !["idle", "completed", "failed"].includes(agent.lastPhase) ||
+      !nullableText(agent.lastActivityAt) ||
+      !nullableText(agent.endedAt) ||
+      ![agent.manager, agent.createAttempted, agent.firstMessageAccepted].every(optionalBool) ||
+      agent.waitId != null ||
+      agent.preservedMoveWaitId !== undefined ||
+      agent.unreachableSince !== undefined ||
+      agent.handoffContext != null ||
+      (agent.peerReceipts !== undefined &&
+        (!Array.isArray(agent.peerReceipts) ||
+          agent.peerReceipts.some(
+            (r: Record<string, unknown>) =>
+              !r ||
+              !text(r.messageId) ||
+              !text(r.senderThreadId) ||
+              typeof r.text !== "string" ||
+              (r.refusal !== undefined && typeof r.refusal !== "string") ||
+              (r.refusalWindowClosed !== undefined && r.refusalWindowClosed !== true),
+          ))) ||
       seen.has(agent.threadId) ||
       !["open", "settled", "lost"].includes(agent.state) ||
       agent.inFlight !== null ||
@@ -76,7 +166,8 @@ function checkRegistry(raw: string | null) {
       agent.queuedSends.length ||
       (agent.resultReceipts !== undefined &&
         (!Array.isArray(agent.resultReceipts) ||
-          agent.resultReceipts.some((id: unknown) => typeof id !== "string" || !id)))
+          agent.resultReceipts.some((id: unknown) => !text(id)) ||
+          new Set(agent.resultReceipts).size !== agent.resultReceipts.length))
     ) {
       throw blocked("unresolved or invalid placement");
     }
@@ -86,15 +177,57 @@ function checkRegistry(raw: string | null) {
 
 // Compare all receipts, including changed payloads under an existing command ID.
 // Iterate instead of loading the command history into launcher memory.
-function evidence(file: string) {
-  const db = new NodeSqlite.DatabaseSync(file, { readOnly: true });
+function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
+  const db = locked ?? new NodeSqlite.DatabaseSync(file, { readOnly: true });
   try {
     const has = (table: string) =>
       db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table);
     if (!has("orchestration_command_receipts")) throw blocked("missing command ledger");
     if (
       has("manager_phase_claims") &&
-      db.prepare("SELECT 1 FROM manager_phase_claims WHERE not_delivered IS NULL LIMIT 1").get()
+      // Successful claims stay open in the delivery ledger. Only a native
+      // adoption of this exact ordinal and route resolves one for rollback.
+      db
+        .prepare(`SELECT 1 FROM manager_phase_claims c
+        WHERE c.not_delivered IS NULL AND NOT EXISTS (
+          SELECT 1 FROM manager_phases p
+          JOIN orchestration_command_receipts r ON r.command_id=p.request_id
+            AND r.status='accepted' AND r.aggregate_kind='thread' AND r.aggregate_id=c.target_id
+            AND r.result_sequence=p.attempt_sequence
+          JOIN orchestration_events a ON a.sequence=p.attempt_sequence
+            AND a.aggregate_kind='thread' AND a.stream_id=c.target_id
+            AND a.event_type='thread.turn-start-requested' AND a.command_id=p.request_id
+            AND json_extract(a.payload_json,'$.threadId')=c.target_id
+            AND json_extract(a.payload_json,'$.messageId')=p.request_id
+            AND json_extract(a.metadata_json,'$.historyImport') IS NULL
+          JOIN orchestration_events e ON e.sequence=p.adopted_sequence
+            AND e.aggregate_kind='thread' AND e.stream_id=c.target_id AND e.event_type='thread.session-set'
+            AND json_extract(e.payload_json,'$.threadId')=c.target_id
+            AND json_extract(e.payload_json,'$.session.status')='running'
+            AND json_extract(e.payload_json,'$.session.activeTurnId')=p.adopted_turn_id
+            AND json_extract(e.payload_json,'$.session.updatedAt')=p.adopted_at
+            AND json_extract(e.metadata_json,'$.delivery')=p.adopted_delivery
+            AND json_extract(e.metadata_json,'$.historyImport') IS NULL
+          WHERE p.request_id=c.request_id AND p.attempt=c.attempt AND p.accepted=1
+            AND p.project_id=c.project_id AND p.assignment_id=c.assignment_id AND p.phase_id=c.phase_id
+            AND p.request_id='cp-manager-phase:' || json_array(p.project_id,p.assignment_id,p.phase_id)
+            AND c.attempt=(SELECT count(*) FROM manager_phase_claims h WHERE h.request_id=c.request_id)
+            AND NOT EXISTS (SELECT 1 FROM manager_phase_claims h WHERE h.request_id=c.request_id
+              AND (h.attempt>c.attempt OR h.project_id<>c.project_id OR h.assignment_id<>c.assignment_id
+                OR h.phase_id<>c.phase_id OR h.manager_id<>c.manager_id OR h.decision_id<>c.decision_id
+                OR h.destination_id<>c.destination_id OR h.target_id<>c.target_id))
+            AND p.manager_id=c.manager_id AND p.destination_id=c.destination_id
+            AND p.decision_id=c.decision_id AND p.next_worker_id=c.target_id
+            AND p.hold IS NULL AND p.stopped IS NULL AND p.source_json IS NOT NULL
+            AND p.attempt_sequence>p.approved_sequence AND p.adopted_sequence>p.attempt_sequence
+            AND length(trim(p.adopted_turn_id))>0 AND length(trim(p.adopted_at))>0
+            AND p.adopted_delivery IN ('original','delayed','stale','replay')
+            AND (SELECT count(*) FROM projection_turns t WHERE t.thread_id=c.target_id
+              AND t.pending_message_id=c.request_id)=1
+            AND EXISTS (SELECT 1 FROM projection_turns t WHERE t.thread_id=c.target_id
+              AND t.pending_message_id=c.request_id AND t.turn_id=p.adopted_turn_id)
+        ) LIMIT 1`)
+        .get()
     )
       throw blocked("unresolved phase claim");
     if (
@@ -135,16 +268,21 @@ function evidence(file: string) {
     );
     return hash.digest("hex");
   } finally {
-    db.close();
+    if (!locked) db.close();
   }
 }
 
 // Pin the stopped trial's independent evidence before the first replacement.
 // A later retry cannot authorize rollback by losing both newer acknowledgments.
-function fingerprint(id: string, file: string, agents: string | null) {
+function fingerprint(
+  id: string,
+  file: string,
+  agents: string | null,
+  locked?: NodeSqlite.DatabaseSync,
+) {
   checkRegistry(agents);
   return NodeCrypto.createHash("sha256")
-    .update(JSON.stringify([id, evidence(file), agents]))
+    .update(JSON.stringify([id, evidence(file, locked), agents]))
     .digest("hex");
 }
 
@@ -157,6 +295,7 @@ export async function verifyRollback(
   update: PendingServiceUpdate,
   snapshot = NodePath.join(directory, "database"),
   witness?: string,
+  locked?: NodeSqlite.DatabaseSync,
 ) {
   for (const suffix of ["-wal", "-journal"]) {
     const sidecar = NodeFS.statSync(snapshot + suffix, { throwIfNoEntry: false });
@@ -168,7 +307,7 @@ export async function verifyRollback(
   const retained = await registry(registryPath(update.dbPath));
   if (retained !== (await registry(NodePath.join(directory, "remote-agents.json"))))
     throw blocked("placement registry changed");
-  const current = fingerprint(update.id, update.dbPath, retained);
+  const current = fingerprint(update.id, update.dbPath, retained, locked);
   if (witness !== undefined && current !== witness)
     throw blocked("retained evidence changed or missing");
   const original = fingerprint(update.id, snapshot, retained);

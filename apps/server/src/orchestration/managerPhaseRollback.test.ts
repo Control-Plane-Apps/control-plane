@@ -1,6 +1,7 @@
+import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import { CommandId, RemoteAgentRecord, ThreadId } from "@t3tools/contracts";
 import * as Client from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
@@ -100,9 +101,9 @@ const fixture = Effect.gen(function* () {
     yield* phases;
     yield* createManagerPhaseClaims;
     yield* sql`CREATE TABLE project_move_fences(project_id)`;
-    yield* sql`CREATE TABLE orchestration_events(sequence,aggregate_kind,stream_id,event_type,command_id)`;
+    yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY,aggregate_kind,stream_id,event_type,command_id,payload_json,metadata_json)`;
     yield* sql`CREATE TABLE projection_thread_messages(message_id)`;
-    yield* sql`CREATE TABLE projection_turns(pending_message_id)`;
+    yield* sql`CREATE TABLE projection_turns(pending_message_id,thread_id,turn_id)`;
     yield* sql`INSERT INTO manager_phases(request_id,project_id,manager_id,coordinator_id,assignment_id,phase_id,
       decision_id,destination_id,action,results_json,approved_sequence,next_worker_id,source_json)
       VALUES (${commandId},'p','manager','coord','a','phase','decision','office','work','[]',1,'worker','{}')`;
@@ -128,6 +129,21 @@ const fixture = Effect.gen(function* () {
     Effect.flatMap(OrchestrationCommandReceiptRepository, (repo) =>
       repo.upsert({ ...accepted, resultSequence }),
     ).pipe(Effect.provide(services()));
+  const adopt = () =>
+    Effect.gen(function* () {
+      expect((yield* issue())?.fresh).toBe(true);
+      yield* acceptCommand();
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO orchestration_events VALUES
+        (2,'thread','worker','thread.turn-start-requested',${commandId},json_object('messageId',${commandId},'threadId','worker'),'{}'),
+        (3,'thread','worker','thread.session-set','session',json_object('threadId','worker','session',
+         json_object('status','running','activeTurnId','turn','updatedAt',${accepted.acceptedAt})),'{"delivery":"original"}')`;
+        yield* sql`INSERT INTO projection_turns VALUES (${commandId},'worker','turn')`;
+        yield* sql`UPDATE manager_phases SET attempt=1,attempt_sequence=2,adopted_sequence=3,
+        adopted_turn_id='turn',adopted_at=${accepted.acceptedAt},adopted_delivery='original',blocker=NULL`;
+      }).pipe(Effect.provide(services()));
+    });
   const inspect = () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -161,6 +177,7 @@ const fixture = Effect.gen(function* () {
     issue,
     acknowledge,
     acceptCommand,
+    adopt,
     writeRegistry,
     inspect,
   };
@@ -287,6 +304,159 @@ it.layer(NodeServices.layer)("manager phase rollback", (it) => {
       );
       yield* f.backup();
       yield* f.blocked(/unresolved or invalid placement/);
+    }),
+  );
+
+  it.effect("allows exactly matched native adoption with a null non-delivery field", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.adopt();
+      expect((yield* f.inspect()).open).toEqual([{ request_id: commandId, attempt: 1 }]);
+      yield* f.backup();
+      yield* Effect.promise(f.restore);
+      expect((yield* f.issue())?.fresh).toBe(false);
+      expect((yield* f.inspect()).receipt).toEqual(accepted);
+    }),
+  );
+
+  it.effect("rejects mismatched adopted claim routes and missing native proof", () =>
+    Effect.gen(function* () {
+      for (const mutation of [
+        "UPDATE manager_phase_claims SET target_id='someone-else'",
+        "DELETE FROM orchestration_events WHERE sequence=3",
+        "UPDATE manager_phases SET attempt=2",
+      ]) {
+        const f = yield* fixture;
+        yield* f.adopt();
+        const db = new NodeSqlite.DatabaseSync(f.database);
+        try {
+          db.exec(mutation);
+        } finally {
+          db.close();
+        }
+        yield* f.backup();
+        yield* f.blocked(/unresolved phase claim/);
+        expect(yield* f.fs.exists(f.path.join(f.directory, ".restore-pending"))).toBe(false);
+      }
+    }),
+  );
+
+  it.effect("leaves a competing transaction intact when ownership cannot be obtained", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.acknowledge();
+      yield* f.backup();
+      const writer = new NodeSqlite.DatabaseSync(f.database);
+      try {
+        writer.exec("BEGIN IMMEDIATE; UPDATE orchestration_command_receipts SET result_sequence=3");
+        yield* f.blocked(/locked|exclusive journal/);
+        writer.exec("COMMIT");
+      } finally {
+        writer.close();
+      }
+      expect((yield* f.inspect()).receipt?.resultSequence).toBe(3);
+    }),
+  );
+
+  it.effect("excludes an acknowledgment writer at the actual replacement boundary", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.acknowledge();
+      yield* f.backup();
+      const rename = NodeFS.promises.rename;
+      let attempted = false;
+      const spy = vi.spyOn(NodeFS.promises, "rename").mockImplementation(async (from, to) => {
+        if (to === f.database) {
+          attempted = true;
+          const writer = new NodeSqlite.DatabaseSync(f.database);
+          try {
+            expect(() =>
+              writer.exec("UPDATE orchestration_command_receipts SET result_sequence=3"),
+            ).toThrow(/locked/);
+          } finally {
+            writer.close();
+          }
+        }
+        return rename(from, to);
+      });
+      try {
+        yield* Effect.promise(f.restore);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(attempted).toBe(true);
+      expect((yield* f.inspect()).receipt).toEqual(accepted);
+    }),
+  );
+
+  it.effect("preserves a committed acknowledgment between staging and exclusive verification", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.acknowledge();
+      yield* f.backup();
+      const exec = NodeSqlite.DatabaseSync.prototype.exec;
+      let committed = false;
+      const spy = vi.spyOn(NodeSqlite.DatabaseSync.prototype, "exec").mockImplementation(function (
+        this: NodeSqlite.DatabaseSync,
+        sql: string,
+      ) {
+        if (sql === "BEGIN EXCLUSIVE") {
+          const writer = new NodeSqlite.DatabaseSync(f.database);
+          try {
+            exec.call(writer, "UPDATE orchestration_command_receipts SET result_sequence=3");
+            committed = true;
+          } finally {
+            writer.close();
+          }
+        }
+        return exec.call(this, sql);
+      });
+      try {
+        yield* f.blocked(/retained evidence changed/);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(committed).toBe(true);
+      expect((yield* f.inspect()).receipt?.resultSequence).toBe(3);
+    }),
+  );
+
+  it.effect("rejects held and malformed registry entries even in identical pairs", () =>
+    Effect.gen(function* () {
+      for (const replacement of [
+        '"waitId":"wait"',
+        '"preservedMoveWaitId":"wait"',
+        '"unreachableSince":"held"',
+        '"manager":42',
+        '"peerReceipts":[null]',
+        '"creatorPlacement":{"machineId":"peer"}',
+        '"estimate":{"bytes":-1}',
+      ]) {
+        const f = yield* fixture;
+        const raw = yield* f.fs.readFileString(f.registry);
+        expect(raw).toContain('"manager":true');
+        yield* f.fs.writeFileString(f.registry, raw.replace('"manager":true', replacement));
+        yield* f.backup();
+        yield* f.blocked(/invalid placement/);
+      }
+    }),
+  );
+
+  it.effect("blocks recovery with an empty marker or no remaining trial snapshot", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.backup();
+      yield* f.acceptCommand();
+      yield* f.fs.writeFileString(f.path.join(f.directory, ".restore-pending"), "");
+      yield* Effect.promise(() =>
+        expect(f.recover()).rejects.toThrow(/invalid retained evidence marker/),
+      );
+      yield* f.fs.remove(f.directory, { recursive: true });
+      yield* f.fs.remove(f.directory + ".seal");
+      yield* Effect.promise(() =>
+        expect(f.recover()).rejects.toThrow(/Missing sealed rollback snapshot/),
+      );
+      expect((yield* f.inspect()).receipt).toEqual(accepted);
     }),
   );
 
