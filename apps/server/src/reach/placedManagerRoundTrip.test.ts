@@ -397,6 +397,13 @@ it.effect("deduplicates one placed manager request across two handlers and a ful
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const dir = yield* fs.makeTempDirectoryScoped({ prefix: "manager-create-race-" });
+    const homeRoot = `${dir}/home-workspace`;
+    const peerRoot = `${dir}/peer-workspace`;
+    yield* fs.makeDirectory(homeRoot);
+    yield* fs.makeDirectory(peerRoot);
+    // The surrounding home layer already memoized its engine and repositories.
+    // Build a fresh graph per peer boot, then share that peer between both callers.
+    const openPeer = () => Layer.build(Layer.fresh(server(dir, "peer")));
     const request = {
       title: "Review",
       message: "Check totals",
@@ -430,9 +437,20 @@ it.effect("deduplicates one placed manager request across two handlers and a ful
 
     const { manager, child, accepted } = yield* Effect.scoped(
       Effect.gen(function* () {
-        const createProject = yield* initializeHome(dir);
-        const peer = yield* Layer.build(server(dir, "peer"));
-        yield* Context.get(peer, OrchestrationEngineService).dispatch(createProject(peerId));
+        const createProject = yield* initializeHome(homeRoot);
+        const peer = yield* openPeer();
+        yield* Context.get(peer, OrchestrationEngineService).dispatch({
+          ...createProject(peerId),
+          workspaceRoot: peerRoot,
+        });
+        const peerQuery = Context.get(peer, ProjectionSnapshotQuery);
+        expect((yield* peerQuery.getShellSnapshot()).projects).toMatchObject([
+          { id: peerId, workspaceRoot: peerRoot },
+        ]);
+        const snapshots = yield* ProjectionSnapshotQuery;
+        expect((yield* snapshots.getShellSnapshot()).projects).toMatchObject([
+          { id: homeId, workspaceRoot: homeRoot },
+        ]);
         const placement = yield* connect(dir, { peer, requestPrefix: "placement" });
         const owner = yield* placement.home(toolsFor("home", coordinator));
         const { threadId: manager } = yield* placement.home(
@@ -448,7 +466,6 @@ it.effect("deduplicates one placed manager request across two handlers and a ful
         const { threadId: standing } = yield* placement.home(
           owner.create({ title: "Pinned", message: "Inspect", machine: "local", standing: true }),
         );
-        const snapshots = yield* ProjectionSnapshotQuery;
         expect(Option.getOrThrow(yield* snapshots.getThreadShellById(standing)).pinnedAt).toBeTruthy();
         const records = yield* RemoteAgentStore;
         expect(yield* records.get(standing)).toEqual(Option.none());
@@ -492,7 +509,8 @@ it.effect("deduplicates one placed manager request across two handlers and a ful
     yield* Effect.gen(function* () {
       expect(yield* receipts(child)).toEqual(accepted);
       const observed = yield* observeDispatch;
-      const link = yield* connect(dir).pipe(
+      const peer = yield* openPeer();
+      const link = yield* connect(dir, { peer, requestPrefix: "reopened" }).pipe(
         Effect.provideService(OrchestrationEngineService, observed),
       );
       const client = yield* link.destination(toolsFor("peer", manager));
