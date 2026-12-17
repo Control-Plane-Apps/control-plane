@@ -22,6 +22,7 @@ import {
 } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -221,17 +222,38 @@ const original = [
   },
 ];
 
-for (const change of ["answered", "expired", "superseded", "dismissed"] as const) {
+for (const change of [
+  "answered",
+  "expired",
+  "superseded",
+  "dismissed",
+  "offline",
+  "stopped",
+] as const) {
   it.effect(`refreshes linked questions when the queued month question is ${change}`, () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(NOW));
       const release = yield* busyRecipient;
-      const peer = makeFakePeer();
+      const peer = makeFakePeer({ agentTurns: true });
+      const reading = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      let refreshing = false;
       const reactorLayer = AgentCompletionReactor.layerWithoutLineage.pipe(
         Layer.provide(Layer.mock(AgentLineage)({ creatorOf: () => Effect.succeed(null) })),
       );
       const services = Layer.mergeAll(RemoteAgentsLive, reactorLayer).pipe(
-        Layer.provideMerge(Layer.succeed(AgentMachines, peer.service)),
+        Layer.provideMerge(
+          Layer.succeed(AgentMachines, {
+            ...peer.service,
+            thread: (...args) =>
+              refreshing && change === "stopped"
+                ? Deferred.succeed(reading, undefined).pipe(
+                    Effect.andThen(Deferred.await(resume)),
+                    Effect.andThen(peer.service.thread(...args)),
+                  )
+                : peer.service.thread(...args),
+          }),
+        ),
         Layer.provideMerge(MemoryRemoteAgentStore),
       );
       yield* Effect.gen(function* () {
@@ -268,7 +290,13 @@ for (const change of ["answered", "expired", "superseded", "dismissed"] as const
         );
         const common = { turnId, createdAt: NOW, updatedAt: NOW, streaming: false };
         const messages = [
-          { ...common, id: request, role: "user" as const, text: "Review totals" },
+          {
+            ...common,
+            id: request,
+            source: { kind: "agent" as const, threadId: COORDINATOR },
+            role: "user" as const,
+            text: "Review totals",
+          },
           { ...common, id: reply, role: "assistant" as const, text: result },
         ];
         peer.details.set(worker, { messages, activities: original });
@@ -283,7 +311,12 @@ for (const change of ["answered", "expired", "superseded", "dismissed"] as const
         assert.lengthOf(yield* starts, 0);
 
         // Only the peer changes. No second bridge poll before the recipient becomes idle.
-        const next = { ...activity, id: EventId.make("4"), createdAt: "2026-09-28T12:00:01.000Z" };
+        const next = {
+          ...activity,
+          turnId: null,
+          id: EventId.make("4"),
+          createdAt: "2026-09-28T12:00:01.000Z",
+        };
         const update =
           change === "superseded"
             ? { ...ask("4", "month", replacement), createdAt: next.createdAt }
@@ -303,6 +336,8 @@ for (const change of ["answered", "expired", "superseded", "dismissed"] as const
                   },
                 };
         peer.details.set(worker, { messages, activities: [...original, update] });
+        refreshing = true;
+        peer.state.reachable = change !== "offline";
         yield* TestClock.adjust("1 second");
         const prompts: string[] = [];
         const sessions = [old];
@@ -351,15 +386,30 @@ for (const change of ["answered", "expired", "superseded", "dismissed"] as const
           yield* reactor.start();
           yield* release;
           yield* completion.drain;
+          if (change === "stopped") {
+            yield* Deferred.await(reading);
+            const engine = yield* OrchestrationEngineService;
+            yield* engine.dispatch({
+              type: "thread.turn.interrupt",
+              threadId: COORDINATOR,
+              commandId: CommandId.make("stop-during-refresh"),
+              createdAt: next.createdAt,
+            });
+            yield* Deferred.succeed(resume, undefined);
+          }
           yield* reactor.drain;
           assert.lengthOf(yield* starts, 1);
+          if (change === "stopped") {
+            assert.deepStrictEqual(prompts, []);
+            return;
+          }
           assert.lengthOf(prompts, 1);
           const prompt = prompts[0]!;
           assert.lengthOf(prompt.split(result), 2);
           assert.notInclude(prompt, stale);
           assert.notInclude(prompt, approval);
           assert.deepStrictEqual(peer.commands, []);
-          assert.lengthOf(prompt.split(pending), 2);
+          assert.lengthOf(prompt.split(pending), change === "offline" ? 1 : 2);
           assert.lengthOf(prompt.split(replacement), change === "superseded" ? 2 : 1);
         }).pipe(Effect.scoped, Effect.provide(commands));
       }).pipe(Effect.scoped, Effect.provide(services));

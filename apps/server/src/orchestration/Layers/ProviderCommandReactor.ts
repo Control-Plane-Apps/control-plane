@@ -9,7 +9,10 @@ import {
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
 } from "@t3tools/contracts";
 import { AgentMachines } from "../../agentMachines/AgentMachines.ts";
-import { openMessageRequests } from "../agentPushes.ts";
+import {
+  refreshBatchQuestions,
+  resultWithoutQuestions,
+} from "../../agentMachines/linkedQuestions.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
 import { buildRotationContext, readyWorkContext } from "../rotationContext.ts";
 import { rotationIdle, rotationPolicy, sessionKey, sessionRotation } from "../sessionRotation.ts";
@@ -1473,7 +1476,9 @@ const make = Effect.gen(function* () {
     const byId = new Map(messages.map((message) => [message.id, message]));
     const previous = ordered.flatMap(({ messageId }) => {
       const message = byId.get(messageId);
-      return message ? [message] : [];
+      return message
+        ? [{ ...message, text: resultWithoutQuestions(message.text, message.source) }]
+        : [];
     });
     const handoff = formatProviderHandoff({
       messages: previous,
@@ -2353,9 +2358,14 @@ const make = Effect.gen(function* () {
     if (!results) return;
     const batched = results.length > 1;
     const providerText = batched
-      ? results.map((item, index) => `[${index + 1}/${results.length}] ${item.text}`).join("\n\n")
+      ? results
+          .map(
+            (item, index) =>
+              `[${index + 1}/${results.length}] ${resultWithoutQuestions(item.text, item.source)}`,
+          )
+          .join("\n\n")
       : projectComposerContextForProvider({
-          text: message.text,
+          text: resultWithoutQuestions(message.text, message.source),
           records: message.context?.records ?? [],
         });
     const peerDigest = providerText.startsWith("/")
@@ -2395,64 +2405,12 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    // Read after session preparation, before the final Stop check. A missing
-    // or replaced peer can never turn a queued request into a live question.
-    const readQuestions = Effect.forEach(results, (item) =>
-      Effect.gen(function* () {
-        const source = item.source;
-        if (!machines || !placements || source?.kind !== "agent") return "";
-        const worker = source.threadId;
-        const binding = source.linkedQuestions;
-        if (
-          !worker ||
-          !binding ||
-          binding.recipient !== thread.id ||
-          item.threadId !== thread.id ||
-          item.messageId !== agentPushId(worker, binding.requestId)
-        )
-          return "";
-        const placementMatches = placements.get(worker).pipe(
-          Effect.map(Option.getOrUndefined),
-          Effect.map(
-            (current) =>
-              current &&
-              current.state === "open" &&
-              !current.stoppingAt &&
-              !current.handoff &&
-              current.homeProjectId === thread.projectId &&
-              current.machineId === binding.machineId &&
-              current.peerProjectId === binding.projectId &&
-              (current.peerCreatedAt ?? current.createdAt) === binding.peerCreatedAt,
-          ),
-        );
-        if (!(yield* placementMatches)) return "";
-        const peer = Option.getOrUndefined(
-          yield* machines.thread(binding.machineId, worker, 2),
-        )?.thread;
-        if (
-          !peer ||
-          peer.id !== worker ||
-          peer.projectId !== binding.projectId ||
-          peer.createdAt !== binding.peerCreatedAt ||
-          peer.deletedAt ||
-          peer.archivedAt ||
-          peer.settledAt ||
-          peer.latestTurn?.turnId !== binding.turnId ||
-          peer.latestTurn.state !== "completed" ||
-          !(yield* placementMatches)
-        )
-          return "";
-        const open = openMessageRequests(peer.activities)
-          .filter(
-            ({ activity }) =>
-              activity.turnId === binding.turnId && binding.events.includes(activity.id),
-          )
-          .flatMap(({ questions }) => questions);
-        return open.length
-          ? ["Questions for the user from " + worker + ":", ...open.map((q) => "- " + q)].join("\n")
-          : "";
-      }).pipe(Effect.orElseSucceed(() => "")),
-    );
+    // Never hold the Project writer while waiting for a peer. The final
+    // Stop check below covers the entire refresh.
+    const questions =
+      machines && placements && results.length
+        ? yield* refreshBatchQuestions(machines, placements, thread.projectId, thread.id, results)
+        : [];
     const deliveringRotation = sendTurnRequest.value.acknowledgeRotation !== undefined;
     if (deliveringRotation) sendingRotation.add(thread.id);
     const send = withProjectWriter(
@@ -2468,7 +2426,6 @@ const make = Effect.gen(function* () {
               event.payload.messageId,
               message.source?.kind === "agent" ? message.source.threadId : undefined,
             );
-        const questions = yield* readQuestions;
         if (guard) yield* guard;
         else {
           // Stop may have committed while an ordinary session was spawning,

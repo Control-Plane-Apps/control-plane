@@ -20,6 +20,7 @@ import {
   STATUS_MESSAGE_PREFIX,
   ThreadId,
 } from "@t3tools/contracts";
+import { isStaleUserInputFailure } from "./userInputFailure.ts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -808,6 +809,9 @@ export function openMessageRequests<A extends { readonly kind: string; readonly 
       });
     } else if (
       kind === "user-input.resolved" ||
+      (kind === "provider.user-input.respond.failed" &&
+        typeof payload.detail === "string" &&
+        isStaleUserInputFailure(payload.detail)) ||
       kind === "user-input.expired" ||
       kind === "user-input.superseded" ||
       kind === "user-input.requested"

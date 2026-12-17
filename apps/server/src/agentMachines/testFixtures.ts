@@ -138,6 +138,8 @@ export const peerProject: OrchestrationProjectShell = {
 };
 
 export interface FakePeerOptions {
+  /** Opt in to the linked detail page used by current peers. */
+  readonly agentTurns?: boolean;
   readonly projectPeerMessageLimits?: boolean;
   readonly projectPeerMessageMaxTotal?: number;
   /** Fails these command types with an unreachable error. */
@@ -188,8 +190,20 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
       Effect.sync(() => {
         const shell = threads.get(threadId);
         if (shell === undefined) return Option.none<OrchestrationThreadDetailSnapshot>();
+        const latest = shell.latestTurn;
+        const agentTurns = (details.get(threadId)?.messages ?? []).flatMap((message) =>
+          latest &&
+          message.role === "user" &&
+          message.source?.kind === "agent" &&
+          message.turnId === latest.turnId
+            ? [{ requestId: message.id, turnId: latest.turnId, state: latest.state }]
+            : [],
+        );
         return Option.some({
           snapshotSequence: 1,
+          ...(options.agentTurns
+            ? { page: { snapshotSequence: 1, beforeCursor: null, hasMore: false, agentTurns } }
+            : {}),
           thread: {
             ...shell,
             deletedAt: null,

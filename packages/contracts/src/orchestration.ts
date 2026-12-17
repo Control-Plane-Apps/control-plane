@@ -659,16 +659,12 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
       recipient: ThreadId,
     }),
   ),
-  /** Recheck these requests at delivery. This conveys no revision or approval authority. */
+  /** The visible result ends with a question snapshot. Refresh it before sending to a provider. */
   linkedQuestions: Schema.optionalKey(
     Schema.Struct({
-      machineId: TrimmedNonEmptyString,
-      projectId: ProjectId,
-      peerCreatedAt: IsoDateTime,
-      requestId: MessageId,
-      turnId: TurnId,
-      recipient: ThreadId,
-      events: Schema.Array(EventId),
+      workerCreatedAt: IsoDateTime,
+      creator: ThreadId,
+      resultLength: PositiveInt,
     }),
   ),
   /** A worker can clarify an authorized revision without losing its ancestors. */

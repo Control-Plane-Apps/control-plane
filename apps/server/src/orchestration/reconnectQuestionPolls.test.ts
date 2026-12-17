@@ -241,7 +241,7 @@ it.effect("repeated reconnects deliver one pending question only to the requesti
     });
     yield* f.startTurn(COORDINATOR, MessageId.make("busy"));
     yield* f.setSession(COORDINATOR, "running", TurnId.make("busy"));
-    const peer = makeFakePeer();
+    const peer = makeFakePeer({ agentTurns: true });
     const worker = ThreadId.make("remote-1");
     const request = MessageId.make("cp-agent-message:coordinator:polls");
     const push = pushIdOf(worker, request);
@@ -334,7 +334,13 @@ it.effect("repeated reconnects deliver one pending question only to the requesti
       );
       peer.details.set(worker, {
         messages: [
-          { ...common, id: request, role: "user", text: "Review staging" },
+          {
+            ...common,
+            id: request,
+            source: { kind: "agent" as const, threadId: COORDINATOR },
+            role: "user",
+            text: "Review staging",
+          },
           { ...common, id: reply, role: "assistant", text: result },
         ],
         activities: [

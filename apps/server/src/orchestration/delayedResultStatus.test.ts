@@ -496,7 +496,7 @@ for (const answered of [false, true]) {
         yield* bind(old);
         yield* f.startTurn(COORDINATOR, M("busy"));
         yield* f.beginTurn(COORDINATOR, T("busy"));
-        const peer = makeFakePeer();
+        const peer = makeFakePeer({ agentTurns: true });
         const worker = A("remote-1");
         const request = M("cp-agent-message:coordinator:r1");
         const push = pushIdOf(worker, request);
@@ -549,7 +549,13 @@ for (const answered of [false, true]) {
           const requestId = "approval-492";
           peer.details.set(worker, {
             messages: [
-              { ...common, id: request, role: "user", text: "Review build" },
+              {
+                ...common,
+                id: request,
+                source: { kind: "agent" as const, threadId: COORDINATOR },
+                role: "user",
+                text: "Review build",
+              },
               { ...common, id: M("reply"), role: "assistant", text: result },
             ],
             activities: [
@@ -564,6 +570,7 @@ for (const answered of [false, true]) {
                     {
                       ...activity,
                       id: EventId.make("answered"),
+                      createdAt: "2026-09-28T12:00:00.001Z",
                       kind: "user-input.resolved",
                       payload: { requestId },
                     },

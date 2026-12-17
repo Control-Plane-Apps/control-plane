@@ -1,0 +1,149 @@
+import type {
+  OrchestrationAgentMessageSource,
+  OrchestrationMessageSource,
+  OrchestrationThreadDetailSnapshot,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import type { ProjectionThreadMessage } from "../persistence/Services/ProjectionThreadMessages.ts";
+import { agentPushId } from "../orchestration/agentProtocol.ts";
+import { openMessageRequests } from "../orchestration/agentPushes.ts";
+import type { AgentMachinesShape } from "./AgentMachines.ts";
+import type { RemoteAgentStoreShape } from "./RemoteAgentStore.ts";
+
+type Binding = NonNullable<OrchestrationAgentMessageSource["linkedResult"]>;
+
+export function linkedQuestions(
+  worker: string,
+  binding: Binding,
+  detail: OrchestrationThreadDetailSnapshot,
+) {
+  const { thread, page } = detail;
+  const request = thread.messages.findLast((m) => m.role === "user");
+  const evidence = page?.agentTurns?.filter((turn) => turn.requestId === binding.requestId);
+  if (
+    thread.id !== worker ||
+    thread.projectId !== binding.projectId ||
+    thread.createdAt !== binding.peerCreatedAt ||
+    thread.deletedAt ||
+    thread.archivedAt ||
+    thread.settledAt ||
+    thread.latestTurn?.turnId !== binding.turnId ||
+    thread.latestTurn.state !== "completed" ||
+    request?.id !== binding.requestId ||
+    request.source?.kind !== "agent" ||
+    request.source.threadId !== binding.recipient ||
+    (request.source.replyTo !== undefined && request.source.replyTo !== binding.recipient) ||
+    (request.turnId != null && request.turnId !== binding.turnId) ||
+    evidence?.length !== 1 ||
+    evidence[0]?.turnId !== binding.turnId ||
+    evidence[0].state !== "completed"
+  )
+    return [];
+  // A resolution may be turnless or belong to a later turn. Fold the complete
+  // lifecycle before selecting the requests made in this assignment.
+  return [
+    ...new Set(
+      openMessageRequests(
+        thread.activities.toSorted(
+          (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
+        ),
+      )
+        .filter(({ activity }) => activity.turnId === binding.turnId)
+        .flatMap(({ questions }) => questions),
+    ),
+  ];
+}
+
+export function resultWithoutQuestions(
+  text: string,
+  source: OrchestrationMessageSource | undefined,
+) {
+  if (source?.kind !== "agent") return text;
+  const snapshot = source.linkedQuestions;
+  return snapshot ? text.slice(0, snapshot.resultLength) : text;
+}
+
+const refreshQuestions = Effect.fnUntraced(function* (
+  machines: Pick<AgentMachinesShape, "thread">,
+  placements: Pick<RemoteAgentStoreShape, "get">,
+  project: ProjectId,
+  recipient: ThreadId,
+  messageId: string,
+  source: OrchestrationAgentMessageSource,
+) {
+  const worker = source.threadId;
+  const binding = source.linkedResult;
+  const snapshot = source.linkedQuestions;
+  if (
+    !worker ||
+    !snapshot ||
+    !binding?.peerCreatedAt ||
+    binding.recipient !== recipient ||
+    messageId !== agentPushId(worker, binding.requestId)
+  )
+    return "";
+  const matches = placements.get(worker).pipe(
+    Effect.map(Option.getOrUndefined),
+    Effect.map(
+      (current) =>
+        current &&
+        current.threadId === worker &&
+        current.state === "open" &&
+        !current.stoppingAt &&
+        !current.handoff &&
+        current.createdAt === snapshot.workerCreatedAt &&
+        current.creatorThreadId === snapshot.creator &&
+        current.homeProjectId === project &&
+        current.machineId === binding.machineId &&
+        current.peerProjectId === binding.projectId &&
+        (current.peerCreatedAt ?? current.createdAt) === binding.peerCreatedAt &&
+        (!current.inFlight ||
+          (current.inFlight.messageId === binding.requestId &&
+            current.inFlight.replyTo === recipient &&
+            !current.inFlight.suppressed &&
+            !current.inFlight.noResult)),
+    ),
+  );
+  if (!(yield* matches)) return "";
+  const detail = Option.getOrUndefined(yield* machines.thread(binding.machineId, worker, 2));
+  if (!detail || !(yield* matches)) return "";
+  const open = linkedQuestions(worker, binding, detail);
+  return open.length
+    ? ["Questions for the user from " + worker + ":", ...open.map((q) => "- " + q)].join("\n")
+    : "";
+});
+
+// Each deadline covers both placement reads and the peer RPC. One stalled
+// machine must not consume another result's opportunity to refresh.
+export function refreshBatchQuestions(
+  machines: Pick<AgentMachinesShape, "thread">,
+  placements: Pick<RemoteAgentStoreShape, "get">,
+  project: ProjectId,
+  recipient: ThreadId,
+  results: ReadonlyArray<Pick<ProjectionThreadMessage, "threadId" | "messageId" | "source">>,
+) {
+  const seen = new Set<string>();
+  const candidates = results.flatMap(({ threadId, messageId, source }) => {
+    if (
+      threadId !== recipient ||
+      source?.kind !== "agent" ||
+      !source.linkedQuestions ||
+      seen.has(messageId)
+    )
+      return [];
+    seen.add(messageId);
+    return [{ messageId, source }];
+  });
+  return Effect.forEach(
+    candidates,
+    ({ messageId, source }) =>
+      refreshQuestions(machines, placements, project, recipient, messageId, source).pipe(
+        Effect.timeout("2 seconds"),
+        Effect.orElseSucceed(() => ""),
+      ),
+    { concurrency: "unbounded" },
+  );
+}
