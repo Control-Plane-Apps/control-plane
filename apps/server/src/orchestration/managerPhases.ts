@@ -263,6 +263,18 @@ export function managerPhases(sql: SqlClient.SqlClient) {
        AND json_extract(e.payload_json,'$.event.type')='thread.created'))) THEN 'Assignment owner or target recreated after approval'
    WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id IN (q.manager_id,q.coordinator_id,q.next_worker_id)
      AND e.sequence>q.approved_sequence AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested')) THEN 'Stopped after approval'`;
+  const workerAuthority = sql`
+   WHEN q.next_worker_id IS NOT NULL AND NOT EXISTS(
+      SELECT 1 FROM projection_threads child WHERE child.thread_id=q.next_worker_id AND child.project_id=q.project_id
+       AND child.pinned_at IS NULL AND child.deleted_at IS NULL AND child.archived_at IS NULL
+       AND child.settled_at IS NULL AND child.settled_override IS NOT 'settled'
+       AND child.pending_approval_count=0 AND child.pending_user_input_count=0 AND (
+         SELECT CASE WHEN e.event_type='thread.history-restored' THEN json_extract(e.payload_json,'$.event.payload.createdByThreadId')
+                     ELSE json_extract(e.payload_json,'$.createdByThreadId') END
+         FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id=q.next_worker_id
+          AND (e.event_type='thread.created' OR (e.event_type='thread.history-restored' AND json_extract(e.payload_json,'$.event.type')='thread.created'))
+         ORDER BY sequence DESC LIMIT 1)=q.manager_id
+    ) THEN 'Worker unavailable, held or no longer owned by manager'`;
   const canDeliver = (id: MessageId, project: ProjectId, target: ThreadId) =>
     sql`SELECT 1 FROM manager_phases q
       JOIN projection_projects p ON p.project_id=q.project_id
@@ -270,7 +282,7 @@ export function managerPhases(sql: SqlClient.SqlClient) {
       WHERE q.request_id=${id} AND q.project_id=${project} AND q.accepted=1
         AND COALESCE(q.next_worker_id,q.manager_id)=${target}
         AND q.stopped IS NULL AND q.hold IS NULL
-        AND (CASE ${authority} ELSE NULL END) IS NULL`.pipe(
+        AND (CASE ${authority} ${workerAuthority} ELSE NULL END) IS NULL`.pipe(
       Effect.map((rows) => rows.length === 1),
       Effect.orDie,
     );
@@ -292,17 +304,7 @@ export function managerPhases(sql: SqlClient.SqlClient) {
      AND owner.project_id=q.project_id AND owner.pending_approval_count=0 AND owner.pending_user_input_count=0
      AND owner.deleted_at IS NULL AND owner.archived_at IS NULL) THEN 'Coordinator unavailable or awaiting input'
    WHEN t.pending_approval_count>0 OR t.pending_user_input_count>0 THEN 'Manager awaiting approval or input'
-   WHEN q.next_worker_id IS NOT NULL AND NOT EXISTS(
-      SELECT 1 FROM projection_threads child WHERE child.thread_id=q.next_worker_id AND child.project_id=q.project_id
-       AND child.pinned_at IS NULL AND child.deleted_at IS NULL AND child.archived_at IS NULL
-       AND child.settled_at IS NULL AND child.settled_override IS NOT 'settled'
-       AND child.pending_approval_count=0 AND child.pending_user_input_count=0 AND (
-         SELECT CASE WHEN e.event_type='thread.history-restored' THEN json_extract(e.payload_json,'$.event.payload.createdByThreadId')
-                     ELSE json_extract(e.payload_json,'$.createdByThreadId') END
-         FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id=q.next_worker_id
-          AND (e.event_type='thread.created' OR (e.event_type='thread.history-restored' AND json_extract(e.payload_json,'$.event.type')='thread.created'))
-         ORDER BY sequence DESC LIMIT 1)=q.manager_id
-    ) THEN 'Worker unavailable, held or no longer owned by manager'
+   ${workerAuthority}
    WHEN EXISTS(SELECT 1 FROM projection_thread_sessions s WHERE s.thread_id=COALESCE(q.next_worker_id,q.manager_id) AND (s.status IN ('starting','running','interrupted','error','stopped') OR s.active_turn_id IS NOT NULL))
     OR EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=COALESCE(q.next_worker_id,q.manager_id) AND v.state='pending' AND v.turn_id IS NULL) THEN CASE WHEN q.next_worker_id IS NULL THEN 'Manager not idle' ELSE 'Worker not idle' END
    WHEN EXISTS(SELECT 1 FROM json_each(q.results_json) r JOIN orchestration_command_receipts c ON c.command_id=json_extract(r.value,'$.stop') AND c.status='accepted') THEN 'Worker stopped'

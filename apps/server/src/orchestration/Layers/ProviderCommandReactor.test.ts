@@ -859,6 +859,8 @@ describe("ProviderCommandReactor", () => {
       | "coordinator"
       | "manager"
       | "worker"
+      | "pinned"
+      | "unpinned"
       | "promotion"
       | "human",
     command?: "native" | "fallback" | "logout",
@@ -998,7 +1000,16 @@ describe("ProviderCommandReactor", () => {
       const sql = yield* Effect.promise(() =>
         harness.runEffect(Effect.service(SqlClient.SqlClient)),
       );
+      const pinWorker = Effect.gen(function* () {
+        const commandId = CommandId.make("pin-worker");
+        yield* dispatch({ type: "thread.pin", commandId, threadId });
+        expect(
+          yield* sql`SELECT stream_id FROM orchestration_events WHERE command_id=${commandId}
+            AND event_type='thread.pinned'`,
+        ).toEqual([{ stream_id: threadId }]);
+      });
       if (timing === "human") {
+        if (!command) yield* pinWorker;
         yield* Effect.promise(harness.startReactor);
         yield* dispatch({
           type: "thread.turn.start",
@@ -1009,11 +1020,13 @@ describe("ProviderCommandReactor", () => {
           interactionMode: "default",
           createdAt,
         });
-        expect(yield* Deferred.await(outcome)).toBe(compact ? "compacted" : "logout");
+        expect(yield* Deferred.await(outcome)).toBe(
+          compact ? "compacted" : command === "logout" ? "logout" : "sent",
+        );
         yield* Effect.promise(harness.drain);
         expect(harness.logout).toHaveBeenCalledTimes(command === "logout" ? 1 : 0);
         expect(harness.compactThread).toHaveBeenCalledTimes(command === "native" ? 1 : 0);
-        expect(harness.sendTurn).toHaveBeenCalledTimes(command === "fallback" ? 1 : 0);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(!command || command === "fallback" ? 1 : 0);
         if (command === "fallback")
           expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
             threadId,
@@ -1021,7 +1034,8 @@ describe("ProviderCommandReactor", () => {
           });
         const pending =
           yield* sql`SELECT 1 FROM projection_turns WHERE pending_message_id='human' AND state='pending'`;
-        expect(pending).toEqual([]);
+        if (command) expect(pending).toEqual([]);
+        else expect(yield* sql`SELECT 1 FROM manager_phase_claims`).toEqual([]);
         return {
           adapterCalls: harness.sendTurn.mock.calls.length,
           pendingTurns: pending.length,
@@ -1104,6 +1118,13 @@ describe("ProviderCommandReactor", () => {
       // The fallback must reach sendTurn's second lookup before authority changes.
       if (command === "fallback") expect(routes).toBe(2);
       expect(yield* claims).toEqual([{ attempt: 1 }]);
+      if (timing === "pinned" || timing === "unpinned") yield* pinWorker;
+      if (timing === "unpinned")
+        yield* dispatch({
+          type: "thread.unpin",
+          commandId: CommandId.make("unpin-worker"),
+          threadId,
+        });
       if (timing === "during recovery") {
         expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
           threadId,
@@ -1163,7 +1184,8 @@ describe("ProviderCommandReactor", () => {
       yield* Deferred.succeed(release, undefined);
       const result = yield* Deferred.await(outcome);
       yield* Effect.promise(harness.drain);
-      expect(result).toBe(timing === "unchanged" ? "sent" : "failed");
+      const eligible = timing === "unchanged" || timing === "unpinned";
+      expect(result).toBe(eligible ? "sent" : "failed");
       expect(harness.logout).not.toHaveBeenCalled();
       expect(harness.compactThread).not.toHaveBeenCalled();
       if (timing === "worker") {
@@ -1171,7 +1193,7 @@ describe("ProviderCommandReactor", () => {
           yield* sql`SELECT status FROM projection_thread_sessions WHERE thread_id=${threadId}`,
         ).toEqual([{ status: "stopped" }]);
       }
-      if (timing !== "unchanged") {
+      if (!eligible) {
         expect(
           yield* sql`SELECT thread_id FROM projection_thread_activities
           WHERE kind='provider.turn.start.failed' AND json_extract(payload_json,'$.requestId')=${messageId}`,
@@ -1197,9 +1219,9 @@ describe("ProviderCommandReactor", () => {
       const pending =
         yield* sql`SELECT 1 FROM projection_turns WHERE pending_message_id=${messageId} AND state='pending'`;
       expect(harness.sendTurn).toHaveBeenCalledTimes(
-        timing === "unchanged" || timing === "during routing" ? 1 : 0,
+        eligible || timing === "during routing" ? 1 : 0,
       );
-      if (timing !== "unchanged") expect(pending).toEqual([]);
+      if (!eligible) expect(pending).toEqual([]);
       return {
         adapterCalls: harness.sendTurn.mock.calls.length,
         pendingTurns: pending.length,
@@ -1208,6 +1230,10 @@ describe("ProviderCommandReactor", () => {
         ...(command ? { logoutCalls: harness.logout.mock.calls.length } : {}),
       };
     });
+  effectIt.effect.each(["pinned", "unpinned", "human"] as const)(
+    "checks worker pin eligibility at delivery (%s)",
+    (change) => runPhase(change).pipe(Effect.asVoid),
+  );
   registerFinalStopCases((role) => runPhase(role));
   registerPhaseLogoutCases((change) =>
     runPhase(change, "logout").pipe(
