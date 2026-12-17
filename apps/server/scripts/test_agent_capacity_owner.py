@@ -3,7 +3,9 @@ import contextlib
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -40,6 +42,52 @@ class Owner(unittest.TestCase):
                              contextlib.nullcontext, lambda *_: {},
                              lambda t, s: dict(s, state="admit", accounted={},
                                                projects=dict(p={}, held={}, foreign={})))
+
+    def test_isolated_owner_uses_only_resolved_siblings(self):
+        install = self.directory / "installed"
+        elsewhere = self.directory / "alternate"
+        install.mkdir(mode=0o700)
+        elsewhere.mkdir(mode=0o700)
+        for name in ("owner", "processes", "office", "mac"):
+            filename = "agent_capacity_" + name + ".py"
+            shutil.copyfile(Path(owner.__file__).with_name(filename), install / filename)
+            (install / filename).chmod(0o600)
+            (elsewhere / filename).write_text("raise AssertionError('untrusted import')")
+        entry = elsewhere / "entry.py"
+        entry.symlink_to(install / "agent_capacity_owner.py")
+
+        def isolated(*args):
+            return subprocess.run([sys.executable, "-IB", *args], cwd=elsewhere,
+                                  env={"PYTHONPATH": str(elsewhere)}, timeout=10,
+                                  text=True, capture_output=True)
+
+        # Stop at a synthetic hold, after loading both modules but before any host calls.
+        config = self.directory / "policy.json"
+        config.write_text(json.dumps(dict(self.config, hold="Stop")))
+        config.chmod(0o600)
+        result = isolated(entry, "--once", "--machine", self.target["machine"],
+                          "--environment-id", "env", "--boot", "boot", "--owner", "owner",
+                          "--config", config, "--directory", self.directory, "--node", entry)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr.strip(), "Capacity closed: ValueError")
+        self.assertEqual(json.loads(self.path.read_text())["state"], "unsafe")
+
+        # Exercise Office imports without opening a controller or invoking acquire.
+        probe = """import runpy, sys
+load = runpy.run_path(sys.argv[1])["sibling"]
+assert callable(load("agent_capacity_processes").collect)
+assert callable(load("agent_capacity_office").acquire)
+"""
+        result = isolated("-c", probe, entry)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        office = install / "agent_capacity_office.py"
+        office.chmod(0o622)
+        self.assertIn("untrusted owner module", isolated("-c", probe, entry).stderr)
+        office.unlink()
+        office.symlink_to(elsewhere / office.name)
+        result = isolated("-c", probe, entry)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("AssertionError", result.stderr)
 
     def test_authority(self):
         self.assertEqual(list(self.publish()["projects"]), ["p"])
