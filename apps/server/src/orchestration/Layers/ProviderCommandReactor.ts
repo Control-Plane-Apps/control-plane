@@ -8,6 +8,7 @@ import {
   isAgentPushMessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
 } from "@t3tools/contracts";
+import { AutomaticCheckout, officeHost } from "../../agentMachines/officeLaunch.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
 import { buildRotationContext, readyWorkContext } from "../rotationContext.ts";
 import { rotationIdle, rotationPolicy, sessionKey, sessionRotation } from "../sessionRotation.ts";
@@ -595,10 +596,14 @@ const make = Effect.gen(function* () {
     });
     // A directory deleted without `git worktree remove` leaves an admin entry
     // that makes `git worktree add` refuse the path; prune clears it.
+    const guarded = yield* officeHost;
     yield* gitWorkflow.pruneWorktrees({ cwd }).pipe(
-      Effect.andThen(gitWorkflow.createWorktree({ cwd, refName: branch, path: worktreePath })),
+      Effect.andThen(() =>
+        gitWorkflow.createWorktree({ cwd, refName: branch, path: worktreePath }),
+      ),
+      Effect.provideService(AutomaticCheckout, { projectId: thread.projectId }),
       Effect.catchCause((cause) =>
-        Cause.hasInterruptsOnly(cause)
+        Cause.hasInterruptsOnly(cause) || guarded
           ? Effect.failCause(cause)
           : Effect.logWarning("provider command reactor failed to recreate worktree", {
               threadId: thread.id,
@@ -2182,7 +2187,15 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    yield* ensureThreadWorktree(thread);
+    const ready = yield* ensureThreadWorktree(thread).pipe(
+      Effect.as(true),
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : recoverTurnStartFailure(cause).pipe(Effect.as(false)),
+      ),
+    );
+    if (!ready) return;
 
     const isCompactCommand = isCompactCommandMessage(message);
     if (!hasOtherUserMessages && !isCompactCommand) {
@@ -2459,7 +2472,10 @@ const make = Effect.gen(function* () {
                   );
                 });
                 yield* release.pipe(
-                  Effect.ignore({ log: true, message: "failed to release canceled result startup" }),
+                  Effect.ignore({
+                    log: true,
+                    message: "failed to release canceled result startup",
+                  }),
                 );
               }
               // Skip success hooks and failure retries. Stop owns the transition.

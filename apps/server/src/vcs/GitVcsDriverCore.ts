@@ -1,3 +1,4 @@
+import { AutomaticCheckout, officeHost, officeLaunch } from "../agentMachines/officeLaunch.ts";
 import * as Cache from "effect/Cache";
 import * as Data from "effect/Data";
 import * as Crypto from "effect/Crypto";
@@ -851,9 +852,31 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               }),
           ),
         );
+        const checkout = yield* AutomaticCheckout;
+        const launch =
+          checkout &&
+          (input.operation === "GitVcsDriver.fetchRemote" ||
+            input.operation === "GitVcsDriver.pruneWorktrees" ||
+            input.operation.startsWith("GitVcsDriver.createWorktree"))
+            ? yield* officeLaunch(
+                "checkout",
+                "/usr/bin/git",
+                commandInput.args,
+                checkout.projectId,
+              ).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new GitCommandError({
+                      ...gitCommandContext(commandInput),
+                      detail: cause.message,
+                      cause,
+                    }),
+                ),
+              )
+            : undefined;
         const child = yield* commandSpawner
           .spawn(
-            ChildProcess.make("git", commandInput.args, {
+            ChildProcess.make(launch?.executable ?? "git", launch?.args ?? commandInput.args, {
               cwd: commandInput.cwd,
               env: {
                 ...process.env,
@@ -3131,6 +3154,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       if (progress?.onSubmodulesStarted) {
         yield* progress.onSubmodulesStarted();
       }
+      const guarded = (yield* AutomaticCheckout) && (yield* officeHost);
       const onSubmoduleLine = progress?.onSubmoduleLine;
       yield* runGit(
         "GitVcsDriver.createWorktree.updateSubmodules",
@@ -3147,16 +3171,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ).pipe(
         Effect.matchEffect({
           onFailure: (cause) =>
-            Effect.logWarning("worktree submodule checkout failed; submodule paths are empty", {
-              worktreePath,
-              cause,
-            }).pipe(
-              Effect.andThen(
-                progress?.onSubmodulesFinished
-                  ? progress.onSubmodulesFinished({ ok: false, detail: cause.message })
-                  : Effect.void,
-              ),
-            ),
+            guarded
+              ? Effect.fail(cause)
+              : Effect.logWarning("worktree submodule checkout failed; submodule paths are empty", {
+                  worktreePath,
+                  cause,
+                }).pipe(
+                  Effect.andThen(
+                    progress?.onSubmodulesFinished
+                      ? progress.onSubmodulesFinished({ ok: false, detail: cause.message })
+                      : Effect.void,
+                  ),
+                ),
           onSuccess: () =>
             progress?.onSubmodulesFinished
               ? progress.onSubmodulesFinished({ ok: true, detail: null })
