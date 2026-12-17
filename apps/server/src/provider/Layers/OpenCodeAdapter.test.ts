@@ -1195,7 +1195,7 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
   );
 
   for (const wait of ["readiness", "semaphore"] as const) {
-    it.effect(`withholds queued OpenCode compaction after Stop during ${wait}`, () =>
+    it.effect(`rejects queued OpenCode compaction after Stop during ${wait}`, () =>
       Effect.gen(function* () {
         const adapter = yield* OpenCodeAdapter;
         const threadId = asThreadId(`thread-opencode-stop-${wait}`);
@@ -1251,7 +1251,11 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
         release.resolve(undefined);
         if (holder) yield* Fiber.join(holder);
         yield* Fiber.join(session);
-        yield* Fiber.join(queued);
+        const error = yield* Fiber.join(queued).pipe(Effect.flip);
+        NodeAssert.equal(error._tag, "ProviderAdapterRequestError");
+        NodeAssert.equal(error.method, "session.summarize");
+        NodeAssert.deepEqual(runtimeMock.state.promptCalls, []);
+        NodeAssert.deepEqual(runtimeMock.state.commandCalls, []);
         const initial = holder ? 1 : 0;
         NodeAssert.equal(runtimeMock.state.summarizeCalls.length, initial);
         NodeAssert.deepEqual(checks, [false]);

@@ -3596,6 +3596,15 @@ export function makeOpenCodeAdapter(
             ),
           ).pipe(
             Effect.when(beforeDispatch ?? Effect.succeed(true)),
+            Effect.filterOrFail(
+              Option.isSome,
+              () =>
+                new ProviderAdapterRequestError({
+                  provider: PROVIDER,
+                  method: "session.summarize",
+                  detail: "OpenCode compaction is no longer authorized.",
+                }),
+            ),
             Effect.timeout("10 minutes"),
             Effect.catchTags({
               OpenCodeRuntimeError: (cause) => Effect.fail(toRequestError(cause)),
