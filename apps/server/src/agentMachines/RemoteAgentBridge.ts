@@ -28,6 +28,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Struct from "effect/Struct";
+import * as Stream from "effect/Stream";
 import * as Random from "effect/Random";
 import type * as Scope from "effect/Scope";
 
@@ -267,6 +268,22 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         createdAt,
       });
     }
+    const linkedResult =
+      resultTurnId &&
+      resolved.target === request.replyTo &&
+      !isRemotePeerRequestId(request.messageId) &&
+      !request.answeredPeerMessageId
+        ? {
+            peerCreatedAt: peerCreatedAt(record),
+            machineId: record.machineId,
+            projectId: ProjectId.make(record.peerProjectId),
+            requestId: MessageId.make(request.messageId),
+            turnId: resultTurnId,
+            recipient: resolved.target,
+          }
+        : undefined;
+    // A legacy result has no placement evidence. Only a new append can acknowledge it.
+    const before = linkedResult ? undefined : yield* engine.latestSequence;
     const appended = yield* engine
       .dispatch({
         type: "thread.message.user.append",
@@ -297,21 +314,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           source: {
             kind: "agent",
             threadId: ThreadId.make(record.threadId),
-            ...(resultTurnId &&
-            resolved.target === request.replyTo &&
-            !isRemotePeerRequestId(request.messageId) &&
-            !request.answeredPeerMessageId
-              ? {
-                  linkedResult: {
-                    peerCreatedAt: peerCreatedAt(record),
-                    machineId: record.machineId,
-                    projectId: ProjectId.make(record.peerProjectId),
-                    requestId: MessageId.make(request.messageId),
-                    turnId: resultTurnId,
-                    recipient: resolved.target,
-                  },
-                }
-              : {}),
+            ...(linkedResult ? { linkedResult } : {}),
             replyPath: [
               ...(request.replyPath ??
                 (resolved.target === request.replyTo &&
@@ -327,13 +330,44 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         createdAt,
       })
       .pipe(
-        Effect.as(true),
+        // The engine returns the original sequence on replay. A push id alone
+        // cannot distinguish two placements with the same thread and request.
+        Effect.flatMap(({ sequence }) =>
+          engine.readEvents(sequence - 1, 1).pipe(
+            Stream.runHead,
+            Effect.map(Option.getOrNull),
+            Effect.map((event) => {
+              if (
+                event?.type !== "thread.message-sent" ||
+                event.sequence !== sequence ||
+                event.commandId !== pushId ||
+                event.payload.threadId !== resolved.target ||
+                event.payload.messageId !== pushId ||
+                event.payload.role !== "user"
+              )
+                return false;
+              const source = event.payload.source;
+              if (source?.kind !== "agent" || source.threadId !== record.threadId) return false;
+              const prior = source.linkedResult;
+              if (!linkedResult) return !prior && before !== undefined && sequence > before;
+              if (!prior) return false;
+              return (
+                prior.machineId === linkedResult.machineId &&
+                prior.projectId === linkedResult.projectId &&
+                prior.peerCreatedAt === linkedResult.peerCreatedAt &&
+                prior.requestId === linkedResult.requestId &&
+                prior.turnId === linkedResult.turnId &&
+                prior.recipient === linkedResult.recipient
+              );
+            }),
+          ),
+        ),
         Effect.catchIf(isOrchestrationCommandRejection, (error) =>
           Effect.logWarning("remote agent result append rejected", {
             agentThreadId: record.threadId,
             targetThreadId: resolved.target,
             detail: error.message,
-          }).pipe(Effect.as(true)),
+          }).pipe(Effect.as(false)),
         ),
       );
     if (appended) yield* reactor.enqueueProject(resolved.project.id);
@@ -499,6 +533,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         wait.notified = true;
         return;
       }
+      // Holds block starting queued work. Manual resume needs the current result collected.
       // A replacement may retain both request and turn ids while detail is in flight.
       const latest = Option.getOrNull(yield* store.get(record.threadId));
       if (
@@ -507,8 +542,6 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         latest.state !== record.state ||
         latest.stoppingAt ||
         latest.handoff ||
-        latest.waitId ||
-        latest.preservedMoveWaitId ||
         latest.inFlight?.messageId !== request.messageId ||
         latest.inFlight.suppressed ||
         latest.inFlight.replyTo !== request.replyTo ||
