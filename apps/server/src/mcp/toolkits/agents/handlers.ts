@@ -20,6 +20,9 @@ import { projectThreadAwareness } from "@t3tools/shared/agentAwareness";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Equal from "effect/Equal";
+import * as Exit from "effect/Exit";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -91,6 +94,8 @@ import {
   NotYourAgentError,
   StandingAgentNotAllowedError,
   UnknownModelError,
+  type AgentCreateInput,
+  type AgentCreateResult,
   type AgentPhase,
 } from "./tools.ts";
 
@@ -111,15 +116,26 @@ const readFailed = (cause: unknown) =>
 // Only typed deferrals can park a live tool invocation. An uncertain peer
 // response, a durable rejection and an explicit hold always return.
 class CapacityWait extends AgentToolFailedError {
-  readonly wake: true | "publication";
-  constructor(detail: string, wake: true | "publication") {
-    super({ detail });
-    this.wake = wake;
-  }
+  readonly wake: true | "publication" = true;
+}
+class PublicationWait extends CapacityWait {
+  override readonly wake = "publication" as const;
 }
 const capacityFailure = (detail: string, wake?: true | "publication") =>
-  wake ? new CapacityWait(detail, wake) : new AgentToolFailedError({ detail });
+  wake === "publication"
+    ? new PublicationWait({ detail })
+    : wake
+      ? new CapacityWait({ detail })
+      : new AgentToolFailedError({ detail });
 const isCapacityWait = Schema.is(Schema.instanceOf(CapacityWait));
+
+// Handlers built for separate connections share the same server's create guard.
+interface PendingCreate {
+  readonly input: AgentCreateInput;
+  readonly manager: Manager;
+  readonly result: Deferred.Deferred<AgentCreateResult | null>;
+}
+const pendingCreates = new WeakMap<Set<string>, Map<string, PendingCreate>>();
 
 const START_FAILED = "Could not start the agent.";
 
@@ -153,6 +169,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   // Protect clientRequestId lookups and their durable placement records.
   const { lock: createLock, active } = yield* AgentCreateLock;
+  const pending = pendingCreates.get(active) ?? new Map<string, PendingCreate>();
+  pendingCreates.set(active, pending);
   const scheduleHandlers = yield* makeScheduleHandlers;
   const statusHandlers = yield* makeStatusHandlers;
   const taskHandlers = yield* makeTaskHandlers;
@@ -962,24 +980,36 @@ export const makeAgentHandlers = Effect.gen(function* () {
             })
           : attempt;
         if (input.clientRequestId === undefined) return yield* run;
-        // A second caller must not race a parked create to a different destination.
+        // Only the owner retries capacity or dispatches. A matching caller can
+        // observe success, but must still validate its own current authority.
+        const result = yield* Deferred.make<AgentCreateResult | null>();
+        const owner = { input, manager: initial, result };
         return yield* Effect.acquireUseRelease(
           Effect.sync(() => {
-            if (active.has(threadId)) return false;
+            if (active.has(threadId)) return pending.get(threadId);
             active.add(threadId);
-            return true;
+            pending.set(threadId, owner);
+            return owner;
           }),
-          (owned) =>
-            owned
-              ? run
-              : Effect.fail(
-                  new AgentToolFailedError({
-                    detail: "This clientRequestId already has a create in progress.",
-                  }),
-                ),
-          (owned) =>
-            Effect.sync(() => {
-              if (owned) active.delete(threadId);
+          (current) =>
+            Effect.gen(function* () {
+              if (current === owner) return yield* run;
+              if (!current || !Equal.equals(current.input, input))
+                return yield* new AgentToolFailedError({
+                  detail: "This clientRequestId already has a create in progress.",
+                });
+              yield* requireCurrentManager(current.manager);
+              const accepted = yield* Deferred.await(current.result);
+              if (!accepted) return yield* new AgentToolFailedError({ detail: START_FAILED });
+              yield* requireCurrentManager(initial);
+              return { ...accepted, created: false };
+            }),
+          (current, exit) =>
+            Effect.gen(function* () {
+              if (current !== owner) return;
+              active.delete(threadId);
+              pending.delete(threadId);
+              yield* Deferred.succeed(result, Exit.isSuccess(exit) ? exit.value : null);
             }),
         );
       }),

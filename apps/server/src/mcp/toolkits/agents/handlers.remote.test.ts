@@ -482,8 +482,10 @@ describe("cp_agent_create placement", () => {
       });
       const waiting = yield* h.create(pressureRequest).pipe(Effect.forkChild);
       yield* h.blocked;
-      const duplicate = yield* Effect.flip(h.create({ ...pressureRequest, machine: "local" }));
-      expect(duplicate.message).toContain("in progress");
+      for (const change of [{ machine: "local" }, { message: "different work" }, { manager: true }]) {
+        const duplicate = yield* Effect.flip(h.create({ ...pressureRequest, ...change }));
+        expect(duplicate.message).toContain("in progress");
+      }
       candidates[1] = miniCandidate();
       yield* TestClock.adjust("1 second");
       const first = yield* Fiber.join(waiting);

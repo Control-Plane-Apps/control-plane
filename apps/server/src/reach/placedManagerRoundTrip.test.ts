@@ -463,7 +463,7 @@ it.effect("deduplicates one placed manager request across two handlers and a ful
     const attempts: string[] = [];
     const observeDispatch = Effect.gen(function* () {
       const engine = yield* OrchestrationEngineService;
-      const lock = yield* AgentCreateLock;
+      const { lock } = yield* AgentCreateLock;
       return OrchestrationEngineService.of({
         ...engine,
         dispatch: (command, options) =>
