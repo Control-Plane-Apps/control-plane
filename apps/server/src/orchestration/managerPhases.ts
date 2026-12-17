@@ -52,7 +52,8 @@ export const recordPhaseEvent = (
     if (event.type === "thread.session-set") {
       const { session, threadId } = event.payload;
       if (session.status !== "running" || !session.activeTurnId) return;
-      yield* sql`UPDATE manager_phases SET adopted_delivery=${phaseDelivery(sql, event)},adopted_at=${session.updatedAt},adopted_turn_id=${session.activeTurnId},adopted_sequence=${event.sequence}
+      yield* sql`UPDATE manager_phases SET adopted_delivery=${phaseDelivery(sql, event)},adopted_at=${session.updatedAt},adopted_turn_id=${session.activeTurnId},adopted_sequence=${event.sequence},
+        blocker=CASE WHEN request_id=${bound ?? null} THEN NULLIF(blocker,'Awaiting manager start proof') ELSE blocker END
       WHERE (${bound ?? null} IS NOT NULL OR ${phaseDelivery(sql, event)} IS NOT 'original')
         AND (${bound ?? null} IS NULL OR request_id=${bound ?? null}) AND next_worker_id=${threadId} AND accepted=1 AND adopted_at IS NULL
         AND (attempt_sequence IS NULL OR attempt_sequence<${event.sequence})
