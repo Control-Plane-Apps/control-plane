@@ -4,6 +4,8 @@
  * Defines the provider-native session/protocol operations that `ProviderService`
  * routes to after resolving the target provider. Implementations should focus
  * on provider behavior only and avoid cross-provider orchestration concerns.
+ * When supplied, evaluate beforeDispatch after asynchronous preparation and
+ * fail on false before issuing the native operation. Keep it off the wire.
  *
  * @module ProviderAdapter
  */
@@ -38,6 +40,7 @@ export type ProviderCompaction<TError> =
       readonly start: (
         threadId: ThreadId,
         modelSelection?: ProviderSendTurnInput["modelSelection"],
+        beforeDispatch?: Effect.Effect<boolean>,
       ) => Effect.Effect<void, TError>;
     }
   | { readonly type: "slash-command"; readonly command: `/${string}` };
@@ -83,6 +86,7 @@ export interface ProviderAdapterShape<TError> {
    */
   readonly sendTurn: (
     input: ProviderSendTurnInput,
+    beforeDispatch?: Effect.Effect<boolean>,
   ) => Effect.Effect<ProviderTurnStartResult, TError>;
 
   /** Omitted when this adapter does not support manual context compaction. */
@@ -114,7 +118,11 @@ export interface ProviderAdapterShape<TError> {
   /**
    * Stop one provider session.
    */
-  readonly stopSession: (threadId: ThreadId, reason?: "rotation") => Effect.Effect<void, TError>;
+  readonly stopSession: (
+    threadId: ThreadId,
+    reason?: "rotation",
+    beforeDispatch?: Effect.Effect<boolean>,
+  ) => Effect.Effect<void, TError>;
 
   /**
    * List currently active provider sessions for this adapter.

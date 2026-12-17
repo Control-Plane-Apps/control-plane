@@ -94,6 +94,7 @@ export interface ProviderServiceShape {
   readonly stopSession: (
     input: ProviderStopSessionInput,
     reason?: "rotation",
+    beforeDispatch?: Effect.Effect<boolean>,
   ) => Effect.Effect<void, ProviderServiceError>;
 
   /**

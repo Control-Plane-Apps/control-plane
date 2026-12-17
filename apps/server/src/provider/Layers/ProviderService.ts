@@ -1823,7 +1823,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                 "ProviderService.sendTurn",
                 "Approved phase stopped or ownership changed before delivery.",
               );
-            const turn = yield* routed.adapter.sendTurn(input);
+            const turn = yield* guard?.phaseAuthorized
+              ? routed.adapter.sendTurn(input, guard.phaseAuthorized)
+              : routed.adapter.sendTurn(input);
             yield* associateTurnAnalytics({
               providerInstanceId: routed.instanceId,
               threadId: input.threadId,
@@ -1980,7 +1982,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                   "Approved phase stopped or ownership changed before compaction.",
                 );
               return yield* awaitNativeCompaction(
-                compaction.start(routed.threadId, modelSelection),
+                phaseAuthorized
+                  ? compaction.start(routed.threadId, modelSelection, phaseAuthorized)
+                  : compaction.start(routed.threadId, modelSelection),
               );
             })
           : Effect.gen(function* () {
@@ -2133,7 +2137,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   });
 
   const stopSession: ProviderServiceMethod<"stopSession"> = Effect.fn("stopSession")(
-    function* (rawInput, reason) {
+    function* (rawInput, reason, beforeDispatch) {
       const input = yield* decodeInputOrValidationError({
         operation: "ProviderService.stopSession",
         schema: ProviderStopSessionInput,
@@ -2152,19 +2156,37 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           "provider.kind": routed.adapter.provider,
           "provider.thread_id": input.threadId,
         });
+        // A phase can lose authority while routing, enumerating sessions or
+        // persisting the latest cursor. Once stopped, finish normal cleanup.
+        const check = beforeDispatch?.pipe(
+          Effect.flatMap((allowed) =>
+            allowed
+              ? Effect.void
+              : Effect.fail(
+                  toValidationError(
+                    "ProviderService.stopSession",
+                    "Approved phase stopped or ownership changed before stopping the session.",
+                  ),
+                ),
+          ),
+        );
+        if (check) yield* check;
         if (routed.isActive) {
           const session = (yield* routed.adapter.listSessions()).find(
             (session) => session.threadId === routed.threadId,
           );
+          if (check) yield* check;
           if (session) {
             yield* upsertSessionBinding(
               { ...session, providerInstanceId: routed.instanceId },
               input.threadId,
             );
+            if (check) yield* check;
           }
-          yield* reason
-            ? routed.adapter.stopSession(routed.threadId, reason)
-            : routed.adapter.stopSession(routed.threadId);
+          if (beforeDispatch)
+            yield* routed.adapter.stopSession(routed.threadId, reason, beforeDispatch);
+          else if (reason) yield* routed.adapter.stopSession(routed.threadId, reason);
+          else yield* routed.adapter.stopSession(routed.threadId);
         }
         const pendingCompaction = pendingCompactions.get(input.threadId);
         if (pendingCompaction !== undefined) {
