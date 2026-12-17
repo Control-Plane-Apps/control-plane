@@ -94,6 +94,11 @@ def read(path):
         return data
 
 
+def local_machine():
+    host = socket.gethostname().lower()
+    return "Office-2" if host == "nickpc" else host.title()
+
+
 def receipt_path(machine):
     key = HOSTS[machine][0]
     return Path(f"/run/{key}-agent-envelope.json")
@@ -102,7 +107,7 @@ def receipt_path(machine):
 def receipt(machine, allow_released=False):
     r = json.loads(read(receipt_path(machine)))
     require(r["machine"] == machine and r["boot"] == BOOT.read_text().strip()
-            and socket.gethostname().lower() == machine.lower(), "foreign receipt")
+            and local_machine() == machine, "foreign receipt")
     if allow_released and set(r) == {"machine", "boot", "released"} and r["released"] is True:
         return r
     require("released" not in r and isinstance(r["environmentId"], str) and r["environmentId"]
@@ -141,7 +146,7 @@ def renewal(previous, writer, valid_until_mono):
 
 def protect(inventory):
     """Installed commitments.collect hook. Never silently drop a missing debit."""
-    r = receipt(socket.gethostname().title(), allow_released=True)
+    r = receipt(local_machine(), allow_released=True)
     require(inventory["boot"] == r["boot"] and "agentEnvelope" not in inventory,
             "duplicate or foreign charge")
     if r.get("released"):
@@ -153,7 +158,7 @@ def protect(inventory):
 
 def peer_cpu(idle, inventory):
     """Remaining millicores for other schedulers, under the same lock."""
-    r = receipt(socket.gethostname().title(), allow_released=True)
+    r = receipt(local_machine(), allow_released=True)
     require(inventory["boot"] == r["boot"] and inventory["agentEnvelope"] == r, "stale CPU charge")
     return uint(idle) if r.get("released") else max(0, uint(idle) - r["cpuReservedMillicores"])
 

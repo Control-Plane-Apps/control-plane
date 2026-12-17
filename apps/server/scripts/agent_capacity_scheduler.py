@@ -38,6 +38,27 @@ def fresh(proof, boot):
             and stamp > 0 and 0 <= time.monotonic() - stamp < 6)
 
 
+def persist(path, new, check):
+    payload = json.dumps(new, allow_nan=False).encode()
+    require(len(payload) < 1024 ** 2)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".cpu-")
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        check()
+        os.replace(name, path)
+        directory = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return new
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 class Scheduler:
     def __init__(self, office, machine, host):
         self.office = office
@@ -71,27 +92,13 @@ class Scheduler:
             return self.current()
 
     def commit(self, check, old, new, proofs=()):
-        payload = json.dumps(new, allow_nan=False).encode()
-        require(len(payload) < 1024 ** 2)
-        fd, name = tempfile.mkstemp(dir=self.path.parent, prefix=".cpu-")
-        try:
-            with os.fdopen(fd, "wb") as output:
-                output.write(payload)
-                output.flush()
-                os.fsync(output.fileno())
+        def verify():
             check()
             require(self.current() == old)
             for proof in proofs:
                 fresh(proof, old["boot"])
-            os.replace(name, self.path)
-            directory = os.open(self.path.parent, os.O_DIRECTORY | os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-            return new
-        finally:
-            Path(name).unlink(missing_ok=True)
+
+        return persist(self.path, new, verify)
 
     def issue(self, config):
         with self.locked() as check:
@@ -142,6 +149,8 @@ class Scheduler:
         if issuing:
             new = dict(identity, reservationId=secrets.token_hex(16), server=server, writer=writer,
                        cpuReservedMillicores=envelope["millicores"], committedMono=now, validUntilMono=until)
+            if "authorityHash" in sample:
+                new["authorityHash"] = sample["authorityHash"]
         else:
             require(server == old["server"])
             # Allow inventory and controller to acknowledge a stable revision.
@@ -157,7 +166,7 @@ class Scheduler:
             require(reservation_id and old.get("reservationId") == reservation_id)
             if old.get("cancelling"):
                 return old
-            return self.commit(check, old, dict(old, cancelling=True, validUntilMono=0))
+            return self.commit(check, old, dict(old, cancelling=True, cancelledMono=time.monotonic(), validUntilMono=0))
 
     def handback(self, reservation_id):
         with self.locked() as check:

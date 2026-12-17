@@ -241,7 +241,7 @@ def main():
                         require(latest == config, "owner policy changed")
                         validate(latest, target, now_ms())
 
-                    expected = scheduler.ensure(config, authority)
+                    expected = scheduler.ensure(dict(config, publicationDirectory=str(directory)), authority)
                     return office.acquire(config, expected)
             else:
                 from functools import partial
