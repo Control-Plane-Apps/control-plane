@@ -122,7 +122,7 @@ describe("buildAssistantRuntimeBlock", () => {
     const original = makeProject();
     const project = {
       ...original,
-      assistant: { ...original.assistant, peerMessageLimits: { total: 40, perSender: 12 } },
+      assistant: { ...original.assistant, peerMessageLimits: { total: 1000, perSender: 100 } },
     };
     for (const thread of [
       makeThread("coordinator"),
@@ -134,7 +134,7 @@ describe("buildAssistantRuntimeBlock", () => {
       );
       const block = buildAssistantRuntimeBlock({ project, thread, memory: "", roleFile: "" });
       for (const text of [block?.inline, block?.pointer])
-        expect(text).toContain("40 peer messages total, up to 12 per sender");
+        expect(text).toContain("1000 peer messages total, up to 100 per sender");
     }
   });
   it("ignores obsolete running counts in both prompt forms", () => {

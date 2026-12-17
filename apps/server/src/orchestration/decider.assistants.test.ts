@@ -190,7 +190,7 @@ it.layer(NodeServices.layer)("assistant decider", (it) => {
     Effect.gen(function* () {
       let model = makeReadModel(coordinatorProject);
       for (const [index, patch] of [
-        { maxConcurrentAgents: 20, peerMessageLimits: { total: 40, perSender: 12 } },
+        { maxConcurrentAgents: 20, peerMessageLimits: { total: 1000, perSender: 100 } },
         { schedules: [] },
         { maxConcurrentAgents: 1 },
         { maxConcurrentAgents: null, peerMessageLimits: null },
@@ -200,10 +200,29 @@ it.layer(NodeServices.layer)("assistant decider", (it) => {
         model = yield* apply(model, events);
         const marker = model.projects.find((p) => p.id === PROJECT_ID)?.assistant;
         expect(marker?.peerMessageLimits).toEqual(
-          index === 3 ? undefined : { total: 40, perSender: 12 },
+          index === 3 ? undefined : { total: 1000, perSender: 100 },
         );
         expect(marker?.maxConcurrentAgents).toBe([20, 20, 1, undefined][index]);
         if (index === 3) expect(marker).not.toHaveProperty("maxConcurrentAgents");
+      }
+    }),
+  );
+
+  it.effect("rejects invalid peer limits before persisting a project update", () =>
+    Effect.gen(function* () {
+      for (const peerMessageLimits of [
+        { total: 1001, perSender: 100 },
+        { total: 1000, perSender: 101 },
+        { total: 1.5, perSender: 1 },
+        { total: 9, perSender: 1.5 },
+        { total: 9, perSender: 10 },
+        { total: 9, perSender: 0 },
+      ]) {
+        const error = yield* rejection(
+          makeReadModel(coordinatorProject),
+          setAssistant("cmd-invalid-limits", { peerMessageLimits }),
+        );
+        expect(error.message).toContain("Invalid peer message limits");
       }
     }),
   );

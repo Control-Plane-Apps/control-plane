@@ -1298,6 +1298,64 @@ describe("RemoteAgents.send and startQueued", () => {
         }
       }),
   );
+  it.effect("counts queued messages at the advertised total and rechecks downgraded workers", () =>
+    Effect.gen(function* () {
+      for (const total of [100, 1000]) {
+        const { peer, run } = harness({
+          projectPeerMessageLimits: true,
+          ...(total === 1000 ? { projectPeerMessageMaxTotal: total } : {}),
+        });
+        const view = makePeerThread("remote-1");
+        peer.threads.set("remote-1", view);
+        yield* run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            const record = makeRecord({
+              peerReceipts: Array.from({ length: total - 2 }, (_, index) => ({
+                messageId: String(index),
+                senderThreadId: "other-" + Math.floor(index / 100),
+                text: String(index),
+              })),
+            });
+            yield* store.put(record);
+            const send = (text: string) =>
+              remote.send(record, {
+                text,
+                sender,
+                peer: true,
+                peerMessageLimits: { total: 1000, perSender: 100 },
+                replyTo: null,
+                runtimeMode: "approval-required",
+              });
+            yield* send("first");
+            const queued = yield* send("last");
+            expect(queued.queued).toBe(true);
+            expect(yield* send("last")).toMatchObject({
+              duplicate: true,
+              queued: true,
+              messageId: queued.messageId,
+            });
+            const error = yield* Effect.flip(send("overflow"));
+            expect(error.detail).toContain(`(${total} total)`);
+            expect(error.detail.includes("Update Control Plane")).toBe(total === 100);
+            const saved = Option.getOrThrow(yield* store.get(record.threadId));
+            expect(saved.peerReceipts).toHaveLength(total);
+            expect(saved.queuedSends).toHaveLength(1);
+            expect(saved.queuedSends[0]?.peerMessageLimits).toEqual({ total, perSender: 100 });
+            expect(peer.commands[0]).toMatchObject({ remotePeerLimits: { total, perSender: 100 } });
+            const idle = { ...saved, inFlight: null };
+            yield* store.put(idle);
+            yield* remote.startQueued(idle, view, { projectPeerMessageLimits: true });
+            expect(peer.commands[1]).toMatchObject({
+              remotePeerLimits: { total: 100, perSender: 100 },
+            });
+          }),
+        );
+      }
+    }),
+  );
+
   it.effect("deduplicates linked deliveries across a retry and enforces the sender budget", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();
@@ -1548,7 +1606,7 @@ describe("RemoteAgents.send and startQueued", () => {
   for (const peerMessage of [false, true]) {
     it.effect(`guards an inferred answer (peer: ${peerMessage})`, () =>
       Effect.gen(function* () {
-        const { peer, run } = harness(undefined, [runningEvidence]);
+        const { peer, run } = harness({ projectPeerMessageLimits: true }, [runningEvidence]);
         peer.threads.set(
           "remote-1",
           makePeerThread("remote-1", {
@@ -1583,6 +1641,7 @@ describe("RemoteAgents.send and startQueued", () => {
                 text,
                 sender,
                 peer: peerMessage,
+                ...(peerMessage ? { peerMessageLimits: { total: 1000, perSender: 100 } } : {}),
                 replyTo: sender.id,
                 runtimeMode: "approval-required",
               });
@@ -1591,6 +1650,7 @@ describe("RemoteAgents.send and startQueued", () => {
               {
                 type: "thread.turn.start",
                 threadId: "remote-1",
+                ...(peerMessage ? { remotePeerLimits: { total: 100, perSender: 100 } } : {}),
                 runtimeMode: "approval-required",
                 message: {
                   text: "Compare annual.",

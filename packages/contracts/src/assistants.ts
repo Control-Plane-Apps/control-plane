@@ -99,9 +99,14 @@ export const MaxConcurrentAgents = Schema.Int.check(
 );
 
 export const DEFAULT_PEER_MESSAGE_LIMITS = { total: 6, perSender: 4 } as const;
-export const MAX_PEER_MESSAGES = 100;
-const PeerCount = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: MAX_PEER_MESSAGES }));
-export const PeerMessageLimits = Schema.Struct({ total: PeerCount, perSender: PeerCount }).check(
+export const MAX_PEER_MESSAGES = 1000;
+export const MAX_PEER_MESSAGES_PER_SENDER = 100;
+export const PeerMessageLimits = Schema.Struct({
+  total: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: MAX_PEER_MESSAGES })),
+  perSender: Schema.Int.check(
+    Schema.isBetween({ minimum: 1, maximum: MAX_PEER_MESSAGES_PER_SENDER }),
+  ),
+}).check(
   Schema.makeFilter(
     ({ total, perSender }) => perSender <= total || "Per sender cannot exceed the total.",
   ),

@@ -17,6 +17,7 @@ import {
   isGuardedHandoffCommand,
   type ClientOrchestrationCommand,
   type OrchestrationCommand,
+  MAX_PEER_MESSAGES,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as FileSystem from "effect/FileSystem";
@@ -404,7 +405,11 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           yield* annotateEnvironmentRequest(args.endpoint.name);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
           return yield* projectionSnapshotQuery.getShellSnapshot().pipe(
-            Effect.map((snapshot) => ({ ...snapshot, projectPeerMessageLimits: true })),
+            Effect.map((snapshot) => ({
+              ...snapshot,
+              projectPeerMessageLimits: true,
+              projectPeerMessageMaxTotal: MAX_PEER_MESSAGES,
+            })),
             Effect.catch((cause) =>
               failEnvironmentInternal("orchestration_snapshot_failed", cause),
             ),
