@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import * as OfficeLaunch from "../agentMachines/officeLaunch.ts";
 import * as ProjectionSnapshotQuery from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -162,17 +163,22 @@ describe("ProjectSetupScriptRunner", () => {
         write: ({ data }) =>
           Effect.gen(function* () {
             const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-            const output = yield* spawner.string(
+            const handle = yield* spawner.spawn(
               ChildProcess.make("/bin/bash", ["-c", data.replaceAll("\r", "\n")]),
             );
+            const [output, shellExitCode] = yield* Effect.all(
+              [handle.stdout.pipe(Stream.decodeText(), Stream.mkString), handle.exitCode],
+              { concurrency: "unbounded" },
+            );
             expect(output.split("\n")[0]).toBe(encodeCommand(command));
+            expect(shellExitCode).toBe(0);
             return yield* emit({
               type: "output",
               threadId: "thread-1",
               terminalId: "setup-setup",
               data: output,
             });
-          }).pipe(Effect.provide(NodeServices.layer), Effect.orDie),
+          }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.orDie),
       };
       return Effect.gen(function* () {
         const runner = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
