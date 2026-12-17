@@ -6135,4 +6135,99 @@ describe("ProviderCommandReactor", () => {
       expect(thread?.session?.providerInstanceId).toBe(ProviderInstanceId.make("codex_work"));
     }),
   );
+
+  effectIt.effect(
+    "delivers linked manager RPC replies once on their respective provider paths",
+    () =>
+      Effect.gen(function* () {
+        const { dispatchLinked } = yield* Effect.promise(
+          () => import("../../linkedManagerRpc.testHelper.ts"),
+        );
+        const createdAt = "2026-01-01T00:00:00.000Z";
+        const placement = makeRecord({
+          threadId: "thread-1",
+          peerProjectId: "project-1",
+          homeProjectId: "home",
+          manager: true,
+          createdAt,
+        });
+        const harness = yield* Effect.promise(() =>
+          createHarness({
+            placements: Effect.succeed([placement]),
+            initialTitle: "manager: Export",
+          }),
+        );
+        const threadId = ThreadId.make(placement.threadId);
+        yield* harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("manager-session"),
+          threadId,
+          createdAt,
+          session: {
+            threadId,
+            status: "running",
+            providerName: "codex",
+            runtimeMode: placement.runtimeMode,
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+        });
+        for (const mode of ["provider", "message"] as const) {
+          const requestId = asApprovalRequestId("format-" + mode);
+          const answers = { format: mode === "provider" ? "zip" : "tar" };
+          yield* harness.engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("ask-" + mode),
+            threadId,
+            createdAt,
+            activity: {
+              id: EventId.make("question-" + mode),
+              tone: "info",
+              kind: "user-input.requested",
+              summary: "Choose format",
+              createdAt,
+              turnId: null,
+              payload: {
+                requestId,
+                ...(mode === "message" ? { responseMode: "message" } : {}),
+                questions: [
+                  {
+                    id: "format",
+                    header: "Format",
+                    question: "Which archive?",
+                    options: [
+                      { label: "zip", description: "Portable" },
+                      { label: "tar", description: "Keep permissions" },
+                    ],
+                  },
+                ],
+              },
+            },
+          });
+          const receipt = yield* dispatchLinked(harness.engine, {
+            type: "thread.user-input.respond",
+            commandId: CommandId.make("reply-" + mode),
+            threadId,
+            requestId,
+            answers,
+            createdAt,
+          });
+          expect(receipt).toMatchObject({
+            _tag: "Exit",
+            requestId: "1",
+            exit: { _tag: "Success", value: { sequence: expect.any(Number) } },
+          });
+          yield* Effect.promise(() => harness.drain());
+          expect(harness.respondToUserInput.mock.calls).toEqual([
+            [{ threadId, requestId: "format-provider", answers: { format: "zip" } }],
+          ]);
+          expect(harness.sendTurn).toHaveBeenCalledTimes(mode === "message" ? 1 : 0);
+        }
+        expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+          threadId,
+          input: "Which archive?\ntar",
+        });
+      }),
+  );
 });
