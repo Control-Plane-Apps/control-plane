@@ -393,6 +393,59 @@ describe("OrchestrationEngine", () => {
     },
   );
 
+  effectIt.effect("uses original manager and forecast evidence for restored admission", () =>
+    Effect.gen(function* () {
+      const admission = yield* AgentAdmission;
+      const sql = yield* SqlClient.SqlClient;
+      const { stateDir } = yield* ServerConfig;
+      const sampledAt = Date.parse(now());
+      yield* TestClock.setTime(sampledAt);
+      const estimate = { workload: "review", bytes: 2048, millicores: 500 };
+      const insert = (id: string, restored: boolean, role?: string) => {
+        const payload = { threadId: id, manager: true };
+        const metadata = { agentEstimate: estimate, agentExecutionRole: role };
+        const event = { type: "thread.created", payload, metadata };
+        return sql`INSERT INTO orchestration_events
+          (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+          VALUES (${id},'thread',${id},1,${restored ? "thread.history-restored" : "thread.created"},
+            ${now()},'user',${JSON.stringify(restored ? { threadId: id, event } : payload)},
+            ${JSON.stringify(restored ? { historyImport: true } : metadata)})`;
+      };
+      yield* insert("direct", false);
+      yield* insert("restored", true);
+      yield* insert("conflict", true, "standing");
+      yield* insert("direct-conflict", false, "worker");
+      replaceDecision(
+        NodePath.join(stateDir, "agent-capacity.json"),
+        JSON.stringify({
+          boot: "fixture",
+          generation: "test",
+          machine: "fixture",
+          hostCapability: "development",
+          environmentId: "test-host",
+          sampledAt,
+          expiresAt: sampledAt + 15000,
+          state: "admit",
+          available: { bytes: 1024, millicores: 500 },
+          projects: { project: { bytes: 512, millicores: 250 } },
+          accounted: {},
+        }),
+      );
+      for (const id of ["direct", "restored"]) {
+        expect(yield* admission.creationRole(id)).toBe("manager");
+        expect(yield* admission.creationEstimate(id)).toEqual(estimate);
+        expect(yield* admission.reserve("project", id, "first")).toContain("insufficient memory");
+        expect(
+          yield* admission.reserve("project", id, "first", { ...estimate, bytes: 512 }),
+        ).toContain("original workload estimate");
+      }
+      for (const id of ["conflict", "direct-conflict"]) {
+        expect(yield* admission.reserve("project", id, "first")).toContain("Could not verify");
+      }
+      expect(yield* sql`SELECT * FROM agent_admission`).toEqual([]);
+    }).pipe(Effect.provide(makeOrchestrationLayer())),
+  );
+
   it("restores a deferred shell's forecast and reserves the higher demand per resource once", async () => {
     const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "estimated-agent-"));
     const db = NodePath.join(dir, "state.sqlite");

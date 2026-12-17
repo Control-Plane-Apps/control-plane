@@ -108,6 +108,22 @@ export function evaluateCapacity(
   };
 }
 
+const decodeCreation = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      payload: Schema.Struct({ manager: Schema.optionalKey(Schema.Literal(true)) }),
+      metadata: Schema.optionalKey(
+        Schema.Struct({
+          agentExecutionRole: Schema.optionalKey(
+            Schema.Literals(["manager", "standing", "worker"]),
+          ),
+          agentEstimate: Schema.optionalKey(AgentWorkloadEstimate),
+        }),
+      ),
+    }),
+  ),
+);
+
 export const makeAdmission = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const refill = yield* makeAdmissionRefill;
@@ -178,32 +194,32 @@ export const makeAdmission = Effect.gen(function* () {
   const inspect = (projectId: string, estimate?: AgentWorkloadEstimate) =>
     checkCapacity(projectId, estimate);
 
-  // A deferred local create can resume after a restart without its original arguments.
-  const decodeEstimate = Schema.decodeUnknownEffect(Schema.fromJsonString(AgentWorkloadEstimate));
-  const creationRole = (threadId: string) =>
-    Effect.gen(function* () {
-      const [creation] = yield* sql<{ role: string | null }>`
-        SELECT json_extract(metadata_json, '$.agentExecutionRole') AS role
-        FROM orchestration_events
-        WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
-          AND event_type = 'thread.created' ORDER BY sequence DESC LIMIT 1
-      `;
-      const role = creation?.role;
-      const verified: ExecutionRole | undefined =
-        role === "standing" || role === "manager" || role === "worker" ? role : undefined;
-      return verified;
-    });
-  const creationEstimate = (threadId: string) =>
-    Effect.gen(function* () {
-      const [creation] = yield* sql<{ estimate: string | null }>`
-      SELECT json_extract(metadata_json, '$.agentEstimate') AS estimate
+  // Read the original creation, including its metadata, never the import envelope.
+  // Execution role is for accounting and replay only. Roles verifies authority separately.
+  const creation = Effect.fnUntraced(function* (threadId: string) {
+    const [row] = yield* sql<{ original: string }>`
+      SELECT CASE WHEN event_type = 'thread.history-restored'
+                  THEN json_extract(payload_json, '$.event')
+                  ELSE json_object('payload', json(payload_json), 'metadata', json(metadata_json))
+             END AS original
       FROM orchestration_events
       WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
-        AND event_type = 'thread.created' ORDER BY sequence DESC LIMIT 1
+        AND (event_type = 'thread.created' OR (event_type = 'thread.history-restored'
+          AND json_extract(payload_json, '$.event.type') = 'thread.created'))
+      ORDER BY sequence DESC LIMIT 1
     `;
-      if (creation?.estimate == null) return undefined;
-      return yield* decodeEstimate(creation.estimate);
-    });
+    if (!row) return { role: undefined, estimate: undefined };
+    const { payload, metadata } = yield* decodeCreation(row.original);
+    const accounting = metadata?.agentExecutionRole;
+    if (payload.manager && accounting !== undefined && accounting !== "manager")
+      return yield* Effect.fail(new Error("Conflicting agent creation roles."));
+    const role: ExecutionRole | undefined = payload.manager ? "manager" : accounting;
+    return { role, estimate: metadata?.agentEstimate };
+  });
+  const creationRole = (threadId: string) =>
+    creation(threadId).pipe(Effect.map((record) => record.role));
+  const creationEstimate = (threadId: string) =>
+    creation(threadId).pipe(Effect.map((record) => record.estimate));
 
   // The engine calls this inside the same write transaction as the turn and
   // its receipt. A rollback releases the claim. Receipt replay skips it.
@@ -214,12 +230,12 @@ export const makeAdmission = Effect.gen(function* () {
     estimate?: AgentWorkloadEstimate,
   ) =>
     Effect.gen(function* () {
-      const stored = yield* creationEstimate(threadId).pipe(Effect.result);
-      if (stored._tag === "Failure") return "Could not verify the original workload estimate.";
-      const original = stored.success;
+      const stored = yield* creation(threadId).pipe(Effect.result);
+      if (stored._tag === "Failure")
+        return "Could not verify the original agent role and workload estimate.";
+      const { role, estimate: original } = stored.success;
       if (original && estimate && !matchesAgentEstimate(original, estimate))
         return "Retry with the original workload estimate.";
-      const role = yield* creationRole(threadId);
       let revision = "";
       const decision = yield* checkCapacity(projectId, original ?? estimate, role, (raw) => {
         revision = raw;
