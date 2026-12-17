@@ -1131,6 +1131,8 @@ export type OrchestrationThreadShell = typeof OrchestrationThreadShell.Type;
 
 export const OrchestrationShellSnapshot = Schema.Struct({
   projectPeerMessageLimits: Schema.optionalKey(Schema.Boolean),
+  /** Servers advertising custom limits without this field accept at most 100 total. */
+  projectPeerMessageMaxTotal: Schema.optionalKey(PositiveInt),
   snapshotSequence: NonNegativeInt,
   projects: Schema.Array(OrchestrationProjectShell),
   threads: Schema.Array(OrchestrationThreadShell),
