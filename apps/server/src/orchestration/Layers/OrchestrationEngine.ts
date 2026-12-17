@@ -1,4 +1,3 @@
-import type { PhaseDelivery } from "../managerPhaseDelivery.ts";
 import { issuePhaseClaim } from "../managerPhaseClaim.ts";
 import type { PhaseClaim } from "../managerPhaseProvenance.ts";
 import { permitsResultStatusWrite } from "../statusResultGuard.ts";
@@ -89,6 +88,7 @@ import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts"
 import { ThreadBackgroundLivenessService } from "../ThreadBackgroundLiveness.ts";
 import {
   OrchestrationEngineService,
+  type OrchestrationDispatchMetadata,
   type OrchestrationEngineShape,
 } from "../Services/OrchestrationEngine.ts";
 const isOrchestrationCommandPreviouslyRejectedError = Schema.is(
@@ -101,7 +101,7 @@ const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(S
 interface CommandEnvelope {
   managerPhaseApproval: ManagerPhaseApproval | undefined;
   managerPhaseStart: boolean;
-  phaseDelivery: PhaseDelivery | undefined;
+  metadata: OrchestrationDispatchMetadata | undefined;
   manager: ValidatedPlacedManager | undefined;
   remoteManager: RemoteManagerIdentity | undefined;
   agentExecutionRole: "standing" | "manager" | "worker" | undefined;
@@ -897,7 +897,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
-                yield* recordPhaseEvent(sql, savedEvent, phaseClaim, envelope.phaseDelivery);
+                yield* recordPhaseEvent(sql, savedEvent, phaseClaim, envelope.metadata?.phaseDelivery);
                 if (admission && (yield* admission.reconcile(savedEvent))) releasedCapacity = true;
                 committedEvents.push(savedEvent);
               }
@@ -1120,7 +1120,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         command,
         managerPhaseApproval: options?.managerPhaseApproval,
         managerPhaseStart: options?.managerPhaseStart === true,
-        phaseDelivery: options?.phaseDelivery,
+        metadata: options?.metadata,
         manager,
         remoteManager: options?.remoteManager,
         agentExecutionRole: options?.agentExecutionRole,

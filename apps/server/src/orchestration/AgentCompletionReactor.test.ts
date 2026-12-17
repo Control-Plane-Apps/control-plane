@@ -922,7 +922,9 @@ describe("AgentCompletionReactor", () => {
                   },
                   createdAt: adoptedAt,
                 } as const;
-                const receipt = yield* f.engine.dispatch(command, { phaseDelivery: delivery });
+                const receipt = yield* f.engine.dispatch(command, {
+                  metadata: { phaseDelivery: delivery },
+                });
                 assert.deepStrictEqual(yield* f.engine.dispatch(command), receipt);
               } else yield* f.beginTurn(target, turnId);
               const [row] =
