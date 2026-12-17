@@ -89,6 +89,16 @@ const buildCmd = Command.make(
         }),
       );
 
+      if (process.platform === "linux") {
+        yield* runCommand(
+          ChildProcess.make(
+            process.execPath,
+            [path.join(repoRoot, "scripts/stage-linux-owner.mjs"), path.join(serverDir, "dist")],
+            { stderr: "inherit" },
+          ),
+        );
+      }
+
       const webDist = path.join(repoRoot, "apps/web/dist");
       const clientTarget = path.join(serverDir, "dist/client");
 
