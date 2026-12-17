@@ -967,6 +967,7 @@ export const make = Effect.gen(function* () {
   const cooling = new Set<MessageId>();
   /** Starts at most one delivery, and only into an idle thread. */
   const startNextDelivery = Effect.fn("AgentCompletionReactor.startNextDelivery")(function* (
+    projectId: ProjectId,
     project: ActiveProject | null,
     recipientId: ThreadId,
     deliveries: ReadonlyArray<AgentDelivery>,
@@ -1020,11 +1021,10 @@ export const make = Effect.gen(function* () {
         yield* startDelivery(head, id, createdAt, followers);
         if (head.started) {
           cooling.add(head.messageId);
-          const recipient = yield* getThread(recipientId);
           yield* Effect.sleep("5 seconds").pipe(
             Effect.andThen(() => {
               cooling.delete(head.messageId);
-              return recipient ? enqueueOther(recipient.projectId) : Effect.void;
+              return enqueueOther(projectId);
             }),
             Effect.forkIn(scope),
           );
@@ -1079,6 +1079,7 @@ export const make = Effect.gen(function* () {
     const deliveries = yield* queries.listDeliveries(projectId);
     for (const [recipientId, pending] of Map.groupBy(deliveries, (delivery) => delivery.threadId)) {
       yield* startNextDelivery(
+        projectId,
         assistant ? { id: projectId, assistant } : null,
         recipientId,
         pending,

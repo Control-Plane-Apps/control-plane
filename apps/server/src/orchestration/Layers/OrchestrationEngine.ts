@@ -317,9 +317,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           managerReplay = true;
           const expected = envelope.remoteManager;
           const grant =
-            probe.type === "thread.create"
-              ? yield* remoteManagerCreation(sql, probe.threadId)
-              : null;
+            probe.type === "thread.create" ? yield* remoteManagerCreation(sql, probe.threadId) : null;
           if (
             probe.type !== "thread.create" ||
             !grant ||
@@ -946,12 +944,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
-                yield* recordPhaseEvent(
-                  sql,
-                  savedEvent,
-                  phaseClaim,
-                  envelope.metadata?.phaseDelivery,
-                );
+                yield* recordPhaseEvent(sql, savedEvent, phaseClaim, envelope.metadata?.phaseDelivery);
                 if (admission && (yield* admission.reconcile(savedEvent))) releasedCapacity = true;
                 committedEvents.push(savedEvent);
               }

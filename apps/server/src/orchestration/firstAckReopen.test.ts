@@ -269,6 +269,7 @@ it.effect(
             [push],
           );
         }
+        if (!first) yield* Completion.recoverUnadoptedAsks(new Set());
         const commands = yield* ProviderCommandReactor;
         const results = yield* Completion.AgentCompletionReactor;
         yield* commands.start();

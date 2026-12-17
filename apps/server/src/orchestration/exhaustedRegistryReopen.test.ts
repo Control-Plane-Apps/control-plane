@@ -80,7 +80,7 @@ const completion = Completion.layerWithoutLineage.pipe(
 );
 const createdAt = "2026-12-17T00:00:00.000Z";
 const projectId = ProjectId.make("exhausted-registry-reopen");
-const threadId = ThreadId.make("reopen-coordinator");
+const threadId = ThreadId.make("coordinator");
 const provider = ProviderDriverKind.make("codex");
 const providerInstanceId = ProviderInstanceId.make("codex");
 const runtimeMode = "full-access";
@@ -263,9 +263,13 @@ function setReply(
   });
 }
 
-for (const fault of ["failure", "timeout"] as const) {
+for (const fault of ["failure", "timeout", "live", "withdrawal"] as const) {
   it.effect(
-    `reopens an exhausted registry ${fault} batch and sends only eligible results once`,
+    fault === "live"
+      ? "recovers in the same process after the deferred check"
+      : fault === "withdrawal"
+        ? "respects recipient Stop after both registry failures"
+        : `reopens an exhausted registry ${fault} batch and sends only eligible results once`,
     () => {
       const peer = makeFakePeer({ agentTurns: true });
       const calls: Call[] = [];
@@ -276,6 +280,7 @@ for (const fault of ["failure", "timeout"] as const) {
       let verified = false;
       const reads = [Deferred.makeUnsafe<void>(), Deferred.makeUnsafe<void>()];
       let attempts = 0;
+      const exhaustedFailure = Deferred.makeUnsafe<void>();
       let duringRefresh: Effect.Effect<void> = Effect.void;
       const machines = Layer.succeed(AgentMachines, {
         ...peer.service,
@@ -324,6 +329,21 @@ for (const fault of ["failure", "timeout"] as const) {
       );
       const commandsLayer = providerLayer(calls, sent, () => verified).pipe(
         Layer.provide(checkedStore),
+        Layer.updateService(OrchestrationEngineService, (engine) => ({
+          ...engine,
+          dispatch: (command, options) =>
+            engine
+              .dispatch(command, options)
+              .pipe(
+                Effect.tap(() =>
+                  command.type === "thread.activity.append" &&
+                  command.activity.kind === "provider.turn.start.failed" &&
+                  attempts === 2
+                    ? Deferred.succeed(exhaustedFailure, undefined)
+                    : Effect.void,
+                ),
+              ),
+        })),
       );
       const runtime = Layer.mergeAll(commandsLayer, completion, RemoteAgentsLive).pipe(
         Layer.provideMerge(machines),
@@ -393,6 +413,7 @@ for (const fault of ["failure", "timeout"] as const) {
           yield* Deferred.await(read);
           if (fault === "timeout") yield* TestClock.adjust("2 seconds");
         }
+        yield* Deferred.await(exhaustedFailure);
         yield* commands.drain;
         yield* results.drain;
         const exhausted = yield* starts;
@@ -402,6 +423,30 @@ for (const fault of ["failure", "timeout"] as const) {
         assert.strictEqual(attempts, 2);
         assert.deepStrictEqual(yield* starts, exhausted);
         assert.isEmpty(calls);
+        if (fault === "live" || fault === "withdrawal") {
+          if (fault === "withdrawal") {
+            yield* (yield* OrchestrationEngineService).dispatch({
+              type: "thread.turn.interrupt",
+              commandId: CommandId.make("withdraw"),
+              threadId,
+              createdAt,
+            });
+          }
+          restored = true;
+          yield* TestClock.adjust("5 seconds");
+          yield* results.drain;
+          yield* commands.drain;
+          if (fault === "live") {
+            yield* Deferred.await(sent);
+            assert.lengthOf(calls, 1);
+            assert.notInclude(calls[0]!.prompt, archived.body);
+            assert.lengthOf(yield* starts, 3);
+          } else {
+            assert.isEmpty(calls);
+            assert.deepStrictEqual(yield* starts, exhausted);
+          }
+          assert.isEmpty(yield* makeAgentPushQueries(sql).listDeliveries(projectId));
+        }
       });
       const reopen = Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -415,7 +460,6 @@ for (const fault of ["failure", "timeout"] as const) {
         yield* (yield* ProviderCommandReactor).start();
         yield* (yield* Completion.AgentCompletionReactor).start();
         yield* scan;
-        assert.lengthOf(calls, 1);
         yield* Deferred.await(sent);
         const before = yield* starts;
         yield* scan;
@@ -453,6 +497,7 @@ for (const fault of ["failure", "timeout"] as const) {
         // Only the disposable directory survives. Close SQLite and all workers
         // before opening a new connection and rebuilding the projections.
         yield* exhaust.pipe(Effect.provide(runtime), Effect.scoped, Effect.ensuring(clear));
+        if (fault === "live" || fault === "withdrawal") return;
         restored = true;
         yield* reopen.pipe(Effect.provide(runtime), Effect.scoped, Effect.ensuring(clear));
       }).pipe(

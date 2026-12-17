@@ -497,13 +497,14 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   // Only a registry failure after the ordinary retry can authorize another
   // start. Its own sequence names a single-use receipt across restarts.
   const deferredSequence = sql`(
-    SELECT f.sequence FROM projection_thread_activities f
+    SELECT f.sequence FROM orchestration_events f
     JOIN orchestration_command_receipts retry
       ON retry.command_id = ${AGENT_DELIVERY_RETRY_PREFIX} || m.message_id
       AND retry.status = 'accepted' AND retry.result_sequence < f.sequence
-    WHERE f.thread_id = m.thread_id AND f.kind = 'provider.turn.start.failed'
-      AND json_extract(f.payload_json, '$.requestId') = m.message_id
-      AND json_extract(f.payload_json, '$.resultDelivery') = 'registry-deferred'
+    WHERE f.aggregate_kind = 'thread' AND f.stream_id = m.thread_id AND f.event_type = 'thread.activity-appended'
+      AND json_extract(f.payload_json, '$.activity.kind') = 'provider.turn.start.failed'
+      AND json_extract(f.payload_json, '$.activity.payload.requestId') = m.message_id
+      AND json_extract(f.payload_json, '$.activity.payload.resultDelivery') = 'registry-deferred'
       AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts used
         WHERE used.command_id = ${REGISTRY_RETRY_PREFIX} || f.sequence)
     ORDER BY f.sequence DESC LIMIT 1
@@ -553,10 +554,11 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         WHERE stop.aggregate_kind = 'thread' AND stop.stream_id = m.thread_id
           AND (stop.event_type = 'thread.session-stop-requested' OR
             (stop.event_type = 'thread.turn-interrupt-requested' AND json_extract(stop.payload_json, '$.turnId') IS NULL))
-          AND stop.sequence > (SELECT MIN(f.sequence) FROM projection_thread_activities f
-            WHERE f.thread_id = m.thread_id AND f.kind = 'provider.turn.start.failed'
-              AND json_extract(f.payload_json, '$.requestId') = m.message_id
-              AND json_extract(f.payload_json, '$.resultDelivery') = 'registry-deferred')
+          AND stop.sequence > (SELECT MIN(f.sequence) FROM orchestration_events f
+            WHERE f.aggregate_kind = 'thread' AND f.stream_id = m.thread_id AND f.event_type = 'thread.activity-appended'
+              AND json_extract(f.payload_json, '$.activity.kind') = 'provider.turn.start.failed'
+              AND json_extract(f.payload_json, '$.activity.payload.requestId') = m.message_id
+              AND json_extract(f.payload_json, '$.activity.payload.resultDelivery') = 'registry-deferred')
       )
       -- A Stop during spawn also produces a start failure. A retry
       -- would acquire a new sequence and miss the original cancellation.

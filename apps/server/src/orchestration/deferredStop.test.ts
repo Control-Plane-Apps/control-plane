@@ -13,6 +13,7 @@ import {
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
@@ -155,7 +156,7 @@ const prepareRecipient = Effect.gen(function* () {
   });
 });
 
-function providerLayer(calls: string[]) {
+function providerLayer(calls: string[], sent: Deferred.Deferred<void>) {
   return ProviderCommandReactorLive.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -176,6 +177,7 @@ function providerLayer(calls: string[]) {
           sendTurn: (input) =>
             Effect.gen(function* () {
               calls.push(input.input ?? "");
+              yield* Deferred.succeed(sent, undefined);
               return yield* Effect.interrupt;
             }),
         }),
@@ -284,7 +286,30 @@ for (const archive of [false, true]) {
         };
       }),
     );
-    const commandsLayer = providerLayer(calls).pipe(Layer.provide(checkedStore));
+    const committed = Deferred.makeUnsafe<void>();
+    const released = Deferred.makeUnsafe<Fiber.Fiber<unknown, unknown>>();
+    const sent = Deferred.makeUnsafe<void>();
+    const commandsLayer = providerLayer(calls, sent).pipe(
+      Layer.provide(checkedStore),
+      Layer.updateService(OrchestrationEngineService, (engine) => ({
+        ...engine,
+        dispatch: (command, options) =>
+          engine.dispatch(command, options).pipe(
+            Effect.tap(() => {
+              if (
+                command.type === "thread.activity.append" &&
+                command.activity.kind === "provider.turn.start.failed"
+              )
+                return Deferred.succeed(committed, undefined).pipe(Effect.asVoid);
+              if (options?.canceledPushSequence !== undefined)
+                return Effect.withFiber((fiber) => Deferred.succeed(released, fiber)).pipe(
+                  Effect.asVoid,
+                );
+              return Effect.void;
+            }),
+          ),
+      })),
+    );
     const runtime = Layer.mergeAll(commandsLayer, completion, RemoteAgentsLive).pipe(
       Layer.provideMerge(machines),
       Layer.provideMerge(RemoteAgentStoreLive),
@@ -331,6 +356,7 @@ for (const archive of [false, true]) {
       yield* commands.start();
       yield* results.enqueueProject(projectId);
       yield* Deferred.await(failed);
+      yield* Deferred.await(committed);
       yield* commands.drain;
       assert.isEmpty(calls);
       assert.deepStrictEqual(
@@ -345,6 +371,9 @@ for (const archive of [false, true]) {
       });
       yield* results.start();
       yield* Deferred.await(recovered);
+      if (archive)
+        assert.strictEqual((yield* Fiber.await(yield* Deferred.await(released)))._tag, "Success");
+      else yield* Deferred.await(sent);
       yield* commands.drain;
       yield* results.drain;
       yield* bridge.pollOnce;
