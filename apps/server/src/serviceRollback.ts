@@ -307,7 +307,7 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
       const statement = db.prepare(query);
       statement.setReadBigInts(true);
       for (const row of statement.iterate()) {
-        if (sensitive) {
+        if (sensitive || ("deliveryType" in row && row.deliveryType !== null)) {
           protectedState = true;
           if (
             "delivery" in row &&
@@ -357,13 +357,14 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
     }
     include(
       "projection_thread_activities",
-      `SELECT thread_id,payload_json,json_extract(payload_json,'$.resultDelivery') AS delivery
+      `SELECT thread_id,payload_json,json_type(payload_json,'$.resultDelivery') AS deliveryType,
+         json_extract(payload_json,'$.resultDelivery') AS delivery
        FROM projection_thread_activities
-       WHERE kind='provider.turn.start.failed' AND json_type(payload_json,'$.resultDelivery') IS NOT NULL
+       WHERE kind='provider.turn.start.failed'
        ORDER BY thread_id,payload_json`,
-      true,
     );
-    // Deferred retries are scoped by the event route. Older fixtures omit these columns.
+    // Match agentPushes retry boundaries even when the sequence watermark is unchanged.
+    // Older snapshots may omit routing columns. Only marked failures require a trusted reader.
     const eventColumns = db.prepare("PRAGMA table_xinfo(orchestration_events)").all();
     const route = ["aggregate_kind", "stream_id"]
       .filter((name) => eventColumns.some((column) => column.name === name))
@@ -371,12 +372,16 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
       .join("");
     include(
       "orchestration_events",
-      `SELECT sequence,${route}payload_json,json_extract(payload_json,'$.activity.payload.resultDelivery') AS delivery
-       FROM orchestration_events WHERE event_type='thread.activity-appended'
-       AND json_extract(payload_json,'$.activity.kind')='provider.turn.start.failed'
-       AND json_type(payload_json,'$.activity.payload.resultDelivery') IS NOT NULL
+      `SELECT sequence,${route}event_type,payload_json,
+         CASE WHEN event_type='thread.activity-appended'
+           THEN json_type(payload_json,'$.activity.payload.resultDelivery') END AS deliveryType,
+         json_extract(payload_json,'$.activity.payload.resultDelivery') AS delivery
+       FROM orchestration_events
+       WHERE event_type='thread.session-stop-requested'
+          OR (event_type='thread.turn-interrupt-requested' AND json_extract(payload_json,'$.turnId') IS NULL)
+          OR (event_type='thread.activity-appended'
+              AND json_extract(payload_json,'$.activity.kind')='provider.turn.start.failed')
        ORDER BY sequence`,
-      true,
     );
     return { digest: hash.digest("hex"), protectedState };
   } finally {

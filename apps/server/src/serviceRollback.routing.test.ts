@@ -6,7 +6,7 @@ import * as NodeSqlite from "node:sqlite";
 import { expect, it, onTestFinished } from "vite-plus/test";
 import { pairSeal, retainedEvidence, verifyRollback } from "./serviceRollback.ts";
 
-async function fixture(routing: boolean, deferred: boolean) {
+async function fixture(routing: boolean, deferred: boolean, boundary?: string) {
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "rollback-routing-"));
   onTestFinished(() => NodeFS.rmSync(root, { recursive: true, force: true }));
   const directory = NodePath.join(root, "runtime", "updates", "trial");
@@ -22,6 +22,8 @@ async function fixture(routing: boolean, deferred: boolean) {
   try {
     db.exec(`
       CREATE TABLE orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status,error);
+      CREATE TABLE projection_thread_activities(thread_id,kind,payload_json);
+      INSERT INTO projection_thread_activities VALUES ('manager','provider.turn.start.failed','{"requestId":"cp-push:worker:request"}');
       CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY,event_type,payload_json
         ${routing ? ",aggregate_kind DEFAULT 'thread',stream_id DEFAULT 'manager'" : ""});
     `);
@@ -39,6 +41,11 @@ async function fixture(routing: boolean, deferred: boolean) {
         },
       }),
     );
+    if (boundary) {
+      db.prepare(
+        "INSERT INTO orchestration_events(sequence,event_type,payload_json) VALUES (4,?,?)",
+      ).run(boundary, JSON.stringify({ threadId: "manager" }));
+    }
   } finally {
     db.close();
   }
@@ -76,5 +83,40 @@ for (const routing of [true, false]) {
   it(`accepts unchanged ordinary events with routing columns present = ${routing}`, async () => {
     const { directory, update } = await fixture(routing, false);
     await verifyRollback(directory, update);
+  });
+}
+
+for (const [boundary, mutation] of [
+  ["thread.session-stop-requested", "stream_id='other'"],
+  ["thread.session-stop-requested", "aggregate_kind='project'"],
+  ["thread.session-stop-requested", "event_type='thread.turn-interrupt-requested'"],
+  ["thread.turn-interrupt-requested", "stream_id='other'"],
+  ["thread.turn-interrupt-requested", "payload_json=json_set(payload_json,'$.turnId','target')"],
+  [undefined, "stream_id='other'"],
+  [undefined, "payload_json=json_set(payload_json,'$.activity.payload.requestId','other')"],
+] as const) {
+  it(`blocks retry boundary changes to ${boundary ?? "ordinary failure"} via ${mutation}`, async () => {
+    const { directory, update } = await fixture(true, !!boundary, boundary);
+    const db = new NodeSqlite.DatabaseSync(update.dbPath);
+    try {
+      db.exec(`UPDATE orchestration_events SET ${mutation} WHERE sequence=${boundary ? 4 : 3}`);
+    } finally {
+      db.close();
+    }
+    await expect(verifyRollback(directory, update)).rejects.toThrow("dispatch evidence changed");
+  });
+}
+
+for (const routing of [true, false]) {
+  it(`checks projected retry boundary with routing columns present = ${routing}`, async () => {
+    const { directory, update } = await fixture(routing, false, "thread.session-stop-requested");
+    await verifyRollback(directory, update);
+    const db = new NodeSqlite.DatabaseSync(update.dbPath);
+    try {
+      db.exec("UPDATE projection_thread_activities SET thread_id='other'");
+    } finally {
+      db.close();
+    }
+    await expect(verifyRollback(directory, update)).rejects.toThrow("dispatch evidence changed");
   });
 }
