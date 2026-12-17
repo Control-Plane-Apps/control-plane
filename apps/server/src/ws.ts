@@ -94,6 +94,7 @@ import {
   type WorktreeSetupSnapshot,
   AgentMachinesError,
   AssistantEnsureError,
+  MAX_PEER_MESSAGES,
 } from "@t3tools/contracts";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import { HttpRouter, HttpServerRequest, HttpServerRespondable } from "effect/unstable/http";
@@ -1913,6 +1914,7 @@ const makeWsRpcLayer = (
             shellResumeCompletionMarker: true,
             projectAgentLimit: true,
             projectPeerMessageLimits: true,
+            projectPeerMessageMaxTotal: MAX_PEER_MESSAGES,
             ...(fileManagerRevealKind === undefined
               ? {}
               : {

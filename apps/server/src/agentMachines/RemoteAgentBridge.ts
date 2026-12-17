@@ -893,7 +893,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             continue;
           }
         }
-        yield* remote.startQueued(record, thread).pipe(
+        yield* remote.startQueued(record, thread, snapshot.success).pipe(
           Effect.catch((error) =>
             Effect.logWarning("queued send to a remote agent was not started", {
               agentThreadId: record.threadId,

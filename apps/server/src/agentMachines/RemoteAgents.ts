@@ -145,6 +145,26 @@ const sameManagedState = (current: RemoteAgentRecord, expected: RemoteAgentRecor
 const placementChanged = () =>
   new RemoteAgentError({ detail: "The original agent placement is no longer available." });
 
+type PeerCapabilities = Pick<
+  OrchestrationShellSnapshot,
+  "projectPeerMessageLimits" | "projectPeerMessageMaxTotal"
+>;
+
+function linkedPeerLimits(
+  requested: PeerMessageLimits,
+  shell: PeerCapabilities,
+): PeerMessageLimits {
+  // The first configurable workers accepted up to 100 but advertised only a boolean.
+  if (!shell.projectPeerMessageLimits) {
+    return {
+      total: Math.min(requested.total, DEFAULT_PEER_MESSAGE_LIMITS.total),
+      perSender: Math.min(requested.perSender, DEFAULT_PEER_MESSAGE_LIMITS.perSender),
+    };
+  }
+  const total = Math.min(requested.total, shell.projectPeerMessageMaxTotal ?? 100);
+  return { total, perSender: Math.min(total, requested.perSender) };
+}
+
 function livePlacement(shell: OrchestrationShellSnapshot, record: RemoteAgentRecord) {
   const project = shell.projects.find((p) => p.id === record.peerProjectId);
   const thread = shell.threads.find((t) => t.id === record.threadId);
@@ -344,6 +364,7 @@ export interface RemoteAgentsShape {
   readonly startQueued: (
     record: RemoteAgentRecord,
     view: PeerThreadView,
+    shell?: PeerCapabilities,
   ) => Effect.Effect<void, RemoteAgentError>;
 }
 
@@ -1547,17 +1568,11 @@ const make = Effect.gen(function* () {
           .digest("hex");
         messageId = `${REMOTE_SEND_PREFIX}${latest.threadId}:${input.peer ? REMOTE_PEER_SEGMENT : ""}reply:${digest}`;
       }
+      const requested = input.peerMessageLimits ?? DEFAULT_PEER_MESSAGE_LIMITS;
+      const limits = linkedPeerLimits(requested, shell);
       if (input.peer) {
         if (view.settledAt != null)
           return yield* new RemoteAgentError({ detail: "The peer is no longer active." });
-        // Older workers enforce their original ceilings. Never queue beyond them.
-        const requested = input.peerMessageLimits ?? DEFAULT_PEER_MESSAGE_LIMITS;
-        const limits = shell.projectPeerMessageLimits
-          ? requested
-          : {
-              total: Math.min(requested.total, DEFAULT_PEER_MESSAGE_LIMITS.total),
-              perSender: Math.min(requested.perSender, DEFAULT_PEER_MESSAGE_LIMITS.perSender),
-            };
         const receipt = { messageId, senderThreadId: input.sender.id, text: input.text };
         let decision: PeerBudgetDecision | undefined;
         const saved = yield* store
@@ -1608,7 +1623,7 @@ const make = Effect.gen(function* () {
         if (!answering) {
           if (busy || saved.value.queuedSends[0]?.messageId !== messageId)
             return { queued: true, messageId };
-          yield* startQueued(saved.value, view);
+          yield* startQueued(saved.value, view, shell);
           return { queued: false, messageId };
         }
       }
@@ -1654,7 +1669,7 @@ const make = Effect.gen(function* () {
         managed,
         recheckCaller: caller?.recheck,
         origin: input.peer ? "peer" : "follow-up",
-        peerMessageLimits: input.peerMessageLimits,
+        peerMessageLimits: input.peerMessageLimits ? limits : undefined,
         replyPath: input.replyPath,
         revisionOf: input.revisionOf,
         ...(answering ? { answering } : {}),
@@ -1670,7 +1685,7 @@ const make = Effect.gen(function* () {
       return input.peer ? { queued: false, messageId } : { queued: false };
     });
 
-  const startQueued: RemoteAgentsShape["startQueued"] = (record, view) =>
+  const startQueued: RemoteAgentsShape["startQueued"] = (record, view, shell = {}) =>
     Effect.gen(function* () {
       const expected = record.queuedSends[0];
       if (!expected || record.waitId || record.inFlight || isThreadBusy(view)) return;
@@ -1709,7 +1724,9 @@ const make = Effect.gen(function* () {
       yield* startRequest(current, {
         origin: "queue",
         managed,
-        peerMessageLimits: next.peerMessageLimits,
+        peerMessageLimits: next.peerMessageLimits
+          ? linkedPeerLimits(next.peerMessageLimits, shell)
+          : undefined,
         replyPath: next.replyPath,
         revisionOf: next.revisionOf,
         messageId: next.messageId,
@@ -1882,8 +1899,11 @@ const make = Effect.gen(function* () {
           return yield* withRemoteAgentLock(record.threadId, sendMessage(record, input, caller));
         }),
       ),
-    startQueued: (record, view) =>
-      write(record.homeProjectId, withRemoteAgentLock(record.threadId, startQueued(record, view))),
+    startQueued: (record, view, shell) =>
+      write(
+        record.homeProjectId,
+        withRemoteAgentLock(record.threadId, startQueued(record, view, shell)),
+      ),
   } satisfies RemoteAgentsShape;
 });
 
