@@ -16,10 +16,7 @@ export const BUSY_HOLD_MS = 15 * 60 * 1000;
 export const HOLD_RECHECK_MS = 30 * 1000;
 /** A slot this old with no run, under an installed OS entry, records `missed: no-fire`. */
 export const NO_FIRE_GRACE_MS = 2 * 60 * 60 * 1000 + 15 * 60 * 1000;
-/** Schedules fire at most this often. */
-export const MIN_INTERVAL_MS = 15 * 60 * 1000;
 
-const MINUTES_PER_DAY = 24 * 60;
 const HOUR_MS = 60 * 60 * 1000;
 /** About 15 years: a February 29 schedule can wait 8 years between runs. */
 const MAX_LOOKBACK_MS = 2 ** 17 * HOUR_MS;
@@ -40,22 +37,6 @@ function range(from: number, to: number): number[] {
   return Array.from({ length: to - from + 1 }, (_, index) => from + index);
 }
 
-/**
- * The shortest gap between two runs in minutes. Wrapping from the last time of
- * a day to the first time of the next counts even when the next day does not
- * match, so the bound never depends on the calendar.
- */
-function shortestGapMinutes(cron: Cron.Cron): number {
-  const minutes = cron.minutes.size === 0 ? range(0, 59) : values(cron.minutes);
-  const hours = cron.hours.size === 0 ? range(0, 23) : values(cron.hours);
-  const times = hours.flatMap((hour) => minutes.map((minute) => hour * 60 + minute));
-  let gap = MINUTES_PER_DAY - times[times.length - 1]! + times[0]!;
-  for (let index = 1; index < times.length; index += 1) {
-    gap = Math.min(gap, times[index]! - times[index - 1]!);
-  }
-  return gap;
-}
-
 /** Why `cron` cannot be a schedule's cadence, or null when it can. */
 export function validateScheduleCron(cron: string): string | null {
   const trimmed = cron.trim();
@@ -68,9 +49,6 @@ export function validateScheduleCron(cron: string): string | null {
   }
   if (parsed.success.days.size > 0 && parsed.success.weekdays.size > 0) {
     return "Pick days of the month or days of the week, not both.";
-  }
-  if (shortestGapMinutes(parsed.success) * 60 * 1000 < MIN_INTERVAL_MS) {
-    return "Schedules run at most every 15 minutes.";
   }
   try {
     // A date that never exists, such as February 31, parses but has no run.

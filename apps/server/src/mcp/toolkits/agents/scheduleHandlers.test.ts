@@ -393,7 +393,7 @@ describe("cp_schedule_create", () => {
         const result = yield* tools.create(COORDINATOR, {
           name: "Morning brief",
           prompt: "Summarize what changed in this folder.",
-          cron: "0 9 * * 1-5",
+          cron: "*/10 * * * *",
         });
 
         expect(result).toEqual({
@@ -405,7 +405,7 @@ describe("cp_schedule_create", () => {
         const marker = yield* readMarker(PROJECT_ID);
         expect(scheduleOf(marker, result.id)).toMatchObject({
           name: "Morning brief",
-          cron: "0 9 * * 1-5",
+          cron: "*/10 * * * *",
           target: "coordinator",
           enabled: false,
           createdBy: COORDINATOR,
@@ -479,11 +479,11 @@ describe("cp_schedule_create", () => {
       Effect.gen(function* () {
         const tools = yield* scheduleTools;
         const error = yield* tools
-          .create(COORDINATOR, { name: "Ping", prompt: "Ping.", cron: "*/5 * * * *" })
+          .create(COORDINATOR, { name: "Ping", prompt: "Ping.", cron: "0 7 31 2 *" })
           .pipe(Effect.flip);
 
         expect(error._tag).toBe("AgentToolFailedError");
-        expect(error.message).toBe("Schedule 'Ping': Schedules run at most every 15 minutes.");
+        expect(error.message).toBe("Schedule 'Ping': That schedule never runs.");
         expect((yield* readMarker(PROJECT_ID)).schedules).toBeUndefined();
       }),
     ),
@@ -534,7 +534,7 @@ describe("cp_schedule_update", () => {
           userInput({ id: "same-target", name: "Same target", cron: "0 7 * * *", prompt }),
         ]);
 
-        const retimed = yield* tools.update(COORDINATOR, { id: "retimed", cron: "0 8 * * *" });
+        const retimed = yield* tools.update(COORDINATOR, { id: "retimed", cron: "*/5 * * * *" });
         const retargeted = yield* tools.update(COORDINATOR, { id: "retargeted", target: "Sales" });
         // The coordinator named by its own id is still the coordinator: no retarget.
         const same = yield* tools.update(COORDINATOR, { id: "same-target", target: COORDINATOR });
@@ -547,7 +547,7 @@ describe("cp_schedule_update", () => {
           nextRun: "2026-10-29T07:00:00.000Z",
         });
         const marker = yield* readMarker(PROJECT_ID);
-        expect(scheduleOf(marker, "retimed")).toMatchObject({ cron: "0 8 * * *", enabled: false });
+        expect(scheduleOf(marker, "retimed")).toMatchObject({ cron: "*/5 * * * *", enabled: false });
         expect(scheduleOf(marker, "retargeted")).toMatchObject({ target: SALES, enabled: false });
         expect(scheduleOf(marker, "same-target")).toMatchObject({
           target: "coordinator",

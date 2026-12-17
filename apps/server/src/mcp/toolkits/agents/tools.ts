@@ -428,7 +428,7 @@ const SchedulePrompt = TrimmedNonEmptyString.annotate({
   description: `The message each run sends, at most ${PROJECT_SCHEDULE_PROMPT_MAX} characters.`,
 });
 const ScheduleCron = TrimmedNonEmptyString.annotate({
-  description: `Five-field cron in the host's local time, at most every 15 minutes. "0 9 * * 1-5" is weekdays at 9:00.`,
+  description: `Five-field cron in the host's local time. "*/10 * * * *" is every 10 minutes. "0 9 * * 1-5" is weekdays at 9:00.`,
 });
 const ScheduleEnabled = Schema.Boolean.annotate({
   description:

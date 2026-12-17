@@ -103,8 +103,8 @@ in the coordinator's header, the Project's menu, **Project settings** or the com
 **Project schedules**, then **New schedule**.
 
 - Pick a preset (every day, weekdays, weekly on chosen days, every few hours, monthly) or
-  **Custom** for a five-field cron expression. A schedule runs at most every 15 minutes. Times
-  are in the host's time zone, and the editor lists the next three runs.
+  **Custom** for a five-field cron expression. For example, `*/10 * * * *` runs every 10 minutes.
+  Times are in the host's time zone, and the editor lists the next three runs.
 - **Runs in** sends the prompt to the coordinator or to a standing agent. A standing agent's
   result reaches the coordinator like any agent result, so the coordinator's reply is what
   notifies you. In the thread, the prompt shows as "Scheduled" with the schedule's name.

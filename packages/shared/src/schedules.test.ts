@@ -27,12 +27,10 @@ describe("validateScheduleCron", () => {
     }
   });
 
-  it("holds schedules to one run per 15 minutes", () => {
-    expect(validateScheduleCron("*/5 * * * *")).toBe("Schedules run at most every 15 minutes.");
-    expect(validateScheduleCron("* 9 * * *")).not.toBeNull();
-    // The wrap from 23:55 to the next day's 00:00 counts too.
-    expect(validateScheduleCron("0,55 0,23 * * *")).not.toBeNull();
-    expect(validateScheduleCron("*/15 * * * *")).toBeNull();
+  it("accepts minute cadences and short gaps across midnight", () => {
+    for (const cron of ["* * * * *", "*/5 * * * *", "*/10 * * * *", "0,55 0,23 * * *"]) {
+      expect(validateScheduleCron(cron), cron).toBeNull();
+    }
   });
 
   it("refuses a day of the month together with days of the week", () => {
@@ -122,6 +120,14 @@ describe("scheduleSlotAt", () => {
 });
 
 describe("nextScheduleRuns", () => {
+  it("keeps adjacent slots across midnight", () => {
+    const from = new Date("2026-06-01T23:58:00.000Z");
+    expect(nextScheduleRuns("0,59 * * * *", "UTC", from, 2).map(iso)).toEqual([
+      "2026-06-01T23:59:00.000Z",
+      "2026-06-02T00:00:00.000Z",
+    ]);
+  });
+
   it("runs 01:30 once on the fall-back night", () => {
     const runs = nextScheduleRuns(
       "30 1 * * *",
