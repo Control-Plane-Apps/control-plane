@@ -1,3 +1,4 @@
+import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts";
 import type {
   OrchestrationAgentMessageSource,
   OrchestrationMessageSource,
@@ -46,11 +47,8 @@ export function linkedQuestions(
   // lifecycle before selecting the requests made in this assignment.
   return [
     ...new Set(
-      openMessageRequests(
-        thread.activities.toSorted(
-          (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
-        ),
-      )
+      // ProjectionSnapshotQuery already orders by sequence before timestamp and ID.
+      openMessageRequests(thread.activities)
         .filter(({ activity }) => activity.turnId === binding.turnId)
         .flatMap(({ questions }) => questions),
     ),
@@ -146,4 +144,48 @@ export function refreshBatchQuestions(
       ),
     { concurrency: "unbounded" },
   );
+}
+
+const omission = "\n[Middle omitted. Verify the full text before acting.]\n";
+
+function fitSection(text: string, limit: number) {
+  if (text.length <= limit) return text;
+  if (limit <= omission.length) return text.slice(0, Math.max(0, limit)).toWellFormed();
+  const available = limit - omission.length;
+  const head = Math.ceil(available / 2);
+  return (
+    text.slice(0, head) +
+    omission +
+    text.slice(text.length - (available - head))
+  ).toWellFormed();
+}
+
+// A refreshed question can be much longer than its queued snapshot. Count the
+// final correction and all separators before sharing space among workers.
+export function linkedResultInput(
+  body: string,
+  withoutDigest: string,
+  questions: readonly string[],
+  note: string,
+) {
+  const sections = questions.filter(Boolean);
+  const budget =
+    PROVIDER_SEND_TURN_MAX_INPUT_CHARS -
+    note.length -
+    2 * (sections.length + Number(Boolean(note)));
+  const needed = sections.reduce((sum, section) => sum + section.length, 0);
+  if (body.length + needed <= budget) return [body, ...sections, note].filter(Boolean).join("\n\n");
+  // Normal result batches are capped at 32 KiB. Keep them intact and let
+  // shorter questions release unused space to the longer ones.
+  const result = fitSection(withoutDigest, Math.max(Math.floor(budget / 2), budget - needed));
+  let remaining = budget - result.length;
+  const byLength = sections
+    .map((text, index) => ({ text, index }))
+    .sort((a, b) => a.text.length - b.text.length);
+  for (const [position, { text, index }] of byLength.entries()) {
+    const section = fitSection(text, Math.floor(remaining / (sections.length - position)));
+    sections[index] = section;
+    remaining -= section.length;
+  }
+  return [result, ...sections, note].filter(Boolean).join("\n\n");
 }

@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts";
 import { AgentMachines } from "../../agentMachines/AgentMachines.ts";
 import {
+  linkedResultInput,
   refreshBatchQuestions,
   resultWithoutQuestions,
 } from "../../agentMachines/linkedQuestions.ts";
@@ -1648,6 +1649,9 @@ const make = Effect.gen(function* () {
     const providerInput = [extra, body].filter(Boolean).join("\n\n");
     return {
       guard,
+      withoutDigest: input.peerDigest
+        ? [extra, normalizedInput].filter(Boolean).join("\n\n")
+        : providerInput,
       acknowledgeRotation: brief?.acknowledge,
       request: {
         threadId: input.threadId,
@@ -2496,18 +2500,24 @@ const make = Effect.gen(function* () {
           return yield* Effect.interrupt;
         }
         // Keep the correction last, outside the optional digest and snapshot.
-        // The provider's length check must reject an oversized whole request
-        // rather than drop this instruction or trim any worker text.
         const note = statusNote
           ? localResultNote(thread.id, statusNote)
           : message.source?.kind === "agent" && !answerTurnId
             ? placedManagerTurnNote(thread.id, event.payload.messageId)
             : "";
+        const hasQuestions = questions.some(Boolean);
         const input =
-          note || questions.some(Boolean)
+          note || hasQuestions
             ? {
                 ...request,
-                input: [request.input, ...questions, note].filter(Boolean).join("\n\n"),
+                input: hasQuestions
+                  ? linkedResultInput(
+                      request.input ?? "",
+                      sendTurnRequest.value.withoutDigest,
+                      questions,
+                      note,
+                    )
+                  : [request.input, note].filter(Boolean).join("\n\n"),
               }
             : request;
         return yield* answerTurnId
