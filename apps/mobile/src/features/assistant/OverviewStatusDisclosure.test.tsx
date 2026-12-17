@@ -22,6 +22,9 @@ vi.mock("../../components/ThemedSwitch", () => ({
     <input type="checkbox" disabled={disabled} />
   ),
 }));
+vi.mock("../../state/presentation", () => ({
+  useEnvironmentPresentation: () => ({ isReady: true, presentation: null }),
+}));
 vi.mock("../../state/projects", () => ({ projectEnvironment: { automateStatus: {} } }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
 vi.mock("../../state/entities", () => ({
