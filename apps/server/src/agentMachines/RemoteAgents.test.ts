@@ -1889,11 +1889,15 @@ describe("RemoteAgents.send and startQueued", () => {
           const store = yield* RemoteAgentStore;
           const remote = yield* RemoteAgents;
           yield* store.put(runningRequest);
+          const questionSource = yield* encodeQuestionSource({
+            kind: "agent",
+            threadId: ThreadId.make(runningRequest.threadId),
+          });
           const question = agentPeerMessageId(sender.id, runningRequest.threadId, "question");
           yield* sql`INSERT INTO projection_thread_messages
         (message_id, thread_id, role, text, is_streaming, created_at, updated_at, source_json)
         VALUES (${question}, ${sender.id}, 'user', 'Which plan?', 0, ${TEST_NOW}, ${TEST_NOW},
-        ${JSON.stringify({ kind: "agent", threadId: runningRequest.threadId })})`;
+        ${questionSource})`;
           const send = remote.send(runningRequest, {
             sender,
             replyTo: sender.id,

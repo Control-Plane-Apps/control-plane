@@ -58,6 +58,8 @@ import { Reach, ReachLive } from "./Reach.ts";
 import { openBacklog } from "../approvedBacklog.ts";
 import { ProjectCoordinatorMove, ProjectCoordinatorMoveLive } from "./ProjectCoordinatorMove.ts";
 
+const encodeDecision = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
 const decodeProvider = Schema.decodeEffect(ServerProvider);
 const decodePeerMessage = Schema.decodeUnknownEffect(AgentMessageResult);
 
@@ -306,11 +308,11 @@ const exerciseMove = (firstOffice: string, nextOffice: string, awake: boolean) =
                 return {
                   stateDir: config.stateDir,
                   publish: (state: "hold" | "admit") =>
-                    Effect.sync(() => {
-                      const sampledAt = Date.now();
+                    Effect.gen(function* () {
+                      const sampledAt = DateTime.toEpochMillis(yield* DateTime.now);
                       return replaceDecision(
                         config.stateDir + "/agent-capacity.json",
-                        JSON.stringify({
+                        encodeDecision({
                           boot: "fixture",
                           generation: state + sampledAt,
                           machine,

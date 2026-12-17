@@ -1942,7 +1942,9 @@ describe("RemoteAgentBridge routing", () => {
             }
             const persisted = Option.getOrThrow(yield* store.get(manager));
             const codec = Schema.fromJsonString(RemoteAgentRecord);
-            const restored = Schema.decodeUnknownSync(codec)(Schema.encodeSync(codec)(persisted));
+            const restored = yield* Schema.decodeEffect(codec)(
+              yield* Schema.encodeEffect(codec)(persisted),
+            );
             expect(restored.resultReceipts).toEqual([pushId]);
             expect(restored.queuedSends).toEqual([]);
             yield* store.put(restored);

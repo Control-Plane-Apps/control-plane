@@ -186,7 +186,9 @@ it.effect(
         agents: [{ threadId: child.id }],
       });
       for (const op of ["read", "stop", "settle"] as const) {
-        yield* Effect.flip(call(request({ op, input: { agent: sibling.id } })));
+        expect(
+          (yield* Effect.result(call(request({ op, input: { agent: sibling.id } }))))._tag,
+        ).toBe("Failure");
         expect(yield* call(request({ op, input: { agent: child.id } }))).toMatchObject({
           threadId: child.id,
         });
@@ -198,7 +200,7 @@ it.effect(
             input: { threadId, message: "Continue", replyPath: [manager.id] },
           }),
         );
-      yield* Effect.flip(send(sibling.id));
+      expect((yield* Effect.result(send(sibling.id)))._tag).toBe("Failure");
       yield* send(child.id);
       expect(commands.at(-1)).toMatchObject({
         type: "thread.turn.start",
@@ -213,7 +215,10 @@ it.effect(
         message: { source: { threadId: manager.id, replyTo: manager.id } },
       });
       const input = { title: "Agent", message: "Inspect" };
-      yield* Effect.flip(call(request({ op: "create", input: { ...input, standing: true } })));
+      expect(
+        (yield* Effect.result(call(request({ op: "create", input: { ...input, standing: true } }))))
+          ._tag,
+      ).toBe("Failure");
       yield* call(request({ op: "create", input }));
       expect(commands.slice(-2)).toMatchObject([
         { type: "thread.create", createdByThreadId: manager.id, projectId: project.id },
@@ -235,7 +240,7 @@ it.effect("a linked follow-up returns to the manager and a newly pinned worker i
     });
     expect(yield* call(input)).toMatchObject({ queued: true });
     pinWorker();
-    yield* Effect.flip(call(input));
+    expect((yield* Effect.result(call(input)))._tag).toBe("Failure");
     expect(sent).toEqual(["linked-child"]);
   }),
 );
@@ -245,7 +250,7 @@ it.effect("rechecks the live pin, placement and incarnation on successive calls"
     const { call, unpin, revoke, commands } = yield* fixture;
     const input = request({ op: "list", input: {} });
     yield* call(input);
-    yield* Effect.flip(call(input, "different-machine"));
+    expect((yield* Effect.result(call(input, "different-machine")))._tag).toBe("Failure");
     for (const mismatch of [
       { createdAt: "2026-01-01T00:00:00Z" },
       { projectId: "other-peer-project" },
@@ -253,11 +258,11 @@ it.effect("rechecks the live pin, placement and incarnation on successive calls"
       { threadId: sibling.id },
       { creatorThreadId: sibling.id },
     ])
-      yield* Effect.flip(call({ ...input, ...mismatch }));
+      expect((yield* Effect.result(call({ ...input, ...mismatch })))._tag).toBe("Failure");
     unpin();
-    yield* Effect.flip(call(input));
+    expect((yield* Effect.result(call(input)))._tag).toBe("Failure");
     revoke();
-    yield* Effect.flip(call(input));
+    expect((yield* Effect.result(call(input)))._tag).toBe("Failure");
     expect(commands).toEqual([]);
   }),
 );

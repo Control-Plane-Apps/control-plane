@@ -77,6 +77,8 @@ import { ReachLive } from "./Reach.ts";
 
 import { ProjectCoordinatorMove, ProjectCoordinatorMoveLive } from "./ProjectCoordinatorMove.ts";
 
+const encodeDecision = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
 const decodeProvider = Schema.decodeEffect(ServerProvider);
 class MoveApi extends HttpApi.make("environment").add(EnvironmentOrchestrationHttpApi) {}
 
@@ -301,7 +303,7 @@ const scenario = (withChild = true) =>
                   threadId: coordinator,
                   providerSessionId: "fixture",
                   providerInstanceId: ProviderInstanceId.make("codex"),
-                  capabilities: new Set(["agents"]),
+                  capabilities: new Set(["agents"] as const),
                   issuedAt: 0,
                 }),
                 Effect.provide(runtimeLayer),
@@ -319,7 +321,7 @@ const scenario = (withChild = true) =>
               yield* Effect.sync(() =>
                 replaceDecision(
                   config.stateDir + "/agent-capacity.json",
-                  JSON.stringify({
+                  encodeDecision({
                     boot: "fixture",
                     generation: machine + sampledAt,
                     machine,

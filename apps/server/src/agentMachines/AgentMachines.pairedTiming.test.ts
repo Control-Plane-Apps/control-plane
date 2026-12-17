@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -118,7 +119,8 @@ const machinesLayer = (reader: typeof TurnoverReader.Service) =>
   );
 
 // Inject the stored reader inputs directly. This does not exercise claim issuance or journal writes.
-const at = (ms: number) => new Date(Date.parse("2026-09-01T10:00:00.000Z") + ms).toISOString();
+const at = (ms: number) =>
+  DateTime.formatIso(DateTime.makeUnsafe(Date.parse("2026-09-01T10:00:00.000Z") + ms));
 const journal = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* migrate;
