@@ -42,6 +42,7 @@ interface Phase extends Omit<TurnoverAttempt, "attempt"> {
   hold: string | null;
   stopped: string | null;
   blocker: string | null;
+  hasPendingMessage: number;
   matches: number;
 }
 
@@ -59,7 +60,8 @@ function attempt(p: Phase): TurnoverAttempt | undefined {
 }
 
 function wait(p: Phase): TurnoverCompletion["wait"] {
-  if (p.accepted || p.adoptedSequence !== null || p.startedAt !== null || p.matches) return;
+  if (p.accepted || p.adoptedSequence !== null || p.startedAt !== null || p.hasPendingMessage)
+    return;
   if (
     p.stopped !== null ||
     p.blocker === "Stopped after approval" ||
@@ -131,6 +133,8 @@ export function makeManagerPhaseTurnover(
           start.event_id AS startId, q.adopted_delivery AS startDelivery,
           q.adopted_at AS startedAt, q.adopted_sequence AS adoptedSequence,
           q.accepted, q.hold, q.stopped, q.blocker,
+          EXISTS (SELECT 1 FROM projection_turns v WHERE v.thread_id=q.next_worker_id
+            AND v.pending_message_id=q.request_id) AS hasPendingMessage,
           (SELECT count(*) FROM projection_turns v WHERE v.thread_id=q.next_worker_id
             AND v.pending_message_id=q.request_id AND v.turn_id IS NOT NULL) AS matches
         FROM relevant q
@@ -276,7 +280,7 @@ export function makeManagerPhaseTurnover(
             p.completionDelivery === "original" &&
             (reason === "capacity" ||
               (!p.accepted &&
-                !p.matches &&
+                !p.hasPendingMessage &&
                 !reason &&
                 p.adoptedSequence === null &&
                 p.startedAt === null &&
