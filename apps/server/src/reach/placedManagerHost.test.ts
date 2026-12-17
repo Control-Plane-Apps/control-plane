@@ -35,7 +35,7 @@ import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurn
 import { makeProviderRegistryLayer } from "../provider/testUtils/providerRegistryMock.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { makePlacedAgentPeerHost } from "./placedAgentPeers.ts";
-import { makePlacedManagerRpc } from "./placedManagerHost.ts";
+import { AgentCreateLockLive, makePlacedManagerRpc } from "./placedManagerHost.ts";
 import {
   PlacedManagerRpc,
   PlacedManagerRequest,
@@ -70,6 +70,7 @@ const fixture = Effect.gen(function* () {
   const local = [child, sibling];
   let sequence = 0;
   const dependencies = Layer.mergeAll(
+    AgentCreateLockLive,
     Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(EnvironmentId.make("home")) }),
     Layer.mock(AgentMachines)({
       shell: (id) =>

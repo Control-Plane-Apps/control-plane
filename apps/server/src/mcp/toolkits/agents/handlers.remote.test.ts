@@ -1214,21 +1214,16 @@ describe("cp_agent_create placement", () => {
         caller: COORDINATOR_ID,
         placement: placement({ mode: "local" }, [localCandidate()]),
       });
-      yield* h2.seedRecord({
-        threadId: first.threadId,
-        title: "Pricing",
-        state: "open",
-        inFlight: {
-          messageId: "m",
-          replyTo: "coordinator",
-          sentAt: TEST_NOW,
-          baselineTurnId: null,
-          suppressed: false,
-        },
-      });
+      const original = (yield* h.records).find((record) => record.threadId === first.threadId);
+      if (!original) return yield* Effect.die("Missing original placement receipt");
+      const peerThread = h.peer.threads.get(first.threadId);
+      if (!peerThread) return yield* Effect.die("Missing original peer thread");
+      h2.peer.threads.set(first.threadId, peerThread);
+      yield* h2.seedRecord(original);
       const again = yield* h2.create({ title: "Pricing", message: "go", clientRequestId: "req-2" });
       expect(again.threadId).toBe(first.threadId);
       expect(types(h2.commands)).toEqual([]);
+      expect(h2.peer.commands).toEqual([]);
     }),
   );
 

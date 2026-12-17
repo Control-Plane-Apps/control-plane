@@ -9,6 +9,7 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -19,6 +20,8 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import { replaceDecision } from "../../scripts/publish-agent-capacity.ts";
+import { admissionLayer } from "../agentMachines/admission.ts";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "../agentMachines/AgentMachines.ts";
 import { RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
@@ -71,6 +74,35 @@ const codex = ProviderInstanceId.make("codex");
 const server = (dir: string, machine: string) =>
   Layer.mergeAll(
     OrchestrationEngineLive.pipe(
+      Layer.provideMerge(
+        admissionLayer.pipe(
+          Layer.provide(
+            Layer.effectDiscard(
+              Effect.gen(function* () {
+                const { stateDir } = yield* ServerConfig;
+                const sampledAt = yield* Clock.currentTimeMillis;
+                const demand = { bytes: 1024, millicores: 100 };
+                replaceDecision(
+                  `${stateDir}/agent-capacity.json`,
+                  JSON.stringify({
+                    machine,
+                    environmentId: machine,
+                    boot: "fixture",
+                    generation: "test",
+                    execution: { worker: true, manager: true, standing: true },
+                    sampledAt,
+                    expiresAt: sampledAt + 15000,
+                    state: "admit",
+                    available: { bytes: 10240, millicores: 1000 },
+                    projects: { [machine === "home" ? homeId : peerId]: demand },
+                    accounted: {},
+                  }),
+                );
+              }),
+            ),
+          ),
+        ),
+      ),
       Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
       Layer.provide(OrchestrationProjectionPipelineLive),
       Layer.provide(ThreadBackgroundLiveness.layer),
@@ -84,9 +116,6 @@ const server = (dir: string, machine: string) =>
     ProjectionTurnRepositoryLive,
     AgentLineage.layer,
     AgentCreateLockLive,
-    Layer.mock(ServerEnvironment)({
-      getEnvironmentId: Effect.succeed(EnvironmentId.make(machine)),
-    }),
     makeProviderRegistryLayer([
       {
         instanceId: codex,
@@ -104,6 +133,11 @@ const server = (dir: string, machine: string) =>
     ]),
     ServerSettings.layerTest(),
   ).pipe(
+    Layer.provideMerge(
+      Layer.mock(ServerEnvironment)({
+        getEnvironmentId: Effect.succeed(EnvironmentId.make(machine)),
+      }),
+    ),
     Layer.provideMerge(RemoteAgentStoreLive),
     Layer.provideMerge(makeSqlitePersistenceLive(`${dir}/${machine}.sqlite`)),
     Layer.provide(ServerConfig.layerTest(dir, `${dir}/${machine}`)),
@@ -145,7 +179,7 @@ const connect = Effect.fn("connect")(function* (
     readonly beforeReceive?: Effect.Effect<void>;
   },
 ) {
-  const peer = options?.peer ?? (yield* Layer.build(server(dir, "peer")));
+  const peer = options?.peer ?? (yield* Layer.build(Layer.fresh(server(dir, "peer"))));
   const peerEngine = Context.get(peer, OrchestrationEngineService);
   const peerQuery = Context.get(peer, ProjectionSnapshotQuery);
   // Both command queues and projections are real. Simulate the link and its capability check.
@@ -170,7 +204,14 @@ const connect = Effect.fn("connect")(function* (
           id,
           label: id === "local" ? "Home" : "Peer",
           ineligibleReason: null,
-          capacity: { environmentId: id, expiresAt: 15000, headroom: 10 },
+          capacity: {
+            environmentId: id,
+            machine: id,
+            execution: { worker: true, manager: true, standing: true },
+            managerCapable: true,
+            expiresAt: 15000,
+            headroom: 10,
+          },
         })),
         peerProjectIds: new Map([["peer", peerId]]),
       }),
@@ -279,13 +320,17 @@ it.effect("a placed manager delegates and stops only its home children across a 
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const dir = yield* fs.makeTempDirectoryScoped({ prefix: "placed-manager-" });
+    const homeRoot = `${dir}/home-workspace`;
+    const peerRoot = `${dir}/peer-workspace`;
+    yield* fs.makeDirectory(homeRoot);
+    yield* fs.makeDirectory(peerRoot);
     const home = yield* Layer.build(server(dir, "home"));
     yield* Effect.gen(function* () {
       const snapshots = yield* ProjectionSnapshotQuery;
       const lineage = yield* AgentLineage;
       const records = yield* RemoteAgentStore;
       const sql = yield* SqlClient.SqlClient;
-      const createProject = yield* initializeHome(dir);
+      const createProject = yield* initializeHome(homeRoot);
       const assignment = {
         title: "manager: Review",
         message: "Delegate the review",
@@ -295,7 +340,7 @@ it.effect("a placed manager delegates and stops only its home children across a 
       const { manager, child, sibling } = yield* Effect.scoped(
         Effect.gen(function* () {
           const link = yield* connect(dir);
-          yield* link.peerEngine.dispatch(createProject(peerId));
+          yield* link.peerEngine.dispatch({ ...createProject(peerId), workspaceRoot: peerRoot });
           const owner = yield* link.home(toolsFor("home", coordinator));
           link.capabilities.remoteManagerV1 = false;
           yield* Effect.flip(link.home(owner.create(assignment)));
