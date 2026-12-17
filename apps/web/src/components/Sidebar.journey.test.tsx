@@ -1,3 +1,4 @@
+import { makeRecordingProvider } from "./s4RecordingProvider.testHelper";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
@@ -274,11 +275,13 @@ type Mode = "pending" | "resolved" | "replaced";
 const runJourney = ({
   disconnectDuringDelay,
   mode,
+  asyncChoice,
 }: {
+  asyncChoice?: boolean;
   disconnectDuringDelay: boolean;
   mode?: Mode;
 }) =>
-  withJourneyConnections(async (connections) => {
+  withJourneyConnections(asyncChoice ? makeRecordingProvider : undefined)(async (connections) => {
     const { home, peer } = connections;
     const attempts: Attempts = [];
     const order: string[] = [];
@@ -412,12 +415,65 @@ const runJourney = ({
             }),
           }),
         ]);
-        expect(events).toEqual([
-          expect.objectContaining({
-            type: "thread.user-input-response-requested",
-            payload: expect.objectContaining(answer),
-          }),
-        ]);
+        if (asyncChoice) {
+          const text = "Which direction?\neast";
+          const messageId = "async-answer:peer-request";
+          const commandId = events[0]!.commandId;
+          expect(commandId).toEqual(expect.any(String));
+          expect(peer.frames).toMatchObject([{ payload: { commandId } }]);
+          expect(peer.commands).toEqual(["peer-request"]);
+          expect(home.commands).toEqual([]);
+          expect(
+            events.filter(
+              (event) =>
+                event.type === "thread.activity-appended" &&
+                event.payload.activity.kind === "user-input.resolved",
+            ),
+          ).toMatchObject([
+            {
+              commandId,
+              payload: {
+                threadId: "manager",
+                activity: {
+                  id: messageId,
+                  payload: {
+                    requestId: "peer-request",
+                    responseMode: "message",
+                    answers: answer.answers,
+                  },
+                },
+              },
+            },
+          ]);
+          expect(events.filter((event) => event.type === "thread.message-sent")).toMatchObject([
+            { commandId, payload: { threadId: "manager", messageId, role: "user", text } },
+          ]);
+          expect(
+            events.filter((event) => event.type === "thread.turn-start-requested"),
+          ).toMatchObject([{ commandId, payload: { threadId: "manager", messageId } }]);
+          await Promise.all([peer.recording!.drain(), home.recording!.drain()]);
+          expect(
+            (await peer.events()).filter(
+              (event) =>
+                event.type === "thread.activity-appended" &&
+                event.payload.activity.tone === "error",
+            ),
+          ).toEqual([]);
+          peer.recording!.assertAnswer({
+            threadId: peer.threadId,
+            requestId: answer.requestId,
+            text,
+          });
+          home.recording!.assertEmpty();
+          expect(await peer.refresh()).toEqual([]);
+        } else {
+          expect(events).toEqual([
+            expect.objectContaining({
+              type: "thread.user-input-response-requested",
+              payload: expect.objectContaining(answer),
+            }),
+          ]);
+        }
       }
       const spans = view.root.findAllByType("span");
       const visibleError =
@@ -539,6 +595,11 @@ const runJourney = ({
       vi.unstubAllGlobals();
     }
   });
+
+it("delivers the mounted Sidebar async manager choice once through the peer provider reactor", async () => {
+  await runJourney({ disconnectDuringDelay: false, asyncChoice: true });
+});
+
 it("routes the mounted Sidebar choice through the linked RPC to only the manager engine", async () => {
   await runJourney({ disconnectDuringDelay: false });
 });

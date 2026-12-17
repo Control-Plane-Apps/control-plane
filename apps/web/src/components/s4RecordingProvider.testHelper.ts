@@ -33,6 +33,7 @@ export function makeRecordingProvider({
     providerInstanceId: ProviderInstanceId.make("codex"),
     runtimeMode: "full-access",
     status: "running",
+    cwd: "/reports",
     resumeCursor: { threadId: sessionId },
     createdAt: now,
     updatedAt: now,

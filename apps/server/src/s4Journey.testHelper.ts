@@ -1,3 +1,15 @@
+import { GitWorkflowService } from "./git/GitWorkflowService.ts";
+import { ProviderCommandReactorLive } from "./orchestration/Layers/ProviderCommandReactor.ts";
+import { ProviderCommandReactor } from "./orchestration/Services/ProviderCommandReactor.ts";
+import { ProviderAuthService } from "./provider/Services/ProviderAuthService.ts";
+import { ProviderService, type ProviderServiceShape } from "./provider/Services/ProviderService.ts";
+import { ProviderSessionDirectoryLive } from "./provider/Layers/ProviderSessionDirectory.ts";
+import * as ProviderSessionRuntime from "./persistence/ProviderSessionRuntime.ts";
+import { makeProviderRegistryLayer } from "./provider/testUtils/providerRegistryMock.ts";
+import { ServerActivation } from "./serverActivation.ts";
+import { ServerSettingsService } from "./serverSettings.ts";
+import { TextGeneration } from "./textGeneration/TextGeneration.ts";
+import { VcsStatusBroadcaster } from "./vcs/VcsStatusBroadcaster.ts";
 import { derivePendingRequests } from "../../../packages/client-runtime/src/pendingRequests.ts";
 
 import { AgentAdmission } from "./agentMachines/admission.ts";
@@ -61,9 +73,68 @@ const EngineLayer = BaseEngineLayer.pipe(
   ),
 );
 
+type Recorder = {
+  service: ProviderServiceShape;
+  assertEmpty(): void;
+  assertAnswer(answer: { threadId: ThreadId; requestId: string; text: string }): void;
+};
+type RecordProvider = (input: { threadId: ThreadId; sessionId: string }) => Recorder;
+
+const startRecording = Effect.fn("startRecording")(function* (
+  engine: OrchestrationEngineService["Service"],
+  recorder: Recorder,
+  baseline: number,
+) {
+  const observed = yield* SubscriptionRef.make(baseline);
+  const layer = ProviderCommandReactorLive.pipe(
+    Layer.provide(
+      Layer.succeed(OrchestrationEngineService, {
+        ...engine,
+        // Acknowledge each sequence only after the reactor has consumed it.
+        subscribeDomainEvents: engine.subscribeDomainEvents.pipe(
+          Effect.map((events) =>
+            events.pipe(
+              Stream.flatMap((event) =>
+                Stream.concat(
+                  Stream.succeed(event),
+                  Stream.fromEffect(SubscriptionRef.set(observed, event.sequence)).pipe(
+                    Stream.drain,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      }),
+    ),
+    Layer.provide(Layer.succeed(ProviderService, recorder.service)),
+    Layer.provide(
+      Layer.mock(ProviderAuthService, { tryHandlePromptCommand: () => Effect.succeed(false) }),
+    ),
+    Layer.provide(makeProviderRegistryLayer()),
+    Layer.provide(ProviderSessionDirectoryLive.pipe(Layer.provide(ProviderSessionRuntime.layer))),
+    Layer.provide(Layer.mock(GitWorkflowService, {})),
+    Layer.provide(Layer.mock(VcsStatusBroadcaster, {})),
+    Layer.provide(Layer.mock(TextGeneration, {})),
+    Layer.provide(ServerSettingsService.layerTest({})),
+  );
+  const reactor = Context.get(yield* Layer.build(layer), ProviderCommandReactor);
+  yield* reactor.start().pipe(Effect.provideService(ServerActivation, undefined));
+  const drain = Effect.gen(function* () {
+    const sequence = yield* engine.latestSequence;
+    yield* SubscriptionRef.changes(observed).pipe(
+      Stream.filter((value) => value >= sequence),
+      Stream.runHead,
+    );
+    yield* reactor.drain;
+  });
+  return { ...recorder, drain: () => Effect.runPromise(drain) };
+});
+
 const destination = Effect.fn("destination")(function* (
   environmentId: EnvironmentId,
   threadId: ThreadId,
+  record?: RecordProvider,
 ) {
   const services = yield* Layer.build(EngineLayer);
   const engine = Context.get(services, OrchestrationEngineService);
@@ -99,7 +170,26 @@ const destination = Effect.fn("destination")(function* (
     worktreePath: null,
     createdAt,
   });
+  if (record) {
+    yield* engine.dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("session"),
+      threadId,
+      createdAt,
+      session: {
+        threadId,
+        status: "running",
+        providerName: "codex",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        lastError: null,
+        updatedAt: createdAt,
+      },
+    });
+  }
   const prompt = {
+    ...(record ? { responseMode: "message" } : {}),
     requestId: ApprovalRequestId.make(environmentId + "-request"),
     createdAt,
     dismissible: true,
@@ -131,6 +221,13 @@ const destination = Effect.fn("destination")(function* (
       payload: prompt,
     },
   });
+  const recording = record
+    ? yield* startRecording(
+        engine,
+        record({ threadId, sessionId: environmentId + "-session" }),
+        baseline.sequence,
+      ).pipe(Effect.provide(services))
+    : undefined;
   const readPending = projection
     .getThreadDetailById(threadId)
     .pipe(
@@ -200,6 +297,7 @@ const destination = Effect.fn("destination")(function* (
   } as EnvironmentSupervisor["Service"]);
 
   return {
+    recording,
     supervisor,
     frames,
     pendingUserInputs,
@@ -233,9 +331,9 @@ const destination = Effect.fn("destination")(function* (
     events: () => Effect.runPromise(Stream.runCollect(engine.readEvents(baseline.sequence))),
   };
 });
-const journeyConnections = Effect.gen(function* () {
-  const home = yield* destination(EnvironmentId.make("home"), ThreadId.make("coordinator"));
-  const peer = yield* destination(EnvironmentId.make("peer"), ThreadId.make("manager"));
+const journeyConnections = Effect.fn("journeyConnections")(function* (record?: RecordProvider) {
+  const home = yield* destination(EnvironmentId.make("home"), ThreadId.make("coordinator"), record);
+  const peer = yield* destination(EnvironmentId.make("peer"), ThreadId.make("manager"), record);
   const peers = new Map(
     [home, peer].map((site) => [site.supervisor.target.environmentId, site] as const),
   );
@@ -265,14 +363,16 @@ const journeyConnections = Effect.gen(function* () {
   };
 });
 
-export type Connections = Effect.Success<typeof journeyConnections>;
+export type Connections = Effect.Success<ReturnType<typeof journeyConnections>>;
 
 // Keep both in-memory engines and socket clients scoped to the React journey.
-export const withJourneyConnections = <A>(render: (connections: Connections) => Promise<A>) =>
-  Effect.runPromise(
-    Effect.scoped(
-      Effect.flatMap(journeyConnections, (connections) =>
-        Effect.promise(() => render(connections)),
+export const withJourneyConnections =
+  (record?: RecordProvider) =>
+  <A>(render: (connections: Connections) => Promise<A>) =>
+    Effect.runPromise(
+      Effect.scoped(
+        Effect.flatMap(journeyConnections(record), (connections) =>
+          Effect.promise(() => render(connections)),
+        ),
       ),
-    ),
-  );
+    );
