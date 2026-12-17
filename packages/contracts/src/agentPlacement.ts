@@ -158,9 +158,14 @@ export const CoordinatorMoveStatus = Schema.Struct({
 });
 export type CoordinatorMoveStatus = typeof CoordinatorMoveStatus.Type;
 
+// Both generations use protocol 1. Older readers require a completion time
+// and reject the released state, so only opt-in callers can receive both.
+const turnoverCapability = { supportsPendingTurnover: Schema.optionalKey(Schema.Boolean) };
+
 export const AgentMachinesInput = Schema.Union([
-  CoordinatorMoveInput,
+  Schema.Struct({ ...turnoverCapability, ...CoordinatorMoveInput.fields }),
   Schema.Struct({
+    ...turnoverCapability,
     action: Schema.Literal("link"),
     /** The pairing link created on the other machine. */
     pairingUrl: TrimmedNonEmptyString,
@@ -169,24 +174,27 @@ export const AgentMachinesInput = Schema.Union([
     /** Relinking: refuse a link that leads to any other machine than this one. */
     expectedId: Schema.optionalKey(AgentMachineId),
   }),
-  Schema.Struct({ action: Schema.Literal("unlink"), id: AgentMachineId }),
+  Schema.Struct({ ...turnoverCapability, action: Schema.Literal("unlink"), id: AgentMachineId }),
   /**
    * Has a linked machine link this one back, so an Assistant on either can
    * reach the other: this machine mints a pairing credential and the other
    * redeems it at `baseUrl`, this machine's address as the other reaches it.
    */
   Schema.Struct({
+    ...turnoverCapability,
     action: Schema.Literal("linkBack"),
     id: AgentMachineId,
     baseUrl: TrimmedNonEmptyString,
   }),
-  Schema.Struct({ action: Schema.Literal("check") }),
+  Schema.Struct({ ...turnoverCapability, action: Schema.Literal("check") }),
   Schema.Struct({
+    ...turnoverCapability,
     action: Schema.Literal("recoverHandoff"),
     threadId: TrimmedNonEmptyString,
     waitId: TrimmedNonEmptyString,
   }),
   Schema.Struct({
+    ...turnoverCapability,
     action: Schema.Literal("resume"),
     destinationId: Schema.optional(AgentMachineId),
     threadId: TrimmedNonEmptyString,
