@@ -120,3 +120,90 @@ for (const routing of [true, false]) {
     await expect(verifyRollback(directory, update)).rejects.toThrow("dispatch evidence changed");
   });
 }
+
+async function deliveryFixture(legacy = false) {
+  const pair = await fixture(true, false);
+  const db = new NodeSqlite.DatabaseSync(pair.update.dbPath);
+  try {
+    db.exec(`
+      INSERT INTO orchestration_command_receipts(command_id,status,result_sequence) VALUES
+        ('cp-push:worker:request','accepted',1),('cp-start:cp-push:worker:request','accepted',2),
+        ('cp-agent-stop:owner:worker:request','accepted',7);
+      ALTER TABLE orchestration_events ADD COLUMN command_id;
+      INSERT INTO orchestration_events(sequence,event_type,payload_json,command_id) VALUES
+        (4,'thread.session-stop-requested','{}','ordinary'),
+        (5,'thread.turn-interrupt-requested','{"turnId":"specific"}','ordinary'),
+        (6,'thread.settled','{}','settle');
+      CREATE TABLE projection_thread_messages(message_id PRIMARY KEY,thread_id,role,text,source_json);
+      INSERT INTO projection_thread_messages VALUES
+        ('cp-push:worker:request','manager','user','result','{"threadId":"worker"}'),
+        ('request','worker','user','question','{"replyTo":"owner"}'),
+        ('other','manager','user','unrelated',NULL);
+      CREATE TABLE projection_threads(thread_id PRIMARY KEY,project_id,archived_at,deleted_at,runtime_mode,interaction_mode);
+      INSERT INTO projection_threads VALUES ('manager','project',NULL,NULL,'full-access','default');
+      CREATE TABLE projection_projects(project_id PRIMARY KEY,deleted_at,assistant_json);
+      INSERT INTO projection_projects VALUES ('project',NULL,'{}');
+      CREATE TABLE projection_thread_sessions(thread_id PRIMARY KEY,status,active_turn_id);
+      INSERT INTO projection_thread_sessions VALUES ('manager','ready',NULL);
+      CREATE TABLE projection_turns(thread_id,pending_message_id,turn_id,state,requested_at,checkpoint_turn_count);
+      INSERT INTO projection_turns VALUES ('manager','cp-push:worker:request','turn','completed','now',NULL);
+    `);
+    if (legacy) {
+      db.exec(`
+        ALTER TABLE orchestration_events DROP COLUMN command_id;
+        ALTER TABLE projection_thread_messages DROP COLUMN source_json;
+        ALTER TABLE projection_turns DROP COLUMN state;
+        ALTER TABLE projection_threads DROP COLUMN archived_at;
+      `);
+    }
+  } finally {
+    db.close();
+  }
+  NodeFS.copyFileSync(pair.update.dbPath, NodePath.join(pair.directory, "database"));
+  NodeFS.writeFileSync(pair.directory + ".seal", await pairSeal(pair.directory, pair.update));
+  return pair;
+}
+
+for (const mutation of [
+  "UPDATE orchestration_events SET command_id='mcp-agent-session-stop:manager' WHERE sequence=4",
+  "UPDATE orchestration_events SET command_id='cp-remote-stop:manager' WHERE sequence=5",
+  "UPDATE orchestration_events SET stream_id='other' WHERE sequence=6",
+  "UPDATE projection_turns SET state='failed'",
+  "UPDATE projection_turns SET turn_id=NULL",
+  "DELETE FROM projection_turns",
+  "INSERT INTO projection_turns VALUES ('manager','other',NULL,'pending','now',NULL)",
+  "UPDATE projection_thread_messages SET role='assistant' WHERE rowid=1",
+  "UPDATE projection_thread_messages SET thread_id='other' WHERE rowid=1",
+  "UPDATE projection_thread_messages SET source_json='{}' WHERE rowid=1",
+  "UPDATE projection_thread_messages SET source_json='{}' WHERE rowid=2",
+  "UPDATE projection_thread_messages SET thread_id='other' WHERE rowid=2",
+  "UPDATE projection_thread_messages SET rowid=9 WHERE rowid=1",
+  "UPDATE projection_threads SET archived_at='now'",
+  "UPDATE projection_threads SET project_id='other'",
+  'UPDATE projection_projects SET assistant_json=\'{"archivedAt":"now"}\'',
+  "UPDATE projection_thread_sessions SET active_turn_id='active'",
+]) {
+  it(`blocks reconciliation drift via ${mutation}`, async () => {
+    const { directory, update } = await deliveryFixture();
+    const db = new NodeSqlite.DatabaseSync(update.dbPath);
+    try {
+      db.exec(mutation);
+    } finally {
+      db.close();
+    }
+    await expect(verifyRollback(directory, update)).rejects.toThrow("dispatch evidence changed");
+  });
+}
+
+for (const legacy of [true, false]) {
+  it(`accepts stable reconciliation evidence despite unrelated chat edits (legacy = ${legacy})`, async () => {
+    const { directory, update } = await deliveryFixture(legacy);
+    const db = new NodeSqlite.DatabaseSync(update.dbPath);
+    try {
+      db.exec("UPDATE projection_thread_messages SET text='edited' WHERE message_id='other'");
+    } finally {
+      db.close();
+    }
+    await verifyRollback(directory, update);
+  });
+}

@@ -365,9 +365,16 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
     );
     // Match agentPushes retry boundaries even when the sequence watermark is unchanged.
     // Older snapshots may omit routing columns. Only marked failures require a trusted reader.
-    const eventColumns = db.prepare("PRAGMA table_xinfo(orchestration_events)").all();
-    const route = ["aggregate_kind", "stream_id"]
-      .filter((name) => eventColumns.some((column) => column.name === name))
+    const columns = (table: string) =>
+      new Set(
+        db
+          .prepare(`PRAGMA table_xinfo(${table})`)
+          .all()
+          .map((column) => String(column.name)),
+      );
+    const eventColumns = columns("orchestration_events");
+    const route = ["aggregate_kind", "stream_id", "command_id"]
+      .filter((name) => eventColumns.has(name))
       .map((name) => `${name},`)
       .join("");
     include(
@@ -377,12 +384,91 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
            THEN json_type(payload_json,'$.activity.payload.resultDelivery') END AS deliveryType,
          json_extract(payload_json,'$.activity.payload.resultDelivery') AS delivery
        FROM orchestration_events
-       WHERE event_type='thread.session-stop-requested'
-          OR (event_type='thread.turn-interrupt-requested' AND json_extract(payload_json,'$.turnId') IS NULL)
+       WHERE event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested','thread.settled')
           OR (event_type='thread.activity-appended'
               AND json_extract(payload_json,'$.activity.kind')='provider.turn.start.failed')
        ORDER BY sequence`,
     );
+    // The launcher cannot import the server. Keep this aligned with isDelivery,
+    // resultMayWake and startNextDelivery, including FIFO order and recipient idleness.
+    const messages = columns("projection_thread_messages");
+    const turns = columns("projection_turns");
+    const threads = columns("projection_threads");
+    const fields = (available: ReadonlySet<string>, names: string[]) =>
+      names
+        .filter((name) => available.has(name))
+        .map((name) => `,${name}`)
+        .join("");
+    const delivery = `(message_id GLOB 'cp-push:*' OR message_id GLOB 'cp-send:*'
+      OR message_id GLOB 'cp-schedule:*' OR message_id GLOB 'cp-status:*')`;
+    const recipients = `SELECT thread_id FROM projection_thread_messages WHERE ${delivery}`;
+    const routed = messages.has("message_id") && messages.has("thread_id");
+    const linkedTurns = turns.has("thread_id") && turns.has("pending_message_id");
+    const pending =
+      linkedTurns && turns.has("state") && turns.has("turn_id") && routed
+        ? `(state='pending' AND turn_id IS NULL AND pending_message_id IS NOT NULL
+          AND thread_id IN (${recipients}))`
+        : "";
+    if (linkedTurns) {
+      include(
+        "projection_turns",
+        `SELECT thread_id,pending_message_id${fields(turns, ["turn_id", "state", "requested_at", "checkpoint_turn_count"])}
+         FROM projection_turns WHERE pending_message_id GLOB 'cp-push:*' ${pending ? `OR ${pending}` : ""}
+         ORDER BY thread_id,pending_message_id,rowid`,
+      );
+    }
+    if (routed) {
+      include(
+        "projection_thread_messages",
+        `SELECT rowid,thread_id,message_id${fields(messages, ["role", "source_json", "text"])}
+         FROM projection_thread_messages WHERE ${delivery} ORDER BY rowid`,
+      );
+      // The original request can have an arbitrary id and a different owner
+      // from the recipient. Never split the worker or request id on colons.
+      if (messages.has("source_json")) {
+        include(
+          "projection_thread_messages",
+          `SELECT m.message_id,r.thread_id,r.message_id AS request_id,json_extract(r.source_json,'$.replyTo') AS owner
+           FROM projection_thread_messages m JOIN projection_thread_messages r
+             ON r.thread_id=json_extract(m.source_json,'$.threadId')
+            AND r.message_id=substr(m.message_id,length('cp-push:')+length(json_extract(m.source_json,'$.threadId'))+2)
+            AND m.message_id='cp-push:' || r.thread_id || ':' || r.message_id
+           WHERE m.message_id GLOB 'cp-push:*' ORDER BY m.message_id`,
+        );
+        if (pending)
+          include(
+            "projection_thread_messages",
+            `SELECT thread_id,message_id,source_json${fields(messages, ["role"])}
+           FROM projection_thread_messages WHERE (thread_id,message_id) IN
+             (SELECT thread_id,pending_message_id FROM projection_turns WHERE ${pending})
+           ORDER BY thread_id,message_id`,
+          );
+      }
+      if (threads.has("thread_id")) {
+        include(
+          "projection_threads",
+          `SELECT thread_id${fields(threads, ["project_id", "deleted_at", "archived_at", "runtime_mode", "interaction_mode"])}
+           FROM projection_threads WHERE thread_id IN (${recipients}) ORDER BY thread_id`,
+        );
+      }
+      const sessions = columns("projection_thread_sessions");
+      if (sessions.has("thread_id"))
+        include(
+          "projection_thread_sessions",
+          `SELECT thread_id${fields(sessions, ["status", "active_turn_id"])}
+         FROM projection_thread_sessions WHERE thread_id IN (${recipients}) ORDER BY thread_id`,
+        );
+      const projects = columns("projection_projects");
+      if (projects.has("project_id") && threads.has("thread_id") && threads.has("project_id"))
+        include(
+          "projection_projects",
+          `SELECT project_id${fields(projects, ["deleted_at"])}
+           ${projects.has("assistant_json") ? ",json_extract(assistant_json,'$.archivedAt') AS archived_at" : ""}
+         FROM projection_projects WHERE project_id IN
+           (SELECT project_id FROM projection_threads WHERE thread_id IN (${recipients}))
+         ORDER BY project_id`,
+        );
+    }
     return { digest: hash.digest("hex"), protectedState };
   } finally {
     if (!locked) db.close();
