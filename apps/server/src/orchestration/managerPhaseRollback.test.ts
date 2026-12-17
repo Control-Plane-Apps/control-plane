@@ -17,6 +17,7 @@ import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers
 import receipts from "../persistence/Migrations/002_OrchestrationCommandReceipts.ts";
 import phases from "../persistence/Migrations/067_ManagerPhases.ts";
 import { OrchestrationCommandReceiptRepository } from "../persistence/Services/OrchestrationCommandReceipts.ts";
+import * as reader from "../serviceReader.ts";
 import { Launcher, backupDatabaseOnce, restoreDatabaseBackup } from "../serviceLauncher.ts";
 import { MANAGER_PHASE_PREFIX } from "./agentProtocol.ts";
 import { issuePhaseClaim } from "./managerPhaseClaim.ts";
@@ -49,6 +50,11 @@ const encode = Schema.encodeSync(
 );
 
 const fixture = Effect.gen(function* () {
+  // This suite tests the restore and writer lock with a compatible previous reader.
+  yield* Effect.acquireRelease(
+    Effect.sync(() => vi.spyOn(reader, "trustedServiceReader").mockResolvedValue(true)),
+    (spy) => Effect.sync(() => spy.mockRestore()),
+  );
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const base = yield* fs.makeTempDirectoryScoped();
