@@ -176,7 +176,7 @@ const make = Effect.gen(function* () {
 
   // Follow the adopted message, never a newer queued message or transcript
   // text. An unprompted continuation inherits the last prompted turn.
-  const replyRoute = Effect.fn("ThreadsToolkit.replyRoute")(function* (
+  const resolveReply = Effect.fn("ThreadsToolkit.replyRoute")(function* (
     sender: OrchestrationThreadShell,
     target: ThreadId,
     title: string,
@@ -238,7 +238,7 @@ const make = Effect.gen(function* () {
               messageId.startsWith(prefix),
             )))
     )
-      return {};
+      return { route: {} };
 
     const agent = source?.kind === "agent" ? source : undefined;
     const from = agent?.threadId;
@@ -279,7 +279,7 @@ const make = Effect.gen(function* () {
           (messageId.startsWith("cp-agent-message:") ||
             (messageId.startsWith("cp-remote-send:") && !isRemotePeerRequestId(messageId)))))
     ) {
-      return { replyPath, clarificationOf: messageId };
+      return { route: { replyPath, clarificationOf: messageId } };
     }
     const assignment = agent?.clarificationOf;
     if (
@@ -314,7 +314,7 @@ const make = Effect.gen(function* () {
           request.source.replyTo === sender.id &&
           (yield* claimReply(sender.id, target, active, { question: messageId }))
         )
-          return { replyPath };
+          return { route: { replyPath } };
       }
       if (peer.kind === "remote") {
         const request = peer.record.inFlight;
@@ -326,15 +326,17 @@ const make = Effect.gen(function* () {
           request.answeredPeerMessageId !== messageId &&
           (yield* claimReply(sender.id, target, active, { question: messageId }))
         ) {
-          return { replyPath, requiredAnswer: { assignment, question: messageId } };
+          return { route: { replyPath, requiredAnswer: { assignment, question: messageId } } };
         }
       }
     }
     if (valid && (!repeated || clarifying) && !returning) {
+      const parent =
+        managedRequest === "local" && !push && agent?.replyTo === from ? messageId : undefined;
       if (!agent?.replyPath && agent?.replyTo === target && from === target) {
-        return { replyPath: [sender.id] };
+        return { parent, route: { replyPath: [sender.id] } };
       }
-      return { replyPath };
+      return { parent, route: { replyPath } };
     }
     if (
       valid &&
@@ -398,7 +400,7 @@ const make = Effect.gen(function* () {
           editTurn = binding.turnId;
       }
       if (editTurn && (yield* claimReply(sender.id, target, turnId, { editTurn })))
-        return { replyPath, revisionOf: editTurn };
+        return { route: { replyPath, revisionOf: editTurn } };
     }
     // One durable, non-waking explanation per offending edge and triggering
     // turn. Retrying with a new tool-call id cannot extend that same cycle.
@@ -428,6 +430,9 @@ const make = Effect.gen(function* () {
     );
     return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
   });
+
+  const replyRoute = (...args: Parameters<typeof resolveReply>) =>
+    resolveReply(...args).pipe(Effect.map((reply) => reply.route));
 
   const resolveTarget = Effect.fn("ThreadsToolkit.resolveTarget")(function* (
     input: ThreadSendInput,
@@ -1327,56 +1332,92 @@ const make = Effect.gen(function* () {
           );
           return { threadId: sent.threadId, threadTitle: sent.title, queued: sent.queued };
         }
+        const reply = yield* resolveReply(
+          sender.value,
+          target.id,
+          target.title,
+          route?.replyTo === sender.value.id ? "local" : undefined,
+        );
         const source: OrchestrationAgentMessageSource = {
           kind: "agent",
           threadId: sender.value.id,
           threadTitle: sender.value.title,
-          ...(yield* replyRoute(
-            sender.value,
-            target.id,
-            target.title,
-            route?.replyTo === sender.value.id ? "local" : undefined,
-          )),
+          ...reply.route,
           ...(workerId !== null ? { handoffWorkerId: workerId } : {}),
           ...(route?.replyTo !== undefined ? { replyTo: route.replyTo } : {}),
         };
-        if (route !== null && !route.idle) {
-          // Held: the AgentCompletionReactor starts it once the target is idle.
-          const id = agentSendId(target.id, yield* randomUuid);
-          yield* toSendFailure(
-            engine.dispatch({
-              type: "thread.message.user.append",
-              commandId: CommandId.make(id),
-              threadId: target.id,
-              message: {
-                messageId: MessageId.make(id),
-                text,
-                attachments: [],
-                source,
-              },
-              createdAt,
-            }),
-          );
-          return { threadId: target.id, threadTitle: target.title, queued: true };
-        }
-        yield* toSendFailure(
-          engine.dispatch({
-            type: "thread.turn.start",
-            commandId: CommandId.make(yield* mintId("mcp-thread-send", target.id)),
-            threadId: target.id,
-            message: {
-              messageId: MessageId.make(yield* mintId("agent-message", target.id)),
-              role: "user",
-              text,
-              attachments: [],
-              source,
-            },
-            runtimeMode: target.runtimeMode,
-            interactionMode: target.interactionMode,
-            createdAt,
-          }),
+        // A retry may see a busy worker because the first call started it. Use
+        // one command receipt across both paths, scoped to the adopted request.
+        const queued = route !== null && !route.idle;
+        const id = queued
+          ? agentSendId(target.id, yield* randomUuid)
+          : yield* mintId("agent-message", target.id);
+        const parent = "parent" in reply ? reply.parent : undefined;
+        const commandId = CommandId.make(
+          parent
+            ? "cp-managed-send:" +
+                (yield* crypto
+                  .digest(
+                    "SHA-256",
+                    new TextEncoder().encode(
+                      yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))([
+                        sender.value.id,
+                        parent,
+                        target.id,
+                        workerId,
+                        text,
+                      ]).pipe(Effect.orDie),
+                    ),
+                  )
+                  .pipe(
+                    Effect.map((bytes) => Buffer.from(bytes).toString("hex")),
+                    Effect.orDie,
+                  ))
+            : queued
+              ? id
+              : yield* mintId("mcp-thread-send", target.id),
         );
-        return { threadId: target.id, threadTitle: target.title, queued: false };
+        const message = { messageId: MessageId.make(id), text, attachments: [], source };
+        const receipt = yield* toSendFailure(
+          engine.dispatch(
+            queued
+              ? {
+                  type: "thread.message.user.append",
+                  commandId,
+                  threadId: target.id,
+                  message,
+                  createdAt,
+                }
+              : {
+                  type: "thread.turn.start",
+                  commandId,
+                  threadId: target.id,
+                  message: { ...message, role: "user" },
+                  runtimeMode: target.runtimeMode,
+                  interactionMode: target.interactionMode,
+                  createdAt,
+                },
+          ),
+        );
+        if (!parent) return { threadId: target.id, threadTitle: target.title, queued };
+        // Report the original outcome even if the worker has since changed state.
+        const event = Option.getOrUndefined(
+          yield* toSendFailure(engine.readEvents(receipt.sequence - 1, 1).pipe(Stream.runHead)),
+        );
+        if (
+          event?.commandId !== commandId ||
+          (event.type !== "thread.message-sent" && event.type !== "thread.turn-start-requested") ||
+          event.payload.threadId !== target.id
+        ) {
+          const detail =
+            "Could not verify the original managed send. Check the worker before continuing.";
+          return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+        }
+        return {
+          threadId: target.id,
+          threadTitle: target.title,
+          queued: event.type === "thread.message-sent",
+        };
       }),
 
     cp_agent_message: (input) =>

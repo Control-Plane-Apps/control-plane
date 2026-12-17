@@ -19,6 +19,7 @@ import * as Effect from "effect/Effect";
 import { replaceDecision } from "../../scripts/publish-agent-capacity.ts";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { TestClock } from "effect/testing";
@@ -54,7 +55,7 @@ const capacityFixture = Layer.effectDiscard(
     const sampledAt = Date.parse(NOW);
     replaceDecision(
       path.join(stateDir, "agent-capacity.json"),
-      JSON.stringify({
+      yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({
         environmentId,
         machine: "fixture",
         boot: "fixture",
@@ -66,7 +67,7 @@ const capacityFixture = Layer.effectDiscard(
         available: { bytes: 1024 ** 3, millicores: 2_000 },
         projects: { [PROJECT]: { bytes: 256 * 1024 ** 2, millicores: 500 } },
         accounted: {},
-      }),
+      }).pipe(Effect.orDie),
     );
   }),
 );
@@ -472,19 +473,16 @@ it.effect("keeps repeated output tied to the continuation until a new parent is 
     yield* f.send(manager, worker, correction);
     assert.lengthOf(yield* f.pending(worker), 1);
     assert.lengthOf(yield* f.userMessages(worker), 2);
+    yield* f.drain;
     const replay = yield* f.send(manager, worker, correction);
-    expect(replay.at(-1)?.result).toMatchObject({ queued: true });
+    expect(replay.at(-1)?.result).toMatchObject({ queued: false });
     const requests = yield* f.userMessages(worker);
-    assert.lengthOf(requests, 3);
-    assert.equal(requests[1]?.text, requests[2]?.text);
+    assert.lengthOf(requests, 2);
     assert.deepStrictEqual(yield* f.pending(worker), [requests[1]?.id]);
-    assert.match(requests[2]?.id ?? "", /^cp-send:worker:/);
-    if (process.env.CP_PARENT_TRACE === "1")
-      console.info(
-        "fresh parent, started then held",
-        requests.map((row) => row.id),
-      );
-  }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+    yield* f.finishTurn(worker, TurnId.make("corrected"), "Done");
+    yield* f.drain;
+    assert.isEmpty(yield* f.pending(worker));
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
 it.effect(
@@ -512,8 +510,6 @@ it.effect(
       assert.deepStrictEqual(yield* f.pending(manager), []);
       yield* f.send(manager, worker, correction);
       assert.lengthOf(yield* f.pending(worker), 1);
-      if (process.env.CP_PARENT_TRACE === "1")
-        console.info("delayed result and fresh request", stale, yield* f.pending(worker));
       yield* f.endTurn(manager, TurnId.make("fresh"), "Sent");
       yield* f.drain;
       assert.deepStrictEqual(yield* f.pending(manager), [stale]);
@@ -521,7 +517,7 @@ it.effect(
       yield* f.send(manager, worker, correction).pipe(Effect.flip);
       assert.equal((yield* f.cycles)[1]?.turn, "review-stale");
       assert.lengthOf(yield* f.userMessages(worker), 3);
-    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
 it.effect("suppresses identical peer text within one parent generation", () =>
@@ -535,5 +531,24 @@ it.effect("suppresses identical peer text within one parent generation", () =>
     expect(yield* post()).toMatchObject({ duplicate: true, queued: false });
     assert.lengthOf(yield* f.userMessages(f.worker), 1);
     assert.isEmpty(yield* f.cycles);
-  }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("deduplicates held managed sends only within the adopted parent", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    const { manager, worker } = f;
+    yield* f.parent("cp-send:manager:first");
+    yield* f.beginTurn(manager, TurnId.make("first"));
+    yield* f.send(manager, worker, "Start");
+    const post = () => f.send(manager, worker, correction);
+    const replies = yield* Effect.all([post(), post()], { concurrency: 2 });
+    for (const reply of replies) expect(reply.at(-1)?.result).toMatchObject({ queued: true });
+    assert.lengthOf(yield* f.userMessages(worker), 2);
+    yield* f.endTurn(manager, TurnId.make("first"), "Sent");
+    yield* f.parent("cp-send:manager:second");
+    yield* f.beginTurn(manager, TurnId.make("second"));
+    yield* post();
+    assert.lengthOf(yield* f.userMessages(worker), 3);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
