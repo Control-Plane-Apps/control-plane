@@ -8,6 +8,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import { type PhaseClaim, phaseDelivery, recordPhaseAttempt } from "./managerPhaseProvenance.ts";
 import { makeAgentPushQueries } from "./agentPushes.ts";
 import {
   agentStopId,
@@ -19,14 +20,34 @@ import {
 
 // Pair only an exact completed request with a bound assignment. A result
 // append and an accepted turn are not proof that the next worker started.
-export const recordPhaseEvent = (sql: SqlClient.SqlClient, event: OrchestrationEvent) =>
+export const recordPhaseEvent = (
+  sql: SqlClient.SqlClient,
+  event: OrchestrationEvent,
+  claim?: PhaseClaim,
+) =>
   Effect.gen(function* () {
     if (event.metadata.historyImport) return;
+    if (event.type === "thread.turn-start-requested") {
+      if (
+        claim &&
+        Number.isSafeInteger(claim.attempt) &&
+        claim.attempt > 0 &&
+        event.payload.messageId.startsWith(MANAGER_PHASE_PREFIX) &&
+        String(event.commandId) === String(event.payload.messageId) &&
+        event.aggregateId === event.payload.threadId
+      )
+        yield* recordPhaseAttempt(sql, event, claim);
+      return;
+    }
     if (event.type === "thread.session-set") {
       const { session, threadId } = event.payload;
       if (session.status !== "running" || !session.activeTurnId) return;
-      yield* sql`UPDATE manager_phases SET adopted_at=${session.updatedAt},adopted_turn_id=${session.activeTurnId},adopted_sequence=${event.sequence}
-      WHERE next_worker_id=${threadId} AND accepted=1 AND adopted_at IS NULL AND request_id IN (
+      yield* sql`UPDATE manager_phases SET adopted_delivery=${phaseDelivery(sql, event)},adopted_at=${session.updatedAt},adopted_turn_id=${session.activeTurnId},adopted_sequence=${event.sequence}
+      WHERE next_worker_id=${threadId} AND accepted=1 AND adopted_at IS NULL
+        AND (attempt_sequence IS NULL OR attempt_sequence<${event.sequence})
+        AND (SELECT count(*) FROM projection_turns t WHERE t.thread_id=${threadId}
+          AND t.pending_message_id=manager_phases.request_id)=1
+        AND request_id IN (
         SELECT pending_message_id FROM projection_turns WHERE thread_id=${threadId} AND turn_id=${session.activeTurnId}
           AND state='running')`;
       return;
@@ -42,7 +63,7 @@ export const recordPhaseEvent = (sql: SqlClient.SqlClient, event: OrchestrationE
     const prefix = agentPushId(worker, "");
     if (!messageId.startsWith(prefix) || String(event.commandId) !== String(messageId)) return;
     const request = messageId.slice(prefix.length);
-    yield* sql`UPDATE manager_phases AS q SET trigger_worker_id=${worker},trigger_request_id=${request},
+    yield* sql`UPDATE manager_phases AS q SET trigger_delivery=${phaseDelivery(sql, event)},trigger_worker_id=${worker},trigger_request_id=${request},
       trigger_turn_id=v.turn_id,trigger_completed_at=v.completed_at,trigger_sequence=${event.sequence}
     FROM projection_turns v JOIN projection_thread_messages m ON m.thread_id=v.thread_id AND m.message_id=v.pending_message_id
     JOIN projection_threads w ON w.thread_id=v.thread_id
@@ -50,6 +71,9 @@ export const recordPhaseEvent = (sql: SqlClient.SqlClient, event: OrchestrationE
       AND v.turn_id IS NOT NULL AND v.completed_at IS NOT NULL AND w.project_id=q.project_id
       AND json_extract(m.source_json,'$.replyTo')=${threadId} AND json_extract(m.source_json,'$.threadId')=${threadId}
       AND q.manager_id=${threadId} AND q.next_worker_id IS NOT NULL AND q.accepted=0
+      AND (q.trigger_worker_id IS NOT ${worker} OR q.trigger_request_id IS NOT ${request})
+      AND q.approved_sequence<${event.sequence} AND (q.trigger_sequence IS NULL OR q.trigger_sequence<${event.sequence})
+      AND (SELECT count(*) FROM projection_turns t WHERE t.thread_id=v.thread_id AND t.pending_message_id=v.pending_message_id)=1
       AND q.stopped IS NULL AND q.hold IS NULL AND q.source_json IS NOT NULL
       AND (json_array_length(q.results_json)=0 OR EXISTS(
         SELECT 1 FROM json_each(q.results_json) r WHERE json_extract(r.value,'$.push')=${messageId}))`;
