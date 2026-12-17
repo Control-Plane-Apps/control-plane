@@ -1461,6 +1461,7 @@ const make = Effect.gen(function* () {
             stoppingAt: null,
             queuedSends: [],
             state: "settled",
+            archiveConfirmed: true,
             endedAt: createdAt,
             inFlight: null,
           }))
@@ -1512,6 +1513,7 @@ const make = Effect.gen(function* () {
         .update(record.threadId, (current) => ({
           ...current,
           state: "settled",
+          ...(options.archive ? { archiveConfirmed: true as const } : {}),
           endedAt: createdAt,
         }))
         .pipe(Effect.mapError(storeFailed));
@@ -2006,6 +2008,7 @@ const make = Effect.gen(function* () {
                       stoppingAt: null,
                       queuedSends: [],
                       state: "settled",
+                      archiveConfirmed: true,
                       endedAt,
                       inFlight: null,
                     }))

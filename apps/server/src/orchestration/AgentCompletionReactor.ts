@@ -67,11 +67,13 @@ import {
 } from "../persistence/Services/ProjectionThreads.ts";
 import { ProjectionThreadSessionRepository } from "../persistence/Services/ProjectionThreadSessions.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
+import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import { forkParked } from "../serverActivation.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import {
   AGENT_DELIVERY_START_PREFIX,
   AGENT_DELIVERY_RETRY_PREFIX,
+  REGISTRY_RETRY_PREFIX,
   AGENT_SEND_MESSAGE_PREFIX,
   AGENT_STOP_PREFIX,
   AGENT_PUSH_MESSAGE_PREFIX,
@@ -163,6 +165,12 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
   for (const row of interrupted) {
     const threadId = ThreadId.make(row.threadId);
     if (protectedThreads.has(threadId)) continue;
+    // A linked provider may have accepted the first send just before exit.
+    // Missing adoption alone cannot authorize a replay of the batch.
+    const members = yield* resultBatch(sql)({ messageId: MessageId.make(row.requestId) });
+    const linked = members.some(
+      (item) => item.source?.kind === "agent" && item.source.linkedResult,
+    );
     const id = `cp-result-orphan:${row.attempt}`;
     const createdAt = DateTime.formatIso(yield* DateTime.now);
     yield* engine.dispatch({
@@ -179,6 +187,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
         summary: "Agent result delivery interrupted by restart",
         payload: {
           requestId: row.requestId,
+          ...(linked ? { resultDelivery: "uncertain" } : {}),
           detail: "The server exited before the provider adopted this result.",
         },
       },
@@ -956,8 +965,11 @@ export const make = Effect.gen(function* () {
     source.replyPath[0] === threadId &&
     source.replyPath[1] === source.threadId;
 
+  const scope = yield* Effect.scope;
+  const cooling = new Set<MessageId>();
   /** Starts at most one delivery, and only into an idle thread. */
   const startNextDelivery = Effect.fn("AgentCompletionReactor.startNextDelivery")(function* (
+    projectId: ProjectId,
     project: ActiveProject | null,
     recipientId: ThreadId,
     deliveries: ReadonlyArray<AgentDelivery>,
@@ -1003,7 +1015,22 @@ export const make = Effect.gen(function* () {
             followers.push(next.messageId);
           }
         }
-        yield* startDelivery(head, commandId(head.messageId), createdAt, followers);
+        // Let startup rediscover deferred results immediately. Within a live
+        // reactor, space repeated registry checks without blocking other Projects.
+        const deferred = head.deferredSequence;
+        if (deferred !== null && cooling.has(head.messageId)) return;
+        const id = deferred !== null ? REGISTRY_RETRY_PREFIX + deferred : commandId(head.messageId);
+        yield* startDelivery(head, id, createdAt, followers);
+        if (head.started) {
+          cooling.add(head.messageId);
+          yield* Effect.sleep("5 seconds").pipe(
+            Effect.andThen(() => {
+              cooling.delete(head.messageId);
+              return enqueueOther(projectId);
+            }),
+            Effect.forkIn(scope),
+          );
+        }
         return;
       }
       yield* appendActivity({
@@ -1054,6 +1081,7 @@ export const make = Effect.gen(function* () {
     const deliveries = yield* queries.listDeliveries(projectId);
     for (const [recipientId, pending] of Map.groupBy(deliveries, (delivery) => delivery.threadId)) {
       yield* startNextDelivery(
+        projectId,
         assistant ? { id: projectId, assistant } : null,
         recipientId,
         pending,

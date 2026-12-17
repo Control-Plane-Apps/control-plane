@@ -19,6 +19,7 @@ import {
   canManageAgent,
   type OrchestrationProjectShell,
   type OrchestrationThread,
+  type OrchestrationThreadDetailSnapshot,
   type OrchestrationThreadShell,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -46,6 +47,7 @@ import { OrchestrationEngineService } from "../orchestration/Services/Orchestrat
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { agentStatusReminder } from "../orchestration/statusFreshness.ts";
 import { forkParked } from "../serverActivation.ts";
+import { linkedQuestions as readLinkedQuestions } from "./linkedQuestions.ts";
 import { AgentMachines } from "./AgentMachines.ts";
 import { PeerError } from "./AgentMachineClient.ts";
 import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
@@ -241,6 +243,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     text: string | null,
     idSuffix = "",
     resultTurnId?: TurnId,
+    detail?: OrchestrationThreadDetailSnapshot,
   ) {
     const createdAt = yield* nowIso;
     const pushId = `${agentPushId(record.threadId, request.messageId)}${idSuffix}`;
@@ -268,8 +271,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         createdAt,
       });
     }
-    const linkedResult =
-      resultTurnId &&
+    const destination =
       resolved.target === request.replyTo &&
       !isRemotePeerRequestId(request.messageId) &&
       !request.answeredPeerMessageId
@@ -278,10 +280,42 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             machineId: record.machineId,
             projectId: ProjectId.make(record.peerProjectId),
             requestId: MessageId.make(request.messageId),
-            turnId: resultTurnId,
             recipient: resolved.target,
           }
         : undefined;
+    const linkedResult =
+      destination && resultTurnId ? { ...destination, turnId: resultTurnId } : undefined;
+    const result = formatAgentResult({
+      agentTitle: `${record.title} (on ${record.machineLabel})`,
+      agentThreadId: record.threadId,
+      outcome,
+      text,
+      questions: [],
+      blockedManagerId: resolved.blockedManagerId,
+      statusNote:
+        resolved.target === resolved.project.assistant?.coordinatorThreadId
+          ? agentStatusReminder(
+              resolved.project.assistant.statuses,
+              record.threadId,
+              outcome.kind === "finished" || outcome.kind === "stopped" ? outcome.kind : "failed",
+            )
+          : undefined,
+    });
+    const questions =
+      linkedResult &&
+      detail &&
+      outcome.kind === "finished" &&
+      !resolved.blockedManagerId &&
+      !resolved.manager
+        ? readLinkedQuestions(record.threadId, linkedResult, detail)
+        : [];
+    const linkedQuestions = questions.length
+      ? {
+          workerCreatedAt: record.createdAt,
+          creator: ThreadId.make(record.creatorThreadId),
+          resultLength: result.length,
+        }
+      : undefined;
     // A legacy result has no placement evidence. Only a new append can acknowledge it.
     const before = linkedResult ? undefined : yield* engine.latestSequence;
     const appended = yield* engine
@@ -291,30 +325,19 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         threadId: resolved.target,
         message: {
           messageId: MessageId.make(pushId),
-          text: formatAgentResult({
-            agentTitle: `${record.title} (on ${record.machineLabel})`,
-            agentThreadId: record.threadId,
-            outcome,
-            text,
-            questions: [],
-            blockedManagerId: resolved.blockedManagerId,
-            statusNote:
-              resolved.target === resolved.project.assistant?.coordinatorThreadId
-                ? agentStatusReminder(
-                    resolved.project.assistant.statuses,
-                    record.threadId,
-                    outcome.kind === "finished" || outcome.kind === "stopped"
-                      ? outcome.kind
-                      : "failed",
-                  )
-                : undefined,
-          }),
+          text: questions.length
+            ? [
+                result,
+                "Questions for the user:\n" + questions.map((q) => "- " + q).join("\n"),
+              ].join("\n\n")
+            : result,
           attachments: [],
           // No replyTo: a pushed turn never owes a result of its own.
           source: {
             kind: "agent",
             threadId: ThreadId.make(record.threadId),
             ...(linkedResult ? { linkedResult } : {}),
+            ...(linkedQuestions ? { linkedQuestions } : {}),
             replyPath: [
               ...(request.replyPath ??
                 (resolved.target === request.replyTo &&
@@ -549,7 +572,16 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         latest.inFlight.answeredPeerMessageId !== request.answeredPeerMessageId
       )
         return;
-      const delivery = deliver(record, request, recipient, outcome, text, "", resultTurnId);
+      const delivery = deliver(
+        record,
+        request,
+        recipient,
+        outcome,
+        text,
+        "",
+        resultTurnId,
+        Option.getOrUndefined(detail),
+      );
       // Return the effect to the caller so the child lock is released before
       // waiting for its manager. Admission rechecks both records under lock.
       if (recipient.manager && !managerResultBlocked(recipient.manager, key)) {

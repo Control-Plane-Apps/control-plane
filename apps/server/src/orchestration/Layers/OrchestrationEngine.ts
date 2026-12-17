@@ -75,6 +75,7 @@ import {
   AGENT_FIRST_MESSAGE_PREFIX,
   AGENT_DELIVERY_START_PREFIX,
   agentDeliveryRetryId,
+  REGISTRY_RETRY_PREFIX,
   agentDeliveryStartId,
   isAgentPushMessageId,
 } from "../agentProtocol.ts";
@@ -545,13 +546,15 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 isAgentPushMessageId(command.message.messageId)
               ) {
                 const id = command.message.messageId;
-                const retry = command.commandId === agentDeliveryRetryId(id);
+                const recovery = command.commandId.startsWith(REGISTRY_RETRY_PREFIX);
+                const retry = recovery || command.commandId === agentDeliveryRetryId(id);
                 if (
                   (retry || command.commandId === agentDeliveryStartId(id)) &&
                   !(yield* deliveries.canStartResultBatch(
                     command.threadId,
                     [id, ...envelope.additionalAgentResults],
                     retry,
+                    recovery ? command.commandId : undefined,
                   ))
                 ) {
                   // A stopped follower must not consume an eligible head's start ID.

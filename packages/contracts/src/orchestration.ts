@@ -659,6 +659,14 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
       recipient: ThreadId,
     }),
   ),
+  /** The visible result ends with a question snapshot. Refresh it before sending to a provider. */
+  linkedQuestions: Schema.optionalKey(
+    Schema.Struct({
+      workerCreatedAt: IsoDateTime,
+      creator: ThreadId,
+      resultLength: PositiveInt,
+    }),
+  ),
   /** A worker can clarify an authorized revision without losing its ancestors. */
   revisionOf: Schema.optionalKey(TurnId),
   /** A peer question about this specific live assignment, never a new assignment. */
