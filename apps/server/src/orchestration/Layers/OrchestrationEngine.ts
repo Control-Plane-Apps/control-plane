@@ -69,7 +69,13 @@ import {
   type OrchestrationDispatchError,
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
-import { AGENT_FIRST_MESSAGE_PREFIX, AGENT_DELIVERY_START_PREFIX } from "../agentProtocol.ts";
+import {
+  AGENT_FIRST_MESSAGE_PREFIX,
+  AGENT_DELIVERY_START_PREFIX,
+  agentDeliveryRetryId,
+  agentDeliveryStartId,
+  isAgentPushMessageId,
+} from "../agentProtocol.ts";
 import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
 import { makeStatusOwnership } from "../statusOwnership.ts";
 import { makeAgentPushQueries } from "../agentPushes.ts";
@@ -196,6 +202,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     const appendedEventIds = new Set<OrchestrationEvent["eventId"]>();
     let processingStartedAtMs = 0;
     let managerReplay = false;
+    let staleResultBatch = false;
     const aggregateRef = commandToAggregateRef(envelope.command);
     const baseMetricAttributes = {
       commandType: envelope.command.type,
@@ -528,6 +535,28 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           .withTransaction(
             Effect.gen(function* () {
               const command = envelope.command;
+              if (
+                command.type === "thread.turn.start" &&
+                isAgentPushMessageId(command.message.messageId)
+              ) {
+                const id = command.message.messageId;
+                const retry = command.commandId === agentDeliveryRetryId(id);
+                if (
+                  (retry || command.commandId === agentDeliveryStartId(id)) &&
+                  !(yield* deliveries.canStartResultBatch(
+                    command.threadId,
+                    [id, ...envelope.additionalAgentResults],
+                    retry,
+                  ))
+                ) {
+                  // A stopped follower must not consume an eligible head's start ID.
+                  staleResultBatch = true;
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The queued agent results changed before delivery.",
+                  });
+                }
+              }
               if (envelope.manager) {
                 const manager = envelope.manager;
                 const records = yield* statusPlacements.pipe(
@@ -990,6 +1019,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               isOrchestrationCommandRejection(error) &&
               !refusedDrop &&
               !receiptProbe &&
+              !staleResultBatch &&
               !managerReplay
             ) {
               yield* sql

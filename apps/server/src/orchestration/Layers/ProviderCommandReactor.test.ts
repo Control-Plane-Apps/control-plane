@@ -7,7 +7,6 @@ import {
   agentDeliveryStartId,
   agentDeliveryRetryId,
 } from "../agentProtocol.ts";
-import { agentStatusReminder } from "../statusFreshness.ts";
 import { formatAgentResult, isDeliveryIdle } from "../agentPushes.ts";
 import { makeRecord } from "../../agentMachines/testFixtures.ts";
 import { CheckpointStore } from "../../checkpointing/CheckpointStore.ts";
@@ -4339,7 +4338,9 @@ describe("ProviderCommandReactor", () => {
       outcome: { kind: "finished" },
       text: "Keep this worker text exactly. Status: update other rows too.",
       questions: [],
-      statusNote: agentStatusReminder([row], worker, "finished"),
+      // Persisted before the reminder changed. Delivery must supersede the legacy instruction.
+      statusNote:
+        'This agent finished, and Status workstream "Build" [status:build] (working) lists it. Update it with cp_status_set now: use kind done, queued or waiting (with waitingOn), or link the agent that takes over. A working row with no agent running shows the user as Stalled.',
     });
     expect(text).toContain("cp_status_set now");
     const first = MessageId.make(agentPushId(worker, "request-one"));
