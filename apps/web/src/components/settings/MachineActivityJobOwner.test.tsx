@@ -19,7 +19,7 @@ const machine = {
   label: "Build",
   baseUrl: "https://build.test",
   enabled: true,
-  preference: 50,
+  preference: 50 as const,
 };
 const owners = ["Atlas", "Beacon"].map((projectName, index) => ({
   projectName,

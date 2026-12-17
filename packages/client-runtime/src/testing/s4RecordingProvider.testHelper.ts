@@ -2,20 +2,19 @@ import { expect } from "@effect/vitest";
 import {
   ProviderDriverKind,
   ProviderInstanceId,
+  type ProviderRespondToRequestInput,
+  type ProviderRespondToUserInputInput,
+  type ProviderSendTurnInput,
   type ProviderSession,
   type ThreadId,
   TurnId,
 } from "@t3tools/contracts";
-import { Deferred, Effect, Exit, Fiber, Stream } from "effect";
+import { DateTime, Deferred, Effect, Exit, Fiber, Stream } from "effect";
 
-import type { ProviderServiceShape } from "../../../server/src/provider/Services/ProviderService.ts";
-
-type RecordedCall = {
-  [K in "sendTurn" | "respondToRequest" | "respondToUserInput"]: {
-    method: K;
-    input: Parameters<ProviderServiceShape[K]>[0];
-  };
-}["sendTurn" | "respondToRequest" | "respondToUserInput"];
+type RecordedCall =
+  | { method: "sendTurn"; input: ProviderSendTurnInput }
+  | { method: "respondToRequest"; input: ProviderRespondToRequestInput }
+  | { method: "respondToUserInput"; input: ProviderRespondToUserInputInput };
 
 export function makeRecordingProvider({
   threadId,
@@ -29,7 +28,7 @@ export function makeRecordingProvider({
   const completed: Fiber.Fiber<unknown, unknown>[] = [];
   const outcomes: Exit.Exit<unknown, unknown>[] = [];
   const driverKind = ProviderDriverKind.make("codex");
-  const now = new Date().toISOString();
+  const now = DateTime.formatIso(DateTime.nowUnsafe());
   const session: ProviderSession = {
     threadId,
     provider: driverKind,
@@ -42,10 +41,10 @@ export function makeRecordingProvider({
     updatedAt: now,
   };
   const unsupported = () => Effect.die(new Error("Unexpected provider operation"));
-  const service: ProviderServiceShape = {
+  const service = {
     listSessions: () => Effect.succeed([session]),
-    getCapabilities: () => Effect.succeed({ sessionModelSwitch: "in-session" }),
-    getInstanceInfo: (instanceId) =>
+    getCapabilities: () => Effect.succeed({ sessionModelSwitch: "in-session" as const }),
+    getInstanceInfo: (instanceId: ProviderInstanceId) =>
       Effect.succeed({
         instanceId,
         driverKind,
@@ -53,7 +52,7 @@ export function makeRecordingProvider({
         enabled: true,
         continuationIdentity: { driverKind, continuationKey: "codex:home:/shared-codex" },
       }),
-    sendTurn: (input) =>
+    sendTurn: (input: ProviderSendTurnInput) =>
       Effect.gen(function* () {
         calls.push({ method: "sendTurn", input });
         yield* Deferred.await(release);
@@ -66,11 +65,11 @@ export function makeRecordingProvider({
           }),
         ),
       ),
-    respondToRequest: (input) =>
+    respondToRequest: (input: ProviderRespondToRequestInput) =>
       Effect.sync(() => {
         calls.push({ method: "respondToRequest", input });
       }),
-    respondToUserInput: (input) =>
+    respondToUserInput: (input: ProviderRespondToUserInputInput) =>
       Effect.sync(() => {
         calls.push({ method: "respondToUserInput", input });
       }),

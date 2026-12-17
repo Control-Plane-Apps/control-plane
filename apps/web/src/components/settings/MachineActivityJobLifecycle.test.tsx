@@ -33,7 +33,7 @@ const machine = {
   label: "Build host",
   baseUrl: "https://build.test",
   enabled: true,
-  preference: 50,
+  preference: 50 as const,
 };
 const other = { ...machine, id: "review", label: "Review host", baseUrl: "https://review.test" };
 const worker = {
