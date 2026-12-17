@@ -50,6 +50,7 @@ import {
   type RemoteAgentStoreShape,
   type RemoteAgentRecord,
 } from "../agentMachines/RemoteAgentStore.ts";
+import { withRemoteAgentLock } from "../agentMachines/remoteAgentLock.ts";
 import { ProjectionProjectRepositoryLive } from "../persistence/Layers/ProjectionProjects.ts";
 import { ProjectionThreadActivityRepositoryLive } from "../persistence/Layers/ProjectionThreadActivities.ts";
 import { ProjectionThreadRepositoryLive } from "../persistence/Layers/ProjectionThreads.ts";
@@ -312,13 +313,14 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
   manager: RemoteAgentRecord,
   input: {
     readonly pushId: string;
+    readonly linkedChild?: RemoteAgentRecord;
     readonly replyPath: ReadonlyArray<ThreadId>;
     readonly sender: { readonly id: string; readonly title: string };
     readonly text: string;
     readonly createdAt: string;
   },
 ) {
-  if (manager.stoppingAt && !manager.resultReceipts?.includes(input.pushId)) return false;
+  if (manager.threadId === input.sender.id) return false;
   const sameManager = (current: RemoteAgentRecord) =>
     current.manager === true &&
     current.threadId === manager.threadId &&
@@ -328,7 +330,7 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
     current.machineId === manager.machineId &&
     current.peerProjectId === manager.peerProjectId &&
     (current.peerCreatedAt ?? current.createdAt) === (manager.peerCreatedAt ?? manager.createdAt);
-  const saved = yield* store.update(manager.threadId, (current) => {
+  const admit = store.update(manager.threadId, (current) => {
     if (
       !sameManager(current) ||
       current.state !== "open" ||
@@ -353,6 +355,50 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
       ],
     };
   });
+  // Lifecycle dispatch may already have passed its idle check. Wait for its
+  // commit, then take the child lock only in manager-to-worker order.
+  const saved = yield* withRemoteAgentLock(
+    manager.threadId,
+    Effect.gen(function* () {
+      const latest = Option.getOrNull(yield* store.get(manager.threadId));
+      if (!latest || !sameManager(latest)) return Option.none<RemoteAgentRecord>();
+      if (latest.resultReceipts?.includes(input.pushId)) return Option.some(latest);
+      if (latest.state !== "open" || latest.stoppingAt || latest.handoff)
+        return Option.none<RemoteAgentRecord>();
+      const child = input.linkedChild;
+      if (!child) return yield* admit;
+      const request = child.inFlight;
+      if (child.threadId !== input.sender.id || child.manager || !request)
+        return Option.none<RemoteAgentRecord>();
+      return yield* withRemoteAgentLock(
+        child.threadId,
+        Effect.gen(function* () {
+          const current = Option.getOrNull(yield* store.get(child.threadId));
+          if (
+            !current ||
+            current.manager ||
+            current.state !== "open" ||
+            current.creatorThreadId !== manager.threadId ||
+            current.homeProjectId !== manager.homeProjectId ||
+            current.machineId !== child.machineId ||
+            current.peerProjectId !== child.peerProjectId ||
+            current.createdAt !== child.createdAt ||
+            (current.peerCreatedAt ?? current.createdAt) !==
+              (child.peerCreatedAt ?? child.createdAt) ||
+            current.stoppingAt ||
+            current.handoff ||
+            current.inFlight?.messageId !== request.messageId ||
+            current.inFlight.suppressed ||
+            current.inFlight.noResult ||
+            current.inFlight.replyTo !== request.replyTo ||
+            current.inFlight.answeredPeerMessageId !== request.answeredPeerMessageId
+          )
+            return Option.none<RemoteAgentRecord>();
+          return yield* admit;
+        }),
+      );
+    }),
+  );
   if (
     Option.isNone(saved) ||
     !sameManager(saved.value) ||

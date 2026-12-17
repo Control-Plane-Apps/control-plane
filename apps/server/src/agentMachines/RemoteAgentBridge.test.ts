@@ -10,8 +10,10 @@ import {
   type OrchestrationThreadShell,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -25,6 +27,7 @@ import { OrchestrationEngineService } from "../orchestration/Services/Orchestrat
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { PeerError } from "./AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "./AgentMachines.ts";
+import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { recoverOutageHold } from "./recoverOutageHold.ts";
 import { RemoteAgentBridge, makeRemoteAgentBridge } from "./RemoteAgentBridge.ts";
 import { RemoteAgents, RemoteAgentsLive } from "./RemoteAgents.ts";
@@ -77,6 +80,7 @@ const completedTurn = (turnId = "turn-1") => ({
 
 interface HarnessOptions {
   readonly loseFirstStopReply?: boolean;
+  readonly settleReply?: Effect.Effect<void>;
   readonly project?: OrchestrationProjectShell;
   readonly threads?: ReadonlyArray<OrchestrationThreadShell>;
 }
@@ -160,6 +164,7 @@ const harness = (options: HarnessOptions = {}) => {
     dispatch: (...args) =>
       peer.service.dispatch(...args).pipe(
         Effect.tap(() => {
+          if (args[1].type === "thread.settle" && options.settleReply) return options.settleReply;
           if (!loseStopReply || args[1].type !== "thread.session.stop") return Effect.void;
           loseStopReply = false;
           return Effect.fail(new PeerError({ kind: "timeout", detail: "Lost Stop reply" }));
@@ -1006,6 +1011,91 @@ describe("RemoteAgentBridge delivery", () => {
 });
 
 describe("RemoteAgentBridge routing", () => {
+  it.effect("waits for an in-flight settlement before admitting a child result", () =>
+    Effect.gen(function* () {
+      const settling = yield* Deferred.make<void>();
+      const reply = yield* Deferred.make<void>();
+      const h = harness({
+        settleReply: Deferred.succeed(settling, undefined).pipe(
+          Effect.andThen(Deferred.await(reply)),
+        ),
+      });
+      yield* h.run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          const engine = yield* OrchestrationEngineService;
+          const manager = makeRecord({ threadId: "linked-manager", manager: true });
+          yield* store.put(manager);
+          const settlement = yield* Effect.forkChild(remote.settle(manager, { archive: false }));
+          yield* Deferred.await(settling);
+          // Settlement has already passed its idle check, but its peer reply
+          // has not arrived. Start admission synchronously up to its first wait.
+          const delivery = yield* Effect.forkChild(
+            queueManagerResult(store, engine, manager, {
+              pushId: "cp-push:child:request",
+              replyPath: [ThreadId.make("child")],
+              sender: { id: "child", title: "Helper" },
+              text: "Ready for review.",
+              createdAt: TEST_NOW,
+            }),
+            { startImmediately: true },
+          );
+          yield* Deferred.succeed(reply, undefined);
+          yield* Fiber.join(settlement);
+          expect(yield* Fiber.join(delivery)).toBe(false);
+          const saved = Option.getOrThrow(yield* store.get(manager.threadId));
+          expect(saved.state).toBe("settled");
+          expect(saved.queuedSends).toEqual([]);
+          expect(saved.resultReceipts).toBeUndefined();
+          expect(h.appended).toEqual([]);
+        }),
+      );
+    }),
+  );
+
+  it.effect("discards a linked child result stopped while waiting for the manager lock", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          const engine = yield* OrchestrationEngineService;
+          const manager = makeRecord({ threadId: "linked-manager", manager: true });
+          const child = makeRecord({
+            creatorThreadId: manager.threadId,
+            inFlight: request({ replyTo: manager.threadId }),
+          });
+          yield* store.put(manager);
+          yield* store.put(child);
+          const waiting = yield* withRemoteAgentLock(
+            manager.threadId,
+            Effect.gen(function* () {
+              const delivery = yield* Effect.forkChild(
+                queueManagerResult(store, engine, manager, {
+                  pushId: "cp-push:remote-1:cp-agent-message:coordinator:r1",
+                  linkedChild: child,
+                  replyPath: [ThreadId.make(manager.threadId), ThreadId.make(child.threadId)],
+                  sender: { id: child.threadId, title: child.title },
+                  text: "Ready for review.",
+                  createdAt: TEST_NOW,
+                }),
+                { startImmediately: true },
+              );
+              yield* remote.stop(child, { archive: false });
+              return delivery;
+            }),
+          );
+          expect(yield* Fiber.join(waiting)).toBe(false);
+          expect(Option.getOrThrow(yield* store.get(child.threadId)).inFlight).toBeNull();
+          expect(Option.getOrThrow(yield* store.get(manager.threadId))).toEqual(manager);
+          expect(h.appended).toEqual([]);
+        }),
+      );
+    }),
+  );
+
   it.effect("rejects a replacement manager even when it has the same result receipt", () =>
     Effect.gen(function* () {
       const h = harness();

@@ -225,6 +225,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       const title = `${record.title} (on ${record.machineLabel})`;
       return yield* queueManagerResult(store, engine, resolved.manager, {
         pushId,
+        linkedChild: record,
         replyPath: [
           ...(request.replyPath ??
             (resolved.manager.threadId === request.replyTo && !idSuffix
@@ -326,6 +327,18 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   ) {
     const request = record.inFlight;
     if (request === null) return;
+    const complete = update(record, (current) =>
+      current.stoppingAt || current.inFlight?.messageId !== request.messageId
+        ? current
+        : {
+            ...current,
+            inFlight: null,
+            lastPhase:
+              verdict.outcome.kind === "finished"
+                ? remotePhase({ thread: view, reachable: true, requestPending: false })
+                : "failed",
+          },
+    );
     if (!request.suppressed && !request.noResult) {
       let outcome = verdict.outcome;
       const key = agentPushId(record.threadId, request.messageId);
@@ -465,18 +478,15 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         wait.notified = true;
         return;
       }
-      const delivered = yield* deliver(record, request, recipient, outcome, text, "", resultTurnId);
-      if (!delivered) return;
+      const delivery = deliver(record, request, recipient, outcome, text, "", resultTurnId);
+      // Return the effect to the caller so the child lock is released before
+      // waiting for its manager. Admission rechecks both records under lock.
+      if (recipient.manager && !managerResultBlocked(recipient.manager, key)) {
+        return delivery.pipe(Effect.flatMap((accepted) => (accepted ? complete : Effect.void)));
+      }
+      if (!(yield* delivery)) return;
     }
-    // Keep the agent open for follow-ups until its manager or coordinator settles it.
-    yield* update(record, (current) => ({
-      ...current,
-      inFlight: null,
-      lastPhase:
-        verdict.outcome.kind === "finished"
-          ? remotePhase({ thread: view, reachable: true, requestPending: false })
-          : "failed",
-    }));
+    yield* complete;
   });
 
   const markLost = Effect.fn("RemoteAgentBridge.markLost")(function* (
@@ -668,7 +678,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         thread.updatedAt,
       );
       if (verdict?.kind === "done") {
-        yield* withRemoteAgentLock(
+        const deferredDelivery = yield* withRemoteAgentLock(
           record.threadId,
           Effect.gen(function* () {
             const current = Option.getOrNull(yield* store.get(record.threadId));
@@ -677,9 +687,10 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
               !current.stoppingAt &&
               current.inFlight?.messageId === request?.messageId
             )
-              yield* finishRequest(current, thread, verdict);
+              return yield* finishRequest(current, thread, verdict);
           }),
         );
+        if (deferredDelivery) yield* deferredDelivery;
         continue;
       }
       if (!record.waitId && request === null && record.queuedSends.length > 0) {
