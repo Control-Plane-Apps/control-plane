@@ -463,7 +463,7 @@ it.effect("deduplicates one placed manager request across two handlers and a ful
     const attempts: string[] = [];
     const observeDispatch = Effect.gen(function* () {
       const engine = yield* OrchestrationEngineService;
-      const lock = yield* AgentCreateLock;
+      const { lock } = yield* AgentCreateLock;
       return OrchestrationEngineService.of({
         ...engine,
         dispatch: (command, options) =>
@@ -582,6 +582,53 @@ it.effect("deduplicates one placed manager request across two handlers and a ful
       expect(detail.thread.messages).toMatchObject([
         { text: request.message, source: { threadId: manager, replyTo: manager } },
       ]);
+    }).pipe(Effect.provide(server(dir, "home")));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+
+it.effect("a duplicate waiter sees a committed local Stop before the session projection", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "local-waiter-" });
+    yield* Effect.gen(function* () {
+      yield* initializeHome(dir);
+      const engine = yield* OrchestrationEngineService;
+      const link = yield* connect(dir);
+      const attempts: string[] = [];
+      const observed = OrchestrationEngineService.of({
+        ...engine,
+        dispatch: (command, options) =>
+          Effect.gen(function* () {
+            attempts.push(command.type);
+            const receipt = yield* engine.dispatch(command, options);
+            if (command.type === "thread.turn.start")
+              yield* engine.dispatch({
+                type: "thread.session.stop",
+                commandId: CommandId.make("stop-before-receipt"),
+                threadId: command.threadId,
+                createdAt: TEST_NOW,
+              });
+            return receipt;
+          }),
+      });
+      const client = yield* link.home(toolsFor("home", coordinator)).pipe(
+        Effect.provideService(OrchestrationEngineService, observed),
+      );
+      const submit = link.home(client.create({
+        title: "Review",
+        message: "Check totals",
+        machine: "local",
+        clientRequestId: "local-stop",
+      })).pipe(Effect.result);
+      const results = yield* Effect.all([submit, submit], { concurrency: 2 });
+      expect(results).toContainEqual(expect.objectContaining({
+        success: expect.objectContaining({ created: true }),
+      }));
+      expect(results).toContainEqual(expect.objectContaining({
+        failure: expect.objectContaining({ detail: expect.stringContaining("stopped") }),
+      }));
+      expect(attempts).toEqual(["thread.create", "thread.turn.start"]);
     }).pipe(Effect.provide(server(dir, "home")));
   }).pipe(Effect.provide(NodeServices.layer)),
 );
