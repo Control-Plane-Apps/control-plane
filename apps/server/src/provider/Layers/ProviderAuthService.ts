@@ -33,6 +33,7 @@ export const makeProviderAuthService = Effect.gen(function* () {
   const stopSessions = Effect.fn("ProviderAuthService.stopSessions")(function* (
     instanceId: ProviderInstanceId,
     checkPhase?: Effect.Effect<void, ProviderSetupError>,
+    beforeDispatch?: Effect.Effect<boolean>,
   ) {
     const bindings = yield* directory.listBindings().pipe(
       Effect.mapError(
@@ -62,7 +63,7 @@ export const makeProviderAuthService = Effect.gen(function* () {
       (threadId) =>
         Effect.gen(function* () {
           if (checkPhase) yield* checkPhase;
-          yield* providers.stopSession({ threadId }).pipe(
+          yield* providers.stopSession({ threadId }, undefined, beforeDispatch).pipe(
             Effect.mapError(
               () =>
                 new ProviderSetupError({
@@ -75,6 +76,7 @@ export const makeProviderAuthService = Effect.gen(function* () {
         }),
       { discard: true },
     );
+    if (checkPhase) yield* checkPhase;
   });
 
   return ProviderAuthService.of({
@@ -128,7 +130,10 @@ export const makeProviderAuthService = Effect.gen(function* () {
           ),
         );
         if (checkPhase) yield* checkPhase;
-        yield* instance.auth.logout(stopSessions(input.instanceId, checkPhase), checkPhase);
+        yield* instance.auth.logout(
+          stopSessions(input.instanceId, checkPhase, input.phaseAuthorized),
+          checkPhase,
+        );
         return true;
       },
     ),

@@ -164,19 +164,24 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
     flow.state = state;
     return SubscriptionRef.set(snapshot, { ownerSessionId: flow.ownerSessionId, state });
   };
-  const stopOwnedProcesses = Effect.suspend(() =>
-    Effect.forEach(
-      Array.from(processes),
-      (owned) =>
-        Effect.gen(function* () {
-          if (owned.startup) {
-            yield* Fiber.interrupt(owned.startup);
-          }
-          yield* owned.stop;
-        }),
-      { discard: true, concurrency: "unbounded" },
-    ),
-  );
+  const stopProcesses = <E>(checkPhase: Effect.Effect<void, E>) =>
+    Effect.suspend(() =>
+      Effect.forEach(
+        Array.from(processes),
+        (owned) =>
+          Effect.gen(function* () {
+            yield* checkPhase;
+            if (owned.startup) {
+              yield* Fiber.interrupt(owned.startup);
+              yield* checkPhase;
+            }
+            yield* owned.stop;
+          }),
+        { discard: true, concurrency: "unbounded" },
+      ),
+    );
+
+  const stopOwnedProcesses = stopProcesses(Effect.void);
 
   const withProcess: AntigravityAuth["withProcess"] = (stop, task) =>
     Effect.uninterruptibleMask((restore) =>
@@ -463,14 +468,27 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
               return currentFlow;
             }),
           );
-          const stopRemaining = Effect.gen(function* () {
-            if (flow?.forwarding) yield* Fiber.interrupt(flow.forwarding);
-            if (flow?.fiber) yield* Fiber.interrupt(flow.fiber);
-            yield* stopOwnedProcesses;
-          });
+          const stopRemaining = <E>(guard: Effect.Effect<void, E>) =>
+            Effect.gen(function* () {
+              if (flow?.forwarding) {
+                yield* guard;
+                yield* Fiber.interrupt(flow.forwarding);
+              }
+              if (flow?.fiber) {
+                yield* guard;
+                yield* Fiber.interrupt(flow.fiber);
+              }
+              yield* stopProcesses(guard);
+            });
           const result = yield* restore(
             Effect.gen(function* () {
-              yield* stopSessions.pipe(Effect.ensuring(stopRemaining));
+              if (checkPhase) {
+                yield* stopSessions;
+                yield* stopRemaining(checkPhase);
+                yield* checkPhase;
+              } else {
+                yield* stopSessions.pipe(Effect.ensuring(stopRemaining(Effect.void)));
+              }
               const runtime = yield* options.makeRuntime({});
               const initialized = yield* runtime.initialize();
               if (!initialized.agentCapabilities?.auth?.logout) {

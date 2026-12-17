@@ -443,6 +443,45 @@ it.layer(NodeServices.layer)("AntigravityAuth", (it) => {
     }),
   );
 
+  for (const boundary of ["refusal", "cleanup", "human"] as const) {
+    it.effect(`phase logout protects owned processes at ${boundary}`, () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const processScope = yield* Scope.make();
+        yield* Effect.addFinalizer(() => Scope.close(processScope, Exit.void));
+        const stop = Effect.gen(function* () {
+          harness.events.push("chat-close");
+          yield* Scope.close(processScope, Exit.void);
+        });
+        yield* harness.auth.withProcess(stop, Effect.void).pipe(Scope.provide(processScope));
+        let current = true;
+        const refusal = new ProviderSetupError({
+          instanceId,
+          operation: "authorizePhaseLogout",
+          detail: "Stopped",
+        });
+        const check = Effect.suspend(() => (current ? Effect.void : Effect.fail(refusal)));
+        const stopSessions = Effect.gen(function* () {
+          if (boundary === "refusal") return yield* refusal;
+          current = false;
+        });
+        const result = yield* harness.auth.controller
+          .logout(stopSessions, boundary === "human" ? undefined : check)
+          .pipe(Effect.exit);
+        if (boundary === "human") {
+          assert.isTrue(Exit.isSuccess(result));
+          assert.include(harness.events, "chat-close");
+          assert.include(harness.events, "logout");
+        } else {
+          assert.isTrue(Exit.isFailure(result));
+          assert.deepEqual(harness.events, []);
+          assert.deepEqual(harness.catalog(), ["previous-account-model"]);
+        }
+        yield* harness.auth.withProcess(Effect.void, Effect.void).pipe(Effect.scoped);
+      }),
+    );
+  }
+
   it.effect("rechecks phase authority after logout initialization", () =>
     Effect.gen(function* () {
       let current = true;
