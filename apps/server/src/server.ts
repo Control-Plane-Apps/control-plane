@@ -87,6 +87,7 @@ import { CheckpointReactorLive } from "./orchestration/Layers/CheckpointReactor.
 import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletionReactor.ts";
 import * as ThreadSettlementReactor from "./orchestration/ThreadSettlementReactor.ts";
 import { admissionLayer } from "./agentMachines/admission.ts";
+import { ManagerPhaseTurnoverLive } from "./orchestration/managerPhaseTurnover.ts";
 import { AgentMachineLinkRenewalLive, AgentMachinesLive } from "./agentMachines/AgentMachines.ts";
 import { RemoteAgentBridgeLive } from "./agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgentsLive } from "./agentMachines/RemoteAgents.ts";
@@ -291,7 +292,11 @@ const BaseReactorLayerLive = Layer.empty.pipe(
       MemoryLedgerSyncLive.pipe(Layer.provide(MemoryLedger.layer)),
     ).pipe(
       Layer.provideMerge(ReachLive),
-      Layer.provideMerge(AgentMachinesLive.pipe(Layer.provide(ServerSecretStore.layer))),
+      Layer.provideMerge(
+        AgentMachinesLive.pipe(
+          Layer.provide(Layer.mergeAll(ServerSecretStore.layer, ManagerPhaseTurnoverLive)),
+        ),
+      ),
     ),
   ),
   Layer.provideMerge(AgentCompletionReactor.layer),
