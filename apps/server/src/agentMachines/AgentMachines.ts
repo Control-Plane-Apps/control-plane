@@ -347,6 +347,7 @@ const make = Effect.gen(function* () {
       baseUrl: string;
       token: string;
       config: AgentMachineConfig;
+      managerLink: boolean;
     }) => Effect.Effect<A, PeerError, HttpClient.HttpClient>,
     freshIdentity = false,
     operation: "machine" | "plan" = "machine",
@@ -372,7 +373,14 @@ const make = Effect.gen(function* () {
           remoteManagerV1: descriptor.capabilities.remoteManagerV1 === true,
         });
       }
-      const result = yield* use({ baseUrl: config.baseUrl, token: stored.value.token, config });
+      const result = yield* use({
+        baseUrl: config.baseUrl,
+        token: stored.value.token,
+        config,
+        // A tagged link is necessary. The destination still checks the authenticated home.
+        managerLink:
+          stored.value.tagged === true && identities.get(machineId)?.remoteManagerV1 === true,
+      });
       // A plan receipt only confirms the plan endpoint. It cannot clear a
       // shell refusal or establish placement readiness.
       if (operation === "machine") {
@@ -513,31 +521,34 @@ const make = Effect.gen(function* () {
           shell(id).pipe(
             Effect.flatMap((snapshot) =>
               Effect.gen(function* () {
-                const match = matchPeerProject(
-                  project,
-                  snapshot.projects,
-                  settings.mode === "priority",
-                );
+                const projects = project.manager
+                  ? snapshot.projects.filter((peer) => peer.assistant == null)
+                  : snapshot.projects;
+                const match = matchPeerProject(project, projects, settings.mode === "priority");
                 if (match.kind === "matched") peerProjectIds.set(id, match.projectId);
                 let capacity: Offer | null = null;
                 let reason = ineligibleReason(match, project.title);
                 if (match.kind === "matched") {
-                  const peer = snapshot.projects.find((entry) => entry.id === match.projectId);
+                  const peer = projects.find((entry) => entry.id === match.projectId);
                   const instanceId = peer?.defaultModelSelection?.instanceId ?? baseInstanceId;
                   const result = yield* Effect.result(
-                    withPeer(id, ({ baseUrl, token, config }) =>
-                      !config.enabled
-                        ? Effect.fail(new PeerError({ kind: "rejected", detail: "Machine disabled." }))
-                        : fetchPeerReadiness(
-                        baseUrl,
-                        token,
-                        match.projectId,
-                        instanceId,
-                        project.requestedModel ??
-                          peer?.defaultModelSelection?.model ??
-                          project.baseModel?.model,
-                        project.estimate,
-                      ),
+                    withPeer(
+                      id,
+                      ({ baseUrl, token, config, managerLink }) =>
+                        !config.enabled
+                          ? Effect.fail(
+                              new PeerError({ kind: "rejected", detail: "Machine disabled." }),
+                            )
+                          : fetchPeerReadiness(
+                              baseUrl,
+                              token,
+                              match.projectId,
+                              instanceId,
+                              project.requestedModel ??
+                                peer?.defaultModelSelection?.model ??
+                                project.baseModel?.model,
+                              project.estimate,
+                            ).pipe(Effect.map((ready) => ({ ...ready, managerLink }))),
                       project.manager === true,
                     ),
                   );
@@ -557,7 +568,7 @@ const make = Effect.gen(function* () {
                     const offer = result.success.capacity;
                     if (offer?.environmentId === id)
                       capacity = project.manager
-                        ? { ...offer, managerCapable: identities.get(id)?.remoteManagerV1 === true }
+                        ? { ...offer, managerCapable: result.success.managerLink }
                         : offer;
                     else
                       reason ??= offer

@@ -1230,17 +1230,71 @@ describe("AgentMachines.placementInputs", () => {
     );
   });
 
+  it.effect("skips coordinator Projects only for managers and refuses untagged manager links", () =>
+    Effect.gen(function* () {
+      const bare = { ...peerProject, assistant: null };
+      const owned = { ...peerProject, id: ProjectId.make("owned") };
+      for (const projects of [[peerProject], [bare], [owned, bare]]) {
+        const h = planHarness({
+          projects,
+          descriptor: { ...descriptorBody(), capabilities: { remoteManagerV1: true } },
+        });
+        yield* h.run(
+          Effect.gen(function* () {
+            const machines = yield* AgentMachines;
+            const select = (manager: boolean, requested?: string) =>
+              Effect.gen(function* () {
+                const inputs = yield* machines.placementInputs(
+                  { ...project, manager, baseModel: codex },
+                  { requested },
+                );
+                const candidates = inputs.candidates.map((candidate) =>
+                  candidate.id === "local"
+                    ? {
+                        ...candidate,
+                        ineligibleReason: null,
+                        capacity: {
+                          environmentId: "env-home",
+                          machine: "Mac16,1",
+                          hostCapability: "development" as const,
+                          managerCapable: true,
+                          expiresAt: 10000,
+                          headroom: 1,
+                        },
+                      }
+                    : candidate,
+                );
+                return placeAgent({ ...inputs, candidates, manager, requested, now: 0 });
+              });
+            yield* storeToken();
+            expect(yield* select(true)).toMatchObject({ machineId: "local" });
+            expect(yield* select(true, "env-mini")).toMatchObject({ kind: "rejected" });
+            yield* storeIssuedToken(0);
+            if (projects[0] === peerProject) {
+              expect(yield* select(true)).toMatchObject({ machineId: "local" });
+              expect(yield* select(true, "env-mini")).toMatchObject({ kind: "rejected" });
+              expect(yield* select(false)).toMatchObject({ machineId: "env-mini" });
+            } else {
+              expect(yield* select(true)).toMatchObject({ machineId: "env-mini" });
+              expect(yield* select(true, "env-mini")).toMatchObject({ machineId: "env-mini" });
+            }
+          }),
+        );
+      }
+    }),
+  );
+
   it.effect("refreshes remote manager support even while the identity is cached", () => {
     const h = harness({
       placement: {
         agentPlacement: { mode: "balanced", machines: linkedMini.agentPlacement.machines },
       },
-      peer: makePeer({ codexReady: true }),
+      peer: makePeer({ codexReady: true, projects: [{ ...peerProject, assistant: null }] }),
     });
     return h.run(
       Effect.gen(function* () {
         const machines = yield* AgentMachines;
-        yield* storeToken();
+        yield* storeIssuedToken(0);
         for (const supported of [false, true, false]) {
           h.peer.state.descriptor.capabilities = supported ? { remoteManagerV1: true } : {};
           const inputs = yield* machines.placementInputs(
