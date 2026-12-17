@@ -100,7 +100,6 @@ const isRemoteManager = (record: RemoteAgentRecord) =>
 type Manager = ValidatedPlacedManager | {
   readonly invocation: McpInvocationContext.McpInvocationScope;
   readonly environmentId: McpInvocationContext.McpInvocationScope["environmentId"];
-  readonly revalidate: Effect.Effect<void, AgentsUnavailableError | AgentToolFailedError>;
   readonly caller: OrchestrationThreadShell;
   readonly project: OrchestrationProjectShell;
   readonly role: AgentManagerRole;
@@ -189,8 +188,6 @@ export const makeAgentHandlers = Effect.gen(function* () {
       }),
     );
 
-  const requireCurrentManager = (manager: Manager) => manager.revalidate;
-
   const localManager = Effect.fnUntraced(function* (threadId: ThreadId) {
     const caller = yield* snapshots.getThreadShellById(threadId).pipe(Effect.mapError(readFailed));
     if (Option.isNone(caller) || caller.value.archivedAt != null)
@@ -219,19 +216,28 @@ export const makeAgentHandlers = Effect.gen(function* () {
     const invocation = yield* McpInvocationContext.requireMcpCapability("agents").pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, scope.value),
     );
-    const original = yield* localManager(invocation.threadId);
-    const revalidate = Effect.gen(function* () {
-      const current = yield* localManager(invocation.threadId);
-      if (
-        current.project.id !== original.project.id ||
-        current.caller.createdAt !== original.caller.createdAt ||
-        current.caller.runtimeMode !== original.caller.runtimeMode ||
-        current.role !== original.role ||
-        (current.role === "standing" && current.caller.pinnedAt !== original.caller.pinnedAt)
-      )
-        return yield* new AgentsUnavailableError();
-    });
-    return { ...original, invocation, environmentId: invocation.environmentId, revalidate } satisfies Manager;
+    const local = yield* localManager(invocation.threadId);
+    return { ...local, invocation, environmentId: invocation.environmentId } satisfies Manager;
+  });
+
+  const requireCurrentManager = Effect.fnUntraced(function* (original: Manager) {
+    const current = yield* requireManager();
+    if (
+      current.environmentId !== original.environmentId ||
+      current.project.id !== original.project.id ||
+      current.caller.id !== original.caller.id ||
+      current.caller.createdAt !== original.caller.createdAt ||
+      current.caller.runtimeMode !== original.caller.runtimeMode ||
+      current.role !== original.role ||
+      (current.role === "standing" && current.caller.pinnedAt !== original.caller.pinnedAt) ||
+      (current.invocation === null
+        ? original.invocation !== null ||
+          current.machineId !== original.machineId ||
+          current.peerProjectId !== original.peerProjectId
+        : original.invocation === null)
+    )
+      return yield* new AgentsUnavailableError();
+    return current;
   });
 
   const lifecycleOptions = (manager: Manager, archive: boolean) => ({
@@ -349,7 +355,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
     manager: Manager,
     agent: OrchestrationThreadShell,
   ) {
-    yield* requireCurrentManager(manager);
+    const current = yield* requireCurrentManager(manager);
     const thread = Option.getOrNull(
       yield* snapshots.getThreadShellById(agent.id).pipe(Effect.mapError(readFailed)),
     );
@@ -357,7 +363,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
       !thread ||
       thread.archivedAt != null ||
       thread.createdAt !== agent.createdAt ||
-      !(yield* managesThread(manager, [thread]))(thread)
+      !(yield* managesThread(current, [thread]))(thread)
     )
       return yield* new NotYourAgentError({ agent: agent.id });
     return thread;
@@ -478,8 +484,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
         let createdHere = false;
         let dispatchedTo: string | undefined;
         const attempt = Effect.gen(function* () {
-          if (retrying) yield* initial.revalidate;
-          const manager = initial;
+          const manager = retrying ? yield* requireCurrentManager(initial) : initial;
           const { caller, project } = manager;
           if (pin && manager.role !== "coordinator")
             return yield* new StandingAgentNotAllowedError();
@@ -537,7 +542,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
                         detail: "The original local agent is no longer available.",
                       });
                     if (Option.isSome(existing)) {
-                      yield* manager.revalidate;
+                      yield* requireCurrentManager(manager);
                       if (existing.value.title !== input.title) {
                         return yield* new ClientRequestIdConflictError({
                           clientRequestId: requestId,
