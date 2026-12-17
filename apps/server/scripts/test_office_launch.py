@@ -17,12 +17,12 @@ SAMPLE = dict(safe=True, generation=GEN, mode="idle", monotonic=101, controllerM
               pressure={"cpu.some": 1, "memory.some": 0, "memory.full": 0, "io.full": .2})
 
 
-class Replaced(Exception):
+class Replaced(BaseException):
     pass
 
 
 class Boundary(unittest.TestCase):
-    def attempt(self, phase, changes=None, fail_at=None):
+    def attempt(self, phase, changes=None, fail_at=None, host="office-1"):
         args = [phase, ".3", "1", "--", "git" if phase == "checkout" else "vitest", "arg"]
         samples = [SAMPLE.copy() for _ in range(5)]
         for i, delta in (changes or {}).items():
@@ -54,7 +54,7 @@ class Boundary(unittest.TestCase):
             self.assertEqual(argv[1:4], [".3", "1", "--"])
             client.launch(argv[9:], argv[8], {})
 
-        with patch.object(client.socket, "gethostname", return_value="office-1"), \
+        with patch.object(client.socket, "gethostname", return_value=host), patch.object(client, "preflight"), \
                 patch.object(client, "observe", side_effect=samples), \
                 patch.object(client, "helper", helper), patch.object(client, "verify_parent"), \
                 patch.object(client, "broker_guard", guard), \
@@ -96,7 +96,7 @@ class Boundary(unittest.TestCase):
                         broker.fcntl.flock(contender, broker.fcntl.LOCK_EX | broker.fcntl.LOCK_NB)
                     return b""
                 sock.recv.side_effect = disconnect
-                with patch.object(broker, "authorize", return_value=dict(generation=GEN, deadline=1)):
+                with patch.object(broker, "verify_destination"), patch.object(broker, "authorize", return_value=dict(generation=GEN, deadline=1)):
                     broker.guard(sock, 11, 12, {"launchGeneration": GEN}, d, Mock())
                 sock.sendall.assert_called_once()
                 broker.fcntl.flock(contender, broker.fcntl.LOCK_EX | broker.fcntl.LOCK_NB)
@@ -147,7 +147,8 @@ client.socket.gethostname = lambda: 'office-1'
 client.observe = lambda: SAMPLE
 client.helper = lambda: None
 client.verify_parent = lambda args: None
-client.BROKER = sys.argv[1]
+client.preflight = lambda expected: None
+client.broker.Profile.address = property(lambda self: sys.argv[1])
 sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
     sys.executable, '-B', '-c', 'import sys; open(sys.argv[1], "a").write("x")', sys.argv[3]]))
 """
@@ -169,7 +170,7 @@ sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
                                 request = json.loads(peer.recv(256))
                                 self.assertEqual(request, {"launchGeneration": GEN})
                                 proof = dict(generation=GEN, deadline=time.monotonic() + (.5 if allowed else -1))
-                                with patch.object(broker, "authorize", return_value=proof):
+                                with patch.object(broker, "verify_destination"), patch.object(broker, "authorize", return_value=proof):
                                     broker.guard(peer, 10, 1, request, Mock(STATE=root), Mock())
                         except Exception as error:
                             errors.append(error)
@@ -183,3 +184,96 @@ sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
                     self.assertFalse(errors, errors)
                     self.assertEqual(result.returncode, 0 if allowed else 75, result.stderr)
                     self.assertEqual(marker.read_text() if marker.exists() else "", "x" if allowed else "")
+
+    def test_profiles_and_parent_reservation(self):
+        for host, machine, key in (("Office-1", "Office-1", "office1"),
+                                   ("Office-2", "Office-2", "nickpc"),
+                                   ("NICKPC", "Office-2", "nickpc")):
+            with self.subTest(host=host), patch.object(client.socket, "gethostname", return_value=host):
+                self.assertEqual(len(self.attempt("checkout", host=host)), 1)
+                self.assertFalse(self.attempt("setup", {4: {"generation": "ee"*16}}, host=host))
+                local = broker.profile()
+                self.assertEqual(client.helper_path(local), f"/home/cpagent/.local/bin/{machine.lower()}-capacity")
+                self.assertEqual(local.status, Path(f"/run/{key}-memory/status.json"))
+                self.assertEqual(local.address, f"/run/{key}-reserve.sock")
+                self.assertEqual(local.directory, Path(f"/usr/local/lib/{key}-memory"))
+                args = ["test", ".3", "1", "--", "true"]
+                command = [b"python3", bytes(local.directory / "memcap"), b".3", b"1", b"--"]
+                def text(path):
+                    return "1 (test) S 20" if path.name == "stat" else client.SERVICE
+                with patch.object(Path, "read_text", text), patch.object(Path, "stat", return_value=Mock(st_uid=1)), \
+                        patch.object(Path, "read_bytes", lambda path: b"\0".join(command)):
+                    client.verify_parent(args)
+                    self.assertEqual(broker.parent_watchdog(10, 1), (20, 322122548))
+                    command[1] = (b"/usr/local/lib/nickpc-memory/memcap" if key == "office1"
+                                  else b"/usr/local/lib/office1-memory/memcap")
+                    with self.assertRaises(ValueError):
+                        client.verify_parent(args)
+                    with self.assertRaises(ValueError):
+                        broker.parent_watchdog(10, 1)
+        with patch.object(client.socket, "gethostname", return_value="foreign"), self.assertRaises(ValueError):
+            broker.profile()
+
+    def test_broker_rejects_cross_host_before_lock(self):
+        for host in ("office-1", "nickpc"):
+            with patch.object(client.socket, "gethostname", return_value=host):
+                local = broker.profile()
+                d = Mock(STATUS=local.status, STATE=Path(f"/var/lib/{local.key}-ci"),
+                         ACTIVE=Path(f"/etc/{local.key}-memory/active"),
+                         HOLD=Path(f"/run/{local.key}-release-hold"))
+                sock = Mock()
+                sock.getsockname.return_value = local.address
+                with patch.object(broker, "__file__", str(local.directory / "office_launch_broker.py")):
+                    broker.verify_destination(sock, d)
+                    for field in ("STATE", "STATUS", "ACTIVE", "HOLD"):
+                        with patch.object(d, field, Path("/foreign")), self.assertRaises(ValueError):
+                            broker.verify_destination(sock, d)
+                    sock.getsockname.return_value = "/run/foreign-reserve.sock"
+                    with self.assertRaises(ValueError):
+                        broker.verify_destination(sock, d)
+
+    def test_read_only_preflight(self):
+        import hashlib
+        hook = b"".join(line[1:] for line in Path(__file__).with_name("office-121c-launch.patch")
+                        .read_bytes().splitlines(keepends=True) if line.startswith(b"+ "))
+        for host in ("office-1", "office-2", "nickpc"):
+            with patch.object(client.socket, "gethostname", return_value=host):
+                local = broker.profile()
+                root = local.directory
+                other = "Office-1" if local.machine == "Office-2" else "Office-2"
+                files = {root / "broker.py": hook, root / "demand.py": b"controller"}
+                wrapper = local.address.encode() + b" " + bytes(root / "memcap")
+                digest = hashlib.sha256(files[root / "demand.py"]).hexdigest()
+                with patch.object(client, "__file__", str(root / "office_launch.py")), \
+                        patch.object(client.office, "__file__", str(root / "agent_capacity_office.py")), \
+                        patch.object(broker, "__file__", str(root / "office_launch_broker.py")), \
+                        patch.dict(client.office.HOSTS, {local.machine: (local.key, "", digest)}), \
+                        patch.object(client.office, "trusted") as trust, \
+                        patch.object(client.office, "read", side_effect=files.__getitem__), \
+                        patch.object(Path, "is_file", return_value=True), \
+                        patch.object(Path, "read_bytes", return_value=wrapper) as read, \
+                        patch.object(client.os, "access", return_value=True), \
+                        patch.object(client, "run") as run, patch.object(client, "helper") as helper, \
+                        patch.object(client.socket, "socket") as sock, redirect_stderr(io.StringIO()):
+                    def check(machine=local.machine):
+                        return client.main(["--preflight", machine])
+                    self.assertEqual(check(), 0)
+                    trust.assert_any_call(Path(local.address), client.stat.S_ISSOCK)
+                    self.assertEqual(check(other), 75)
+                    with patch.object(broker, "__file__", "/foreign/office_launch_broker.py"):
+                        self.assertEqual(check(), 75)
+                    with patch.dict(files, {root / "broker.py": b"stock"}):
+                        self.assertEqual(check(), 75)
+                    read.return_value = b"foreign"
+                    self.assertEqual(check(), 75)
+                    read.return_value = wrapper
+                    for missing in (Path(local.address), root / "commitments.py", root / "memcap",
+                                    root / "agent_capacity_office.py", root / "office_launch_broker.py"):
+                        def trusted(path, *args):
+                            if path == missing:
+                                raise FileNotFoundError()
+                        trust.side_effect = trusted
+                        self.assertEqual(check(), 75)
+                    run.assert_not_called()
+                    helper.assert_not_called()
+                    sock.assert_not_called()
