@@ -39,6 +39,9 @@ export const PlacedManagerRequest = Schema.Struct({
 });
 export type PlacedManagerRequest = typeof PlacedManagerRequest.Type;
 
+// Keep the existing service identity independent of the module path.
+const placedManagerRpcKey = "t3/reach/PlacedManagerRpc";
+
 export class PlacedManagerRpc extends Context.Service<
   PlacedManagerRpc,
   (
@@ -46,4 +49,4 @@ export class PlacedManagerRpc extends Context.Service<
     input: PlacedManagerRequest,
     projectId: string,
   ) => Effect.Effect<unknown, Error>
->()("t3/reach/PlacedManagerRpc") {}
+>()(placedManagerRpcKey) {}

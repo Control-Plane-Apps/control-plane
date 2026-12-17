@@ -26,12 +26,16 @@ export interface ManagerAuthority {
   readonly validate: Effect.Effect<ValidatedPlacedManager, AgentsUnavailableError>;
 }
 
+// Keep the existing service identity independent of the module path.
+const placedManagerAuthorityKey = "t3/agents/PlacedManagerAuthority";
+const agentCreateLockKey = "t3/agents/AgentCreateLock";
+
 /** Dispatch rechecks this capability before enqueue. It is never a wire field. */
 export class PlacedManagerAuthority extends Context.Service<
   PlacedManagerAuthority,
   ManagerAuthority
->()("t3/agents/PlacedManagerAuthority") {}
+>()(placedManagerAuthorityKey) {}
 
 export class AgentCreateLock extends Context.Service<AgentCreateLock, Semaphore.Semaphore>()(
-  "t3/agents/AgentCreateLock",
+  agentCreateLockKey,
 ) {}
