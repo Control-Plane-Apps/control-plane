@@ -75,6 +75,7 @@ const makeHarness = Effect.fn("makeAntigravityAdapterHarness")(function* (option
   readonly holdCancel?: boolean;
   readonly holdClose?: boolean;
   readonly holdDispatch?: boolean;
+  readonly configure?: (step: "model" | "mode") => Effect.Effect<void>;
 }) {
   const runtimeEvents = yield* Queue.unbounded<AcpSessionRuntimeEvent>();
   const canonicalEvents = yield* Queue.unbounded<ProviderRuntimeEvent>();
@@ -172,11 +173,13 @@ const makeHarness = Effect.fn("makeAntigravityAdapterHarness")(function* (option
           controls.failModel = false;
           return yield* AcpErrors.AcpRequestError.invalidParams("Native model selection failed.");
         }
+        if (options?.configure) yield* options.configure("model");
         currentModel = model;
       }),
     setMode: (mode) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         calls.push(`mode:${mode}`);
+        if (options?.configure) yield* options.configure("mode");
         return {};
       }),
     getEvents: () => Stream.fromQueue(runtimeEvents),
@@ -674,6 +677,69 @@ it.layer(layer)("AntigravityAdapter", (it) => {
       });
     }),
   );
+
+  for (const wait of ["queue", "model", "mode"] as const) {
+    it.effect(
+      `withholds a stopped fallback after waiting for ${wait} and accepts human input`,
+      () =>
+        Effect.gen(function* () {
+          const waiting = yield* Deferred.make<void>();
+          const resume = yield* Deferred.make<void>();
+          let armed = false;
+          const h = yield* makeHarness({
+            configure: (step) =>
+              armed && step === wait
+                ? Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Deferred.await(resume)))
+                : Effect.void,
+          });
+          yield* h.adapter.startSession({
+            threadId,
+            cwd: process.cwd(),
+            runtimeMode: "approval-required",
+          });
+          const first = yield* h.adapter
+            .sendTurn({ threadId, input: "Long work" })
+            .pipe(Effect.forkChild);
+          const initial = yield* h.nextPrompt;
+          armed = true;
+          let allowed = true;
+          const fallback = yield* h.adapter
+            .sendTurn(
+              {
+                threadId,
+                input: "Fallback",
+                modelSelection: { instanceId, model: nativeAlternative },
+              },
+              Effect.sync(() => allowed),
+            )
+            .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+          if (wait === "queue") {
+            allowed = false;
+            yield* h.adapter.interruptTurn(threadId);
+          } else {
+            yield* Deferred.succeed(initial.result, { stopReason: "end_turn" });
+            yield* Deferred.await(waiting);
+            allowed = false;
+            yield* Deferred.succeed(resume, undefined);
+          }
+          yield* Fiber.join(first);
+          const outcome = yield* Effect.raceFirst(Fiber.join(fallback), h.nextPrompt);
+          expect(outcome).toMatchObject({
+            _tag: "ProviderAdapterRequestError",
+            method: "session/prompt",
+          });
+          expect(h.hasActivePrompt()).toBe(false);
+          const human = yield* h.adapter
+            .sendTurn({ threadId, input: "Human note" })
+            .pipe(Effect.forkChild);
+          const next = yield* h.nextPrompt;
+          expect(next.index).toBe(2);
+          expect(next.content[0]).toEqual({ type: "text", text: "Human note" });
+          yield* Deferred.succeed(next.result, { stopReason: "end_turn" });
+          yield* Fiber.join(human);
+        }),
+    );
+  }
 
   it.effect("Stop still cancels the running turn and then starts the queued message", () =>
     Effect.gen(function* () {

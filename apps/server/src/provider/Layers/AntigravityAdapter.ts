@@ -206,7 +206,12 @@ interface SessionContext {
   readonly turns: Array<{ id: TurnId; items: Array<unknown> }>;
   session: ProviderSession;
   activeTurnId: TurnId | undefined;
-  promptFiber: Fiber.Fiber<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError> | undefined;
+  promptFiber:
+    | Fiber.Fiber<
+        EffectAcpSchema.PromptResponse,
+        EffectAcpErrors.AcpError | ProviderAdapterRequestError
+      >
+    | undefined;
   generation: number;
   stopped: boolean;
   closed: boolean;
@@ -997,7 +1002,22 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
       }),
     );
 
-  const runTurn: Adapter["sendTurn"] = Effect.fn("AntigravityAdapter.runTurn")(function* (input) {
+  const traceTurn = Effect.fn("AntigravityAdapter.runTurn");
+  const runTurn: Adapter["sendTurn"] = traceTurn(function* (input, beforeDispatch) {
+    const checkDispatch = beforeDispatch?.pipe(
+      Effect.flatMap((allowed) =>
+        allowed
+          ? Effect.void
+          : Effect.fail(
+              new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "session/prompt",
+                detail: "Approved phase stopped or ownership changed before prompt dispatch.",
+              }),
+            ),
+      ),
+    );
+    if (checkDispatch) yield* checkDispatch;
     const context = yield* requireSession(input.threadId);
     if (input.modelSelection && input.modelSelection.instanceId !== options.instanceId) {
       return yield* new ProviderAdapterValidationError({
@@ -1103,8 +1123,10 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             updatedAt: yield* nowIso,
           };
           const dispatched = yield* Deferred.make<void>();
-          const fiber = yield* context.runtime
-            .prompt(
+          // Recheck inside the prompt fiber after all queue and configuration waits.
+          const fiber = yield* Effect.gen(function* () {
+            if (checkDispatch) yield* checkDispatch;
+            return yield* context.runtime.prompt(
               {
                 prompt: [
                   ...prompt,
@@ -1120,8 +1142,8 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                 ],
               },
               { dispatched },
-            )
-            .pipe(Effect.forkIn(context.scope));
+            );
+          }).pipe(Effect.forkIn(context.scope));
           context.promptFiber = fiber;
           // Fiber.join can skip a scope-close waiter when the child is interrupted.
           // Unwrap the Exit after Fiber.await returns.
@@ -1196,7 +1218,8 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
   // A message during a running turn waits for that turn to settle, then starts
   // its own. Cancelling to steer lost the turn's work whenever Antigravity was
   // slow to confirm the cancel (the process was then stopped).
-  const sendTurn: Adapter["sendTurn"] = (input) => withTurnQueue(input.threadId, runTurn(input));
+  const sendTurn: Adapter["sendTurn"] = (input, beforeDispatch) =>
+    withTurnQueue(input.threadId, runTurn(input, beforeDispatch));
 
   const interruptTurn: Adapter["interruptTurn"] = (threadId) =>
     Effect.gen(function* () {
