@@ -7,6 +7,7 @@ import {
 import * as NodeSqlite from "node:sqlite";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -18,6 +19,10 @@ import { AGENT_STOP_PREFIX } from "../orchestration/agentProtocol.ts";
 import { CPU_SHORTAGE, MEMORY_SHORTAGE, makeAdmissionRefill } from "./admissionRefill.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+
+class ConflictingAgentRoles extends Data.TaggedError("ConflictingAgentRoles")<{
+  message: string;
+}> {}
 
 const isFailure = Schema.is(Schema.Struct({ requestId: Schema.String }));
 const amount = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
@@ -214,7 +219,7 @@ export const makeAdmission = Effect.gen(function* () {
     const metadata = yield* decodeCreationMetadata(row.original);
     const accounting = metadata.agentExecutionRole;
     if (metadata.remoteManager && accounting !== undefined && accounting !== "manager")
-      return yield* Effect.fail(new Error("Conflicting agent creation roles."));
+      return yield* new ConflictingAgentRoles({ message: "Conflicting agent creation roles." });
     const role: ExecutionRole | undefined = metadata.remoteManager ? "manager" : accounting;
     return { role, estimate: metadata.agentEstimate };
   });
@@ -323,7 +328,7 @@ export const makeAdmission = Effect.gen(function* () {
 export class AgentAdmission extends Context.Service<
   AgentAdmission,
   Effect.Success<typeof makeAdmission>
->()("t3/AgentAdmission") {}
+>()("t3/agentMachines/admission/AgentAdmission") {}
 export const admissionLayer = Layer.effect(AgentAdmission, makeAdmission);
 export const inspectAdmission = Effect.gen(function* () {
   const service = yield* Effect.serviceOption(AgentAdmission);
