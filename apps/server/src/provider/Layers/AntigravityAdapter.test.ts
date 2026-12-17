@@ -1266,6 +1266,29 @@ it.layer(layer)("AntigravityAdapter", (it) => {
     }),
   );
 
+  it.effect("rejects a denied phase stop without closing the human session", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      yield* h.adapter.startSession({
+        threadId,
+        cwd: process.cwd(),
+        runtimeMode: "approval-required",
+      });
+      const denied = yield* h.adapter
+        .stopSession(threadId, undefined, Effect.succeed(false))
+        .pipe(Effect.result);
+      expect(denied).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "ProviderAdapterRequestError", method: "stopSession" },
+      });
+      expect(h.controls.closed).toBe(0);
+      expect(yield* h.adapter.hasSession(threadId)).toBe(true);
+      yield* h.adapter.stopSession(threadId);
+      expect(h.controls.closed).toBe(1);
+      expect(yield* h.adapter.hasSession(threadId)).toBe(false);
+    }),
+  );
+
   it.effect("awaits full process cleanup for concurrent stop requests", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness({ holdClose: true });

@@ -448,10 +448,15 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
       }),
     );
 
-  const stopContext = (context: SessionContext, reason?: "rotation") =>
+  const stopContext = <E = never>(
+    context: SessionContext,
+    reason?: "rotation",
+    checkDispatch?: Effect.Effect<void, E>,
+  ) =>
     context.stopLock
       .withPermit(
         Effect.gen(function* () {
+          if (checkDispatch) yield* checkDispatch;
           if (context.closed) return;
           context.stopped = true;
           yield* Effect.gen(function* () {
@@ -1289,11 +1294,25 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
       yield* Deferred.succeed(pending.response, { answers, result });
     });
 
-  const stopSession: Adapter["stopSession"] = (threadId, reason) =>
-    withThreadLock(
-      threadId,
-      Effect.flatMap(requireSession(threadId), (ctx) => stopContext(ctx, reason)),
+  const stopSession: Adapter["stopSession"] = (threadId, reason, beforeDispatch) => {
+    const checkDispatch = beforeDispatch?.pipe(
+      Effect.flatMap((allowed) =>
+        allowed
+          ? Effect.void
+          : Effect.fail(
+              new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "stopSession",
+                detail: "Approved phase stopped or ownership changed before session stop.",
+              }),
+            ),
+      ),
     );
+    return withThreadLock(
+      threadId,
+      Effect.flatMap(requireSession(threadId), (ctx) => stopContext(ctx, reason, checkDispatch)),
+    );
+  };
   const stopAll: Adapter["stopAll"] = () =>
     Effect.forEach([...sessions.values()], (session) => stopContext(session), { discard: true });
   yield* Effect.addFinalizer(() =>
