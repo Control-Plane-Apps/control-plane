@@ -1,4 +1,3 @@
-import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "@effect/vitest";
@@ -364,9 +363,13 @@ it.layer(NodeServices.layer)("manager phase rollback", (it) => {
       const f = yield* fixture;
       yield* f.acknowledge();
       yield* f.backup();
-      const rename = NodeFS.promises.rename;
+      // Intercept the actual Node rename used by the launcher, outside the Effect filesystem.
+      const { promises } = yield* Effect.promise(() =>
+        vi.importActual<typeof import("node:fs")>("node:fs"),
+      );
+      const rename = promises.rename;
       let attempted = false;
-      const spy = vi.spyOn(NodeFS.promises, "rename").mockImplementation(async (from, to) => {
+      const spy = vi.spyOn(promises, "rename").mockImplementation(async (from, to) => {
         if (to === f.database) {
           attempted = true;
           const writer = new NodeSqlite.DatabaseSync(f.database);

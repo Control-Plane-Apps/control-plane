@@ -4,7 +4,7 @@ import * as NodeModule from "node:module";
 import * as NodeVM from "node:vm";
 import { assert, it } from "@effect/vitest";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
-import { Cause, Context, Effect, Fiber, Option, Schema } from "effect";
+import { Cause, Context, Data, Effect, Fiber, Option, Schema } from "effect";
 
 // The bootstrap is private to the per-connection RPC layer. Run its declarations
 // with disposable dependencies so no transport, Git process or provider starts.
@@ -25,6 +25,8 @@ const AutomaticCheckout = Context.Reference<{ projectId: string } | undefined>(
   { defaultValue: () => undefined },
 );
 
+class GitStepError extends Data.TaggedError("GitStepError")<{ message: string }> {}
+
 function scenario(failure?: "fetch" | "checkout") {
   const events: string[] = [];
   const projectId = "office-project";
@@ -32,7 +34,8 @@ function scenario(failure?: "fetch" | "checkout") {
     Effect.gen(function* () {
       const scope = yield* AutomaticCheckout;
       events.push(step + ":" + scope?.projectId);
-      if (failure === step) return yield* Effect.fail(new Error(step + " refused"));
+      if (failure === step)
+        return yield* Effect.fail(new GitStepError({ message: step + " refused" }));
       return { worktree: { path: "/fixture/worktree", refName: "feature" } };
     });
   const noop = () => Effect.void;

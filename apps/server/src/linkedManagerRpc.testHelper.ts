@@ -1,3 +1,6 @@
+import { ProjectFaviconResolver } from "./project/ProjectFaviconResolver.ts";
+import { TraceDiagnostics } from "./diagnostics/TraceDiagnostics.ts";
+import { ServerSecretStore } from "./auth/ServerSecretStore.ts";
 import { AgentMachines } from "./agentMachines/AgentMachines.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import { AssistantHome } from "./reach/AssistantHome.ts";
@@ -84,6 +87,8 @@ const dependencies = Layer.mergeAll(
       }),
   }),
   Layer.mock(SessionStore.SessionStore)({
+    cookieName: "peer-session",
+    legacyCookieName: undefined,
     recordClientConnection: () => Effect.void,
     markConnected: () => Effect.void,
     markDisconnected: () => Effect.void,
@@ -94,8 +99,14 @@ const dependencies = Layer.mergeAll(
   ServerSettings.layerTest(),
   ServerConfig.layerTest(process.cwd(), { prefix: "manager-rpc-" }),
   SqlitePersistenceMemory,
-  Layer.mock(HttpClient.HttpClient)({}),
-  Layer.mock(AntigravityInstallation)({}),
+  Layer.succeed(
+    HttpClient.HttpClient,
+    HttpClient.make(() => Effect.die("Unexpected HTTP request")),
+  ),
+  Layer.mock(ServerSecretStore)({}),
+  Layer.mock(TraceDiagnostics)({}),
+  Layer.mock(ProjectFaviconResolver)({}),
+  Layer.mock(AntigravityInstallation)({ managedDirectory: "/fixture/antigravity" }),
   Layer.mock(VcsProcess)({}),
   Layer.mock(ProjectionSnapshotQuery.ProjectionSnapshotQuery)({}),
   Layer.mock(ThreadDeletionReactor)({}),
@@ -114,7 +125,7 @@ const dependencies = Layer.mergeAll(
   Layer.mock(PortScanner.PortDiscovery)({}),
   Layer.mock(ProviderRegistry.ProviderRegistry)({}),
   Layer.mock(ModelManifest.ModelManifest)({}),
-  Layer.mock(ProviderMaintenance.ProviderVersionCache)({}),
+  Layer.succeed(ProviderMaintenance.ProviderVersionCache, new Map()),
   Layer.mock(ProviderService.ProviderService)({}),
   Layer.mock(ProviderSessionDirectory.ProviderSessionDirectory)({}),
   Layer.mock(ProviderAuthService)({}),
@@ -140,7 +151,7 @@ const dependencies = Layer.mergeAll(
   Layer.mock(AssistantHome)({}),
   Layer.mock(ProjectCoordinatorMove)({}),
   Layer.mock(AssistantNeedsYou)({}),
-  Layer.mock(MemoryLedger.MemoryLedger)({}),
+  Layer.mock(MemoryLedger.MemoryLedger)({ root: "/fixture/memory" }),
   Layer.mock(HostResources.HostResources)({}),
   Layer.mock(ProcessResourceMonitor.ProcessResourceMonitor)({}),
   Layer.mock(ResourceTelemetry.ResourceTelemetry)({}),

@@ -38,12 +38,15 @@ import {
 import {
   Effect,
   Fiber,
+  Exit,
+  Cause,
   Context,
   Stream,
   Layer,
   Option,
   Queue,
   Schedule,
+  Schema,
   SubscriptionRef,
 } from "effect";
 import { Atom, AtomRegistry } from "effect/unstable/reactivity";
@@ -52,6 +55,13 @@ import * as Socket from "effect/unstable/socket/Socket";
 import { EnvironmentRegistry } from "../../../packages/client-runtime/src/connection/registry.ts";
 import { EnvironmentSupervisor } from "../../../packages/client-runtime/src/connection/supervisor.ts";
 import { makeWsRpcProtocolClient } from "../../../packages/client-runtime/src/rpc/protocol.ts";
+import {
+  BearerConnectionTarget,
+  type SupervisorConnectionState,
+  type PreparedConnection,
+  type NetworkStatus,
+} from "../../../packages/client-runtime/src/connection/model.ts";
+import type { ConnectionCatalogEntry } from "../../../packages/client-runtime/src/connection/catalog.ts";
 import type { RpcSession } from "../../../packages/client-runtime/src/rpc/session.ts";
 import { createThreadEnvironmentAtoms } from "../../../packages/client-runtime/src/state/threadCommands.ts";
 import { dispatchLinkedFrame } from "./linkedManagerRpc.testHelper.ts";
@@ -83,6 +93,7 @@ const EngineLayer = BaseEngineLayer.pipe(
   ),
 );
 
+const decodeFrame = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 type Fork = Fiber.Fiber<unknown, unknown>;
 export const JourneyForks = Context.Reference<{ active: boolean; fibers: Fork[] } | undefined>(
   "test/Sidebar/JourneyForks",
@@ -153,7 +164,10 @@ const startRecording = Effect.fn("startRecording")(function* (
     yield* reactor.drain;
     yield* recorder.release;
     // A finite batch keeps a chain of new forks from extending one pass forever.
-    for (const fiber of forks.fibers.slice()) yield* Fiber.join(fiber);
+    for (const fiber of forks.fibers.slice()) {
+      const exit = yield* Fiber.await(fiber);
+      if (Exit.isFailure(exit)) return yield* Effect.die(Cause.squash(exit.cause));
+    }
     for (const fiber of recorder.completed) {
       if (!forks.fibers.includes(fiber)) return yield* Effect.die("Untracked provider send");
     }
@@ -293,7 +307,7 @@ const destination = Effect.fn("destination")(function* (
   const replies = yield* Queue.unbounded<string>();
   const write: Socket.Writer["write"] = (frame) =>
     typeof frame === "string"
-      ? Effect.sync(() => frames.push(JSON.parse(frame))).pipe(
+      ? Effect.sync(() => frames.push(decodeFrame(frame))).pipe(
           Effect.andThen(dispatchLinkedFrame(linkedEngine, frame)),
           Effect.orDie,
           Effect.flatMap((reply) => Queue.offer(replies, reply)),
@@ -321,10 +335,27 @@ const destination = Effect.fn("destination")(function* (
   );
   const client = yield* makeWsRpcProtocolClient.pipe(Effect.provide(protocol));
   const supervisor = EnvironmentSupervisor.of({
-    target: { environmentId, label: environmentId },
-    state: yield* SubscriptionRef.make({ phase: "connected" }),
+    target: new BearerConnectionTarget({
+      environmentId,
+      label: environmentId,
+      connectionId: environmentId,
+    }),
+    state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+      phase: "connected",
+      desired: true,
+      network: "online",
+      stage: null,
+      attempt: 1,
+      generation: 1,
+      lastFailure: null,
+      retryAt: null,
+    }),
+    prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+    connect: Effect.void,
+    disconnect: Effect.void,
+    retryNow: Effect.void,
     session: yield* SubscriptionRef.make(Option.some({ client } as RpcSession)),
-  } as EnvironmentSupervisor["Service"]);
+  });
 
   return {
     recording,
@@ -394,6 +425,10 @@ const journeyConnections = Effect.fn("journeyConnections")(function* (record?: R
     Layer.merge(
       NodeCrypto.layer,
       Layer.mock(EnvironmentRegistry)({
+        entries: yield* SubscriptionRef.make<ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>>(
+          new Map(),
+        ),
+        networkStatus: yield* SubscriptionRef.make<NetworkStatus>("online"),
         run: (id, effect) => {
           const peer = peers.get(id);
           if (!peer) return Effect.die("Unexpected destination");

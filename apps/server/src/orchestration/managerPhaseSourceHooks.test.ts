@@ -41,7 +41,7 @@ function request() {
   return value;
 }
 function provider(start: boolean) {
-  return decodeProvider({
+  const event = decodeProvider({
     type: start ? "turn.started" : "turn.completed",
     threadId,
     eventId: start ? "start" : "end",
@@ -50,6 +50,9 @@ function provider(start: boolean) {
     createdAt: at,
     payload: start ? {} : { state: "completed" },
   });
+  if (event.type !== "turn.started" && event.type !== "turn.completed")
+    throw new Error("invalid provider event");
+  return event;
 }
 
 it("binds only the original request and matching native turn once", () => {

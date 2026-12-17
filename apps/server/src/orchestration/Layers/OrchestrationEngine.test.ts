@@ -25,6 +25,8 @@ import {
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as Clock from "effect/Clock";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Metric from "effect/Metric";
@@ -78,6 +80,8 @@ import { AgentAdmission, admissionLayer } from "../../agentMachines/admission.ts
 import { ServerEnvironment } from "../../environment/ServerEnvironment.ts";
 import { ServerConfig } from "../../config.ts";
 
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const wallTime = () => Effect.runSync(Clock.currentTimeMillis);
 const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asMessageId = (value: string): MessageId => MessageId.make(value);
 const asTurnId = (value: string): TurnId => TurnId.make(value);
@@ -355,11 +359,11 @@ describe("OrchestrationEngine", () => {
         system.run(system.engine.dispatch(command));
       const demand = { bytes: 1024, millicores: 250 };
       const publish = (state = "admit", age = 0) => {
-        const sampledAt = Date.now() - age;
+        const sampledAt = wallTime() - age;
         return Promise.resolve().then(() =>
           replaceDecision(
             NodePath.join(system.stateDir, "agent-capacity.json"),
-            JSON.stringify({
+            encodeJson({
               boot: "fixture",
               generation: "test",
               machine: "fixture",
@@ -460,11 +464,11 @@ describe("OrchestrationEngine", () => {
             target,
             () => ({
               ...(machine === "Mac16,1"
-                ? mac(Date.now())
-                : office(Date.now(), machine === "Office-2")),
+                ? mac(wallTime())
+                : office(wallTime(), machine === "Office-2")),
               envelope: { bytes: G / 2, millicores: 1000 },
             }),
-            Date.now,
+            wallTime,
           );
         publishHost();
         const transition = {
@@ -475,7 +479,7 @@ describe("OrchestrationEngine", () => {
           mono: 0,
           limits: [],
         };
-        const evidence = office(Date.now());
+        const evidence = office(wallTime());
         expect(() =>
           publishCapacity(
             system.stateDir,
@@ -484,7 +488,7 @@ describe("OrchestrationEngine", () => {
               ...evidence,
               source: { ...evidence.source, before: transition, after: transition },
             }),
-            Date.now,
+            wallTime,
           ),
         ).toThrow();
         await expect(dispatch(start("alpha"))).rejects.toThrow(/unsafe/);
@@ -548,7 +552,7 @@ describe("OrchestrationEngine", () => {
             () => {
               throw new Error("collector unavailable");
             },
-            Date.now,
+            wallTime,
           ),
         ).toThrow();
         await expect(dispatch(start(other))).rejects.toThrow(/unsafe/);
@@ -606,8 +610,8 @@ describe("OrchestrationEngine", () => {
         return sql`INSERT INTO orchestration_events
           (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
           VALUES (${id},'thread',${id},1,${restored ? "thread.history-restored" : "thread.created"},
-            ${now()},'user',${JSON.stringify(restored ? { threadId: id, event } : payload)},
-            ${JSON.stringify(restored ? { historyImport: true } : metadata)})`;
+            ${now()},'user',${encodeJson(restored ? { threadId: id, event } : payload)},
+            ${encodeJson(restored ? { historyImport: true } : metadata)})`;
       };
       yield* insert("direct", false);
       yield* insert("restored", true);
@@ -615,7 +619,7 @@ describe("OrchestrationEngine", () => {
       yield* insert("direct-conflict", false, "worker");
       replaceDecision(
         NodePath.join(stateDir, "agent-capacity.json"),
-        JSON.stringify({
+        encodeJson({
           boot: "fixture",
           generation: "test",
           machine: "fixture",
@@ -655,11 +659,11 @@ describe("OrchestrationEngine", () => {
       bytes: number,
       execution = { worker: true, manager: true, standing: true },
     ) => {
-      const sampledAt = Date.now();
+      const sampledAt = wallTime();
       return Promise.resolve().then(() =>
         replaceDecision(
           NodePath.join(system.stateDir, "agent-capacity.json"),
-          JSON.stringify({
+          encodeJson({
             boot: "fixture",
             generation: "test",
             machine: "fixture",
@@ -1038,11 +1042,11 @@ describe("OrchestrationEngine", () => {
     const manager = (id: string) => ThreadId.make("manager-" + id);
     const demand = { bytes: 1024, millicores: 250 };
     const publish = () => {
-      const sampledAt = Date.now();
+      const sampledAt = wallTime();
       return Promise.resolve().then(() =>
         replaceDecision(
           NodePath.join(system.stateDir, "agent-capacity.json"),
-          JSON.stringify({
+          encodeJson({
             boot: "fixture",
             generation: "test",
             machine: "fixture",

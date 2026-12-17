@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "@effect/vitest";
 import { type OrchestrationProject, ProjectId, type TerminalEvent } from "@t3tools/contracts";
 import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import * as NodeChildProcess from "node:child_process";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as ChildProcess from "effect/unstable/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -18,6 +20,7 @@ beforeEach(() => {
   return () => launch.mockRestore();
 });
 
+const encodeCommand = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 const isProjectSetupScriptOperationError = Schema.is(
   ProjectSetupScriptRunner.ProjectSetupScriptOperationError,
 );
@@ -157,22 +160,19 @@ describe("ProjectSetupScriptRunner", () => {
           return Effect.succeed(() => undefined);
         },
         write: ({ data }) =>
-          Effect.suspend(() => {
-            const output = NodeChildProcess.execFileSync(
-              "/bin/bash",
-              ["-c", data.replaceAll("\r", "\n")],
-              {
-                encoding: "utf8",
-              },
+          Effect.gen(function* () {
+            const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+            const output = yield* spawner.string(
+              ChildProcess.make("/bin/bash", ["-c", data.replaceAll("\r", "\n")]),
             );
-            expect(output.split("\n")[0]).toBe(JSON.stringify(command));
-            return emit({
+            expect(output.split("\n")[0]).toBe(encodeCommand(command));
+            return yield* emit({
               type: "output",
               threadId: "thread-1",
               terminalId: "setup-setup",
               data: output,
             });
-          }),
+          }).pipe(Effect.provide(NodeServices.layer), Effect.orDie),
       };
       return Effect.gen(function* () {
         const runner = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;

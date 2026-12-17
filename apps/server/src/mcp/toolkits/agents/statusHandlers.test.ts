@@ -1877,7 +1877,7 @@ describe("Stalled rows", () => {
     });
     const linked = TestHandlers.pipe(
       Layer.provide(
-        Layer.mock(FileSystem.FileSystem)({
+        FileSystem.layerNoop({
           readDirectory: () => Effect.succeed([]),
           readFileString: () => Effect.succeed(""),
         }),
