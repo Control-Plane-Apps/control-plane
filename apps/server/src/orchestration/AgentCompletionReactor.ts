@@ -711,7 +711,7 @@ export const make = Effect.gen(function* () {
             text: result.text,
             questions,
             blockedManagerId,
-            // Only the coordinator keeps Status, so only its copy asks for an update.
+            // The board may already describe a different request.
             statusNote:
               target === assistant.coordinatorThreadId
                 ? agentStatusReminder(
@@ -722,6 +722,7 @@ export const make = Effect.gen(function* () {
                       : result.outcome.kind === "stopped"
                         ? "stopped"
                         : "failed",
+                    true,
                   )
                 : undefined,
           }),

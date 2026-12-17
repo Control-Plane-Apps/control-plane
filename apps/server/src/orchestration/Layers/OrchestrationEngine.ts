@@ -1,3 +1,4 @@
+import { permitsResultStatusWrite } from "../statusResultGuard.ts";
 import type { ManagerPhaseApproval } from "@t3tools/contracts";
 import {
   recordPhaseEvent,
@@ -419,6 +420,18 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             : Option.none();
         const statusCommand =
           envelope.command.type === "project.status.set" ? envelope.command : null;
+        if (
+          statusCommand &&
+          !(yield* permitsResultStatusWrite(sql, commandReadModel, statusCommand).pipe(
+            Effect.orElseSucceed(() => false),
+          ))
+        ) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: statusCommand.type,
+            detail:
+              "Cannot verify this result against the current request and unchanged Status row. Leave the board unchanged and review unresolved failures or approvals separately.",
+          });
+        }
         const verifiedManager = envelope.manager
           ? yield* placedManagerScope(lineage, commandReadModel, probe, envelope.manager)
           : undefined;
