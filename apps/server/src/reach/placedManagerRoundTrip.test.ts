@@ -10,6 +10,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -21,17 +22,17 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "../agentMachines/AgentMachines.ts";
 import { RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
-import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
+import { RemoteAgentStore, RemoteAgentStoreLive } from "../agentMachines/RemoteAgentStore.ts";
 import { verifiedRemoteManager } from "../agentMachines/remoteManager.ts";
 import {
   makeFakePeer,
-  MemoryRemoteAgentStore,
   RemoteAgentsLocalOnly,
   TEST_NOW,
 } from "../agentMachines/testFixtures.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
+import { AgentCreateLock } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { AgentsToolkitHandlers } from "../mcp/toolkits/agents/handlers.ts";
 import {
   AgentCreateResult,
@@ -39,6 +40,7 @@ import {
   AgentStopResult,
   AgentsToolkit,
 } from "../mcp/toolkits/agents/tools.ts";
+import { agentCreateIds } from "../orchestration/agentProtocol.ts";
 import { AgentLineage } from "../orchestration/agentLineage.ts";
 import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "../orchestration/Layers/ProjectionPipeline.ts";
@@ -102,9 +104,9 @@ const server = (dir: string, machine: string) =>
     ]),
     ServerSettings.layerTest(),
   ).pipe(
-    Layer.provideMerge(MemoryRemoteAgentStore),
+    Layer.provideMerge(RemoteAgentStoreLive),
     Layer.provideMerge(makeSqlitePersistenceLive(`${dir}/${machine}.sqlite`)),
-    Layer.provide(ServerConfig.layerTest(dir, { prefix: "placed-manager-" })),
+    Layer.provide(ServerConfig.layerTest(dir, `${dir}/${machine}`)),
     Layer.provideMerge(NodeServices.layer),
   );
 
@@ -135,8 +137,15 @@ const toolsFor = Effect.fn("toolsFor")(function* (machine: string, threadId: Thr
   };
 });
 
-const connect = Effect.fn("connect")(function* (dir: string) {
-  const peer = yield* Layer.build(server(dir, "peer"));
+const connect = Effect.fn("connect")(function* (
+  dir: string,
+  options?: {
+    readonly peer: Context.Context<Layer.Success<ReturnType<typeof server>>>;
+    readonly requestPrefix: string;
+    readonly beforeReceive?: Effect.Effect<void>;
+  },
+) {
+  const peer = options?.peer ?? (yield* Layer.build(server(dir, "peer")));
   const peerEngine = Context.get(peer, OrchestrationEngineService);
   const peerQuery = Context.get(peer, ProjectionSnapshotQuery);
   // Both command queues and projections are real. Simulate the link and its capability check.
@@ -195,9 +204,10 @@ const connect = Effect.fn("connect")(function* (dir: string) {
         expect(machine.id).toBe("home");
         expect(op).toBe("agent.peers");
         const receive = supportsManage ? host : legacyHost;
+        if (options?.beforeReceive) yield* options.beforeReceive;
         const response = yield* receive({
           op,
-          requestId: `manager-${++calls}`,
+          requestId: `${options?.requestPrefix ?? "manager"}-${++calls}`,
           caller: { ...caller, environmentId: "peer", label: "Peer" },
           input,
         }).pipe(
@@ -232,51 +242,55 @@ const connect = Effect.fn("connect")(function* (dir: string) {
   };
 });
 
+const initializeHome = Effect.fn("initializeHome")(function* (dir: string) {
+  const createProject = (projectId: ProjectId) => ({
+    type: "project.create" as const,
+    commandId: CommandId.make("create-" + projectId),
+    projectId,
+    title: "Demo",
+    workspaceRoot: dir,
+    createdAt: TEST_NOW,
+  });
+  const engine = yield* OrchestrationEngineService;
+  yield* engine.dispatch(createProject(homeId));
+  yield* engine.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make("create-coordinator"),
+    projectId: homeId,
+    threadId: coordinator,
+    title: "Coordinator",
+    modelSelection: { instanceId: codex, model: "gpt-5.4" },
+    runtimeMode: "approval-required",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    createdAt: TEST_NOW,
+  });
+  yield* engine.dispatch({
+    type: "project.meta.update",
+    commandId: CommandId.make("mark-coordinator"),
+    projectId: homeId,
+    assistant: { coordinatorThreadId: coordinator },
+  });
+  return createProject;
+});
+
 it.effect("a placed manager delegates and stops only its home children across a peer restart", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const dir = yield* fs.makeTempDirectoryScoped({ prefix: "placed-manager-" });
     const home = yield* Layer.build(server(dir, "home"));
     yield* Effect.gen(function* () {
-      const engine = yield* OrchestrationEngineService;
       const snapshots = yield* ProjectionSnapshotQuery;
       const lineage = yield* AgentLineage;
       const records = yield* RemoteAgentStore;
       const sql = yield* SqlClient.SqlClient;
-      const createProject = (projectId: ProjectId) => ({
-        type: "project.create" as const,
-        commandId: CommandId.make("create-" + projectId),
-        projectId,
-        title: "Demo",
-        workspaceRoot: dir,
-        createdAt: TEST_NOW,
-      });
-      yield* engine.dispatch(createProject(homeId));
-      yield* engine.dispatch({
-        type: "thread.create",
-        commandId: CommandId.make("create-coordinator"),
-        projectId: homeId,
-        threadId: coordinator,
-        title: "Coordinator",
-        modelSelection: { instanceId: codex, model: "gpt-5.4" },
-        runtimeMode: "approval-required",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: null,
-        createdAt: TEST_NOW,
-      });
-      yield* engine.dispatch({
-        type: "project.meta.update",
-        commandId: CommandId.make("mark-coordinator"),
-        projectId: homeId,
-        assistant: { coordinatorThreadId: coordinator },
-      });
+      const createProject = yield* initializeHome(dir);
       const assignment = {
         title: "manager: Review",
         message: "Delegate the review",
         machine: "peer",
         manager: true,
-        standing: true,
       };
       const { manager, child, sibling } = yield* Effect.scoped(
         Effect.gen(function* () {
@@ -376,5 +390,130 @@ it.effect("a placed manager delegates and stops only its home children across a 
       expect((yield* link.peerQuery.getShellSnapshot()).threads.map((t) => t.id)).toEqual([manager]);
       expect((yield* snapshots.getShellSnapshot()).threads).toHaveLength(3);
     }).pipe(Effect.provide(home));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("deduplicates one placed manager request across two handlers and a full restart", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "manager-create-race-" });
+    const request = {
+      title: "Review",
+      message: "Check totals",
+      machine: "local",
+      clientRequestId: "totals-review",
+    };
+    const attempts: string[] = [];
+    const observeDispatch = Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const lock = yield* AgentCreateLock;
+      return OrchestrationEngineService.of({
+        ...engine,
+        dispatch: (command, options) =>
+          Effect.gen(function* () {
+            // Count attempts before the engine can replay a receipt for a duplicate command.
+            attempts.push(command.type);
+            expect(yield* lock.withPermitsIfAvailable(1)(Effect.void)).toEqual(Option.none());
+            return yield* engine.dispatch(command, options);
+          }),
+      });
+    });
+    const receipts = (child: ThreadId) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql`
+          SELECT command_id, status, result_sequence FROM orchestration_command_receipts
+          WHERE aggregate_kind = 'thread' AND aggregate_id = ${child}
+          ORDER BY result_sequence
+        `;
+      });
+
+    const { manager, child, accepted } = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const createProject = yield* initializeHome(dir);
+        const peer = yield* Layer.build(server(dir, "peer"));
+        yield* Context.get(peer, OrchestrationEngineService).dispatch(createProject(peerId));
+        const placement = yield* connect(dir, { peer, requestPrefix: "placement" });
+        const owner = yield* placement.home(toolsFor("home", coordinator));
+        const { threadId: manager } = yield* placement.home(
+          owner.create({
+            title: "Review manager",
+            message: "Delegate the review",
+            machine: "peer",
+            manager: true,
+            standing: true,
+          }),
+        );
+        expect(yield* placement.grant(manager)).toMatchObject({ creatorThreadId: coordinator });
+        const { threadId: standing } = yield* placement.home(
+          owner.create({ title: "Pinned", message: "Inspect", machine: "local", standing: true }),
+        );
+        const snapshots = yield* ProjectionSnapshotQuery;
+        expect(Option.getOrThrow(yield* snapshots.getThreadShellById(standing)).pinnedAt).toBeTruthy();
+        const records = yield* RemoteAgentStore;
+        expect(yield* records.get(standing)).toEqual(Option.none());
+
+        // Each connection builds its own toolkit and home RPC against the same home services.
+        // Hold both requests at the transport boundary until both clients have verified the grant.
+        const ready = yield* Deferred.make<void>();
+        let arrivals = 0;
+        const beforeReceive = Effect.gen(function* () {
+          if (++arrivals === 2) yield* Deferred.succeed(ready, undefined);
+          yield* Deferred.await(ready);
+        });
+        const observed = yield* observeDispatch;
+        const submit = (requestPrefix: string) =>
+          Effect.gen(function* () {
+            const link = yield* connect(dir, { peer, requestPrefix, beforeReceive }).pipe(
+              Effect.provideService(OrchestrationEngineService, observed),
+            );
+            const client = yield* link.destination(toolsFor("peer", manager));
+            return yield* link.destination(client.create(request));
+          });
+        const [first, second] = yield* Effect.all([submit("first"), submit("second")], {
+          concurrency: 2,
+        });
+        expect(arrivals).toBe(2);
+        expect(first.threadId).toBe(second.threadId);
+        expect([first, second].filter((result) => result.created)).toHaveLength(1);
+        expect(attempts).toEqual(["thread.create", "thread.turn.start"]);
+        const child = first.threadId;
+        const ids = agentCreateIds(manager, request.clientRequestId);
+        const accepted = yield* receipts(child);
+        expect(accepted).toMatchObject([
+          { command_id: ids.createCommandId, status: "accepted" },
+          { command_id: ids.startCommandId, status: "accepted" },
+        ]);
+        return { manager, child, accepted };
+      }).pipe(Effect.provide(server(dir, "home"))),
+    );
+
+    // Rebuild both engines, the persisted placement registry and the MCP and Reach handlers.
+    yield* Effect.gen(function* () {
+      expect(yield* receipts(child)).toEqual(accepted);
+      const observed = yield* observeDispatch;
+      const link = yield* connect(dir).pipe(
+        Effect.provideService(OrchestrationEngineService, observed),
+      );
+      const client = yield* link.destination(toolsFor("peer", manager));
+      expect(yield* link.destination(client.create(request))).toMatchObject({
+        threadId: child,
+        created: false,
+      });
+      expect(link.calls()).toBe(1);
+      expect(attempts).toEqual(["thread.create", "thread.turn.start"]);
+      expect(yield* receipts(child)).toEqual(accepted);
+      const sql = yield* SqlClient.SqlClient;
+      expect(yield* sql`
+        SELECT event_type FROM orchestration_events
+        WHERE stream_id = ${child} AND event_type IN ('thread.created', 'thread.turn-start-requested')
+        ORDER BY sequence
+      `).toEqual([{ event_type: "thread.created" }, { event_type: "thread.turn-start-requested" }]);
+      const snapshots = yield* ProjectionSnapshotQuery;
+      const detail = Option.getOrThrow(yield* snapshots.getThreadDetailSnapshot(child));
+      expect(detail.thread.messages).toMatchObject([
+        { text: request.message, source: { threadId: manager, replyTo: manager } },
+      ]);
+    }).pipe(Effect.provide(server(dir, "home")));
   }).pipe(Effect.provide(NodeServices.layer)),
 );
