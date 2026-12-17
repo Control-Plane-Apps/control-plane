@@ -506,6 +506,20 @@ const make = Effect.gen(function* () {
     return view;
   });
 
+  const currentRevision = (latest: RemoteAgentRecord, record: RemoteAgentRecord) =>
+    sameManagedState(latest, record) &&
+    latest.state === "open" &&
+    !latest.waitId &&
+    !latest.stoppingAt &&
+    !latest.handoff &&
+    !latest.preservedMoveWaitId &&
+    !latest.inFlight?.suppressed &&
+    latest.queuedSends[0]?.revisionOf === record.queuedSends[0]?.revisionOf &&
+    sameIdentity(
+      latest.queuedSends[0]?.revisionPlacement,
+      record.queuedSends[0]?.revisionPlacement,
+    );
+
   const verifyRevisionTarget = Effect.fnUntraced(function* (record: RemoteAgentRecord) {
     const shell = yield* machines
       .shell(record.machineId, { fresh: true })
@@ -521,18 +535,8 @@ const make = Effect.gen(function* () {
       view.archivedAt !== null ||
       view.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
       !latest ||
-      !sameManagedState(latest, record) ||
-      latest.state !== "open" ||
-      latest.waitId ||
-      latest.stoppingAt ||
-      latest.handoff ||
-      latest.preservedMoveWaitId ||
-      latest.queuedSends[0]?.revisionOf !== record.queuedSends[0]?.revisionOf ||
-      !sameIdentity(
-        latest.queuedSends[0]?.revisionPlacement,
-        record.queuedSends[0]?.revisionPlacement,
-      ) ||
-      latest.inFlight?.suppressed
+      view.settledAt !== null ||
+      !currentRevision(latest, record)
     )
       return yield* placementChanged();
     return view;
@@ -590,6 +594,15 @@ const make = Effect.gen(function* () {
       if (current.stoppingAt)
         return yield* new RemoteAgentError({ detail: "Stop is pending on this machine." });
       if (current.waitId) return yield* onHold(current);
+      const queued = current.queuedSends.find((item) => item.messageId === input.messageId);
+      if (
+        input.revisionOf &&
+        input.origin === "queue" &&
+        (!queued ||
+          queued.revisionOf !== input.revisionOf ||
+          !sameIdentity(queued.revisionPlacement, placementIdentity(current)))
+      )
+        return yield* placementChanged();
       if (current.resumeCheckpoint) {
         const probe = yield* machines
           .workspace(
@@ -602,10 +615,14 @@ const make = Effect.gen(function* () {
           .pipe(Effect.orElseSucceed(() => null));
         const reason = resumeBlocker(current.resumeCheckpoint, probe);
         if (reason) {
+          if (input.revisionOf) yield* verifyRevisionTarget(current);
           const waitId = `${current.threadId}:${yield* nowIso}`;
           yield* store
             .update(current.threadId, (latest) =>
-              latest.state === "open" && !latest.waitId && latest.resumeCheckpoint
+              latest.state === "open" &&
+              !latest.waitId &&
+              latest.resumeCheckpoint &&
+              (!input.revisionOf || currentRevision(latest, current))
                 ? { ...latest, waitId, workspaceCheckpoint: current.resumeCheckpoint ?? null }
                 : latest,
             )
@@ -646,17 +663,19 @@ const make = Effect.gen(function* () {
           return yield* placementChanged();
         }
       }
-      const queued = current.queuedSends.find((item) => item.messageId === input.messageId);
+      const checkAvailability = (live: PeerThreadView) =>
+        input.answering
+          ? !live.hasPendingApprovals &&
+            !live.hasPendingUserInput &&
+            live.latestTurn?.state === "running" &&
+            live.latestTurn.turnId === input.answerTurnId
+          : !isThreadBusy(live);
       if (input.revisionOf) {
-        if (
-          input.origin === "queue" &&
-          (!queued ||
-            queued.revisionOf !== input.revisionOf ||
-            !sameIdentity(queued.revisionPlacement, placementIdentity(current)))
-        )
-          return yield* placementChanged();
         const live = yield* verifyRevisionTarget(current);
-        if (input.origin === "queue" && isThreadBusy(live)) return;
+        if (!checkAvailability(live)) {
+          if (input.origin === "queue") return;
+          return yield* placementChanged();
+        }
         observedTurn = live.latestTurn?.turnId ?? null;
       }
       const baselineTurnId =
@@ -666,7 +685,7 @@ const make = Effect.gen(function* () {
           .update(record.threadId, (latest) => {
             if (
               input.revisionOf &&
-              (!sameManagedState(latest, current) ||
+              (!currentRevision(latest, current) ||
                 latest.queuedSends[0]?.revisionOf !== input.revisionOf ||
                 !sameIdentity(latest.queuedSends[0]?.revisionPlacement, placementIdentity(current)))
             )
@@ -716,6 +735,9 @@ const make = Effect.gen(function* () {
       if (input.revisionOf && (input.recheckCaller || queued)) {
         // A new baseline is only needed for retries once dispatch was attempted.
         yield* verifyRevisionTarget(current).pipe(
+          Effect.tap((live) =>
+            checkAvailability(live) ? Effect.void : Effect.fail(placementChanged()),
+          ),
           Effect.tapError(() => {
             if (!queued || queued.baselineTurnId !== undefined) return Effect.void;
             return store
@@ -783,6 +805,7 @@ const make = Effect.gen(function* () {
             return Effect.void;
           return store
             .update(record.threadId, (latest) => {
+              if (input.revisionOf && !currentRevision(latest, current)) return latest;
               const receipts = latest.peerReceipts ?? [];
               const refusal = {
                 messageId: input.messageId,
@@ -808,6 +831,7 @@ const make = Effect.gen(function* () {
         const answeredPeerMessageId = input.answering;
         yield* store
           .update(record.threadId, (latest) => {
+            if (input.revisionOf && !currentRevision(latest, current)) return latest;
             if (!latest.inFlight || latest.inFlight.messageId !== current.inFlight?.messageId)
               return latest;
             const receipts = latest.peerReceipts ?? [];
@@ -846,6 +870,7 @@ const make = Effect.gen(function* () {
         .update(record.threadId, (current) => {
           if (
             !samePlacement(current, record) ||
+            (input.revisionOf && !currentRevision(current, record)) ||
             current.stoppingAt ||
             current.handoff ||
             (input.origin === "create" && current.state !== "pending") ||
@@ -1533,7 +1558,10 @@ const make = Effect.gen(function* () {
         (thread) => thread.id === latest.threadId && thread.projectId === latest.peerProjectId,
       );
       if (!view || view.archivedAt !== null) return yield* lostError(latest);
-      if (input.revisionOf && view.createdAt !== (latest.peerCreatedAt ?? latest.createdAt))
+      if (
+        input.revisionOf &&
+        (view.settledAt !== null || view.createdAt !== (latest.peerCreatedAt ?? latest.createdAt))
+      )
         return yield* placementChanged();
       if (managed && !livePlacement(shell, latest)) return yield* placementChanged();
       const request = latest.inFlight;
@@ -1587,6 +1615,12 @@ const make = Effect.gen(function* () {
             const detail = Option.getOrUndefined(
               yield* readView(latest, 2).pipe(Effect.orElseSucceed(() => Option.none())),
             );
+            if (
+              input.revisionOf &&
+              detail &&
+              (detail.thread.createdAt !== view.createdAt || detail.thread.settledAt !== null)
+            )
+              return yield* placementChanged();
             const current = view.latestTurn.turnId;
             if (
               detail &&
@@ -1640,18 +1674,12 @@ const make = Effect.gen(function* () {
               total: Math.min(requested.total, DEFAULT_PEER_MESSAGE_LIMITS.total),
               perSender: Math.min(requested.perSender, DEFAULT_PEER_MESSAGE_LIMITS.perSender),
             };
+        if (input.revisionOf) yield* verifyRevisionTarget(latest);
         const receipt = { messageId, senderThreadId: input.sender.id, text: input.text };
         let decision: PeerBudgetDecision | undefined;
         const saved = yield* store
           .update(record.threadId, (current) => {
-            if (
-              input.revisionOf &&
-              (!sameManagedState(current, latest) ||
-                current.stoppingAt ||
-                current.waitId ||
-                current.handoff)
-            )
-              return current;
+            if (input.revisionOf && !currentRevision(current, latest)) return current;
             if (current.state !== "open" || current.stoppingAt || current.waitId) return current;
             const previous = current.peerReceipts ?? [];
             decision = decidePeerBudget({
@@ -1710,14 +1738,7 @@ const make = Effect.gen(function* () {
         if (input.revisionOf) yield* verifyRevisionTarget(latest);
         const saved = yield* store
           .update(record.threadId, (current) => {
-            if (
-              input.revisionOf &&
-              (!sameManagedState(current, latest) ||
-                current.stoppingAt ||
-                current.waitId ||
-                current.handoff)
-            )
-              return current;
+            if (input.revisionOf && !currentRevision(current, latest)) return current;
             if (
               managed &&
               (!sameManagedState(current, latest) || !canManage(current, input.sender.id, managed))
@@ -1782,8 +1803,8 @@ const make = Effect.gen(function* () {
         return yield* placementChanged();
       if (
         next.revisionOf &&
-        "createdAt" in view &&
-        view.createdAt !== (current.peerCreatedAt ?? current.createdAt)
+        (("settledAt" in view && view.settledAt != null) ||
+          ("createdAt" in view && view.createdAt !== (current.peerCreatedAt ?? current.createdAt)))
       )
         return yield* placementChanged();
       if (
@@ -1919,6 +1940,7 @@ const make = Effect.gen(function* () {
           !detail ||
           detail.thread.id !== record.threadId ||
           detail.thread.projectId !== binding.projectId ||
+          detail.thread.settledAt !== null ||
           detail.thread.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
           detail.thread.archivedAt !== null ||
           detail.thread.deletedAt !== null

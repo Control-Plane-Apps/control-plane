@@ -62,6 +62,7 @@ const createInput = (overrides: Partial<CreateRemoteInput> = {}): CreateRemoteIn
 const harness = (
   options?: FakePeerOptions & {
     bare?: boolean;
+    afterDispatch?: () => Effect.Effect<void>;
     afterWorkspace?: () => void;
     afterShell?: (machineId: string) => void;
   },
@@ -76,6 +77,7 @@ const harness = (
             ...peer.service,
             dispatch: (...args) =>
               peer.service.dispatch(...args).pipe(
+                Effect.tap(() => options.afterDispatch?.() ?? Effect.void),
                 Effect.tap(() =>
                   Effect.sync(() => {
                     const [, command, , manager] = args;
@@ -178,6 +180,10 @@ describe("RemoteAgents.verifyRevision", () => {
               return remote.verifyRevision(child, binding);
             };
             expect(yield* verify(legacy ? TEST_NOW : otherTime)).toBe(true);
+            const details = peer.details.get(child.threadId);
+            peer.details.set(child.threadId, { ...details, settledAt: otherTime });
+            expect(yield* verify(legacy ? TEST_NOW : otherTime)).toBe(false);
+            peer.details.set(child.threadId, { ...details, settledAt: null });
             expect(yield* verify(legacy ? otherTime : TEST_NOW)).toBe(false);
             const replacement = makeRecord(
               legacy ? { createdAt: otherTime } : { peerCreatedAt: TEST_NOW },
@@ -205,6 +211,117 @@ describe("remote revision delivery", () => {
     runtimeMode: "approval-required" as const,
     revisionOf: TurnId.make("edit"),
   };
+  const child = makeRecord({ peerCreatedAt: later });
+  const live = makePeerThread(child.threadId, { createdAt: later });
+  for (const change of ["settled", "peer receipt", "workspace"] as const) {
+    it.effect(`refuses a stale revision before changing ${change}`, () => {
+      const { peer, run } = harness({
+        bare: true,
+        afterShell: () => {
+          if (change !== "settled")
+            peer.threads.set(child.threadId, makePeerThread(child.threadId));
+        },
+      });
+      const record =
+        change === "workspace"
+          ? {
+              ...child,
+              resumeCheckpoint: { root: "/work/acme", branch: "feature", commit: "a".repeat(40) },
+            }
+          : child;
+      peer.threads.set(child.threadId, {
+        ...live,
+        hasPendingApprovals: change === "peer receipt",
+        settledAt: change === "settled" ? later : null,
+      });
+      return run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          yield* store.put(record);
+          yield* Effect.flip(remote.send(record, { ...input, peer: change === "peer receipt" }));
+          expect(yield* store.list).toEqual([record]);
+          expect(peer.commands).toEqual([]);
+        }),
+      );
+    });
+  }
+
+  it.effect("keeps an accepted peer revision queued until the current child is free", () => {
+    const { peer, run } = harness();
+    peer.threads.set(child.threadId, { ...live, hasPendingUserInput: true });
+    return run(
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const remote = yield* RemoteAgents;
+        yield* store.put(child);
+        const result = yield* remote.send(child, { ...input, peer: true });
+        expect(result.queued).toBe(true);
+        const queued = Option.getOrThrow(yield* store.get(child.threadId));
+        expect(queued.peerReceipts).toHaveLength(1);
+        peer.threads.set(child.threadId, live);
+        const settled = { ...live, settledAt: later };
+        yield* Effect.flip(remote.startQueued(queued, settled));
+        expect(peer.commands).toEqual([]);
+        expect(yield* store.list).toEqual([queued]);
+        yield* remote.startQueued(queued, live);
+        expect(peer.commands).toHaveLength(1);
+        expect(Option.getOrThrow(yield* store.get(child.threadId)).queuedSends).toEqual([]);
+      }),
+    );
+  });
+
+  for (const state of ["lost", "settled"] as const) {
+    it.effect(`does not reopen a child marked ${state} during revision dispatch`, () => {
+      let finish = Effect.void;
+      const { peer, run } = harness({ bare: true, afterDispatch: () => finish });
+      peer.threads.set(child.threadId, live);
+      return run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          yield* store.put(child);
+          const terminal = { ...child, state, endedAt: later };
+          finish = store.put(terminal).pipe(Effect.orDie);
+          yield* Effect.result(remote.send(child, input));
+          expect(peer.commands).toHaveLength(1);
+          expect(yield* store.list).toEqual([terminal]);
+        }),
+      );
+    });
+  }
+
+  for (const change of [
+    { hasPendingApprovals: true },
+    { hasPendingUserInput: true },
+    { settledAt: later },
+  ]) {
+    it.effect(`preserves the queued revision on late ${Object.keys(change)[0]}`, () => {
+      let changeOnRead = false;
+      const { peer, run } = harness({
+        bare: true,
+        afterShell: () => {
+          if (changeOnRead) peer.threads.set(child.threadId, { ...live, ...change });
+        },
+      });
+      peer.threads.set(child.threadId, { ...live, hasPendingApprovals: true });
+      return run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          yield* store.put(child);
+          yield* remote.send(child, input);
+          const queued = Option.getOrThrow(yield* store.get(child.threadId));
+          peer.threads.set(child.threadId, live);
+          changeOnRead = true;
+          yield* Effect.result(remote.startQueued(queued, live));
+          expect(peer.commands).toEqual([]);
+          expect(yield* store.list).toEqual([queued]);
+        }),
+      );
+    });
+  }
+
   for (const legacy of [false, true]) {
     const record = makeRecord(legacy ? {} : { peerCreatedAt: later });
     const original = makePeerThread(record.threadId, { createdAt: legacy ? TEST_NOW : later });
@@ -1655,6 +1772,55 @@ describe("RemoteAgents.send and startQueued", () => {
     state: "running" as const,
     guardedAnswer: true as const,
   };
+  it.effect(
+    "rejects a revision steer with replacement detail despite matching turn evidence",
+    () => {
+      const { peer, run } = harness(undefined, [runningEvidence]);
+      peer.threads.set(
+        "remote-1",
+        makePeerThread("remote-1", {
+          latestTurn: {
+            turnId: runningEvidence.turnId,
+            state: "running",
+            requestedAt: TEST_NOW,
+            startedAt: TEST_NOW,
+            completedAt: null,
+            assistantMessageId: null,
+          },
+        }),
+      );
+      return run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          yield* store.put(runningRequest);
+          const question = agentPeerMessageId(sender.id, runningRequest.threadId, "question");
+          yield* sql`INSERT INTO projection_thread_messages
+        (message_id, thread_id, role, text, is_streaming, created_at, updated_at, source_json)
+        VALUES (${question}, ${sender.id}, 'user', 'Which plan?', 0, ${TEST_NOW}, ${TEST_NOW},
+        ${JSON.stringify({ kind: "agent", threadId: runningRequest.threadId })})`;
+          const send = remote.send(runningRequest, {
+            sender,
+            replyTo: sender.id,
+            runtimeMode: "approval-required",
+            text: "Revise",
+            revisionOf: TurnId.make("edit"),
+          });
+          peer.details.set("remote-1", { createdAt: "1970-01-01T00:00:01.000Z" });
+          yield* Effect.result(send);
+          expect(peer.commands).toEqual([]);
+          expect(yield* store.list).toEqual([runningRequest]);
+          peer.details.clear();
+          yield* send;
+          expect(peer.commands).toMatchObject([
+            { message: { source: { answerTurnId: runningEvidence.turnId } } },
+          ]);
+        }),
+      );
+    },
+  );
+
   for (const peerMessage of [false, true]) {
     it.effect(`guards an inferred answer (peer: ${peerMessage})`, () =>
       Effect.gen(function* () {
