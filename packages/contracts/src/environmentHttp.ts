@@ -40,6 +40,7 @@ import {
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
 import {
   ClientOrchestrationCommand,
+  RemoteManagerIdentity,
   ClientThreadTurnStartCommand,
   DispatchResult,
   ModelSelection,
@@ -642,6 +643,17 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
       payload: EnvironmentOrchestrationThreadSnapshotQuery,
       success: OrchestrationThreadDetailSnapshot,
       error: EnvironmentOrchestrationThreadSnapshotErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("remoteManagerCreate", "/api/orchestration/remote-manager-create", {
+      headers: OptionalBearerHeaders,
+      payload: Schema.Struct({
+        command: ClientOrchestrationCommand,
+        manager: RemoteManagerIdentity,
+      }),
+      success: DispatchResult,
+      error: EnvironmentOrchestrationDispatchErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(

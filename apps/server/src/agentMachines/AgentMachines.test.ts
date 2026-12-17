@@ -9,6 +9,8 @@ import {
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import {
   AgentMachinesResult,
+  CommandId,
+  ThreadId,
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
@@ -987,6 +989,126 @@ describe("AgentMachines.manage unlink and check", () => {
     },
   );
 
+  const ordinarySend = {
+    messageId: "ordinary",
+    text: "Continue",
+    replyTo: "coordinator",
+    queuedAt: TEST_NOW,
+  };
+  const managedSend = { ...ordinarySend, messageId: "managed", managedOneOff: true };
+
+  it.effect("blocks moves for managers and workers with pending managed sends", () => {
+    const h = harness({
+      placement: {
+        agentPlacement: {
+          machines: {
+            ...linkedMini.agentPlacement.machines,
+            target: {
+              ...linkedMini.agentPlacement.machines["env-mini"],
+              baseUrl: "http://100.101.102.103:4001",
+            },
+          },
+        },
+      },
+    });
+    return h.run(
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        const store = yield* RemoteAgentStore;
+        yield* storeToken();
+        yield* storeToken("target");
+        const waitId = "manager-wait";
+        const manager = makeRecord({
+          machineId: "env-mini",
+          manager: true,
+          workspaceCheckpoint: { ...h.peer.state.workspace },
+          waitId,
+        });
+        const threadId = manager.threadId;
+        for (const phase of [
+          null,
+          "prepared",
+          "fencing",
+          "fenced",
+          "recovering",
+          "committed",
+        ] as const) {
+          const record = {
+            ...manager,
+            machineId: phase === "committed" ? "target" : manager.machineId,
+            handoff: phase
+              ? {
+                  phase,
+                  waitId,
+                  destinationId: "target",
+                  projectId: "target-project",
+                  sourceKey: "source-key",
+                  destinationKey: "destination-key",
+                  sourceRoot: "/source",
+                  targetRoot: "/target",
+                  branch: "feature",
+                  commit: "a".repeat(40),
+                  digest: "digest",
+                  createdAt: TEST_NOW,
+                }
+              : null,
+          };
+          yield* store.put(record);
+          const status = (yield* machines.manage({ action: "check" })).waitingAgents?.[0];
+          expect(status).toMatchObject({ destinations: [], canResume: phase === null });
+          expect(status?.activationDestination).toBeUndefined();
+          expect(status?.recoveryLabel).toBeUndefined();
+          const before = h.peer.requests.length;
+          const move = machines.manage({
+            action: "resume",
+            threadId,
+            waitId,
+            destinationId: "target",
+          });
+          expect(yield* Effect.result(move)).toMatchObject({
+            _tag: "Failure",
+            failure: { detail: expect.stringContaining("Managers") },
+          });
+          if (phase) {
+            const recover = machines.manage({ action: "recoverHandoff", threadId, waitId });
+            expect((yield* Effect.result(recover))._tag).toBe("Failure");
+          }
+          expect(h.peer.requests).toHaveLength(before);
+          expect(Option.getOrThrow(yield* store.get(threadId))).toEqual(record);
+
+          const worker = { ...record, manager: false, queuedSends: [ordinarySend, managedSend] };
+          yield* store.put(worker);
+          const waiting = (yield* machines.manage({ action: "check" })).waitingAgents?.[0];
+          expect(waiting).toMatchObject({ destinations: [], canResume: phase !== "committed" });
+          expect(waiting?.activationDestination).toBeUndefined();
+          const requestCount = h.peer.requests.length;
+          expect(yield* Effect.result(move)).toMatchObject({
+            _tag: "Failure",
+            failure: { detail: expect.stringContaining("queued manager messages") },
+          });
+          expect(h.peer.requests).toHaveLength(requestCount);
+          expect(Option.getOrThrow(yield* store.get(threadId))).toEqual(worker);
+          if (!phase) {
+            yield* machines.manage({ action: "resume", threadId, waitId });
+            expect(Option.getOrThrow(yield* store.get(threadId))).toMatchObject({
+              machineId: "env-mini",
+              waitId: null,
+              queuedSends: worker.queuedSends,
+            });
+          }
+        }
+        yield* store.put(manager);
+        yield* machines.manage({ action: "resume", threadId, waitId });
+        expect(Option.getOrThrow(yield* store.get(threadId))).toMatchObject({
+          manager: true,
+          machineId: "env-mini",
+          waitId: null,
+          resumeCheckpoint: manager.workspaceCheckpoint,
+        });
+      }),
+    );
+  });
+
   for (const scenario of [
     "pre-fence cancel",
     "post-fence recover",
@@ -1213,6 +1335,7 @@ describe("AgentMachines.manage unlink and check", () => {
             makeRecord({
               machineId: "env-mini",
               homeProjectId: project.id,
+              queuedSends: [ordinarySend],
               waitId,
               workspacePosition: { root: "/source", branch: "feature", commit: "a".repeat(40) },
             }),
@@ -1309,6 +1432,7 @@ describe("AgentMachines.manage unlink and check", () => {
           expect((yield* get).waitId).toBeNull();
           expect((yield* get).lastResumedWaitId).toBe(waitId);
           expect((yield* get).handoffContext).toBeNull();
+          expect((yield* get).queuedSends).toEqual([ordinarySend]);
           expect(commandIds).toEqual([
             `cp-handoff-fence:${waitId}:${shell.updatedAt}`,
             `cp-handoff-create:${waitId}`,
@@ -1356,6 +1480,46 @@ describe("AgentMachines.manage unlink and check", () => {
         const { machines: statuses } = yield* machines.manage({ action: "check" });
         expect(statuses[0]).toMatchObject({ id: "env-mini", status: "wrong-environment" });
         expect(h.peer.requests.filter((r) => r.authorization !== undefined)).toEqual([]);
+      }),
+    );
+  });
+
+  it.effect("rechecks manager support before sending a create to a downgraded peer", () => {
+    const h = harness({ placement: linkedMini });
+    return h.run(
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        yield* storeToken();
+        h.peer.state.descriptor.capabilities = { remoteManagerV1: true };
+        yield* machines.shell("env-mini");
+        h.peer.state.descriptor.capabilities = {};
+        const thread = makePeerThread("manager");
+        const failure = yield* Effect.flip(
+          machines.dispatch(
+            "env-mini",
+            {
+              type: "thread.create",
+              commandId: CommandId.make("cp-agent-create:coordinator:1"),
+              threadId: thread.id,
+              projectId: thread.projectId,
+              title: thread.title,
+              modelSelection: thread.modelSelection,
+              runtimeMode: thread.runtimeMode,
+              interactionMode: thread.interactionMode,
+              branch: null,
+              worktreePath: null,
+              createdAt: thread.createdAt,
+            },
+            undefined,
+            {
+              machineId: "env-home",
+              projectId: HOME_PROJECT_ID,
+              creatorThreadId: ThreadId.make("coordinator"),
+            },
+          ),
+        );
+        expect(failure.kind).toBe("incompatible");
+        expect(h.peer.requests.some((r) => r.path.includes("remote-manager-create"))).toBe(false);
       }),
     );
   });

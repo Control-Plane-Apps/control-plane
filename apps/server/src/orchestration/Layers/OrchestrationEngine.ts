@@ -5,9 +5,17 @@ import {
   phasePrefix,
   encodePhaseValue,
 } from "../managerPhases.ts";
+import { remoteManagerCreation } from "../../agentMachines/remoteManager.ts";
+import {
+  PlacedManagerAuthority,
+  type ValidatedPlacedManager,
+} from "../../mcp/toolkits/agents/placedManagerAuthority.ts";
+import { makeAgentLineage } from "../agentLineage.ts";
+import { placedManagerScope } from "../placedManagerScope.ts";
 import { AgentAdmission } from "../../agentMachines/admission.ts";
 import type {
   AgentWorkloadEstimate,
+  RemoteManagerIdentity,
   MessageId,
   OrchestrationClientOrigin,
   OrchestrationEvent,
@@ -82,6 +90,8 @@ const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(S
 interface CommandEnvelope {
   managerPhaseApproval: ManagerPhaseApproval | undefined;
   managerPhaseStart: boolean;
+  manager: ValidatedPlacedManager | undefined;
+  remoteManager: RemoteManagerIdentity | undefined;
   agentEstimate: AgentWorkloadEstimate | undefined;
   command: OrchestrationCommand;
   additionalAgentResults: readonly MessageId[];
@@ -146,6 +156,7 @@ function commandToAggregateRef(command: OrchestrationCommand): {
 const makeOrchestrationEngine = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const deliveries = makeAgentPushQueries(sql);
+  const lineage = yield* makeAgentLineage;
   const admission = Option.getOrNull(yield* Effect.serviceOption(AgentAdmission));
   const eventStore = yield* OrchestrationEventStore;
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
@@ -180,6 +191,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     // handled, and republishing them starts a second provider turn.
     const appendedEventIds = new Set<OrchestrationEvent["eventId"]>();
     let processingStartedAtMs = 0;
+    let managerReplay = false;
     const aggregateRef = commandToAggregateRef(envelope.command);
     const baseMetricAttributes = {
       commandType: envelope.command.type,
@@ -283,6 +295,27 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             });
           }
         }
+        if (envelope.remoteManager && receipt) {
+          // A mismatched retry must not replace the original successful receipt.
+          managerReplay = true;
+          const expected = envelope.remoteManager;
+          const grant =
+            probe.type === "thread.create" ? yield* remoteManagerCreation(sql, probe.threadId) : null;
+          if (
+            probe.type !== "thread.create" ||
+            !grant ||
+            grant.commandId !== probe.commandId ||
+            grant.createdAt !== probe.createdAt ||
+            grant.projectId !== probe.projectId ||
+            grant.identity.machineId !== expected.machineId ||
+            grant.identity.projectId !== expected.projectId ||
+            grant.identity.creatorThreadId !== expected.creatorThreadId
+          )
+            return yield* new OrchestrationCommandInvariantError({
+              commandType: probe.type,
+              detail: "The original manager placement could not be verified.",
+            });
+        }
         if (receipt) return receipt;
 
         if (
@@ -383,7 +416,35 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             : Option.none();
         const statusCommand =
           envelope.command.type === "project.status.set" ? envelope.command : null;
+        const verifiedManager = envelope.manager
+          ? yield* placedManagerScope(lineage, commandReadModel, probe, envelope.manager)
+          : undefined;
+        if (
+          probe.type === "project.meta.update" &&
+          probe.assistant &&
+          commandReadModel.projects.find((p) => p.id === probe.projectId)?.assistant == null
+        ) {
+          // A pin in an Assistant Project would grant unrelated local tools.
+          for (const thread of commandReadModel.threads) {
+            if (
+              thread.projectId === probe.projectId &&
+              thread.pinnedAt != null &&
+              (yield* remoteManagerCreation(sql, thread.id))
+            )
+              return yield* new OrchestrationCommandInvariantError({
+                commandType: probe.type,
+                detail: "Unpin linked managers before making this workspace a Project.",
+              });
+          }
+        }
+        const managerSettlement =
+          (probe.type === "thread.settle" || probe.type === "thread.auto-settle") &&
+          commandReadModel.threads.some((t) => t.id === probe.threadId && t.pinnedAt != null) &&
+          (yield* remoteManagerCreation(sql, probe.threadId)) !== null;
         const eventBase = yield* decideOrchestrationCommand({
+          ...(envelope.remoteManager ? { remoteManager: envelope.remoteManager } : {}),
+          managerSettlement,
+          verifiedManager,
           command: envelope.command,
           readModel: commandReadModel,
           ...(statusCommand?.change.kind === "upsert" && statusCommand.change.agents?.length
@@ -448,6 +509,34 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           .withTransaction(
             Effect.gen(function* () {
               const command = envelope.command;
+              if (envelope.manager) {
+                const manager = envelope.manager;
+                const records = yield* statusPlacements.pipe(
+                  Effect.mapError(
+                    () =>
+                      new OrchestrationCommandInvariantError({
+                        commandType: command.type,
+                        detail: "Could not verify the manager placement.",
+                      }),
+                  ),
+                );
+                const record = records.find((r) => r.threadId === manager.caller.id);
+                if (
+                  !record?.manager ||
+                  record.state !== "open" ||
+                  record.stoppingAt ||
+                  record.waitId ||
+                  record.handoff ||
+                  record.homeProjectId !== manager.project.id ||
+                  record.machineId !== manager.machineId ||
+                  record.peerProjectId !== manager.peerProjectId ||
+                  (record.peerCreatedAt ?? record.createdAt) !== manager.caller.createdAt
+                )
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The linked manager placement changed before dispatch.",
+                  });
+              }
               if ("agentLifecycle" in command && command.agentLifecycle) {
                 const guard = command.agentLifecycle;
                 const project = commandReadModel.projects.find((p) => p.id === guard.projectId);
@@ -465,6 +554,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   project.assistant?.coordinatorThreadId === target.id ||
                   (guard.oneOffOnly && target.pinnedAt != null) ||
                   (caller &&
+                    !verifiedManager &&
                     (!actor ||
                       actor.deletedAt != null ||
                       actor.archivedAt != null ||
@@ -877,7 +967,12 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               envelope.command.activity.kind === "agent-send.dropped";
             const receiptProbe =
               envelope.command.type === "thread.archive" && envelope.command.archiveReceiptOnly;
-            if (isOrchestrationCommandRejection(error) && !refusedDrop && !receiptProbe) {
+            if (
+              isOrchestrationCommandRejection(error) &&
+              !refusedDrop &&
+              !receiptProbe &&
+              !managerReplay
+            ) {
               yield* sql
                 .withTransaction(
                   Effect.gen(function* () {
@@ -942,10 +1037,25 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const dispatch: OrchestrationEngineShape["dispatch"] = (command, options) =>
     Effect.gen(function* () {
       const result = yield* Deferred.make<{ sequence: number }, OrchestrationDispatchError>();
+      // Peer I/O must finish before joining the serialized command queue.
+      const authority = Option.getOrUndefined(yield* Effect.serviceOption(PlacedManagerAuthority));
+      const manager = authority
+        ? yield* authority.validate.pipe(
+            Effect.mapError(
+              () =>
+                new OrchestrationCommandInvariantError({
+                  commandType: command.type,
+                  detail: "The linked manager is no longer available.",
+                }),
+            ),
+          )
+        : undefined;
       yield* Queue.offer(commandQueue, {
         command,
         managerPhaseApproval: options?.managerPhaseApproval,
         managerPhaseStart: options?.managerPhaseStart === true,
+        manager,
+        remoteManager: options?.remoteManager,
         agentEstimate: options?.agentEstimate,
         origin: options?.origin,
         additionalAgentResults: options?.additionalAgentResults ?? [],

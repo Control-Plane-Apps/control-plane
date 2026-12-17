@@ -1,7 +1,9 @@
+import { isLinkTokenScopes, linkSubjectHolder } from "../agentMachines/linkToken.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
 import { inspectAdmission } from "../agentMachines/admission.ts";
 import {
   type AgentWorkloadEstimate,
+  type RemoteManagerIdentity,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
@@ -78,10 +80,20 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
       endpoint: string,
       payload: ClientOrchestrationCommand,
       estimate?: AgentWorkloadEstimate,
+      remoteManager?: RemoteManagerIdentity,
     ) {
       yield* annotateEnvironmentRequest(endpoint);
-      yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+      const principal = yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
       if (payload.type === "thread.turn.start" && payload.managerPhaseApproval !== undefined)
+        return yield* failEnvironmentInvalidRequest("invalid_command");
+      if (
+        remoteManager &&
+        (endpoint !== "remoteManagerCreate" ||
+          payload.type !== "thread.create" ||
+          principal.method !== "bearer-access-token" ||
+          !isLinkTokenScopes([...principal.scopes]) ||
+          linkSubjectHolder(principal.subject) !== remoteManager.machineId)
+      )
         return yield* failEnvironmentInvalidRequest("invalid_command");
       if (
         (endpoint === "agentStart" || endpoint === "estimatedAgentStart") &&
@@ -106,7 +118,11 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           Effect.catch(() => failEnvironmentInvalidRequest("invalid_command")),
         ),
       );
-      const options = estimate ? { agentEstimate: estimate } : undefined;
+      const options = remoteManager
+        ? { remoteManager }
+        : estimate
+          ? { agentEstimate: estimate }
+          : undefined;
       const result = yield* orchestrationEngine.dispatch(normalizedCommand, options).pipe(
         Effect.tapError(() => cleanupFailedUploadedAttachments(payload, normalizedCommand)),
         Effect.catch((cause) =>
@@ -410,6 +426,9 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             args.payload.reasoningMessages === "true",
           );
         }),
+      )
+      .handle("remoteManagerCreate", (args) =>
+        dispatch(args.endpoint.name, args.payload.command, undefined, args.payload.manager),
       )
       .handle("estimatedAgentStart", (args) =>
         dispatch(args.endpoint.name, args.payload.command, args.payload.estimate),

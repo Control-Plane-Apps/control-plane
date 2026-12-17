@@ -72,7 +72,11 @@ import type { ProviderServiceError } from "../../provider/Errors.ts";
 import { TextGeneration } from "../../textGeneration/TextGeneration.ts";
 import { ProviderAuthService } from "../../provider/Services/ProviderAuthService.ts";
 import type { ProviderInstanceRoutingInfo } from "../../provider/Services/ProviderAdapterRegistry.ts";
-import { assistantRoleKey, readAssistantRuntime } from "../../provider/assistantRuntime.ts";
+import {
+  assistantRoleKey,
+  placedManagerTurnNote,
+  readAssistantRuntime,
+} from "../../provider/assistantRuntime.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ProviderSessionDirectory } from "../../provider/Services/ProviderSessionDirectory.ts";
@@ -2396,7 +2400,7 @@ const make = Effect.gen(function* () {
       thread.projectId,
       Effect.gen(function* () {
         const { guard, request } = sendTurnRequest.value;
-        const note = batched
+        const statusNote = batched
           ? "Control Plane supersedes all Status instructions above. Treat each result separately. Never reopen completed or unlinked work. Before any Status action, verify with cp_status_list that the visible row still lists that worker and matches that request. Otherwise take no Status action. Never repeat an update on retry."
           : yield* resultStatusNote(
               thread.projectId,
@@ -2473,6 +2477,11 @@ const make = Effect.gen(function* () {
         // Keep the correction last, outside the optional digest and snapshot.
         // The provider's length check must reject an oversized whole request
         // rather than drop this instruction or trim any worker text.
+        const note =
+          statusNote ||
+          (message.source?.kind === "agent" && !answerTurnId
+            ? placedManagerTurnNote(thread.id, event.payload.messageId)
+            : "");
         const input = note
           ? { ...request, input: [request.input, note].filter(Boolean).join("\n\n") }
           : request;

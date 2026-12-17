@@ -23,7 +23,7 @@ import { projectMoveFenceOwner, withProjectWriter } from "../reach/projectMoveFe
 import { writeFileStringAtomically } from "../atomicWrite.ts";
 import * as ServerConfig from "../config.ts";
 
-/** Settled and lost records are kept this long, then pruned. */
+/** Settled managers remain addressable. Lost agents and settled workers expire. */
 export const REMOTE_AGENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export { RemoteAgentRequest, RemoteAgentQueuedSend, RemoteAgentRecord } from "@t3tools/contracts";
@@ -130,6 +130,7 @@ const make = Effect.gen(function* () {
       (record) =>
         fenced.has(record.homeProjectId) ||
         record.waitId != null ||
+        (record.manager === true && record.state === "settled") ||
         record.endedAt === null ||
         nowMs - DateTime.toEpochMillis(DateTime.makeUnsafe(record.endedAt)) <
           REMOTE_AGENT_RETENTION_MS,

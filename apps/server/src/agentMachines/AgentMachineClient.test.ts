@@ -511,6 +511,35 @@ describe("fetchPeerShell", () => {
 });
 
 describe("dispatchPeerCommand", () => {
+  it.effect("never retries a manager create as an ordinary create on an older peer", () => {
+    const peer = fakePeer(() => ({ status: 404, body: {} }));
+    const manager = {
+      machineId: "home",
+      projectId: ProjectId.make("home-project"),
+      creatorThreadId: ThreadId.make("coordinator"),
+    };
+    const create = {
+      type: "thread.create",
+      commandId: CommandId.make("cp-agent-create:coordinator:1"),
+      threadId: ThreadId.make("agent"),
+      projectId: ProjectId.make("peer"),
+      title: "Review",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdAt: "2026-09-29T12:00:00.000Z",
+    } satisfies PeerCommand;
+    return Effect.gen(function* () {
+      yield* failureOf(dispatchPeerCommand(BASE_URL, "token", create, undefined, manager));
+      expect(peer.requests.map((r) => r.url)).toEqual([
+        BASE_URL + "/api/orchestration/remote-manager-create",
+      ]);
+      expect(decodeJson(peer.requests[0]!.body ?? "null")).toEqual({ command: create, manager });
+    }).pipe(Effect.provide(peer.layer));
+  });
+
   it.effect("never downgrades a guarded lifecycle command on an older peer", () => {
     const peer = fakePeer(() => ({ status: 404, body: {} }));
     return Effect.gen(function* () {

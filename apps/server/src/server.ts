@@ -98,6 +98,7 @@ import { TaskAuthorityLive } from "./reach/TaskAuthorityLive.ts";
 import { ProjectCoordinatorMoveLive } from "./reach/ProjectCoordinatorMove.ts";
 import { AssistantHomeLive } from "./reach/AssistantHome.ts";
 import { AssistantNeedsYouLive } from "./reach/AssistantNeedsYou.ts";
+import { PlacedManagerRpcLive, AgentCreateLockLive } from "./reach/placedManagerHost.ts";
 import { reachRouteLayer } from "./reach/route.ts";
 import { linkTokenRouteLayer } from "./agentMachines/linkTokenRoute.ts";
 import * as AgentCompletionReactor from "./orchestration/AgentCompletionReactor.ts";
@@ -652,7 +653,7 @@ export const makeRoutesLayer = Layer.mergeAll(
     assetRouteLayer,
     attachmentUploadRouteLayer,
     scheduleFireRouteLayer,
-    reachRouteLayer,
+    reachRouteLayer.pipe(Layer.provide(PlacedManagerRpcLive)),
     linkTokenRouteLayer,
     pushDevicesRouteLayer,
     pushActionRouteLayer,
@@ -662,6 +663,7 @@ export const makeRoutesLayer = Layer.mergeAll(
   ),
   McpHttpServer.layer.pipe(Layer.provide(McpSessionRegistry.layer)),
 ).pipe(
+  Layer.provide(AgentCreateLockLive),
   // Both transports consume the same service instance, so caches single-flight across clients
   // and mutations observed on WebSocket invalidate patches subsequently read over HTTP.
   Layer.provide(PullRequestServiceLive),

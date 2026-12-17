@@ -7,15 +7,18 @@
  * @module RemoteAgents
  */
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import {
   type AgentWorkloadEstimate,
+  type RemoteManagerIdentity,
   matchesAgentEstimate,
   CommandId,
   MessageId,
   ProjectId,
   ThreadId,
   type OrchestrationAgentMessageSource,
+  type OrchestrationShellSnapshot,
   type TurnId,
   type PeerMessageLimits,
   DEFAULT_PEER_MESSAGE_LIMITS,
@@ -98,6 +101,89 @@ const unavailable = (label: string, error: PeerError) =>
           : `Could not reach ${label}: ${error.detail}`,
   });
 
+const samePlacement = (current: RemoteAgentRecord, expected: RemoteAgentRecord) =>
+  current.threadId === expected.threadId &&
+  current.homeProjectId === expected.homeProjectId &&
+  current.creatorThreadId === expected.creatorThreadId &&
+  (current.manager === true) === (expected.manager === true) &&
+  current.machineId === expected.machineId &&
+  current.peerProjectId === expected.peerProjectId &&
+  current.createdAt === expected.createdAt &&
+  current.peerCreatedAt === expected.peerCreatedAt &&
+  current.runtimeMode === expected.runtimeMode &&
+  current.placementOrigin?.machineId === expected.placementOrigin?.machineId &&
+  current.placementOrigin?.projectId === expected.placementOrigin?.projectId;
+
+const sameManagedState = (current: RemoteAgentRecord, expected: RemoteAgentRecord) =>
+  samePlacement(current, expected) &&
+  current.state === expected.state &&
+  current.inFlight?.messageId === expected.inFlight?.messageId &&
+  current.queuedSends[0]?.messageId === expected.queuedSends[0]?.messageId &&
+  current.lastRecoveredWaitId === expected.lastRecoveredWaitId &&
+  current.lastResumedWaitId === expected.lastResumedWaitId;
+
+const placementChanged = () =>
+  new RemoteAgentError({ detail: "The original agent placement is no longer available." });
+
+function livePlacement(shell: OrchestrationShellSnapshot, record: RemoteAgentRecord) {
+  const project = shell.projects.find((p) => p.id === record.peerProjectId);
+  const thread = shell.threads.find((t) => t.id === record.threadId);
+  return project &&
+    project.assistant?.archivedAt == null &&
+    project.assistant?.retiredAt == null &&
+    thread &&
+    thread.projectId === project.id &&
+    thread.archivedAt == null &&
+    thread.createdAt === (record.peerCreatedAt ?? record.createdAt) &&
+    project.assistant?.coordinatorThreadId !== thread.id &&
+    (record.manager
+      ? project.assistant == null && thread.pinnedAt === thread.createdAt
+      : thread.pinnedAt == null)
+    ? thread
+    : undefined;
+}
+
+const managerBinding = (manager: RemoteAgentRecord) => ({
+  managedManagerCreatedAt: manager.createdAt,
+  managedManagerPeerCreatedAt: manager.peerCreatedAt ?? manager.createdAt,
+  managedManagerMachineId: manager.machineId,
+  managedManagerPeerProjectId: manager.peerProjectId,
+});
+
+type ManagerBinding = ReturnType<typeof managerBinding>;
+type QueuedSend = RemoteAgentRecord["queuedSends"][number];
+
+function matchesManagerBinding(entry: QueuedSend | ManagerBinding, binding: ManagerBinding) {
+  return (
+    entry.managedManagerCreatedAt === binding.managedManagerCreatedAt &&
+    entry.managedManagerPeerCreatedAt === binding.managedManagerPeerCreatedAt &&
+    entry.managedManagerMachineId === binding.managedManagerMachineId &&
+    entry.managedManagerPeerProjectId === binding.managedManagerPeerProjectId
+  );
+}
+
+const managedBinding = (record: RemoteAgentRecord, manager: RemoteAgentRecord) => ({
+  ...managerBinding(manager),
+  managedOneOff: true as const,
+  managedPeerCreatedAt: record.peerCreatedAt ?? record.createdAt,
+  managedMachineId: record.machineId,
+  managedPeerProjectId: record.peerProjectId,
+});
+
+type ManagedBinding = ReturnType<typeof managedBinding>;
+
+const canManage = (record: RemoteAgentRecord, sender: string, binding: ManagedBinding) =>
+  !record.manager &&
+  record.creatorThreadId === sender &&
+  (record.state === "open" || record.state === "settled") &&
+  !record.stoppingAt &&
+  !record.inFlight?.suppressed &&
+  !record.handoff &&
+  !record.waitId &&
+  binding.managedPeerCreatedAt === (record.peerCreatedAt ?? record.createdAt) &&
+  binding.managedMachineId === record.machineId &&
+  binding.managedPeerProjectId === record.peerProjectId;
+
 export interface PlanResult {
   readonly decision: PlacementDecision;
   readonly peerProjectId: string | null;
@@ -107,6 +193,7 @@ export interface PlanResult {
 }
 
 export interface CreateRemoteInput {
+  readonly manager?: boolean | undefined;
   readonly estimate?: AgentWorkloadEstimate | undefined;
   readonly machineId: string;
   readonly machineLabel: string;
@@ -220,6 +307,8 @@ export interface RemoteAgentsShape {
       readonly runtimeMode: RuntimeMode;
       /** From an agent that does not manage this one (`cp_agent_message`); its result still goes back to it. */
       readonly peer?: boolean;
+      /** A placed manager may only follow up with its own one-off child. */
+      readonly managedOneOff?: boolean;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
       readonly replyPath?: ReadonlyArray<ThreadId> | undefined;
       readonly revisionOf?: TurnId | undefined;
@@ -261,8 +350,9 @@ const make = Effect.gen(function* () {
     command: PeerCommand,
     record: RemoteAgentRecord,
     estimate?: AgentWorkloadEstimate,
+    manager?: RemoteManagerIdentity,
   ) =>
-    machines.dispatch(record.machineId, command, estimate).pipe(
+    machines.dispatch(record.machineId, command, estimate, manager).pipe(
       Effect.tapError((error) =>
         error.kind === "unauthorized" ? machines.markNeedsRelink(record.machineId) : Effect.void,
       ),
@@ -274,10 +364,127 @@ const make = Effect.gen(function* () {
       detail: `Waiting for manual resume on ${record.machineLabel}. Open Settings > Connections > Agent machines > Waiting agents to verify the original workspace.`,
     });
 
+  const readManager = Effect.fnUntraced(function* (child: RemoteAgentRecord) {
+    const manager = Option.getOrNull(
+      yield* store.get(child.creatorThreadId).pipe(Effect.mapError(storeFailed)),
+    );
+    if (
+      !manager?.manager ||
+      manager.threadId !== child.creatorThreadId ||
+      manager.homeProjectId !== child.homeProjectId ||
+      manager.state !== "open" ||
+      manager.stoppingAt ||
+      manager.waitId ||
+      manager.handoff ||
+      manager.inFlight?.suppressed
+    )
+      return yield* placementChanged();
+    return manager;
+  });
+
+  // Capture before waiting for the child lock. A new manager with the same thread id
+  // must not inherit a request that was authorized for the previous placement.
+  const captureCaller = Effect.fnUntraced(function* (child: RemoteAgentRecord) {
+    const authority = Option.getOrUndefined(yield* Effect.serviceOption(PlacedManagerAuthority));
+    if (!authority) return undefined;
+    if (child.manager) return yield* placementChanged();
+    const original = yield* readManager(child);
+    const recheck = Effect.gen(function* () {
+      const grant = yield* authority.validate.pipe(Effect.mapError(placementChanged));
+      const latest = yield* readManager(child);
+      if (
+        !samePlacement(latest, original) ||
+        grant.project.id !== child.homeProjectId ||
+        grant.caller.id !== original.threadId ||
+        grant.caller.createdAt !== (original.peerCreatedAt ?? original.createdAt) ||
+        grant.caller.pinnedAt !== grant.caller.createdAt ||
+        grant.machineId !== original.machineId ||
+        grant.peerProjectId !== original.peerProjectId
+      )
+        return yield* placementChanged();
+    });
+    return { original, recheck };
+  });
+
+  const verifyManager = Effect.fnUntraced(function* (
+    child: RemoteAgentRecord,
+    binding: ManagerBinding,
+  ) {
+    const manager = yield* readManager(child);
+    if (!matchesManagerBinding(binding, managerBinding(manager))) return yield* placementChanged();
+    const shell = yield* machines
+      .shell(manager.machineId, { fresh: true })
+      .pipe(Effect.mapError((error) => unavailable(manager.machineLabel, error)));
+    const actor = livePlacement(shell, manager);
+    if (!actor || actor.settledAt != null) return yield* placementChanged();
+    return manager;
+  });
+
+  const verifyManagedCaller = Effect.fnUntraced(function* (
+    record: RemoteAgentRecord,
+    sender: string,
+    binding: ManagedBinding,
+    queuedId?: string,
+  ) {
+    if (!canManage(record, sender, binding)) return yield* placementChanged();
+    const manager = yield* verifyManager(record, binding);
+    // The parent has a different lock. Check both records again after the peer reads.
+    const records = yield* store.list.pipe(Effect.mapError(storeFailed));
+    const current = records.find((r) => r.threadId === record.threadId);
+    const parent = records.find((r) => r.threadId === manager.threadId);
+    if (
+      !current ||
+      !sameManagedState(current, record) ||
+      !canManage(current, sender, binding) ||
+      !parent ||
+      !samePlacement(parent, manager) ||
+      parent.state !== "open" ||
+      parent.stoppingAt ||
+      parent.inFlight?.suppressed ||
+      parent.waitId ||
+      parent.handoff
+    )
+      return yield* placementChanged();
+    if (queuedId !== undefined) {
+      const head = current.queuedSends[0];
+      if (
+        current.inFlight ||
+        head?.messageId !== queuedId ||
+        !head.managedOneOff ||
+        !matchesManagerBinding(head, binding) ||
+        head.sender?.id !== sender ||
+        head.replyTo !== sender ||
+        head.managedPeerCreatedAt !== binding.managedPeerCreatedAt ||
+        head.managedMachineId !== binding.managedMachineId ||
+        head.managedPeerProjectId !== binding.managedPeerProjectId
+      )
+        return yield* placementChanged();
+    }
+  });
+
+  const verifyManagedSend = Effect.fnUntraced(function* (
+    record: RemoteAgentRecord,
+    sender: string,
+    binding: ManagedBinding,
+    queuedId?: string,
+  ) {
+    if (!canManage(record, sender, binding)) return yield* placementChanged();
+    const shell = yield* machines
+      .shell(record.machineId, { fresh: true })
+      .pipe(Effect.mapError((error) => unavailable(record.machineLabel, error)));
+    const view = livePlacement(shell, record);
+    if (!view) return yield* placementChanged();
+    // The manager can lose its pin while the child machine is responding.
+    yield* verifyManagedCaller(record, sender, binding, queuedId);
+    return view;
+  });
+
   const startRequest = (
     record: RemoteAgentRecord,
     input: {
       readonly origin: "create" | "follow-up" | "peer" | "queue";
+      readonly managed?: ManagedBinding | undefined;
+      readonly recheckCaller?: Effect.Effect<void, RemoteAgentError> | undefined;
       readonly answering?: string;
       readonly answerTurnId?: TurnId;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
@@ -305,7 +512,10 @@ const make = Effect.gen(function* () {
         return;
       if (
         !current ||
-        current.machineId !== record.machineId ||
+        !samePlacement(current, record) ||
+        (input.managed && !sameManagedState(current, record)) ||
+        (input.origin === "create" &&
+          (current.state !== "pending" || current.firstMessageAccepted)) ||
         current.handoff ||
         current.state === "lost" ||
         (current.state === "settled" && input.origin !== "follow-up")
@@ -344,18 +554,86 @@ const make = Effect.gen(function* () {
           return yield* new RemoteAgentError({ detail: reason });
         }
       }
+      if (input.origin === "create") {
+        // An idempotent create receipt can outlive the original peer thread.
+        const shell = yield* machines
+          .shell(record.machineId, { fresh: true })
+          .pipe(Effect.mapError((error) => unavailable(record.machineLabel, error)));
+        const fresh = Option.getOrNull(
+          yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
+        );
+        if (
+          !livePlacement(shell, record) ||
+          !fresh ||
+          !sameManagedState(fresh, current) ||
+          fresh.firstMessageAccepted ||
+          fresh.stoppingAt ||
+          fresh.waitId ||
+          fresh.handoff
+        )
+          return yield* placementChanged();
+      }
+      let observedTurn = input.baselineTurnId;
+      if (input.managed) {
+        const live = yield* verifyManagedSend(
+          current,
+          input.sender.id,
+          input.managed,
+          input.origin === "queue" ? input.messageId : undefined,
+        );
+        observedTurn = live.latestTurn?.turnId ?? null;
+        if (!input.answering && isThreadBusy(live)) {
+          if (input.origin === "queue") return;
+          return yield* placementChanged();
+        }
+      }
       const queued = current.queuedSends.find((item) => item.messageId === input.messageId);
       const baselineTurnId =
-        queued?.baselineTurnId === undefined ? input.baselineTurnId : queued.baselineTurnId;
+        queued?.baselineTurnId === undefined ? observedTurn : queued.baselineTurnId;
       if (queued && queued.baselineTurnId === undefined) {
-        yield* store
-          .update(record.threadId, (latest) => ({
-            ...latest,
-            queuedSends: latest.queuedSends.map((item) =>
-              item.messageId === input.messageId ? { ...item, baselineTurnId } : item,
-            ),
-          }))
+        const saved = yield* store
+          .update(record.threadId, (latest) => {
+            if (
+              input.managed &&
+              (!sameManagedState(latest, current) ||
+                !canManage(latest, input.sender.id, input.managed))
+            )
+              return latest;
+            return {
+              ...latest,
+              queuedSends: latest.queuedSends.map((item) =>
+                item.messageId === input.messageId ? { ...item, baselineTurnId } : item,
+              ),
+            };
+          })
           .pipe(Effect.mapError(storeFailed));
+        if (
+          input.managed &&
+          (Option.isNone(saved) ||
+            !sameManagedState(saved.value, current) ||
+            !canManage(saved.value, input.sender.id, input.managed))
+        )
+          return yield* placementChanged();
+      }
+      if (input.managed && input.origin === "queue" && queued?.baselineTurnId === undefined) {
+        // Saving the baseline yielded to the registry writer after the live checks.
+        yield* verifyManagedCaller(current, input.sender.id, input.managed, input.messageId);
+      }
+      if (input.recheckCaller) {
+        yield* input.recheckCaller;
+        const latest = Option.getOrNull(
+          yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
+        );
+        if (
+          !latest ||
+          !sameManagedState(latest, current) ||
+          latest.stoppingAt ||
+          latest.handoff ||
+          latest.waitId ||
+          latest.inFlight?.suppressed ||
+          (input.origin === "create" && latest.firstMessageAccepted)
+        )
+          return yield* placementChanged();
       }
       yield* send(
         {
@@ -463,31 +741,45 @@ const make = Effect.gen(function* () {
         suppressed: false,
       };
       yield* store
-        .update(record.threadId, (current) => ({
-          ...current,
-          state: "open",
-          endedAt: null,
-          inFlight: request,
-          ...(!isRemotePeerRequestId(input.messageId)
-            ? {
-                peerReceipts:
-                  current.peerReceipts?.flatMap((receipt) => {
-                    if (current.queuedSends.some((q) => q.messageId === receipt.messageId))
-                      return [receipt];
-                    // The next budget window can retry the text with a new command id.
-                    // Preserve the negative receipt for replays of the original command id.
-                    return receipt.refusal !== undefined
-                      ? [{ ...receipt, text: "", refusalWindowClosed: true as const }]
-                      : [];
-                  }) ?? [],
-              }
-            : {}),
-          ...(input.origin === "create" ? { firstMessageAccepted: true } : {}),
-          resumeCheckpoint: null,
-          handoffContext: null,
-          queuedSends: current.queuedSends.filter((queued) => queued.messageId !== input.messageId),
-          lastPhase: "starting",
-        }))
+        .update(record.threadId, (current) => {
+          if (
+            !samePlacement(current, record) ||
+            current.stoppingAt ||
+            current.handoff ||
+            (input.origin === "create" && current.state !== "pending") ||
+            (input.managed &&
+              (!sameManagedState(current, record) ||
+                !canManage(current, input.sender.id, input.managed)))
+          )
+            return current;
+          return {
+            ...current,
+            state: "open",
+            endedAt: null,
+            inFlight: request,
+            ...(!isRemotePeerRequestId(input.messageId)
+              ? {
+                  peerReceipts:
+                    current.peerReceipts?.flatMap((receipt) => {
+                      if (current.queuedSends.some((q) => q.messageId === receipt.messageId))
+                        return [receipt];
+                      // The next budget window can retry the text with a new command id.
+                      // Preserve the negative receipt for replays of the original command id.
+                      return receipt.refusal !== undefined
+                        ? [{ ...receipt, text: "", refusalWindowClosed: true as const }]
+                        : [];
+                    }) ?? [],
+                }
+              : {}),
+            ...(input.origin === "create" ? { firstMessageAccepted: true } : {}),
+            resumeCheckpoint: null,
+            handoffContext: null,
+            queuedSends: current.queuedSends.filter(
+              (queued) => queued.messageId !== input.messageId,
+            ),
+            lastPhase: "starting",
+          };
+        })
         .pipe(Effect.mapError(storeFailed));
     });
 
@@ -520,8 +812,12 @@ const make = Effect.gen(function* () {
 
   const reserve: RemoteAgentsShape["reserve"] = (input) =>
     Effect.gen(function* () {
+      if (input.manager === true && !input.home.machineId)
+        return yield* new RemoteAgentError({ detail: "A linked manager requires a home machine." });
       const existing = yield* store.get(input.threadId).pipe(Effect.mapError(storeFailed));
       if (Option.isSome(existing)) {
+        if ((input.manager === true) !== (existing.value.manager === true))
+          return yield* new RemoteAgentError({ detail: "Retry with the original agent role." });
         const original = existing.value.estimate;
         if (input.estimate && !matchesAgentEstimate(original, input.estimate))
           return yield* new RemoteAgentError({
@@ -531,6 +827,7 @@ const make = Effect.gen(function* () {
       }
       const record: RemoteAgentRecord = {
         threadId: input.threadId,
+        ...(input.manager === true ? { manager: true } : {}),
         machineId: input.machineId,
         machineLabel: input.machineLabel,
         peerProjectId: input.peerProjectId,
@@ -552,21 +849,79 @@ const make = Effect.gen(function* () {
       return { record, existed: false };
     });
 
-  const start: RemoteAgentsShape["start"] = (input, record) =>
+  const start = (
+    input: CreateRemoteInput,
+    record: RemoteAgentRecord,
+    recheckCaller?: Effect.Effect<void, RemoteAgentError>,
+  ) =>
     Effect.gen(function* () {
+      if (
+        (input.manager === true) !== (record.manager === true) ||
+        (record.manager && !input.home.machineId) ||
+        (record.placementOrigin &&
+          (record.placementOrigin.machineId !== input.home.machineId ||
+            record.placementOrigin.projectId !== input.home.project.id)) ||
+        input.creator.id !== record.creatorThreadId ||
+        input.home.project.id !== record.homeProjectId ||
+        input.threadId !== record.threadId ||
+        input.machineId !== record.machineId ||
+        input.peerProjectId !== record.peerProjectId ||
+        input.runtimeMode !== record.runtimeMode
+      )
+        return yield* new RemoteAgentError({ detail: "Retry with the original agent identity." });
+      if (recheckCaller) yield* recheckCaller;
       // A retry after a start that landed finds the request already in flight.
-      if (record.stoppingAt || (record.state === "settled" && !record.firstMessageAccepted))
-        return yield* new RemoteAgentError({ detail: "This pending creation was stopped." });
-      if (record.firstMessageAccepted || record.state !== "pending") return record;
-
+      if (
+        record.stoppingAt ||
+        record.inFlight?.suppressed ||
+        record.handoff ||
+        record.state === "lost" ||
+        record.state === "settled"
+      )
+        return yield* placementChanged();
       if (record.waitId) return yield* onHold(record);
+      if (record.firstMessageAccepted || record.state === "open") {
+        const shell = yield* machines
+          .shell(record.machineId, { fresh: true })
+          .pipe(Effect.mapError((error) => unavailable(record.machineLabel, error)));
+        if (recheckCaller) yield* recheckCaller;
+        const latest = Option.getOrNull(
+          yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
+        );
+        if (
+          !livePlacement(shell, record) ||
+          !latest ||
+          !sameManagedState(latest, record) ||
+          latest.stoppingAt ||
+          latest.handoff ||
+          latest.waitId ||
+          latest.inFlight?.suppressed
+        )
+          return yield* placementChanged();
+        return latest;
+      }
       // Historical pending records predate the dispatch marker. Keep their placement pinned.
       const possiblyDispatched = record.createAttempted !== false;
-      const peerShell = yield* machines.shell(record.machineId).pipe(
+      const pending = (current: RemoteAgentRecord) =>
+        sameManagedState(current, record) &&
+        current.state === "pending" &&
+        !current.firstMessageAccepted &&
+        !current.stoppingAt &&
+        !current.waitId &&
+        !current.handoff;
+      const discardUnsent = Effect.gen(function* () {
+        if (possiblyDispatched) return;
+        const current = yield* store.get(record.threadId);
+        if (
+          Option.isSome(current) &&
+          pending(current.value) &&
+          current.value.createAttempted === false
+        )
+          yield* store.remove(record.threadId);
+      }).pipe(Effect.ignore);
+      const peerShell = yield* machines.shell(record.machineId, { fresh: true }).pipe(
         Effect.mapError((error) => unavailable(record.machineLabel, error)),
-        Effect.tapError(() =>
-          possiblyDispatched ? Effect.void : store.remove(record.threadId).pipe(Effect.ignore),
-        ),
+        Effect.tapError(() => discardUnsent),
         Effect.mapError(
           (error) =>
             new RemoteAgentError({
@@ -576,11 +931,20 @@ const make = Effect.gen(function* () {
         ),
       );
       const peerProject = peerShell.projects.find((entry) => entry.id === record.peerProjectId);
+      if (
+        !peerProject ||
+        peerProject.assistant?.archivedAt != null ||
+        peerProject.assistant?.retiredAt != null ||
+        (record.manager && peerProject.assistant != null) ||
+        (peerShell.threads.some((t) => t.id === record.threadId) &&
+          (!possiblyDispatched || !livePlacement(peerShell, record)))
+      )
+        return yield* placementChanged();
       const modelSelection = yield* machines
         .resolveModel(
           record.machineId,
           record.peerProjectId,
-          peerProject?.defaultModelSelection ?? input.baseModel,
+          peerProject.defaultModelSelection ?? input.baseModel,
           input.requestedModel,
           record.estimate,
         )
@@ -592,14 +956,22 @@ const make = Effect.gen(function* () {
                 stage: possiblyDispatched ? "start" : "create",
               }),
           ),
-          Effect.tapError(() =>
-            possiblyDispatched ? Effect.void : store.remove(record.threadId).pipe(Effect.ignore),
-          ),
+          Effect.tapError(() => discardUnsent),
         );
 
-      yield* store
-        .update(record.threadId, (current) => ({ ...current, createAttempted: true }))
+      if (recheckCaller) yield* recheckCaller;
+      const marked = yield* store
+        .update(record.threadId, (current) =>
+          pending(current) ? { ...current, createAttempted: true } : current,
+        )
         .pipe(Effect.mapError(storeFailed));
+      if (Option.isNone(marked) || !pending(marked.value)) return yield* placementChanged();
+      if (recheckCaller) {
+        yield* recheckCaller;
+        const latest = yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed));
+        if (Option.isNone(latest) || !pending(latest.value) || !latest.value.createAttempted)
+          return yield* placementChanged();
+      }
       yield* send(
         {
           type: "thread.create",
@@ -615,6 +987,14 @@ const make = Effect.gen(function* () {
           createdAt: record.createdAt,
         },
         record,
+        undefined,
+        record.manager && input.home.machineId
+          ? {
+              machineId: input.home.machineId,
+              projectId: ProjectId.make(record.homeProjectId),
+              creatorThreadId: ThreadId.make(record.creatorThreadId),
+            }
+          : undefined,
       ).pipe(
         // A lost response can follow a successful create. Keep the original placement.
         Effect.mapError((error) => new RemoteAgentError({ detail: error.detail, stage: "start" })),
@@ -625,7 +1005,7 @@ const make = Effect.gen(function* () {
         .pipe(Effect.orElseSucceed(() => null));
       yield* store
         .update(record.threadId, (current) =>
-          current.waitId
+          !pending(current)
             ? current
             : {
                 ...current,
@@ -636,8 +1016,9 @@ const make = Effect.gen(function* () {
         )
         .pipe(Effect.mapError(storeFailed));
       const preamble = `You are running on ${record.machineLabel} for the Project "${input.home.project.title}", started by ${input.creator.title} on ${input.home.label}. This machine has its own copy of the Project folder: read its AGENTS.md here, and your changes stay on this machine.\n\n`;
-      yield* startRequest(record, {
+      yield* startRequest(marked.value, {
         origin: "create",
+        recheckCaller,
         ...(input.home.machineId
           ? {
               placementHome: {
@@ -663,9 +1044,19 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-      return (yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed))).pipe(
-        Option.getOrElse(() => record),
+      const started = Option.getOrNull(
+        yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
       );
+      if (
+        !started ||
+        !samePlacement(started, record) ||
+        started.state !== "open" ||
+        started.stoppingAt ||
+        started.handoff ||
+        started.waitId
+      )
+        return yield* placementChanged();
+      return started;
     });
 
   const readView = (record: RemoteAgentRecord, turnLimit: number) =>
@@ -723,6 +1114,8 @@ const make = Effect.gen(function* () {
     options: LifecycleOptions,
     settling: boolean,
   ) {
+    if (options.oneOffOnly && record.manager)
+      return yield* new RemoteAgentError({ detail: "Only the coordinator can manage this role." });
     let reconcileArchive = false;
     // The registry owns lineage. The peer owns current pins and live requests.
     if (options.oneOffOnly && !(record.state === "pending" && record.createAttempted === false)) {
@@ -777,6 +1170,7 @@ const make = Effect.gen(function* () {
       current.peerCreatedAt !== record.peerCreatedAt ||
       current.homeProjectId !== record.homeProjectId ||
       current.creatorThreadId !== record.creatorThreadId ||
+      current.manager !== record.manager ||
       current.createdAt !== record.createdAt ||
       current.lastRecoveredWaitId !== record.lastRecoveredWaitId ||
       current.lastResumedWaitId !== record.lastResumedWaitId
@@ -938,11 +1332,29 @@ const make = Effect.gen(function* () {
       return { archived: options.archive };
     });
 
-  const sendMessage: RemoteAgentsShape["send"] = (record, input) =>
+  const sendMessage = (
+    record: RemoteAgentRecord,
+    input: Parameters<RemoteAgentsShape["send"]>[1],
+    caller?: {
+      readonly original: RemoteAgentRecord;
+      readonly recheck: Effect.Effect<void, RemoteAgentError>;
+    },
+  ) =>
     Effect.gen(function* () {
       const stored = Option.getOrNull(
         yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
       );
+      if (caller) yield* caller.recheck;
+      const managed = caller ? managedBinding(record, caller.original) : undefined;
+      if (
+        managed &&
+        (input.peer ||
+          input.replyTo !== input.sender.id ||
+          !stored ||
+          !sameManagedState(stored, record) ||
+          !canManage(stored, input.sender.id, managed))
+      )
+        return yield* placementChanged();
       const latest =
         stored?.waitId && stored.machineId === record.machineId
           ? yield* recoverOutageHold(machines, store, stored).pipe(Effect.mapError(storeFailed))
@@ -979,6 +1391,7 @@ const make = Effect.gen(function* () {
         (thread) => thread.id === latest.threadId && thread.projectId === latest.peerProjectId,
       );
       if (!view || view.archivedAt !== null) return yield* lostError(latest);
+      if (managed && !livePlacement(shell, latest)) return yield* placementChanged();
       const request = latest.inFlight;
       const busy = request !== null || isThreadBusy(view);
       // Only the recipient of an outstanding worker message can answer it mid-turn.
@@ -1137,27 +1550,44 @@ const make = Effect.gen(function* () {
       // Completion clears inFlight before the next poll starts the queue.
       // During that gap a new manager request still joins behind the head.
       if ((busy || latest.queuedSends.length > 0) && !answering) {
-        yield* store
-          .update(record.threadId, (current) => ({
-            ...current,
-            queuedSends: [
-              ...current.queuedSends,
-              {
-                messageId,
-                text: input.text,
-                replyTo: input.replyTo ?? input.sender.id,
-                ...(input.replyPath ? { replyPath: input.replyPath } : {}),
-                ...(input.revisionOf ? { revisionOf: input.revisionOf } : {}),
-                queuedAt: createdAt,
-                sender: input.sender,
-                ...(input.peer && input.replyTo === null ? { noResult: true as const } : {}),
-              },
-            ],
-          }))
+        if (managed) yield* verifyManagedSend(latest, input.sender.id, managed);
+        if (caller) yield* caller.recheck;
+        const saved = yield* store
+          .update(record.threadId, (current) => {
+            if (
+              managed &&
+              (!sameManagedState(current, latest) || !canManage(current, input.sender.id, managed))
+            )
+              return current;
+            return {
+              ...current,
+              queuedSends: [
+                ...current.queuedSends,
+                {
+                  ...managed,
+                  messageId,
+                  text: input.text,
+                  replyTo: input.replyTo ?? input.sender.id,
+                  ...(input.replyPath ? { replyPath: input.replyPath } : {}),
+                  ...(input.revisionOf ? { revisionOf: input.revisionOf } : {}),
+                  queuedAt: createdAt,
+                  sender: input.sender,
+                  ...(input.peer && input.replyTo === null ? { noResult: true as const } : {}),
+                },
+              ],
+            };
+          })
           .pipe(Effect.mapError(storeFailed));
+        if (
+          Option.isNone(saved) ||
+          !saved.value.queuedSends.some((entry) => entry.messageId === messageId)
+        )
+          return yield* placementChanged();
         return { queued: true };
       }
       yield* startRequest(latest, {
+        managed,
+        recheckCaller: caller?.recheck,
         origin: input.peer ? "peer" : "follow-up",
         peerMessageLimits: input.peerMessageLimits,
         replyPath: input.replyPath,
@@ -1177,12 +1607,43 @@ const make = Effect.gen(function* () {
 
   const startQueued: RemoteAgentsShape["startQueued"] = (record, view) =>
     Effect.gen(function* () {
-      const next = record.queuedSends[0];
-      if (record.waitId || next === undefined || record.inFlight !== null || isThreadBusy(view))
-        return;
+      const expected = record.queuedSends[0];
+      if (!expected || record.waitId || record.inFlight || isThreadBusy(view)) return;
+      const current = Option.getOrNull(
+        yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
+      );
+      const next = current?.queuedSends[0];
+      if (!current || !next || current.inFlight || next.messageId !== expected.messageId) return;
+      if (!samePlacement(current, record) || next.managedOneOff !== expected.managedOneOff)
+        return yield* placementChanged();
+      const managed = next.managedOneOff
+        ? managedBinding(current, yield* readManager(current))
+        : undefined;
+      if (
+        managed
+          ? !matchesManagerBinding(next, managed) ||
+            !matchesManagerBinding(expected, managed) ||
+            !next.sender ||
+            next.noResult ||
+            next.sender.id !== next.replyTo ||
+            next.sender.id !== expected.sender?.id ||
+            !canManage(current, next.sender.id, managed) ||
+            next.managedPeerCreatedAt !== managed.managedPeerCreatedAt ||
+            next.managedMachineId !== managed.managedMachineId ||
+            next.managedPeerProjectId !== managed.managedPeerProjectId
+          : next.managedManagerCreatedAt !== undefined ||
+            next.managedManagerPeerCreatedAt !== undefined ||
+            next.managedManagerMachineId !== undefined ||
+            next.managedManagerPeerProjectId !== undefined ||
+            next.managedPeerCreatedAt !== undefined ||
+            next.managedMachineId !== undefined ||
+            next.managedPeerProjectId !== undefined
+      )
+        return yield* placementChanged();
       const createdAt = yield* nowIso;
-      yield* startRequest(record, {
+      yield* startRequest(current, {
         origin: "queue",
+        managed,
         peerMessageLimits: next.peerMessageLimits,
         replyPath: next.replyPath,
         revisionOf: next.revisionOf,
@@ -1203,19 +1664,35 @@ const make = Effect.gen(function* () {
     start: (input, record) =>
       write(
         record.homeProjectId,
-        withRemoteAgentLock(
-          record.threadId,
-          Effect.gen(function* () {
-            const current = yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed));
-            const latest = Option.getOrElse(current, () => record);
-            const expected = input.estimate ?? record.estimate;
-            if (expected && !matchesAgentEstimate(latest.estimate, expected))
-              return yield* new RemoteAgentError({
-                detail: "Retry with the original workload estimate.",
-              });
-            return yield* start(input, latest);
-          }),
-        ),
+        Effect.gen(function* () {
+          const caller = yield* captureCaller(record);
+          return yield* withRemoteAgentLock(
+            record.threadId,
+            Effect.gen(function* () {
+              const current = yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed));
+              if (
+                Option.isNone(current) ||
+                !samePlacement(current.value, record) ||
+                (record.inFlight && current.value.inFlight?.messageId !== record.inFlight.messageId)
+              )
+                return yield* placementChanged();
+              const latest = current.value;
+              const expected = input.estimate ?? record.estimate;
+              if (expected && !matchesAgentEstimate(latest.estimate, expected))
+                return yield* new RemoteAgentError({
+                  detail: "Retry with the original workload estimate.",
+                });
+              if (!caller) {
+                const creator = yield* store
+                  .get(latest.creatorThreadId)
+                  .pipe(Effect.mapError(storeFailed));
+                if (Option.isSome(creator) && creator.value.manager)
+                  return yield* placementChanged();
+              }
+              return yield* start(input, latest, caller?.recheck);
+            }),
+          );
+        }),
       ),
     get: (threadId) => store.get(threadId).pipe(Effect.orDie),
     find: ({ projectId, ref }) =>
@@ -1339,7 +1816,15 @@ const make = Effect.gen(function* () {
         ),
       ),
     send: (record, input) =>
-      write(record.homeProjectId, withRemoteAgentLock(record.threadId, sendMessage(record, input))),
+      write(
+        record.homeProjectId,
+        Effect.gen(function* () {
+          const caller = yield* captureCaller(record);
+          if ((input.managedOneOff === true) !== (caller !== undefined))
+            return yield* placementChanged();
+          return yield* withRemoteAgentLock(record.threadId, sendMessage(record, input, caller));
+        }),
+      ),
     startQueued: (record, view) =>
       write(record.homeProjectId, withRemoteAgentLock(record.threadId, startQueued(record, view))),
   } satisfies RemoteAgentsShape;

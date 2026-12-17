@@ -14,6 +14,7 @@ import {
   isStatusAnswerMessageId,
   isStatusMessageId,
   type OrchestrationCommand,
+  type RemoteManagerIdentity,
   type OrchestrationEvent,
   type OrchestrationReadModel,
   type OrchestrationThread,
@@ -53,6 +54,7 @@ import {
   requireThreadNotArchived,
 } from "./commandInvariants.ts";
 import {
+  type VerifiedManager,
   decideAssistantMetaUpdate,
   requireAgentCreator,
   requireNotCoordinator,
@@ -309,10 +311,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   readModel,
   userInputActivity,
   handoffActivities,
+  remoteManager,
+  managerSettlement,
   placements,
+  verifiedManager,
 }: {
+  readonly verifiedManager?: VerifiedManager | undefined;
   readonly command: OrchestrationCommand;
   readonly readModel: OrchestrationReadModel;
+  readonly remoteManager?: RemoteManagerIdentity;
+  readonly managerSettlement?: boolean;
   readonly placements?: readonly StatusPlacement[];
   readonly handoffActivities?: ReadonlyArray<OrchestrationThreadActivity>;
   readonly userInputActivity?: OrchestrationThreadActivity;
@@ -321,6 +329,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   OrchestrationCommandRejection | PlatformError.PlatformError,
   Crypto.Crypto
 > {
+  if (remoteManager && command.type !== "thread.create")
+    return yield* new OrchestrationCommandInvariantError({
+      commandType: command.type,
+      detail: "Manager placement requires a new thread.",
+    });
   let replacesHeldDestination = false;
   if ("threadId" in command) {
     const thread = readModel.threads.find((entry) => entry.id === command.threadId);
@@ -758,18 +771,34 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       return yield* decideTaskSyncApply(readModel, command);
 
     case "thread.create": {
-      yield* requireProject({
+      const destination = yield* requireProject({
         readModel,
         command,
         projectId: command.projectId,
       });
+      if (remoteManager) {
+        const prefix = `cp-agent-create:${remoteManager.creatorThreadId}:`;
+        if (
+          destination.assistant != null ||
+          command.historyImport ||
+          command.handoffHold ||
+          command.replaceHolds ||
+          command.createdByThreadId !== undefined ||
+          !command.commandId.startsWith(prefix) ||
+          command.commandId.length === prefix.length
+        )
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "Invalid manager placement or destination workspace.",
+          });
+      }
       if (!replacesHeldDestination)
         yield* requireThreadAbsent({
           readModel,
           command,
           threadId: command.threadId,
         });
-      yield* requireAgentCreator(readModel, command);
+      yield* requireAgentCreator(readModel, command, verifiedManager);
       const created = {
         ...(yield* withEventBase({
           aggregateKind: "thread",
@@ -777,6 +806,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           occurredAt: command.createdAt,
           commandId: command.commandId,
           ...(command.historyImport === true ? { metadata: { historyImport: true } } : {}),
+          ...(remoteManager ? { metadata: { remoteManager } } : {}),
         })),
         type: "thread.created" as const,
         payload: {
@@ -795,6 +825,27 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             : {}),
         },
       };
+      if (remoteManager) {
+        const { threadId, createdAt, commandId } = command;
+        return [
+          created,
+          {
+            ...(yield* withEventBase({
+              aggregateKind: "thread",
+              aggregateId: threadId,
+              occurredAt: createdAt,
+              commandId,
+            })),
+            type: "thread.pinned" as const,
+            payload: {
+              threadId,
+              pinnedAt: createdAt,
+              updatedAt: createdAt,
+              ...freshPinOrderKey(readModel, undefined),
+            },
+          },
+        ];
+      }
       if (!command.handoffHold) return created;
       const { threadId, commandId, createdAt: occurredAt, handoffHold } = command;
       const base = () =>
@@ -972,7 +1023,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
-      const pinPolicy = yield* resolveSettlementPinPolicy(readModel, thread, command.type);
+      if (managerSettlement && command.type === "thread.auto-settle")
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Linked managers do not settle automatically.",
+        });
+      const pinPolicy = managerSettlement
+        ? "preserve"
+        : yield* resolveSettlementPinPolicy(readModel, thread, command.type);
       if (command.type === "thread.auto-settle" && thread.settledOverride !== null) {
         return yield* Effect.fail(
           new OrchestrationCommandInvariantError({
@@ -1919,6 +1977,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.threadId,
         persistedUserMessage ? null : command.message,
         command.type,
+        verifiedManager,
       );
       const userMessageEvent: Omit<OrchestrationEvent, "sequence"> | null = persistedUserMessage
         ? null
@@ -2042,7 +2101,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       });
       yield* rejectUnavailablePeerDelivery(readModel, command, thread);
       yield* requireOpenStatusQuestion(readModel, command, thread);
-      yield* requireReplyTo(readModel, command.threadId, command.message, command.type);
+      yield* requireReplyTo(
+        readModel,
+        command.threadId,
+        command.message,
+        command.type,
+        verifiedManager,
+      );
       if (thread.messages.some((message) => message.id === command.message.messageId)) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,

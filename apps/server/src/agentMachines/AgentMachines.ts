@@ -13,6 +13,7 @@ import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import * as NodeCrypto from "node:crypto";
 import {
   type AgentWorkloadEstimate,
+  type RemoteManagerIdentity,
   supportsAssistantStatusActions,
   CommandId,
   HANDOFF_TRANSCRIPT_MAX_CHARS,
@@ -180,6 +181,7 @@ export interface AgentMachinesShape {
     machineId: string,
     command: PeerCommand,
     estimate?: AgentWorkloadEstimate,
+    manager?: RemoteManagerIdentity,
   ) => Effect.Effect<void, PeerError>;
   /** Marks a machine as needing a fresh link after the peer refused its token. */
   readonly markNeedsRelink: (machineId: string) => Effect.Effect<void>;
@@ -349,7 +351,7 @@ const make = Effect.gen(function* () {
       token: string;
       config: AgentMachineConfig;
     }) => Effect.Effect<A, PeerError, HttpClient.HttpClient>,
-    freshIdentity = false,
+    freshIdentity: boolean | "remoteManager" = false,
     operation: "machine" | "plan" = "machine",
   ): Effect.Effect<A, PeerError> =>
     Effect.gen(function* () {
@@ -366,6 +368,11 @@ const make = Effect.gen(function* () {
       const now = yield* nowMs;
       if (freshIdentity || verifiedAt === undefined || now - verifiedAt > IDENTITY_TTL_MS) {
         const descriptor = yield* requirePeerIdentity(config.baseUrl, machineId);
+        if (freshIdentity === "remoteManager" && descriptor.capabilities.remoteManagerV1 !== true)
+          return yield* new PeerError({
+            kind: "incompatible",
+            detail: "Update Control Plane on this machine to place a manager there.",
+          });
         identities.set(machineId, {
           verifiedAt: now,
           statusActions: supportsAssistantStatusActions(descriptor),
@@ -1050,14 +1057,18 @@ const make = Effect.gen(function* () {
 
   const storeFailure = () =>
     new AgentMachinesError({ detail: "Could not access the remote agent registry." });
+  // Worker handoffs cannot preserve a manager's original placement and pin.
+  const managerHandoffError = "Managers cannot use worker handoffs. Check the original machine.";
+  // Managed sends are bound to the worker incarnation that accepted them.
+  const hasManagedSend = (record: RemoteAgentRecord) =>
+    record.queuedSends.some((send) => send.managedOneOff === true);
+  const managedSendError = "Resolve queued manager messages before moving this worker.";
   const waitingStatus = (agent: RemoteAgentRecord, waitId: string) =>
     Effect.gen(function* () {
+      const managedSendPending = hasManagedSend(agent);
       if (agent.handoff) {
         const phase = agent.handoff.phase;
-        const labels = (yield* placementSettings).machines;
-        const destination = agent.handoff.destinationId;
-        const activating = phase === "committed";
-        return {
+        const handoffStatus = {
           threadId: agent.threadId,
           title: agent.title,
           machineId: agent.machineId,
@@ -1066,24 +1077,40 @@ const make = Effect.gen(function* () {
           branch: agent.handoff.branch,
           commit: agent.handoff.commit,
           ...(phase ? { handoffPhase: phase } : {}),
+        };
+        if (agent.manager === true) {
+          return {
+            ...handoffStatus,
+            canResume: false,
+            destinations: [],
+            detail: managerHandoffError,
+          } satisfies WaitingAgent;
+        }
+        const labels = (yield* placementSettings).machines;
+        const destination = agent.handoff.destinationId;
+        const activating = phase === "committed";
+        return {
+          ...handoffStatus,
           canResume: !!phase && !activating,
           ...(phase && !activating
             ? {
                 recoveryLabel: phase === "prepared" ? "Cancel handoff" : "Recover original machine",
               }
             : {}),
-          ...(activating ? { activationDestination: destination } : {}),
+          ...(activating && !managedSendPending ? { activationDestination: destination } : {}),
           destinations:
-            phase && phase !== "recovering"
+            !managedSendPending && phase && phase !== "recovering"
               ? [{ id: destination, label: labels[destination]?.label ?? destination }]
               : [],
-          detail: activating
-            ? "Ownership is committed. Retry activation on the destination."
-            : phase === "recovering"
-              ? "Original-machine recovery is in progress. Retry recovery to finish."
-              : phase
-                ? "Retry the handoff or recover the original machine. Recovery needs only the original machine online."
-                : "This older handoff has no ownership receipts. Inspect both machines before recovery.",
+          detail: managedSendPending
+            ? managedSendError
+            : activating
+              ? "Ownership is committed. Retry activation on the destination."
+              : phase === "recovering"
+                ? "Original-machine recovery is in progress. Retry recovery to finish."
+                : phase
+                  ? "Retry the handoff or recover the original machine. Recovery needs only the original machine online."
+                  : "This older handoff has no ownership receipts. Inspect both machines before recovery.",
         } satisfies WaitingAgent;
       }
       const probe = yield* workspace(
@@ -1098,6 +1125,8 @@ const make = Effect.gen(function* () {
         (agent.inFlight !== null ? "Wait for the outstanding result to be collected." : null);
       const enabled = (yield* placementSettings).machines;
       const destinations =
+        agent.manager !== true &&
+        !managedSendPending &&
         (agent.workspacePosition || agent.workspaceCheckpoint) &&
         probe?.idle &&
         agent.inFlight === null &&
@@ -1115,7 +1144,11 @@ const make = Effect.gen(function* () {
         branch: (agent.workspacePosition ?? agent.workspaceCheckpoint)?.branch ?? null,
         commit: (agent.workspacePosition ?? agent.workspaceCheckpoint)?.commit ?? null,
         canResume: reason === null,
-        detail: reason ?? "The original agent is idle in its verified workspace.",
+        detail:
+          reason ??
+          (managedSendPending
+            ? managedSendError
+            : "The original agent is idle in its verified workspace."),
         waitId,
       } satisfies WaitingAgent;
     });
@@ -1273,6 +1306,7 @@ const make = Effect.gen(function* () {
         const record = Option.getOrNull(
           yield* store.get(threadId).pipe(Effect.mapError(storeFailure)),
         );
+        if (record?.manager === true) return yield* moveError(managerHandoffError);
         if (record?.lastRecoveredWaitId === waitId) return;
         if (!record?.handoff) return yield* moveError("This handoff is no longer pending.");
         const intent = record.handoff;
@@ -1347,12 +1381,14 @@ const make = Effect.gen(function* () {
         const record = Option.getOrNull(
           yield* store.get(threadId).pipe(Effect.mapError(storeFailure)),
         );
+        if (record?.manager === true) return yield* moveError(managerHandoffError);
         if (
           record?.lastResumedWaitId === waitId &&
           record.machineId === destinationId &&
           !record.waitId
         )
           return;
+        if (record && hasManagedSend(record)) return yield* moveError(managedSendError);
         if (
           record?.waitId === waitId &&
           record.handoff?.phase === "committed" &&
@@ -1799,9 +1835,11 @@ const make = Effect.gen(function* () {
       withPeer(machineId, ({ baseUrl, token }) =>
         fetchPeerThread(baseUrl, token, threadId, turnLimit, beforeCursor),
       ),
-    dispatch: (machineId, command, estimate) =>
-      withPeer(machineId, ({ baseUrl, token }) =>
-        dispatchPeerCommand(baseUrl, token, command, estimate),
+    dispatch: (machineId, command, estimate, manager) =>
+      withPeer(
+        machineId,
+        ({ baseUrl, token }) => dispatchPeerCommand(baseUrl, token, command, estimate, manager),
+        manager ? "remoteManager" : false,
       ),
     markNeedsRelink: (machineId) =>
       record(machineId, {

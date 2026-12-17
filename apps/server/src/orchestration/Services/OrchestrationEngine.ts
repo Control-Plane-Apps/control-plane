@@ -13,6 +13,7 @@
 import type {
   AgentWorkloadEstimate,
   ManagerPhaseApproval,
+  RemoteManagerIdentity,
   MessageId,
   OrchestrationClientOrigin,
   OrchestrationCommand,
@@ -80,6 +81,8 @@ export interface OrchestrationEngineShape {
       readonly managerPhaseApproval?: ManagerPhaseApproval;
       /** Only the completion reactor can consume a previously bound route. */
       readonly managerPhaseStart?: boolean;
+      /** Authenticated machine link only. Never decoded as an orchestration command field. */
+      readonly remoteManager?: RemoteManagerIdentity;
       readonly agentEstimate?: AgentWorkloadEstimate;
       readonly origin?: OrchestrationClientOrigin;
       /** Server-only. Commit these result deliveries in the head command's transaction. */

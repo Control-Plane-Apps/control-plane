@@ -8,11 +8,14 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
+import { agentPeerMessageId, agentPushId } from "../orchestration/agentProtocol.ts";
 import {
+  assistantRoleKey,
   clearAssistantRuntime,
   loadAssistantRuntimeBlock,
   loadPlacedAgentContext,
   nativeInstructionHarnesses,
+  placedManagerTurnNote,
   prepareAssistantRuntime,
   readAssistantRuntime,
   REPOSITORY_INSTRUCTIONS_RULE,
@@ -139,6 +142,29 @@ describe("startup context for every provider", () => {
     }
   }
 
+  effectIt.effect("managers delegate execution in provider startup and refreshed prompts", () =>
+    Effect.gen(function* () {
+      const block = yield* loadAssistantRuntimeBlock({
+        project: projectOf("control-plane"),
+        thread: { id: threadId, title: "Reports", pinnedAt: "2026-12-16T12:00:00Z" },
+        readFile: () => Effect.succeed(""),
+      });
+      if (!block) throw new Error("missing manager block");
+      setAssistantRuntime(threadId, block);
+      for (const harness of HARNESSES) {
+        for (const text of [
+          startupContext(harness),
+          buildRuntimeInstructions({ harness, threadId, projectForm: "pointer" }),
+        ]) {
+          expect(text).toContain("Delegate all hands-on work to workers");
+          expect(text).toContain("Assign one worker per combined branch as its sole writer");
+          expect(text).toContain("Managers may stop only their own one-off workers");
+          expect(text).not.toContain("Integrate changes, run checks, fix failures");
+        }
+      }
+    }),
+  );
+
   effectIt.effect("later prompts of resending harnesses point at the file instead", () =>
     Effect.gen(function* () {
       yield* loadAgent("hometrace");
@@ -186,16 +212,25 @@ describe("agents placed on another machine", () => {
     workspaceRoot: "/home/cpagent/repos/control-plane",
     assistant: null,
   };
-  const projectionWith = (source: unknown) =>
+  const projectionWith = (source: unknown, pinnedAt: string | null = null) =>
     ({
       getThreadShellById: () =>
         Effect.succeed(
-          Option.some({ id: threadId, title: "Placed agent", projectId: remoteProjectId }),
+          Option.some({
+            id: threadId,
+            title: "Placed agent",
+            projectId: remoteProjectId,
+            pinnedAt,
+            settledAt: null,
+            archivedAt: null,
+          }),
         ),
       getProjectShellById: () => Effect.succeed(Option.some(remoteProject)),
       getThreadDetailById: () =>
         Effect.succeed(
           Option.some({
+            id: threadId,
+            projectId: remoteProjectId,
             messages: [
               { id: "initial-request", role: "user", text: "Do the thing", source },
               { id: "follow-up", role: "user", source: { kind: "agent", threadId: "peer" } },
@@ -214,6 +249,136 @@ describe("agents placed on another machine", () => {
     listFiles,
     extraMemoryDirs: ledgerMemoryDirs(LEDGER, "control-plane"),
   });
+
+  const managerInput = {
+    project: projectOf("control-plane"),
+    threadId,
+    manager: true,
+    title: "Reports",
+    message: "Coordinate the review",
+    homeLabel: "Home",
+    readFile: (path: string) =>
+      path.endsWith(NodePath.join("reports", "AGENTS.md"))
+        ? Effect.succeed("REPORTS-ROLE-MARKER")
+        : readFile(path),
+    listFiles,
+    extraMemoryDirs: ledgerMemoryDirs(LEDGER, "control-plane"),
+  };
+
+  effectIt.effect("ships a linked manager's role files without treating the prompt as proof", () =>
+    Effect.gen(function* () {
+      const context = yield* loadPlacedAgentContext(managerInput);
+      expect(context).toContain("REPORTS-ROLE-MARKER");
+      expect(context).toContain("Delegate all hands-on work to workers");
+      expect(context).not.toContain("You are a worker.");
+      expect(context).not.toContain("cp_status_set");
+      expectLedgerRules(context ?? "");
+      yield* prepareAssistantRuntime({
+        threadId,
+        projection: projectionWith({
+          kind: "agent",
+          threadId: managerInput.project.assistant.coordinatorThreadId,
+          placementHome: { machineId: "home", projectId: ProjectId.make("control-plane") },
+          placementContext: context,
+        }),
+        readFile: () => Effect.succeed(""),
+      });
+      expect(readAssistantRuntime(threadId)?.agents).toBe(false);
+      for (const harness of HARNESSES) {
+        expect(startupContext(harness)).not.toContain("REPORTS-ROLE-MARKER");
+        expect(startupContext(harness)).not.toContain("Delegate all hands-on work to workers");
+      }
+    }),
+  );
+
+  effectIt.effect("rebuilds linked management only for the verified home and original creator", () =>
+    Effect.gen(function* () {
+      const placementHome = { machineId: "home", projectId: ProjectId.make("control-plane") };
+      const creatorThreadId = managerInput.project.assistant.coordinatorThreadId;
+      const placementContext = yield* loadPlacedAgentContext(managerInput);
+      const pinnedAt = "2026-12-16T12:00:00Z";
+      const projection = projectionWith(
+        { kind: "agent", threadId: creatorThreadId, placementHome, placementContext },
+        pinnedAt,
+      );
+      const prepare = (identity: typeof placementHome & { creatorThreadId: ThreadId }) =>
+        prepareAssistantRuntime({
+          threadId,
+          projection,
+          verifyPlacedManager: () => Effect.succeed(identity),
+          readFile: () => Effect.succeed(""),
+        });
+      const identity = { ...placementHome, creatorThreadId };
+      yield* prepare(identity);
+      const block = readAssistantRuntime(threadId);
+      expect(block?.agents).toBe(true);
+      const prefix = `cp-remote-send:${threadId}:`;
+      const result = `${prefix}result:${encodeURIComponent(agentPushId("child", "request"))}`;
+      const fyi = `${prefix}peer:${agentPeerMessageId(threadId, "child", "request")}`;
+      expect(placedManagerTurnNote(threadId, result)).toContain("home coordinator automatically");
+      expect(placedManagerTurnNote(threadId, result)).toContain("Do not send a duplicate");
+      expect(placedManagerTurnNote(threadId, fyi)).toContain("No result returns automatically");
+      for (const id of [
+        `${prefix}peer:request`,
+        `${prefix}result:unrelated`,
+        result.replace(prefix, "cp-remote-send:other:"),
+        "ordinary",
+      ]) {
+        expect(placedManagerTurnNote(threadId, id)).toBe("");
+      }
+      const thread = { id: threadId, title: "Renamed", pinnedAt };
+      expect(assistantRoleKey({ project: remoteProject, thread })).toBe(block?.roleKey);
+      expect(
+        assistantRoleKey({ project: remoteProject, thread: { ...thread, pinnedAt: null } }),
+      ).not.toBe(block?.roleKey);
+      for (const harness of HARNESSES) {
+        const inline = startupContext(harness);
+        expect(inline).toContain("REPORTS-ROLE-MARKER");
+        expectLedgerRules(inline);
+        for (const text of [
+          inline,
+          buildRuntimeInstructions({ harness, threadId, projectForm: "pointer" }),
+        ]) {
+          expect(text).toContain("Reconcile them with cp_agent_list");
+          expect(text).toContain("For peer messages, follow the return instructions on that turn");
+          expect(text).toContain("Delegate all hands-on work to workers");
+          expect(text).toContain("Original request ID: initial-request.");
+          expect(text).not.toContain("You are a worker.");
+          expect(text).not.toContain("cp_assistant_ask");
+          expect(text).not.toContain("cp_status_set");
+        }
+      }
+      for (const other of [
+        { ...identity, machineId: "unrelated" },
+        { ...identity, projectId: ProjectId.make("unrelated") },
+        { ...identity, creatorThreadId: ThreadId.make("peer") },
+      ]) {
+        yield* prepare(other);
+        expect(placedManagerTurnNote(threadId, result)).toBe("");
+        expect(placedManagerTurnNote(threadId, fyi)).toBe("");
+        expect(readAssistantRuntime(threadId)?.agents).toBe(false);
+        expect(startupContext("Codex")).not.toContain("REPORTS-ROLE-MARKER");
+      }
+    }),
+  );
+
+  effectIt.effect("never ships an Assistant channel or coordinator as a placed manager", () =>
+    Effect.gen(function* () {
+      const { project } = managerInput;
+      expect(
+        yield* loadPlacedAgentContext({
+          ...managerInput,
+          project: { ...project, assistant: { ...project.assistant, scope: "global" } },
+        }),
+      ).toBeUndefined();
+      expect(
+        yield* loadPlacedAgentContext({
+          ...managerInput,
+          threadId: project.assistant.coordinatorThreadId,
+        }),
+      ).toBeUndefined();
+    }),
+  );
 
   effectIt.effect("the home ships AGENTS.md, memory and current Ledger rules", () =>
     Effect.gen(function* () {
@@ -251,30 +416,41 @@ describe("agents placed on another machine", () => {
     }),
   );
 
-  effectIt.effect("linked workers keep the assigning thread on resume even with an older home", () =>
-    Effect.gen(function* () {
-      for (const placementContext of [yield* homeContext, undefined]) {
-        yield* prepareAssistantRuntime({
-          threadId,
-          projection: projectionWith({
-            kind: "agent",
-            threadId: ThreadId.make("home-manager"),
-            placementHome: { machineId: "home", projectId: ProjectId.make("cp") },
-            placementContext,
-          }),
-          readFile: () => Effect.succeed(""),
-        });
-        const block = readAssistantRuntime(threadId);
-        expect(block?.agents).toBe(false);
-        for (const form of ["inline", "pointer"] as const) {
-          expect(block?.[form]).toContain("Recorded assigning thread ID: home-manager.");
-          expect(block?.[form]).toContain("Original request ID: initial-request.");
-          expect(block?.[form]).toContain("Report results, evidence and blockers");
-          expect(block?.[form]).toContain("Only the owning Project's current top-level coordinator");
-          expect(block?.[form]).not.toContain("Recorded assigning thread ID: peer");
+  effectIt.effect(
+    "linked workers keep the assigning thread on resume even with an older home",
+    () =>
+      Effect.gen(function* () {
+        const legacy =
+          '<placed_agent defaults="worker-v1" home="home">Legacy context</placed_agent>';
+        for (const placementContext of [yield* homeContext, legacy, undefined]) {
+          yield* prepareAssistantRuntime({
+            threadId,
+            projection: projectionWith({
+              kind: "agent",
+              threadId: ThreadId.make("home-manager"),
+              placementHome: { machineId: "home", projectId: ProjectId.make("cp") },
+              placementContext,
+            }),
+            readFile: () => Effect.succeed(""),
+          });
+          const block = readAssistantRuntime(threadId);
+          expect(block?.agents).toBe(false);
+          for (const form of ["inline", "pointer"] as const) {
+            const text = buildRuntimeInstructions({ harness: "Grok", threadId, projectForm: form });
+            expect(
+              occurrences(text, "Only the designated writer may change a combined branch"),
+            ).toBe(1);
+            expect(text).not.toContain("Assign one worker per combined branch");
+            expect(block?.[form]).toContain("Recorded assigning thread ID: home-manager.");
+            expect(block?.[form]).toContain("Original request ID: initial-request.");
+            expect(block?.[form]).toContain("Report results, evidence and blockers");
+            expect(block?.[form]).toContain(
+              "Only the owning Project's current top-level coordinator",
+            );
+            expect(block?.[form]).not.toContain("Recorded assigning thread ID: peer");
+          }
         }
-      }
-    }),
+      }),
   );
 
   effectIt.effect("a message without a placement home is not trusted as context", () =>

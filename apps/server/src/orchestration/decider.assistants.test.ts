@@ -771,6 +771,31 @@ it.layer(NodeServices.layer)("assistant decider", (it) => {
       createdByThreadId,
     });
 
+    it.effect("accepts only the engine-verified placed creator in this Project", () =>
+      Effect.gen(function* () {
+        const id = ThreadId.make("linked-manager");
+        const readModel = makeReadModel(coordinatorProject);
+        const command = createAgent(id);
+        const verifiedManager = { id, projectId: PROJECT_ID };
+        yield* decideOrchestrationCommand({ readModel, command, verifiedManager });
+        yield* rejection(readModel, command);
+        yield* Effect.flip(
+          decideOrchestrationCommand({
+            readModel,
+            command,
+            verifiedManager: { id, projectId: OTHER_PROJECT_ID },
+          }),
+        );
+        yield* Effect.flip(
+          decideOrchestrationCommand({
+            readModel,
+            command: createAgent(PINNED_AGENT),
+            verifiedManager,
+          }),
+        );
+      }),
+    );
+
     it.effect("records the creator on thread.created", () =>
       Effect.gen(function* () {
         for (const creator of [COORDINATOR, PINNED_AGENT]) {
@@ -886,6 +911,25 @@ it.layer(NodeServices.layer)("assistant decider", (it) => {
       ["thread.turn.start", turnStart],
       ["thread.message.user.append", append],
     ] as const) {
+      it.effect(`${name} preserves the verified placed manager as the sole result recipient`, () =>
+        Effect.gen(function* () {
+          const id = ThreadId.make("linked-manager");
+          const verifiedManager = { id, projectId: PROJECT_ID };
+          const command = build(ONE_OFF, id);
+          yield* rejection(readModel, command);
+          yield* decideOrchestrationCommand({ readModel, command, verifiedManager });
+          for (const invalid of [
+            build(PINNED_AGENT, id),
+            build(COORDINATOR, id),
+            build(ONE_OFF, AGENT),
+          ]) {
+            yield* Effect.flip(
+              decideOrchestrationCommand({ readModel, command: invalid, verifiedManager }),
+            );
+          }
+        }),
+      );
+
       it.effect(`${name} accepts a request from another thread of the Project`, () =>
         Effect.gen(function* () {
           for (const [target, replyTo] of [

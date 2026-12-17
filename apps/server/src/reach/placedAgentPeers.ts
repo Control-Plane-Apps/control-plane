@@ -24,9 +24,11 @@ import { capAgentReadTurns } from "../mcp/toolkits/agents/agentScope.ts";
 import { AgentReadInput } from "../mcp/toolkits/agents/tools.ts";
 import type { AgentPeer } from "../mcp/toolkits/threads/tools.ts";
 import { opFailed, type ReachRequest } from "./reachProtocol.ts";
+import { PlacedManagerRequest, PlacedManagerRpc } from "./placedManagerProtocol.ts";
 
 const Caller = { threadId: Schema.String, projectId: Schema.String };
 const Input = Schema.Union([
+  PlacedManagerRequest,
   Schema.Struct({ ...Caller, action: Schema.Literal("list") }),
   Schema.Struct({ ...Caller, action: Schema.Literal("read"), target: AgentReadInput }),
   Schema.Struct({
@@ -85,6 +87,7 @@ export const readLocalPeer = (
   });
 
 export const makePlacedAgentPeerHost = Effect.gen(function* () {
+  const managers = yield* Effect.serviceOption(PlacedManagerRpc);
   const agents = yield* Effect.serviceOption(RemoteAgents);
   const sql = yield* SqlClient.SqlClient;
   const query = yield* ProjectionSnapshotQuery;
@@ -110,6 +113,10 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
         return yield* denied;
       if (yield* projectMoveFenceOwner(sql, caller.homeProjectId))
         return yield* opFailed("The coordinator is paused while its worker route is verified.");
+      if (input.action === "manage") {
+        if (caller.manager !== true || Option.isNone(managers)) return yield* denied;
+        return yield* managers.value(request, input, caller.homeProjectId);
+      }
       const snapshot = yield* query.getShellSnapshot();
       const project = snapshot.projects.find((p) => p.id === caller.homeProjectId);
       if (!project?.assistant || project.assistant.archivedAt != null) return yield* denied;

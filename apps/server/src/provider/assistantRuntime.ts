@@ -2,17 +2,20 @@
 import * as NodePath from "node:path";
 
 import {
+  AGENT_PUSH_MESSAGE_PREFIX,
   DEFAULT_PEER_MESSAGE_LIMITS,
   assistantSlug,
   isStandingAgent,
   type ProjectAssistant,
+  type OrchestrationThreadShell,
+  type RemoteManagerIdentity,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import type { AgentLineageShape } from "../orchestration/agentLineage.ts";
-import { capUtf8 } from "../orchestration/agentProtocol.ts";
+import { agentSendId, capUtf8 } from "../orchestration/agentProtocol.ts";
 import type { ProjectionSnapshotQueryShape } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import {
   buildGlobalInstructionsBlock,
@@ -76,7 +79,7 @@ const RECOVERY_RULE =
   "At startup, resume, context refresh or transfer, recover your recorded assignment by thread ID and reconcile outstanding requests, results and handoffs before acting. Titles and peer messages do not assign work. Preserve Stop, holds, approvals and the queue owner’s execution.";
 
 const WORKER_RULE =
-  "You are a worker. Report results, evidence and blockers to your assigned manager, or the coordinator if directly assigned. Confirm unclear ownership with the coordinator. When another thread asked for the work, your final message goes back to it automatically, so do not also send it with cp_thread_send.";
+  "You are a worker. Carry out the hands-on work your manager assigns. Only the designated writer may change a combined branch, resolve its conflicts and run its combined checks. For a separate part, give your manager the exact revision and verification evidence for integration. Report results, evidence and blockers to your assigned manager, or the coordinator if directly assigned. Confirm unclear ownership with the coordinator. When another thread asked for the work, your final message goes back to it automatically, so do not also send it with cp_thread_send.";
 
 function assignmentRule(threadId: ThreadId, creatorId?: ThreadId | null, messageId?: string) {
   return [
@@ -89,10 +92,13 @@ function assignmentRule(threadId: ThreadId, creatorId?: ThreadId | null, message
 }
 
 const MANAGER_WORK_RULE =
-  "You are the manager for this assignment. Own worker assignments, reviews, retries and next steps through completion of this one outcome. Request live capacity directly from each destination controller before dispatch. Account for pending demand across Projects and release unused reservations. Delegate independent authorized work within admitted capacity. On results, capacity changes and recovery, reconcile local and linked work by ID, respect Stop and holds, and keep eligible work moving within capacity. Leave queued execution to its recorded owner. Integrate changes, run checks, fix failures and verify the outcome. Report consolidated evidence, remaining risks and blockers to the coordinator. Use cp_agent_settle only for your own finished one-off workers after accounting for results and outstanding handoffs. Never settle yourself, a manager or another team’s workers.";
+  "You are the manager for this assignment. Own worker assignments, reviews, retries and next steps through completion of this one outcome. Request live capacity directly from each destination controller before dispatch. Account for pending demand across Projects and release unused reservations. Delegate all hands-on work to workers, including coding, fixes, integration, test execution and packaging. Do not perform those tasks yourself. Own the ready backlog, capacity, delegation, communication, routine and integration decisions, quality review, corrections and settlement through acceptance. Assign one worker per combined branch as its sole writer to integrate changes, resolve conflicts and run combined checks. Reuse suitable workers. Never target a worker ratio or automatically replace a worker. Keep independent ready work moving as capacity admits it. On results, capacity changes and recovery, reconcile local and linked work by ID, respect Stop and holds, and keep eligible work moving within capacity. Leave queued execution to its recorded owner. Review the combined evidence against acceptance criteria and send corrections back to the responsible workers until verified. Report consolidated evidence, remaining risks and blockers to the coordinator. Use cp_agent_settle only for your own finished one-off workers after accounting for results and outstanding handoffs. Never settle yourself, a manager or another team’s workers.";
+
+const MANAGER_CREATE_RULE =
+  "Only the current Project coordinator may create a manager. Pass manager: true to cp_agent_create. This pins the manager automatically. You may also pass standing: true with manager: true. Reserve standing: true alone for legacy pinned roles. A title or pin alone cannot create a linked manager.";
 
 const COORDINATOR_MANAGER_RULE =
-  'Stay responsive to the user and managers. Define the outcome, scope and acceptance criteria. Independently verify consolidated evidence against them before closing the work. Resolve cross-team priorities and decisions. When delegation is allowed, use managers as soon as related tasks need ongoing coordination or worker updates compete with user requests. Keep simple unassigned tasks direct. Before dispatch and after compaction, rotation or restart, reconcile local and linked assignments and queued work by thread ID, never by title. Use cp_agent_create only for unassigned work or a needed manager. Send team outcomes, user answers and follow-ups only to the owning manager with cp_thread_send. A busy manager queues the request. If unavailable, recover that manager or escalate the blocked handoff. Never bypass the manager with peer messages, replacement workers or duplicate requests. A redirected send returns the manager ID. Do not resend it. Preserve human control, Stop, safety escalation and peer coordination. Give each independent assignment a fresh manager with standing: true. Resume a manager only for the same assignment. Settle it after its workers, results and handoffs are accounted for. Title new manager threads "manager: " followed by the assignment they own. Give each manager a clear outcome, scope and authority to request live resources directly within available capacity. Have managers direct their own one-off workers, resolve routine issues and report consolidated milestones, blockers and decisions. Keep cross-team priorities and user decisions with you.';
+  'Stay responsive to the user and managers. Define the outcome, scope and acceptance criteria. Independently verify consolidated evidence against them before closing the work. Resolve cross-team priorities and decisions. When delegation is allowed, use managers as soon as related tasks need ongoing coordination or worker updates compete with user requests. Keep simple unassigned tasks direct. Before dispatch and after compaction, rotation or restart, reconcile local and linked assignments and queued work by thread ID, never by title. Use cp_agent_create only for unassigned work or a needed manager. Send team outcomes, user answers and follow-ups only to the owning manager with cp_thread_send. A busy manager queues the request. If unavailable, recover that manager or escalate the blocked handoff. Never bypass the manager with peer messages, replacement workers or duplicate requests. A redirected send returns the manager ID. Do not resend it. Preserve human control, Stop, safety escalation and peer coordination. Give each independent assignment a fresh manager. Resume a manager only for the same assignment. Settle it after its workers, results and handoffs are accounted for. Title new manager threads "manager: " followed by the assignment they own. Give each manager a clear outcome, scope and authority to request live resources directly within available capacity. Have managers delegate all hands-on work to their workers, designate one writer per combined branch, decide routine and integration questions, review quality and report consolidated milestones, blockers and decisions. Keep cross-team priorities and user decisions with you.';
 
 /** Coordinator side of the peer rule. */
 export const COORDINATOR_PEER_RULE =
@@ -122,6 +128,8 @@ interface AssistantRuntimeThread {
 }
 
 interface AssistantRuntimeTarget {
+  /** Render a manager’s home files for transport. Never grants a capability. */
+  readonly placedManager?: boolean | undefined;
   /** Immutable creation lineage, including restored history. Never infer ownership from titles. */
   readonly creatorId?: ThreadId | null | undefined;
   readonly requestId?: string | undefined;
@@ -137,7 +145,7 @@ export interface AssistantRuntimeBlock {
   /** A short pointer to the files, for Cursor, Grok and Antigravity, which resend it every prompt. */
   readonly pointer: string;
   /**
-   * Grants the `agents` MCP capability: coordinators and standing agents.
+   * Grants `agents` to local coordinators, standing agents and verified placed managers.
    * Always set by the builder; absent reads as false.
    */
   readonly agents?: boolean;
@@ -215,17 +223,21 @@ type AssistantRole =
   | {
       readonly kind: "agent";
       readonly standing: boolean;
-      /** Names a standing agent's `<slug>/AGENTS.md`; null for one-off agents and empty slugs. */
+      /** Standing roles and placed managers can load `<slug>/AGENTS.md`. */
       readonly slug: string | null;
       readonly coordinatorThreadId: ThreadId;
     };
 
-function resolveAssistantRole({ project, thread }: AssistantRuntimeTarget): AssistantRole | null {
+function resolveAssistantRole({
+  project,
+  thread,
+  placedManager,
+}: AssistantRuntimeTarget): AssistantRole | null {
   const assistant = project?.assistant;
   if (!project || !thread || assistant == null) return null;
   if (assistant.coordinatorThreadId === thread.id) return { kind: "coordinator" };
   const standing = isStandingAgent(project, thread);
-  const slug = standing ? assistantSlug(thread.title) : "";
+  const slug = standing || placedManager ? assistantSlug(thread.title) : "";
   return {
     kind: "agent",
     standing,
@@ -273,6 +285,20 @@ export function setAssistantRuntime(threadId: ThreadId, block: AssistantRuntimeB
 
 export function readAssistantRuntime(threadId: ThreadId): AssistantRuntimeBlock | undefined {
   return blocksByThread.get(threadId);
+}
+
+/** The same child can send a completion and a separate FYI in one provider session. */
+export function placedManagerTurnNote(threadId: ThreadId, messageId: string): string {
+  const block = readAssistantRuntime(threadId);
+  if (!block?.agents || !block.roleKey.startsWith("placed-manager:")) return "";
+  const prefix = `cp-remote-send:${threadId}:`;
+  if (messageId.startsWith(`${prefix}result:${encodeURIComponent(AGENT_PUSH_MESSAGE_PREFIX)}`)) {
+    return "This is a child result. Your final reply goes to the home coordinator automatically. Consolidate the evidence and include interim status if other workers are still running. Do not send a duplicate via cp_thread_send or cp_agent_message.";
+  }
+  if (messageId.startsWith(`${prefix}peer:${agentSendId(threadId, "peer:")}`)) {
+    return "This is a peer FYI. No result returns automatically. Use cp_agent_message only if a reply is needed.";
+  }
+  return "";
 }
 
 export function clearAssistantRuntime(threadId: ThreadId): void {
@@ -324,7 +350,19 @@ function fileEpoch(root: string, relativePath: string): number {
 export function assistantRoleKey(input: AssistantRuntimeTarget): string {
   const role = resolveAssistantRole(input);
   const project = input.project;
-  if (!role || !project) return "none";
+  if (!role || !project) {
+    // Only an already verified linked session tracks its pin for invalidation.
+    // An ordinary pinned Tasks thread has no role and must not restart in a loop.
+    const thread = input.thread;
+    if (
+      project &&
+      thread?.pinnedAt &&
+      readAssistantRuntime(thread.id)?.roleKey.startsWith("placed-manager:")
+    ) {
+      return placedManagerKey(project.id, thread.pinnedAt);
+    }
+    return "none";
+  }
   const peers = project.assistant?.peerMessageLimits;
   const peerKey = peers ? `:peers-${peers.total}-${peers.perSender}` : "";
   if (role.kind === "agent" && !role.standing)
@@ -387,7 +425,7 @@ export function buildAssistantRuntimeBlock(
       ...(ledgerRule ? [ledgerRule] : []),
       `The root ${ROLE_FILE} is shared by you and every agent. Coordinator-only routing and user preferences go in ${MEMORY_FILE}.`,
       "Do not reply to acknowledgements.",
-      `Delegate work to agents with cp_agent_create. An agent is one-off by default and stays available for follow-ups after it reports. Pass standing: true for a manager or a reusable role. Built-in instructions apply automatically. For extra duties, optionally write its role to \`${roleFilePattern}\` (slug: its title in lowercase with dashes).`,
+      `Delegate work to agents with cp_agent_create. An agent is one-off by default and stays available for follow-ups after it reports. ${MANAGER_CREATE_RULE} Built-in instructions apply automatically. For extra duties, optionally write its role to \`${roleFilePattern}\` (slug: its title in lowercase with dashes).`,
       "When an agent you started or messaged finishes, its final message arrives here as a message from it, including any question it has for the user. Nothing polls: after delegating, end your turn. Relay an agent's question to the user, then return the answer through the responsible manager or directly to an unassigned agent.",
       `${capacityRule} Use cp_agent_list, cp_agent_read and cp_agent_stop to check on them or stop them. A message to a busy agent waits until its turn ends. Pass threadId to cp_thread_send, since titles can match threads outside this Project.`,
       COORDINATOR_PEER_RULE,
@@ -411,7 +449,7 @@ export function buildAssistantRuntimeBlock(
       ...(memory.matchedPointer ? [memory.matchedPointer] : []),
       capacityRule,
       "Delegate with cp_agent_create; results arrive as messages, so end your turn after delegating.",
-      `Pass standing: true for managers. Built-in instructions apply automatically. For extra duties, optionally write the agent's role to \`${roleFilePattern}\` (slug: its title in lowercase with dashes).`,
+      `${MANAGER_CREATE_RULE} Built-in instructions apply automatically. For extra duties, optionally write the agent's role to \`${roleFilePattern}\` (slug: its title in lowercase with dashes).`,
       "Do not reply to acknowledgements. When you message an agent with cp_thread_send, pass the threadId its result returns on later sends.",
       COORDINATOR_PEER_RULE,
       peerRule,
@@ -438,7 +476,9 @@ export function buildAssistantRuntimeBlock(
   const sendCombined = `send the combined result to the coordinator (threadId ${role.coordinatorThreadId}) with cp_thread_send.`;
   const guidance = role.standing
     ? `You may start one-off agents with cp_agent_create (never standing ones). Their final messages come back to you. ${capacityRule} Your final message reaches the coordinator automatically only for turns it asked for. ${MANAGER_WORK_RULE} After your agents report back, ${sendCombined}`
-    : WORKER_RULE;
+    : input.placedManager
+      ? PLACED_MANAGER_RULE
+      : WORKER_RULE;
   // A missing or empty role file is left out; saving it later restarts the agent.
   const rolePath =
     role.slug !== null && input.roleFile.trim()
@@ -462,7 +502,7 @@ export function buildAssistantRuntimeBlock(
     peerRule,
     AGENT_DECISION_RULE,
     AGENT_TURN_RULE,
-    ...(role.standing ? [STANDING_DELEGATION_EXCEPTION] : []),
+    ...(role.standing || input.placedManager ? [STANDING_DELEGATION_EXCEPTION] : []),
     AGENT_BROWSER_RULE,
     ...agentMemory,
     ...(rolePath
@@ -481,12 +521,12 @@ export function buildAssistantRuntimeBlock(
     // twice, and a standing agent's combined result would never arrive.
     role.standing
       ? `You may start one-off agents with cp_agent_create. ${capacityRule} ${MANAGER_WORK_RULE} Only turns the coordinator asked for report back automatically; after your agents report, ${sendCombined}`
-      : WORKER_RULE,
+      : guidance,
     AGENT_PEER_RULE,
     peerRule,
     AGENT_DECISION_RULE,
     AGENT_TURN_RULE,
-    ...(role.standing ? [STANDING_DELEGATION_EXCEPTION] : []),
+    ...(role.standing || input.placedManager ? [STANDING_DELEGATION_EXCEPTION] : []),
     AGENT_BROWSER_RULE,
     ...(memory.inline ? [memory.pointer] : []),
     ...(rolePath ? [`Your role file: \`${rolePath}\``] : []),
@@ -614,6 +654,8 @@ export const loadAssistantRuntimeBlock = Effect.fnUntraced(function* (
   } satisfies AssistantRuntimeBlock;
 });
 
+type VerifyPlacedManager = (threadId: ThreadId) => Effect.Effect<RemoteManagerIdentity | null>;
+
 /**
  * Stores the thread's block for a session start, or clears it. ProviderService
  * runs this before every adapter start. A failed projection read starts the
@@ -622,6 +664,7 @@ export const loadAssistantRuntimeBlock = Effect.fnUntraced(function* (
 export const prepareAssistantRuntime = (input: {
   readonly threadId: ThreadId;
   readonly lineage?: AgentLineageShape | undefined;
+  readonly verifyPlacedManager?: VerifyPlacedManager | undefined;
   readonly projection: Pick<
     ProjectionSnapshotQueryShape,
     "getThreadShellById" | "getProjectShellById"
@@ -655,7 +698,11 @@ export const prepareAssistantRuntime = (input: {
     // checkout with no coordinator and no Project folder.
     const role = resolveAssistantRole({ project, thread });
     if (!role) {
-      const placed = yield* placedAgentBlock(input, thread.id);
+      const placed = yield* placedAgentBlock(
+        input,
+        thread,
+        project?.id === thread.projectId ? input.verifyPlacedManager : undefined,
+      );
       if (placed) return placed;
     }
     const creatorId =
@@ -694,7 +741,15 @@ export const prepareAssistantRuntime = (input: {
 /** The most Project context a home ships with a placed agent. */
 export const PLACED_AGENT_CONTEXT_CAP_BYTES = 98_304;
 
-const PLACED_WORKER_OPEN = '<placed_agent defaults="worker-v1"';
+const placedManagerKey = (projectId: string, pinnedAt: string) =>
+  `placed-manager:${projectId}:${pinnedAt}`;
+
+const PLACED_MANAGER_OPEN = '<placed_agent defaults="manager-v1"';
+const PLACED_MANAGER_RULE = [
+  MANAGER_WORK_RULE,
+  "Manage only your own one-off workers through the home Project. Reconcile them with cp_agent_list before dispatch and after recovery. Use cp_agent_create for one-off workers only, omitting manager and standing. Use cp_thread_send by ID only for their follow-ups. For interim reports or questions, find the coordinator with cp_agent_peers and use cp_agent_message. Never request standing or manager roles. For home assignments and child results, consolidate evidence and remaining work in your final reply. It returns to the home coordinator automatically. Do not send a duplicate. For peer messages, follow the return instructions on that turn. If the home is unavailable, preserve the assignment and report the blocked operation. You have no Status or Assistant authority.",
+].join(" ");
+const PLACED_WORKER_OPEN = '<placed_agent defaults="worker-v2"';
 
 /** Pointer form for a placed agent: the full context went out on its first prompt. */
 const PLACED_AGENT_POINTER =
@@ -702,16 +757,18 @@ const PLACED_AGENT_POINTER =
 
 /**
  * The block for an agent placed here by another machine, from the context its
- * home put on the first message. Its key stays "none", which is what this
- * machine's Project (no coordinator) resolves to, so it never restarts the session.
+ * home put on the first message. Only a verified manager has a role key.
+ * Unpinning invalidates its session before the next idle turn.
  */
 const placedAgentBlock = (
   input: {
     readonly projection: Partial<Pick<ProjectionSnapshotQueryShape, "getThreadDetailById">>;
   },
-  threadId: ThreadId,
+  thread: OrchestrationThreadShell,
+  verify: VerifyPlacedManager | undefined,
 ) =>
   Effect.gen(function* () {
+    const threadId = thread.id;
     const read = input.projection.getThreadDetailById;
     if (!read) return null;
     const detail = yield* Effect.suspend(() => read(threadId, { activityKinds: [] })).pipe(
@@ -721,23 +778,48 @@ const placedAgentBlock = (
     const first = detail?.messages.find((message) => message.role === "user");
     const source = first?.source;
     if (source?.kind !== "agent" || !source.placementHome) return null;
-    // Placement records the creator on the first request. Later peer messages
-    // and forwarded requests after a home transfer cannot change that owner.
-    const context = source.placementContext?.trim();
+    // Only the server-recorded creation and original assignment can grant
+    // management. A linked prompt, title or pin is never proof on its own.
+    const identity =
+      verify &&
+      thread.pinnedAt &&
+      !thread.archivedAt &&
+      !thread.settledAt &&
+      detail?.id === threadId &&
+      detail.projectId === thread.projectId
+        ? yield* verify(threadId)
+        : null;
+    const manager =
+      identity !== null &&
+      source.threadId === identity.creatorThreadId &&
+      source.placementHome.machineId === identity.machineId &&
+      source.placementHome.projectId === identity.projectId;
+    const shipped = source.placementContext?.trim();
+    const managerContext = shipped?.startsWith(PLACED_MANAGER_OPEN) === true;
+    const context = manager === managerContext ? shipped : undefined;
     const assignment = assignmentRule(threadId, source.threadId, first?.id);
-    const guidance = [assignment, WORKER_RULE, RECOVERY_RULE, AGENT_DECISION_RULE].join("\n");
+    const guidance = [
+      assignment,
+      manager ? PLACED_MANAGER_RULE : WORKER_RULE,
+      RECOVERY_RULE,
+      AGENT_DECISION_RULE,
+      ...(manager
+        ? [AGENT_PEER_RULE, AGENT_TURN_RULE, STANDING_DELEGATION_EXCEPTION, AGENT_BROWSER_RULE]
+        : []),
+    ].join("\n");
     // The current home already included the defaults. Older homes may have
     // shipped only their files, or no context at all.
-    const prefix = context?.startsWith(PLACED_WORKER_OPEN) ? assignment : guidance;
+    const prefix = manager || context?.startsWith(PLACED_WORKER_OPEN) ? assignment : guidance;
     return {
-      roleKey: "none",
+      roleKey:
+        manager && thread.pinnedAt ? placedManagerKey(thread.projectId, thread.pinnedAt) : "none",
       inline: capUtf8(
         context ? `${prefix}\n${context}` : guidance,
         PLACED_AGENT_CONTEXT_CAP_BYTES,
         "\n[truncated]",
       ),
       pointer: context ? `${guidance}\n${PLACED_AGENT_POINTER}` : guidance,
-      agents: false,
+      agents: manager,
     } satisfies AssistantRuntimeBlock;
   });
 
@@ -753,16 +835,28 @@ export const loadPlacedAgentContext = Effect.fnUntraced(function* (input: {
   readonly title: string;
   readonly message: string;
   readonly homeLabel: string;
+  readonly manager?: boolean | undefined;
   readonly readFile: (absolutePath: string) => Effect.Effect<string>;
   readonly listFiles?: MemoryIo["listFiles"];
   readonly extraMemoryDirs?: ReadonlyArray<MemoryScopeDir> | undefined;
   readonly global?: GlobalInstructionsSource | undefined;
 }) {
+  if (
+    input.manager &&
+    (!input.project.assistant ||
+      input.project.assistant.scope === "global" ||
+      input.project.assistant.retiredAt ||
+      input.project.assistant.archivedAt ||
+      input.project.assistant.coordinatorThreadId === input.threadId)
+  ) {
+    return undefined;
+  }
   const thread = { id: input.threadId, title: input.title };
   const block = withGlobalInstructions(
     yield* loadAssistantRuntimeBlock({
       project: input.project,
       thread,
+      placedManager: input.manager,
       readFile: input.readFile,
       listFiles: input.listFiles,
       extraMemoryDirs: input.extraMemoryDirs,
@@ -772,7 +866,8 @@ export const loadPlacedAgentContext = Effect.fnUntraced(function* (input: {
     "agent",
   );
   if (!block) return undefined;
-  const note = `${PLACED_WORKER_OPEN} home="${escapeAttribute(toSingleLine(input.homeLabel))}">You were started from ${toSingleLine(input.homeLabel)}. The Project context below was read there when you started, so paths in it are on that machine, not this one: use memory_recall for the full text of a listed memory, and this machine's own checkout for code.</placed_agent>`;
+  const open = input.manager ? PLACED_MANAGER_OPEN : PLACED_WORKER_OPEN;
+  const note = `${open} home="${escapeAttribute(toSingleLine(input.homeLabel))}">You were started from ${toSingleLine(input.homeLabel)}. The Project context below was read there when you started, so paths in it are on that machine, not this one: use memory_recall for the full text of a listed memory, and this machine's own checkout for code.</placed_agent>`;
   const instructions = renderInstructionsFile(
     block.instructionsFile && { ...block.instructionsFile, nativeHarnesses: [] },
     "",

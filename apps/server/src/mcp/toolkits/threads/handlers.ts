@@ -27,8 +27,11 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { hasCheckpointedEdit } from "../../../orchestration/ActivityPayloadProjection.ts";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { verifiedRemoteManager } from "../../../agentMachines/remoteManager.ts";
+import { callManagerHome } from "../agents/placedManagerClient.ts";
 import { readLocalPeer } from "../../../reach/placedAgentPeers.ts";
-import { AgentReadResult } from "../agents/tools.ts";
+import { AgentListResult, AgentReadResult } from "../agents/tools.ts";
 import { capAgentReadTurns } from "../agents/agentScope.ts";
 import * as Option from "effect/Option";
 
@@ -81,7 +84,7 @@ import {
   AgentPeer,
   type AgentPeerRole,
   type ThreadSendInput,
-  type ThreadSendResult as ThreadSendResultShape,
+  ThreadSendResult,
 } from "./tools.ts";
 
 /** A thread in a Project with a live coordinator, and that Project. */
@@ -121,6 +124,7 @@ const make = Effect.gen(function* () {
   const messageRows = yield* ProjectionThreadMessageRepository;
   const lineage = yield* AgentLineage;
   const crypto = yield* Crypto.Crypto;
+  const sql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
   const remote = yield* RemoteAgents;
   const reach = yield* Reach;
   const workerSql = yield* Effect.serviceOption(SqlClient.SqlClient);
@@ -1024,7 +1028,7 @@ const make = Effect.gen(function* () {
     sender: OrchestrationThreadShell,
   ) {
     const ref = (input.threadId ?? input.threadTitle ?? "").trim();
-    if (ref.length === 0) return Option.none<ThreadSendResultShape>();
+    if (ref.length === 0) return Option.none<ThreadSendResult>();
     const callerRef = { threadId: sender.id as string, threadTitle: sender.title };
     const home = Option.getOrUndefined(
       yield* snapshots
@@ -1036,7 +1040,7 @@ const make = Effect.gen(function* () {
     /** Nothing matched, but a machine that might have it did not answer: say so. */
     const unanswered = (machines: ReadonlyArray<ReachMachine>, what: string) =>
       Effect.gen(function* () {
-        if (machines.length === 0) return Option.none<ThreadSendResultShape>();
+        if (machines.length === 0) return Option.none<ThreadSendResult>();
         const details = yield* Effect.forEach(machines, (machine) =>
           reach
             .healthOf(machine.id)
@@ -1071,7 +1075,7 @@ const make = Effect.gen(function* () {
           .pipe(
             Effect.mapError(failed),
             Effect.map((sent) =>
-              Option.some<ThreadSendResultShape>({
+              Option.some<ThreadSendResult>({
                 threadId: ThreadId.make(sent.threadId),
                 threadTitle: `${sent.threadTitle} (on ${machine.label})`,
                 queued: sent.queued,
@@ -1102,7 +1106,7 @@ const make = Effect.gen(function* () {
       ref.localeCompare("Assistant", undefined, { sensitivity: "accent" }) === 0;
     const assistant = yield* reach.findAssistant;
     if (Option.isNone(assistant)) {
-      if (!namesAssistantTitle) return Option.none<ThreadSendResultShape>();
+      if (!namesAssistantTitle) return Option.none<ThreadSendResult>();
       const silent: Array<ReachMachine> = [];
       for (const machine of yield* reach.machines) {
         const health = yield* reach.healthOf(machine.id);
@@ -1111,7 +1115,7 @@ const make = Effect.gen(function* () {
       return yield* unanswered(silent, "Assistant");
     }
     const namesAssistant = ref === assistant.value.threadId || namesAssistantTitle;
-    if (!namesAssistant) return Option.none<ThreadSendResultShape>();
+    if (!namesAssistant) return Option.none<ThreadSendResult>();
     return yield* send(
       { id: assistant.value.machineId, label: assistant.value.machineLabel },
       assistant.value.threadId,
@@ -1198,6 +1202,48 @@ const make = Effect.gen(function* () {
         if (yield* placementHomeOf(sender.value)) {
           const ref = input.threadId ?? input.threadTitle;
           if (!ref) return yield* new ThreadSendTargetMissingError({});
+          const manager =
+            sql && sender.value.pinnedAt
+              ? yield* verifiedRemoteManager(sql, sender.value.id)
+              : null;
+          if (manager) {
+            yield* McpInvocationContext.requireMcpCapability("agents");
+            const failed = (cause: Error) =>
+              new ThreadSendFailedError({ cause, detail: cause.message });
+            let threadId = input.threadId;
+            if (!threadId) {
+              const list = yield* callManagerHome(
+                reach,
+                sender.value,
+                manager,
+                { op: "list", input: { includeSettled: true } },
+                AgentListResult,
+              ).pipe(Effect.mapError(failed));
+              const matches = list.agents.filter(
+                (agent) =>
+                  agent.title.localeCompare(ref.trim(), undefined, { sensitivity: "accent" }) === 0,
+              );
+              if (!matches.length) return yield* new ThreadSendTargetNotFoundError({ query: ref });
+              if (matches.length !== 1)
+                return yield* new ThreadSendTargetAmbiguousError({ title: ref });
+              threadId = matches[0]!.threadId;
+            }
+            const route = yield* replyRoute(sender.value, threadId, ref);
+            return yield* callManagerHome(
+              reach,
+              sender.value,
+              manager,
+              {
+                op: "send",
+                input: {
+                  threadId,
+                  message: input.message,
+                  replyPath: route.replyPath ?? [sender.value.id],
+                },
+              },
+              ThreadSendResult,
+            ).pipe(Effect.mapError(failed));
+          }
           return yield* toSendFailure(
             Effect.gen(function* () {
               const { scope, homes } = yield* requirePeerScope();
