@@ -10,6 +10,7 @@ vi.mock("~/state/environments", () => ({
 }));
 vi.mock("~/state/entities", () => ({
   useThreadShell: () => ({
+    title: "Validate release",
     environmentId: "build",
     projectId: "native-project",
     id: "worker-1",
@@ -125,7 +126,10 @@ it("tracks a worker and its supervised job independently as measurements expire 
     "Atlas 0 managers · 1 worker",
     "Supervised jobs (1)",
   ]);
-  expect(rows()).toEqual(["workerValidate release", "Run checks"]);
+  expect(rows()).toEqual([
+    "workerValidate release",
+    "Run checks Project Atlas · Owner Validate release",
+  ]);
   expect(
     build()
       .findAllByType("a")
@@ -140,7 +144,10 @@ it("tracks a worker and its supervised job independently as measurements expire 
     vi.advanceTimersByTime(10_000);
   });
   expect(text(build())).not.toMatch(/GiB|CPUs/);
-  expect(rows()).toEqual(["workerValidate release", "Run checks"]);
+  expect(rows()).toEqual([
+    "workerValidate release",
+    "Run checks Project Atlas · Owner Validate release",
+  ]);
 
   update({ agents: [worker], jobs: [] });
   expect(text(build())).not.toMatch(/GiB|CPUs/);

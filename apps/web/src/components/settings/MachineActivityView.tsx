@@ -51,6 +51,20 @@ export function activityPresentation(
     if (group) group.push(agent);
     else projects.set(agent.projectId, [agent]);
   }
+  // A home Project name is only evidence for the same Project on this peer.
+  const jobProjects = new Map<string, Activity["agents"][number]>();
+  for (const [id, agents] of projects) {
+    const first = agents[0];
+    if (
+      first?.peerProjectId &&
+      agents.every(
+        (agent) =>
+          agent.peerProjectId === first.peerProjectId && agent.projectName === first.projectName,
+      )
+    ) {
+      jobProjects.set(id, first);
+    }
+  }
   const resources: string[] = [];
   const freshResources =
     activity?.resourcesSampledAt === undefined ||
@@ -85,6 +99,12 @@ export function activityPresentation(
     idle: activity?.agents.length === 0 && activity.jobs?.length === 0,
     projects,
     jobs: activity?.jobs,
+    jobProjectName(job: NonNullable<Activity["jobs"]>[number]) {
+      const project = jobProjects.get(job.projectId);
+      return project && project.peerProjectId === job.peerProjectId
+        ? project.projectName.trim() || null
+        : null;
+    },
     turnover: activity ? (activity.turnover ?? null) : undefined,
     reason:
       activity?.reason ||
@@ -97,8 +117,9 @@ export function activityPresentation(
 
 export function activityForCheck(check: AgentMachinesCheckState, machineId: string, now: number) {
   // Manual retries change the phase, but only a successful observation clears the error.
+  const status = check.statuses.get(machineId);
   return activityPresentation(
-    check.statuses.get(machineId),
+    status?.id === machineId ? status : undefined,
     Math.max(now, check.checkedAt),
     check.phase === "failed" || check.error !== undefined,
   );
@@ -169,22 +190,22 @@ function ThreadTitle({
   peerProjectId,
   threadId,
   title,
+  jobProject,
 }: {
   machineId: string;
   peerProjectId?: string | undefined;
   threadId: string;
   title: string;
+  jobProject?: string | null;
 }) {
-  const environment = useEnvironment(machineId as EnvironmentId);
-  const ref = scopeThreadRef(machineId as EnvironmentId, threadId as ThreadId);
+  const environmentId = machineId as EnvironmentId;
+  const environment = useEnvironment(environmentId);
+  const ref = scopeThreadRef(environmentId, threadId as ThreadId);
   const shell = useThreadShell(ref);
-  if (
-    environment?.connection.phase !== "connected" ||
-    !canLinkActivityThread(machineId, peerProjectId, threadId, shell)
-  ) {
-    return <span>{title}</span>;
-  }
-  return (
+  const connected = environment?.connection.phase === "connected";
+  const owner =
+    connected && canLinkActivityThread(machineId, peerProjectId, threadId, shell) ? shell : null;
+  const label = owner ? (
     <Link
       className="underline underline-offset-2"
       to="/$environmentId/$threadId"
@@ -192,6 +213,18 @@ function ThreadTitle({
     >
       {title}
     </Link>
+  ) : (
+    <span>{title}</span>
+  );
+  if (jobProject === undefined) return label;
+  return (
+    <>
+      {label}{" "}
+      <span className="text-muted-foreground">
+        Project {connected && jobProject ? jobProject : "unknown"}
+        {" · "}Owner {owner?.title.trim() || "unknown"}
+      </span>
+    </>
   );
 }
 
@@ -246,7 +279,9 @@ export function MachineActivityView({
               <p className="text-muted-foreground">No reason for inactivity reported.</p>
             )}
             {report.jobsUnknown && <p className="text-muted-foreground">Supervised jobs unknown</p>}
-            {report.resources && <p className="text-muted-foreground">{report.resources}</p>}
+            {report.resources && (
+              <p className="text-muted-foreground">Host resources · {report.resources}</p>
+            )}
             {Array.from(report.projects, ([id, agents]) => (
               <div key={id} className="pt-1">
                 <h5 className="font-medium">
@@ -277,6 +312,7 @@ export function MachineActivityView({
                         peerProjectId={job.peerProjectId}
                         threadId={job.ownerThreadId}
                         title={job.title}
+                        jobProject={report.jobProjectName(job)}
                       />
                     </li>
                   ))}
