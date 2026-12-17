@@ -443,6 +443,30 @@ it.layer(NodeServices.layer)("AntigravityAuth", (it) => {
     }),
   );
 
+  it.effect("rechecks phase authority after logout initialization", () =>
+    Effect.gen(function* () {
+      let current = true;
+      const harness = yield* makeHarness({
+        beforeInitialize: Effect.sync(() => {
+          current = false;
+        }),
+      });
+      const check = Effect.suspend(() =>
+        current
+          ? Effect.void
+          : Effect.fail(
+              new ProviderSetupError({ instanceId, operation: "logout", detail: "Stopped" }),
+            ),
+      );
+      const result = yield* harness.auth.controller.logout(Effect.void, check).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(result));
+      assert.include(harness.events, "initialize");
+      assert.notInclude(harness.events, "logout");
+      assert.deepEqual(harness.catalog(), ["previous-account-model"]);
+      yield* Deferred.await(harness.closed);
+    }),
+  );
+
   it.effect("closes a stalled sign-out process without clearing its account catalog", () =>
     Effect.gen(function* () {
       const entered = yield* Deferred.make<void>();

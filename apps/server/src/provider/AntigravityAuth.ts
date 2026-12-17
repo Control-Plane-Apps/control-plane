@@ -438,7 +438,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
       yield* stopFlow(flow, "cancelled", "Google sign-in was cancelled.");
       return flow.state;
     }),
-    logout: Effect.fn("AntigravityAuth.logout")(function* (stopSessions) {
+    logout: Effect.fn("AntigravityAuth.logout")(function* (stopSessions, checkPhase) {
       const task = Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const flow = yield* lock.withPermits(1)(
@@ -446,6 +446,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
               if (operation !== "idle" && operation !== "auth") {
                 return yield* setupError("logout", "Antigravity setup is already stopping.");
               }
+              if (checkPhase) yield* checkPhase;
               operation = "logout";
               const currentFlow = activeFlow;
               activeFlow = undefined;
@@ -478,6 +479,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
                   "This Antigravity version does not support sign-out. Update the provider.",
                 );
               }
+              if (checkPhase) yield* checkPhase;
               yield* runtime.request("logout", {});
               yield* options.onSignedOut;
             }).pipe(

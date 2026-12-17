@@ -19,6 +19,7 @@ export interface ProviderAuthController {
   /** The controller closes process admission before it stops routed sessions. */
   readonly logout: (
     stopSessions: Effect.Effect<void, ProviderSetupError>,
+    checkPhase?: Effect.Effect<void, ProviderSetupError>,
   ) => Effect.Effect<ProviderAuthState, ProviderSetupError>;
   readonly subscribe: (ownerSessionId: string) => Stream.Stream<ProviderAuthState>;
   readonly isLogoutPrompt?: (text: string, hasAttachments: boolean) => boolean;
@@ -49,7 +50,11 @@ export interface ProviderAuthServiceShape {
     ownerSessionId: string,
   ) => Stream.Stream<ProviderAuthState, ProviderSetupError>;
   readonly tryHandlePromptCommand: (
-    input: ProviderAuthTarget & { readonly text: string; readonly hasAttachments: boolean },
+    input: ProviderAuthTarget & {
+      readonly text: string;
+      readonly hasAttachments: boolean;
+      readonly phaseAuthorized?: Effect.Effect<boolean>;
+    },
   ) => Effect.Effect<boolean, ProviderSetupError>;
 }
 

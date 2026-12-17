@@ -32,6 +32,7 @@ export const makeProviderAuthService = Effect.gen(function* () {
 
   const stopSessions = Effect.fn("ProviderAuthService.stopSessions")(function* (
     instanceId: ProviderInstanceId,
+    checkPhase?: Effect.Effect<void, ProviderSetupError>,
   ) {
     const bindings = yield* directory.listBindings().pipe(
       Effect.mapError(
@@ -59,16 +60,19 @@ export const makeProviderAuthService = Effect.gen(function* () {
     yield* Effect.forEach(
       threadIds,
       (threadId) =>
-        providers.stopSession({ threadId }).pipe(
-          Effect.mapError(
-            () =>
-              new ProviderSetupError({
-                instanceId,
-                operation: "stopSessions",
-                detail: "Could not stop all sessions for this provider. Try again.",
-              }),
-          ),
-        ),
+        Effect.gen(function* () {
+          if (checkPhase) yield* checkPhase;
+          yield* providers.stopSession({ threadId }).pipe(
+            Effect.mapError(
+              () =>
+                new ProviderSetupError({
+                  instanceId,
+                  operation: "stopSessions",
+                  detail: "Could not stop all sessions for this provider. Try again.",
+                }),
+            ),
+          );
+        }),
       { discard: true },
     );
   });
@@ -110,7 +114,21 @@ export const makeProviderAuthService = Effect.gen(function* () {
         if (!instance?.auth?.isLogoutPrompt?.(input.text, input.hasAttachments)) {
           return false;
         }
-        yield* instance.auth.logout(stopSessions(input.instanceId));
+        const checkPhase = input.phaseAuthorized?.pipe(
+          Effect.flatMap((allowed) =>
+            allowed
+              ? Effect.void
+              : Effect.fail(
+                  new ProviderSetupError({
+                    instanceId: input.instanceId,
+                    operation: "authorizePhaseLogout",
+                    detail: "Approved phase stopped or ownership changed before sign-out.",
+                  }),
+                ),
+          ),
+        );
+        if (checkPhase) yield* checkPhase;
+        yield* instance.auth.logout(stopSessions(input.instanceId, checkPhase), checkPhase);
         return true;
       },
     ),

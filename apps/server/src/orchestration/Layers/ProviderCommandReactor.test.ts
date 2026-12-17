@@ -1,3 +1,6 @@
+import { registerPhaseLogoutCases } from "../phaseLogoutCases.testHelper.ts";
+import { ProviderAuthServiceLive } from "../../provider/Layers/ProviderAuthService.ts";
+import { ProviderInstanceRegistry } from "../../provider/Services/ProviderInstanceRegistry.ts";
 import { registerFinalStopCases } from "../finalStopCases.testHelper.ts";
 import { makeProviderServiceLive } from "../../provider/Layers/ProviderService.ts";
 import * as ProviderEventLoggers from "../../provider/Layers/ProviderEventLoggers.ts";
@@ -205,6 +208,9 @@ describe("ProviderCommandReactor", () => {
 
   async function createHarness(input?: {
     readonly loseSessionBeforeRouting?: boolean;
+    readonly afterLogout?: Effect.Effect<void>;
+    readonly phaseCommand?: "native" | "fallback" | "logout";
+    readonly commandEvents?: Stream.Stream<ProviderRuntimeEvent>;
     readonly duringRouting?: Effect.Effect<void>;
     readonly admission?: Layer.Layer<AgentAdmission>;
     readonly planFolders?: { old: string; next: string };
@@ -506,9 +512,12 @@ describe("ProviderCommandReactor", () => {
                 command.type === "thread.activity.append" &&
                 command.activity.kind === "provider.turn.start.failed"
                   ? (input?.afterStartFailure?.() ?? Effect.void)
-                  : isReplay
-                    ? (input?.afterTurnStartDispatch?.() ?? Effect.void)
-                    : Effect.void,
+                  : command.type === "thread.activity.append" &&
+                      command.activity.kind === "provider.auth.signed-out"
+                    ? (input?.afterLogout ?? Effect.void)
+                    : isReplay
+                      ? (input?.afterTurnStartDispatch?.() ?? Effect.void)
+                      : Effect.void,
               ),
             );
           },
@@ -521,6 +530,55 @@ describe("ProviderCommandReactor", () => {
       }),
     ).pipe(Layer.provide(orchestrationLayer));
     const duringRouting = input?.duringRouting;
+    const logout = vi.fn((instanceId: ProviderInstanceId) =>
+      Effect.succeed({
+        instanceId,
+        phase: "idle" as const,
+        flowId: null,
+        authorizationUrl: null,
+        expiresAt: null,
+        message: null,
+      }),
+    );
+    const authLayer =
+      input?.phaseCommand === "logout"
+        ? ProviderAuthServiceLive.pipe(
+            Layer.provide(
+              Layer.mock(ProviderInstanceRegistry)({
+                getInstance: (instanceId) =>
+                  Effect.gen(function* () {
+                    if (duringRouting) yield* duringRouting;
+                    const driverKind = ProviderDriverKind.make("codex");
+                    return {
+                      instanceId,
+                      driverKind,
+                      enabled: true,
+                      displayName: undefined,
+                      continuationIdentity: { driverKind, continuationKey: instanceId },
+                      get snapshot(): never {
+                        return unsupported();
+                      },
+                      get adapter(): never {
+                        return unsupported();
+                      },
+                      get textGeneration(): never {
+                        return unsupported();
+                      },
+                      auth: {
+                        start: unsupported,
+                        complete: unsupported,
+                        cancel: unsupported,
+                        subscribe: () => Stream.empty,
+                        isLogoutPrompt: (text: string, attachments: boolean) =>
+                          !attachments && text.trim() === "/logout",
+                        logout: () => logout(instanceId),
+                      },
+                    };
+                  }),
+              }),
+            ),
+          )
+        : Layer.mock(ProviderAuthService, { tryHandlePromptCommand });
     const providerLayer = duringRouting
       ? makeProviderServiceLive().pipe(
           Layer.provide(AnalyticsService.layerTest),
@@ -537,6 +595,16 @@ describe("ProviderCommandReactor", () => {
                 [ProviderDriverKind.make("codex")]: {
                   provider: ProviderDriverKind.make("codex"),
                   capabilities: { sessionModelSwitch: "in-session" },
+                  ...(input?.phaseCommand === "native"
+                    ? {
+                        compaction: {
+                          type: "native" as const,
+                          start: (id: ThreadId) => compactThread(id).pipe(Effect.orDie),
+                        },
+                      }
+                    : input?.phaseCommand === "fallback"
+                      ? { compaction: { type: "slash-command" as const, command: "/compact" } }
+                      : {}),
                   startSession: (request) =>
                     startSession(request.threadId, request).pipe(Effect.orDie),
                   sendTurn,
@@ -560,7 +628,7 @@ describe("ProviderCommandReactor", () => {
                   readThread: unsupported,
                   rollbackThread: unsupported,
                   stopAll: () => Effect.void,
-                  streamEvents: Stream.never,
+                  streamEvents: input?.commandEvents ?? Stream.never,
                 },
               }),
             ),
@@ -576,8 +644,8 @@ describe("ProviderCommandReactor", () => {
       Layer.provide(ThreadPlanProgress.layer),
       Layer.provideMerge(reactorOrchestrationLayer),
       Layer.provideMerge(projectionSnapshotLayer),
+      Layer.provide(authLayer),
       Layer.provideMerge(providerLayer),
-      Layer.provide(Layer.mock(ProviderAuthService, { tryHandlePromptCommand })),
       Layer.provideMerge(makeProviderRegistryLayer(providerSnapshots as never)),
       Layer.provideMerge(
         Layer.mock(GitWorkflowService.GitWorkflowService)({
@@ -753,6 +821,7 @@ describe("ProviderCommandReactor", () => {
           }),
         ),
       tryHandlePromptCommand,
+      logout,
       startSession,
       sendTurn,
       compactThread,
@@ -789,13 +858,30 @@ describe("ProviderCommandReactor", () => {
       | "unchanged"
       | "coordinator"
       | "manager"
-      | "worker",
+      | "worker"
+      | "promotion"
+      | "human",
+    command?: "native" | "fallback" | "logout",
   ) =>
     Effect.gen(function* () {
       const starting = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
       const outcome = yield* Deferred.make<string>();
       const independent = yield* Deferred.make<void>();
+      const events = yield* PubSub.unbounded<ProviderRuntimeEvent>();
+      const compact = command === "native" || command === "fallback";
+      const threadId = ThreadId.make("worker");
+      const event = {
+        threadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: "2026-01-01T00:00:01.000Z",
+        eventId: EventId.make("compacted"),
+      };
+      let routes = 0;
+      const pause = Deferred.succeed(starting, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+      );
       let starts = 0;
       const harness = yield* Effect.promise(() =>
         createHarness({
@@ -810,11 +896,27 @@ describe("ProviderCommandReactor", () => {
             reserve: () => Effect.succeed(() => Effect.succeed(null)),
             reconcile: () => Effect.succeed(false),
           }),
+          afterLogout: Deferred.succeed(outcome, "logout").pipe(Effect.asVoid),
+          ...(command ? { phaseCommand: command, commandEvents: Stream.fromPubSub(events) } : {}),
+          ...(compact
+            ? {
+                compactThreadEffect: () =>
+                  PubSub.publish(events, {
+                    ...event,
+                    type: "thread.state.changed",
+                    payload: { state: "compacted" },
+                  }).pipe(Effect.asVoid),
+                afterReadySessionDispatch: () =>
+                  Deferred.succeed(outcome, "compacted").pipe(Effect.asVoid),
+              }
+            : {}),
           loseSessionBeforeRouting: timing === "during recovery",
           duringRouting:
-            timing === "during startup" || timing === "during recovery"
+            timing === "human" || timing === "during startup" || timing === "during recovery"
               ? Effect.void
-              : Deferred.succeed(starting, undefined).pipe(Effect.andThen(Deferred.await(release))),
+              : Effect.suspend(() =>
+                  command === "fallback" && ++routes === 1 ? Effect.void : pause,
+                ),
           startSessionEffect: (session) =>
             timing === "during startup" || (timing === "during recovery" && ++starts === 2)
               ? Deferred.succeed(starting, undefined).pipe(
@@ -829,10 +931,19 @@ describe("ProviderCommandReactor", () => {
       const coordinator = ThreadId.make("thread-1");
       const replacement = ThreadId.make("replacement");
       const managerId = ThreadId.make("manager");
-      const threadId = ThreadId.make("worker");
+
       const createdAt = "2026-01-01T00:00:00.000Z";
       const { dispatch } = harness.engine;
       harness.sendTurn.mockImplementation((input) => {
+        if (command === "fallback") {
+          const turnId = asTurnId("fallback");
+          return PubSub.publish(events, {
+            ...event,
+            turnId,
+            type: "turn.completed",
+            payload: { state: "completed" },
+          }).pipe(Effect.as({ threadId, turnId }));
+        }
         if (
           typeof input === "object" &&
           input &&
@@ -875,6 +986,50 @@ describe("ProviderCommandReactor", () => {
         commandId: CommandId.make("pin"),
         threadId: managerId,
       });
+      const action = compact ? "/compact" : command === "logout" ? "/logout" : "Verify";
+      if (compact)
+        yield* dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make("history"),
+          threadId,
+          message: { messageId: asMessageId("history"), text: "Earlier work", attachments: [] },
+          createdAt,
+        });
+      const sql = yield* Effect.promise(() =>
+        harness.runEffect(Effect.service(SqlClient.SqlClient)),
+      );
+      if (timing === "human") {
+        yield* Effect.promise(harness.startReactor);
+        yield* dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("human"),
+          threadId,
+          message: { messageId: asMessageId("human"), role: "user", text: action, attachments: [] },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdAt,
+        });
+        expect(yield* Deferred.await(outcome)).toBe(compact ? "compacted" : "logout");
+        yield* Effect.promise(harness.drain);
+        expect(harness.logout).toHaveBeenCalledTimes(command === "logout" ? 1 : 0);
+        expect(harness.compactThread).toHaveBeenCalledTimes(command === "native" ? 1 : 0);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(command === "fallback" ? 1 : 0);
+        if (command === "fallback")
+          expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+            threadId,
+            input: "/compact",
+          });
+        const pending =
+          yield* sql`SELECT 1 FROM projection_turns WHERE pending_message_id='human' AND state='pending'`;
+        expect(pending).toEqual([]);
+        return {
+          adapterCalls: harness.sendTurn.mock.calls.length,
+          pendingTurns: pending.length,
+          attempt: 0,
+          claimCount: 0,
+          logoutCalls: harness.logout.mock.calls.length,
+        };
+      }
       const grant = {
         projectId,
         managerId,
@@ -882,7 +1037,7 @@ describe("ProviderCommandReactor", () => {
         destinationId: "local",
         assignmentId: "audit",
         phaseId: "verify",
-        action: "Verify",
+        action,
         results: [],
       };
       yield* dispatch(
@@ -901,9 +1056,6 @@ describe("ProviderCommandReactor", () => {
           createdAt,
         },
         { managerPhaseApproval: grant },
-      );
-      const sql = yield* Effect.promise(() =>
-        harness.runEffect(Effect.service(SqlClient.SqlClient)),
       );
       const phases = managerPhases(sql);
       const [entry] = yield* phases.evidence(projectId, coordinator);
@@ -949,6 +1101,8 @@ describe("ProviderCommandReactor", () => {
           Effect.andThen(Effect.die("Delivery finished before the pause")),
         ),
       );
+      // The fallback must reach sendTurn's second lookup before authority changes.
+      if (command === "fallback") expect(routes).toBe(2);
       expect(yield* claims).toEqual([{ attempt: 1 }]);
       if (timing === "during recovery") {
         expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
@@ -957,7 +1111,8 @@ describe("ProviderCommandReactor", () => {
         });
         yield* promote(replacement);
       }
-      if (timing === "during startup" || timing === "during routing") yield* promote(replacement);
+      if (timing === "promotion" || timing === "during startup" || timing === "during routing")
+        yield* promote(replacement);
       if (timing === "during routing") {
         yield* dispatch({
           type: "thread.turn.start",
@@ -1009,6 +1164,8 @@ describe("ProviderCommandReactor", () => {
       const result = yield* Deferred.await(outcome);
       yield* Effect.promise(harness.drain);
       expect(result).toBe(timing === "unchanged" ? "sent" : "failed");
+      expect(harness.logout).not.toHaveBeenCalled();
+      expect(harness.compactThread).not.toHaveBeenCalled();
       if (timing === "worker") {
         expect(
           yield* sql`SELECT status FROM projection_thread_sessions WHERE thread_id=${threadId}`,
@@ -1048,9 +1205,25 @@ describe("ProviderCommandReactor", () => {
         pendingTurns: pending.length,
         attempt: saved[0]?.attempt ?? 0,
         claimCount: saved.length,
+        ...(command ? { logoutCalls: harness.logout.mock.calls.length } : {}),
       };
     });
-  registerFinalStopCases(runPhase);
+  registerFinalStopCases((role) => runPhase(role));
+  registerPhaseLogoutCases((change) =>
+    runPhase(change, "logout").pipe(
+      Effect.map((result) => ({
+        adapterTurns: result.adapterCalls,
+        pendingTurns: result.pendingTurns,
+        logoutCalls: "logoutCalls" in result ? (result.logoutCalls ?? 0) : 0,
+      })),
+    ),
+  );
+  for (const command of ["native", "fallback"] as const) {
+    effectIt.effect.each(["promotion", "coordinator", "manager", "worker", "human"] as const)(
+      `phase command ${command} at delivery (%s)`,
+      (change) => runPhase(change, command).pipe(Effect.asVoid),
+    );
+  }
   effectIt.effect.each([
     "before claim",
     "during startup",

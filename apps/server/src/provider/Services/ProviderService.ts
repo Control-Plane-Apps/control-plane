@@ -64,6 +64,7 @@ export interface ProviderServiceShape {
     threadId: ThreadId,
     modelSelection?: ProviderSendTurnInput["modelSelection"],
     requestId?: MessageId,
+    phaseAuthorized?: Effect.Effect<boolean>,
   ) => Effect.Effect<void, ProviderServiceError>;
 
   /**

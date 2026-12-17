@@ -1884,7 +1884,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   });
 
   const compactThread: ProviderServiceMethod<"compactThread"> = Effect.fn("compactThread")(
-    function* (threadId, modelSelection, requestId) {
+    function* (threadId, modelSelection, requestId, phaseAuthorized) {
       const routed = yield* resolveRoutableSession({
         threadId,
         operation: "ProviderService.compactThread",
@@ -1973,13 +1973,25 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       );
       const terminal = yield* (
         compaction.type === "native"
-          ? awaitNativeCompaction(compaction.start(routed.threadId, modelSelection))
+          ? Effect.gen(function* () {
+              if (phaseAuthorized && !(yield* phaseAuthorized))
+                return yield* toValidationError(
+                  "ProviderService.compactThread",
+                  "Approved phase stopped or ownership changed before compaction.",
+                );
+              return yield* awaitNativeCompaction(
+                compaction.start(routed.threadId, modelSelection),
+              );
+            })
           : Effect.gen(function* () {
-              const turn = yield* sendTurn({
-                threadId,
-                input: compaction.command,
-                ...(modelSelection !== undefined ? { modelSelection } : {}),
-              }).pipe(
+              const turn = yield* sendTurn(
+                {
+                  threadId,
+                  input: compaction.command,
+                  ...(modelSelection !== undefined ? { modelSelection } : {}),
+                },
+                phaseAuthorized ? { phaseAuthorized } : undefined,
+              ).pipe(
                 Effect.onError(() =>
                   Effect.forEach(pending.earlyEvents.splice(0), publishRuntimeEvent, {
                     discard: true,
