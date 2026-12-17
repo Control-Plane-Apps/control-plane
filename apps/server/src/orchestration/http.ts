@@ -81,6 +81,8 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
     ) {
       yield* annotateEnvironmentRequest(endpoint);
       yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+      if (payload.type === "thread.turn.start" && payload.managerPhaseApproval !== undefined)
+        return yield* failEnvironmentInvalidRequest("invalid_command");
       if (
         (endpoint === "agentStart" || endpoint === "estimatedAgentStart") &&
         (payload.type !== "thread.turn.start" ||

@@ -45,6 +45,7 @@ import {
   statusStallFor,
   type StatusGroup,
 } from "./projectStatus.logic";
+import { PhaseApprovalAction } from "./PhaseApprovalAction";
 import { StatusRefreshButton } from "./StatusRefreshButton";
 import { useStatusRefresh } from "./useStatusRefresh";
 import { useQueuedMessages } from "../../queuedMessageStore";
@@ -172,6 +173,10 @@ export function ProjectStatusPanelContent(
   return (
     <section aria-label="Status" className="flex h-full min-h-0 flex-col bg-(--surface) text-sm">
       <ScrollArea className="min-h-0 flex-1">
+        {project.assistant?.coordinatorThreadId === threadRef.threadId &&
+          project.environmentId === threadRef.environmentId && (
+            <PhaseApprovalAction key={threadKey} project={project} threads={threads} />
+          )}
         {groups.length === 0 ? (
           <div className="flex flex-col gap-1 px-3 py-4 text-muted-foreground">
             {refreshButton !== null ? (

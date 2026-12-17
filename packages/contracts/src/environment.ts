@@ -164,6 +164,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   projectStatus: Schema.optionalKey(Schema.Boolean),
   /** Supports versioned user actions on local and linked Project status boards. */
   assistantStatusActions: Schema.optionalKey(Schema.Boolean),
+  managerPhaseApprovals: Schema.optionalKey(Schema.Boolean),
   /** The relay accepts unversioned clarifying questions with a separate retry id. */
   assistantStatusQuestions: Schema.optionalKey(Schema.Boolean),
   /** Server stores personal Tasks (`tasks` on the shell snapshot). Absent on older

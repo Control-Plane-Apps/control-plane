@@ -217,12 +217,25 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             commandId: envelope.command.commandId,
           });
           if (Option.isSome(existingReceipt)) {
+            const approval = envelope.managerPhaseApproval;
+            const command = envelope.command;
             // A receipt only proves this exact command was handled. Replaying it
             // for a command aimed at another aggregate would report success for
             // work that never happened.
             if (
               existingReceipt.value.aggregateKind !== aggregateRef.aggregateKind ||
-              existingReceipt.value.aggregateId !== aggregateRef.aggregateId
+              existingReceipt.value.aggregateId !== aggregateRef.aggregateId ||
+              (existingReceipt.value.status === "accepted" &&
+                (approval === undefined
+                  ? (yield* sql`SELECT 1 FROM manager_phases WHERE decision_id=${command.commandId} LIMIT 1`)
+                      .length > 0
+                  : command.type !== "thread.turn.start" ||
+                    command.message.source !== undefined ||
+                    !(yield* managerPhases(sql).matchApproval({
+                      ...approval,
+                      coordinatorId: command.threadId,
+                      decisionId: command.commandId,
+                    }))))
             ) {
               return yield* new OrchestrationCommandIdConflictError({
                 commandId: envelope.command.commandId,

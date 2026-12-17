@@ -2018,7 +2018,7 @@ const makeWsRpcLayer = (
                   ),
                 );
               }
-              return result;
+              return approval ? { ...result, managerPhaseDecisionId: command.commandId } : result;
             }).pipe(
               Effect.mapError((cause) =>
                 isOrchestrationDispatchCommandError(cause)
