@@ -69,6 +69,7 @@ import {
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX, AGENT_DELIVERY_START_PREFIX } from "../agentProtocol.ts";
+import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
 import { makeStatusOwnership } from "../statusOwnership.ts";
 import { makeAgentPushQueries } from "../agentPushes.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
@@ -92,6 +93,7 @@ interface CommandEnvelope {
   managerPhaseStart: boolean;
   manager: ValidatedPlacedManager | undefined;
   remoteManager: RemoteManagerIdentity | undefined;
+  agentExecutionRole: "standing" | "manager" | "worker" | undefined;
   agentEstimate: AgentWorkloadEstimate | undefined;
   command: OrchestrationCommand;
   additionalAgentResults: readonly MessageId[];
@@ -161,7 +163,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const eventStore = yield* OrchestrationEventStore;
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
   const projectionPipeline = yield* OrchestrationProjectionPipeline;
-  const statusPlacements = yield* makeStatusOwnership;
+  const statusOwnership = yield* makeStatusOwnership;
+  const statusPlacements = yield* makeStatusPlacements;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const threadBackgroundLiveness = yield* ThreadBackgroundLivenessService;
   const crypto = yield* Crypto.Crypto;
@@ -449,7 +452,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           readModel: commandReadModel,
           ...(statusCommand?.change.kind === "upsert" && statusCommand.change.agents?.length
             ? {
-                placements: yield* statusPlacements(
+                placements: yield* statusOwnership(
                   [
                     {
                       projectId: statusCommand.projectId,
@@ -491,13 +494,16 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         // Stamp the dispatching client's origin onto every event the command
         // produced. The decider stays pure; attribution is an engine concern.
         const eventBases =
-          envelope.origin === undefined && !envelope.agentEstimate
+          envelope.origin === undefined && !envelope.agentEstimate && !envelope.agentExecutionRole
             ? plannedEvents
             : plannedEvents.map((planned) => ({
                 ...planned,
                 metadata: {
                   ...planned.metadata,
                   ...(envelope.origin ? { origin: envelope.origin } : {}),
+                  ...(planned.type === "thread.created" && envelope.agentExecutionRole
+                    ? { agentExecutionRole: envelope.agentExecutionRole }
+                    : {}),
                   ...(planned.type === "thread.created" && envelope.agentEstimate
                     ? { agentEstimate: envelope.agentEstimate }
                     : {}),
@@ -1056,6 +1062,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         managerPhaseStart: options?.managerPhaseStart === true,
         manager,
         remoteManager: options?.remoteManager,
+        agentExecutionRole: options?.agentExecutionRole,
         agentEstimate: options?.agentEstimate,
         origin: options?.origin,
         additionalAgentResults: options?.additionalAgentResults ?? [],

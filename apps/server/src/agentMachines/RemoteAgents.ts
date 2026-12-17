@@ -788,12 +788,13 @@ const make = Effect.gen(function* () {
       const inputs = yield* machines
         .placementInputs(project, { requested })
         .pipe(Effect.mapError((error) => new RemoteAgentError({ detail: error.detail })));
-      const decision = placeAgent({
+      const selection = {
         now: DateTime.toEpochMillis(yield* DateTime.now),
         settings: inputs.settings,
-        requested,
+        manager: project.manager === true,
         candidates: inputs.candidates,
-      });
+      };
+      const decision = placeAgent({ ...selection, requested });
       return {
         decision,
         peerProjectId:
@@ -803,9 +804,9 @@ const make = Effect.gen(function* () {
         allowLocalFallback:
           inputs.settings.mode !== "priority" &&
           inputs.settings.allowLocalFallback &&
-          inputs.candidates.some(
-            (c) => c.id === "local" && c.ineligibleReason === null && c.capacity !== null,
-          ),
+          inputs.settings.localPreference !== 0 &&
+          requested === undefined &&
+          placeAgent({ ...selection, requested: "local" }).kind === "placed",
         localOnly: inputs.localOnly,
       } satisfies PlanResult;
     });

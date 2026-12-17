@@ -27,7 +27,6 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { hasCheckpointedEdit } from "../../../orchestration/ActivityPayloadProjection.ts";
-import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { verifiedRemoteManager } from "../../../agentMachines/remoteManager.ts";
 import { callManagerHome } from "../agents/placedManagerClient.ts";
 import { readLocalPeer } from "../../../reach/placedAgentPeers.ts";

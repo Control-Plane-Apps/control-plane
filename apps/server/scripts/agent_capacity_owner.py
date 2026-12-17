@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 MACHINES = ("Office-1", "Office-2", "Mac16,1", "Mac14,3")
 MAX_FILE = 1 << 20
@@ -32,6 +33,24 @@ def now_ms():
 
 def private(metadata):
     return metadata.st_uid in (0, os.geteuid()) and not metadata.st_mode & 0o022
+
+
+def sibling(name):
+    """Load the installed source under -I without changing the import search path."""
+    require(name in ("agent_capacity_processes", "agent_capacity_office", "agent_capacity_mac"),
+            "unknown owner module")
+    directory = Path(__file__).resolve(strict=True).parent
+    require(private(directory.stat()), "untrusted owner installation")
+    path = directory / (name + ".py")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        meta = os.fstat(fd)
+        require(stat.S_ISREG(meta.st_mode) and private(meta) and meta.st_nlink == 1,
+                "untrusted owner module")
+        module = types.ModuleType(name)
+        module.__file__ = str(path)
+        exec(compile(source.read(), str(path), "exec"), vars(module))
+        return module
 
 
 def read_config(path):
@@ -194,12 +213,12 @@ def main():
                 group = pwd.getpwnam("cpagent").pw_gid
                 require(os.geteuid() == 0 and directory.stat().st_gid == group and group != 0,
                         "expected root-owned service publication directory")
-            from agent_capacity_processes import collect
+            collect = sibling("agent_capacity_processes").collect
             if args.machine.startswith("Office"):
-                from agent_capacity_office import acquire
+                acquire = sibling("agent_capacity_office").acquire
             else:
                 from functools import partial
-                from agent_capacity_mac import acquire as reserve_mac
+                reserve_mac = sibling("agent_capacity_mac").acquire
                 acquire = partial(reserve_mac, ledger=directory / "state.sqlite")
             while True:
                 try:

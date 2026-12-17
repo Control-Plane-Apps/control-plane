@@ -2750,6 +2750,8 @@ export type RemoteManagerIdentity = typeof RemoteManagerIdentity.Type;
 
 export const OrchestrationEventMetadata = Schema.Struct({
   remoteManager: Schema.optionalKey(RemoteManagerIdentity),
+  // Admission only. This marker does not grant delegation or lifecycle authority.
+  agentExecutionRole: Schema.optionalKey(Schema.Literals(["standing", "manager", "worker"])),
   agentEstimate: Schema.optionalKey(AgentWorkloadEstimate),
   providerTurnId: Schema.optional(TrimmedNonEmptyString),
   providerItemId: Schema.optional(ProviderItemId),

@@ -51,6 +51,7 @@ import {
 import { makeProviderRegistryLayer } from "../../../provider/testUtils/providerRegistryMock.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AGENT_READ_REQUEST_CAP_BYTES, AGENT_READ_RESULT_CAP_BYTES } from "./agentScope.ts";
+import { AgentCreateLockLive } from "../../../reach/placedManagerHost.ts";
 import { AgentsToolkitHandlers } from "./handlers.ts";
 import {
   AgentCreateResult,
@@ -337,6 +338,7 @@ const makeHarness = Effect.fn("makeAgentsToolkitHarness")(function* (input: Harn
     });
 
   const dependencies = Layer.mergeAll(
+    AgentCreateLockLive,
     Layer.mock(ProjectionSnapshotQuery)({
       getThreadShellById: (threadId) =>
         Effect.succeed(
@@ -1216,7 +1218,7 @@ describe("cp_agent_settle", () => {
   const helper = makeThread("helper", { title: "Helper" });
   const foreign = makeThread("foreign", { projectId: OTHER_PROJECT_ID, title: "Foreign" });
 
-  it.effect("settles an idle agent with the coordinator and target bound to the command", () =>
+  it.effect("guards the caller and target when settling an idle agent", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         caller: COORDINATOR_ID,

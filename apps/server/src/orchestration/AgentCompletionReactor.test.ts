@@ -23,7 +23,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
+import { replaceDecision } from "../../scripts/publish-agent-capacity.ts";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
@@ -80,14 +80,17 @@ import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
 const environmentId = EnvironmentId.make("reactor-test");
 const capacityFixture = Layer.effectDiscard(
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const { stateDir } = yield* ServerConfig;
     const sampledAt = Date.parse(NOW);
-    yield* fs.writeFileString(
+    replaceDecision(
       path.join(stateDir, "agent-capacity.json"),
       JSON.stringify({
         environmentId,
+        machine: "fixture",
+        boot: "fixture",
+        generation: "test",
+        execution: { worker: true, manager: true, standing: true },
         sampledAt,
         expiresAt: sampledAt + 15_000,
         state: "admit",

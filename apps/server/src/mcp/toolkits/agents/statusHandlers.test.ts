@@ -71,6 +71,7 @@ import { makeProviderRegistryLayer } from "../../../provider/testUtils/providerR
 import { HostTimeZoneSource } from "../../../schedules/hostZone.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AgentsToolkitHandlersLive } from "./handlers.ts";
+import { AgentCreateLockLive } from "../../../reach/placedManagerHost.ts";
 import {
   AgentSettleResult,
   AgentCreateResult,
@@ -97,6 +98,7 @@ const TestHandlers = Layer.mergeAll(
   StatusDeadlineReactor.layer.pipe(Layer.provide(ProjectionProjectRepositoryLive)),
   ProjectionThreadMessageRepositoryLive,
 ).pipe(
+  Layer.provideMerge(AgentCreateLockLive),
   Layer.provideMerge(makeProviderRegistryLayer()),
   Layer.provideMerge(ServerSettings.layerTest()),
 );

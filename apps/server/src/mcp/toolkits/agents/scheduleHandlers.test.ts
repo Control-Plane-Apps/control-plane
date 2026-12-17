@@ -39,6 +39,7 @@ import { makeProviderRegistryLayer } from "../../../provider/testUtils/providerR
 import { HostTimeZoneSource } from "../../../schedules/hostZone.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AgentsToolkitHandlersLive } from "./handlers.ts";
+import { AgentCreateLockLive } from "../../../reach/placedManagerHost.ts";
 import {
   AgentsToolkit,
   ScheduleCreateResult,
@@ -60,6 +61,7 @@ const NOW = "2026-10-28T12:00:00.000Z";
 
 /** The real engine, projections and SQLite, so writes go through the decider as they do live. */
 const TestLayer = AgentsToolkitHandlersLive.pipe(
+  Layer.provideMerge(AgentCreateLockLive),
   Layer.provideMerge(makeProviderRegistryLayer()),
   Layer.provideMerge(RemoteAgentsLocalOnly),
   Layer.provideMerge(ServerSettings.layerTest()),

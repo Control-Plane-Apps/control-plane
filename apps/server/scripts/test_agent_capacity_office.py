@@ -167,6 +167,22 @@ class Fixture(unittest.TestCase):
         with office.acquire(self.owner) as sample:
             self.assertEqual(sample["source"]["backedServiceBytes"], G)
 
+    def test_writer_turnover_and_release_invalidate_previous_inventory(self):
+        raw = dict(boot=self.boot, service=dict(growth=23))
+        previous = office.protect(raw)
+        self.backing = office.renewal(self.backing, [12, 45], 120)
+        with self.assertRaises(ValueError):
+            office.peer_cpu(750, previous)
+        restarted = office.protect(raw)
+        self.assertEqual(restarted["service"]["growth"], G + 23)
+        self.assertEqual(office.peer_cpu(750, restarted), 250)
+        self.backing = dict(machine=self.machine, boot=self.boot, released=True)
+        with self.assertRaises(ValueError):
+            office.peer_cpu(750, restarted)
+        released = office.protect(raw)
+        self.assertEqual(released["service"]["growth"], 23)
+        self.assertEqual(office.peer_cpu(750, released), 750)
+
     def test_renewal_cannot_resize_or_replace_the_commitment(self):
         for change in (dict(environmentId="other"), dict(envelope=dict(bytes=2*G, millicores=500))):
             with self.assertRaises(ValueError):

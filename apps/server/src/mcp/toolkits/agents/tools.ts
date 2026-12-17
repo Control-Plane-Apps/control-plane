@@ -245,6 +245,12 @@ export const AgentCreateInput = Schema.Struct({
   ),
   title: TrimmedNonEmptyString.annotate({ description: "A short name for the agent." }),
   message: TrimmedNonEmptyString.annotate({ description: "The agent's first message: its task." }),
+  manager: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "Coordinator only. Create a manager for one assignment on a verified development machine. This pins the manager automatically. Reuse manager: true on retry.",
+    }),
+  ),
   standing: Schema.optional(
     Schema.Boolean.annotate({
       description: "Pin the agent as a reusable role that survives manual settlement.",
@@ -268,7 +274,7 @@ export const AgentCreateInput = Schema.Struct({
   machine: Schema.optional(
     TrimmedNonEmptyString.annotate({
       description:
-        'Run the agent on a linked machine (its name), or "local" for this one. Omit to follow the user\'s Agent machines setting, which also limits what you may choose. One-off agents only.',
+        'Run the agent on a linked machine (its name), or "local" for this one. Omit to follow the user\'s Agent machines setting, which also limits what you may choose. For workers and explicit managers. Other standing roles stay local.',
     }),
   ),
 });

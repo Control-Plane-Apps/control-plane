@@ -33,6 +33,7 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import {
+  AgentExecutionCapabilities,
   AgentWorkloadEstimate,
   AgentWorkspaceProbe,
   HandoffFingerprint,
@@ -614,6 +615,8 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
             environmentId: Schema.String,
             expiresAt: Schema.Int,
             headroom: Schema.Number,
+            execution: Schema.optionalKey(AgentExecutionCapabilities),
+            machine: Schema.optionalKey(Schema.String),
           }),
         ),
         capacityReason: Schema.optionalKey(Schema.String),

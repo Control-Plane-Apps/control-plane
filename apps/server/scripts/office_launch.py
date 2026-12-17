@@ -1,6 +1,6 @@
-"""Office-1 destination entry point for each checkout or test.
+"""Office-1 destination entry point for each checkout, setup or test.
 
-Use office_launch.py checkout|test PEAK_GIB MINUTES -- executable [args...].
+Use office_launch.py checkout|setup|test PEAK_GIB MINUTES -- executable [args...].
 Only a fresh invocation may try again. No shell, retry or fallback.
 """
 import contextlib
@@ -88,7 +88,7 @@ def verify_parent(args):
 
 def run(args, log):
     phase, peak, minutes, separator, *command = args
-    office.require(phase in ("checkout", "test") and command and separator == "--"
+    office.require(phase in ("checkout", "setup", "test") and command and separator == "--"
                    and all(0 < float(x) < math.inf for x in (peak, minutes)), "invalid launch")
     office.require(socket.gethostname().lower() == "office-1", "wrong destination")
     log.update(machine="Office-1", phase=phase)
@@ -126,7 +126,7 @@ def broker_guard(generation):
 
 def launch(args, generation, log):
     phase, _, _, separator, *command = args
-    office.require(phase in ("checkout", "test") and command and separator == "--"
+    office.require(phase in ("checkout", "setup", "test") and command and separator == "--"
                    and socket.gethostname().lower() == "office-1", "invalid destination")
     log.update(machine="Office-1", phase=phase, expected=generation)
     verify_parent(args)

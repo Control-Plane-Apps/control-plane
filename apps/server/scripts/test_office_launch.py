@@ -68,14 +68,14 @@ class Boundary(unittest.TestCase):
         return calls
 
     def test_failed_rechecks_then_independent_recovery(self):
-        for phase in ("checkout", "test"):
+        for phase in ("checkout", "setup", "test"):
             for failure in (1, 2, "broker", "disconnect"):
                 with self.subTest(phase=phase, failure=failure):
                     self.assertFalse(self.attempt(phase, fail_at=failure))
             self.assertEqual(len(self.attempt(phase)), 1)
 
     def test_generation_and_pressure_at_every_boundary(self):
-        for phase in ("checkout", "test"):
+        for phase in ("checkout", "setup", "test"):
             for i in range(5):
                 for delta in ({"generation": "fe"*16}, {"safe": False}, {"monotonic": 106},
                               {"kernelLimits": [48, 49]}, {"writer": [123, 457]},
@@ -158,7 +158,7 @@ sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
             listener.listen()
             listener.settimeout(3)
             (root / "admit.lock").touch()
-            for phase in ("checkout", "test"):
+            for phase in ("checkout", "setup", "test"):
                 marker = root / phase
                 for allowed in (False, True):
                     errors = []

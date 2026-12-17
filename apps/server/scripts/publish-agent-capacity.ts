@@ -129,6 +129,16 @@ const destination = Schema.Struct({
 });
 type Destination = typeof destination.Type;
 
+// Only the publisher binds a verified controller identity to a host role.
+// The input report and editable placement labels cannot grant capabilities.
+const development = { worker: true, manager: true, standing: true };
+const hostCapabilities = {
+  "Office-1": development,
+  "Office-2": development,
+  "Mac16,1": development,
+  "Mac14,3": { worker: false, manager: false, standing: true },
+} as const satisfies Record<Destination["machine"], typeof development>;
+
 function requireSafe(ok: boolean, message: string) {
   if (!ok) throw new Error(message);
 }
@@ -288,6 +298,8 @@ export function buildCapacity(target: Destination, raw: unknown, now: number) {
   );
   requireSafe(Object.keys(projects).length > 0, "no measured demand");
   return {
+    machine: target.machine,
+    execution: { ...hostCapabilities[target.machine] },
     boot,
     generation:
       source.kind === "wsl" ? report121(source.before).generation : NodeCrypto.randomUUID(),
