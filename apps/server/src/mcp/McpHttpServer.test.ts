@@ -21,6 +21,7 @@ import { makeProviderRegistryLayer } from "../provider/testUtils/providerRegistr
 import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import { RemoteAgentsLocalOnly } from "../agentMachines/testFixtures.ts";
+import { AgentCreateLockLive } from "../reach/placedManagerHost.ts";
 import { AgentsToolkitRegistrationLive } from "./toolkits/agents/handlers.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
@@ -96,6 +97,7 @@ const AgentsTestLayer = AgentsToolkitRegistrationLive.pipe(
     Layer.mergeAll(
       Layer.mock(ProjectionSnapshotQuery)({}),
       Layer.mock(OrchestrationEngineService)({}),
+      AgentCreateLockLive,
       RemoteAgentsLocalOnly,
       ServerSettings.layerTest(),
       makeProviderRegistryLayer(),

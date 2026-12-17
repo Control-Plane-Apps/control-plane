@@ -4694,6 +4694,11 @@ describe("ProviderCommandReactor", () => {
         const outcome = yield* Deferred.make<void>();
         const harness = yield* Effect.promise(() =>
           createHarness({
+            admission: Layer.mock(AgentAdmission)({
+              refill: { notify: Effect.void, retry: (attempt) => attempt },
+              reserve: () => Effect.succeed(() => Effect.succeed(null)),
+              reconcile: () => Effect.succeed(false),
+            }),
             afterStartFailure: () => Deferred.succeed(outcome, undefined).pipe(Effect.asVoid),
           }),
         );
