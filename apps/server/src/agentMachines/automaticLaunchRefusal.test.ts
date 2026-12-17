@@ -267,27 +267,29 @@ describe("Office automatic launch boundaries", () => {
       }).pipe(Effect.provide(f.layer));
     });
 
-    it.effect(
-      `refuses setup before terminal write on ${refusal} and permits a fresh request once`,
-      () => {
-        const f = fixture(refusal);
-        return Effect.gen(function* () {
-          const runner = yield* Setup.make;
-          const result = yield* Effect.result(runner.runForThread(setup));
-          expect(f.scripts).toEqual([]);
-          expect(f.write).not.toHaveBeenCalled();
-          expect(f.open).not.toHaveBeenCalled();
-          expect(result).toMatchObject({
-            _tag: "Failure",
-            failure: { _tag: "ProjectSetupScriptOperationError" },
-          });
-          f.recover();
-          expect(yield* runner.runForThread(setup)).toMatchObject({ status: "started" });
-          expect(f.write).toHaveBeenCalledTimes(1);
-          expect(f.scripts).toEqual(["guarded"]);
-        }).pipe(Effect.provide(f.layer));
-      },
-    );
+    it.effect(`blocks the setup script on ${refusal} and permits a fresh request once`, () => {
+      const f = fixture(refusal);
+      return Effect.gen(function* () {
+        const runner = yield* Setup.make;
+        const result = yield* Effect.result(runner.runForThread(setup));
+        expect(f.scripts).toEqual([]);
+        // Late refusal happens inside the terminal after the wrapper is sent.
+        expect(f.write).toHaveBeenCalledTimes(f.atBroker ? 1 : 0);
+        expect(f.open).toHaveBeenCalledTimes(f.atBroker ? 1 : 0);
+        expect(result).toMatchObject(
+          f.atBroker
+            ? { _tag: "Success", success: { status: "started" } }
+            : {
+                _tag: "Failure",
+                failure: { _tag: "ProjectSetupScriptOperationError", operation: "admitSetup" },
+              },
+        );
+        f.recover();
+        expect(yield* runner.runForThread(setup)).toMatchObject({ status: "started" });
+        expect(f.write).toHaveBeenCalledTimes(f.atBroker ? 2 : 1);
+        expect(f.scripts).toEqual(["guarded"]);
+      }).pipe(Effect.provide(f.layer));
+    });
   }
   it.effect("leaves setup outside Office hosts unchanged", () => {
     const f = fixture("missing");

@@ -597,7 +597,9 @@ const make = Effect.gen(function* () {
     // that makes `git worktree add` refuse the path; prune clears it.
     const guarded = yield* officeHost;
     yield* gitWorkflow.pruneWorktrees({ cwd }).pipe(
-      Effect.andThen(() => gitWorkflow.createWorktree({ cwd, refName: branch, path: worktreePath })),
+      Effect.andThen(() =>
+        gitWorkflow.createWorktree({ cwd, refName: branch, path: worktreePath }),
+      ),
       Effect.provideService(AutomaticCheckout, { projectId: thread.projectId }),
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause) || guarded
