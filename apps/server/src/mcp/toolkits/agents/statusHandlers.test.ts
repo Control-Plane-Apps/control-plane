@@ -1,4 +1,7 @@
 import * as FileSystem from "effect/FileSystem";
+import { office } from "../../../../scripts/agent-capacity.fixtures.ts";
+import { buildCapacity } from "../../../../scripts/publish-agent-capacity.ts";
+import { evaluateCapacity } from "../../../agentMachines/admission.ts";
 import { AgentMachines } from "../../../agentMachines/AgentMachines.ts";
 import { makeRemoteAgentBridge } from "../../../agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgentsLive } from "../../../agentMachines/RemoteAgents.ts";
@@ -1831,19 +1834,31 @@ describe("Stalled rows", () => {
   }
 
   it.effect("projects a manager-created linked worker through peer loss and recovery", () => {
-    const peer = makeFakePeer();
+    const now = Date.parse(NOW);
+    const host = office(now);
+    const { environmentId: machineId, machine: label } = host;
+    const projectId = "peer-project";
+    const publication = buildCapacity(
+      host,
+      { ...host, forecasts: { [projectId]: host.forecasts.alpha } },
+      now,
+    );
+    const decision = evaluateCapacity(publication, machineId, projectId, now, []);
+    if ("reason" in decision) throw new Error(decision.reason);
+    const peer = makeFakePeer({ machineId });
     const machines = Layer.succeed(AgentMachines, {
       ...peer.service,
+      linked: Effect.succeed([{ id: machineId, label }]),
       placementInputs: () =>
         Effect.succeed({
           settings: {
             mode: "single",
-            singleMachineId: "mini",
+            singleMachineId: machineId,
             localPreference: 50,
             allowLocalFallback: false,
             machines: {
-              mini: {
-                label: "Mini",
+              [machineId]: {
+                label,
                 baseUrl: "https://example.test",
                 enabled: true,
                 preference: 50,
@@ -1852,10 +1867,10 @@ describe("Stalled rows", () => {
           },
           localOnly: false,
           candidates: [
-            { id: "local", label: "Local", load: 0, ineligibleReason: null },
-            { id: "mini", label: "Mini", load: 0, ineligibleReason: null },
+            { id: "local", label: "Local", capacity: null, ineligibleReason: "local unavailable" },
+            { id: machineId, label, ineligibleReason: null, capacity: decision.offer },
           ],
-          peerProjectIds: new Map([["mini", "peer-project"]]),
+          peerProjectIds: new Map([[machineId, projectId]]),
         }),
     });
     const linked = TestHandlers.pipe(
@@ -1872,7 +1887,7 @@ describe("Stalled rows", () => {
       Layer.provideMerge(MemoryRemoteAgentStore),
     );
     return Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse(NOW));
+      yield* TestClock.setTime(now);
       yield* seed;
       const manager = ThreadId.make("lead");
       yield* createThread(manager, PROJECT_ID, "Lead", COORDINATOR);
@@ -1881,9 +1896,9 @@ describe("Stalled rows", () => {
       const worker = yield* tools.create(manager, {
         title: "Check export",
         message: "Verify the PDF.",
-        machine: "mini",
+        machine: machineId,
       });
-      expect(worker.machineLabel).toBe("Mini");
+      expect(worker.machineLabel).toBe(label);
       const record = yield* (yield* RemoteAgentStore).list;
       expect(record).toMatchObject([
         { creatorThreadId: manager, threadId: worker.threadId, homeProjectId: PROJECT_ID },
