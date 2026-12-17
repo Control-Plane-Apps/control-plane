@@ -35,6 +35,7 @@ import {
   linkedManager,
   managerResultBlocked,
   queueManagerResult,
+  sameManager,
 } from "../orchestration/AgentCompletionReactor.ts";
 import { isOrchestrationCommandRejection } from "../orchestration/Errors.ts";
 import { agentPushId } from "../orchestration/agentProtocol.ts";
@@ -49,6 +50,7 @@ import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { isRemotePeerRequestId, RemoteAgents } from "./RemoteAgents.ts";
 import {
+  isThreadBusy,
   judgeRequest,
   remotePhase,
   remoteResultText,
@@ -523,6 +525,120 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     }));
   });
 
+  const resultPrefix = (record: RemoteAgentRecord) => `cp-remote-send:${record.threadId}:result:`;
+
+  const nextResult = (record: RemoteAgentRecord) =>
+    record.queuedSends.find((send) => send.messageId.startsWith(resultPrefix(record)));
+
+  // A lost settle acknowledgement can leave a receipted result on an open
+  // home record. Confirm the peer again after acquiring the lifecycle lock.
+  const reconcileSettledResult = (record: RemoteAgentRecord) =>
+    withRemoteAgentLock(
+      record.threadId,
+      Effect.gen(function* () {
+        const current = Option.getOrNull(yield* store.get(record.threadId));
+        if (
+          !current ||
+          !sameManager(record, current) ||
+          current.state !== "open" ||
+          current.inFlight ||
+          current.waitId ||
+          current.handoff ||
+          current.stoppingAt
+        )
+          return;
+        const head = nextResult(current);
+        const sender = head?.sender;
+        if (
+          !head ||
+          !sender ||
+          head.noResult ||
+          head.messageId !== nextResult(record)?.messageId ||
+          head.replyTo !== current.creatorThreadId ||
+          !current.resultReceipts?.some(
+            (id) =>
+              id.startsWith(agentPushId(sender.id, "")) &&
+              head.messageId === resultPrefix(current) + encodeURIComponent(id),
+          )
+        )
+          return;
+        const shell = yield* machines.shell(current.machineId, { fresh: true });
+        const peer = shell.threads.find((t) => t.id === current.threadId);
+        if (
+          !peer ||
+          peer.projectId !== current.peerProjectId ||
+          peer.createdAt !== (current.peerCreatedAt ?? current.createdAt) ||
+          peer.settledAt == null ||
+          peer.session?.status === "stopped" ||
+          isThreadBusy(peer)
+        )
+          return;
+        const project = Option.getOrNull(
+          yield* snapshots.getProjectShellById(ProjectId.make(current.homeProjectId)),
+        );
+        const assistant = project?.assistant;
+        if (
+          !project ||
+          project.id !== current.homeProjectId ||
+          !assistant ||
+          assistant.archivedAt != null ||
+          assistant.scope === "global"
+        )
+          return;
+        const target = assistant.coordinatorThreadId;
+        const coordinator = Option.getOrNull(yield* snapshots.getThreadShellById(target));
+        if (
+          !coordinator ||
+          coordinator.id !== target ||
+          coordinator.projectId !== project.id ||
+          coordinator.archivedAt !== null ||
+          coordinator.settledAt !== null ||
+          target === sender.id ||
+          target === current.threadId
+        )
+          return;
+        // The original push ID already receipts the queue activity. A distinct,
+        // deterministic push survives a crash between append and dequeue.
+        const id = agentPushId(sender.id, head.messageId);
+        yield* engine.dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make(id),
+          threadId: target,
+          message: {
+            messageId: MessageId.make(id),
+            text: `${head.text}\n\nHandoff blocked. Manager ${current.threadId} settled before receiving this result. Do not direct the worker yourself.`,
+            attachments: [],
+            source: {
+              kind: "agent",
+              threadId: ThreadId.make(sender.id),
+              ...(sender.title.trim() ? { threadTitle: sender.title } : {}),
+              replyPath: head.replyPath ?? [ThreadId.make(sender.id)],
+            },
+          },
+          createdAt: head.queuedAt,
+        });
+        yield* reactor.enqueueProject(project.id);
+        yield* store.update(current.threadId, (latest) => {
+          if (
+            !sameManager(current, latest) ||
+            latest.state !== "open" ||
+            latest.inFlight ||
+            latest.waitId ||
+            latest.handoff ||
+            latest.stoppingAt ||
+            nextResult(latest)?.messageId !== head.messageId
+          )
+            return latest;
+          const queuedSends = latest.queuedSends.filter(
+            (send) => send.messageId !== head.messageId,
+          );
+          return queuedSends.some((send) => send.messageId.startsWith(resultPrefix(latest)))
+            ? { ...latest, queuedSends }
+            : { ...latest, queuedSends, state: "settled", endedAt: peer.settledAt };
+        });
+      }),
+    );
+
   const pollMachine = Effect.fn("RemoteAgentBridge.pollMachine")(function* (
     machineId: string,
     records: ReadonlyArray<RemoteAgentRecord>,
@@ -597,6 +713,13 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       );
       if (record.stoppingAt || record.handoff) continue;
       if (thread && thread.projectId !== record.peerProjectId) continue;
+      if (record.manager && nextResult(record)) {
+        if (!thread || thread.createdAt !== (record.peerCreatedAt ?? record.createdAt)) continue;
+        if (thread.settledAt !== null && !record.inFlight) {
+          yield* reconcileSettledResult(record);
+          continue;
+        }
+      }
       if (record.waitId && thread && thread.settledAt === null) {
         const recovered = yield* withRemoteAgentLock(
           record.threadId,
@@ -698,7 +821,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         if (!next.noResult && !isRemotePeerRequestId(next.messageId)) {
           const route = yield* resolveRecipient(record, next.replyTo);
           if (!route) continue;
-          const result = next.messageId.startsWith(`cp-remote-send:${record.threadId}:result:`);
+          const result = next.messageId.startsWith(resultPrefix(record));
           const stoppedResult = result && thread.session?.status === "stopped";
           const manager = route.manager;
           // A held assignment still belongs to its linked creator. Wait for
@@ -724,6 +847,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             (route.project.assistant?.scope !== "global" &&
               (next.replyTo !== record.creatorThreadId || !permitted))
           ) {
+            // A stale pin or changed route cannot prove settlement.
+            if (result && !stoppedResult) continue;
             const id = "cp-queued-handoff-blocked:" + next.messageId;
             const createdAt = yield* nowIso;
             yield* engine.dispatch({

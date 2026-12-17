@@ -80,7 +80,7 @@ const completedTurn = (turnId = "turn-1") => ({
 
 interface HarnessOptions {
   readonly loseFirstStopReply?: boolean;
-  readonly settleReply?: Effect.Effect<void>;
+  readonly settleReply?: Effect.Effect<void, PeerError>;
   readonly project?: OrchestrationProjectShell;
   readonly threads?: ReadonlyArray<OrchestrationThreadShell>;
 }
@@ -1201,6 +1201,77 @@ describe("RemoteAgentBridge routing", () => {
           }),
         );
       }),
+  );
+
+  it.effect("recovers the queued child result once after a lost manager settlement reply", () =>
+    Effect.gen(function* () {
+      const successor = ThreadId.make("new-coordinator");
+      const h = harness({
+        settleReply: Effect.fail(new PeerError({ kind: "timeout", detail: "Lost settle reply" })),
+        project: homeProject({ coordinatorThreadId: successor }),
+      });
+      yield* h.run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          const bridge = yield* RemoteAgentBridge;
+          const engine = yield* OrchestrationEngineService;
+          const manager = makeRecord({ threadId: "linked-manager", manager: true });
+          yield* store.put(manager);
+          yield* Effect.flip(remote.settle(manager, { archive: false }));
+          const pushId = "cp-push:child:request";
+          expect(
+            yield* queueManagerResult(store, engine, manager, {
+              pushId,
+              replyPath: [ThreadId.make(manager.threadId), ThreadId.make("child")],
+              sender: { id: "child", title: "Helper" },
+              text: "Ready for review.",
+              createdAt: TEST_NOW,
+            }),
+          ).toBe(true);
+          const queued = Option.getOrThrow(yield* store.get(manager.threadId));
+          const peer = makePeerThread(manager.threadId, { settledAt: TEST_NOW });
+          for (const snapshot of [
+            undefined,
+            { ...peer, createdAt: "2025-01-01T00:00:00.000Z" },
+            peer,
+          ]) {
+            if (snapshot) h.peer.threads.set(manager.threadId, snapshot);
+            yield* bridge.pollOnce;
+            expect(h.pushes()).toEqual([]);
+            expect(Option.getOrThrow(yield* store.get(manager.threadId)).queuedSends).toEqual(
+              queued.queuedSends,
+            );
+          }
+          h.threads.set(successor, homeThread(successor));
+          h.peer.threads.set(manager.threadId, { ...peer, hasPendingApprovals: true });
+          yield* bridge.pollOnce;
+          expect(h.pushes()).toEqual([]);
+          expect(Option.getOrThrow(yield* store.get(manager.threadId)).queuedSends).toEqual(
+            queued.queuedSends,
+          );
+          h.peer.threads.set(manager.threadId, peer);
+          yield* bridge.pollOnce;
+          yield* bridge.pollOnce;
+          expect(h.pushes()).toHaveLength(1);
+          expect(h.pushes()[0]).toMatchObject({
+            threadId: successor,
+            message: {
+              text: expect.stringContaining("Ready for review."),
+              source: { threadId: "child", replyPath: [manager.threadId, "child"] },
+            },
+          });
+          expect(h.pushes()[0]!.commandId).not.toBe(pushId);
+          expect(h.enqueued).toEqual([HOME_PROJECT]);
+          expect(Option.getOrThrow(yield* store.get(manager.threadId))).toMatchObject({
+            state: "settled",
+            queuedSends: [],
+            resultReceipts: [pushId],
+          });
+          expect(h.peer.commands.map((c) => c.type)).toEqual(["thread.settle"]);
+        }),
+      );
+    }),
   );
 
   for (const action of ["consumption", "Stop"] as const) {

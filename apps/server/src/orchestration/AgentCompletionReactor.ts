@@ -299,7 +299,19 @@ export const linkedManager = Effect.fn("AgentCompletionReactor.linkedManager")(f
 export const managerResultBlocked = (manager: RemoteAgentRecord, pushId: string) =>
   !manager.resultReceipts?.includes(pushId) &&
   !manager.stoppingAt &&
+  !manager.handoff &&
+  !manager.waitId &&
   (manager.state === "lost" || manager.state === "settled");
+
+export const sameManager = (manager: RemoteAgentRecord, current: RemoteAgentRecord) =>
+  current.manager === true &&
+  current.threadId === manager.threadId &&
+  current.homeProjectId === manager.homeProjectId &&
+  current.creatorThreadId === manager.creatorThreadId &&
+  current.createdAt === manager.createdAt &&
+  current.machineId === manager.machineId &&
+  current.peerProjectId === manager.peerProjectId &&
+  (current.peerCreatedAt ?? current.createdAt) === (manager.peerCreatedAt ?? manager.createdAt);
 
 /**
  * Persist the receipt and the FIFO entry in the same registry write. The child
@@ -321,18 +333,9 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
   },
 ) {
   if (manager.threadId === input.sender.id) return false;
-  const sameManager = (current: RemoteAgentRecord) =>
-    current.manager === true &&
-    current.threadId === manager.threadId &&
-    current.homeProjectId === manager.homeProjectId &&
-    current.creatorThreadId === manager.creatorThreadId &&
-    current.createdAt === manager.createdAt &&
-    current.machineId === manager.machineId &&
-    current.peerProjectId === manager.peerProjectId &&
-    (current.peerCreatedAt ?? current.createdAt) === (manager.peerCreatedAt ?? manager.createdAt);
   const admit = store.update(manager.threadId, (current) => {
     if (
-      !sameManager(current) ||
+      !sameManager(manager, current) ||
       current.state !== "open" ||
       current.stoppingAt ||
       current.handoff ||
@@ -361,7 +364,7 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
     manager.threadId,
     Effect.gen(function* () {
       const latest = Option.getOrNull(yield* store.get(manager.threadId));
-      if (!latest || !sameManager(latest)) return Option.none<RemoteAgentRecord>();
+      if (!latest || !sameManager(manager, latest)) return Option.none<RemoteAgentRecord>();
       if (latest.resultReceipts?.includes(input.pushId)) return Option.some(latest);
       if (latest.state !== "open" || latest.stoppingAt || latest.handoff)
         return Option.none<RemoteAgentRecord>();
@@ -401,7 +404,7 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
   );
   if (
     Option.isNone(saved) ||
-    !sameManager(saved.value) ||
+    !sameManager(manager, saved.value) ||
     !saved.value.resultReceipts?.includes(input.pushId)
   )
     return false;
@@ -616,11 +619,10 @@ export const make = Effect.gen(function* () {
       });
       return;
     }
-    const { target, blockedManagerId, manager } = yield* resolveTarget(
-      project,
-      agent,
-      owed.replyTo,
-    );
+    const route = yield* resolveTarget(project, agent, owed.replyTo);
+    const { manager, blockedManagerId } = route;
+    let target = route.target;
+    let assistant = project.assistant;
     if (target === agentThreadId) {
       // Set as coordinator promoted the agent, so the result has nowhere to go.
       // The activity takes the push id, which marks the request handled.
@@ -640,7 +642,7 @@ export const make = Effect.gen(function* () {
       yield* activities.listUserInputLifecycleByThreadId({ threadId: agentThreadId }),
     );
     if (manager && Option.isSome(remoteStore) && !managerResultBlocked(manager, pushId)) {
-      yield* queueManagerResult(remoteStore.value, engine, manager, {
+      const queued = yield* queueManagerResult(remoteStore.value, engine, manager, {
         pushId,
         replyPath: [
           ...(owed.replyPath ?? (manager.threadId === owed.replyTo ? [owed.replyTo] : [])),
@@ -657,8 +659,39 @@ export const make = Effect.gen(function* () {
         }),
         createdAt,
       });
-      // Without a receipt the request remains owed for the next pass.
-      return;
+      if (queued) return;
+      // Settlement can win while admission waits on the lifecycle lock. It
+      // emits no local event, so resolve the coordinator again in this pass.
+      const latest = Option.getOrNull(yield* remoteStore.value.get(manager.threadId));
+      if (
+        !latest ||
+        !sameManager(manager, latest) ||
+        latest.state !== "settled" ||
+        !managerResultBlocked(latest, pushId)
+      )
+        return;
+      const row = Option.getOrNull(yield* projects.getById({ projectId: project.id }));
+      if (
+        !row ||
+        row.deletedAt !== null ||
+        !row.assistant ||
+        row.assistant.archivedAt != null ||
+        row.assistant.scope === "global" ||
+        (yield* lineage.creatorOf(agentThreadId)) !== manager.threadId
+      )
+        return;
+      assistant = row.assistant;
+      target = assistant.coordinatorThreadId;
+      const coordinator = yield* getThread(target);
+      if (
+        !coordinator ||
+        coordinator.projectId !== project.id ||
+        coordinator.deletedAt !== null ||
+        coordinator.archivedAt !== null ||
+        coordinator.settledAt !== null ||
+        target === agentThreadId
+      )
+        return;
     }
     yield* engine
       .dispatch({
@@ -676,9 +709,9 @@ export const make = Effect.gen(function* () {
             blockedManagerId,
             // Only the coordinator keeps Status, so only its copy asks for an update.
             statusNote:
-              target === project.assistant.coordinatorThreadId
+              target === assistant.coordinatorThreadId
                 ? agentStatusReminder(
-                    project.assistant.statuses,
+                    assistant.statuses,
                     agentThreadId,
                     result.outcome.kind === "finished"
                       ? "finished"

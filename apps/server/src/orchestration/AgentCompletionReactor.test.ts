@@ -715,6 +715,51 @@ describe("AgentCompletionReactor", () => {
   );
 
   test(
+    "delivers a local result in the same pass when settlement wins admission",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      const store = yield* RemoteAgentStore;
+      yield* f.createProject;
+      const manager = A("linked-owner");
+      const worker = A("local-worker");
+      const request = M("before-settlement");
+      yield* store.put(makeRecord({ threadId: manager, homeProjectId: PROJECT, manager: true }));
+      yield* f.createThread(worker, "Helper");
+      yield* f.request(worker, request, COORDINATOR);
+      yield* f.finishTurn(worker, T("result"), "Ready to review.");
+      yield* f.restoreLinkedAssignment(worker, manager, request);
+      // Return the initial open snapshot, then let settlement commit before
+      // the admission lock's read. There is no second event to wake the pass.
+      let settled = false;
+      yield* f
+        .withReactor((drain) => drain)
+        .pipe(
+          Effect.provideService(RemoteAgentStore, {
+            ...store,
+            get: (id) =>
+              store.get(id).pipe(
+                Effect.tap(() => {
+                  if (id !== manager || settled) return Effect.void;
+                  settled = true;
+                  return store
+                    .update(manager, (current) => ({ ...current, state: "settled", endedAt: NOW }))
+                    .pipe(Effect.asVoid);
+                }),
+              ),
+          }),
+        );
+      const reports = yield* f.userMessages(COORDINATOR);
+      assert.isTrue(settled);
+      assert.lengthOf(reports, 1);
+      assert.include(reports[0]!.text, "Ready to review.");
+      assert.include(reports[0]!.text, "Handoff blocked");
+      yield* f.withReactor((drain) => drain);
+      assert.lengthOf(yield* f.userMessages(COORDINATOR), 1);
+      assert.deepStrictEqual(Option.getOrThrow(yield* store.get(manager)).queuedSends, []);
+    }).pipe(Effect.provide(MemoryRemoteAgentStore)),
+  );
+
+  test(
     "holds a local child after a lost Stop reply until the linked manager is reconciled",
     Effect.gen(function* () {
       const f = yield* makeFixture;
