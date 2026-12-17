@@ -8,6 +8,7 @@ import type {
   TurnoverCompletion,
   TurnoverStart,
 } from "../agentMachines/turnoverEvidence.ts";
+import { AgentAdmission } from "../agentMachines/admission.ts";
 import { isCapacityShortage } from "../agentMachines/admissionRefill.ts";
 import { TurnoverReader } from "../agentMachines/turnoverReport.ts";
 import {
@@ -94,6 +95,7 @@ function delivery(value: string | null): value is TurnoverCompletion["delivery"]
 export function makeManagerPhaseTurnover(
   sql: SqlClient.SqlClient,
   capacitySource?: (completionId: string, requestId: string) => PhaseCapacitySource | undefined,
+  readCapacity?: (typeof AgentAdmission.Service)["phaseCapacitySource"],
 ) {
   const reader = {
     read: ({ destinationId, projects, asOf }) =>
@@ -259,35 +261,33 @@ export function makeManagerPhaseTurnover(
           if (!previous) return;
           owners.push({ projectId: p.projectId, peerProjectId, owner: p.owner });
           const reason = wait(p);
-          const evidence =
-            p.completionDelivery === "original"
-              ? capacitySource?.(p.completionId, p.requestId)
-              : undefined;
-          const observation =
-            evidence &&
+          const pending = {
+            projectId: p.projectId,
+            peerProjectId,
+            owner: p.owner,
+            assignmentId: p.assignmentId,
+            phaseId: p.phaseId,
+            destinationId,
+            decisionId: p.decisionId,
+            requestId: p.requestId,
+            workerId: p.worker,
+          };
+          const eligible =
+            p.completionDelivery === "original" &&
             (reason === "capacity" ||
               (!p.accepted &&
                 !p.matches &&
                 !reason &&
                 p.adoptedSequence === null &&
                 p.startedAt === null &&
-                isCapacityShortage(p.blocker))) &&
-            (yield* readPhaseObservation(
-              sql,
-              {
-                projectId: p.projectId,
-                peerProjectId,
-                owner: p.owner,
-                assignmentId: p.assignmentId,
-                phaseId: p.phaseId,
-                destinationId,
-                decisionId: p.decisionId,
-                requestId: p.requestId,
-                workerId: p.worker,
-              },
-              evidence,
-              asOf,
-            ));
+                isCapacityShortage(p.blocker)));
+          const evidence = eligible
+            ? readCapacity
+              ? yield* readCapacity(pending)
+              : capacitySource?.(p.completionId, p.requestId)
+            : undefined;
+          const observation =
+            evidence && (yield* readPhaseObservation(sql, pending, evidence, asOf));
           if (
             observation &&
             observation.reason === p.blocker &&
@@ -346,5 +346,9 @@ export function makeManagerPhaseTurnover(
 
 export const ManagerPhaseTurnoverLive = Layer.effect(
   TurnoverReader,
-  Effect.map(SqlClient.SqlClient, makeManagerPhaseTurnover),
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const admission = yield* AgentAdmission;
+    return makeManagerPhaseTurnover(sql, undefined, admission.phaseCapacitySource);
+  }),
 );
