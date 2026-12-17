@@ -34,28 +34,27 @@ class LaunchCPU(unittest.TestCase):
             d.sample.return_value = dict(report, dev=10, used=12, protected=2, swap_charge=0)
             d.decide.return_value = ("idle", 50)
             c = Mock(UID=1)
-            envelope = dict(machine="Office-1", boot="boot", environmentId="env",
-                            reservationId="12"*16, cpuReservedMillicores=600,
-                            envelope=dict(bytes=20, millicores=600), writer=[1, 2],
-                            server=[3, 4], committedMono=1, validUntilMono=2)
-            receipt.write_text(json.dumps(envelope))
-            inventory = dict(service={"matched": True}, unknown=False, boot="boot",
-                             agentEnvelope=envelope)
-            c.collect.return_value = inventory
+            receipt.write_text(json.dumps(dict(machine="Office-1", boot="boot", released=True)))
+            config = dict(machine="Office-1", boot="boot", environmentId="env", authorized=True,
+                          responsive=True, ioSafe=True, releaseHold=False, ciPending=False,
+                          processServer=dict(pid=3, start="4"), envelope=dict(bytes=20, millicores=600))
             host = Mock()
+            host.capacity.side_effect = lambda *_: dict(
+                safe=True, mono=time.monotonic(), boot="boot", availableBytes=20,
+                availableMillicores=600, writer=[1, 2], server=[3, 4])
             host.capabilities.return_value = dict.fromkeys(
                 ("cpu", "inventory", "claims", "exclusion", "drain"), True)
-            capacity = dict(safe=True, mono=time.monotonic(), boot="boot",
+            capacity = dict(safe=True, boot="boot",
                             idleMillicores=1000, requiredMillicores=400)
-            host.launch_capacity.return_value = capacity
-            proof = dict(durable=True, mono=time.monotonic(), boot="boot",
+            host.launch_capacity.side_effect = lambda *_: {"mono": time.monotonic(), **capacity}
+            proof = dict(durable=True, boot="boot",
                          pid=10, watchdog=3, millicores=400)
 
             def book(pid, watcher, required):
                 self.assertEqual((pid, watcher, required), (10, (3, 5), 400))
                 with lock.open() as contender, self.assertRaises(BlockingIOError):
                     fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return proof
+                return {"mono": time.monotonic(), **proof}
 
             host.launch_grant.side_effect = book
             modules = {"agent_capacity_scheduler": scheduler, "agent_capacity_hooks": host}
@@ -80,6 +79,11 @@ class LaunchCPU(unittest.TestCase):
                     patch.object(office, "trusted", side_effect=lambda path: path.stat()), \
                     patch.object(scheduler, "paths", return_value=(lock, receipt)), \
                     patch.object(office, "installed", side_effect=lambda key, name: modules[name]):
+                with patch("os.geteuid", return_value=0):
+                    scheduler.installed(office, "Office-1").issue(config)
+                inventory = office.protect(dict(service=dict(matched=True, growth=0),
+                                                unknown=False, boot="boot"))
+                c.collect.return_value = inventory
                 for change in (dict(idleMillicores=999), dict(requiredMillicores=0),
                                dict(safe=False), dict(boot="old"), dict(mono=0)):
                     with patch.dict(capacity, change):
@@ -88,12 +92,14 @@ class LaunchCPU(unittest.TestCase):
                     attempt()
                 with patch.dict(host.capabilities.return_value, cpu=False):
                     attempt()
+                with patch.object(host, "launch_grant", None):
+                    attempt()
                 with patch.dict(modules, {}, clear=True):
                     attempt()
-                receipt.unlink()
+                parked = receipt.rename(root / "parked")
                 attempt()
                 host.launch_grant.assert_not_called()
-                receipt.write_text(json.dumps(envelope))
+                parked.rename(receipt)
                 for change in (dict(durable=False), dict(watchdog=4), dict(millicores=399),
                                dict(boot="old"), dict(mono=0)):
                     with patch.dict(proof, change):

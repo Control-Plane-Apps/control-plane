@@ -21,7 +21,10 @@ def paths(machine):
 
 
 def installed(office, machine):
-    return Scheduler(office, machine, office.installed(office.HOSTS[machine][0], "agent_capacity_hooks"))
+    host = office.installed(office.HOSTS[machine][0], "agent_capacity_hooks")
+    require(all(callable(getattr(host, k, None)) for k in
+                ("capabilities", "launch_capacity", "launch_grant")))
+    return Scheduler(office, machine, host)
 
 
 def require(ok):

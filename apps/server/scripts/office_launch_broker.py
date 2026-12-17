@@ -61,20 +61,22 @@ def reserve_cpu_locked(pid, watcher, inventory):
     local = profile()
     adapter = office.installed(local.key, "agent_capacity_scheduler")
     scheduler = adapter.installed(office, local.machine)
+    measured = time.monotonic()
     capacity = scheduler.host.launch_capacity(pid, watcher)
     adapter.fresh(capacity, inventory["boot"])
-    require(capacity["safe"] is True)
+    require(capacity["safe"] is True and capacity["mono"] >= measured)
     required = office.uint(capacity["requiredMillicores"])
 
     def grant(remaining):
         require(0 < required <= remaining)
+        started = time.monotonic()
         proof = scheduler.host.launch_grant(pid, watcher, required)
         adapter.fresh(capacity, inventory["boot"])
         adapter.fresh(proof, inventory["boot"])
         require(proof["durable"] is True
                 and office.uint(proof["pid"]) == pid and office.uint(proof["watchdog"]) == watcher[0]
                 and office.uint(proof["millicores"]) == required
-                and capacity["mono"] <= proof["mono"])
+                and started <= proof["mono"])
         return required
 
     return scheduler.peer_locked(office.uint(capacity["idleMillicores"]), inventory, grant)

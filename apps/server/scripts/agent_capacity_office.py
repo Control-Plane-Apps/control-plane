@@ -21,7 +21,8 @@ Integration contract for a separately reviewed host rollout, under admit.lock:
   destination server. committedMono uses time.monotonic(). Issue after the
   matching CPU debit across schedulers. Keep the debit and file through
   renewals, publisher failure and expiry until outstanding claims drain.
-  Use renewal() to prepare the replacement under the lock after confirming
+  The owner uses agent_capacity_scheduler.py and the installed host hooks
+  in agent_capacity_hooks.py. Use renewal() under the lock after confirming
   continued CPU backing. Publish it atomically, then wait for fresh inventory
   and a matching controller heartbeat before calling acquire again. An expired
   receipt closes publication but retains the charge even on controller restart.
