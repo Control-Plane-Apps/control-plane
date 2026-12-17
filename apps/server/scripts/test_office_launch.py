@@ -116,8 +116,10 @@ class Boundary(unittest.TestCase):
         d.decide.return_value = ("idle", 50)
         def check():
             return broker.authorize(d, c, 10, 1, GEN)
-        with patch.object(broker, "reserve_cpu_locked", return_value=100), \
+        with patch.object(broker, "reserve_cpu_locked", return_value=dict(
+                millicores=100, deadline=102, expiresAt=1002000)), \
                 patch.object(broker, "parent_watchdog", return_value=(3, 5)), \
+                patch.object(broker.time, "time_ns", return_value=1001000000000), \
                 patch.object(broker.time, "time", return_value=1001), \
                 patch.object(broker.time, "monotonic", return_value=101):
             self.assertEqual(check()["generation"], GEN)
@@ -171,7 +173,7 @@ sys.exit(client.main(['--reserved', GEN, sys.argv[2], '.3', '1', '--',
                                 request = json.loads(peer.recv(256))
                                 self.assertEqual(request, {"launchGeneration": GEN})
                                 deadline = time.monotonic() + (-1 if outcome == "expired" else .5)
-                                proof = dict(generation=GEN, deadline=deadline)
+                                proof = dict(generation=GEN, deadline=deadline, expiresAt=time.time_ns() // 1_000_000 + 500)
                                 if outcome != "legacy":
                                     proof["millicores"] = 100
                                 with patch.object(broker, "verify_destination"), patch.object(broker, "authorize", return_value=proof):

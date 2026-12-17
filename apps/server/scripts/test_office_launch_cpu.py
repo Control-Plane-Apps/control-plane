@@ -48,7 +48,8 @@ class LaunchCPU(unittest.TestCase):
                             idleMillicores=1000, requiredMillicores=400)
             host.launch_capacity.side_effect = lambda *_: {"mono": time.monotonic(), **capacity}
             proof = dict(durable=True, boot="boot",
-                         pid=10, watchdog=3, millicores=400)
+                         pid=10, watchdog=3, millicores=400, deadline=time.monotonic() + 6,
+                         expiresAt=time.time_ns() // 1_000_000 + 6000)
 
             def book(pid, watcher, required):
                 self.assertEqual((pid, watcher, required), (10, (3, 5), 400))

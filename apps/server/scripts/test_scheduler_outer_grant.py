@@ -118,7 +118,7 @@ class OuterGrant(unittest.TestCase):
         with patch.object(self, "free", 999):
             with self.assertRaises(ValueError):
                 broker.reserve_cpu_locked(20, (10, office.G), self.inventory())
-        self.assertEqual(broker.reserve_cpu_locked(20, (10, office.G), self.inventory()), 500)
+        self.assertEqual(broker.reserve_cpu_locked(20, (10, office.G), self.inventory())["millicores"], 500)
         with self.assertRaises(ValueError):
             broker.reserve_cpu_locked(20, (10, office.G + 1), self.inventory())
         with self.assertRaises(ValueError):
@@ -143,7 +143,7 @@ class OuterGrant(unittest.TestCase):
         self.assertNotIn(token, rows)
         row, = rows.values()
         self.assertEqual(row["watchdog"], [10, 43])
-        self.assertEqual(broker.reserve_cpu_locked(20, (10, office.G), self.inventory()), 500)
+        self.assertEqual(broker.reserve_cpu_locked(20, (10, office.G), self.inventory())["millicores"], 500)
 
     def test_replaced_approval_cannot_reuse_watchdog(self):
         self.grant(10)

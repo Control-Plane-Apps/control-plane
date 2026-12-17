@@ -156,9 +156,14 @@ def broker_guard(generation):
         proof = json.loads(line)
         office.require(proof["generation"] == generation and office.uint(proof["millicores"]) > 0,
                        "broker refused generation or CPU booking")
+        deadline = proof["deadline"]
+        expires = office.uint(proof["expiresAt"]) * 1_000_000
+        office.require(type(deadline) in (int, float) and math.isfinite(deadline), "invalid deadline")
+
         def still_held():
-            office.require(time.monotonic() < proof["deadline"]
-                           and not select.select([sock], [], [], 0)[0], "broker guard lost")
+            office.require(not select.select([sock], [], [], 0)[0]
+                           and time.monotonic() < deadline and time.time_ns() < expires,
+                           "broker guard lost")
         still_held()
         yield still_held
 

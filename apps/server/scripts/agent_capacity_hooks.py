@@ -111,10 +111,16 @@ def outstanding(prune=False):
     if dead:
         evidence = policy(grant=False)
         require(dead <= set(evidence["drainedPeers"]))
-        for token in dead:
-            del data["bookings"][token]
+        remaining = {k: v for k, v in data["bookings"].items() if k not in dead}
         if prune:
-            scheduler.persist(PEERS, data, lambda: require(policy(grant=False) == evidence))
+            def verify():
+                require(policy(grant=False) == evidence and peers() == data)
+                for token in dead:
+                    watcher = data["bookings"][token]["watchdog"]
+                    require(identity(watcher[0]) != watcher)
+
+            scheduler.persist(PEERS, dict(data, bookings=remaining), verify)
+        return remaining
     return data["bookings"]
 
 
@@ -296,6 +302,7 @@ def peer_authority(data, receipt):
     require(decision["state"] == "admit" and decision["environmentId"] == data["environmentId"]
             and data["sampledAt"] <= office.uint(decision["sampledAt"])
             <= time.time_ns() // 1_000_000 < office.uint(decision["expiresAt"]) <= data["expiresAt"])
+    return decision
 
 
 def book_peer(pid, peak, inventory):
@@ -331,17 +338,22 @@ def booking(watcher):
     rows = outstanding()
     row, = [item for item in rows.values() if item["watchdog"] == current]
     data = policy()
-    peer_authority(data, office.receipt(local.machine, allow_released=True))
+    receipt = office.receipt(local.machine, allow_released=True)
+    decision = peer_authority(data, receipt)
     digest = command(pid)
     require(row["bytes"] == peak and row["command"] == digest
             and row["profiles"] == data["profiles"][digest]
             and measured(data, digest, peak) == row["millicores"])
-    return rows, row
+    deadline = min(receipt["validUntilMono"], data["mono"] + 6,
+                   *(office.uint(pin["expiresMonoNs"]) / 1_000_000_000 for pin in row["profiles"]))
+    expires = min(data["expiresAt"], decision["expiresAt"])
+    require(time.monotonic() < deadline and time.time_ns() < expires * 1_000_000)
+    return rows, row, deadline, expires
 
 
 def launch_capacity(pid, watcher):
     data = policy()
-    rows, row = booking(watcher)
+    rows, row, _, _ = booking(watcher)
     idle = measure(data["server"], rows, row["watchdog"])
     require(policy() == data)
     return dict(boot=data["boot"], safe=True, mono=time.monotonic(),
@@ -350,10 +362,10 @@ def launch_capacity(pid, watcher):
 
 def launch_grant(pid, watcher, required):
     # Inner exec verifies the exact existing watchdog booking, never adds one.
-    _, row = booking(watcher)
+    _, row, deadline, expires = booking(watcher)
     require(row["millicores"] == required)
     return dict(durable=True, boot=office.BOOT.read_text().strip(), mono=time.monotonic(),
-                pid=pid, watchdog=watcher[0], millicores=required)
+                pid=pid, watchdog=watcher[0], millicores=required, deadline=deadline, expiresAt=expires)
 
 
 def proof(receipt, **values):
@@ -405,4 +417,7 @@ def drain(receipt):
     require(data["processRoots"] == [] and not outstanding())
     exclude(receipt)
     require(claims(receipt)["count"] == 0 and authority(receipt) == data)
+    # Handback holds admit.lock. Persist the verified drain before the
+    # supervisor can retire its evidence and the scheduler releases the debit.
+    require(not outstanding(prune=True) and authority(receipt) == data)
     return proof(receipt, drained=True)

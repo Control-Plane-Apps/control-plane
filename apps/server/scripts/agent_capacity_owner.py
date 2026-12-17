@@ -247,20 +247,18 @@ def main():
                         scheduler.handback(args.handback)
                     return 0
                 require(Path(args.config) == scheduler.host.POLICY, "wrong Office policy feed")
-                if args.supervisor_input is None:
-                    load = scheduler.host.publication_policy
-                else:
-                    supervisor = sibling("agent_capacity_supervisor")
+                require(args.supervisor_input is not None, "Office grants require supervisor input")
+                supervisor = sibling("agent_capacity_supervisor")
 
-                    def source():
-                        return supervisor.source(scheduler.host, args.supervisor_input)
+                def source():
+                    return supervisor.source(scheduler.host, args.supervisor_input)
 
-                    def load():
-                        policy = scheduler.host.publication_policy()
-                        current = supervisor.bound(scheduler, source())
-                        require(supervisor.revision(policy) == supervisor.revision(current),
-                                "supervisor authority changed")
-                        return policy
+                def load():
+                    policy = scheduler.host.publication_policy()
+                    current = supervisor.bound(scheduler, source())
+                    require(supervisor.revision(policy) == supervisor.revision(current),
+                            "supervisor authority changed")
+                    return policy
 
                 args.node = str(Path(args.node).resolve(strict=True))
                 office.check_evaluator(args.node)
@@ -275,8 +273,7 @@ def main():
                     return scheduler.ensure(config, authority)
 
                 def acquire(config):
-                    expected = ensure(config) if args.supervisor_input is None else debit
-                    return office.acquire(config, expected)
+                    return office.acquire(config, debit)
             else:
                 from functools import partial
                 reserve_mac = sibling("agent_capacity_mac").acquire

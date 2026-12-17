@@ -77,7 +77,7 @@ def reserve_cpu_locked(pid, watcher, inventory):
                 and office.uint(proof["pid"]) == pid and office.uint(proof["watchdog"]) == watcher[0]
                 and office.uint(proof["millicores"]) == required
                 and started <= proof["mono"])
-        return required
+        return proof
 
     return scheduler.peer_locked(office.uint(capacity["idleMillicores"]), inventory, grant)
 
@@ -111,9 +111,16 @@ def authorize(d, c, pid, uid, generation):
         return deadline
 
     recheck()
-    millicores = reserve_cpu_locked(pid, watcher, inventory)
-    deadline = recheck()
-    return dict(generation=generation, deadline=deadline, millicores=millicores)
+    proof = reserve_cpu_locked(pid, watcher, inventory)
+    limit, expires = proof["deadline"], proof["expiresAt"]
+    require(type(limit) in (float, int) and math.isfinite(limit) and type(expires) is int)
+    expires = min(expires, math.floor((sample["host"]["ts"] + 18) * 1000))
+    # Keep the absolute wall limit for clock jumps and project it onto the
+    # monotonic clock so a backward adjustment cannot extend this grant.
+    deadline = min(recheck(), limit, time.monotonic() + (expires * 1_000_000 - time.time_ns()) / 1e9)
+    require(time.monotonic() < deadline and time.time_ns() < expires * 1_000_000)
+    return dict(generation=generation, deadline=deadline, expiresAt=expires,
+                millicores=proof["millicores"])
 
 
 def verify_destination(sock, d):
