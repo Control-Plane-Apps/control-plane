@@ -51,6 +51,7 @@ import {
 import { makeProviderRegistryLayer } from "../../../provider/testUtils/providerRegistryMock.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AGENT_READ_REQUEST_CAP_BYTES, AGENT_READ_RESULT_CAP_BYTES } from "./agentScope.ts";
+import { AgentCreateLockLive } from "./placedManagerAuthority.ts";
 import { AgentsToolkitHandlers } from "./handlers.ts";
 import {
   AgentCreateResult,
@@ -337,6 +338,7 @@ const makeHarness = Effect.fn("makeAgentsToolkitHarness")(function* (input: Harn
     });
 
   const dependencies = Layer.mergeAll(
+    AgentCreateLockLive,
     Layer.mock(ProjectionSnapshotQuery)({
       getThreadShellById: (threadId) =>
         Effect.succeed(

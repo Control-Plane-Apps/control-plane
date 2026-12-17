@@ -24,7 +24,10 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { verifiedRemoteManager } from "../../../agentMachines/remoteManager.ts";
+import { wrapPlacedManagerHandlers } from "./placedManagerClient.ts";
+import { AgentCreateLock, PlacedManagerAuthority, type ValidatedPlacedManager } from "./placedManagerAuthority.ts";
 import { McpServer } from "effect/unstable/ai";
 
 import { AgentAdmission } from "../../../agentMachines/admission.ts";
@@ -87,13 +90,17 @@ import {
   type AgentPhase,
 } from "./tools.ts";
 
-interface Manager {
+const isRemoteManager = (record: RemoteAgentRecord) =>
+  "manager" in record && record.manager === true;
+
+type Manager = ValidatedPlacedManager | {
+  readonly invocation: McpInvocationContext.McpInvocationScope;
   readonly environmentId: McpInvocationContext.McpInvocationScope["environmentId"];
   readonly revalidate: Effect.Effect<void, AgentsUnavailableError | AgentToolFailedError>;
   readonly caller: OrchestrationThreadShell;
   readonly project: OrchestrationProjectShell;
   readonly role: AgentManagerRole;
-}
+};
 
 const readFailed = (cause: unknown) =>
   new AgentToolFailedError({ detail: "Could not read this Project's threads.", cause });
@@ -131,7 +138,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
   const messageRows = yield* ProjectionThreadMessageRepository;
   const crypto = yield* Crypto.Crypto;
   // Protect clientRequestId lookups and their durable placement records.
-  const createLock = yield* Semaphore.make(1);
+  const createLock = yield* AgentCreateLock;
+  const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const scheduleHandlers = yield* makeScheduleHandlers;
   const statusHandlers = yield* makeStatusHandlers;
   const taskHandlers = yield* makeTaskHandlers;
@@ -186,13 +194,26 @@ export const makeAgentHandlers = Effect.gen(function* () {
       .getProjectShellById(caller.value.projectId)
       .pipe(Effect.mapError(readFailed));
     if (Option.isNone(project)) return yield* new AgentsUnavailableError();
-    const role = agentManagerRole(project.value, caller.value);
-    if (role === null) return yield* new AgentsUnavailableError();
+    let role = agentManagerRole(project.value, caller.value);
+    if (role === null) {
+      if (Option.isNone(sql) || project.value.assistant != null || caller.value.pinnedAt == null)
+        return yield* new AgentsUnavailableError();
+      const identity = yield* verifiedRemoteManager(sql.value, threadId).pipe(Effect.mapError(readFailed));
+      if (!identity || (Option.isOption(identity) && Option.isNone(identity)))
+        return yield* new AgentsUnavailableError();
+      role = "standing";
+    }
     return { caller: caller.value, project: project.value, role };
   });
 
   const requireManager = Effect.fn("AgentsToolkit.requireManager")(function* () {
-    const invocation = yield* McpInvocationContext.requireMcpCapability("agents");
+    const authority = yield* Effect.serviceOption(PlacedManagerAuthority);
+    if (Option.isSome(authority)) return yield* authority.value.validate;
+    const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+    if (Option.isNone(scope)) return yield* new AgentsUnavailableError();
+    const invocation = yield* McpInvocationContext.requireMcpCapability("agents").pipe(
+      Effect.provideService(McpInvocationContext.McpInvocationContext, scope.value),
+    );
     const original = yield* localManager(invocation.threadId);
     const revalidate = Effect.gen(function* () {
       const current = yield* localManager(invocation.threadId);
@@ -205,7 +226,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
       )
         return yield* new AgentsUnavailableError();
     });
-    return { ...original, environmentId: invocation.environmentId, revalidate } satisfies Manager;
+    return { ...original, invocation, environmentId: invocation.environmentId, revalidate } satisfies Manager;
   });
 
   const lifecycleGuard = (manager: Manager, target: OrchestrationThreadShell) => ({
@@ -219,7 +240,12 @@ export const makeAgentHandlers = Effect.gen(function* () {
   const lifecycleOptions = (manager: Manager, archive: boolean) => ({
     archive,
     oneOffOnly: manager.role !== "coordinator",
-    authorize: manager.revalidate.pipe(
+    authorize: (manager.invocation === null
+      ? manager.revalidate
+      : requireCurrentManager(manager).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, manager.invocation),
+        )).pipe(
+      Effect.asVoid,
       Effect.mapError(
         () => new RemoteAgentError({ detail: "Agent management authority changed." }),
       ),
@@ -261,7 +287,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
   const remoteAsManaged = (record: RemoteAgentRecord) => ({
     id: ThreadId.make(record.threadId),
     projectId: ProjectId.make(record.homeProjectId),
-    pinnedAt: "manager" in record && record.manager === true ? record.createdAt : null,
+    pinnedAt: isRemoteManager(record) ? record.createdAt : null,
     createdByThreadId: ThreadId.make(record.creatorThreadId),
   });
 
@@ -397,13 +423,17 @@ export const makeAgentHandlers = Effect.gen(function* () {
       );
     });
 
-  return AgentsToolkit.of({
+  const handlers = AgentsToolkit.of({
     ...scheduleHandlers,
     ...statusHandlers,
     ...taskHandlers,
     cp_agent_create: (input) =>
       Effect.gen(function* () {
         const initial = yield* requireManager();
+        if (input.manager === true && input.standing === false)
+          return yield* new AgentToolFailedError({
+            detail: "A manager must be pinned. Omit standing or set it to true.",
+          });
         const requestId = input.clientRequestId ?? (yield* randomUuid);
         const ids = agentCreateIds(initial.caller.id, requestId);
         const threadId = ThreadId.make(
@@ -458,7 +488,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
             record.homeProjectId === project.id &&
             record.creatorThreadId === caller.id &&
             role !== "standing" &&
-            ("manager" in record && record.manager === true) === (role === "manager");
+            isRemoteManager(record) === (role === "manager");
           let replayLocal = false;
           let replayRemote = false;
 
@@ -917,7 +947,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
           .map(({ record, phase }) => ({
             threadId: ThreadId.make(record.threadId),
             title: record.title,
-            standing: false,
+            standing: isRemoteManager(record),
             phase,
             settled: record.state === "settled" || record.state === "lost",
             lastActivityAt: record.lastActivityAt ?? record.createdAt,
@@ -1185,6 +1215,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
         };
       }),
   });
+  return yield* wrapPlacedManagerHandlers(handlers);
 });
 
 /** Needs `AgentLineage` and the turn, message and project repositories; tests provide stubs. */

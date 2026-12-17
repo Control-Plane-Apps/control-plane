@@ -41,6 +41,7 @@ import { makeProviderRegistryLayer } from "../../../provider/testUtils/providerR
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AgentsToolkitHandlersLive } from "./handlers.ts";
+import { AgentCreateLockLive } from "./placedManagerAuthority.ts";
 import { setTaskAuthority } from "../../../reach/taskAuthority.ts";
 import {
   planTaskReorder,
@@ -198,6 +199,7 @@ const useAssistant = (patch: Partial<AssistantSettings>) => {
 };
 
 const TestLayer = AgentsToolkitHandlersLive.pipe(
+  Layer.provideMerge(AgentCreateLockLive),
   Layer.provideMerge(makeProviderRegistryLayer()),
   Layer.provideMerge(RemoteAgentsLocalOnly),
   Layer.provideMerge(

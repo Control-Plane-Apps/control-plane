@@ -54,6 +54,7 @@ import { ProjectionThreadMessageRepository } from "../../../persistence/Services
 import { ProjectionTurnRepository } from "../../../persistence/Services/ProjectionTurns.ts";
 import { makeProviderRegistryLayer } from "../../../provider/testUtils/providerRegistryMock.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import { AgentCreateLockLive } from "./placedManagerAuthority.ts";
 import { AgentsToolkitHandlers } from "./handlers.ts";
 import {
   AgentCreateInput,
@@ -231,6 +232,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
   );
 
   const dependencies = Layer.mergeAll(
+    AgentCreateLockLive,
     Layer.mock(AgentAdmission)({
       refill,
       creationRole: (id) => Effect.succeed(roles.get(id)),
@@ -759,6 +761,17 @@ describe("cp_agent_create placement", () => {
     }),
   );
 
+  it.effect("rejects explicit standing false for a manager before planning", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ caller: COORDINATOR_ID, placement: placement({}, [localCandidate()]) });
+      const error = yield* Effect.flip(h.create({ title: "Audit", message: "go", manager: true, standing: false }));
+      expect(error.message).toContain("must be pinned");
+      expect(h.plans()).toBe(0);
+      expect(h.commands).toEqual([]);
+      expect(h.reservations).toEqual([]);
+    }),
+  );
+
   it.effect("derives a pin from manager alone and accepts the old two-flag retry once", () =>
     Effect.gen(function* () {
       const home = localCandidate();
@@ -1266,6 +1279,18 @@ describe("cp_agent_list, cp_agent_read and cp_agent_stop with remote agents", ()
         standing: false,
         settled: false,
       });
+    }),
+  );
+
+  it.effect("lists durable manager status independently of the title", () =>
+    Effect.gen(function* () {
+      const h = yield* seededHarness();
+      const manager = { threadId: "lead", title: "Review", manager: true as const };
+      yield* h.seedRecord(manager);
+      yield* h.seedRecord({ threadId: "ordinary", title: "manager: Review" });
+      const { agents } = yield* h.list();
+      expect(agents.find((agent) => agent.threadId === "lead")?.standing).toBe(true);
+      expect(agents.find((agent) => agent.threadId === "ordinary")?.standing).toBe(false);
     }),
   );
 
