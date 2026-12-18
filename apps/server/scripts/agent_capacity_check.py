@@ -104,7 +104,7 @@ def validate_stock(local, report, host, inv, *, contention=False):
     pid, birth = report["writer"]
     # Original 121C has neither flag. Windowed reports must agree with the
     # decision being validated, including on a second read after a rescan.
-    if contention or "pressureWindows" in report or "contentionOnly" in report:
+    if contention or "pressureWindows" in report or "contentionOnly" in report or "ioRecovery" in report:
         office.require(report.get("pressureWindows") is True
                        and report.get("contentionOnly") is contention
                        and (office.uint(report["cap"]) == 0) is contention,
@@ -165,7 +165,7 @@ def inspect_room(request):
                 authority = identity
             elif authority != identity:
                 raise ValueError("observation authority changed")
-        return linux_room(records=records, pin=pin)
+        return linux_room(records=records, pin=pin, dispatch=request.get("phase") == "dispatch")
 
     while True:
         try:
@@ -176,7 +176,7 @@ def inspect_room(request):
             time.sleep(.08)
 
 
-def linux_room(watchdog=None, records=None, pin=None):
+def linux_room(watchdog=None, records=None, pin=None, *, dispatch=False):
     import agent_capacity_office as office
     import office_launch as launch
     local = launch.broker.profile()
@@ -235,8 +235,7 @@ def linux_room(watchdog=None, records=None, pin=None):
     if report.get("pressureWindows") is True:
         import demand
         office.require(not demand.contention(), "live CPU or I/O pressure")
-        office.io_transient(io)
-        office.require(max(io["hostAvg60"], io["serviceAvg60"]) < 5, "sustained I/O pressure")
+        office.check_windowed_io(report, io, dispatch and inspecting)
     else:
         office.require(0 <= pressure["cpu.some"] < 35, "unsafe CPU pressure")
         office.require(not office.io_transient(io), "stock I/O pressure")
