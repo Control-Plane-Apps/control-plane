@@ -70,6 +70,6 @@ describe("chat loading presentation (Loading-Flow)", () => {
       connectionPhase: "error",
       connectionVisible: true,
     }).connection;
-    expect(line).toMatchObject({ label: "Office is offline", retry: true });
+    expect(line).toMatchObject({ label: "Can’t reach Office", retry: true });
   });
 });
