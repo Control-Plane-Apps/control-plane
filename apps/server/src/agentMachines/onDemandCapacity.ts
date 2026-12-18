@@ -1,7 +1,7 @@
-import { execFile } from "node:child_process";
-import { realpath, stat } from "node:fs/promises";
-import { hostname } from "node:os";
-import { dirname, isAbsolute } from "node:path";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 
@@ -38,25 +38,25 @@ export const providerRoot = (threadId: string) => roots.get(threadId);
 // Service configuration only. Never consult the checkout, a provider's PATH,
 // or the remote caller for the program to run.
 export async function trustedController(file: string) {
-  if (!isAbsolute(file) || (await realpath(file)) !== file) throw new Error("Invalid controller");
-  for (let entry = file; ; entry = dirname(entry)) {
-    const info = await stat(entry);
+  if (!NodePath.isAbsolute(file) || (await NodeFSP.realpath(file)) !== file) throw new Error("Invalid controller");
+  for (let entry = file; ; entry = NodePath.dirname(entry)) {
+    const info = await NodeFSP.stat(entry);
     if (
       (entry === file ? !info.isFile() : !info.isDirectory()) ||
       (info.mode & 0o022) !== 0 ||
       (info.uid !== 0 && (file.startsWith("/usr/local/lib/") || info.uid !== process.getuid?.()))
     )
       throw new Error("Untrusted controller");
-    if (entry === dirname(entry)) return;
+    if (entry === NodePath.dirname(entry)) return;
   }
 }
 
-function command(file: string) {
+function command(file: string, platform: NodeJS.Platform) {
   return (request: Request) =>
     Effect.tryPromise(async (signal) => {
       await trustedController(file);
       const raw = await new Promise<string>((resolve, reject) => {
-        const child = execFile(
+        const child = NodeChildProcess.execFile(
           file,
           [],
           {
@@ -73,7 +73,7 @@ function command(file: string) {
         child.stdin?.on("error", reject);
         child.stdin?.end(JSON.stringify(request));
       });
-      if (process.platform === "linux" && file.startsWith("/usr/local/lib/")) {
+      if (platform === "linux" && file.startsWith("/usr/local/lib/")) {
         const result: unknown = JSON.parse(raw);
         if (
           !result ||
@@ -88,22 +88,26 @@ function command(file: string) {
     });
 }
 
-export const DestinationController = Context.Reference<
-  ((request: Request) => Effect.Effect<string, unknown>) | undefined
->("t3/agentMachines/DestinationController", {
-  defaultValue: () => {
-    const file = process.env.T3CODE_AGENT_CAPACITY_CONTROLLER;
-    if (process.platform === "linux") {
-      const host = hostname().toLowerCase();
-      const key =
-        host === "office-1"
-          ? "office1"
-          : host === "office-2" || host === "nickpc"
-            ? "nickpc"
-            : undefined;
-      if (key && file !== `/usr/local/lib/${key}-memory/agent_capacity_check.py`)
-        return () => Effect.fail(new Error("Missing Office allocation authority"));
-    }
-    return file === undefined ? undefined : command(file);
-  },
-});
+type Controller = (request: Request) => Effect.Effect<string, unknown>;
+export const DestinationController = Context.Reference<Controller | undefined>(
+  "t3/agentMachines/DestinationController",
+  { defaultValue: () => undefined },
+);
+
+export function configuredController(
+  platform: NodeJS.Platform,
+  file: string | undefined,
+): Controller | undefined {
+  if (platform === "linux") {
+    const host = NodeOS.hostname().toLowerCase();
+    const key =
+      host === "office-1"
+        ? "office1"
+        : host === "office-2" || host === "nickpc"
+          ? "nickpc"
+          : undefined;
+    if (key && file !== `/usr/local/lib/${key}-memory/agent_capacity_check.py`)
+      return () => Effect.fail(new Error("Missing Office allocation authority"));
+  }
+  return file === undefined ? undefined : command(file, platform);
+}

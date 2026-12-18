@@ -1,3 +1,4 @@
+import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import {
   AgentExecutionCapabilities,
   AgentWorkloadEstimate,
@@ -30,6 +31,7 @@ import { AGENT_STOP_PREFIX } from "../orchestration/agentProtocol.ts";
 import { CPU_SHORTAGE, MEMORY_SHORTAGE, makeAdmissionRefill } from "./admissionRefill.ts";
 import {
   DestinationController,
+  configuredController,
   initialDemand,
   providerRoot,
   type Demand,
@@ -169,7 +171,9 @@ export const makeAdmission = Effect.gen(function* () {
   const file = path.join(stateDir, "agent-capacity.json");
   const environmentId = yield* (yield* ServerEnvironment).getEnvironmentId;
 
-  const controller = yield* DestinationController;
+  const platform = yield* HostProcessPlatform;
+  const controller = (yield* DestinationController) ??
+    configuredController(platform, (yield* HostProcessEnvironment).T3CODE_AGENT_CAPACITY_CONTROLLER);
   const observed = new Map<string, Demand>();
   const checkCapacity = (
     projectId: string,
@@ -490,7 +494,7 @@ export const makeAdmission = Effect.gen(function* () {
         if (status === "running") {
           yield* sql`UPDATE agent_admission SET running = 1 WHERE thread_id = ${event.aggregateId}`;
           const root = providerRoot(event.aggregateId);
-          if (controller && process.platform === "linux" && root) {
+          if (controller && platform === "linux" && root) {
             // Only credit a live provider of this request. Without a stable
             // identity its full forecast remains outstanding.
             const pin = yield* Effect.gen(function* () {
