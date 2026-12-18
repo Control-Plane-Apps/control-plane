@@ -1,5 +1,6 @@
+/* Flat sidebar beside a flat main column: one hairline between them. */
 [data-app-sidebar] {
-  border-inline-end-width: 0;
+  border-inline-end: 1px solid var(--sidebar-border);
 }
 
 .workbench-sidebar-row-type {
@@ -7,9 +8,9 @@
 }
 
 .workbench-sidebar-row-count {
-  font-size: 0.75rem;
-  font-weight: 600;
-  line-height: 1.25rem;
+  font-size: calc(13px * var(--ui-scale));
+  font-weight: 400;
+  line-height: calc(18px * var(--ui-scale));
   font-variant-numeric: tabular-nums;
   color: var(--text-3);
 }
@@ -25,19 +26,20 @@
 }
 
 .workbench-sidebar-project-title {
-  color: var(--text);
+  color: var(--text-2);
   font-weight: 500;
 }
 
+/* The selected row reads in full text color; counts and dots carry state. */
 .workbench-sidebar-thread-type:is([data-selected], [aria-selected="true"], [aria-current="page"])
-  .workbench-sidebar-title {
+  .workbench-sidebar-title,
+[aria-current="page"] .workbench-sidebar-project-title {
   color: var(--text);
 }
 
-.workbench-sidebar-title[data-state="needs-you"],
-.workbench-sidebar-project-title:is([data-state="needs-you"], [data-state="finished"]) {
+.workbench-sidebar-title[data-state="needs-you"] {
   color: var(--text);
-  font-weight: 700;
+  font-weight: 600;
 }
 
 :is(.workbench-sidebar-title, .workbench-sidebar-project-title)[data-state="failed"] {
@@ -45,13 +47,18 @@
   font-weight: 500;
 }
 
-.workbench-working-dot {
+.workbench-working-dot,
+.workbench-finished-dot {
   width: calc(6px * var(--ui-scale));
   height: calc(6px * var(--ui-scale));
   flex: none;
   border-radius: 50%;
   background: var(--text-2);
   pointer-events: none;
+}
+
+.workbench-finished-dot {
+  background: var(--agent);
 }
 
 @keyframes workbench-dot-pulse {
@@ -66,7 +73,8 @@
   }
 }
 
+/* The Assistant's count reads like every other row count. */
 .workbench-sidebar-assistant-count {
-  background-color: var(--primary);
-  color: var(--on-primary);
+  min-width: 0;
+  padding-inline: 0;
 }
