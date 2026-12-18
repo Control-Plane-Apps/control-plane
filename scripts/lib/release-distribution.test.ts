@@ -4,6 +4,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { expect, it } from "vite-plus/test";
+import { distributionJob } from "./release-distribution-job.ts";
 import {
   buildPackages,
   distributeRelease,
@@ -11,6 +12,7 @@ import {
   planBuilds,
   stageAsset,
   type DistributionOptions,
+  type Destination,
   type DistributionRow,
 } from "./release-distribution.ts";
 
@@ -194,4 +196,104 @@ it("keeps a durable intent if the writer dies after switching, without a duplica
   const resumed = await distributeFromJournal(journal, options);
   expect(resumed[3]?.state).toBe("switching");
   expect(events.filter((event) => event.startsWith("activate"))).toEqual(["activate3"]);
+});
+
+it("runs the job phases separately and reconciles a lost reply using an exact host receipt", async () => {
+  const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "dist-job-"));
+  try {
+    const { options, events } = fleet();
+    const request = {
+      directory,
+      verifiedPublic: NodePath.join(directory, "verified"),
+      scope: { commit: "abc", version: "126", destinations: options.targets.map((t) => t.host) },
+      phase: "distribute",
+      action: "run",
+    };
+    let recovered = false;
+    const actions = {
+      notify: options.notify,
+      stage: async (target: Destination, source: string) => {
+        expect(source).toBe(request.verifiedPublic);
+        return options.stage(target);
+      },
+      activate: async (target: Destination) => {
+        const result = await options.activate(target);
+        if (target.role === "mini") throw Error("lost response");
+        return result;
+      },
+      inspect: async (target: Destination) => ({
+        state: "healthy" as const,
+        host: target.host,
+        commit: recovered ? "abc" : "other",
+        sha512: target.sha512,
+        evidence: "host-receipt",
+        installed: "126",
+      }),
+    };
+    const run = () => distributionJob(request, options.targets, actions);
+    expect((await run()).status).toBe("done");
+    expect(events.every((event) => event.startsWith("stage"))).toBe(true);
+    request.phase = "install";
+    expect((await run()).status).toBe("uncertain");
+    request.action = "inspect";
+    expect((await run()).status).toBe("uncertain");
+    recovered = true;
+    expect((await run()).status).toBe("missing");
+    request.action = "run";
+    expect(await run()).toMatchObject({ status: "done", healthy: request.scope.destinations });
+    expect(events.filter((event) => event.startsWith("stage"))).toHaveLength(4);
+    expect(events.filter((event) => event === "activate3")).toHaveLength(1);
+    request.action = "inspect";
+    expect((await run()).status).toBe("done");
+  } finally {
+    await NodeFSP.rm(directory, { recursive: true });
+  }
+});
+
+it("does not invent an install after missing distribution evidence and catches up deferred hosts", async () => {
+  const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "dist-offline-"));
+  try {
+    const { options, events } = fleet();
+    const request = {
+      directory,
+      verifiedPublic: directory,
+      scope: { commit: "abc", version: "126", destinations: options.targets.map((t) => t.host) },
+      phase: "install",
+      action: "inspect",
+    };
+    let offline = true;
+    const run = () =>
+      distributionJob(request, options.targets, {
+        notify: options.notify,
+        activate: options.activate,
+        inspect: async () => undefined,
+        stage: async (target) =>
+          offline && target.host === "1"
+            ? { state: "offline", blocker: "no connection" }
+            : options.stage(target),
+      });
+    expect((await run()).status).toBe("uncertain");
+    request.phase = "distribute";
+    request.action = "run";
+    expect((await run()).status).toBe("done");
+    request.phase = "install";
+    expect((await run()).status).toBe("waiting");
+    expect(events.filter((event) => event.startsWith("activate"))).toEqual([
+      "activate3",
+      "activate2",
+    ]);
+    offline = false;
+    request.action = "inspect";
+    expect((await run()).status).toBe("missing");
+    request.action = "run";
+    expect((await run()).status).toBe("done");
+    expect(events.filter((event) => event.startsWith("activate"))).toEqual([
+      "activate3",
+      "activate2",
+      "activate1",
+      "activate0",
+    ]);
+  } finally {
+    await NodeFSP.rm(directory, { recursive: true });
+  }
 });

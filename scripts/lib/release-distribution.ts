@@ -140,6 +140,7 @@ export interface DistributionRow extends Destination {
 }
 
 export interface DistributionOptions {
+  mode?: "stage" | "inspect" | "install";
   targets: readonly Destination[];
   previous: readonly DistributionRow[];
   checkpoint: (row: DistributionRow) => Promise<void>;
@@ -202,6 +203,7 @@ export async function distributeRelease(options: DistributionOptions) {
     rows.set(host, row);
   }
   async function processHost(target: Destination, dependencies: Promise<void>[]) {
+    if (options.mode === "inspect") return;
     const { host, role } = target;
     const prior = rows.get(host)!;
     if (
@@ -224,6 +226,7 @@ export async function distributeRelease(options: DistributionOptions) {
       if (!stage.evidence.trim()) throw new Error("Missing staging evidence");
       await save(host, { ...stage, lastCheck: now(), next: "activate" });
     }
+    if (options.mode === "stage") return;
     await Promise.all(dependencies);
     const blockers = [...rows.values()].filter(
       (row) =>
