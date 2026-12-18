@@ -5,6 +5,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { CapacityPublications, makeCapacityPublications } from "./admissionRefill.ts";
 import { macInputs, sampleCapacity } from "./backgroundCapacity.ts";
 
 it.effect("refreshes without a reader and never serves an expired or replaced publication", () =>
@@ -36,6 +37,13 @@ it.effect("refreshes without a reader and never serves an expired or replaced pu
 
 it.effect("discards a racing publication, a failed refresh and a stale controller replay", () =>
   Effect.gen(function* () {
+    const publications = yield* makeCapacityPublications;
+    let wakes = 0;
+    yield* publications.subscribe(
+      Effect.sync(() => {
+        wakes++;
+      }),
+    );
     let generation = 0;
     let probes = 0;
     const read = yield* sampleCapacity(
@@ -47,7 +55,7 @@ it.effect("discards a racing publication, a failed refresh and a stale controlle
         return JSON.stringify({ sampledAt, expiresAt: sampledAt + 6000 });
       }),
       Effect.sync(() => String(generation)),
-    );
+    ).pipe(Effect.provideService(CapacityPublications, publications));
     yield* TestClock.adjust(1);
     expect(yield* read).toBeUndefined();
     yield* TestClock.adjust(1000);
@@ -58,6 +66,7 @@ it.effect("discards a racing publication, a failed refresh and a stale controlle
     expect(yield* read).toBeUndefined();
     yield* TestClock.adjust(1000);
     expect(yield* read).toBeDefined();
+    expect(wakes).toBe(2);
   }).pipe(Effect.scoped),
 );
 
