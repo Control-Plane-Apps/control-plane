@@ -230,6 +230,13 @@ After the work drains, use `release` with both IDs. The server retains released 
 until the turn drains so delayed messages cannot rebook work. Stop alone cannot
 reclaim a running reservation.
 
+On Office hosts with nested attribution installed, a caller can set `CP_JOB_PHASE`
+for one `memcap` launch to a JSON array `[threadId, requestId, phaseId, nestedIndex]`.
+The index is zero-based in the reserved `nested` list and excludes the parent.
+The launcher inherits this value. It does not set it automatically. The broker
+checks the live turn, process ancestry and exact memory and CPU amounts before
+counting the overlap once. Without a verified match, both charges remain.
+
 **Owner publication.** The owner loop is `apps/server/scripts/agent_capacity_owner.py`.
 Pin `--machine`, `--environment-id`, `--boot` and `--owner` independently of the inputs.
 Use absolute paths for `--directory`, `--config` and `--node` (Node 24). The loop holds a
