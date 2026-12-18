@@ -535,6 +535,8 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       env: {
         ...backendChildEnvPatch(),
         ELECTRON_RUN_AS_NODE: "1",
+        // Same libuv pool size as the service launcher gives the server.
+        UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE ?? "16",
         // The bootstrap carries the schedule backend; a value inherited from a
         // shell would still reach every terminal and agent through this env.
         CPLANE_SCHEDULES_BACKEND: undefined,
