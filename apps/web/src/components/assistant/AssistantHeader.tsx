@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from "react";
-import { BellIcon } from "lucide-react";
+import { BellIcon } from "~/icons";
 
 import { cn } from "~/lib/utils";
 import { ChatHeaderOverflowMenu } from "../chat/ChatHeaderOverflowMenu";

@@ -17,7 +17,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { EllipsisIcon, PlayIcon, PlusIcon } from "lucide-react";
+import { EllipsisIcon, PlayIcon, PlusIcon } from "~/icons";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 
 import { cn } from "../../lib/utils";

@@ -860,7 +860,7 @@ function ComposerCommandMenuLayer(props: { anchor: HTMLElement | null; children:
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
-import { FileIcon, CircleAlertIcon, PlusIcon, PlayIcon, XIcon } from "lucide-react";
+import { FileIcon, CircleAlertIcon, PlusIcon, PlayIcon, XIcon } from "~/icons";
 import { hasProviderSetup } from "./ProviderStatusBanner";
 import {
   applyProviderInstanceSettings,

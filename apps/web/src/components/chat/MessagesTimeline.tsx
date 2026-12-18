@@ -1,7 +1,7 @@
 import type { ProposedPlanActions } from "./ComposerPlanFollowUpBanner";
 import { WorkingTimer } from "./WorkingTimer";
 import "./timeline.css";
-import { ArrowUpIcon, ClockIcon, ReplyIcon } from "lucide-react";
+import { ArrowUpIcon, ClockIcon, ReplyIcon } from "~/icons";
 import { AssistantTimelineCard } from "../assistant/AssistantTimelineCards";
 import { TaskProposalBlock } from "../tasks/TaskProposalBlock";
 import { ReadOnlySourcePreview } from "../files/AttachmentFilePreview";
@@ -146,7 +146,7 @@ import {
   WrenchIcon,
   XIcon,
   ZapIcon,
-} from "lucide-react";
+} from "~/icons";
 import type {
   ComposerContextId,
   ComposerContextRecord,
@@ -3130,7 +3130,7 @@ function ReasoningTraceBlock({
           className="flex min-h-6 cursor-pointer select-none items-center gap-1.5 rounded-md px-0.5 text-start text-sm leading-relaxed transition-colors hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
         >
           <span className="flex size-6 shrink-0 items-center justify-center text-icon-muted">
-            <BrainIcon aria-hidden className="block size-4 shrink-0 stroke-[1.8] opacity-70" />
+            <BrainIcon aria-hidden className="block size-4 shrink-0 opacity-70" />
           </span>
           <span
             ref={streaming ? observeVisibleAnimation : undefined}
@@ -3203,7 +3203,7 @@ const ReasoningTimelineRow = memo(function ReasoningTimelineRow({
         className="flex cursor-pointer select-none items-center gap-1.5 rounded-md px-0.5 py-0.5 text-start transition-colors hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
       >
         <span className="flex size-6 shrink-0 items-center justify-center text-icon-muted">
-          <BrainIcon aria-hidden className="block size-4 shrink-0 stroke-[1.8] opacity-70" />
+          <BrainIcon aria-hidden className="block size-4 shrink-0 opacity-70" />
         </span>
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
           <span className="relative min-w-0 flex-1 truncate text-secondary-label text-sm leading-relaxed">
@@ -3559,7 +3559,7 @@ function LiveActivityContent({
           <ToolActivityIconView
             icon={toolIcon}
             fallbackName={iconName}
-            className="block size-4 shrink-0 stroke-[1.8]"
+            className="block size-4 shrink-0"
             muted={!highlighted}
           />
         </span>
@@ -3680,7 +3680,7 @@ function WorkGroupToggleTimelineRow({
           fallbackName={
             row.summaryToolIcon ?? row.toolSurface ?? toolGroupSummaryIconName(row.summaryKind)
           }
-          className="size-4 shrink-0 stroke-[1.8]"
+          className="size-4 shrink-0"
           muted
         />
       </span>
@@ -5213,7 +5213,7 @@ const AgentMessageTimelineRow = memo(function AgentMessageTimelineRow({
       <MessageAuthorHeading>Agent</MessageAuthorHeading>
       <div className="flex select-none items-center gap-1.5">
         <span className="flex size-6 shrink-0 items-center justify-center text-icon-muted">
-          <WorkEntryIcon name="bot" className="block size-4 shrink-0 stroke-[1.8] opacity-70" />
+          <WorkEntryIcon name="bot" className="block size-4 shrink-0 opacity-70" />
         </span>
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <p className="min-w-0 flex-1 truncate text-secondary-label text-sm leading-relaxed">
@@ -5458,7 +5458,7 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
             <ToolActivityIconView
               icon={entryToolIcon}
               fallbackName={entryIconName}
-              className="block size-4 shrink-0 stroke-[1.8]"
+              className="block size-4 shrink-0"
               muted
             />
           </span>

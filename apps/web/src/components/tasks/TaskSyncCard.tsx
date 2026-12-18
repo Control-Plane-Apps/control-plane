@@ -1,5 +1,5 @@
 import type { EnvironmentId, TaskSyncStatus } from "@t3tools/contracts";
-import { CloudIcon, RefreshCwIcon } from "lucide-react";
+import { CloudIcon, RefreshCwIcon } from "~/icons";
 import { useState, type FormEvent } from "react";
 
 import { cn } from "../../lib/utils";

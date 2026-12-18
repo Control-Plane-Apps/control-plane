@@ -1,5 +1,5 @@
 import type { EnvironmentId, PullRequestDetailView, PullRequestRef } from "@t3tools/contracts";
-import { MessageSquareIcon, SendIcon, XIcon } from "lucide-react";
+import { MessageSquareIcon, SendIcon, XIcon } from "~/icons";
 import { useRef, useState } from "react";
 
 import { useAtomCommand } from "~/state/use-atom-command";

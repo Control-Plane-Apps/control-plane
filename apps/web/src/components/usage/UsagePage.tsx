@@ -10,7 +10,7 @@ import {
   ChevronDownIcon,
   CircleDashedIcon,
   SlidersHorizontalIcon,
-} from "lucide-react";
+} from "~/icons";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { refreshUsageLimits } from "@t3tools/client-runtime/state/usage";
 

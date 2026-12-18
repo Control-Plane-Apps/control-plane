@@ -1,7 +1,7 @@
 import type { AssistantAskCard, AssistantPing } from "@t3tools/client-runtime/state/assistant-home";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { projectSourceLabel } from "@t3tools/contracts";
-import { ArrowRightIcon, BellIcon, ChevronRightIcon, CornerDownLeftIcon } from "lucide-react";
+import { ArrowRightIcon, BellIcon, ChevronRightIcon, CornerDownLeftIcon } from "~/icons";
 import { createContext, use, useState } from "react";
 
 import { cn } from "~/lib/utils";

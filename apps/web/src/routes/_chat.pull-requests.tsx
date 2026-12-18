@@ -33,7 +33,7 @@ import {
   Maximize2Icon,
   Minimize2Icon,
   SearchIcon,
-} from "lucide-react";
+} from "~/icons";
 import {
   useCallback,
   useEffect,

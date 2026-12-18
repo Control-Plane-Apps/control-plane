@@ -26,7 +26,7 @@ import {
   Settings2Icon,
   XIcon,
   CloudIcon,
-} from "lucide-react";
+} from "~/icons";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";

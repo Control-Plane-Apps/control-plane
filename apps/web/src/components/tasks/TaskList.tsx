@@ -8,7 +8,7 @@ import {
   type TaskLifecycleThread,
 } from "@t3tools/client-runtime/state/projects";
 import { projectSourceLabel, type Task } from "@t3tools/contracts";
-import { PlusIcon } from "lucide-react";
+import { PlusIcon } from "~/icons";
 import { useId, useMemo, useState, type ReactNode, type MouseEvent } from "react";
 
 import { ProjectFavicon } from "../ProjectFavicon";

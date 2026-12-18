@@ -1,6 +1,6 @@
 "use client";
 
-import { BrainIcon, ClockIcon, EllipsisIcon } from "lucide-react";
+import { BrainIcon, ClockIcon, EllipsisIcon } from "~/icons";
 import { createContext, useState, type ReactNode, type Ref } from "react";
 
 import { Button } from "~/components/ui/button";

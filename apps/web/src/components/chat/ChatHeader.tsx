@@ -13,7 +13,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { ChevronDownIcon, ListChecksIcon } from "lucide-react";
+import { ChevronDownIcon, ListChecksIcon } from "~/icons";
 import {
   memo,
   useCallback,

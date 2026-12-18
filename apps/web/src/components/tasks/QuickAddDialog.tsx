@@ -21,7 +21,7 @@ import {
   MessageCircleIcon,
   RepeatIcon,
   XIcon,
-} from "lucide-react";
+} from "~/icons";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { create } from "zustand";
 
