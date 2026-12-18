@@ -33,8 +33,8 @@ describe("generate mobile Uniwind themes", () => {
     const css = NodeFS.readFileSync(NodePath.resolve(import.meta.dirname, "../global.css"), "utf8");
     const variables = readDefaultThemeVariables(css);
 
-    expect(variables.light["--color-screen"]).toBe("#f2f2f0");
-    expect(variables.dark["--color-screen"]).toBe("#0d0e0f");
+    expect(variables.light["--color-screen"]).toBe("#fcfcfc");
+    expect(variables.dark["--color-screen"]).toBe("#0d0d0d");
     expect(Object.keys(variables.light)).toEqual(Object.keys(variables.dark));
   });
 

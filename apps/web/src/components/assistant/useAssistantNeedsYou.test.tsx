@@ -285,10 +285,11 @@ it("shares the list and count across servers using the Assistant home's reach", 
   expect(
     projectRow.findAll((node) => /workstreams? needs? you/.test(node.props["aria-label"] ?? "")),
   ).toHaveLength(0);
+  // Project rows no longer carry decisions; the Assistant badge holds the total.
   expect(
     projectRow.findByProps({ className: "workbench-sidebar-project-title min-w-0 flex-1 truncate" })
       .props["data-state"],
-  ).toBe("needs-you");
+  ).toBe("working");
   expect(projectRow.findAllByProps({ "aria-label": "New thread in control-plane" })).toHaveLength(
     1,
   );
