@@ -202,12 +202,28 @@ def check_evaluator_package(directory):
 
 
 def cpus(value):
+    require(re.fullmatch(r"[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*", value.strip()), "invalid cpuset")
     result = set()
     for part in value.strip().split(","):
         ends = list(map(int, part.split("-")))
         require(len(ends) in (1, 2) and 0 <= ends[0] <= ends[-1] < 65536, "invalid cpuset")
         result.update(range(ends[0], ends[-1] + 1))
     return result
+
+
+def effective_cpus(group):
+    # A cgroup v2 parent can delegate cpu without delegating cpuset. Only
+    # inherit when both sides of that edge confirm the missing controller.
+    require(group == ROOT or (ROOT in group.parents and ".." not in group.parts), "unknown cgroup")
+    while group != ROOT:
+        try:
+            return cpus((group / "cpuset.cpus.effective").read_text())
+        except FileNotFoundError:
+            require("cpuset" not in (group / "cgroup.controllers").read_text().split()
+                    and "cpuset" not in (group.parent / "cgroup.subtree_control").read_text().split(),
+                    "missing delegated cpuset")
+            group = group.parent
+    return cpus((ROOT / "cpuset.cpus.effective").read_text())
 
 
 def service_cpus(server):
@@ -220,7 +236,9 @@ def service_cpus(server):
             and fields[0] in ("R", "S", "D", "I") and int(fields[19]) == started
             and (proc / "cgroup").read_text().strip() == "0::/" + str(DEV.relative_to(ROOT)),
             "server moved or replaced")
-    return cpus((DEV / "cpuset.cpus.effective").read_text()) & os.sched_getaffinity(pid)
+    allowed = effective_cpus(DEV) & os.sched_getaffinity(pid)
+    require(allowed, "no eligible service CPU")
+    return allowed
 
 
 def counters(server, watchdog=None):
@@ -236,7 +254,7 @@ def counters(server, watchdog=None):
     if watchdog is None:
         allowed = service_cpus(server)
     else:
-        allowed = cpus((DEV / "cpuset.cpus.effective").read_text()) & os.sched_getaffinity(watchdog)
+        allowed = effective_cpus(DEV) & os.sched_getaffinity(watchdog)
         group = Path("/proc", str(watchdog), "cgroup").read_text().strip()
         if group == "0::/non-systemd":
             target = ROOT / ("office1work.slice" if local_machine() == "Office-1" else "nickwork.slice")
@@ -247,7 +265,8 @@ def counters(server, watchdog=None):
             require(group == "0::/system.slice/control-plane-agent.service", "watchdog moved")
     for group in paths:
         if watchdog is not None:
-            allowed &= cpus((group / "cpuset.cpus.effective").read_text())
+            allowed &= effective_cpus(group)
+            require(allowed, "no eligible watchdog CPU")
         quota, period = (group / "cpu.max").read_text().split()
         usage = dict(row.split() for row in (group / "cpu.stat").read_text().splitlines())
         groups.append((quota, int(period), int(usage["usage_usec"])))
