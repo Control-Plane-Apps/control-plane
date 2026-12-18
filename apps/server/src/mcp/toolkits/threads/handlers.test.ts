@@ -556,6 +556,53 @@ describe("threads toolkit handlers", () => {
       }).pipe(Effect.provide(SqlitePersistenceMemory)),
   );
 
+  it.effect(
+    "binds a fresh linked worker only for its approved manager and preserves Stop on replay",
+    () =>
+      Effect.gen(function* () {
+        const phases = managerPhases(yield* SqlClient.SqlClient);
+        const h = yield* projectHarness();
+        const threadId = ThreadId.make("fresh-linked");
+        const approvedPhaseId = yield* phases.approve({
+          projectId: PROJECT_ID,
+          coordinatorId: COORDINATOR,
+          managerId: STANDING,
+          nextWorkerId: threadId,
+          decisionId: "explicit",
+          phaseId: "verify",
+          destinationId: "a",
+          assignmentId: "linked",
+          action: "Verify",
+          results: [],
+          linkedWorker: { title: "Verify", alternateDestinationIds: ["b"] },
+        });
+        if (!approvedPhaseId) return yield* Effect.die("Missing approval");
+        const item = {
+          approvedPhaseId,
+          threadId,
+          message: "Verify",
+          requirements: {
+            dependsOn: [],
+            capabilities: [],
+            nextPhase: { workload: "verify", bytes: 100, millicores: 5 },
+          },
+        };
+        const batch = { assignments: [item] as const };
+        yield* h.backlog(batch, PEER_STANDING).pipe(Effect.flip);
+        yield* h
+          .backlog({ assignments: [{ ...item, threadId: ThreadId.make("other") }] }, STANDING)
+          .pipe(Effect.flip);
+        expect(yield* h.backlog(batch, STANDING)).toEqual({
+          assignments: [{ approvedPhaseId, status: "queued" }],
+        });
+        expect(yield* phases.waiting(PROJECT_ID)).toHaveLength(0);
+        yield* phases.stop(approvedPhaseId, "Stopped");
+        yield* h.backlog(batch, STANDING);
+        expect(yield* phases.reason(approvedPhaseId)).toBe("Stopped");
+        expect(yield* Ref.get(h.commands)).toHaveLength(0);
+      }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+
   it.effect("atomically binds only approved owned backlog phases and reconciles retries", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

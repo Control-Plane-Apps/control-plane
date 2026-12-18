@@ -1,6 +1,14 @@
+import { linkedBacklog, selectLinkedHost } from "../agentMachines/linkedBacklog.ts";
+import type { PlacementInputs } from "../agentMachines/AgentMachines.ts";
+import { RemoteAgentError } from "../agentMachines/RemoteAgents.ts";
+import type { RemoteAgentRecord } from "@t3tools/contracts";
+import * as Option from "effect/Option";
+import * as DateTime from "effect/DateTime";
+import { managerPhases } from "./managerPhases.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  TurnId,
   AuthSessionId,
   CommandId,
   EnvironmentAuthenticatedAuth,
@@ -29,7 +37,7 @@ import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { orchestrationHttpApiLayer } from "./http.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
-import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
+import { agentCreateIds, agentPushId, AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
 import { ServerConfig } from "../config.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
@@ -251,3 +259,201 @@ for (const endpoint of ["dispatch", "agent-start", "estimated-agent-start"]) {
     }).pipe(Effect.scoped, Effect.provide(EngineLayer)),
   );
 }
+
+const requirements = {
+  dependsOn: [],
+  capabilities: ["linux"] as const,
+  nextPhase: { workload: "verify", bytes: 1024, millicores: 100 },
+};
+function offers(now: number, first: number, expires: number): PlacementInputs {
+  const candidate = (id: string, headroom: number, expiresAt: number) => ({
+    id,
+    label: id,
+    ineligibleReason: null,
+    capacity: {
+      machine: id,
+      environmentId: id,
+      platform: "linux",
+      architecture: "x64",
+      execution: { manager: true, worker: true, standing: true },
+      headroom,
+      expiresAt,
+    },
+  });
+  return {
+    settings: {
+      mode: "balanced",
+      singleMachineId: null,
+      localPreference: 50,
+      allowLocalFallback: true,
+      machines: {},
+    },
+    localOnly: false,
+    candidates: [
+      candidate("local", 80, now + 1000),
+      candidate("a", first, expires),
+      candidate("b", 2, now + 1000),
+      candidate("outside", 40, now + 1000),
+    ],
+    peerProjectIds: new Map([
+      ["a", "peerA"],
+      ["b", "peerB"],
+      ["outside", "other"],
+    ]),
+  };
+}
+it("selects only fresh approved candidates and honors pinned placement", () => {
+  for (const inputs of [offers(100, 10, 99), offers(100, 0.4, 200)]) {
+    assert.strictEqual(selectLinkedHost(inputs, ["a", "b"], requirements, 100)?.machineId, "b");
+    assert.strictEqual(selectLinkedHost(inputs, ["a"], requirements, 100), null);
+    assert.strictEqual(
+      selectLinkedHost(inputs, ["a", "b"], { ...requirements, capabilities: ["darwin"] }, 100),
+      null,
+    );
+    assert.strictEqual(
+      selectLinkedHost(
+        { ...inputs, settings: { ...inputs.settings, mode: "single", singleMachineId: "a" } },
+        ["a", "b"],
+        requirements,
+        100,
+      ),
+      null,
+    );
+  }
+});
+
+it.effect("pins a lost linked start across fresh offers, holds, restart and receipt recovery", () =>
+  Effect.gen(function* () {
+    yield* setup;
+    const snapshots = yield* ProjectionSnapshotQuery;
+    const sql = yield* SqlClient.SqlClient;
+    const phases = managerPhases(sql);
+    const thread = ThreadId.make("new-linked-worker");
+    const grant = {
+      ...approval,
+      results: [],
+      destinationId: "a",
+      nextWorkerId: thread,
+      coordinatorId: COORDINATOR,
+      decisionId: "decision",
+      linkedWorker: { title: "verify", alternateDestinationIds: ["b"] },
+    };
+    const id = yield* phases.approve(grant);
+    if (!id) return assert.fail("expected approval");
+    assert.strictEqual(
+      yield* phases.matchApproval({
+        ...grant,
+        linkedWorker: { ...grant.linkedWorker, alternateDestinationIds: ["outside"] },
+      }),
+      null,
+    );
+    assert.isTrue(
+      yield* phases.bind(id, PROJECT, thread, grant.action, {
+        kind: "agent",
+        threadId: managerId,
+        replyPath: [managerId],
+        replyTo: managerId,
+        backlog: requirements,
+      }),
+    );
+    assert.deepStrictEqual(yield* phases.waiting(PROJECT), []);
+    const now = DateTime.toEpochMillis(yield* DateTime.now);
+    let inputs = offers(now, 10, now - 1);
+    let stored: RemoteAgentRecord | null = null;
+    const starts: string[] = [];
+    let reconciled = 0;
+    const pass = () =>
+      linkedBacklog(
+        sql,
+        { placementInputs: () => Effect.succeed(inputs) },
+        {
+          homeLabel: Effect.succeed("home"),
+          get: () => Effect.succeed(stored ? Option.some(stored) : Option.none()),
+          reserve: (input) =>
+            Effect.sync(() => {
+              const record: RemoteAgentRecord = {
+                threadId: thread,
+                machineId: input.machineId,
+                machineLabel: input.machineLabel,
+                peerProjectId: input.peerProjectId,
+                homeProjectId: PROJECT,
+                title: input.title,
+                creatorThreadId: managerId,
+                runtimeMode: input.runtimeMode,
+                createdAt: input.createdAt,
+                state: "pending",
+                firstMessageId: input.ids.messageId,
+                createAttempted: false,
+                endedAt: null,
+                inFlight: null,
+                queuedSends: [],
+                lastPhase: "starting",
+                lastActivityAt: null,
+              };
+              stored = record;
+              return { record, existed: false };
+            }),
+          start: (input, record, check) =>
+            Effect.gen(function* () {
+              if (check) yield* check;
+              starts.push(input.machineId);
+              stored = { ...record, createAttempted: true };
+              return yield* new RemoteAgentError({ detail: "lost reply", stage: "start" });
+            }),
+          recoverStart: (record) =>
+            Effect.sync(() => {
+              reconciled++;
+              if (reconciled === 1) return null;
+              stored = { ...record, firstMessageAccepted: true, state: "open" };
+              return stored;
+            }),
+        },
+        snapshots,
+        "home",
+        () => Effect.succeed(undefined),
+      );
+    yield* phases.hold(id, "hold");
+    yield* pass();
+    assert.deepStrictEqual(starts, []);
+    yield* phases.hold(id, null);
+    yield* pass();
+    assert.deepStrictEqual(starts, ["b"]);
+    inputs = offers(now, 20, now + 1000);
+    yield* pass();
+    yield* pass();
+    assert.strictEqual(reconciled, 2);
+    assert.deepStrictEqual(starts, ["b"]);
+    assert.deepStrictEqual(yield* sql`SELECT accepted FROM manager_phases`, [{ accepted: 1 }]);
+    const engine = yield* OrchestrationEngineService;
+    const ids = agentCreateIds(managerId, id);
+    const push = agentPushId(thread, ids.messageId);
+    yield* engine.dispatch({
+      type: "thread.message.user.append",
+      commandId: CommandId.make(push),
+      threadId: managerId,
+      message: {
+        messageId: MessageId.make(push),
+        text: "Verified",
+        attachments: [],
+        source: {
+          kind: "agent",
+          threadId: thread,
+          replyPath: [managerId, thread],
+          linkedResult: {
+            recipient: managerId,
+            requestId: MessageId.make(ids.messageId),
+            projectId: ProjectId.make("peerB"),
+            machineId: "b",
+            peerCreatedAt: DateTime.formatIso(yield* DateTime.now),
+            turnId: TurnId.make("verified"),
+          },
+        },
+      },
+      createdAt: NOW,
+    });
+    yield* pass();
+    assert.deepStrictEqual(yield* sql`SELECT linked_completed FROM manager_phases`, [
+      { linked_completed: push },
+    ]);
+  }).pipe(Effect.provide(EngineLayer)),
+);

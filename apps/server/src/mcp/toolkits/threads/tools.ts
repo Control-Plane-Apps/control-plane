@@ -215,7 +215,7 @@ export const BacklogItem = Schema.Struct({
 });
 const SubmitBacklogTool = Tool.make("cp_agent_submit_backlog", {
   description:
-    "Standing managers only. Queue a batch of approved local worker phases. Use each exact approvedPhaseId as the stable assignment ID and in dependsOn, the approved target and message, required host platform or architecture, an optional shared writer key and the next phase incremental workload. Include all dependencies in the batch. Replay unchanged to reconcile. This never grants approval.",
+    "Standing managers only. Queue a batch of approved local or linked worker phases. Linked workers require a fresh worker ID and authorized destinations from the approval. Use each exact approvedPhaseId as the stable assignment ID and in dependsOn, the approved target and message, required host platform or architecture, an optional shared writer key and the next phase incremental workload. Include all dependencies in the batch. Replay unchanged to reconcile. This never grants approval.",
   parameters: Schema.Struct({ assignments: Schema.NonEmptyArray(BacklogItem) }),
   success: Schema.Struct({
     assignments: Schema.Array(
@@ -295,7 +295,7 @@ export type AgentPeersResult = typeof AgentPeersResult.Type;
 
 const AgentPeersTool = Tool.make("cp_agent_peers", {
   description:
-    "List the active agents in your Control Plane Project (title, threadId, role, phase) so you can message them with cp_agent_message. Shows pending manager phases to their owners. Managers submit approved local batches with cp_agent_submit_backlog or bind individual worker assignments and coordinators bind manager phases with cp_thread_send using approvedPhaseId, targetId as threadId and the exact action as message.",
+    "List the active agents in your Control Plane Project (title, threadId, role, phase) so you can message them with cp_agent_message. Shows pending manager phases to their owners. Managers submit approved batches with cp_agent_submit_backlog or bind individual worker assignments and coordinators bind manager phases with cp_thread_send using approvedPhaseId, targetId as threadId and the exact action as message.",
   // No parameters: an empty struct serializes as `anyOf [object, array]`, which MCP rejects.
   success: AgentPeersResult,
   failure: Schema.Union([

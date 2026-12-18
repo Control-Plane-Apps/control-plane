@@ -1,3 +1,4 @@
+import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import {
   isLinkTokenScopes,
   linkSubjectHolder,
@@ -386,7 +387,14 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           if (args.payload.purpose === "model") return result;
           const capacity = yield* inspect(project.value.id, estimate);
           return "offer" in capacity
-            ? { ...result, capacity: capacity.offer }
+            ? {
+                ...result,
+                capacity: {
+                  ...capacity.offer,
+                  platform: yield* HostProcessPlatform,
+                  architecture: yield* HostProcessArchitecture,
+                },
+              }
             : { ...result, capacityReason: capacity.reason };
         }),
       )
