@@ -3,7 +3,6 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { symbol } from "../tasks/taskUi";
 import { ProjectStatusPanel } from "./ProjectStatusPanel";
 import { prepareStatusReply } from "./ProjectStatusRouteScreen";
 import { ProjectStatusRefreshButton } from "./StatusRefreshButton";
@@ -29,7 +28,7 @@ export function ProjectStatusInspector(props: {
         left={
           <HeaderCircleButton
             label="Close Status"
-            icon={symbol("xmark", "close")}
+            glyph="close"
             onPress={props.onClose}
           />
         }

@@ -1,6 +1,7 @@
 import { ActivityIndicator, Pressable } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
+import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { cn } from "../../lib/cn";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 
@@ -43,12 +44,7 @@ export function StatusRefreshButton(props: {
           {asked ? (
             <ActivityIndicator size="small" />
           ) : (
-            <SymbolView
-              name="arrow.clockwise"
-              size={19}
-              tintColorClassName="accent-foreground"
-              type="monochrome"
-            />
+            <AppGlyph name="refresh" size={21} colorClassName="accent-foreground" />
           )}
         </HeaderCircleButton>
       ) : asked ? (
