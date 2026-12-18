@@ -5,6 +5,17 @@
 
 .workbench-sidebar-row-type {
   font-size: var(--fs-row);
+  line-height: var(--lh-row);
+  color: var(--text-sidebar);
+}
+
+.workbench-sidebar-row-type[aria-current="page"] {
+  color: var(--text);
+}
+
+/* The trailing "New" row is quieter than the Projects above it. */
+.workbench-sidebar-row-type.workbench-sidebar-new-row {
+  color: var(--text-3);
 }
 
 .workbench-sidebar-row-count {
@@ -16,7 +27,7 @@
 }
 
 .workbench-sidebar-thread-type {
-  height: var(--thread-row-h);
+  height: var(--row-h);
   font-size: var(--fs-thread);
 }
 
@@ -26,7 +37,7 @@
 }
 
 .workbench-sidebar-project-title {
-  color: var(--text-2);
+  color: var(--text-sidebar);
   font-weight: 500;
 }
 
@@ -53,12 +64,12 @@
   height: calc(6px * var(--ui-scale));
   flex: none;
   border-radius: 50%;
-  background: var(--text-2);
+  background: var(--dot-working);
   pointer-events: none;
 }
 
 .workbench-finished-dot {
-  background: var(--agent);
+  background: var(--dot-done);
 }
 
 @keyframes workbench-dot-pulse {

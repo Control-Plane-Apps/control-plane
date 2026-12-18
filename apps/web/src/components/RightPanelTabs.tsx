@@ -1209,11 +1209,11 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
     >
       <div
         className={cn(
-          "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 pl-2",
+          "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 pl-3.5",
           // The sheet overlays from the viewport top, so its tab bar keeps
           // the titlebar's height: a compact row re-centers the layout
           // controls a few pixels higher and the cluster jumps on open.
-          props.mode === "inline" && !props.layoutControls ? "pr-28" : "pr-3",
+          props.mode === "inline" && !props.layoutControls ? "pr-28" : "pr-3.5",
           ownsDesktopTitleBar && "drag-region",
           ownsDesktopTitleBar &&
             (props.layoutControls
@@ -1258,11 +1258,11 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   onAuxClick={(event) => handleTabAuxClick(event, surface)}
                   onContextMenu={(event) => void handleTabContextMenu(event, surface)}
                   className={cn(
-                    "cursor-pointer group/tab flex h-7 max-w-40 shrink-0 items-center gap-1.5 rounded-(--r-row) px-2.5 text-[0.8125rem] font-medium",
+                    "cursor-pointer group/tab flex h-8 max-w-40 shrink-0 items-center gap-[7px] rounded-(--r-pill) px-3 text-[0.8125rem] font-medium",
                     ownsDesktopTitleBar && "[-webkit-app-region:no-drag]",
                     active
-                      ? "bg-(--selected) text-foreground"
-                      : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                      ? "bg-(--surface-3) text-foreground"
+                      : "text-muted-foreground hover:bg-(--hover) hover:text-foreground",
                   )}
                 >
                   <PanelTabCloseButton
@@ -1364,7 +1364,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   render={
                     <Button
                       aria-label="Add panel surface"
-                      className="workbench-header-icon"
+                      className="workbench-header-icon size-8"
                       size="icon-sm"
                       variant="ghost"
                     />
