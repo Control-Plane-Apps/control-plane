@@ -727,3 +727,111 @@ it.effect("Stop during context loading releases the claim before reservation", (
     assert.isNull(yield* phases.reason(next));
   }).pipe(Effect.provide(layer));
 });
+
+for (const scenario of [
+  "late acceptance",
+  "lost acceptance",
+  "accepted before Stop",
+  "stale placement",
+  "foreign request",
+] as const) {
+  it.effect(`reconciles stopped linked writers from terminal receipts only: ${scenario}`, () => {
+    const peer = makeFakePeer({ machineId: "b" });
+    const layer = RemoteAgentsLive.pipe(
+      Layer.provide(MemoryRemoteAgentStore),
+      Layer.provide(peer.layer),
+      Layer.provideMerge(EngineLayer),
+    );
+    return Effect.gen(function* () {
+      yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      const phases = managerPhases(sql);
+      const remote = yield* RemoteAgents;
+      const snapshots = yield* ProjectionSnapshotQuery;
+      const engine = yield* OrchestrationEngineService;
+      const owner = yield* bindLinked("owner");
+      const inputs = offers(DateTime.toEpochMillis(yield* DateTime.now), 1, 0);
+      const pass = () =>
+        linkedBacklog(
+          sql,
+          {
+            placementInputs: () =>
+              Effect.succeed({ ...inputs, peerProjectIds: new Map([["b", "peer-project"]]) }),
+          },
+          {
+            ...remote,
+            start: (input, record, guard, before) =>
+              Effect.gen(function* () {
+                if (input.threadId !== "owner" || scenario === "accepted before Stop")
+                  return yield* remote.start(input, record, guard, before);
+                if (!before) return yield* Effect.die("Missing first-turn claim");
+                const started = yield* remote.start(
+                  input,
+                  record,
+                  guard,
+                  before.pipe(Effect.andThen(phases.stop(owner, "Stopped").pipe(Effect.orDie))),
+                );
+                if (scenario === "lost acceptance")
+                  return yield* new RemoteAgentError({ stage: "start", detail: "lost reply" });
+                return started;
+              }),
+            recoverStart: () => Effect.die("Stopped assignments cannot retry"),
+          },
+          snapshots,
+          "home",
+          () => Effect.succeed(undefined),
+        );
+      yield* pass();
+      if (scenario === "accepted before Stop") yield* phases.stop(owner, "Stopped");
+      const next = yield* bindLinked("next");
+      peer.state.reachable = false;
+      yield* pass();
+      assert.strictEqual(yield* phases.reason(next), "Exclusive writer still active");
+      const thread = ThreadId.make("owner");
+      const request = agentCreateIds(managerId, owner).messageId;
+      const push = agentPushId(thread, request);
+      const created = peer.threads.get(thread)?.createdAt;
+      if (!created) return assert.fail("missing linked worker");
+      const receipt = engine.dispatch({
+        type: "thread.message.user.append",
+        commandId: CommandId.make(push),
+        threadId: managerId,
+        message: {
+          messageId: MessageId.make(push),
+          text: "Verified",
+          attachments: [],
+          source: {
+            kind: "agent",
+            threadId: thread,
+            replyPath: [managerId, thread],
+            linkedResult: {
+              recipient: managerId,
+              requestId: MessageId.make(scenario === "foreign request" ? "another" : request),
+              projectId: ProjectId.make("peer-project"),
+              machineId: "b",
+              peerCreatedAt: scenario === "stale placement" ? NOW : created,
+              turnId: TurnId.make("terminal"),
+            },
+          },
+        },
+        createdAt: NOW,
+      });
+      yield* receipt;
+      yield* receipt;
+      yield* pass();
+      const exact = scenario !== "stale placement" && scenario !== "foreign request";
+      assert.deepStrictEqual(
+        yield* sql`SELECT stopped,blocker,linked_completed FROM manager_phases WHERE request_id=${owner}`,
+        [{ stopped: "Stopped", blocker: "Stopped", linked_completed: exact ? push : null }],
+      );
+      assert.strictEqual(yield* phases.reason(owner), "Stopped");
+      peer.state.reachable = true;
+      yield* pass();
+      yield* pass();
+      assert.deepStrictEqual(
+        peer.commands.filter((c) => c.type === "thread.turn.start").map((c) => c.threadId),
+        exact ? ["owner", "next"] : ["owner"],
+      );
+    }).pipe(Effect.provide(layer));
+  });
+}
