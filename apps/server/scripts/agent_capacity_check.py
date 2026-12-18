@@ -93,22 +93,12 @@ def stock_access(local):
     return [(s.st_dev, s.st_ino, s.st_ctime_ns) for s in files]
 
 
-def linux_room(watchdog=None, records=None):
+class PublicationChanged(ValueError):
+    """A fresh safe publisher advanced during a read-only observation."""
+
+
+def validate_stock(local, report, host, inv):
     import agent_capacity_office as office
-    import office_launch as launch
-    local = launch.broker.profile()
-    hold = Path(f"/run/{local.key}-release-hold")
-    inventory = Path(f"/run/{local.key}-other.json")
-    windows = Path(f"/run/{local.key}-host.json")
-    access = stock_access(local)
-    office.require(not os.path.lexists(hold), "release hold")
-    server = current_server()
-    def counters():
-        return office.counters(server) if watchdog is None else office.counters(server, watchdog)
-    start = counters()
-    report = json.loads(office.read(local.status))
-    host = json.loads(office.read(windows))
-    inv = json.loads(office.read(inventory))
     boot = office.BOOT.read_text().strip()
     now = time.time()
     pid, birth = report["writer"]
@@ -125,7 +115,7 @@ def linux_room(watchdog=None, records=None):
                    and re.fullmatch("[a-f0-9]{32}", report["generation"])
                    and "intended" not in report and "error" not in report
                    and all(report[k] is False for k in ("pressure", "unknown", "busy", "hold", "pending"))
-                   and report["active"] == [] and report["host"] == host
+                   and report["active"] == []
                    and 0 <= time.monotonic() - report["mono"] < 6
                    and boot == report["boot"] == host["boot"] == inv["boot"]
                    and 0 <= now - host["ts"] < 18 and 0 <= now - inv["ts"] < 6
@@ -144,10 +134,72 @@ def linux_room(watchdog=None, records=None):
                        and total == report["budget"] <= 55 * G, "Office-1 identity")
     else:
         office.require(31 * G <= total <= 32 * G, "Office-2 profile")
+    if report["host"] != host:
+        previous = report["host"]
+        identity = lambda h: {k: v for k, v in h.items() if k not in ("ts", "free", "disk", "vm")}
+        office.require(identity(previous) == identity(host) and previous["ts"] < host["ts"]
+                       and now - previous["ts"] < 18 and office.uint(previous["disk"]) >= 10 * G,
+                       "unsafe host transition")
+    return boot, total, first
+
+
+def inspect_room(request):
+    import office_allocator
+    # Discard the entire ledger read and all measurements on publication.
+    # Never repeat a booking, helper failure, unsafe sample or launch.
+    deadline = time.monotonic() + 3
+    authority = None
+
+    def observe(records):
+        def pin(identity):
+            nonlocal authority
+            if authority is None:
+                authority = identity
+            elif authority != identity:
+                raise ValueError("observation authority changed")
+        return linux_room(records=records, pin=pin)
+
+    while True:
+        try:
+            return office_allocator.inspect(request, observe)
+        except PublicationChanged:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.08)
+
+
+def linux_room(watchdog=None, records=None, pin=None):
+    import agent_capacity_office as office
+    import office_launch as launch
+    local = launch.broker.profile()
+    hold = Path(f"/run/{local.key}-release-hold")
+    inventory = Path(f"/run/{local.key}-other.json")
+    windows = Path(f"/run/{local.key}-host.json")
+    access = stock_access(local)
+    office.require(not os.path.lexists(hold), "release hold")
+    server = current_server()
+    def counters():
+        return office.counters(server) if watchdog is None else office.counters(server, watchdog)
+    start = counters()
+    report = json.loads(office.read(local.status))
+    host = json.loads(office.read(windows))
+    inv = json.loads(office.read(inventory))
+    boot, total, first = validate_stock(local, report, host, inv)
+    pid, birth = report["writer"]
     # The helper checks a coherent generation internally. Require the same
     # generation across its execution and our independent kernel observations.
     groups = (office.DEV, office.DEV.parent)
     previous = [stock_limits(group)[1] for group in groups]
+    if pin is not None:
+        config = office.trusted(local.directory / "allocator.json")
+        ledger = Path(json.loads(office.read(local.directory / "allocator.json"))["ledger"]).stat()
+        pin((access, boot, report["writer"], total, report["limits"], previous, start[2],
+             [group[:2] for group in start[3]], start[4], config.st_ino, config.st_ctime_ns,
+             ledger.st_dev, ledger.st_ino, {k: v for k, v in host.items()
+                                           if k not in ("ts", "free", "disk", "vm")}))
+    office.require(previous[0] == report["limits"], "service limits changed")
+    if report["host"] != host:
+        raise PublicationChanged("host publication in progress")
     launch.helper()
     time.sleep(.2)
     # Stock 121C publishes a combined pressure flag. Never invent I/O history.
@@ -175,13 +227,22 @@ def linux_room(watchdog=None, records=None):
     room -= office.uint(report["protected"]) + office.uint(report["swap_charge"])
     cpu = office.idle_cpu(start, counters())
     office.require(stock_access(local) == access, "reservation authority changed")
-    office.require(not os.path.lexists(hold) and writer_birth(pid) == birth
-                   and report == json.loads(office.read(local.status))
-                   and host == json.loads(office.read(windows)) and inv == json.loads(office.read(inventory)),
-                   "stock authority changed")
+    office.require(not os.path.lexists(hold) and writer_birth(pid) == birth, "stock authority changed")
+    latest = json.loads(office.read(local.status))
+    windows_now = json.loads(office.read(windows))
+    inventory_now = json.loads(office.read(inventory))
     ttl = min(6 - (time.monotonic() - report["mono"]), 18 - (time.time() - host["ts"]),
               6 - (time.time() - inv["ts"]))
     office.require(min(room, cpu, int(ttl * 1000)) > 0, "expired or exhausted capacity")
+    if (report, host, inv) != (latest, windows_now, inventory_now):
+        validate_stock(local, latest, windows_now, inventory_now)
+        office.require(all(report[k] == latest[k] for k in ("boot", "writer", "limits", "total"))
+                       and (latest == report or (latest["mono"] > report["mono"]
+                                                and latest["generation"] != report["generation"]))
+                       and (host == windows_now or windows_now["ts"] > host["ts"])
+                       and (inv == inventory_now or inventory_now["ts"] > inv["ts"]),
+                       "stock authority changed")
+        raise PublicationChanged("stock publication advanced")
     if records is not None:
         records.update(report=report, inventory=inv)
     return local.machine, boot, room, cpu, int(ttl * 1000)
@@ -233,8 +294,7 @@ def decide(request):
     if sys.platform == "darwin":
         machine, boot, memory, cpu, ttl = mac_room()
     else:
-        import office_allocator
-        machine, boot, memory, cpu, ttl, accounted, issuer = office_allocator.inspect(request, linux_room)
+        machine, boot, memory, cpu, ttl, accounted, issuer = inspect_room(request)
     expires = min(at + 6000, time.time_ns() // 1000000 + ttl)
     projects = {request["projectId"]: observe()} if observe else {}
     if min(memory, cpu) <= 0 or expires <= time.time_ns() // 1000000:
