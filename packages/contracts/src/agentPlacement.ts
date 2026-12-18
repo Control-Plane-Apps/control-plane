@@ -281,7 +281,16 @@ export const AgentMachineTurnover = Schema.Struct({
 });
 export type AgentMachineTurnover = typeof AgentMachineTurnover.Type;
 
+export const AgentCapacityWait = Schema.Struct({
+  projectId: JobText,
+  assignmentId: JobText,
+  measurement: JobText,
+  nextCheckAt: Schema.optionalKey(ActivityTime),
+});
+export type AgentCapacityWait = typeof AgentCapacityWait.Type;
+
 export const AgentMachineActivity = Schema.Struct({
+  capacityWaits: Schema.optionalKey(Schema.Array(AgentCapacityWait)),
   reportedAt: ActivityTime,
   turnover: Schema.optionalKey(Schema.Array(AgentMachineTurnover)),
   agents: Schema.Array(

@@ -434,6 +434,14 @@ describe("fetchPeerHostResources", () => {
       cpuCount: 8,
       resourcesSampledAt: 100,
     });
+    const wait = { projectId: "peer", assignmentId: "job", measurement: "CPU busy" };
+    const scoped = { ...sample, capacityWaits: [wait] };
+    const pair = { projectId: "home", peerProjectId: "peer" };
+    expect(freshPeerResources(scoped, 101, [pair])?.capacityWaits).toEqual([
+      { ...wait, projectId: "home" },
+    ]);
+    expect(freshPeerResources(scoped, 101, [])?.capacityWaits).toBeUndefined();
+    expect(freshPeerResources(scoped, 101, [pair, pair])?.capacityWaits).toBeUndefined();
     expect(freshPeerResources(sample, 99)).toBeUndefined();
     expect(freshPeerResources(sample, 60_101)).toBeUndefined();
     expect(freshPeerResources({ ...sample, cpuCount: 0 }, 100)).toEqual({

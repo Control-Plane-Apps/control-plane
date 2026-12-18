@@ -15,7 +15,8 @@ export interface PlacementCandidate {
   readonly label: string;
   /** Null when the machine can take the agent; else why it cannot. */
   readonly ineligibleReason: string | null;
-  readonly capacity: Offer | null;
+  readonly capacityMeasurement?: string;
+  readonly capacity: (Offer & { platform?: string; architecture?: string }) | null;
 }
 
 export type PlacementDecision =

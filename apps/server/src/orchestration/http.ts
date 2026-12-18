@@ -1,3 +1,4 @@
+import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import {
   isLinkTokenScopes,
   linkSubjectHolder,
@@ -5,6 +6,7 @@ import {
 } from "../agentMachines/linkToken.ts";
 import { linkedCreationTime } from "./linkedCreation.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
+import { CapacityMeasurement } from "../agentMachines/admissionRefill.ts";
 import { inspectAdmission } from "../agentMachines/admission.ts";
 import {
   type AgentWorkloadEstimate,
@@ -384,10 +386,24 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           };
           // Model resolution follows placement. The turn still reserves capacity at dispatch.
           if (args.payload.purpose === "model") return result;
-          const capacity = yield* inspect(project.value.id, estimate);
+          const observed: { value?: string } = {};
+          const capacity = yield* inspect(project.value.id, estimate).pipe(
+            Effect.provideService(CapacityMeasurement, observed),
+          );
           return "offer" in capacity
-            ? { ...result, capacity: capacity.offer }
-            : { ...result, capacityReason: capacity.reason };
+            ? {
+                ...result,
+                capacity: {
+                  ...capacity.offer,
+                  platform: yield* HostProcessPlatform,
+                  architecture: yield* HostProcessArchitecture,
+                },
+              }
+            : {
+                ...result,
+                capacityReason: capacity.reason,
+                ...(observed.value ? { capacityMeasurement: observed.value } : {}),
+              };
         }),
       )
       .handle(

@@ -111,6 +111,7 @@ export function activityPresentation(
         ? project.projectName.trim() || null
         : null;
     },
+    capacityWaits: activity?.capacityWaits,
     turnover: activity ? (activity.turnover ?? null) : undefined,
     reason:
       activity?.reason ||
@@ -343,12 +344,43 @@ export function MachineActivityView({
             </div>
             <p className="text-muted-foreground">Last report: {report.lastReport}</p>
             {constraints && <p className="text-warning">{constraints}</p>}
-            {report.idle && !constraints && (
+            {report.idle && !constraints && !report.capacityWaits?.length && (
               <p className="text-muted-foreground">No reason for inactivity reported.</p>
             )}
             {report.jobsUnknown && <p className="text-muted-foreground">Supervised jobs unknown</p>}
             {report.resources && (
               <p className="text-muted-foreground">Host resources · {report.resources}</p>
+            )}
+            {!!report.capacityWaits?.length && (
+              <div className="pt-1">
+                <h5 className="font-medium">
+                  Waiting for capacity ({report.capacityWaits.length})
+                </h5>
+                <ul className="space-y-1">
+                  {report.capacityWaits.map((wait) => (
+                    <li key={JSON.stringify([wait.projectId, wait.assignmentId])}>
+                      <p>
+                        Project {wait.projectId} · {wait.assignmentId}
+                      </p>
+                      <p className="text-warning">{wait.measurement}</p>
+                      <p className="text-muted-foreground">
+                        {wait.nextCheckAt && Date.parse(wait.nextCheckAt) > time ? (
+                          <>
+                            Next automatic check{" "}
+                            <time dateTime={wait.nextCheckAt}>
+                              {new Date(wait.nextCheckAt).toLocaleString()}
+                            </time>
+                          </>
+                        ) : wait.nextCheckAt && Date.parse(wait.nextCheckAt) <= time ? (
+                          "Check due · Awaiting updated report"
+                        ) : (
+                          "Next automatic check unknown"
+                        )}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
             {Array.from(report.projects, ([id, agents]) => (
               <div key={id} className="pt-1">

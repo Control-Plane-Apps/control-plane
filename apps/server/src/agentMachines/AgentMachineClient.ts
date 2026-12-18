@@ -343,12 +343,27 @@ export const fetchPeerReadiness = (
     READINESS_TIMEOUT,
   );
 
-export function freshPeerResources(sample: HostResourcesSnapshot, now: number) {
+type MatchedProjects = readonly { readonly projectId: string; readonly peerProjectId: string }[];
+export function freshPeerResources(
+  sample: HostResourcesSnapshot,
+  now: number,
+  projects: MatchedProjects = [],
+) {
   const age = now - sample.sampledAt;
   if (age < 0 || age > 60_000 || sample.availableMemoryBytes > sample.totalMemoryBytes) {
     return undefined;
   }
+  const waits = sample.capacityWaits?.flatMap((wait) => {
+    const matches = projects.filter((p) => p.peerProjectId === wait.projectId);
+    const home = matches[0];
+    return home &&
+      matches.length === 1 &&
+      projects.filter((p) => p.projectId === home.projectId).length === 1
+      ? [{ ...wait, projectId: home.projectId }]
+      : [];
+  });
   return {
+    ...(waits?.length ? { capacityWaits: waits } : {}),
     availableBytes: sample.availableMemoryBytes,
     resourcesSampledAt: sample.sampledAt,
     ...(sample.cpuCount > 0 ? { cpuCount: sample.cpuCount } : {}),
@@ -356,7 +371,11 @@ export function freshPeerResources(sample: HostResourcesSnapshot, now: number) {
 }
 
 /** Keep the ticket exchange and scoped socket inside one optional check budget. */
-export const fetchPeerHostResources = (baseUrl: string, token: string) =>
+export const fetchPeerHostResources = (
+  baseUrl: string,
+  token: string,
+  projects: MatchedProjects = [],
+) =>
   call(
     Effect.gen(function* () {
       const client = yield* makeClient(baseUrl);
@@ -371,11 +390,15 @@ export const fetchPeerHostResources = (baseUrl: string, token: string) =>
         Layer.provide(RpcSerialization.layerJson),
       );
       const sample = yield* RpcClient.make(WsRpcGroup).pipe(
-        Effect.flatMap((rpc) => rpc[WS_METHODS.serverGetHostResources]({})),
+        Effect.flatMap((rpc) =>
+          rpc[WS_METHODS.serverGetHostResources]({
+            waitProjects: projects.map((p) => p.peerProjectId),
+          }),
+        ),
         Effect.provide(protocol),
         Effect.scoped,
       );
-      return freshPeerResources(sample, yield* Clock.currentTimeMillis);
+      return freshPeerResources(sample, yield* Clock.currentTimeMillis, projects);
     }),
     Duration.seconds(1),
   ).pipe(Effect.catch(() => Effect.succeed(undefined)));

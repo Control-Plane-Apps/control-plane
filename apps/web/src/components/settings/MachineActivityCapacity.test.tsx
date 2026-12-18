@@ -281,3 +281,41 @@ it("expires the observed wait in place and keeps release delay distinct from ado
   expect(report()).toContain("Next start after 20 s");
   expect(report()).not.toMatch(/Waiting|Delay since release/);
 });
+
+it("keeps capacity waits separate from running jobs and ages scheduled checks with the report", () => {
+  const nextCheckAt = "2026-12-16T12:00:10.000Z";
+  const snapshot = {
+    reportedAt,
+    agents: [],
+    jobs: [],
+    capacityWaits: [
+      {
+        projectId: "atlas",
+        assignmentId: "compile",
+        measurement: "Available 512 MiB, needs 768 MiB",
+        nextCheckAt,
+      },
+      { projectId: "beta", assignmentId: "compile", measurement: "Windows sample is 90 s old" },
+    ],
+  };
+  update(snapshot);
+  expect(report()).toContain("Waiting for capacity (2)");
+  expect(report()).toContain("Supervised jobs (0)");
+  expect(report()).not.toContain("No reason for inactivity");
+  expect(rows()).toEqual([
+    expect.stringContaining(
+      `Project atlas · compileAvailable 512 MiB, needs 768 MiBNext automatic check ${new Date(nextCheckAt).toLocaleString()}`,
+    ),
+    expect.stringContaining(
+      "Project beta · compileWindows sample is 90 s oldNext automatic check unknown",
+    ),
+  ]);
+  act(() => vi.advanceTimersByTime(10_000));
+  expect(report()).toContain("Check due · Awaiting updated report");
+  expect(report()).not.toContain(new Date(nextCheckAt).toLocaleString());
+  act(() => vi.advanceTimersByTime(55_000));
+  expect(report()).toContain("Activity unknown");
+  expect(rows()).toEqual([]);
+  update({ ...snapshot, reportedAt: new Date().toISOString(), capacityWaits: [] });
+  expect(report()).not.toContain("Waiting for capacity");
+});

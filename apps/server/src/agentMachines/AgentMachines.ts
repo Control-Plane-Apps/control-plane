@@ -12,6 +12,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import * as NodeCrypto from "node:crypto";
 import {
+  type AgentCapacityWait,
   type AgentWorkloadEstimate,
   type RemoteManagerIdentity,
   supportsAssistantStatusActions,
@@ -88,7 +89,8 @@ import { normalizeMachineLabel, type PlacementCandidate } from "./placement.ts";
 import { TurnoverReader, turnoverForReport } from "./turnoverReport.ts";
 import { buildNativeReport } from "./nativeActivity.ts";
 import { matchPeerProject, type ProjectMatch } from "./projectMatch.ts";
-import { inspectAdmission, type Offer } from "./admission.ts";
+import { makeCapacityWaits } from "./capacityWaits.ts";
+import { AgentAdmission, inspectAdmission, type Offer } from "./admission.ts";
 import { isThreadBusy } from "./remoteAgentState.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
@@ -127,6 +129,10 @@ export interface PlacementInputs {
 }
 
 export interface AgentMachinesShape {
+  readonly linkedWaits?: ReturnType<typeof makeCapacityWaits>;
+  readonly localWaits?: (
+    projects: readonly string[],
+  ) => Effect.Effect<readonly AgentCapacityWait[]>;
   readonly syncClaudePlans?: Effect.Effect<void>;
   readonly manage: (
     input: AgentMachinesInput,
@@ -282,7 +288,12 @@ const make = Effect.gen(function* () {
   const shells = new Map<string, { snapshot: OrchestrationShellSnapshot; atMs: number }>();
   const identities = new Map<
     string,
-    { verifiedAt: number; statusActions: boolean; statusQuestions: boolean; remoteManagerV1: boolean }
+    {
+      verifiedAt: number;
+      statusActions: boolean;
+      statusQuestions: boolean;
+      remoteManagerV1: boolean;
+    }
   >();
   const renewal = new Map<string, RenewalTrouble>();
   const linkChanges = yield* Queue.sliding<void>(1);
@@ -436,6 +447,17 @@ const make = Effect.gen(function* () {
     });
 
   const inspect = yield* inspectAdmission;
+  const admission = Option.getOrUndefined(yield* Effect.serviceOption(AgentAdmission));
+  const linkedWaits = makeCapacityWaits();
+  const localWaits = (projects: readonly string[]) =>
+    Effect.gen(function* () {
+      if (!admission?.refill.waits?.active()) return [];
+      return yield* admission.refill.waits.read(
+        sql,
+        yield* environment.getEnvironmentId,
+        new Map(projects.map((id) => [id, id])),
+      );
+    });
 
   const ineligibleReason = (match: ProjectMatch, projectTitle: string): string | null => {
     switch (match.kind) {
@@ -513,9 +535,7 @@ const make = Effect.gen(function* () {
           return (settings.machineOrder ?? [LOCAL_AGENT_MACHINE]).includes(id);
         }
         return (
-          settings.mode === "balanced" ||
-          wanted !== undefined ||
-          id === settings.singleMachineId
+          settings.mode === "balanced" || wanted !== undefined || id === settings.singleMachineId
         );
       });
       const requestingHome = project.manager ? yield* environment.getEnvironmentId : undefined;
@@ -533,6 +553,7 @@ const make = Effect.gen(function* () {
                 if (match.kind === "matched") peerProjectIds.set(id, match.projectId);
                 let capacity: Offer | null = null;
                 let reason = ineligibleReason(match, project.title);
+                let capacityMeasurement: string | undefined;
                 if (match.kind === "matched") {
                   const peer = projects.find((entry) => entry.id === match.projectId);
                   const instanceId = peer?.defaultModelSelection?.instanceId ?? baseInstanceId;
@@ -571,6 +592,8 @@ const make = Effect.gen(function* () {
                       : "check the connection and update Control Plane on the linked machine to verify Project readiness";
                   if (result._tag === "Success") {
                     const offer = result.success.capacity;
+                    if (!offer && !reason)
+                      capacityMeasurement = result.success.capacityMeasurement?.trim();
                     if (offer?.environmentId === id)
                       capacity = project.manager
                         ? {
@@ -591,6 +614,7 @@ const make = Effect.gen(function* () {
                   id,
                   label: config.label,
                   ineligibleReason: reason,
+                  ...(capacityMeasurement ? { capacityMeasurement } : {}),
                   capacity,
                 };
               }),
@@ -631,7 +655,9 @@ const make = Effect.gen(function* () {
             shells.set(machineId, { snapshot, atMs });
             lastReports.set(machineId, reportedAt);
             const report = buildNativeReport(homeProjects, snapshot);
-            const resources = report ? yield* fetchPeerHostResources(baseUrl, token) : undefined;
+            const resources = report
+              ? yield* fetchPeerHostResources(baseUrl, token, report.projects)
+              : undefined;
             return { snapshot, atMs, reportedAt, report, resources };
           }),
         ),
@@ -675,6 +701,14 @@ const make = Effect.gen(function* () {
         } satisfies AgentMachineStatus;
       }
       const { snapshot, atMs, reportedAt, report, resources } = outcome.success;
+      const linked =
+        report && linkedWaits.active()
+          ? yield* linkedWaits.read(
+              sql,
+              machineId,
+              new Map(report.projects.map((p) => [p.projectId, p.peerProjectId])),
+            )
+          : [];
       const turnover =
         report && turnoverReader
           ? yield* turnoverForReport(turnoverReader, machineId, report.projects, atMs)
@@ -692,6 +726,9 @@ const make = Effect.gen(function* () {
                 ...report.activity,
                 reportedAt,
                 ...resources,
+                ...(linked.length
+                  ? { capacityWaits: [...(resources?.capacityWaits ?? []), ...linked] }
+                  : {}),
                 ...(turnover && { turnover }),
               },
             }
@@ -1851,6 +1888,8 @@ const make = Effect.gen(function* () {
         ),
       ),
     workspace,
+    linkedWaits,
+    localWaits,
     placementInputs,
     shell,
     thread: (machineId, threadId, turnLimit, beforeCursor) =>

@@ -1,3 +1,4 @@
+import { AgentCapacityWait } from "./agentPlacement.ts";
 import * as Schema from "effect/Schema";
 
 import { NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
@@ -8,6 +9,7 @@ export const RESOURCE_MONITOR_PROTOCOL_VERSION = 3 as const;
 
 /** Whole-host capacity, independent of T3's process diagnostics. */
 export const HostResourcesSnapshot = Schema.Struct({
+  capacityWaits: Schema.optionalKey(Schema.Array(AgentCapacityWait)),
   sampledAt: NonNegativeInt,
   cpuUtilization: Schema.NullOr(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 }))),
   cpuCount: NonNegativeInt,

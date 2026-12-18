@@ -1651,6 +1651,10 @@ export const ThreadTurnStartCommand = Schema.Struct({
 
 // An explicit administrative client decision. Never decoded from message text,
 // tool arguments, history imports or ordinary server turn commands.
+export const LinkedWorkerGrant = Schema.Struct({
+  title: TrimmedNonEmptyString,
+  alternateDestinationIds: Schema.Array(TrimmedNonEmptyString),
+});
 export const ManagerPhaseApproval = Schema.Struct({
   projectId: ProjectId,
   assignmentId: TrimmedNonEmptyString,
@@ -1658,7 +1662,9 @@ export const ManagerPhaseApproval = Schema.Struct({
   managerId: ThreadId,
   destinationId: TrimmedNonEmptyString,
   action: TrimmedNonEmptyString,
-  // Optional local one-off already owned by this manager. A worker assignment
+  // Explicitly reserve a new linked one-off ID. Without alternates the destination stays pinned.
+  linkedWorker: Schema.optionalKey(LinkedWorkerGrant),
+  // Otherwise a local one-off already owned by this manager. A worker assignment
   // may be ready immediately. Only its declared prerequisites are required.
   nextWorkerId: Schema.optionalKey(ThreadId),
   results: Schema.Array(Schema.Struct({ workerId: ThreadId, requestId: MessageId })),

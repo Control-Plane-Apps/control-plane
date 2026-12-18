@@ -1,3 +1,8 @@
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Queue from "effect/Queue";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { makePlacedAgentContextLoader } from "../provider/placedAgentContext.ts";
+import { linkedBacklog } from "./linkedBacklog.ts";
 /**
  * Collects the results of agents running on linked machines. One poll per
  * machine reads its shell snapshot; a finished request is appended into the
@@ -73,6 +78,7 @@ export class RemoteAgentBridge extends Context.Service<
   {
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
     /** One pass over every machine with open agents. Exposed for tests. */
+    readonly wakeBacklog?: Effect.Effect<void>;
     readonly pollOnce: Effect.Effect<void>;
   }
 >()("t3/agentMachines/RemoteAgentBridge") {}
@@ -99,6 +105,17 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   const engine = yield* OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery;
   const reactor = yield* AgentCompletionReactor;
+  const sql = Option.getOrNull(yield* Effect.serviceOption(SqlClient.SqlClient));
+  const environment = Option.getOrNull(yield* Effect.serviceOption(ServerEnvironment));
+  const context = yield* makePlacedAgentContextLoader;
+  // Coalesce wakes without blocking result collection on linked placement.
+  const wakes = yield* Queue.sliding<void>(1);
+  const wakeBacklog = Effect.asVoid(Queue.offer(wakes, undefined));
+  const drainBacklog = Effect.gen(function* () {
+    if (!sql || !environment) return;
+    const homeId = (yield* environment.getDescriptor).environmentId;
+    yield* linkedBacklog(sql, machines, remote, snapshots, homeId, context);
+  }).pipe(Effect.catch(() => Effect.logWarning("Linked backlog waiting for reconciliation")));
 
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const nowMs = DateTime.now.pipe(Effect.map(DateTime.toEpochMillis));
@@ -826,8 +843,10 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         // thread ID cannot clear the wait or authorize any work on that thread.
         if (record.unreachableSince && record.waitId && record.lastPhase === "stale")
           yield* update(record, (current) =>
-            current.waitId === record.waitId && current.unreachableSince === record.unreachableSince &&
-            current.lastPhase === "stale" && !current.stoppingAt
+            current.waitId === record.waitId &&
+            current.unreachableSince === record.unreachableSince &&
+            current.lastPhase === "stale" &&
+            !current.stoppingAt
               ? Struct.omit(current, ["unreachableSince"])
               : current,
           );
@@ -1127,17 +1146,24 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
 
   const loop = Effect.gen(function* () {
     while (true) {
+      yield* wakeBacklog;
       yield* pollOnce;
       const any = (yield* store.list.pipe(Effect.orElseSucceed(() => []))).some(isBusyRecord);
       const base = any ? BRIDGE_ACTIVE_INTERVAL : BRIDGE_IDLE_INTERVAL;
       // Jitter, so several homes do not poll a machine in step.
       const jitter = yield* Random.next;
-      yield* Effect.sleep(Duration.millis(Duration.toMillis(base) * (0.8 + jitter * 0.4)));
+      const delay = Duration.toMillis(base) * (0.8 + jitter * 0.4);
+      yield* machines.linkedWaits?.sleep(delay) ?? Effect.sleep(Duration.millis(delay));
     }
   });
 
   return {
-    start: () => forkParked(loop),
+    wakeBacklog,
+    start: () =>
+      Effect.gen(function* () {
+        yield* forkParked(Queue.take(wakes).pipe(Effect.andThen(drainBacklog), Effect.forever));
+        yield* forkParked(loop);
+      }),
     pollOnce,
   } satisfies Context.Service.Shape<typeof RemoteAgentBridge>;
 });
