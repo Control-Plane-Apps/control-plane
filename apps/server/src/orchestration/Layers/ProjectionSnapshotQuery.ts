@@ -1,4 +1,5 @@
 import { makeStatusOwnership, type StatusRecord } from "../statusOwnership.ts";
+import { readPrunedThroughSequence } from "../../persistence/DatabaseRetentionState.ts";
 import { projectRemoteAgent, withStatusPlacements } from "../../agentMachines/statusPlacements.ts";
 import {
   AgentSessionImportSource,
@@ -1686,6 +1687,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   const decodeHandoffMarker = Schema.decodeUnknownEffect(
     Schema.fromJsonString(OrchestrationThreadActivity),
   );
+  let handoffMarkerCachePrunedThrough = 0;
   const handoffMarkerCache = new Map<
     string,
     {
@@ -1696,6 +1698,11 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   >();
   const getHandoffActivities: ProjectionSnapshotQueryShape["getHandoffActivities"] = (id) =>
     Effect.gen(function* () {
+      const prunedThrough = yield* readPrunedThroughSequence(sql);
+      if (prunedThrough > handoffMarkerCachePrunedThrough) {
+        handoffMarkerCache.clear();
+        handoffMarkerCachePrunedThrough = prunedThrough;
+      }
       const head = yield* threadStreamHeadRow(id);
       if (Option.isNone(head)) {
         handoffMarkerCache.delete(id);

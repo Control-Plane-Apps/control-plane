@@ -18,6 +18,7 @@ import { Argument, Flag } from "effect/unstable/cli";
 import { readBootstrapEnvelope } from "../bootstrap.ts";
 import * as ServerConfig from "../config.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
+import { resolveDatabaseRetentionPolicy } from "../persistence/DatabaseRetentionPolicy.ts";
 
 const modeFlag = Flag.Literals("mode", ServerConfig.RuntimeMode.literals).pipe(
   Flag.withDescription("Runtime mode. `desktop` keeps loopback defaults unless overridden."),
@@ -147,6 +148,47 @@ const EnvServerConfig = Config.all({
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
+  dbRetentionEnabled: Config.Boolean("T3CODE_DB_RETENTION_ENABLED").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionDays: Config.Int("T3CODE_DB_RETENTION_DAYS").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionBatchRows: Config.Int("T3CODE_DB_RETENTION_BATCH_ROWS").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionThreadBatchSize: Config.Int("T3CODE_DB_RETENTION_THREAD_BATCH_SIZE").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionBatchPauseMs: Config.Int("T3CODE_DB_RETENTION_BATCH_PAUSE_MS").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionTickBudgetMs: Config.Int("T3CODE_DB_RETENTION_TICK_BUDGET_MS").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionSweepIntervalMs: Config.Int("T3CODE_DB_RETENTION_SWEEP_INTERVAL_MS").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionVacuumFreelistRatio: Config.Number("T3CODE_DB_RETENTION_VACUUM_FREELIST_RATIO").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionVacuumFreelistMinBytes: Config.Int(
+    "T3CODE_DB_RETENTION_VACUUM_FREELIST_MIN_BYTES",
+  ).pipe(Config.option, Config.map(Option.getOrUndefined)),
+  dbRetentionIncrementalVacuumPages: Config.Int(
+    "T3CODE_DB_RETENTION_INCREMENTAL_VACUUM_PAGES",
+  ).pipe(Config.option, Config.map(Option.getOrUndefined)),
+  dbRetentionMinFreeDiskMultiplier: Config.Number(
+    "T3CODE_DB_RETENTION_MIN_FREE_DISK_MULTIPLIER",
+  ).pipe(Config.option, Config.map(Option.getOrUndefined)),
 });
 
 const DevAuthTokenConfig = Config.Redacted("T3CODE_DEV_AUTH_TOKEN").pipe(
@@ -378,6 +420,51 @@ export const resolveServerConfig = (
       () => (mode === "desktop" ? "127.0.0.1" : undefined),
     );
     const logLevel = Option.getOrElse(cliLogLevel, () => env.logLevel);
+    const hasDbRetentionEnv =
+      env.dbRetentionEnabled !== undefined ||
+      env.dbRetentionDays !== undefined ||
+      env.dbRetentionBatchRows !== undefined ||
+      env.dbRetentionThreadBatchSize !== undefined ||
+      env.dbRetentionBatchPauseMs !== undefined ||
+      env.dbRetentionTickBudgetMs !== undefined ||
+      env.dbRetentionSweepIntervalMs !== undefined ||
+      env.dbRetentionVacuumFreelistRatio !== undefined ||
+      env.dbRetentionVacuumFreelistMinBytes !== undefined ||
+      env.dbRetentionIncrementalVacuumPages !== undefined ||
+      env.dbRetentionMinFreeDiskMultiplier !== undefined;
+    const dbRetention = hasDbRetentionEnv
+      ? resolveDatabaseRetentionPolicy({
+          ...(env.dbRetentionEnabled === undefined ? {} : { enabled: env.dbRetentionEnabled }),
+          ...(env.dbRetentionDays === undefined ? {} : { retentionDays: env.dbRetentionDays }),
+          ...(env.dbRetentionBatchRows === undefined
+            ? {}
+            : { batchRows: env.dbRetentionBatchRows }),
+          ...(env.dbRetentionThreadBatchSize === undefined
+            ? {}
+            : { threadBatchSize: env.dbRetentionThreadBatchSize }),
+          ...(env.dbRetentionBatchPauseMs === undefined
+            ? {}
+            : { batchPauseMs: env.dbRetentionBatchPauseMs }),
+          ...(env.dbRetentionTickBudgetMs === undefined
+            ? {}
+            : { tickBudgetMs: env.dbRetentionTickBudgetMs }),
+          ...(env.dbRetentionSweepIntervalMs === undefined
+            ? {}
+            : { sweepIntervalMs: env.dbRetentionSweepIntervalMs }),
+          ...(env.dbRetentionVacuumFreelistRatio === undefined
+            ? {}
+            : { vacuumFreelistRatioThreshold: env.dbRetentionVacuumFreelistRatio }),
+          ...(env.dbRetentionVacuumFreelistMinBytes === undefined
+            ? {}
+            : { vacuumFreelistMinBytes: env.dbRetentionVacuumFreelistMinBytes }),
+          ...(env.dbRetentionIncrementalVacuumPages === undefined
+            ? {}
+            : { incrementalVacuumPages: env.dbRetentionIncrementalVacuumPages }),
+          ...(env.dbRetentionMinFreeDiskMultiplier === undefined
+            ? {}
+            : { minFreeDiskMultiplier: env.dbRetentionMinFreeDiskMultiplier }),
+        })
+      : undefined;
 
     const config: ServerConfig.ServerConfig["Service"] = {
       logLevel,
@@ -419,6 +506,7 @@ export const resolveServerConfig = (
         ? {}
         : { schedulesBackend: bootstrap.schedulesBackend }),
       ...(bootstrap?.appId === undefined ? {} : { appId: bootstrap.appId }),
+      ...(dbRetention === undefined ? {} : { dbRetention }),
       autoBootstrapProjectFromCwd,
       logWebSocketEvents,
       tailscaleServeEnabled,

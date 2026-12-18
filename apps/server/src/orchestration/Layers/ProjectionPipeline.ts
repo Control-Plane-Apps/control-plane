@@ -12,6 +12,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { compareDateTimeStrings } from "@t3tools/shared/dateTime";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -35,6 +36,7 @@ import { ProjectionPendingApprovalRepository } from "../../persistence/Services/
 import { ProjectionProjectRepository } from "../../persistence/Services/ProjectionProjects.ts";
 import { withStatus } from "../statusDecider.ts";
 import { ProjectionStateRepository } from "../../persistence/Services/ProjectionState.ts";
+import { readPrunedThroughSequence } from "../../persistence/DatabaseRetentionState.ts";
 import { ProjectionThreadActivityRepository } from "../../persistence/Services/ProjectionThreadActivities.ts";
 import { type ProjectionThreadActivity } from "../../persistence/Services/ProjectionThreadActivities.ts";
 import {
@@ -373,7 +375,7 @@ function collectThreadAttachmentRelativePaths(
   return relativePaths;
 }
 
-const runAttachmentSideEffects = Effect.fn("runAttachmentSideEffects")(function* (
+export const runAttachmentSideEffects = Effect.fn("runAttachmentSideEffects")(function* (
   sideEffects: AttachmentSideEffects,
 ) {
   const serverConfig = yield* Effect.service(ServerConfig);
@@ -2198,21 +2200,28 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
     });
 
     const bootstrapProjector = (projector: ProjectorDefinition) =>
-      projectionStateRepository
-        .getByProjector({
+      Effect.gen(function* () {
+        const stateRow = yield* projectionStateRepository.getByProjector({
           projector: projector.name,
-        })
-        .pipe(
-          Effect.flatMap((stateRow) =>
-            Stream.runForEach(
-              eventStore.readFromSequence(
-                Option.isSome(stateRow) ? stateRow.value.lastAppliedSequence : 0,
-                Number.MAX_SAFE_INTEGER,
-              ),
-              (event) => runProjectorForEvent(projector, event),
-            ),
-          ),
+        });
+        const prunedThroughSequence = yield* readPrunedThroughSequence(sql);
+        const rawStartSequence = Option.isSome(stateRow) ? stateRow.value.lastAppliedSequence : 0;
+        const startSequence = Math.max(rawStartSequence, prunedThroughSequence);
+        if (startSequence > rawStartSequence) {
+          const updatedAt = Option.isSome(stateRow)
+            ? stateRow.value.updatedAt
+            : DateTime.formatIso(yield* DateTime.now);
+          yield* projectionStateRepository.upsert({
+            projector: projector.name,
+            lastAppliedSequence: startSequence,
+            updatedAt,
+          });
+        }
+        yield* Stream.runForEach(
+          eventStore.readFromSequence(startSequence, Number.MAX_SAFE_INTEGER),
+          (event) => runProjectorForEvent(projector, event),
         );
+      });
 
     // Several projection identities (messages, plans, activities, approvals) are global.
     // Check their owner in the same write transaction as replay, before an UPSERT
@@ -2302,9 +2311,15 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
       const states = yield* projectionStateRepository.listAll();
       const byProjector = new Map(states.map((state) => [state.projector, state]));
       const cleanupState = byProjector.get(cleanupProjector);
-      const cleanupStart = Math.min(
-        cleanupState?.lastAppliedSequence ?? 0,
-        ...projectors.map((projector) => byProjector.get(projector.name)?.lastAppliedSequence ?? 0),
+      const prunedThroughSequence = yield* readPrunedThroughSequence(sql);
+      const cleanupStart = Math.max(
+        prunedThroughSequence,
+        Math.min(
+          cleanupState?.lastAppliedSequence ?? 0,
+          ...projectors.map(
+            (projector) => byProjector.get(projector.name)?.lastAppliedSequence ?? 0,
+          ),
+        ),
       );
       // Persist this boundary before replay: a reset projector can encounter an old
       // revert, then fail after other projectors have committed past that event.

@@ -2392,7 +2392,8 @@ describe("ProviderCommandReactor", () => {
         const harness = yield* Effect.promise(() =>
           createHarness({
             beforeReadySessionDispatch: () => beforeRelease,
-            afterReadySessionDispatch: () => Deferred.succeed(released, undefined).pipe(Effect.asVoid),
+            afterReadySessionDispatch: () =>
+              Deferred.succeed(released, undefined).pipe(Effect.asVoid),
             startSessionEffect: (session) =>
               Deferred.succeed(spawning, undefined).pipe(
                 Effect.andThen(Deferred.await(release)),
@@ -5950,6 +5951,53 @@ describe("ProviderCommandReactor", () => {
       const payload = await readBindingPayload(harness);
       return (payload as { pendingProviderHandoff?: unknown })?.pendingProviderHandoff === null;
     });
+  });
+
+  it("builds provider handoff transcript from projection_thread_messages when event log was retention-pruned", async () => {
+    const harness = await createHarness();
+
+    await dispatchUserTurn(harness, { id: "pruned-1", text: "first message before prune" });
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+
+    // Simulate retention pruning the earlier message event and advancing pruned_through_sequence
+    // while keeping projection_thread_messages intact, including a second same-timestamp assistant reply
+    await harness.runEffect(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          INSERT INTO projection_thread_messages (
+            message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at
+          )
+          VALUES (
+            'msg-pre-horizon-assistant', 'thread-1', 'turn-pre-1', 'assistant',
+            'assistant reply before prune', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+          )
+        `;
+        yield* sql`
+          DELETE FROM orchestration_events
+          WHERE stream_id = 'thread-1' AND event_type = 'thread.message-sent'
+        `;
+        yield* sql`
+          UPDATE orchestration_retention_state
+          SET pruned_through_sequence = 100
+          WHERE id = 1
+        `;
+      }),
+    );
+
+    await dispatchUserTurn(harness, {
+      id: "pruned-2",
+      text: "second turn on claude",
+      modelSelection: claudeSelection,
+    });
+    await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+
+    const input =
+      (harness.sendTurn.mock.calls[1]?.[0] as { input?: string } | undefined)?.input ?? "";
+    expect(input).toContain("You are taking over this conversation from Codex.");
+    expect(input).toContain("first message before prune");
+    expect(input).toContain("assistant reply before prune");
+    expect(input.endsWith("</previous_conversation>\n\nsecond turn on claude")).toBe(true);
   });
 
   it("refuses to switch providers while a turn is running", async () => {

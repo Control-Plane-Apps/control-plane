@@ -710,11 +710,57 @@ it.effect(
           FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=${threadId}`;
         expect(sourceCount?.total).toBeGreaterThan(100000);
         expect(row?.total).toBe(sourceCount?.total);
-        expect(dst.data.digest(yield* dst.data.capture(destination))).toBe(src.data.digest(manifest));
+        expect(dst.data.digest(yield* dst.data.capture(destination))).toBe(
+          src.data.digest(manifest),
+        );
         yield* dst.data.install(destination, moveId, backup, src.data.digest(manifest));
         expect(dst.data.digest(yield* dst.data.capture(destination))).toBe(dst.data.digest(backup));
         expect(src.data.digest(yield* src.data.capture(original))).toBe(src.data.digest(manifest));
       }),
     ),
   900_000,
+);
+
+it.effect(
+  "rejects moving a project with a retention-compacted live thread before projectionDigest",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const source = yield* setup("retention-compacted-live");
+        const original = ProjectId.make("retention-compacted-live");
+        const src = yield* Effect.provide(create(original), source);
+        const threadId = ThreadId.make("thread-compacted-live");
+        yield* src.fixture.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-thread-compacted"),
+          projectId: original,
+          threadId,
+          title: "Compacted Live Thread",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdAt: yield* src.fixture.now,
+        });
+        const sql = yield* Effect.provide(SqlClient.SqlClient, source);
+        yield* sql`
+        INSERT INTO thread_provider_history_index (
+          thread_id, project_id, provider_name, provider_session_id, switch_reason,
+          created_at, last_active_at, history_pruned_before_at,
+          pruned_message_count, pruned_activity_count
+        )
+        VALUES (
+          ${threadId}, ${original}, 'codex', 'sess-1', 'prune-snapshot',
+          '2026-04-01T00:00:00.000Z', '2026-04-05T00:00:00.000Z', '2026-04-01T00:00:00.000Z',
+          0, 5
+        )
+      `;
+        const result = yield* Effect.result(src.data.capture(original));
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure") {
+          expect(result.failure.message).toMatch(/retention-compacted history/);
+        }
+      }),
+    ),
 );

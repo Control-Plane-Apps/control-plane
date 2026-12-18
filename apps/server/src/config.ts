@@ -18,6 +18,7 @@ import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
 import { sweepStalePendingAttachments } from "./attachmentStore.ts";
+import type { DatabaseRetentionPolicy } from "./persistence/DatabaseRetentionPolicy.ts";
 import { OtlpProtocol } from "@t3tools/shared/observability";
 
 export const DEFAULT_PORT = 3773;
@@ -94,6 +95,8 @@ export class ServerConfig extends Context.Service<
     readonly schedulesBackend?: "os" | "dry-run" | undefined;
     /** Fork: the desktop app's bundle id, for the schedule entry's label. */
     readonly appId?: string | undefined;
+    /** Optional database retention and compaction policy (disabled by default). */
+    readonly dbRetention?: DatabaseRetentionPolicy | undefined;
     readonly autoBootstrapProjectFromCwd: boolean;
     readonly logWebSocketEvents: boolean;
     readonly tailscaleServeEnabled: boolean;
