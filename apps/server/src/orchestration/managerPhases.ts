@@ -1,3 +1,4 @@
+import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import {
   MessageId,
   OrchestrationAgentMessageSource,
@@ -299,6 +300,20 @@ export function managerPhases(sql: SqlClient.SqlClient) {
      OR EXISTS(SELECT 1 FROM orchestration_command_receipts c WHERE c.command_id=q.request_id)
      THEN 'Phase identity already in use. Reconcile before continuing.'
    WHEN q.hold IS NOT NULL THEN q.hold
+   WHEN EXISTS (SELECT 1 FROM json_each(q.source_json,'$.backlog.capabilities') capability
+      WHERE capability.value NOT IN (${yield* HostProcessPlatform},${yield* HostProcessArchitecture})) THEN 'Required host capability unavailable'
+   WHEN EXISTS (SELECT 1 FROM json_each(q.source_json,'$.backlog.dependsOn') dependency WHERE NOT EXISTS (
+      SELECT 1 FROM manager_phases d JOIN projection_turns v ON v.thread_id=d.next_worker_id
+       AND v.pending_message_id=d.request_id AND v.turn_id=d.adopted_turn_id AND v.state='completed'
+      WHERE d.project_id=q.project_id AND d.manager_id=q.manager_id AND d.request_id=dependency.value
+        AND d.accepted=1 AND d.stopped IS NULL AND d.hold IS NULL
+   )) THEN 'Waiting for approved dependencies'
+   WHEN json_extract(q.source_json,'$.backlog.exclusiveWriter') IS NOT NULL AND EXISTS (
+      SELECT 1 FROM manager_phases w WHERE w.project_id=q.project_id AND w.accepted=1
+       AND json_extract(w.source_json,'$.backlog.exclusiveWriter')=json_extract(q.source_json,'$.backlog.exclusiveWriter')
+       AND NOT EXISTS (SELECT 1 FROM projection_turns v WHERE v.thread_id=w.next_worker_id
+        AND v.pending_message_id=w.request_id AND v.turn_id=w.adopted_turn_id AND v.state='completed')
+   ) THEN 'Exclusive writer still active'
    WHEN q.source_json IS NULL THEN 'Waiting for guarded coordinator request'
    ${authority}
    WHEN NOT EXISTS(SELECT 1 FROM projection_threads owner WHERE owner.thread_id=q.coordinator_id

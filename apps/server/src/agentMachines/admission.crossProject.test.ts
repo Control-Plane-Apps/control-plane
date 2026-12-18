@@ -1,3 +1,4 @@
+import phaseTable from "../persistence/Migrations/074_AgentPhaseDemand.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId, OrchestrationEvent } from "@t3tools/contracts";
@@ -34,6 +35,8 @@ const fixture = Effect.gen(function* () {
   yield* TestClock.setTime(10000);
   const sql = yield* SqlClient.SqlClient;
   yield* createAdmission;
+  yield* phaseTable;
+  yield* sql`CREATE TABLE manager_phases(request_id,next_worker_id,source_json)`;
   yield* sql`CREATE TABLE projection_threads(thread_id,project_id)`;
   yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY, aggregate_kind,stream_id,event_type,metadata_json,payload_json)`;
   for (const id of ["alpha", "beta"])

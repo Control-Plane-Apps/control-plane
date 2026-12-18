@@ -1158,7 +1158,7 @@ export const make = Effect.gen(function* () {
         const decision = yield* sql.withTransaction(
           Effect.gen(function* () {
             if (!admission || !Object.hasOwn(admission, "inspectPhase"))
-              return yield* inspect(projectId);
+              return yield* inspect(projectId, source.backlog?.nextPhase);
             const claim = yield* pendingPhaseClaim(sql, {
               requestId: id,
               projectId,
@@ -1166,7 +1166,7 @@ export const make = Effect.gen(function* () {
               destinationId: phase.destination_id,
               targetId,
             });
-            if (!claim) return yield* inspect(projectId);
+            if (!claim) return yield* inspect(projectId, source.backlog?.nextPhase);
             const blocked = yield* phases.reason(id);
             if (blocked !== null) return { reason: blocked };
             const [route] = yield* sql<{
@@ -1176,11 +1176,14 @@ export const make = Effect.gen(function* () {
             WHERE q.request_id=${id} AND t.project_id=q.project_id AND q.action=${phase.action}
               AND q.source_json=${phase.source_json}`;
             if (!route) return { reason: "Manager or route unavailable" };
-            return yield* admission.inspectPhase({
-              ...claim,
-              workerId: targetId,
-              peerProjectId: route.project_id,
-            });
+            return yield* admission.inspectPhase(
+              {
+                ...claim,
+                workerId: targetId,
+                peerProjectId: route.project_id,
+              },
+              source.backlog?.nextPhase,
+            );
           }),
         );
         if ("reason" in decision) return yield* phases.block(id, decision.reason);
