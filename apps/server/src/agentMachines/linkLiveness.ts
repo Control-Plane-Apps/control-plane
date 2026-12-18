@@ -4,17 +4,21 @@
  * stalled local event loop (a long SQLite write, a sync spawn, a big decode)
  * makes a healthy peer look slow. After such a stall Node runs the expired
  * timeout timer before it reads the response that already arrived, so the
- * timeout is certain. Those timeouts say nothing about the peer.
+ * timeout is certain. Those timeouts say nothing about the peer. The same
+ * holds when libuv's thread pool is saturated: the loop stays responsive, but
+ * DNS lookups, file reads and the token read queue behind the busy threads.
  *
  * @module linkLiveness
  */
+// @effect-diagnostics nodeBuiltinImport:off - probes libuv's thread pool directly.
 import * as Context from "effect/Context";
+import * as NodeFS from "node:fs";
 
 /** Consecutive real misses before a machine counts as down. */
 export const MISSES_TO_DOWN = 3;
 /** Consecutive answers before a down machine counts as up again. */
 export const ANSWERS_TO_UP = 2;
-/** Local event-loop stall during a timed-out call that makes the timeout inconclusive. */
+/** Local stall during a timed-out call that makes the timeout inconclusive. */
 export const LOCAL_STALL_INCONCLUSIVE_MS = 1_000;
 
 export interface LinkLiveness {
@@ -55,15 +59,30 @@ export function classifyMiss(kind: string, localStallMs: number): LinkObservatio
 }
 
 const SAMPLE_PERIOD_MS = 100;
+/** A thread pool probe slower than this is lag; a free pool answers in well under 1 ms. */
+const POOL_PROBE_BASELINE_MS = 50;
 let lastTickAt = 0;
 let stalledMs = 0;
 let sampler: ReturnType<typeof setInterval> | undefined;
+let poolLagMs = 0;
+let poolProbeStartedAt: number | undefined;
+
+/** One fs.stat at a time through the thread pool; its wait beyond the baseline is lag. */
+function probePool() {
+  const startedAt = performance.now();
+  poolProbeStartedAt = startedAt;
+  NodeFS.stat("/", () => {
+    poolLagMs += Math.max(0, performance.now() - startedAt - POOL_PROBE_BASELINE_MS);
+    poolProbeStartedAt = undefined;
+    setTimeout(probePool, SAMPLE_PERIOD_MS).unref?.();
+  });
+}
 
 /**
- * Total time this process's event loop has run late, in ms, since the first
- * call. Subtract two readings to get the stall during an operation. A tick
- * that is due now but has not run yet counts too, so a reading taken right
- * after a long block already includes it.
+ * Total time, in ms since the first call, that this process ran late: event
+ * loop ticks that fired late plus thread pool probes that waited. Subtract two
+ * readings to get the stall during an operation. A tick due now and a probe
+ * still waiting count too, so a reading taken right after a stall includes it.
  */
 export function localStallMs(): number {
   const now = performance.now();
@@ -75,8 +94,15 @@ export function localStallMs(): number {
       lastTickAt = at;
     }, SAMPLE_PERIOD_MS);
     sampler.unref?.();
+    probePool();
   }
-  return stalledMs + Math.max(0, now - lastTickAt - SAMPLE_PERIOD_MS);
+  const pending = poolProbeStartedAt === undefined ? 0 : now - poolProbeStartedAt;
+  return (
+    stalledMs +
+    Math.max(0, now - lastTickAt - SAMPLE_PERIOD_MS) +
+    poolLagMs +
+    Math.max(0, pending - POOL_PROBE_BASELINE_MS)
+  );
 }
 
 /** The stall meter peer calls read; tests replace it to simulate a slow home. */

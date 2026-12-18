@@ -1,7 +1,10 @@
+import * as NodeCrypto from "node:crypto";
+
 import { describe, expect, it } from "@effect/vitest";
 
 import {
   ANSWERS_TO_UP,
+  LOCAL_STALL_INCONCLUSIVE_MS,
   LINK_UP,
   MISSES_TO_DOWN,
   classifyMiss,
@@ -59,5 +62,37 @@ describe("localStallMs", () => {
     // Once the sampler catches up, the stall it recorded stays counted.
     await new Promise((resolve) => setTimeout(resolve, 150));
     expect(localStallMs() - before).toBeGreaterThanOrEqual(150);
+  });
+
+  it("counts a saturated thread pool while the event loop stays free", async () => {
+    localStallMs();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    // Occupy every libuv pool thread for over a second, as slow DNS or a stalled disk would.
+    const probe = performance.now();
+    NodeCrypto.pbkdf2Sync("x", "y", 20_000, 64, "sha512");
+    const iterations = Math.ceil((20_000 * 2_500) / Math.max(1, performance.now() - probe));
+    const threads = Number(process.env.UV_THREADPOOL_SIZE ?? 4);
+    const before = localStallMs();
+    const startedAt = performance.now();
+    const loopLate: number[] = [];
+    let last = performance.now();
+    const ticker = setInterval(() => {
+      const at = performance.now();
+      loopLate.push(at - last - 50);
+      last = at;
+    }, 50);
+    await Promise.all(
+      Array.from(
+        { length: threads },
+        () =>
+          new Promise((resolve) => NodeCrypto.pbkdf2("x", "y", iterations, 64, "sha512", resolve)),
+      ),
+    );
+    clearInterval(ticker);
+    const saturatedMs = performance.now() - startedAt;
+    expect(saturatedMs).toBeGreaterThanOrEqual(LOCAL_STALL_INCONCLUSIVE_MS);
+    expect(Math.max(...loopLate)).toBeLessThan(200);
+    // The probe waits behind the busy threads for nearly the whole time.
+    expect(localStallMs() - before).toBeGreaterThanOrEqual(saturatedMs - 300);
   });
 });
