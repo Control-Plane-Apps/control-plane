@@ -61,6 +61,10 @@ function fixture() {
     creates: 0,
     published: false,
     wait: false,
+    waitBuild: false,
+    uncertainLinux: false,
+    acquisitions: new Set<string>(),
+    runs: [] as string[],
     losePublish: false,
     loseInstall: false,
     stop: false,
@@ -107,12 +111,15 @@ function fixture() {
     },
   };
   const leases = new Set<string>();
-  const run = () =>
+  const run = (wait?: (reason: string) => Promise<void>) =>
     runJob(
       directory,
       async (r) => {
         const { phase, action } = r;
         if (action === "acquire") {
+          expect(state.acquisitions.has(r.acquisition)).toBe(false);
+          state.acquisitions.add(r.acquisition);
+          if (phase === "build" && state.waitBuild) return { status: "waiting", reason: "CPU" };
           if (phase === "upload") {
             expect(leases.size).toBe(0);
             expect(r.incrementalBytes + r.residentBytes).toBe(2 ** 30);
@@ -127,6 +134,11 @@ function fixture() {
           leases.add(phase);
         }
         if (action === "release") leases.delete(phase);
+        if (action === "run") {
+          state.runs.push(phase);
+          if (phase === "prepareLinux" && state.uncertainLinux)
+            return { status: "uncertain", reason: "unknown build outcome" };
+        }
         if (action === "inspect" && !(phase === "install" && state.installed))
           return { status: "missing" };
         if (phase === "install" && action === "run") {
@@ -153,6 +165,7 @@ function fixture() {
       },
       remote,
       () => {},
+      wait,
     );
   return {
     directory,
@@ -244,4 +257,56 @@ it("does not retry an uncertain create or adopt a replacement release", async ()
   f.state.id = "R2";
   await expect(f.run()).rejects.toThrow("identity changed");
   expect(f.state.promotions).toBe(0);
+});
+
+it("reconsiders multiple capacity waits in one invocation without replaying successful work", async () => {
+  using f = fixture();
+  f.state.waitBuild = true;
+  f.state.wait = true;
+  const waits: string[] = [];
+  await f.run(async (details) => {
+    expect(f.leases.size).toBe(0);
+    const { phase, reason } = JSON.parse(details);
+    waits.push(reason);
+    if (phase === "build") f.state.waitBuild = false;
+    if (waits.length === 3) f.state.wait = false;
+    expect(waits.length).toBeLessThanOrEqual(3);
+  });
+  expect(waits).toEqual(["CPU", "pressure", "pressure"]);
+  expect(f.state.runs).toEqual(["checks", "prepareLinux", "build", "distribute", "install"]);
+  expect(f.state.creates).toBe(1);
+  expect(f.state.promotions).toBe(1);
+  expect(f.state.installs).toBe(1);
+  expect(f.leases.size).toBe(0);
+});
+
+it("honors Stop and hold during a wait before reacquiring capacity", async () => {
+  for (const marker of ["STOP", "HOLD"]) {
+    using f = fixture();
+    f.state.wait = true;
+    let attempts = 0;
+    await expect(
+      f.run(async () => {
+        attempts = f.state.acquisitions.size;
+        NodeFS.writeFileSync(NodePath.join(f.directory, marker), "");
+        f.state.wait = false;
+      }),
+    ).rejects.toThrow(marker === "STOP" ? "stopped" : "paused");
+    expect(f.state.acquisitions.size).toBe(attempts);
+    expect(f.state.creates).toBe(0);
+    expect(f.leases.size).toBe(0);
+  }
+});
+
+it("pauses on an uncertain parallel build even when the other build is waiting", async () => {
+  using f = fixture();
+  f.state.waitBuild = true;
+  f.state.uncertainLinux = true;
+  await expect(
+    f.run(async () => {
+      throw Error("unexpected retry");
+    }),
+  ).rejects.toThrow("unknown build outcome");
+  expect(f.leases.size).toBe(0);
+  expect(f.state.runs).toEqual(["checks", "prepareLinux"]);
 });

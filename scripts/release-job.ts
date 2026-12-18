@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Put a Scope in scope.json under ~/.control-plane-releases/Control-Plane-Apps/control-plane/VERSION.
 // Run from the approved checkout with node scripts/release-job.ts run DIRECTORY.
-// Repeat after a wait or restart. A supervisor can invoke pause or stop in
+// Capacity waits resume automatically. Rerun after a restart. A supervisor can invoke pause or stop in
 // another process. Remove HOLD to resume a pause. Stop is terminal.
 // The trusted adapter runs checks and the signed build (with --skip-github),
 // places verified files in DIRECTORY/artifacts and owns host-specific actions.
@@ -9,6 +9,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - External job runner, independent of Electron.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
+import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
@@ -132,11 +133,19 @@ export function verifySource(scope: Scope) {
   }
 }
 
+class CapacityWait extends Error {}
+
+async function waitForCapacity(reason: string) {
+  console.error("Release waiting for capacity", reason);
+  await NodeTimersPromises.setTimeout(5000);
+}
+
 export async function runJob(
   directory: string,
   adapter: Adapter = execute,
   remote = github(FORK_GITHUB_REPOSITORY),
   checkSource = verifySource,
+  wait?: (reason: string) => Promise<void>,
 ) {
   const file = NodePath.join(directory, "scope.json");
   const raw = NodeFS.readFileSync(file, "utf8");
@@ -200,8 +209,11 @@ export async function runJob(
         try {
           const reply = await request(phase, "acquire");
           j.save("capacity:" + phase, JSON.stringify({ estimate: scope.peaks[phase], ...reply }));
-          if (reply.status !== "done")
-            throw Error(JSON.stringify({ phase, estimate: scope.peaks[phase], ...reply }));
+          if (reply.status !== "done") {
+            const details = JSON.stringify({ phase, estimate: scope.peaks[phase], ...reply });
+            if (reply.status === "waiting") throw new CapacityWait(details);
+            throw Error(details);
+          }
           j.guard();
           if (action) {
             j.save(phase, "intent");
@@ -258,13 +270,31 @@ export async function runJob(
       j.guard();
       if (j.get("install") === "done") return;
       checkSource(scope);
-      await phaseRun("checks");
+      // Keep the writer lock while sleeping, but never a capacity lease. Only
+      // acquisition waits are retryable. An uncertain sibling takes precedence.
+      const advance = async (...batch: (() => Promise<void>)[]) => {
+        for (;;) {
+          const results = await Promise.allSettled(batch.map((run) => run()));
+          let pending: CapacityWait | undefined;
+          for (const result of results) {
+            if (result.status === "fulfilled") continue;
+            if (!(result.reason instanceof CapacityWait)) throw result.reason;
+            pending = result.reason;
+          }
+          if (!pending) return;
+          j.guard();
+          if (!wait) throw pending;
+          await wait(pending.message);
+          j.guard();
+          checkSource(scope);
+        }
+      };
+      await advance(() => phaseRun("checks"));
       checkSource(scope);
-      const builds = await Promise.allSettled([
-        phaseRun("build"),
-        ...(scope.linux ? [phaseRun("prepareLinux")] : []),
-      ]);
-      for (const result of builds) if (result.status === "rejected") throw result.reason;
+      await advance(
+        () => phaseRun("build"),
+        ...(scope.linux ? [() => phaseRun("prepareLinux")] : []),
+      );
       const publication = async (journal: Journal, verifyOnly: boolean) => {
         checkSource(scope);
         const output = NodePath.join(directory, "artifacts");
@@ -280,10 +310,10 @@ export async function runJob(
         };
         await publish(p, journal, remote, verifyOnly);
       };
-      await phaseRun("upload", () => publication(j, false));
-      await phaseRun("verify", () => publication(j, true));
-      await phaseRun("distribute");
-      await phaseRun("install");
+      await advance(() => phaseRun("upload", () => publication(j, false)));
+      await advance(() => phaseRun("verify", () => publication(j, true)));
+      await advance(() => phaseRun("distribute"));
+      await advance(() => phaseRun("install"));
     },
     file,
   );
@@ -311,7 +341,7 @@ if (import.meta.main) {
       throw Error(
         "Use the shared publication directory under ~/.control-plane-releases/Control-Plane-Apps/control-plane/VERSION",
       );
-    await runJob(directory);
+    await runJob(directory, execute, github(FORK_GITHUB_REPOSITORY), verifySource, waitForCapacity);
   } else
     NodeFS.writeFileSync(NodePath.join(directory, command === "stop" ? "STOP" : "HOLD"), command!, {
       flush: true,
