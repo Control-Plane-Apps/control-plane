@@ -1,7 +1,7 @@
 import { Pressable, ScrollView, View, useWindowDimensions } from "react-native";
 import Animated, { FadeIn, SlideInDown } from "react-native-reanimated";
 
-import { SymbolView } from "../../components/AppSymbol";
+import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { AppText as Text } from "../../components/AppText";
 import { OverlayPortal } from "../../components/OverlayPortal";
 import {
@@ -49,17 +49,17 @@ export function AccountsSheet(props: {
           <View className="w-11" />
           <Text
             accessibilityRole="header"
-            className="flex-1 text-center text-[17px] leading-[22px] font-t3-semibold text-foreground"
+            className="flex-1 text-center text-row font-t3-semibold text-foreground"
           >
             Accounts
           </Text>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Close"
-            className="size-11 items-center justify-center rounded-full border border-border-subtle bg-card active:opacity-70"
+            className="size-11 items-center justify-center rounded-full border border-hairline bg-card active:opacity-70"
             onPress={props.onClose}
           >
-            <SymbolView name="xmark" size={16} tintColorClassName="accent-icon" type="monochrome" />
+            <AppGlyph name="close" size={19} colorClassName="accent-icon" />
           </Pressable>
         </View>
         <ScrollView
@@ -77,12 +77,12 @@ export function AccountsSheet(props: {
               {section.title ? (
                 <Text
                   accessibilityRole="header"
-                  className="px-4 pb-2 text-[15px] leading-5 text-foreground-muted"
+                  className="px-4 pb-2 text-detail text-foreground-muted"
                 >
                   {section.title}
                 </Text>
               ) : null}
-              <View className="overflow-hidden rounded-[24px] border border-border-subtle bg-card">
+              <View className="overflow-hidden rounded-[24px] border border-hairline bg-card">
                 {section.rows.map((row) => (
                   <AccountRow
                     key={row.account.key}
@@ -125,7 +125,7 @@ function AccountRow(props: {
       />
       <View className="min-w-0 flex-1 flex-row items-center gap-2.5 pr-4">
         <View className="min-w-0 flex-1">
-          <Text className="text-[17px] leading-[22px] text-foreground" numberOfLines={1}>
+          <Text className="text-row text-foreground" numberOfLines={1}>
             {props.label}
           </Text>
           {resets ? (
@@ -135,20 +135,14 @@ function AccountRow(props: {
           ) : null}
         </View>
         <Text
-          className="text-[17px] leading-[22px] tabular-nums text-foreground-secondary"
+          className="text-row tabular-nums text-foreground-secondary"
           style={out ? { color: colors.out } : undefined}
         >
           {percent}
         </Text>
         <View className="w-[19px] items-center">
           {switchable && account.selected ? (
-            <SymbolView
-              name="checkmark"
-              size={16}
-              tintColorClassName="accent-icon"
-              type="monochrome"
-              weight="semibold"
-            />
+            <AppGlyph name="done" size={19} colorClassName="accent-icon" />
           ) : null}
         </View>
       </View>

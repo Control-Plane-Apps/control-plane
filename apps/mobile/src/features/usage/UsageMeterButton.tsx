@@ -3,6 +3,8 @@ import { Pressable, View, type StyleProp, type ViewStyle } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/AppText";
+import { MOBILE_CARD_SHADOW } from "../../lib/typography";
+import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { OverlayPortal } from "../../components/OverlayPortal";
 import { type MeterProvider, meterSummary, shortDuration } from "./usageMeter";
 import { UsageRings } from "./UsageRings";
@@ -18,6 +20,12 @@ const MAX_RINGS = 4;
 export function UsageMeterButton(props: { readonly style?: StyleProp<ViewStyle> }) {
   const { providers } = useUsageMeter();
   const [open, setOpen] = useState(false);
+  const { themeAppearance } = useAppearancePreferences();
+  const cardShadow = {
+    shadowOffset: MOBILE_CARD_SHADOW.shadowOffset,
+    shadowRadius: MOBILE_CARD_SHADOW.shadowRadius,
+    ...MOBILE_CARD_SHADOW[themeAppearance === "dark" ? "dark" : "light"],
+  };
   if (providers.length === 0) return null;
   const rings = providers.slice(0, MAX_RINGS);
   return (
@@ -26,8 +34,8 @@ export function UsageMeterButton(props: { readonly style?: StyleProp<ViewStyle> 
         accessibilityRole="button"
         accessibilityLabel={`Usage. ${meterSummary(rings)}`}
         accessibilityState={{ expanded: open }}
-        className="size-11 items-center justify-center rounded-full border border-border-subtle bg-card active:opacity-70"
-        style={props.style}
+        className="size-11 items-center justify-center rounded-full border border-hairline bg-card active:opacity-70"
+        style={[cardShadow, props.style]}
         onPress={() => setOpen(true)}
       >
         <UsageRings size={24} rings={rings} />
@@ -58,7 +66,7 @@ export function UsageCard(props: {
       <View
         accessibilityViewIsModal
         accessibilityLabel="Usage"
-        className="absolute gap-[18px] rounded-[28px] border border-border-subtle bg-card px-5 py-[18px]"
+        className="absolute gap-[18px] rounded-[28px] border border-hairline bg-card px-5 py-[18px]"
         style={{
           left: 16,
           right: 16,
