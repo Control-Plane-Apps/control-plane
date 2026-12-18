@@ -160,6 +160,8 @@ export interface ThreadDetailScreenProps {
   readonly renderFeedEntryAccessory?: ThreadFeedProps["renderEntryAccessory"];
   /** Drawn right above the composer (the Assistant's Needs-you pill). */
   readonly composerPlaceholder?: string;
+  /** iPhone: extra space under the composer for a bar drawn below it (the Assistant's tab bar). */
+  readonly composerBottomLift?: number;
   /** After the last message: a coordinator's proposed tasks, a thread's linked task. */
   readonly feedFooter?: ReactElement | null;
   readonly environmentId: EnvironmentId;
@@ -341,10 +343,11 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   // On iPhone keep the safe area in the measured dock. Translate it below
   // the keyboard as it opens, so the card follows the keyboard frame.
   const phoneComposer = Platform.OS === "ios" && !Platform.isPad;
-  const keyboardDockOffset = phoneComposer ? insets.bottom : 0;
+  const composerLift = phoneComposer ? (props.composerBottomLift ?? 0) : 0;
+  const keyboardDockOffset = phoneComposer ? insets.bottom + composerLift : 0;
   const { progress: keyboardProgress } = useReanimatedKeyboardAnimation();
   const composerBottomInset = phoneComposer
-    ? insets.bottom
+    ? insets.bottom + composerLift
     : (Platform.OS === "android" ? isKeyboardVisible : composerExpanded || composerFocused)
       ? 0
       : Math.max(insets.bottom, 12);

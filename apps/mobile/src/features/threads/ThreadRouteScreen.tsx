@@ -83,6 +83,7 @@ import { terminalDebugLog } from "../terminal/terminalDebugLog";
 import { ThreadDetailScreen, type ThreadDetailScreenProps } from "./ThreadDetailScreen";
 import { AssistantHeaderTitle } from "../assistant/AssistantHeaderTitle";
 import { useAssistantScreen } from "../assistant/useAssistantScreen";
+import { PHONE_TAB_BAR_COMPOSER_LIFT, PhoneTabBar } from "../layout/PhoneTabBar";
 import {
   ThreadGitControls,
   useThreadGitCenterHeaderItems,
@@ -1246,6 +1247,7 @@ function ThreadRouteContent(
             feedListHeader={assistantScreen?.listHeader}
             renderFeedEntryAccessory={renderFeedEntryAccessory}
             composerPlaceholder={assistantScreen?.composerPlaceholder}
+            composerBottomLift={assistantScreen?.showTabBar ? PHONE_TAB_BAR_COMPOSER_LIFT : 0}
             feedFooter={<ThreadTasksFooter threadId={selectedThread.id} />}
             environmentId={selectedThread.environmentId}
             projectWorkspaceRoot={selectedThreadProject?.workspaceRoot ?? null}
@@ -1294,6 +1296,7 @@ function ThreadRouteContent(
           showGitControls,
           assistantHeader.iosItems,
           assistantScreen?.iosRightItems ?? null,
+          assistantScreen?.iosLeftItems ?? null,
         ]}
         options={{
           // Android draws its own in-flow header (AndroidScreenHeader below);
@@ -1324,11 +1327,13 @@ function ThreadRouteContent(
           // Split view always uses its custom left items.
           unstable_headerLeftItems:
             Platform.OS === "ios"
-              ? layout.usesSplitView
-                ? () => splitLeftHeaderItems
-                : canGoBack
-                  ? undefined
-                  : () => compactHomeHeaderItems
+              ? assistantScreen !== null && assistantScreen.iosLeftItems.length > 0
+                ? () => [...assistantScreen.iosLeftItems]
+                : layout.usesSplitView
+                  ? () => splitLeftHeaderItems
+                  : canGoBack
+                    ? undefined
+                    : () => compactHomeHeaderItems
               : undefined,
           // Search lives in the persistent sidebar, so the split header keeps
           // the git controls on the RIGHT (no center items — center space is
@@ -1399,6 +1404,8 @@ function ThreadRouteContent(
           !usesNativeHeaderGlass &&
           assistantHeader.compactProjectItems === null,
       )}
+      {assistantScreen?.showTabBar ? <PhoneTabBar current="assistant" /> : null}
+      {assistantScreen?.menu}
     </>
   );
 }
