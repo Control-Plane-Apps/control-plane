@@ -2566,7 +2566,6 @@ describe("RemoteAgentBridge machine health", () => {
             thread?: Partial<OrchestrationThreadShell>;
           }> = [
             { record: { workspaceRoot: "/moved" } },
-            { record: { workspaceRoot: null } },
             { record: { waitId: "remote-1:2026-12-02T19:38:31Z" } },
             { record: { waitId: "01234567-89ab-cdef-0123-456789abcdef" } },
             { record: { stoppingAt: TEST_NOW } },
@@ -2600,6 +2599,99 @@ describe("RemoteAgentBridge machine health", () => {
             yield* bridge.pollOnce;
             expect(Option.getOrThrow(yield* store.get("remote-1")).waitId).toBe(waitId);
           }
+        }),
+      );
+    }),
+  );
+
+  it.effect("recovers an outage hold with no recorded root only once the thread is idle", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          const waitId = "remote-1:1796240311000";
+          // The root is recorded at create; a probe that failed then leaves none.
+          yield* seed(h, { workspaceRoot: null, waitId });
+          h.peer.state.workspaceIdle = false;
+          yield* bridge.pollOnce;
+          expect(Option.getOrThrow(yield* store.get("remote-1")).waitId).toBe(waitId);
+          h.peer.state.workspaceIdle = true;
+          yield* bridge.pollOnce;
+          expect(Option.getOrThrow(yield* store.get("remote-1"))).toMatchObject({
+            waitId: null,
+            lastResumedWaitId: waitId,
+            workspaceRoot: "/work/acme",
+          });
+        }),
+      );
+    }),
+  );
+
+  it.effect("clears a verified checkpoint hold and delivers its queue once", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          const checkpoint = { root: "/work/acme", branch: "main", commit: "a".repeat(40) };
+          // A send that could not verify its resume checkpoint held with an ISO time.
+          const waitId = "remote-1:2026-12-18T20:07:00.000Z";
+          yield* seed(h, {
+            inFlight: null,
+            waitId,
+            workspaceRoot: "/work/acme",
+            workspaceCheckpoint: checkpoint,
+            queuedSends: [
+              { messageId: "queued", text: "Finish.", replyTo: "coordinator", queuedAt: TEST_NOW },
+            ],
+          });
+          // A slow answer keeps the hold and sends nothing.
+          h.peer.state.workspaceTimeouts = 1;
+          yield* bridge.pollOnce;
+          expect(Option.getOrThrow(yield* store.get("remote-1")).waitId).toBe(waitId);
+          expect(h.peer.commands).toEqual([]);
+          yield* bridge.pollOnce;
+          yield* bridge.pollOnce;
+          expect(Option.getOrThrow(yield* store.get("remote-1"))).toMatchObject({
+            waitId: null,
+            lastResumedWaitId: waitId,
+            queuedSends: [],
+          });
+          const starts = h.peer.commands.filter((c) => c.type === "thread.turn.start");
+          expect(starts).toHaveLength(1);
+        }),
+      );
+    }),
+  );
+
+  it.effect("keeps a checkpoint hold during Stop, a pending result or a moved branch", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          const waitId = "remote-1:2026-12-18T20:07:00.000Z";
+          const checkpoint = { root: "/work/acme", branch: "main", commit: "a".repeat(40) };
+          for (const record of [
+            { stoppingAt: TEST_NOW },
+            { inFlight: request() },
+            { workspaceCheckpoint: { ...checkpoint, branch: "feature" } },
+          ]) {
+            yield* seed(h, {
+              inFlight: null,
+              waitId,
+              workspaceRoot: "/work/acme",
+              workspaceCheckpoint: checkpoint,
+              ...record,
+            });
+            yield* bridge.pollOnce;
+            expect(Option.getOrThrow(yield* store.get("remote-1")).waitId).toBe(waitId);
+          }
+          expect(h.peer.commands.filter((c) => c.type === "thread.turn.start")).toEqual([]);
         }),
       );
     }),

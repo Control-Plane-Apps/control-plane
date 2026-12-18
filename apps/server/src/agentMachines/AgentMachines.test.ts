@@ -106,6 +106,8 @@ interface PeerState {
   /** The shell answer takes this long; runs `onShell` when the request arrives. */
   shellDelayMs: number;
   onShell: (() => void) | null;
+  /** The agent workspace route answers with this status. */
+  workspaceStatus: number;
 }
 
 /** One linked machine answering the routes the service uses; every request is recorded. */
@@ -131,6 +133,7 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
     renewSeen: null,
     shellDelayMs: 0,
     onShell: null,
+    workspaceStatus: 200,
     ...overrides,
   };
   const requests: Array<{
@@ -225,7 +228,7 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
       }
       if (url.pathname === "/api/agent-machine/retire") return answer(200, { revoked: true });
       if (url.pathname === "/api/orchestration/projects/peer-project/agents/remote-1/workspace") {
-        return answer(200, { workspace: state.workspace, idle: state.idle });
+        return answer(state.workspaceStatus, { workspace: state.workspace, idle: state.idle });
       }
       if (
         state.codexReady &&
@@ -970,7 +973,7 @@ describe("AgentMachines.manage unlink and check", () => {
   it.effect(
     "requires a fresh matching branch, commit, root and idle origin to release one sleep hold",
     () => {
-      const peer = makePeer();
+      const peer = makePeer({ threads: [makePeerThread("remote-1")] });
       const h = harness({ placement: linkedMini, peer });
       return h.run(
         Effect.gen(function* () {
@@ -1017,6 +1020,43 @@ describe("AgentMachines.manage unlink and check", () => {
     },
   );
 
+  it.effect("refresh clears verified holds and lists only agents that can still resume", () => {
+    const peer = makePeer({ threads: [makePeerThread("remote-1")] });
+    const h = harness({ placement: linkedMini, peer });
+    return h.run(
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        const store = yield* RemoteAgentStore;
+        yield* storeToken();
+        const checkpoint = { ...peer.state.workspace };
+        const waitId = "remote-1:2026-12-18T20:07:00.000Z";
+        const held = makeRecord({ machineId: "env-mini", workspaceCheckpoint: checkpoint, waitId });
+        // A removed machine and a finished thread have nothing left to resume.
+        const removed = makeRecord({ threadId: "gone-1", machineId: "env-nickpc", waitId: "w" });
+        const finished = makeRecord({ threadId: "done-1", machineId: "env-mini", waitId: "w" });
+        yield* store.put(removed);
+        yield* store.put(finished);
+
+        // A failed check names the failure instead of asking to wake the machine.
+        yield* store.put(held);
+        peer.state.workspaceStatus = 404;
+        const failed = (yield* machines.manage({ action: "check" })).waitingAgents;
+        expect(failed?.map((agent) => agent.threadId)).toEqual(["remote-1"]);
+        expect(failed?.[0]?.detail).toContain("Could not check Mac Mini");
+        expect(Option.getOrThrow(yield* store.get("remote-1")).waitId).toBe(waitId);
+
+        peer.state.workspaceStatus = 200;
+        const refreshed = yield* machines.manage({ action: "check" });
+        expect(refreshed.waitingAgents).toEqual([]);
+        expect(Option.getOrThrow(yield* store.get("remote-1"))).toMatchObject({
+          waitId: null,
+          lastResumedWaitId: waitId,
+          resumeCheckpoint: checkpoint,
+        });
+      }),
+    );
+  });
+
   const ordinarySend = {
     messageId: "ordinary",
     text: "Continue",
@@ -1053,6 +1093,7 @@ describe("AgentMachines.manage unlink and check", () => {
           waitId,
         });
         const threadId = manager.threadId;
+        h.peer.state.threads = [makePeerThread(threadId)];
         for (const phase of [
           null,
           "prepared",

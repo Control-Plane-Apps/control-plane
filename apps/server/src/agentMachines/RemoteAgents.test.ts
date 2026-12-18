@@ -2492,6 +2492,38 @@ describe("RemoteAgents.send and startQueued", () => {
       }),
   );
 
+  it.effect("does not hold an agent when its workspace check times out after a resume", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      const record = makeRecord({
+        resumeCheckpoint: { root: "/work/acme", branch: "main", commit: "a".repeat(40) },
+        queuedSends: [
+          { messageId: "queued", text: "Finish.", replyTo: "coordinator", queuedAt: TEST_NOW },
+        ],
+      });
+      peer.state.workspaceTimeouts = 1;
+      yield* run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const agents = yield* RemoteAgents;
+          yield* store.put(record);
+          const view = makePeerThread(record.threadId);
+          // The machine is up but this machine stalled past the probe timeout.
+          expect((yield* Effect.result(agents.startQueued(record, view)))._tag).toBe("Failure");
+          const after = Option.getOrThrow(yield* store.get(record.threadId));
+          expect(after.waitId ?? null).toBeNull();
+          expect(after.queuedSends).toEqual(record.queuedSends);
+          expect(peer.commands).toEqual([]);
+          // The next pass verifies the workspace and delivers the queued send once.
+          yield* agents.startQueued(after, view);
+          yield* agents.startQueued(Option.getOrThrow(yield* store.get(record.threadId)), view);
+          expect(peer.commands.filter((c) => c.type === "thread.turn.start")).toHaveLength(1);
+          expect(Option.getOrThrow(yield* store.get(record.threadId)).queuedSends).toEqual([]);
+        }),
+      );
+    }),
+  );
+
   it.effect("does not start a queued send while the peer is busy", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();

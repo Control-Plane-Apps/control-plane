@@ -628,6 +628,8 @@ const make = Effect.gen(function* () {
       )
         return yield* placementChanged();
       if (current.resumeCheckpoint) {
+        // A failed check says nothing about the workspace. Fail like any
+        // unreachable send and retry, instead of holding the agent.
         const probe = yield* machines
           .workspace(
             current.machineId,
@@ -636,7 +638,7 @@ const make = Effect.gen(function* () {
             true,
             current.resumeCheckpoint.digest !== undefined,
           )
-          .pipe(Effect.orElseSucceed(() => null));
+          .pipe(Effect.mapError((error) => unavailable(current.machineLabel, error)));
         const reason = resumeBlocker(current.resumeCheckpoint, probe);
         if (reason) {
           if (input.revisionOf) yield* verifyRevisionTarget(current);

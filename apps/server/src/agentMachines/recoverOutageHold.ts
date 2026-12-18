@@ -5,6 +5,7 @@ import * as Option from "effect/Option";
 
 import type { AgentMachinesShape } from "./AgentMachines.ts";
 import type { RemoteAgentStoreShape } from "./RemoteAgentStore.ts";
+import { resumeBlocker } from "./workspaceResume.ts";
 
 export const observedWorkspaceRoot = (probe: AgentWorkspaceProbe | null) =>
   probe?.root ?? probe?.position?.root ?? probe?.workspace?.root ?? null;
@@ -12,36 +13,65 @@ export const observedWorkspaceRoot = (probe: AgentWorkspaceProbe | null) =>
 const originalRoot = (record: RemoteAgentRecord) =>
   record.workspaceRoot ?? record.workspacePosition?.root ?? record.workspaceCheckpoint?.root;
 
+/** Which automatic hold `waitId` names, if any. */
+const holdKind = (record: RemoteAgentRecord) => {
+  const { waitId } = record;
+  const prefix = record.threadId + ":";
+  if (!waitId?.startsWith(prefix)) return null;
+  const suffix = waitId.slice(prefix.length);
+  // Outage holds (also used by 0.0.107) have a decimal epoch suffix.
+  if (/^\d+$/.test(suffix)) return "outage" as const;
+  // A send that could not verify its resume checkpoint holds with an ISO time.
+  if (/^\d{4}-\d{2}-\d{2}T/.test(suffix) && !Number.isNaN(Date.parse(suffix)))
+    return "checkpoint" as const;
+  return null;
+};
+
 /**
- * Called under the agent lock. The outage wait id (also used by 0.0.107)
- * has a decimal epoch suffix. Checkpoint holds use ISO timestamps and
- * handoff recovery rotates to an opaque ID; those remain manual.
+ * Called under the agent lock. Clears an automatic hold once the original
+ * machine answers for the same thread and workspace: an outage hold when the
+ * peer resolves the original root (or, with no root ever recorded, reports the
+ * thread idle), a checkpoint hold when the workspace passes the same check as
+ * a manual resume. Handoff recovery rotates to an opaque ID and stays manual.
  */
 export const recoverOutageHold = Effect.fn("recoverOutageHold")(function* (
-  machines: AgentMachinesShape,
+  machines: Pick<AgentMachinesShape, "workspace">,
   store: RemoteAgentStoreShape,
   record: RemoteAgentRecord,
 ) {
   const { waitId } = record;
-  const prefix = record.threadId + ":";
-  const root = originalRoot(record);
+  const kind = holdKind(record);
   if (
+    !kind ||
+    !waitId ||
     record.preservedMoveWaitId === waitId ||
-    !waitId?.startsWith(prefix) ||
-    !/^\d+$/.test(waitId.slice(prefix.length)) ||
-    !root ||
     record.state !== "open" ||
     record.stoppingAt ||
-    record.handoff
+    record.handoff ||
+    (kind === "checkpoint" && record.inFlight !== null)
   )
     return record;
+  const root = originalRoot(record);
 
   // Refresh the machine identity. The peer verifies the Project and its live
   // thread before resolving this root, including while the turn awaits input.
   const probe = yield* machines
-    .workspace(record.machineId, record.peerProjectId, record.threadId, true)
+    .workspace(
+      record.machineId,
+      record.peerProjectId,
+      record.threadId,
+      true,
+      kind === "checkpoint" && record.workspaceCheckpoint?.digest !== undefined,
+    )
     .pipe(Effect.orElseSucceed(() => null));
-  if (observedWorkspaceRoot(probe) !== root) return record;
+  const observed = observedWorkspaceRoot(probe);
+  if (
+    !probe ||
+    !observed ||
+    (kind === "outage" && (root ? observed !== root : !probe.idle)) ||
+    (kind === "checkpoint" && resumeBlocker(record.workspaceCheckpoint, probe) !== null)
+  )
+    return record;
   return Option.getOrNull(
     yield* store.update(record.threadId, (current) => {
       if (
@@ -50,6 +80,7 @@ export const recoverOutageHold = Effect.fn("recoverOutageHold")(function* (
         current.preservedMoveWaitId === waitId ||
         current.handoff ||
         current.stoppingAt ||
+        (kind === "checkpoint" && current.inFlight !== null) ||
         current.machineId !== record.machineId ||
         current.peerProjectId !== record.peerProjectId ||
         current.homeProjectId !== record.homeProjectId ||
@@ -57,7 +88,13 @@ export const recoverOutageHold = Effect.fn("recoverOutageHold")(function* (
       )
         return current;
       const reachable = Struct.omit(current, ["unreachableSince"]);
-      return { ...reachable, waitId: null, lastResumedWaitId: waitId };
+      return {
+        ...reachable,
+        ...(root ? {} : { workspaceRoot: observed }),
+        ...(kind === "checkpoint" ? { resumeCheckpoint: current.workspaceCheckpoint ?? null } : {}),
+        waitId: null,
+        lastResumedWaitId: waitId,
+      };
     }),
   );
 });

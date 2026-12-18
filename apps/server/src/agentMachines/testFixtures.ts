@@ -173,6 +173,10 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
     needsRelink: false,
     /** Whether the link is still judged up; set it to keep a failing machine up. */
     linkUp: undefined as boolean | undefined,
+    /** Workspace probes that time out before one answers, as during a local stall. */
+    workspaceTimeouts: 0,
+    workspaceProbes: 0,
+    workspaceIdle: true,
   };
 
   const guard = <A>(effect: Effect.Effect<A, PeerError>): Effect.Effect<A, PeerError> =>
@@ -265,9 +269,21 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
         guard(Effect.succeed({ ...base, model: requested ?? base.model }))),
     workspace: () =>
       guard(
-        Effect.succeed({
-          workspace: { root: "/work/acme", branch: "main", commit: "a".repeat(40) },
-          idle: true,
+        Effect.suspend(() => {
+          state.workspaceProbes++;
+          if (state.workspaceTimeouts > 0) {
+            state.workspaceTimeouts--;
+            return Effect.fail(
+              new PeerError({
+                kind: "timeout",
+                detail: "The linked machine did not answer in time.",
+              }),
+            );
+          }
+          return Effect.succeed({
+            workspace: { root: "/work/acme", branch: "main", commit: "a".repeat(40) },
+            idle: state.workspaceIdle,
+          });
         }),
       ),
     thread: threadApi,

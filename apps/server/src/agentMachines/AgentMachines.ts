@@ -93,6 +93,7 @@ import { makeCapacityWaits } from "./capacityWaits.ts";
 import { AgentAdmission, inspectAdmission, type Offer } from "./admission.ts";
 import { isThreadBusy } from "./remoteAgentState.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
+import { recoverOutageHold } from "./recoverOutageHold.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
 import {
   classifyMiss,
@@ -1213,15 +1214,23 @@ const make = Effect.gen(function* () {
                   : "This older handoff has no ownership receipts. Inspect both machines before recovery.",
         } satisfies WaitingAgent;
       }
-      const probe = yield* workspace(
-        agent.machineId,
-        agent.peerProjectId,
-        agent.threadId,
-        true,
-        agent.workspaceCheckpoint?.digest !== undefined,
-      ).pipe(Effect.orElseSucceed(() => null));
+      const probed = yield* Effect.result(
+        workspace(
+          agent.machineId,
+          agent.peerProjectId,
+          agent.threadId,
+          true,
+          agent.workspaceCheckpoint?.digest !== undefined,
+        ),
+      );
+      const probe = probed._tag === "Success" ? probed.success : null;
+      // Only an unreachable machine needs waking. A slow or refused check says so.
       const reason =
-        resumeBlocker(agent.workspaceCheckpoint, probe) ??
+        (probed._tag === "Failure" && probed.failure.kind !== "unreachable"
+          ? probed.failure.kind === "timeout"
+            ? `${agent.machineLabel} did not answer in time. Refresh to check again.`
+            : `Could not check ${agent.machineLabel}: ${probed.failure.detail}`
+          : resumeBlocker(agent.workspaceCheckpoint, probe)) ??
         (agent.inFlight !== null ? "Wait for the outstanding result to be collected." : null);
       const enabled = (yield* placementSettings).machines;
       const destinations =
@@ -1254,15 +1263,47 @@ const make = Effect.gen(function* () {
     });
   const checkedMachines = Effect.gen(function* () {
     const machines = yield* check;
+    const linked = (yield* placementSettings).machines;
     const records = yield* store.list.pipe(Effect.mapError(storeFailure));
+    // Agents on a machine that is no longer linked cannot be resumed or moved here.
+    const held = records.filter(
+      (agent) => agent.state === "open" && agent.waitId && linked[agent.machineId] !== undefined,
+    );
+    // One shell per machine shows which held threads are still live there.
+    const liveThreads = new Map<string, ReadonlySet<string> | null>();
+    for (const machineId of new Set(held.map((agent) => agent.machineId))) {
+      const snapshot = yield* Effect.result(shell(machineId));
+      liveThreads.set(
+        machineId,
+        snapshot._tag === "Success"
+          ? new Set(
+              snapshot.success.threads
+                .filter((thread) => thread.archivedAt === null && thread.settledAt === null)
+                .map((thread) => thread.id),
+            )
+          : null,
+      );
+    }
     const waitingAgents = yield* Effect.forEach(
-      records.flatMap((agent) =>
-        agent.state === "open" && agent.waitId ? [{ agent, waitId: agent.waitId }] : [],
-      ),
-      ({ agent, waitId }) => waitingStatus(agent, waitId),
+      held,
+      (agent) =>
+        Effect.gen(function* () {
+          const live = liveThreads.get(agent.machineId);
+          // A finished or removed thread cannot resume. A handoff archives its source.
+          if (live && !live.has(agent.threadId) && !agent.handoff) return [];
+          // Refresh clears an automatic hold the machine now verifies, as a poll would.
+          const current = live
+            ? yield* withRemoteAgentLock(
+                agent.threadId,
+                recoverOutageHold({ workspace }, store, agent),
+              ).pipe(Effect.mapError(storeFailure))
+            : agent;
+          if (!current?.waitId || current.state !== "open") return [];
+          return [yield* waitingStatus(current, current.waitId)];
+        }),
       { concurrency: 2 },
     );
-    return { machines, waitingAgents };
+    return { machines, waitingAgents: waitingAgents.flat() };
   });
   const resume = (threadId: string, waitId: string) =>
     Effect.gen(function* () {
