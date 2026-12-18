@@ -68,7 +68,7 @@ function usePulseAllowed(): boolean {
 function Line(props: { readonly width: DimensionValue; readonly height: number }) {
   return (
     <View
-      className="bg-subtle-strong"
+      className="bg-skeleton"
       style={{ width: props.width, height: props.height, borderRadius: props.height / 2 }}
     />
   );
