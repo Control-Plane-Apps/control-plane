@@ -4,7 +4,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
 import * as NodeFS from "node:fs";
-import { runJob } from "./release-job.ts";
+import { runJob, type Request } from "./release-job.ts";
 import { forkDesktopReleaseAssetNames } from "./fork-desktop-version.ts";
 import { desktopAssets, type github } from "./lib/fork-publication.ts";
 import { withJournal } from "./lib/release-journal.ts";
@@ -110,11 +110,13 @@ function fixture() {
       if (state.corrupt) NodeFS.writeFileSync(NodePath.join(dest, names[2]!), "corrupt");
     },
   };
+  const requests: Request[] = [];
   const leases = new Set<string>();
   const run = (wait?: (reason: string) => Promise<void>) =>
     runJob(
       directory,
       async (r) => {
+        requests.push(r);
         const { phase, action } = r;
         if (action === "acquire") {
           expect(state.acquisitions.has(r.acquisition)).toBe(false);
@@ -122,7 +124,6 @@ function fixture() {
           if (phase === "build" && state.waitBuild) return { status: "waiting", reason: "CPU" };
           if (phase === "upload") {
             expect(leases.size).toBe(0);
-            expect(r.incrementalBytes + r.residentBytes).toBe(2 ** 30);
             if (state.wait)
               return {
                 status: "waiting",
@@ -173,6 +174,7 @@ function fixture() {
     state,
     assets,
     leases,
+    requests,
     file,
     run,
     [Symbol.dispose]() {
@@ -309,4 +311,47 @@ it("pauses on an uncertain parallel build even when the other build is waiting",
   ).rejects.toThrow("unknown build outcome");
   expect(f.leases.size).toBe(0);
   expect(f.state.runs).toEqual(["checks", "prepareLinux"]);
+});
+
+it("reserves full ordinary, parallel build and remote phase peaks without claim evidence", async () => {
+  using f = fixture();
+  await f.run();
+  const acquired = new Map<string, string>();
+  for (const request of f.requests) {
+    const { phase, action, acquisition } = request;
+    expect(request.residentBytes).toBe(0);
+    expect(request.incrementalBytes).toBe(request.scope.peaks[phase].bytes);
+    if (action === "acquire") acquired.set(phase, acquisition);
+    expect(acquisition).toBe(acquired.get(phase));
+  }
+  expect([...acquired.keys()].sort()).toEqual([
+    "build",
+    "checks",
+    "distribute",
+    "install",
+    "prepareLinux",
+    "upload",
+    "verify",
+  ]);
+});
+
+it("does not reconsider a wait until release of its exact claim is confirmed", async () => {
+  using f = fixture();
+  const tokens: string[] = [];
+  await expect(
+    runJob(
+      f.directory,
+      async ({ action, acquisition }) => {
+        tokens.push(acquisition);
+        return { status: action === "acquire" ? "waiting" : "uncertain" };
+      },
+      undefined,
+      () => {},
+      async () => {
+        throw Error("unexpected retry");
+      },
+    ),
+  ).rejects.toThrow("Capacity release unconfirmed");
+  expect(tokens).toHaveLength(2);
+  expect(tokens[0]).toBe(tokens[1]);
 });

@@ -175,8 +175,6 @@ export async function runJob(
     raw,
     async (j) => {
       const request = (phase: Phase, action: Request["action"]) => {
-        // The parallel Linux build cannot claim the desktop runner's resident memory.
-        const residentBytes = phase === "prepareLinux" ? 0 : process.memoryUsage().rss;
         const acquisition = j.get("acquisition:" + phase);
         if (!acquisition) throw Error("Cannot reconcile unscoped capacity claim");
         return adapter({
@@ -188,8 +186,9 @@ export async function runJob(
           directory,
           scope,
           verifiedPublic: j.get("verifiedPublic"),
-          residentBytes,
-          incrementalBytes: Math.max(0, scope.peaks[phase].bytes - residentBytes),
+          // Runner RSS is not verified resident usage for this claim on its destination.
+          residentBytes: 0,
+          incrementalBytes: scope.peaks[phase].bytes,
         });
       };
       const release = async (phase: Phase) => {
