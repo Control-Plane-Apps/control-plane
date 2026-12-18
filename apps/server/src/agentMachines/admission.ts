@@ -186,6 +186,7 @@ export const makeAdmission = Effect.gen(function* () {
     role: ExecutionRole | "discovery" = "worker",
     capture?: (raw: string, snapshot: CheckSnapshot, authority?: string) => void,
     reserved?: {
+      estimated: boolean;
       original: string;
       authority: string | undefined;
       threadId: string;
@@ -205,7 +206,10 @@ export const makeAdmission = Effect.gen(function* () {
       if (reserved && otherClaims.length !== claims.length - 1)
         return { reason: "missing destination reservation" } as const;
       if (controller) {
-        const prior = observed.get(projectId);
+        // Provider observations describe other running turns. Use them to size
+        // unknown work only. An explicit forecast covers this start's growth.
+        const estimated = reserved?.estimated ?? (estimate !== undefined);
+        const prior = estimated ? undefined : observed.get(projectId);
         const demand = {
           bytes: Math.max(initialDemand.bytes, prior?.bytes ?? 0, estimate?.bytes ?? 0),
           millicores: Math.max(
@@ -263,7 +267,7 @@ export const makeAdmission = Effect.gen(function* () {
         };
         const sample = {
           ...answer,
-          projects: { [projectId]: peak },
+          projects: { [projectId]: estimated ? initialDemand : peak },
           accounted: answer.accounted ?? {},
         };
         const result = evaluateCapacity(
@@ -457,9 +461,10 @@ export const makeAdmission = Effect.gen(function* () {
         return "Previous agent turn has not drained.";
       let revision = "";
       let authority: string | undefined;
+      const forecast = original ?? estimate;
       const decision = existing
         ? { peak: { bytes: existing.peak_bytes, millicores: existing.peak_millicores } }
-        : yield* checkCapacity(projectId, original ?? estimate, role, (raw, _snapshot, gate) => {
+        : yield* checkCapacity(projectId, forecast, role, (raw, _snapshot, gate) => {
             authority = gate;
             revision = raw;
           });
@@ -472,6 +477,7 @@ export const makeAdmission = Effect.gen(function* () {
       // expired offer, or an increase beyond the amount actually reserved.
       return (hold: HoldGate) =>
         checkCapacity(projectId, decision.peak, role, undefined, {
+          estimated: forecast !== undefined,
           original: revision,
           authority,
           threadId,

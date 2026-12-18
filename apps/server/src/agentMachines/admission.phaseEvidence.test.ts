@@ -423,6 +423,46 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("charges an estimated start once alongside a larger Project provider", () =>
+  Effect.gen(function* () {
+    const { open } = yield* fixture;
+    const measured = { bytes: 3256 * 1024 ** 2, millicores: 3000 };
+    const review = { workload: "review", ...initialDemand };
+    const requests: Array<typeof initialDemand> = [];
+    const direct = Effect.provideService(DestinationController, (request) =>
+      Effect.sync(() => {
+        requests.push(request.demand);
+        return JSON.stringify({
+          ...JSON.parse(publication),
+          available: initialDemand,
+          projects: { project: measured },
+          accounted: { first: { requestId: "compile", ...measured } },
+        });
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY, aggregate_kind,stream_id,event_type,metadata_json,payload_json)`;
+      yield* sql`UPDATE agent_admission SET peak_bytes=${measured.bytes}, peak_millicores=${measured.millicores}`;
+      const admission = yield* AgentAdmission;
+      expect(yield* admission.inspect("project")).toHaveProperty("reason");
+      expect(yield* admission.inspect("project", review)).toMatchObject({ peak: initialDemand });
+      expect(yield* admission.inspect("project", { ...review, bytes: measured.bytes })).toHaveProperty(
+        "reason",
+      );
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const check = yield* admission.reserve("project", "second", "request", review);
+          if (typeof check === "string") return yield* Effect.die(check);
+          expect(yield* check(() => {})).toBeNull();
+        }),
+      );
+      expect(requests.slice(-2)).toEqual([initialDemand, initialDemand]);
+      expect(yield* admission.inspect("project", review)).toHaveProperty("reason");
+    }).pipe(open(), direct);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("requires the installed controller on each Office host", () =>
   Effect.gen(function* () {
     for (const host of ["Office-1", "Office-2", "nickpc"]) {
