@@ -172,17 +172,15 @@ export function StatusDot({
   useEffect(() => {
     if (!pulsing) {
       cancelAnimation(opacity);
-      opacity.value = 1;
+      opacity.set(1);
       return;
     }
-    opacity.value = withRepeat(
-      withTiming(0.3, { duration: 800, easing: Easing.inOut(Easing.ease) }),
-      -1,
-      true,
+    opacity.set(
+      withRepeat(withTiming(0.3, { duration: 800, easing: Easing.inOut(Easing.ease) }), -1, true),
     );
     return () => cancelAnimation(opacity);
   }, [opacity, pulsing]);
-  const animatedStyle = useAnimatedStyle(() => ({ opacity: opacity.value }));
+  const animatedStyle = useAnimatedStyle(() => ({ opacity: opacity.get() }));
   return (
     <Animated.View
       accessibilityRole="image"
