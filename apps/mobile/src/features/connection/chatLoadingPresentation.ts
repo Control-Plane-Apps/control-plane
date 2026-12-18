@@ -91,8 +91,8 @@ export function chatConnectionLine(
     case "error":
     case "available":
       return {
-        label: `Can’t reach ${machine}`,
-        accessibilityLabel: `Can’t reach ${machine}. Retry now`,
+        label: `${machine} is offline`,
+        accessibilityLabel: `${machine} is offline. Retry now`,
         shimmer: false,
         retry: true,
       };
