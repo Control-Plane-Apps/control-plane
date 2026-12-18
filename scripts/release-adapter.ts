@@ -7,7 +7,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import type { Request, Reply } from "./release-job.ts";
 import type { Asset } from "./lib/fork-publication.ts";
-import { distributionJob } from "./lib/release-distribution-job.ts";
+import { distributionJob, releaseBlocker } from "./lib/release-distribution-job.ts";
 import {
   planBuilds,
   stageAsset,
@@ -68,9 +68,9 @@ function linuxAsset(
 export async function adapt(request: Request, transport: Transport): Promise<Reply> {
   const { scope, phase, action, directory, acquisition } = request;
   if (!acquisition?.trim()) throw Error("Missing capacity token");
-  const held = () =>
-    ["STOP", "HOLD"].some((name) => NodeFS.existsSync(NodePath.join(directory, name)));
-  if (action !== "release" && held()) return { status: "waiting", reason: "Stopped or held" };
+  const blocker = releaseBlocker(request);
+  const reason = action === "release" ? undefined : blocker();
+  if (reason) return { status: "waiting", reason };
   if (action === "acquire" || action === "release") {
     const receipt = await transport.capacity(request, {
       workload: "release." + phase,
@@ -140,7 +140,7 @@ export async function adapt(request: Request, transport: Transport): Promise<Rep
       ...endpoint,
       commit: scope.commit,
       stagedPackage,
-      held: () => held() || endpoint.held(),
+      held: () => Boolean(blocker()) || endpoint.held(),
     });
   }
   return distributionJob(request, targets, {

@@ -9,6 +9,8 @@ export default function fixture({ directory: root, scope }: Request): Transport 
   const at = (file: string) => NodePath.join(root, file);
   const exists = (file: string) => NodeFS.existsSync(at(file));
   if (scope.approval !== "synthetic" || !exists("fixture")) throw Error("Synthetic profiles only");
+  const revoke = () =>
+    NodeFS.writeFileSync(at("scope.json"), JSON.stringify({ ...scope, approval: "withdrawn" }));
   return {
     capacity: releaseCapacity(at("claims.sqlite"), async ({ workload }) => ({
       sampledAt: Date.now(),
@@ -87,7 +89,10 @@ export default function fixture({ directory: root, scope }: Request): Transport 
           running = null;
         },
         snapshot: async () => ({ profile: at("fixture"), previous: at("fixture") }),
-        verifyBackup: async () => true,
+        verifyBackup: async () => {
+          if (exists(host + ".revokeBeforeReplace")) revoke();
+          return true;
+        },
         replace: async (_, next) => {
           installed = next;
           NodeFS.writeFileSync(file, next);
@@ -95,6 +100,7 @@ export default function fixture({ directory: root, scope }: Request): Transport 
         },
         launch: async (version) => {
           running = version;
+          if (exists(host + ".revokeAfterLaunch")) revoke();
         },
         session: async () => ({
           ...queue,

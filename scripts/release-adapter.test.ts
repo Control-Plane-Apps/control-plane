@@ -134,6 +134,27 @@ it("runs the executable across a hold, lost publication response, offline and bu
   expect(f.promotions()).toBe(1);
   expect(f.switches()).toEqual([0, 2, 1, 3].map((i) => "host" + i + " " + version));
 }, 30000);
+it("rechecks approval before dependent hosts switch", async () => {
+  using f = fixture();
+  await expect(f.run()).rejects.toThrow("lost response");
+  f.mark("host0.revokeAfterLaunch");
+  await expect(f.run()).rejects.toThrow("Approval scope changed");
+  expect(f.switches()).toEqual(["host0 " + version]);
+  const { rows } = JSON.parse(NodeFS.readFileSync(f.at("distribution.json"), "utf8"));
+  expect(rows).toContainEqual(expect.objectContaining({ host: "host0", state: "healthy" }));
+  for (const host of ["host1", "host2", "host3"]) {
+    expect(rows).toContainEqual(expect.objectContaining({ host, state: "staged" }));
+  }
+}, 30000);
+it("recovers the stopped host when approval changes during backup", async () => {
+  using f = fixture();
+  await expect(f.run()).rejects.toThrow("lost response");
+  f.mark("host0.revokeBeforeReplace");
+  await expect(f.run()).rejects.toThrow("Activation interrupted");
+  expect(NodeFS.existsSync(f.at("switches"))).toBe(false);
+  const { rows } = JSON.parse(NodeFS.readFileSync(f.at("distribution.json"), "utf8"));
+  expect(rows).toContainEqual(expect.objectContaining({ host: "host0", state: "rolled-back" }));
+}, 30000);
 it("halts dependent activation after rollback", async () => {
   using f = fixture();
   await expect(f.run()).rejects.toThrow("lost response");

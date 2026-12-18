@@ -38,6 +38,23 @@ interface HostActions extends Pick<DistributionOptions, "notify" | "activate"> {
   inspect: (target: Destination) => Promise<HostReceipt | undefined>;
 }
 
+// The parent journal cannot interrupt a running adapter. Recheck the complete
+// approval at each host boundary, including after a dependent host finishes.
+export function releaseBlocker({ directory, scope }: Pick<JobRequest, "directory" | "scope">) {
+  const expected = JSON.stringify(scope);
+  const file = NodePath.join(directory, "scope.json");
+  return () => {
+    if (["STOP", "HOLD"].some((name) => NodeFS.existsSync(NodePath.join(directory, name))))
+      return "Release stopped or held";
+    try {
+      if (JSON.stringify(JSON.parse(NodeFS.readFileSync(file, "utf8"))) === expected) return;
+    } catch {
+      // Missing or partially written approvals cannot authorize another switch.
+    }
+    return "Approval scope changed";
+  };
+}
+
 // The parent holds the release job lock across the entire adapter invocation.
 export async function distributionJob(
   request: JobRequest,
@@ -58,8 +75,8 @@ export async function distributionJob(
   )
     throw Error("Distribution outside verified scope");
   const evidence = NodePath.join(directory, "distribution.json");
-  const stopped = () =>
-    ["STOP", "HOLD"].some((name) => NodeFS.existsSync(NodePath.join(directory, name)));
+  const blocker = releaseBlocker(request);
+  const stopped = () => Boolean(blocker());
   const rows = new Map<string, DistributionRow>();
   if (NodeFS.existsSync(evidence)) {
     const saved: { commit: string; rows: DistributionRow[] } = JSON.parse(
@@ -98,6 +115,9 @@ export async function distributionJob(
     current.some(
       (row) =>
         ![
+          // Catch-up can be interrupted after an offline host starts fetching.
+          // No activation intent exists until the separate switching checkpoint.
+          "downloading",
           "staged",
           "offline",
           "waiting",
@@ -111,12 +131,14 @@ export async function distributionJob(
   ) {
     return { status: "uncertain", reason: "Incomplete distribution receipts before installation" };
   }
-  if (stopped()) return { status: "waiting", reason: "Release stopped or held" };
+  const initialBlocker = blocker();
+  if (initialBlocker) return { status: "waiting", reason: initialBlocker };
   for (const row of current) {
     if (row.state !== "switching" && row.state !== "uncertain") continue;
     if (action !== "inspect")
       return { status: "uncertain", reason: row.host + " requires inspection" };
-    if (stopped()) return { status: "waiting", reason: "Release stopped or held" };
+    const inspectionBlocker = blocker();
+    if (inspectionBlocker) return { status: "waiting", reason: inspectionBlocker };
     const receipt = await actions.inspect(row).catch(() => undefined);
     if (
       !receipt ||
@@ -175,7 +197,8 @@ export async function distributionJob(
       result.every((row) => ["staged", "offline", "healthy", "waiting"].includes(row.state)))
   )
     return { status: "done", healthy, evidence };
-  if (stopped()) return { status: "waiting", reason: "Release stopped or held" };
+  const remainingBlocker = blocker();
+  if (remainingBlocker) return { status: "waiting", reason: remainingBlocker };
   if (action === "inspect")
     return { status: "missing", reason: "Outstanding staged or deferred destinations" };
   return {

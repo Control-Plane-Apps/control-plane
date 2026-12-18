@@ -209,6 +209,7 @@ it("runs the job phases separately and reconciles a lost reply using an exact ho
       phase: "distribute",
       action: "run",
     };
+    await NodeFSP.writeFile(NodePath.join(directory, "scope.json"), JSON.stringify(request.scope));
     let recovered = false;
     const actions = {
       notify: options.notify,
@@ -261,16 +262,22 @@ it("does not invent an install after missing distribution evidence and catches u
       phase: "install",
       action: "inspect",
     };
+    await NodeFSP.writeFile(NodePath.join(directory, "scope.json"), JSON.stringify(request.scope));
+    const evidence = NodePath.join(directory, "distribution.json");
+    let interrupted = "";
     let offline = true;
     const run = () =>
       distributionJob(request, options.targets, {
         notify: options.notify,
         activate: options.activate,
         inspect: async () => undefined,
-        stage: async (target) =>
-          offline && target.host === "1"
-            ? { state: "offline", blocker: "no connection" }
-            : options.stage(target),
+        stage: async (target) => {
+          if (offline && target.host === "1") {
+            if (request.phase === "install") interrupted = await NodeFSP.readFile(evidence, "utf8");
+            return { state: "offline", blocker: "no connection" };
+          }
+          return options.stage(target);
+        },
       });
     expect((await run()).status).toBe("uncertain");
     request.phase = "distribute";
@@ -282,6 +289,9 @@ it("does not invent an install after missing distribution evidence and catches u
       "activate3",
       "activate2",
     ]);
+    // Capture the next catch-up attempt after the other hosts are already healthy.
+    expect((await run()).status).toBe("waiting");
+    await NodeFSP.writeFile(evidence, interrupted);
     offline = false;
     request.action = "inspect";
     expect((await run()).status).toBe("missing");
