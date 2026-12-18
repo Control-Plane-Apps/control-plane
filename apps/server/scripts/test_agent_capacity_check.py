@@ -1,6 +1,8 @@
 """No real hardware, providers, sockets, or host helpers in this suite."""
 from contextlib import ExitStack
 import json
+import sys
+from types import SimpleNamespace
 import time
 import unittest
 import agent_capacity_office as office
@@ -123,6 +125,17 @@ class Stock121(unittest.TestCase):
                 mock(office,"counters",side_effect=sample)
                 self.assertEqual(check.linux_room()[:4], (machine,boot,5*G,750))
                 helper.assert_called_once()
+                if machine == "Office-1":
+                    io.update(hostAvg10=18, reason="transient")
+                    with self.assertRaises(ValueError):
+                        check.linux_room()
+                    report["pressureWindows"] = True
+                    with patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: False)):
+                        self.assertEqual(check.linux_room()[:4], (machine,boot,5*G,750))
+                    with patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: True)), self.assertRaises(ValueError):
+                        check.linux_room()
+                    del report["pressureWindows"]
+                    io.update(hostAvg10=0, reason="clear")
                 def advance():
                     report.update(generation="b"*32, mono=time.monotonic())
                 helper.side_effect = advance

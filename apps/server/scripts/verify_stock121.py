@@ -1,6 +1,8 @@
 """Offline interoperability check. Requires the archived, pinned stock sources.
 
 Usage: python3 -IB verify_stock121.py ORIGINALS COHERENCE OFFICE1_KIT OFFICE2_KIT [EXTRACTED_OWNER]
+Office-1 accepts the original or windowed demand.py fixture. The original must
+fail allocator policy, while the windowed controller must pass end to end.
 Every path is local. Linux identity, counters and filesystem layout are synthetic.
 The stock helper runs its Linux branch in a child, never the Mac refresh branch.
 """
@@ -11,11 +13,12 @@ import hashlib
 import json
 import os
 import pathlib
-from pathlib import Path
+from pathlib import PosixPath as Path
 import platform
 import pwd
 import runpy
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -25,6 +28,7 @@ from unittest.mock import patch
 
 G = 1 << 30
 HERE = Path(__file__).resolve()
+WINDOWED_DEMAND = "bfa4054f638e2adb2e24af57ae3fbfc1169709a62e8265be4229ddf969326b80"
 PINS = (
     {
         "broker.py": "69ed85de6801a3886d6aff5679b86c68f59c6bdfa77a68a2371c3f6ff55ffbb3",
@@ -55,7 +59,7 @@ def write(path, data):
 
 # Keep normal file descriptors, modes, inode comparisons, socket checks and flock.
 # Only translate Linux absolute paths and identities inside the disposable tree.
-class LinuxPath(type(Path())):
+class LinuxPath(Path):
     @staticmethod
     def translate(parts):
         path = Path(*parts)
@@ -66,6 +70,8 @@ class LinuxPath(type(Path())):
         return path
 
     def __new__(cls, *parts):
+        if sys.version_info >= (3, 12):
+            return object.__new__(cls)
         return super().__new__(cls, cls.translate(parts))
 
     if sys.version_info >= (3, 12):
@@ -77,7 +83,7 @@ class LinuxPath(type(Path())):
 
     def stat(self, *args, **kwargs):
         st = super().stat(*args, **kwargs)
-        if str(self) in ("proc/42", "proc/99") or self.parts[:1] == ("home",):
+        if self.name == "state.sqlite" or str(self) in ("proc/42", "proc/99") or self.parts[:1] == ("home",):
             return st
         fields = list(st)
         fields[4] = 0
@@ -117,11 +123,16 @@ def verify(number, originals, coherence, kit, adapter):
     key = "office1" if number == 1 else "nickpc"
     lib = Path(f"usr/local/lib/{key}-memory")
     helper = machine + "-capacity"
+    windowed = False
     for name, pin in PINS[number-1].items():
         source = (coherence / f"office{number}-121c" / name if name == helper else
                   kit / name if name == "launch.py" else originals / f"pc{number}" / name)
         data = source.read_bytes()
-        assert hashlib.sha256(data).hexdigest() == pin, name
+        digest = hashlib.sha256(data).hexdigest()
+        if number == 1 and name == "demand.py" and digest == WINDOWED_DEMAND:
+            windowed = True
+        else:
+            assert digest == pin, name
         lib.mkdir(parents=True, exist_ok=True)
         (lib / name).write_bytes(data)
     write("home/cpagent/tools/memcap", (lib / "launch.py").read_text())
@@ -225,6 +236,7 @@ def verify(number, originals, coherence, kit, adapter):
             d.reconcile(s,limits,mode,cap,time.monotonic())
         r = json.loads(d.STATUS.read_text())
         assert not {"ioPressureV1","ioHistory"} & r.keys()
+        assert (r.get("pressureWindows") is True) == windowed
         return r
     publish()
     # Actual stock broker must block on the inventory lock, then re-read holds.
@@ -256,6 +268,24 @@ def verify(number, originals, coherence, kit, adapter):
     assert room[:4] == (machine.title(),"fixture-boot",r["limits"][1]-4*G-G//2,750),room
     assert 0 < room[4] <= 6000
     print(machine,"original helper, inventory, policy, controller and linux_room",room[:4],flush=True)
+    # Stage the matching broker and a disposable ledger after testing stock.
+    import office_allocator as allocator
+    assert Path(allocator.__file__).resolve().parent == adapter
+    (lib / "office_allocator.py").write_bytes(Path(allocator.__file__).read_bytes())
+    allocator.__file__ = str(lib / "office_allocator.py")
+    stock = (lib / "broker.py").read_bytes()
+    (lib / "broker.py.stock").write_bytes(stock)
+    (lib / "broker.py").write_bytes(allocator.render(machine.title(), stock))
+    ledger = Path.cwd() / "state.sqlite"
+    db = sqlite3.connect(ledger)
+    db.executescript("""
+        CREATE TABLE office_admission(boot,pid,birth,peak_bytes,peak_millicores,generation,granted,direct);
+        CREATE TABLE office_provider(thread_id,request_id,pid,birth,boot);
+        CREATE TABLE agent_admission(thread_id,request_id,running);
+    """)
+    db.close()
+    write(lib / "allocator.json", json.dumps(dict(machine=machine.title(), protocol=123,
+                                                jobMillicores=500, ledger=str(ledger))))
     # Exercise the same decision entry point the service executes. Kernel
     # measurements are local fixture data, including an adopted descendant.
     def process(pid, parent, start, mib, ticks=0, children=""):
@@ -268,30 +298,42 @@ def verify(number, originals, coherence, kit, adapter):
         publish()
         with patch.object(sys, "platform", "linux"), patch.object(
                 os, "sysconf", side_effect={"SC_CLK_TCK": 100, "SC_PAGE_SIZE": 4096}.__getitem__):
-            return run(change, dict(environmentId="fixture", projectId="p", providerPids=[44], launch=launch))
+            return run(change, dict(environmentId="fixture", projectId="p", ledger=str(ledger), providerPids=[44], launch=launch))
 
     process(43, 1, 100, 80)
     process(44, 43, 110, 530, children="45")
     process(45, 44, 120, 300)
-    answer = measured(lambda: process(45, 44, 120, 370, ticks=40))
-    import agent_capacity_processes as processes
-    assert Path(processes.__file__).resolve().parent == adapter
-    peak = answer["projects"]["p"]
-    assert peak["bytes"] == 900 * 1024**2 and peak["millicores"] > 500 and "accounted" not in answer
-    recheck = measured(lambda: process(45, 44, 120, 470, ticks=160), launch=True)
-    higher = recheck["projects"]["p"]
-    assert higher["bytes"] == 1000 * 1024**2 and higher["millicores"] > peak["millicores"]
-    assert "accounted" not in recheck
-    print(machine, "bundled provider and descendant at admission and recheck", peak, higher, flush=True)
+    legacy = number == 1 and not windowed
+    if legacy:
+        try:
+            allocator.policy(launch.broker.profile())
+        except ValueError as exc:
+            assert str(exc) == "unsupported demand controller"
+        else:
+            raise AssertionError("legacy controller passed allocator policy")
+    else:
+        answer = measured(lambda: process(45, 44, 120, 370, ticks=40))
+        import agent_capacity_processes as processes
+        assert Path(processes.__file__).resolve().parent == adapter
+        peak = answer["projects"]["p"]
+        assert peak["bytes"] == 900 * 1024**2 and peak["millicores"] > 500 and answer["accounted"] == {}
+        recheck = measured(lambda: process(45, 44, 120, 470, ticks=160), launch=True)
+        higher = recheck["projects"]["p"]
+        assert higher["bytes"] == 1000 * 1024**2 and higher["millicores"] > peak["millicores"]
+        assert recheck["accounted"] == {}
+        print(machine, "bundled provider and descendant at admission and recheck", peak, higher, flush=True)
 
     def closed(label,action):
         try:
             action()
-        except (OSError,ValueError,subprocess.CalledProcessError) as e:
+        except (OSError,ValueError,subprocess.CalledProcessError,KeyError) as e:
+            if isinstance(e, KeyError) and label not in {f"race {p}" for p in (d.STATUS, inv, d.HOST)}:
+                raise
             print(machine,label,"closed",type(e).__name__,str(e)[:100])
             return
         raise AssertionError(label)
-    closed("provider PID recycled", lambda: measured(lambda: process(45, 44, 121, 370, ticks=42)))
+    if not legacy:
+        closed("provider PID recycled", lambda: measured(lambda: process(45, 44, 121, 370, ticks=42)))
     for path,mode in ((runner,0o644),(Path("home/cpagent/tools/memcap"),0o666),(d.STATUS,0o666),(inv,0o000),(lock,0o666),(address,0o440)):
         old = path.stat().st_mode & 0o777
         path.chmod(mode)
@@ -316,10 +358,17 @@ def verify(number, originals, coherence, kit, adapter):
     publish()
     write(inv,json.dumps({**json.loads(inv.read_text()),"ts":time.time()-7}))
     closed("stale inventory",run)
+    if windowed:
+        publish()
+        io = Path("proc/pressure/io")
+        try:
+            assert run(lambda: write(io, psi.replace("avg10=0", "avg10=5")))[:4] == room[:4]
+        finally:
+            write(io, psi)
     for path,value in ((d.STATUS,"{}"),(inv,"{}"),(d.HOST,"{}"),(d.HOLD,""),
                        (d.DEV/"memory.high",G),(d.DEV.parent/"memory.max",G),
                        (d.DEV/"io.pressure",psi.replace("avg60=0","avg60=9")),
-                       (Path("proc/pressure/io"),psi.replace("avg10=0","avg10=5")),
+                       (Path("proc/pressure/io"),psi.replace("avg10=0","avg10=25" if windowed else "avg10=5")),
                        (Path("proc/meminfo"), Path("proc/meminfo").read_text().replace("SwapFree: 4194304", "SwapFree: 0")),
                        (Path("proc/vmstat"),"pswpin 1\npswpout 1")):
         publish()

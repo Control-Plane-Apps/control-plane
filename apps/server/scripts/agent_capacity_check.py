@@ -206,10 +206,16 @@ def linux_room(watchdog=None, records=None, pin=None):
     # Preserve its full PSI gate, plus live service and long-window checks.
     pressure = launch.pressure()
     office.require(all(0 <= pressure[k] < limit for k, limit in
-                       (("cpu.some", 35), ("memory.some", 2), ("memory.full", .5))),
+                       (("cpu.some", 70), ("memory.some", 2), ("memory.full", .5))),
                    "unsafe pressure")
     io = office.live_io()
-    office.require(not office.io_transient(io), "stock I/O pressure")
+    if first and report.get("pressureWindows") is True:
+        import demand
+        office.require(not demand.contention(), "live CPU or I/O pressure")
+        office.io_transient(io)
+    else:
+        office.require(0 <= pressure["cpu.some"] < 35, "unsafe CPU pressure")
+        office.require(not office.io_transient(io), "stock I/O pressure")
     if "ioPressureV1" in report or "ioHistory" in report:
         office.require(0 <= time.monotonic() - office.io_time(report) < 6
                        and not office.io_transient(report["ioPressureV1"]), "unsafe extended I/O")

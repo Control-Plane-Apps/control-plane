@@ -18,7 +18,7 @@ from agent_capacity_office import require, uint
 from office_launch_broker import profile
 
 DEMAND = {
-    "Office-1": "e81fec24015b1cb603892d0ef325b11475623f081cbf947af56ee0fea45e1c8f",
+    "Office-1": "bfa4054f638e2adb2e24af57ae3fbfc1169709a62e8265be4229ddf969326b80",
     "Office-2": "ff49826ba6db9dc9c818f54ab768ba1ef9e5b370b294a1e473da2e7662fd38bd",
 }
 STOCK = {
@@ -51,7 +51,13 @@ HOOK = '''
                 credentials = struct.unpack('3i',peer.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
                 if credentials[:2] != (1,0) or not os.path.samestat(meta,endpoint.lstat()):
                     return False
-                if len(request)>256 or peer.send(request)!=len(request) or peer.recv(260)!=b'ok:'+request:
+                if len(request)>256 or peer.send(request)!=len(request):
+                    return False
+                reply = peer.recv(268)
+                if len(reply) != len(request)+11 or reply[8:] != b'ok:'+request:
+                    return False
+                slack = int.from_bytes(reply[:8], 'big')
+                if slack > residual:
                     return False
             d.require_writer(status)
             if time.monotonic_ns() >= deadline or int((proc/'stat').read_text().rsplit(')',1)[1].split()[19]) != started:
@@ -59,10 +65,16 @@ HOOK = '''
             current = c.collect((pid,peak))
             latest = d.sample(other=current)
             next_mode,next_cap = d.decide(latest)
+            # The ledger has already subtracted pending agent growth. Spend
+            # only the remaining slack, once per independent constraint.
+            growth = latest['protected'] - s['protected']
+            service = latest['used'] - s['used'] + latest['swap_charge'] - s['swap_charge']
+            resident = latest['dev'] - s['dev']
+            loss = growth + max(service, resident, resident + original_cap - next_cap)
             return (current[source].get('matched') and not current['unknown']
-                    and next_mode == mode and next_cap >= original_cap
-                    and latest['used'] + latest['protected'] + latest['swap_charge']
-                        <= s['used'] + s['protected'] + s['swap_charge']
+                    and next_mode == mode and loss <= slack
+                    and (source != 'direct' or expected[1]+limit <= cap + next_cap - original_cap)
+                    and time.monotonic_ns() < deadline
                     and latest['host'] == s['host'] and d.read_json(d.STATUS)==status
                     and d.limits()==(high,hard) and not d.HOLD.exists()
                     and d.ACTIVE.is_file() and proc.stat().st_uid==uid
@@ -265,6 +277,7 @@ def reserve(db, local, pid, peak, direct, generation, residual, cpu, sample):
         db.execute("INSERT INTO office_admission VALUES(?,?,?,?,?,?,?,?)",
                    (boot, pid, start, peak, cpu, generation, time.monotonic(), int(direct)))
         db.commit()
+        return residual
     except BaseException:
         db.rollback()
         raise
@@ -300,7 +313,7 @@ def book(pid, started, peak, source, generation, residual, deadline):
         return boot, records["report"], records["inventory"], idle
 
     with closing(connect(ledger)) as db:
-        reserve(db, local, pid, peak, source == "direct", generation, residual, cpu, sample)
+        return reserve(db, local, pid, peak, source == "direct", generation, residual, cpu, sample)
 
 
 def receive(peer):
@@ -323,8 +336,9 @@ def receive(peer):
     unit = Path("/proc", str(sender), "cgroup").read_text().strip().split("/")[-1]
     require(re.fullmatch(f"{local.key}-reserve@[0-9]+-{pid}-{os.getuid()}[.]service", unit),
             "wrong broker instance")
-    book(*fields)
-    require(time.monotonic_ns() < deadline and peer.send(b"ok:" + raw) == len(raw) + 3,
+    slack = book(*fields)
+    reply = slack.to_bytes(8, "big") + b"ok:" + raw
+    require(time.monotonic_ns() < deadline and peer.send(reply) == len(reply),
             "booking acknowledgement failed")
 
 
