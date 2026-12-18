@@ -146,10 +146,12 @@ describe("DatabaseRetentionDryRun", () => {
               batchPauseMs: 0,
               tickBudgetMs: 5_000,
               sweepIntervalMs: 300_000,
+              backlogSweepIntervalMs: 5_000,
               vacuumFreelistRatioThreshold: 0.5,
               vacuumFreelistMinBytes: 512 * 1024 * 1024,
               incrementalVacuumPages: 100,
               minFreeDiskMultiplier: 3,
+              fullVacuumMaxLiveBytes: 2 * 1024 * 1024 * 1024,
             },
           })),
         ).pipe(Layer.provide(baseCfgLayer));
@@ -517,6 +519,17 @@ describe("DatabaseRetentionDryRun", () => {
               ('mp-recent', 'proj-p', 't-arch-recent', 't-arch-recent', 'a1', 'p1', 'd1', 't-arch-recent', 'dispatch', '[]', 1, NULL, NULL, 'cancelled', 0),
               ('mp-old', 'proj-p', 't-arch-old', 't-arch-old', 'a2', 'p2', 'd2', 't-arch-old', 'dispatch', '[]', 1, NULL, NULL, 'cancelled', 0)
           `;
+          // Linked writers: an open one stays, a completed one is eligible.
+          yield* sql`
+            INSERT INTO manager_phases (
+              request_id, project_id, manager_id, coordinator_id, assignment_id, phase_id,
+              decision_id, destination_id, action, results_json, approved_sequence,
+              adopted_at, accepted, next_worker_id, linked_grant, linked_route, linked_completed
+            )
+            VALUES
+              ('mp-linked-open', 'proj-p', 't-arch-old', 't-arch-old', 'a3', 'p3', 'd3', 't-arch-old', 'dispatch', '[]', 1, ${oldIso}, 1, 'w-open', 'grant', 'route', NULL),
+              ('mp-linked-done', 'proj-p', 't-arch-old', 't-arch-old', 'a4', 'p4', 'd4', 't-arch-old', 'dispatch', '[]', 1, ${oldIso}, 1, 'w-done', 'grant', 'route', 'cp-push:x')
+          `;
           for (const projector of [
             ...Object.values(ORCHESTRATION_PROJECTOR_NAMES),
             ATTACHMENT_CLEANUP_PROJECTOR_NAME,
@@ -564,7 +577,8 @@ describe("DatabaseRetentionDryRun", () => {
         expect(
           report.tables.find((t) => t.table === "projection_thread_activities")?.eligibleRows,
         ).toBe(1);
-        expect(report.tables.find((t) => t.table === "manager_phases")?.eligibleRows).toBe(1);
+        // mp-old and mp-linked-done; mp-linked-open waits for its linked writer.
+        expect(report.tables.find((t) => t.table === "manager_phases")?.eligibleRows).toBe(2);
 
         const sweep = yield* Effect.gen(function* () {
           const retention = yield* DatabaseRetention;

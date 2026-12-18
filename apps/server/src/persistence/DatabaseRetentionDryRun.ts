@@ -7,6 +7,7 @@ import * as DateTime from "effect/DateTime";
 
 import { ORCHESTRATION_PROJECTOR_NAMES } from "../orchestration/Layers/ProjectionPipeline.ts";
 import {
+  checkFullVacuumDiskSpace,
   checkServiceUpdateHold,
   computeFreeDiskBytes,
   isProtectedCommandReceiptId,
@@ -49,6 +50,8 @@ export interface DatabaseRetentionDryRunReport {
     readonly batchPauseMs: number;
     readonly tickBudgetMs: number;
     readonly sweepIntervalMs: number;
+    readonly backlogSweepIntervalMs: number;
+    readonly fullVacuumMaxLiveBytes: number;
   };
   readonly preflight: {
     readonly dbPath: string;
@@ -63,8 +66,12 @@ export interface DatabaseRetentionDryRunReport {
     readonly cleanupSequence: number;
     readonly missingProjectors: ReadonlyArray<string>;
     readonly freeDiskBytes: number | null;
+    readonly tempDir: string;
+    readonly tempDirFreeBytes: number | null;
     readonly estimatedVacuumRequiredFreeBytes: number;
     readonly vacuumSafeOnFreeDisk: boolean;
+    /** Provider sessions or turns starting or running now (a full VACUUM waits for zero). */
+    readonly activeProviderWork: number;
   };
   readonly storageBefore: {
     readonly dbFileBytes: number;
@@ -106,8 +113,15 @@ export interface DatabaseRetentionDryRunReport {
     readonly estimatedDeleteBatches: number;
     readonly estimatedThreadBatches: number;
     readonly estimatedTicks: number;
+    /** Rough drain time at the backlog cadence: ticks x (backlog interval + tick budget). */
+    readonly estimatedDrainSeconds: number;
     readonly requiresAutoVacuumMigration: boolean;
+    /** Live bytes expected once the backlog is drained (current live minus estimated freed). */
+    readonly projectedLiveBytesAfterDrain: number;
+    /** Whether the runtime would run its one-time full VACUUM once drained and idle. */
     readonly wouldTriggerFullVacuum: boolean;
+    /** Why the drained runtime would skip the full VACUUM, or null if it would run it. */
+    readonly fullVacuumSkippedReason: string | null;
     readonly estimatedIncrementalVacuumBatches: number;
     readonly recommendedWalCheckpointMode: "PASSIVE" | "TRUNCATE";
   };
@@ -277,6 +291,23 @@ export function analyzeDatabaseRetentionDryRun(
     }
 
     // Collect pinned threads and reasons
+    const countIfTable = (table: string, query: string): number =>
+      hasTable(table)
+        ? asNumber((db.prepare(query).get() as Record<string, unknown> | undefined)?.count)
+        : 0;
+    const activeProviderWork =
+      countIfTable(
+        "projection_thread_sessions",
+        "SELECT COUNT(*) AS count FROM projection_thread_sessions WHERE status IN ('starting', 'running') OR active_turn_id IS NOT NULL",
+      ) +
+      countIfTable(
+        "provider_session_runtime",
+        "SELECT COUNT(*) AS count FROM provider_session_runtime WHERE status IN ('starting', 'running')",
+      ) +
+      countIfTable(
+        "projection_turns",
+        "SELECT COUNT(*) AS count FROM projection_turns WHERE state = 'running'",
+      );
     const pinsByThread = new Map<string, Set<string>>();
     const pinReasonCounts: Record<string, number> = {};
     const addPin = (threadId: string | null, reason: string) => {
@@ -1819,6 +1850,13 @@ export function analyzeDatabaseRetentionDryRun(
         }
       }
 
+      const phaseColumns = new Set(
+        (db.prepare("PRAGMA table_info(manager_phases)").all() as Array<Record<string, unknown>>)
+          .map((row) => asStringOrNull(row.name))
+          .filter((name): name is string => name !== null),
+      );
+      const hasLinkedColumns =
+        phaseColumns.has("linked_grant") && phaseColumns.has("linked_completed");
       const phaseRows = db
         .prepare(
           `SELECT
@@ -1832,6 +1870,7 @@ export function analyzeDatabaseRetentionDryRun(
              accepted,
              adopted_at,
              trigger_completed_at,
+             ${hasLinkedColumns ? "linked_grant, linked_completed" : "NULL AS linked_grant, NULL AS linked_completed"},
              COALESCE(LENGTH(results_json), 0) + COALESCE(LENGTH(source_json), 0) AS payload_bytes
            FROM manager_phases`,
         )
@@ -1844,7 +1883,9 @@ export function analyzeDatabaseRetentionDryRun(
         const adoptedAt = asStringOrNull(row.adopted_at);
         const triggerCompletedAt = asStringOrNull(row.trigger_completed_at);
         const terminalTs = adoptedAt ?? triggerCompletedAt;
-        if (!isTerminal || openClaimRequestIds.has(reqId)) {
+        // A linked writer that has not completed stays (linkedBacklog reconciles it).
+        const linkedWriterOpen = row.linked_grant !== null && row.linked_completed === null;
+        if (!isTerminal || openClaimRequestIds.has(reqId) || linkedWriterOpen) {
           pinnedPhases += 1;
           continue;
         }
@@ -2046,16 +2087,41 @@ export function analyzeDatabaseRetentionDryRun(
     const projectedFreelistRatio =
       totalPageBytes > 0 ? Math.min(1, projectedFreelistBytes / totalPageBytes) : 0;
     const requiresAutoVacuumMigration = autoVacuumMode !== 2 && autoVacuumMigratedAt === null;
-    const wouldTriggerFullVacuum =
-      requiresAutoVacuumMigration ||
-      (projectedFreelistRatio >= policy.vacuumFreelistRatioThreshold &&
-        projectedFreelistBytes >= policy.vacuumFreelistMinBytes);
-    const estimatedVacuumRequiredFreeBytes = Math.ceil(
-      estimatedLiveBytes * policy.minFreeDiskMultiplier,
+    // Mirrors DatabaseRetention.runSweep's full VACUUM gates, evaluated as of the
+    // drained state: only when auto_vacuum is not INCREMENTAL yet, never above the
+    // live-size limit, never while provider work is active, and only with room for
+    // (live + WAL) x multiplier on the database filesystem and SQLite's temp dir.
+    const projectedLiveBytesAfterDrain = Math.max(
+      pageSize,
+      estimatedLiveBytes - estimatedPayloadBytesFreed,
     );
-    const freeDiskBytes = computeFreeDiskBytes(dbPath);
-    const vacuumSafeOnFreeDisk =
-      freeDiskBytes !== null && freeDiskBytes >= estimatedVacuumRequiredFreeBytes;
+    const wantsFullVacuum =
+      autoVacuumMode !== 2 &&
+      (requiresAutoVacuumMigration ||
+        (projectedFreelistRatio >= policy.vacuumFreelistRatioThreshold &&
+          projectedFreelistBytes >= policy.vacuumFreelistMinBytes));
+    const diskCheck = checkFullVacuumDiskSpace({
+      dbPath,
+      liveBytes: projectedLiveBytesAfterDrain,
+      walBytes: walFileBytes,
+      multiplier: policy.minFreeDiskMultiplier,
+    });
+    const estimatedVacuumRequiredFreeBytes = diskCheck.requiredFreeBytes;
+    const freeDiskBytes = diskCheck.dbFreeBytes ?? computeFreeDiskBytes(dbPath);
+    const vacuumSafeOnFreeDisk = diskCheck.skippedReason === null;
+    let fullVacuumSkippedReason: string | null = null;
+    if (!wantsFullVacuum) {
+      fullVacuumSkippedReason = "not_needed";
+    } else if (projectedLiveBytesAfterDrain > policy.fullVacuumMaxLiveBytes) {
+      fullVacuumSkippedReason = "live_bytes_exceed_full_vacuum_limit";
+    } else if (activeProviderWork > 0) {
+      fullVacuumSkippedReason = "active_sessions_in_progress";
+    } else if (blockedReasons.length > 0) {
+      fullVacuumSkippedReason = `blocked:${blockedReasons[0]}`;
+    } else if (diskCheck.skippedReason !== null) {
+      fullVacuumSkippedReason = diskCheck.skippedReason;
+    }
+    const wouldTriggerFullVacuum = fullVacuumSkippedReason === null;
     const estimatedIncrementalVacuumBatches =
       pageSize > 0
         ? Math.ceil(projectedFreelistBytes / pageSize / policy.incrementalVacuumPages)
@@ -2080,6 +2146,8 @@ export function analyzeDatabaseRetentionDryRun(
         batchPauseMs: policy.batchPauseMs,
         tickBudgetMs: policy.tickBudgetMs,
         sweepIntervalMs: policy.sweepIntervalMs,
+        backlogSweepIntervalMs: policy.backlogSweepIntervalMs,
+        fullVacuumMaxLiveBytes: policy.fullVacuumMaxLiveBytes,
       },
       preflight: {
         dbPath,
@@ -2094,8 +2162,11 @@ export function analyzeDatabaseRetentionDryRun(
         cleanupSequence,
         missingProjectors,
         freeDiskBytes,
+        tempDir: diskCheck.tempDir,
+        tempDirFreeBytes: diskCheck.tempFreeBytes,
         estimatedVacuumRequiredFreeBytes,
         vacuumSafeOnFreeDisk,
+        activeProviderWork,
       },
       storageBefore: {
         dbFileBytes,
@@ -2137,10 +2208,15 @@ export function analyzeDatabaseRetentionDryRun(
         estimatedDeleteBatches,
         estimatedThreadBatches,
         estimatedTicks,
+        estimatedDrainSeconds: Math.ceil(
+          (estimatedTicks * (policy.backlogSweepIntervalMs + policy.tickBudgetMs)) / 1000,
+        ),
         requiresAutoVacuumMigration,
+        projectedLiveBytesAfterDrain,
         wouldTriggerFullVacuum,
+        fullVacuumSkippedReason,
         estimatedIncrementalVacuumBatches,
-        recommendedWalCheckpointMode: estimatedTicks <= 1 ? "TRUNCATE" : "PASSIVE",
+        recommendedWalCheckpointMode: wouldTriggerFullVacuum ? "TRUNCATE" : "PASSIVE",
       },
     };
   } finally {
@@ -2174,7 +2250,8 @@ export function formatDatabaseRetentionDryRunReport(report: DatabaseRetentionDry
     `  db file: ${formatBytes(report.storageBefore.dbFileBytes)} (wal: ${formatBytes(report.storageBefore.walFileBytes)}, shm: ${formatBytes(report.storageBefore.shmFileBytes)})`,
     `  pages: ${report.storageBefore.pageCount} x ${report.storageBefore.pageSize} B, freelist: ${report.storageBefore.freelistCount} (${formatBytes(report.storageBefore.freelistBytes)}, ${(report.storageBefore.freelistRatio * 100).toFixed(1)}%)`,
     `  auto_vacuum: ${report.storageBefore.autoVacuumModeName} (${report.storageBefore.autoVacuumMode})`,
-    `  free disk: ${report.preflight.freeDiskBytes === null ? "unknown" : formatBytes(report.preflight.freeDiskBytes)} (VACUUM requires >= ${formatBytes(report.preflight.estimatedVacuumRequiredFreeBytes)}, safe: ${report.preflight.vacuumSafeOnFreeDisk ? "yes" : "no"})`,
+    `  free disk: ${report.preflight.freeDiskBytes === null ? "unknown" : formatBytes(report.preflight.freeDiskBytes)}, temp dir ${report.preflight.tempDir}: ${report.preflight.tempDirFreeBytes === null ? "unknown" : formatBytes(report.preflight.tempDirFreeBytes)} (VACUUM requires >= ${formatBytes(report.preflight.estimatedVacuumRequiredFreeBytes)} on each, safe: ${report.preflight.vacuumSafeOnFreeDisk ? "yes" : "no"})`,
+    `  active provider sessions or turns: ${report.preflight.activeProviderWork}`,
     "",
     "Threads:",
     `  total=${report.threadSummary.totalThreads}, pinned=${report.threadSummary.pinnedThreads}, soft_deleted_eligible=${report.threadSummary.softDeletedEligibleThreads}, archived_or_settled_eligible=${report.threadSummary.archivedOrSettledEligibleThreads}, live_compaction_eligible=${report.threadSummary.liveCompactionEligibleThreads}, untouched=${report.threadSummary.untouchedThreads}`,
@@ -2207,10 +2284,10 @@ export function formatDatabaseRetentionDryRunReport(report: DatabaseRetentionDry
   lines.push("");
   lines.push("Drain plan:");
   lines.push(
-    `  delete_batches=${report.drainPlan.estimatedDeleteBatches} (batch_rows=${report.policy.batchRows}), thread_batches=${report.drainPlan.estimatedThreadBatches} (thread_batch=${report.policy.threadBatchSize}), est_ticks=${report.drainPlan.estimatedTicks}`,
+    `  delete_batches=${report.drainPlan.estimatedDeleteBatches} (batch_rows=${report.policy.batchRows}), thread_batches=${report.drainPlan.estimatedThreadBatches} (thread_batch=${report.policy.threadBatchSize}), est_ticks=${report.drainPlan.estimatedTicks}, est_drain=${report.drainPlan.estimatedDrainSeconds}s`,
   );
   lines.push(
-    `  requires_auto_vacuum_migration=${report.drainPlan.requiresAutoVacuumMigration}, would_trigger_full_vacuum=${report.drainPlan.wouldTriggerFullVacuum}, est_incremental_vacuum_batches=${report.drainPlan.estimatedIncrementalVacuumBatches}, wal_checkpoint=${report.drainPlan.recommendedWalCheckpointMode}`,
+    `  requires_auto_vacuum_migration=${report.drainPlan.requiresAutoVacuumMigration}, projected_live_after_drain=${formatBytes(report.drainPlan.projectedLiveBytesAfterDrain)}, would_trigger_full_vacuum=${report.drainPlan.wouldTriggerFullVacuum}${report.drainPlan.fullVacuumSkippedReason === null ? "" : ` (skipped: ${report.drainPlan.fullVacuumSkippedReason})`}, est_incremental_vacuum_batches=${report.drainPlan.estimatedIncrementalVacuumBatches}, wal_checkpoint=${report.drainPlan.recommendedWalCheckpointMode}`,
   );
 
   return lines.join("\n");
