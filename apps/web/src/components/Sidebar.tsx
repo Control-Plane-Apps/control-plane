@@ -271,17 +271,16 @@ function threadTimeLabel(thread: SidebarThreadSummary): string {
   return compactSidebarTimeLabel(formatRelativeTimeLabel(timestamp));
 }
 
-// Floats at the row's right edge, vertically centered, while the jump
-// modifier is held. An overlay pill instead of an inline slot: the hint
-// must neither displace the status/time label (holding ⌘ used to blank
-// out "Working") nor shift any layout when it appears. pointer-events-none
-// so it never swallows clicks meant for the settle/un-settle buttons it
-// can overlap.
-function JumpHintBadge(props: { label: string }) {
+// Thread rows keep hints in flow so the working dot stays at the trailing
+// edge and actions remain clickable. Other rows overlay the hint.
+function JumpHintBadge(props: { label: string; inline?: boolean }) {
   return (
     <span
       aria-hidden
-      className="pointer-events-none absolute right-1.5 top-1/2 z-10 inline-flex h-5 -translate-y-1/2 items-center rounded-full border border-border/80 bg-background/95 px-1.5 font-mono text-[0.625rem] font-medium tracking-tight text-foreground shadow-sm"
+      className={cn(
+        "pointer-events-none inline-flex h-5 items-center rounded-full border border-border/80 bg-background/95 px-1.5 font-mono text-[0.625rem] font-medium tracking-tight text-foreground shadow-sm",
+        props.inline ? "shrink-0" : "absolute right-1.5 top-1/2 z-10 -translate-y-1/2",
+      )}
     >
       {props.label}
     </span>
@@ -1485,6 +1484,13 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     )
   ) : null;
 
+  const trailingIndicators = (
+    <>
+      {props.jumpLabel ? <JumpHintBadge inline label={props.jumpLabel} /> : null}
+      {titleState === "working" && <SidebarWorkingDot />}
+    </>
+  );
+
   if (variant === "slim") {
     return (
       <li
@@ -1508,7 +1514,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           aria-keyshortcuts={onMove ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
           className={cn(
             rowSurfaceClassName,
-            "flex items-center gap-2 pl-2.5 pr-2 workbench-sidebar-thread-type focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+            "flex items-center gap-2 pl-2.5 pr-[var(--sidebar-row-content-inset)] workbench-sidebar-thread-type focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
           )}
           onClick={handleClick}
           onDoubleClick={handleDoubleClick}
@@ -1517,7 +1523,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         >
           {title}
           {thread.remoteAgent && <RemoteAgentBadge agent={thread.remoteAgent} />}
-          {titleState === "working" && <SidebarWorkingDot />}
           {titleState === "finished" && (
             <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-primary" />
           )}
@@ -1578,7 +1583,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
               )}
             </span>
           )}
-          {props.jumpLabel ? <JumpHintBadge label={props.jumpLabel} /> : null}
+          {trailingIndicators}
         </div>
       </li>
     );
@@ -1603,6 +1608,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
               role="button"
               tabIndex={0}
               data-testid="sidebar-row-card"
+              aria-description={SIDEBAR_TITLE_LABEL[titleState]}
               aria-busy={isRegeneratingTitle || undefined}
               aria-keyshortcuts={onMove ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
               className={rowSurfaceClassName}
@@ -1769,8 +1775,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
               )}
             </div>
             <div className="mt-1 flex min-w-0 items-center gap-1">
-              {titleState === "working" && <SidebarWorkingDot />}
               {title}
+              {trailingIndicators}
               {isRegeneratingTitle ? (
                 <span role="status" className="sr-only">
                   Regenerating title
@@ -1823,7 +1829,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
               </span>
             </div>
           </div>
-          {props.jumpLabel ? <JumpHintBadge label={props.jumpLabel} /> : null}
         </TooltipTrigger>
         {detailsTooltip}
       </Tooltip>
