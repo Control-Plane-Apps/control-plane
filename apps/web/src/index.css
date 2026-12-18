@@ -820,7 +820,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 }
 
 :root:not(.dark) {
-  --sidebar: #fcfbfc;
+  --sidebar: #fbfbfb;
   --sidebar-row-active: #efefef;
   --sidebar-row-selected: var(--sidebar-row-active);
 }
