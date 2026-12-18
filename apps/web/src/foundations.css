@@ -128,6 +128,13 @@
   --bad: #d93636;
   --bad-text: #b32525;
   --bad-surface: #fcebeb;
+  /* Diff panel (Desk-Agent): row tints and +/- text. */
+  --diff-addition-bg: #e9f6ec;
+  --diff-deletion-bg: #fceeee;
+  --diff-addition-text: var(--ok-text);
+  --diff-deletion-text: var(--bad-text);
+  --diff-row-h: 24px;
+  --fs-code: calc(12.5px * var(--ui-scale));
 }
 
 :root.dark {
@@ -190,5 +197,7 @@
   --bad: #ff6363;
   --bad-text: #ff8a8a;
   --bad-surface: #361b1c;
+  --diff-addition-bg: #14291b;
+  --diff-deletion-bg: #331a1b;
   color-scheme: dark;
 }

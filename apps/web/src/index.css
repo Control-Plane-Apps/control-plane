@@ -179,6 +179,10 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --color-diff-deletion: var(--diff-deletion);
   --color-diff-addition-foreground: var(--diff-addition-foreground);
   --color-diff-deletion-foreground: var(--diff-deletion-foreground);
+  --color-diff-addition-bg: var(--diff-addition-bg);
+  --color-diff-deletion-bg: var(--diff-deletion-bg);
+  --color-diff-addition-text: var(--diff-addition-text);
+  --color-diff-deletion-text: var(--diff-deletion-text);
   --color-info-foreground: var(--info-foreground);
   --color-info: var(--info);
   --color-attention: var(--attention);
