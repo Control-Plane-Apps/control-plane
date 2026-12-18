@@ -33,7 +33,12 @@ import {
   refusal,
 } from "./admissionEvidence.ts";
 import { AGENT_STOP_PREFIX } from "../orchestration/agentProtocol.ts";
-import { CPU_SHORTAGE, MEMORY_SHORTAGE, makeAdmissionRefill } from "./admissionRefill.ts";
+import {
+  CPU_SHORTAGE,
+  MEMORY_SHORTAGE,
+  makeAdmissionRefill,
+  RefillTicket,
+} from "./admissionRefill.ts";
 import {
   DestinationController,
   configuredController,
@@ -249,6 +254,7 @@ export const makeAdmission = Effect.gen(function* () {
       threadId: string;
       requestId: string;
       hold: HoldGate;
+      replay: boolean;
     },
     expansion = false,
   ) =>
@@ -263,6 +269,28 @@ export const makeAdmission = Effect.gen(function* () {
         : claims;
       if (reserved && otherClaims.length !== claims.length - 1)
         return { reason: "missing destination reservation" } as const;
+      const ticket = yield* RefillTicket;
+      const evaluate = (...args: Parameters<typeof evaluateCapacity>): Decision => {
+        const decision = evaluateCapacity(...args);
+        if (!refill.drain || reserved?.replay || (!reserved && !ticket && !expansion))
+          return decision;
+        if (role === "discovery" && !ticket?.requestId) return decision;
+        const [sample, , project, , , forecast] = args;
+        const approved = sample.projects[project];
+        if (!approved) return decision;
+        const refusal = refill.drain.check(
+          ticket,
+          reserved?.requestId,
+          {
+            bytes: Math.max(approved.bytes, forecast?.bytes ?? 0),
+            millicores: Math.max(approved.millicores, forecast?.millicores ?? 0),
+          },
+          sample,
+          otherClaims,
+          "reason" in decision ? decision.reason : undefined,
+        );
+        return refusal ? { reason: refusal } : decision;
+      };
       if (controller) {
         // Unnamed work is its own profile. A drained build must not raise
         // the next manager's forecast. All outstanding claims still count.
@@ -294,7 +322,7 @@ export const makeAdmission = Effect.gen(function* () {
             // Leave one ordinary start of slack, plus observed variability.
             // Recovery needs a second interval of burst protection.
             const intervals = recovering ? 2 : 1;
-            const decision = evaluateCapacity(
+            const decision = evaluate(
               sample,
               environmentId,
               projectId,
@@ -387,7 +415,7 @@ export const makeAdmission = Effect.gen(function* () {
           projects: { [projectId]: peak },
           accounted: answer.accounted ?? {},
         };
-        const result = evaluateCapacity(
+        const result = evaluate(
           sample,
           environmentId,
           projectId,
@@ -443,7 +471,7 @@ export const makeAdmission = Effect.gen(function* () {
       }
       const inspectedAt = yield* Clock.currentTimeMillis;
       if (capture) capture(raw, { sample, claims: otherClaims, inspectedAt }, yield* authorityId);
-      const result = evaluateCapacity(
+      const result = evaluate(
         sample,
         environmentId,
         projectId,
@@ -589,6 +617,7 @@ export const makeAdmission = Effect.gen(function* () {
           authority,
           threadId,
           requestId,
+          replay: !!existing,
           hold,
         }).pipe(
           Effect.flatMap((latest) =>
