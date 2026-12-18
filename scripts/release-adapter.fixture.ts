@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Temporary synthetic profiles.
+import * as NodeSqlite from "node:sqlite";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeCrypto from "node:crypto";
@@ -78,15 +79,32 @@ export default function fixture({ directory: root, scope, phase }: Request): Tra
         reversible: true,
         held: () => false,
         acquire: async (attempt, mode) => {
-          if (mode === "recover") {
-            if (NodeFS.readFileSync(fence, "utf8") !== attempt) return undefined;
-          } else NodeFS.writeFileSync(fence, attempt, { flag: "wx" });
+          // Process death closes the SQLite lock but retains the exact delivery fence.
+          const lock = new NodeSqlite.DatabaseSync(at(host + "/owner.sqlite"));
+          try {
+            lock.exec("BEGIN EXCLUSIVE");
+            if (mode === "recover") {
+              if (!NodeFS.existsSync(fence) || NodeFS.readFileSync(fence, "utf8") !== attempt) {
+                lock.close();
+                return undefined;
+              }
+            } else NodeFS.writeFileSync(fence, attempt, { flag: "wx" });
+          } catch (error) {
+            lock.close();
+            throw error;
+          }
           return async (delivery) => {
-            if (delivery === "pause") return;
-            if (exists(host + ".paused")) throw Error("Delivery paused");
-            NodeFS.writeFileSync(released, attempt);
-            NodeFS.unlinkSync(fence);
-            if (exists(host + ".lostRelease")) throw Error("Lost release reply");
+            try {
+              if (delivery === "pause") return;
+              if (exists(host + ".crashBeforeRelease")) process.exit(17);
+              if (NodeFS.readFileSync(fence, "utf8") !== attempt || exists(host + ".paused"))
+                throw Error("Delivery paused");
+              NodeFS.writeFileSync(released, attempt);
+              NodeFS.unlinkSync(fence);
+              if (exists(host + ".lostRelease")) throw Error("Lost release reply");
+            } finally {
+              lock.close();
+            }
           };
         },
         released: async (attempt) =>
@@ -127,6 +145,7 @@ export default function fixture({ directory: root, scope, phase }: Request): Tra
           running = version;
           NodeFS.unlinkSync(stopped);
           NodeFS.appendFileSync(at("launches"), host + " " + version + "\n");
+          if (exists(host + ".crashAfterLaunch")) process.exit(17);
           if (exists(host + ".revokeAfterLaunch")) revoke();
         },
         session: async () => ({

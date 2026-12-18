@@ -294,3 +294,33 @@ it.each(["crashAfterStop", "crashAfterReplace"])(
   },
   30000,
 );
+
+it.each(["crashAfterLaunch", "crashBeforeRelease"])(
+  "recovers the exact fenced attempt after supervisor exit at %s",
+  async (point) => {
+    using f = fixture(false);
+    f.mark("host0." + point);
+    await expect(f.run()).rejects.toThrow();
+    f.clear("host0." + point);
+    const fence = f.at("host0/fence");
+    const attempt = NodeFS.readFileSync(fence, "utf8");
+    expect(NodeFS.existsSync(f.at("host0/stopped"))).toBe(false);
+    NodeFS.writeFileSync(fence, "another-attempt");
+    await expect(f.run()).rejects.toThrow();
+    expect(NodeFS.readFileSync(fence, "utf8")).toBe("another-attempt");
+    NodeFS.writeFileSync(fence, attempt);
+    f.mark("host0.fail");
+    await expect(f.run()).rejects.toThrow();
+    expect(NodeFS.readFileSync(fence, "utf8")).toBe(attempt);
+    expect(f.switches()).toEqual(["host0 " + version]);
+    f.clear("host0.fail");
+    await f.run();
+    expect(NodeFS.readFileSync(f.at("host0/released"), "utf8")).toBe(attempt);
+    expect(NodeFS.existsSync(fence)).toBe(false);
+    expect(f.switches().sort()).toEqual([0, 1, 2, 3].map((i) => "host" + i + " " + version));
+    expect(NodeFS.readFileSync(f.at("launches"), "utf8").trim().split("\n").sort()).toEqual(
+      f.switches().sort(),
+    );
+  },
+  30000,
+);
