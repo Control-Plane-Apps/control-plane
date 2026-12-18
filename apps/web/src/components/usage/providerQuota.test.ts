@@ -1,6 +1,6 @@
-import { expect, it } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 import type { ClaudeAccount } from "@t3tools/contracts";
-import { quotaLabel, quotaWindows } from "./providerQuota";
+import { formatResetIn, quotaLabel, quotaWindows, shortWindowLabel } from "./providerQuota";
 
 const account: ClaudeAccount = {
   id: "one",
@@ -71,4 +71,22 @@ it("prioritizes an exhausted model window in compact text and exposes all window
   } as const;
   expect(quotaLabel(withModel, false, "compact")).toBe("Weekly Sonnet 0% · Session 90% left +1");
   expect(quotaLabel(withModel)).toContain("Weekly 80% left");
+});
+
+describe("usage popover formatting", () => {
+  const now = Date.parse("2026-12-18T12:00:00Z");
+  const at = (minutes: number) => new Date(now + minutes * 60_000).toISOString();
+  it("shortens reset times like the board", () => {
+    expect(formatResetIn(at(130), now)).toBe("2h 10m");
+    expect(formatResetIn(at(3 * 1440 + 4 * 60), now)).toBe("3d 4h");
+    expect(formatResetIn(at(5 * 1440), now)).toBe("5d");
+    expect(formatResetIn(at(12 * 1440 + 300), now)).toBe("12d");
+    expect(formatResetIn(at(45), now)).toBe("45m");
+    expect(formatResetIn(at(-5), now)).toBe("1m");
+    expect(formatResetIn(undefined, now)).toBe("");
+  });
+  it("calls the five-hour window Session", () => {
+    expect(shortWindowLabel("5 hours", 300)).toBe("Session");
+    expect(shortWindowLabel("Weekly")).toBe("Weekly");
+  });
 });

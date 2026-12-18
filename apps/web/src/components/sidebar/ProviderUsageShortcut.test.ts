@@ -7,7 +7,12 @@ import {
   type ClaudePlanState,
 } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
-import { enabledProviders, providerReadings, usageLabel } from "./ProviderUsageShortcut";
+import {
+  enabledProviders,
+  providerReadings,
+  ringRemaining,
+  usageLabel,
+} from "./ProviderUsageShortcut";
 
 const checkedAt = "2026-12-16T01:00:00Z";
 const limits = {
@@ -39,7 +44,7 @@ const provider: ServerProvider = {
 };
 it("keeps exhausted, unused and failed windows distinct and preserves resets", () => {
   expect(providerReadings(provider)[0]).toMatchObject({
-    title: "ChatGPT / Codex",
+    title: "Codex",
     windows: [
       { label: "5 hours", remaining: 0, reset: "2026-12-16T03:00:00Z" },
       { label: "Weekly", remaining: 100 },
@@ -89,7 +94,7 @@ it("follows both selected accounts without substituting another account's cached
 });
 
 it("names the first quota window and distinguishes exhaustion from missing usage for screen readers", () => {
-  expect(usageLabel(providerReadings(provider))).toContain("ChatGPT / Codex, 5 hours 0% left");
+  expect(usageLabel(providerReadings(provider))).toContain("Codex, 5 hours 0% left");
   expect(
     usageLabel(
       providerReadings({
@@ -144,4 +149,15 @@ it("uses the selected custom Claude instance and rejects another instance's plan
   expect(
     providerReadings(custom, { ...plans, state: undefined, supported: true })[0]?.windows,
   ).toEqual([]);
+});
+it("fills the footer ring with the provider's tightest window", () => {
+  expect(ringRemaining(providerReadings(provider))).toBe(0);
+  expect(
+    ringRemaining(
+      providerReadings({
+        ...provider,
+        usageLimits: { ...limits, unavailable: { reason: "probeFailed" } },
+      }),
+    ),
+  ).toBeUndefined();
 });
