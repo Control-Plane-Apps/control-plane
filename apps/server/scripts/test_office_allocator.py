@@ -3,6 +3,9 @@ from contextlib import closing, ExitStack
 import os
 from pathlib import Path
 import re
+import socket
+import stat
+import struct
 import sqlite3
 import sys
 import tempfile
@@ -189,18 +192,33 @@ class Ledger(unittest.TestCase):
         (proc / "cmdline").write_bytes(b"python\0/home/cpagent/tools/memcap\x001\x005\0--\0tool")
         ns["Path"] = lambda *args: proc if args[0] == "/proc" else Path(*args)
         ns["place"] = Mock(return_value=True)
-        def child(argv, **options):
-            self.assertEqual((options["user"], options["extra_groups"]), (1001, []))
-            self.assertEqual(argv[3:7], ["51", str(G), "direct" if direct else "service", self.gen])
+        (proc / "stat").write_text("51 (watcher) S " + "0 " * 18 + "42")
+        endpoint = Path(f"/run/{local.key}-allocator.sock")
+        metadata = SimpleNamespace(st_uid=0, st_mode=stat.S_IFSOCK | 0o600, st_dev=1, st_ino=2)
+        peer = Mock()
+        peer.getsockopt.return_value = struct.pack("3i", 1, 0, 0)
+        peer.send.side_effect = len
+        def reply(size):
+            raw = peer.send.call_args.args[0]
+            pid, started, peak, kind, generation, residual, _ = a.json.loads(raw)
+            self.assertEqual((pid, started, peak, kind, generation),
+                             (51, 42, G, "direct" if direct else "service", self.gen))
             try:
-                self.grant(memory=int(argv[-1]), direct=direct)
+                self.grant(memory=residual, direct=direct)
             except (sqlite3.Error, ValueError):
-                return SimpleNamespace(returncode=75)
-            return SimpleNamespace(returncode=0)
+                return b""
+            return b"ok:" + raw
+        peer.recv.side_effect = reply
         real = Path.stat
         with patch("pwd.getpwnam", return_value=SimpleNamespace(pw_uid=1001,pw_gid=1001)), patch.object(
-                Path, "stat", lambda path: SimpleNamespace(st_uid=1001) if path == proc else real(path)), patch.object(
-                ns["subprocess"], "run", side_effect=child):
+                Path, "stat", lambda path, **kw: SimpleNamespace(st_uid=1001) if path == proc
+                else metadata if path == endpoint else real(path, **kw)), patch.object(
+                ns["socket"], "socket") as factory:
+            factory.return_value.__enter__.return_value = peer
+            peer.getsockopt.return_value = struct.pack("3i", 2, 1001, 1001)
+            self.assertFalse(ns["accept"](51, 1001, G))
+            peer.send.assert_not_called()
+            peer.getsockopt.return_value = struct.pack("3i", 1, 0, 0)
             self.db.execute("BEGIN IMMEDIATE")
             self.assertFalse(ns["accept"](51, 1001, G))
             self.db.rollback()
@@ -210,3 +228,55 @@ class Ledger(unittest.TestCase):
             self.assertFalse(ns["accept"](51, 1001, G))
             self.db.execute("DELETE FROM office_admission")
             self.db.commit()
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux peer credentials")
+class Receiver(unittest.TestCase):
+    def setUp(self):
+        self.peer = Mock(family=socket.AF_UNIX, type=socket.SOCK_SEQPACKET)
+        self.peer.getsockname.return_value = "/run/office1-allocator.sock"
+        self.peer.getsockopt.return_value = struct.pack("3i", 88, 0, 0)
+        self.peer.send.side_effect = len
+        self.enterContext(patch.object(a, "profile", return_value=PROFILES[0]))
+        self.enterContext(patch.object(a.os, "geteuid", return_value=1001))
+        self.enterContext(patch.object(a.os, "getuid", return_value=1001))
+        self.group = self.enterContext(patch.object(Path, "read_text",
+            return_value="0::/system.slice/office1-reserve@24-51-1001.service"))
+        self.book = self.enterContext(patch.object(a, "book"))
+        self.fields = [51, 42, 200, "direct", "a" * 32, 300, time.monotonic_ns() + 3_000_000_000]
+        self.peer.recv.return_value = a.json.dumps(self.fields).encode()
+
+    def test_ack_only_after_booking(self):
+        a.receive(self.peer)
+        self.book.assert_called_once_with(*self.fields)
+        self.peer.send.assert_called_once_with(b"ok:" + self.peer.recv.return_value)
+        self.peer.send.reset_mock()
+        self.book.side_effect = sqlite3.OperationalError("busy")
+        with self.assertRaises(sqlite3.OperationalError):
+            a.receive(self.peer)
+        self.peer.send.assert_not_called()
+
+    def test_reject_stale_and_malformed(self):
+        for raw in (b"", b"1" * 257, b"{}", b"[]", b"bad"):
+            self.peer.recv.return_value = raw
+            with self.assertRaises(ValueError):
+                a.receive(self.peer)
+        for idx, value in enumerate((True, 0, -1, "command", "../file", -1, 1)):
+            fields = self.fields.copy()
+            fields[idx] = value
+            self.peer.recv.return_value = a.json.dumps(fields).encode()
+            with self.assertRaises(ValueError):
+                a.receive(self.peer)
+        self.book.assert_not_called()
+
+    def test_reject_wrong_endpoint_peer_and_unit(self):
+        self.group.return_value = "0::/office1-reserve@1-52-1001.service"
+        with self.assertRaisesRegex(ValueError, "instance"):
+            a.receive(self.peer)
+        self.peer.getsockopt.return_value = struct.pack("3i", 88, 1001, 1001)
+        with self.assertRaisesRegex(ValueError, "peer"):
+            a.receive(self.peer)
+        self.peer.getsockname.return_value = "/run/nickpc-allocator.sock"
+        with self.assertRaisesRegex(ValueError, "endpoint"):
+            a.receive(self.peer)
+        self.book.assert_not_called()

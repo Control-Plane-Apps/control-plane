@@ -4,7 +4,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import socket
 import sqlite3
+import stat
+import struct
 import sys
 import time
 
@@ -31,14 +35,26 @@ HOOK = '''
             user = pwd.getpwnam('cpagent')
             if user.pw_uid != uid or uid == 0 or residual < 0:
                 return False
-            result = subprocess.run(['/usr/bin/python3','-IB',
-                str(Path(__file__).resolve().with_name('office_allocator.py')),
-                str(pid),str(peak),source,status['generation'],str(residual)],
-                user=uid,group=user.pw_gid,extra_groups=[],cwd='/',
-                env={'PATH':'/usr/bin:/bin'},stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
+            # The root broker cannot see home. Only systemd can own this
+            # socket. One sequenced packet binds the reply to this booking.
+            import stat
+            endpoint = Path('/run/KEY-allocator.sock')
+            meta = endpoint.lstat()
+            if meta.st_uid or not stat.S_ISSOCK(meta.st_mode) or stat.S_IMODE(meta.st_mode) != 0o600:
+                return False
+            started = int((proc/'stat').read_text().rsplit(')',1)[1].split()[19])
+            deadline = time.monotonic_ns() + 5_000_000_000
+            request = json.dumps([pid, started, peak, source, status['generation'], residual, deadline]).encode()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+                peer.settimeout(5)
+                peer.connect(str(endpoint))
+                credentials = struct.unpack('3i',peer.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+                if credentials[:2] != (1,0) or not os.path.samestat(meta,endpoint.lstat()):
+                    return False
+                if len(request)>256 or peer.send(request)!=len(request) or peer.recv(260)!=b'ok:'+request:
+                    return False
             d.require_writer(status)
-            if result.returncode != 0:
+            if time.monotonic_ns() >= deadline or int((proc/'stat').read_text().rsplit(')',1)[1].split()[19]) != started:
                 return False
             current = c.collect((pid,peak))
             latest = d.sample(other=current)
@@ -61,7 +77,7 @@ def render(machine, stock):
     direct = "        if not probe:\n            d.transition()"
     mark = "        if group=='0::/system.slice/control-plane-agent.service':"
     require(all(source.count(k) == 1 for k in (service, direct, mark)), "unknown stock path")
-    source = source.replace(mark, HOOK + mark).replace(service, service + """ and (
+    source = source.replace(mark, HOOK.replace("KEY-allocator", office.HOSTS[machine][0] + "-allocator") + mark).replace(service, service + """ and (
                 probe or reserve(min(min(high,cap)-s['dev'],hard-s['used']-d.GUARD-s['swap_charge'])-s['protected']))""")
     return source.replace(direct, """        if not probe:
             if not reserve(min(expected[0]-s['dev'],expected[1]-s['used']-d.GUARD-s['swap_charge'],
@@ -254,11 +270,19 @@ def reserve(db, local, pid, peak, direct, generation, residual, cpu, sample):
         raise
 
 
-def book(pid, peak, source, generation, residual):
+def book(pid, started, peak, source, generation, residual, deadline):
     import agent_capacity_check as check
     local = profile()
     ledger, floor = policy(local)
-    require(source in ("direct", "service"), "unknown source")
+    group = "non-systemd" if source == "direct" else "system.slice/control-plane-agent.service"
+
+    def verify():
+        proc = Path("/proc", str(pid))
+        require(proc.stat().st_uid == os.getuid() and birth(pid) == started
+                and (proc / "cgroup").read_text().strip() == "0::/" + group,
+                "watchdog moved or replaced")
+
+    verify()
     # A wrapper may raise, never lower, the trusted forecast.
     prefix = b"CP_JOB_MILLICORES="
     values = [int(v[len(prefix):]) for v in Path("/proc", str(pid), "environ").read_bytes().split(b"\0")
@@ -269,7 +293,8 @@ def book(pid, peak, source, generation, residual):
     def sample():
         records = {}
         _, boot, room, idle, ttl = check.linux_room(watchdog=pid, records=records)
-        records["report"]["deadline"] = time.monotonic() + ttl / 1000
+        verify()
+        records["report"]["deadline"] = min(deadline / 1e9, time.monotonic() + ttl / 1000)
         require(policy(local) == (ledger, floor), "authority changed")
         records["report"]["checkedRoom"] = room
         return boot, records["report"], records["inventory"], idle
@@ -278,8 +303,84 @@ def book(pid, peak, source, generation, residual):
         reserve(db, local, pid, peak, source == "direct", generation, residual, cpu, sample)
 
 
+def receive(peer):
+    local = profile()
+    endpoint = f"/run/{local.key}-allocator.sock"
+    require(os.geteuid() != 0 and peer.family == socket.AF_UNIX
+            and peer.type == socket.SOCK_SEQPACKET and peer.getsockname() == endpoint,
+            "wrong booking endpoint")
+    peer.settimeout(5)
+    sender, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    require(uid == 0 and sender > 1, "untrusted booking peer")
+    raw = peer.recv(257)
+    require(0 < len(raw) <= 256, "invalid booking length")
+    fields = json.loads(raw)
+    require(type(fields) is list and len(fields) == 7, "invalid booking")
+    pid, started, peak, source, generation, residual, deadline = fields
+    require(min(uint(pid), uint(started), uint(peak)) > 0 and uint(residual) < 2**63
+            and source in ("direct", "service") and re.fullmatch("[a-f0-9]{32}", generation)
+            and 0 < uint(deadline) - time.monotonic_ns() <= 5_000_000_000, "invalid booking")
+    unit = Path("/proc", str(sender), "cgroup").read_text().strip().split("/")[-1]
+    require(re.fullmatch(f"{local.key}-reserve@[0-9]+-{pid}-{os.getuid()}[.]service", unit),
+            "wrong broker instance")
+    book(*fields)
+    require(time.monotonic_ns() < deadline and peer.send(b"ok:" + raw) == len(raw) + 3,
+            "booking acknowledgement failed")
+
+
+def unit(machine, kind):
+    key = office.HOSTS[machine][0]
+    if kind == "socket":
+        return f"""[Unit]
+PartOf=control-plane-agent.service
+Before=control-plane-agent.service
+
+[Socket]
+ListenSequentialPacket=/run/{key}-allocator.sock
+Accept=yes
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+RemoveOnStop=yes
+"""
+    require(kind == "service", "unknown unit")
+    helper = "/home/cpagent/.local/bin/" + machine.lower() + "-capacity"
+    readings = ""
+    if machine == "Office-2":
+        helper = "/home/cpagent/.local/bin/nickpc-capacity:" + helper
+        readings = "BindReadOnlyPaths=/home/cpagent/architecture-inputs/host-readings.txt\n"
+    ledger = "/home/cpagent/control-plane-state/userdata/state.sqlite"
+    return f"""[Unit]
+PartOf=control-plane-agent.service
+
+[Service]
+User=cpagent
+Group=cpagent
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/{key}-memory/office_allocator.py --receive
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+BindReadOnlyPaths={helper} /home/cpagent/tools/memcap
+{readings}BindPaths={ledger} {ledger}-wal {ledger}-shm
+UMask=0077
+RuntimeMaxSec=6
+"""
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--render"]:
         sys.stdout.buffer.write(render(sys.argv[2], Path(sys.argv[3]).read_bytes()))
+    elif sys.argv[1:2] == ["--unit"]:
+        sys.stdout.write(unit(sys.argv[2], sys.argv[3]))
+    elif sys.argv[1:] == ["--receive"]:
+        with socket.socket(fileno=0) as connection:
+            receive(connection)
     else:
-        book(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5]))
+        sys.exit(64)
