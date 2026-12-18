@@ -404,3 +404,64 @@ for (const state of ["hold", "drain"] as const)
         expect(yield* claims).toHaveLength(0);
       }),
   );
+
+check(
+  "linked demand drains across managers, renews on discovery and retires at commit",
+  ({ host, start, session, admission, claims }) =>
+    Effect.gen(function* () {
+      host.available = units(3);
+      host.generation++;
+      yield* start("one");
+      yield* start("two");
+      const requestId = "cp-agent-message:manager:cp-manager-phase:large";
+      const inspect = admission.inspect(
+        "linked",
+        { ...units(3), workload: "suite" },
+        { homeId: "home", requestId },
+      );
+      for (let n = 0; n < 6; n++) {
+        expect(yield* inspect).toEqual({ reason: MEMORY_SHORTAGE });
+        if (n === 0) {
+          yield* session("one", "running");
+          yield* session("one", "idle");
+        }
+        expect(yield* start("newcomer" + n).pipe(Effect.flip)).toBe(MEMORY_SHORTAGE);
+        yield* TestClock.adjust("10 seconds");
+      }
+      yield* session("two", "running");
+      yield* session("two", "idle");
+      expect(yield* inspect).toHaveProperty("offer");
+      expect(yield* start("racing").pipe(Effect.flip)).toBe(MEMORY_SHORTAGE);
+      yield* start("worker", "linked", 3, requestId);
+      yield* start("worker", "linked", 3, requestId);
+      expect(yield* claims).toHaveLength(1);
+      yield* session("worker", "running");
+      yield* session("worker", "idle");
+      yield* start("after");
+    }),
+);
+
+check(
+  "a linked hold or missing renewal frees demand without starting abandoned work",
+  ({ host, start, admission, claims }) =>
+    Effect.gen(function* () {
+      host.available = units(3);
+      host.generation++;
+      yield* start("busy");
+      const requestId = "cp-agent-message:m:cp-manager-phase:lost";
+      const inspect = admission.inspect(
+        "remote",
+        { ...units(3), workload: "suite" },
+        { homeId: "away", requestId },
+      );
+      expect(yield* inspect).toEqual({ reason: MEMORY_SHORTAGE });
+      host.state = "hold";
+      expect(yield* inspect).toEqual({ reason: "capacity controller: hold" });
+      host.state = "admit";
+      yield* start("other");
+      expect(yield* inspect).toEqual({ reason: MEMORY_SHORTAGE });
+      yield* TestClock.adjust("37 seconds");
+      yield* start("released");
+      expect((yield* claims).map((row) => row.thread_id)).toEqual(["busy", "other", "released"]);
+    }),
+);

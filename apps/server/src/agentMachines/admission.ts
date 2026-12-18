@@ -32,12 +32,17 @@ import {
   readInspection,
   refusal,
 } from "./admissionEvidence.ts";
-import { AGENT_STOP_PREFIX } from "../orchestration/agentProtocol.ts";
+import {
+  AGENT_FIRST_MESSAGE_PREFIX,
+  AGENT_STOP_PREFIX,
+  MANAGER_PHASE_PREFIX,
+} from "../orchestration/agentProtocol.ts";
 import {
   CPU_SHORTAGE,
   MEMORY_SHORTAGE,
   makeAdmissionRefill,
   RefillTicket,
+  isCapacityShortage,
 } from "./admissionRefill.ts";
 import {
   DestinationController,
@@ -271,6 +276,7 @@ export const makeAdmission = Effect.gen(function* () {
         : claims;
       if (reserved && otherClaims.length !== claims.length - 1)
         return { reason: "missing destination reservation" } as const;
+      refill.drain?.expire(yield* Clock.currentTimeMillis, otherClaims);
       const ticket = yield* RefillTicket;
       const evaluate = (...args: Parameters<typeof evaluateCapacity>): Decision => {
         if (ticket?.requestId) {
@@ -299,6 +305,7 @@ export const makeAdmission = Effect.gen(function* () {
           sample,
           otherClaims,
           "reason" in decision ? decision.reason : undefined,
+          projectId,
         );
         if (refusal && ticket?.requestId && "offer" in decision)
           ticket.measurement = "Waiting for an older capacity request to drain";
@@ -514,8 +521,33 @@ export const makeAdmission = Effect.gen(function* () {
       Effect.orElseSucceed((): Decision => ({ reason: "capacity controller unavailable" })),
     );
 
-  const inspect = (projectId: string, estimate?: AgentWorkloadEstimate) =>
-    checkCapacity(projectId, estimate, "discovery");
+  const inspect = (
+    projectId: string,
+    estimate?: AgentWorkloadEstimate,
+    linked?: { homeId: string; requestId: string },
+  ) =>
+    Effect.gen(function* () {
+      const attempt = checkCapacity(projectId, estimate, "discovery");
+      const drain = refill.drain;
+      if (
+        !drain ||
+        !estimate ||
+        !linked?.homeId ||
+        !linked.requestId.startsWith(AGENT_FIRST_MESSAGE_PREFIX) ||
+        !linked.requestId.includes(":" + MANAGER_PHASE_PREFIX)
+      )
+        return yield* attempt;
+      const ticket = drain.linked(
+        linked.homeId,
+        projectId,
+        linked.requestId,
+        yield* Clock.currentTimeMillis,
+      );
+      const decision = yield* attempt.pipe(Effect.provideService(RefillTicket, ticket));
+      if (!drain.has(ticket) || ("reason" in decision && !isCapacityShortage(decision.reason)))
+        drain.forget(ticket);
+      return decision;
+    });
 
   const phaseCheck = Effect.fnUntraced(function* (
     projectId: string,
@@ -662,7 +694,10 @@ export const makeAdmission = Effect.gen(function* () {
       if (event.type === "thread.session-set") {
         const status = event.payload.session.status;
         if (status === "running") {
-          yield* sql`UPDATE agent_admission SET running = 1 WHERE thread_id = ${event.aggregateId}`;
+          const started = yield* sql<{
+            request_id: string;
+          }>`UPDATE agent_admission SET running = 1 WHERE thread_id = ${event.aggregateId} RETURNING request_id`;
+          refill.drain?.expire(yield* Clock.currentTimeMillis, started);
           const root = providerRoot(event.aggregateId);
           if (controller && platform === "linux" && root) {
             // Only credit a live provider of this request. Without a stable
@@ -767,8 +802,12 @@ export class AgentAdmission extends Context.Service<
 export const admissionLayer = Layer.effect(AgentAdmission, makeAdmission);
 export const inspectAdmission = Effect.gen(function* () {
   const service = yield* Effect.serviceOption(AgentAdmission);
-  return (projectId: string, estimate?: AgentWorkloadEstimate) =>
+  return (
+    projectId: string,
+    estimate?: AgentWorkloadEstimate,
+    linked?: { homeId: string; requestId: string },
+  ) =>
     Option.isSome(service)
-      ? service.value.inspect(projectId, estimate)
+      ? service.value.inspect(projectId, estimate, linked)
       : Effect.succeed<Decision>({ reason: "capacity controller unavailable" });
 });
