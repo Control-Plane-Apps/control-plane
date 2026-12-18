@@ -900,8 +900,9 @@ export function analyzeDatabaseRetentionDryRun(
       let pinnedRows = 0;
       let estimatedPayloadBytesFreed = 0;
 
-      // Compute pinned structural sequences per live thread.
+      // Compute pinned structural sequences per live and archived thread.
       const pinnedLiveSeqs = new Set<number>(managerPhasePinnedSequences);
+      const pinnedArchivedSeqs = new Set<number>(managerPhasePinnedSequences);
       const latestStructuralStmt = db.prepare(
         `SELECT
            stream_id,
@@ -916,7 +917,14 @@ export function analyzeDatabaseRetentionDryRun(
       const latestCreatedByThread = new Map<string, number>();
       for (const row of latestStructuralStmt.all() as Array<Record<string, unknown>>) {
         const streamId = asStringOrNull(row.stream_id);
-        if (!streamId || !liveCandidates.has(streamId)) continue;
+        if (!streamId) continue;
+        if (archivedOrSettledEligible.has(streamId)) {
+          const latestCreated = row.latest_created;
+          if (typeof latestCreated === "number" && Number.isFinite(latestCreated)) {
+            pinnedArchivedSeqs.add(latestCreated);
+          }
+        }
+        if (!liveCandidates.has(streamId)) continue;
         for (const key of [
           "latest_created",
           "latest_restored",
@@ -944,7 +952,11 @@ export function analyzeDatabaseRetentionDryRun(
         ? "OR (event_type = 'thread.created' AND command_id GLOB 'cp-agent-create:*')"
         : "";
       const pinnedExtraEventsStmt = db.prepare(
-        `SELECT sequence, stream_id, event_type
+        `SELECT
+           sequence,
+           stream_id,
+           event_type,
+           json_extract(payload_json, '$.activity.kind') AS activity_kind
          FROM orchestration_events
          WHERE aggregate_kind = 'thread'
            AND (
@@ -970,7 +982,18 @@ export function analyzeDatabaseRetentionDryRun(
         const seq = asNumber(row.sequence);
         const streamId = asStringOrNull(row.stream_id);
         const eventType = asStringOrNull(row.event_type);
-        if (!streamId || !liveCandidates.has(streamId)) continue;
+        const activityKind = asStringOrNull(row.activity_kind);
+        if (!streamId) continue;
+        if (
+          archivedOrSettledEligible.has(streamId) &&
+          eventType === "thread.activity-appended" &&
+          (activityKind === "agent.handoff.fenced" ||
+            activityKind === "agent.handoff.held" ||
+            activityKind === "agent.handoff.released")
+        ) {
+          pinnedArchivedSeqs.add(seq);
+        }
+        if (!liveCandidates.has(streamId)) continue;
         if (eventType === "thread.unpinned") {
           const createdSeq = latestCreatedByThread.get(streamId) ?? 0;
           if (seq >= createdSeq) pinnedLiveSeqs.add(seq);
@@ -1056,7 +1079,7 @@ export function analyzeDatabaseRetentionDryRun(
             estimatedPayloadBytesFreed += payloadBytes;
           }
         } else if (isArchived) {
-          if (managerPhasePinnedSequences.has(seq)) {
+          if (pinnedArchivedSeqs.has(seq)) {
             pinnedRows += 1;
           } else {
             eligibleRows += 1;

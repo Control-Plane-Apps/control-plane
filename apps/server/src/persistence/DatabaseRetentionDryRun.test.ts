@@ -194,6 +194,7 @@ describe("DatabaseRetentionDryRun", () => {
             VALUES
               ('e-1', 'thread', 't-del', 1, 'thread.created', ${oldIso}, 'client', '{}', '{}'),
               ('e-2', 'thread', 't-arch', 1, 'thread.created', ${oldIso}, 'client', '{}', '{}'),
+              ('e-2b', 'thread', 't-arch', 2, 'thread.turn-diff-completed', ${oldIso}, 'client', '{}', '{}'),
               ('e-3', 'thread', 't-pinned', 1, 'thread.created', ${oldIso}, 'client', '{}', '{}')
           `;
           for (const p of [
@@ -232,7 +233,7 @@ describe("DatabaseRetentionDryRun", () => {
         expect(report.threadSummary.archivedOrSettledEligibleThreads).toBe(1);
         expect(report.pinReasons.active_session).toBe(1);
         expect(report.tables.find((t) => t.table === "orchestration_events")?.eligibleRows).toBe(2);
-        expect(report.tables.find((t) => t.table === "orchestration_events")?.pinnedRows).toBe(1);
+        expect(report.tables.find((t) => t.table === "orchestration_events")?.pinnedRows).toBe(2);
         expect(report.providerHistoryIndex.threadsWithResolvableProviderSession).toBe(1);
 
         // Run actual sweep on copy and verify exact match!
@@ -452,7 +453,8 @@ describe("DatabaseRetentionDryRun", () => {
               ('t-settled', 'proj-p', 'Settled', '{}', 'full-access', 'default', ${oldIso}, ${oldIso}, NULL, NULL, ${oldIso}),
               ('t-held', 'proj-p', 'Held', '{}', 'full-access', 'default', ${oldIso}, ${oldIso}, NULL, NULL, NULL),
               ('t-arch-recent', 'proj-p', 'ArchRecent', '{}', 'full-access', 'default', ${oldIso}, ${recentIso}, NULL, ${recentIso}, NULL),
-              ('t-arch-old', 'proj-p', 'ArchOld', '{}', 'full-access', 'default', ${oldIso}, ${oldIso}, NULL, ${oldIso}, NULL)
+              ('t-arch-old', 'proj-p', 'ArchOld', '{}', 'full-access', 'default', ${oldIso}, ${oldIso}, NULL, ${oldIso}, NULL),
+              ('t-arch-handoff', 'proj-p', 'ArchHandoff', '{}', 'full-access', 'default', ${oldIso}, ${oldIso}, NULL, ${oldIso}, NULL)
           `;
 
           // Committed active project_move_receipt must NOT block
@@ -484,7 +486,12 @@ describe("DatabaseRetentionDryRun", () => {
               ('ev-held', 'thread', 't-held', 1, 'thread.message-sent', ${oldIso}, ${heldMsg}, 'client', '{}', '{}'),
               ('ev-settled-stop', 'thread', 't-settled', 1, 'thread.settled', ${oldIso}, NULL, 'client', '{}', '{}'),
               ('ev-settled-noise', 'thread', 't-settled', 2, 'thread.turn-diff-completed', ${oldIso}, NULL, 'client', '{}', '{}'),
-              ('ev-arch-old-1', 'thread', 't-arch-old', 1, 'thread.turn-diff-completed', ${oldIso}, NULL, 'client', '{}', '{}')
+              ('ev-arch-old-1', 'thread', 't-arch-old', 1, 'thread.turn-diff-completed', ${oldIso}, NULL, 'client', '{}', '{}'),
+              ('ev-arch-hf-created-old', 'thread', 't-arch-handoff', 1, 'thread.created', ${oldIso}, NULL, 'client', '{}', '{}'),
+              ('ev-arch-hf-created-latest', 'thread', 't-arch-handoff', 2, 'thread.created', ${oldIso}, NULL, 'client', '{}', '{}'),
+              ('ev-arch-hf-fenced', 'thread', 't-arch-handoff', 3, 'thread.activity-appended', ${oldIso}, NULL, 'client', '{"activity":{"id":"act-hf-fenced","kind":"agent.handoff.fenced"}}', '{}'),
+              ('ev-arch-hf-held', 'thread', 't-arch-handoff', 4, 'thread.activity-appended', ${oldIso}, NULL, 'client', '{"activity":{"id":"act-hf-held","kind":"agent.handoff.held"}}', '{}'),
+              ('ev-arch-hf-noise', 'thread', 't-arch-handoff', 5, 'thread.turn-diff-completed', ${oldIso}, NULL, 'client', '{}', '{}')
           `;
           yield* sql`
             INSERT INTO orchestration_command_receipts (
@@ -550,8 +557,10 @@ describe("DatabaseRetentionDryRun", () => {
         });
         expect(report.preflight.blocked).toBe(false);
         expect(report.pinReasons.pending_agent_delivery).toBe(1);
-        expect(report.threadSummary.archivedOrSettledEligibleThreads).toBe(1); // ONLY t-arch-old, NOT t-settled!
-        expect(report.tables.find((t) => t.table === "orchestration_events")?.eligibleRows).toBe(2);
+        expect(report.threadSummary.archivedOrSettledEligibleThreads).toBe(2); // t-arch-old + t-arch-handoff, NOT t-settled!
+        // Eligible events: ev-settled-noise, ev-arch-old-1, ev-arch-hf-created-old, ev-arch-hf-noise (4 total).
+        // Pinned archived handoff events: ev-arch-hf-created-latest, ev-arch-hf-fenced, ev-arch-hf-held.
+        expect(report.tables.find((t) => t.table === "orchestration_events")?.eligibleRows).toBe(4);
         expect(
           report.tables.find((t) => t.table === "projection_thread_activities")?.eligibleRows,
         ).toBe(1);
@@ -574,6 +583,22 @@ describe("DatabaseRetentionDryRun", () => {
         expect(sweep.deletedRows.managerPhases).toBe(
           report.tables.find((t) => t.table === "manager_phases")?.eligibleRows,
         );
+
+        // Verify archived handoff markers and latest thread.created survived in the live-swept copy
+        const remainingHandoffEvents = yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql<{ readonly eventId: string }>`
+            SELECT event_id AS "eventId"
+            FROM orchestration_events
+            WHERE stream_id = 't-arch-handoff'
+            ORDER BY sequence ASC
+          `;
+        }).pipe(Effect.provide(buildLayer(dbCopyPath)));
+        expect(remainingHandoffEvents.map((r) => r.eventId)).toEqual([
+          "ev-arch-hf-created-latest",
+          "ev-arch-hf-fenced",
+          "ev-arch-hf-held",
+        ]);
       }).pipe(
         Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
       );

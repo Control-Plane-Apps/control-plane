@@ -1672,23 +1672,76 @@ const make = Effect.gen(function* () {
                   let threadPrunedMessages = 0;
                   let threadPrunedActivities = 0;
 
-                  // Prune events <= safeMaxSequence older than cutoffIso (keeping any manager_phases pinned seqs).
+                  // Prune events <= safeMaxSequence older than cutoffIso while preserving:
+                  // - the latest thread.created sequence (ID-reuse boundary for getHandoffActivities),
+                  // - handoff marker activity events (agent.handoff.fenced/held/released) so
+                  //   execution fences on archived handed-off source threads stay active, and
+                  // - any manager_phases pinned sequences.
+                  // Filter all exclusions in SQL before LIMIT so batches cannot stall on pinned rows.
+                  let latestCreatedSeq: number | null = null;
+                  if (safeMaxSequence > 0) {
+                    const latestCreatedRow = yield* sql<{ readonly latestCreated: number | null }>`
+                      SELECT MAX(sequence) AS "latestCreated"
+                      FROM orchestration_events
+                      WHERE aggregate_kind = 'thread'
+                        AND stream_id = ${candidate.threadId}
+                        AND event_type = 'thread.created'
+                    `.pipe(Effect.catch(() => Effect.succeed([])));
+                    const candidateSeq = latestCreatedRow[0]?.latestCreated;
+                    if (typeof candidateSeq === "number" && Number.isFinite(candidateSeq)) {
+                      latestCreatedSeq = candidateSeq;
+                    }
+                  }
+                  const archivedPinnedSeqs = new Set<number>(managerPhaseSequences);
+                  if (latestCreatedSeq !== null) {
+                    archivedPinnedSeqs.add(latestCreatedSeq);
+                  }
+                  const archivedPinnedSeqList = Array.from(archivedPinnedSeqs);
                   const eventRows =
                     safeMaxSequence > 0
-                      ? yield* sql<{ readonly sequence: number }>`
-                          SELECT sequence
-                          FROM orchestration_events
-                          WHERE aggregate_kind = 'thread'
-                            AND stream_id = ${candidate.threadId}
-                            AND sequence <= ${safeMaxSequence}
-                            AND occurred_at < ${cutoffIso}
-                          ORDER BY sequence ASC
-                          LIMIT ${policy.batchRows}
-                        `.pipe(Effect.catch(() => Effect.succeed([])))
+                      ? archivedPinnedSeqList.length > 0 && archivedPinnedSeqList.length <= 10_000
+                        ? yield* sql<{ readonly sequence: number }>`
+                            SELECT sequence
+                            FROM orchestration_events
+                            WHERE aggregate_kind = 'thread'
+                              AND stream_id = ${candidate.threadId}
+                              AND sequence <= ${safeMaxSequence}
+                              AND occurred_at < ${cutoffIso}
+                              AND sequence NOT IN ${sql.in(archivedPinnedSeqList)}
+                              AND NOT (
+                                event_type = 'thread.activity-appended'
+                                AND COALESCE(json_extract(payload_json, '$.activity.kind'), '') IN (
+                                  'agent.handoff.fenced',
+                                  'agent.handoff.held',
+                                  'agent.handoff.released'
+                                )
+                              )
+                            ORDER BY sequence ASC
+                            LIMIT ${policy.batchRows}
+                          `.pipe(Effect.catch(() => Effect.succeed([])))
+                        : yield* sql<{ readonly sequence: number }>`
+                            SELECT sequence
+                            FROM orchestration_events
+                            WHERE aggregate_kind = 'thread'
+                              AND stream_id = ${candidate.threadId}
+                              AND sequence <= ${safeMaxSequence}
+                              AND occurred_at < ${cutoffIso}
+                              AND sequence != ${latestCreatedSeq ?? -1}
+                              AND NOT (
+                                event_type = 'thread.activity-appended'
+                                AND COALESCE(json_extract(payload_json, '$.activity.kind'), '') IN (
+                                  'agent.handoff.fenced',
+                                  'agent.handoff.held',
+                                  'agent.handoff.released'
+                                )
+                              )
+                            ORDER BY sequence ASC
+                            LIMIT ${policy.batchRows}
+                          `.pipe(Effect.catch(() => Effect.succeed([])))
                       : [];
                   const deletableSeqs = eventRows
                     .map((r) => r.sequence)
-                    .filter((seq) => !managerPhaseSequences.has(seq));
+                    .filter((seq) => !archivedPinnedSeqs.has(seq));
                   if (deletableSeqs.length > 0) {
                     const count = yield* deleteEventsBatchWithWatermark(deletableSeqs, nowIso);
                     deletedRows.orchestrationEvents += count;

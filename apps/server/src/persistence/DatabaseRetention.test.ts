@@ -1770,4 +1770,207 @@ describe("DatabaseRetention", () => {
       );
     },
   );
+
+  it.effect(
+    "Sweep A2 preserves latest thread.created and handoff marker events on archived threads without stalling batches",
+    () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-arch-handoff-"));
+      const baseConfigLayer = ServerConfig.layerTest(tmpDir, tmpDir);
+      const configLayer = Layer.effect(
+        ServerConfig,
+        Effect.map(ServerConfig, (cfg) => ({
+          ...cfg,
+          dbRetention: {
+            enabled: true,
+            retentionDays: 5,
+            batchRows: 2,
+            threadBatchSize: 10,
+            batchPauseMs: 0,
+            tickBudgetMs: 5_000,
+            sweepIntervalMs: 300_000,
+            vacuumFreelistRatioThreshold: 0.5,
+            vacuumFreelistMinBytes: 512 * 1024 * 1024,
+            incrementalVacuumPages: 100,
+            minFreeDiskMultiplier: 3,
+          },
+        })),
+      ).pipe(Layer.provide(baseConfigLayer), Layer.provide(NodeServices.layer));
+      const fullLayer = Layer.mergeAll(
+        DatabaseRetentionLive,
+        OrchestrationProjectionSnapshotQueryLive.pipe(
+          Layer.provide(ThreadBackgroundLiveness.layer),
+          Layer.provide(ThreadPlanProgress.layer),
+          Layer.provide(
+            Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+              resolve: () => Effect.succeed(null),
+            }),
+          ),
+        ),
+      ).pipe(
+        Layer.provideMerge(SqlitePersistenceMemory),
+        Layer.provideMerge(configLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+
+      return Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const retention = yield* DatabaseRetention;
+        const snapshotQuery = yield* ProjectionSnapshotQuery;
+
+        yield* seedProject(sql, "proj-ah", oldIso);
+        yield* seedThread(sql, {
+          threadId: "t-arch-fenced",
+          projectId: "proj-ah",
+          createdAt: oldIso,
+          updatedAt: oldIso,
+          archivedAt: oldIso,
+        });
+        yield* seedThread(sql, {
+          threadId: "t-arch-held",
+          projectId: "proj-ah",
+          createdAt: oldIso,
+          updatedAt: oldIso,
+          archivedAt: oldIso,
+        });
+
+        // Archived thread 1: earlier use of ID (stale created + stale released), then latest
+        // thread.created ID-reuse boundary, then agent.handoff.fenced, plus prunable noise
+        // exceeding batchRows=2 to prove SQL exclusion before LIMIT does not stall batches.
+        yield* seedEvent(sql, {
+          eventId: "ev-af-created-old",
+          streamId: "t-arch-fenced",
+          streamVersion: 1,
+          eventType: "thread.created",
+          occurredAt: oldIso,
+        });
+        yield* seedEvent(sql, {
+          eventId: "ev-af-stale-released",
+          streamId: "t-arch-fenced",
+          streamVersion: 2,
+          eventType: "thread.activity-appended",
+          occurredAt: oldIso,
+          payloadJson: encodeJson({
+            activity: {
+              id: "act-af-stale-released",
+              tone: "info",
+              kind: "agent.handoff.released",
+              summary: "stale released before ID reuse",
+              payload: {},
+              turnId: null,
+              createdAt: oldIso,
+            },
+          }),
+        });
+        yield* seedEvent(sql, {
+          eventId: "ev-af-created-latest",
+          streamId: "t-arch-fenced",
+          streamVersion: 3,
+          eventType: "thread.created",
+          occurredAt: oldIso,
+        });
+        yield* seedEvent(sql, {
+          eventId: "ev-af-fenced",
+          streamId: "t-arch-fenced",
+          streamVersion: 4,
+          eventType: "thread.activity-appended",
+          occurredAt: oldIso,
+          payloadJson: encodeJson({
+            activity: {
+              id: "act-af-fenced",
+              tone: "info",
+              kind: "agent.handoff.fenced",
+              summary: "fenced after handoff",
+              payload: {},
+              turnId: null,
+              createdAt: oldIso,
+            },
+          }),
+        });
+        yield* seedEvent(sql, {
+          eventId: "ev-af-noise-1",
+          streamId: "t-arch-fenced",
+          streamVersion: 5,
+          eventType: "thread.turn-diff-completed",
+          occurredAt: oldIso,
+        });
+        yield* seedEvent(sql, {
+          eventId: "ev-af-noise-2",
+          streamId: "t-arch-fenced",
+          streamVersion: 6,
+          eventType: "thread.turn-diff-completed",
+          occurredAt: oldIso,
+        });
+        yield* seedEvent(sql, {
+          eventId: "ev-af-noise-3",
+          streamId: "t-arch-fenced",
+          streamVersion: 7,
+          eventType: "thread.turn-diff-completed",
+          occurredAt: oldIso,
+        });
+
+        // Archived thread 2: thread.created + agent.handoff.held + prunable noise
+        yield* seedEvent(sql, {
+          eventId: "ev-ah-created",
+          streamId: "t-arch-held",
+          streamVersion: 1,
+          eventType: "thread.created",
+          occurredAt: oldIso,
+        });
+        yield* seedEvent(sql, {
+          eventId: "ev-ah-held",
+          streamId: "t-arch-held",
+          streamVersion: 2,
+          eventType: "thread.activity-appended",
+          occurredAt: oldIso,
+          payloadJson: encodeJson({
+            activity: {
+              id: "act-ah-held",
+              tone: "info",
+              kind: "agent.handoff.held",
+              summary: "held on archived source",
+              payload: {},
+              turnId: null,
+              createdAt: oldIso,
+            },
+          }),
+        });
+        yield* seedEvent(sql, {
+          eventId: "ev-ah-noise-1",
+          streamId: "t-arch-held",
+          streamVersion: 3,
+          eventType: "thread.turn-diff-completed",
+          occurredAt: oldIso,
+        });
+
+        yield* seedProjectorStates(sql, 100, nowIso);
+
+        // Warm handoffMarkerCache before sweep to also verify cache stays accurate post-sweep
+        const beforeFenced = yield* snapshotQuery.getHandoffActivities(
+          ThreadId.make("t-arch-fenced"),
+        );
+        expect(beforeFenced.map((a) => a.id)).toEqual(["act-af-fenced"]);
+
+        const sweep = yield* retention.runSweep({
+          now,
+          drainAll: true,
+          skipReclamation: true,
+        });
+        // Pruned: ev-af-created-old + ev-af-noise-1/2/3 + ev-ah-noise-1 = 5 events
+        expect(sweep.deletedRows.orchestrationEvents).toBe(5);
+
+        const afterFenced = yield* snapshotQuery.getHandoffActivities(
+          ThreadId.make("t-arch-fenced"),
+        );
+        expect(afterFenced.map((a) => a.id)).toEqual(["act-af-fenced"]);
+        expect(afterFenced.map((a) => a.kind)).toEqual(["agent.handoff.fenced"]);
+
+        const afterHeld = yield* snapshotQuery.getHandoffActivities(ThreadId.make("t-arch-held"));
+        expect(afterHeld.map((a) => a.id)).toEqual(["act-ah-held"]);
+        expect(afterHeld.map((a) => a.kind)).toEqual(["agent.handoff.held"]);
+      }).pipe(
+        Effect.provide(fullLayer),
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+      );
+    },
+  );
 });
