@@ -155,6 +155,7 @@ export const readInspection = Effect.fnUntraced(function* (
     stored.sequence !== row.sequence ||
     stored.scope.attempt !== row.attempt ||
     identity(stored.scope) !== identity(pending) ||
+    now >= sample.expiresAt ||
     stored.inspectedAt < sample.sampledAt ||
     stored.inspectedAt > now ||
     !NodeUtil.isDeepStrictEqual(stored.sample, sample)

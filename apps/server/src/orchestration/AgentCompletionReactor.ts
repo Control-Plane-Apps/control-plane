@@ -1158,7 +1158,7 @@ export const make = Effect.gen(function* () {
         const decision = yield* sql.withTransaction(
           Effect.gen(function* () {
             if (!admission || !Object.hasOwn(admission, "inspectPhase"))
-              return yield* inspect(projectId);
+              return yield* inspect(projectId, source.backlog?.nextPhase);
             const claim = yield* pendingPhaseClaim(sql, {
               requestId: id,
               projectId,
@@ -1166,7 +1166,7 @@ export const make = Effect.gen(function* () {
               destinationId: phase.destination_id,
               targetId,
             });
-            if (!claim) return yield* inspect(projectId);
+            if (!claim) return yield* inspect(projectId, source.backlog?.nextPhase);
             const blocked = yield* phases.reason(id);
             if (blocked !== null) return { reason: blocked };
             const [route] = yield* sql<{
@@ -1176,11 +1176,14 @@ export const make = Effect.gen(function* () {
             WHERE q.request_id=${id} AND t.project_id=q.project_id AND q.action=${phase.action}
               AND q.source_json=${phase.source_json}`;
             if (!route) return { reason: "Manager or route unavailable" };
-            return yield* admission.inspectPhase({
-              ...claim,
-              workerId: targetId,
-              peerProjectId: route.project_id,
-            });
+            return yield* admission.inspectPhase(
+              {
+                ...claim,
+                workerId: targetId,
+                peerProjectId: route.project_id,
+              },
+              source.backlog?.nextPhase,
+            );
           }),
         );
         if ("reason" in decision) return yield* phases.block(id, decision.reason);
@@ -1210,8 +1213,24 @@ export const make = Effect.gen(function* () {
   // Project ids with a pass queued but not begun. That pass reads everything
   // after it begins, so it covers later events for the same Project too.
   const queued = new Map<ProjectId, Terminal[]>();
-  const worker = yield* makeDrainableWorker((projectId: ProjectId) =>
+  // Run refreshes on the same drainable queue as deliveries. A release during
+  // discovery or dispatch queues another pass behind the current one.
+  let refreshQueued = false;
+  const worker = yield* makeDrainableWorker((projectId: ProjectId | null) =>
     Effect.suspend(() => {
+      if (projectId === null) {
+        refreshQueued = false;
+        return phases.projects.pipe(
+          Effect.flatMap((rows) =>
+            Effect.forEach(
+              new Set([...rows.map((row) => row.project_id), ...parkedDeliveries]),
+              (id) => enqueueOther(id),
+              { discard: true },
+            ),
+          ),
+          warnOnFailure("manager capacity refresh skipped", {}),
+        );
+      }
       const terminals = queued.get(projectId) ?? [];
       queued.delete(projectId);
       return processProject(projectId, terminals);
@@ -1228,6 +1247,11 @@ export const make = Effect.gen(function* () {
       return worker.enqueue(projectId);
     });
   enqueueOther = enqueue;
+  const refresh = Effect.suspend(() => {
+    if (refreshQueued) return Effect.void;
+    refreshQueued = true;
+    return worker.enqueue(null);
+  }).pipe(Effect.uninterruptible);
 
   /**
    * Queues a pass for the Project of `threadId`, resolving archived and
@@ -1288,24 +1312,12 @@ export const make = Effect.gen(function* () {
   )(function* () {
     const events = yield* engine.subscribeDomainEvents;
     // External controller publications do not produce domain events.
-    yield* forkParked(
-      Effect.sleep("5 seconds").pipe(
-        Effect.andThen(phases.projects),
-        Effect.flatMap((rows) =>
-          Effect.forEach(
-            new Set([...rows.map((row) => row.project_id), ...parkedDeliveries]),
-            (id) => enqueue(id),
-            { discard: true },
-          ),
-        ),
-        warnOnFailure("manager capacity refresh skipped", {}),
-        Effect.forever,
-      ),
-    );
+    yield* forkParked(Effect.sleep("5 seconds").pipe(Effect.andThen(refresh), Effect.forever));
     // After activation, so startup has settled orphaned sessions before the
     // first pass. Events that arrive meanwhile wait in the subscription.
     yield* forkParked(
       Effect.gen(function* () {
+        if (admission?.refill.subscribe) yield* admission.refill.subscribe(refresh);
         const head = yield* engine.latestSequence;
         yield* Effect.gen(function* () {
           const rows = yield* projects.listAll();

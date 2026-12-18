@@ -1,6 +1,12 @@
+import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { SqlitePersistenceMemory } from "../../../persistence/Layers/Sqlite.ts";
-import { managerPhases } from "../../../orchestration/managerPhases.ts";
+import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import {
+  managerPhases,
+  decodeRoute,
+  encodePhaseValue,
+} from "../../../orchestration/managerPhases.ts";
 import {
   EventId,
   EnvironmentId,
@@ -214,7 +220,11 @@ const makeHarness = Effect.fn("makeThreadsToolkitHarness")(function* (
         }),
       ]),
     );
+  const wakes = yield* Ref.make<readonly ProjectId[]>([]);
   const dependencies = Layer.mergeAll(
+    Layer.mock(AgentCompletionReactor)({
+      enqueueProject: (id) => Ref.update(wakes, (ids) => [...ids, id]),
+    }),
     options.reach?.layer ?? Layer.empty,
     Layer.mock(ProjectionSnapshotQuery)({
       getHandoffActivities: (id) =>
@@ -336,6 +346,18 @@ const makeHarness = Effect.fn("makeThreadsToolkitHarness")(function* (
   );
   return {
     commands,
+    wakes,
+    backlog: (
+      params: Parameters<typeof toolkit.handle<"cp_agent_submit_backlog">>[1],
+      from: ThreadId,
+    ) =>
+      toolkit.handle("cp_agent_submit_backlog", params).pipe(
+        Stream.unwrap,
+        Stream.runCollect,
+        Effect.map((chunk) => chunk.at(-1)!.result),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, invocationFor(from)),
+        Effect.provide(dependencies),
+      ),
     send: (
       params: Parameters<typeof toolkit.handle<"cp_thread_send">>[1],
       from: ThreadId = SENDER_ID,
@@ -532,6 +554,132 @@ describe("threads toolkit handlers", () => {
         expect(yield* phases.waiting(PROJECT_ID)).toHaveLength(1);
         expect(yield* Ref.get(h.commands)).toHaveLength(0);
       }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+
+  it.effect("atomically binds only approved owned backlog phases and reconciles retries", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const phases = managerPhases(sql);
+      const h = yield* projectHarness();
+      const grant = {
+        projectId: PROJECT_ID,
+        coordinatorId: COORDINATOR,
+        managerId: STANDING,
+        nextWorkerId: OWN_HELPER,
+        decisionId: "explicit",
+        phaseId: "verify",
+        destinationId: "local",
+        action: "Verify",
+        results: [],
+      };
+      const a = yield* phases.approve({ ...grant, assignmentId: "a" });
+      const b = yield* phases.approve({ ...grant, assignmentId: "b" });
+      if (!a || !b) return yield* Effect.die("Missing approval");
+      const item = (approvedPhaseId: string, dependsOn: string[] = []) => ({
+        approvedPhaseId,
+        threadId: OWN_HELPER,
+        message: "Verify",
+        requirements: {
+          dependsOn,
+          capabilities: [],
+          exclusiveWriter: "branch",
+          nextPhase: { workload: "test", bytes: 1024, millicores: 50 },
+        },
+      });
+      const batch = { assignments: [item(b, [a]), item(a)] as const };
+      yield* h.backlog(batch, PEER_STANDING).pipe(Effect.flip);
+      yield* h.backlog({ assignments: [item(a), item("missing")] }, STANDING).pipe(Effect.flip);
+      yield* h.backlog({ assignments: [item(a, [b]), item(b, [a])] }, STANDING).pipe(Effect.flip);
+      expect(yield* phases.waiting(PROJECT_ID)).toHaveLength(0);
+      expect(yield* Ref.get(h.wakes)).toEqual([]);
+      expect(yield* h.backlog(batch, STANDING)).toEqual({
+        assignments: [
+          { approvedPhaseId: b, status: "queued" },
+          { approvedPhaseId: a, status: "queued" },
+        ],
+      });
+      expect(yield* phases.reason(b)).toBe("Waiting for approved dependencies");
+      expect(yield* h.backlog(batch, STANDING)).toEqual({
+        assignments: [
+          { approvedPhaseId: b, status: "existing" },
+          { approvedPhaseId: a, status: "existing" },
+        ],
+      });
+      yield* h.backlog({ assignments: [item(b)] }, STANDING).pipe(Effect.flip);
+      yield* phases.stop(a, "Stopped");
+      yield* h.backlog(batch, STANDING);
+      expect(yield* phases.reason(a)).toBe("Stopped");
+      expect(yield* Ref.get(h.wakes)).toEqual([PROJECT_ID]);
+      expect(yield* Ref.get(h.commands)).toHaveLength(0);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+
+  it.effect("waits for matching adopted completion before releasing a writer or dependency", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const phases = managerPhases(sql);
+      const h = yield* projectHarness();
+      const grant = {
+        projectId: PROJECT_ID,
+        coordinatorId: COORDINATOR,
+        managerId: STANDING,
+        nextWorkerId: OWN_HELPER,
+        decisionId: "explicit",
+        phaseId: "verify",
+        destinationId: "local",
+        action: "Verify",
+        results: [],
+      };
+      const item = Effect.fnUntraced(function* (
+        assignmentId: string,
+        exclusiveWriter: string,
+        dependsOn: string[] = [],
+      ) {
+        const approvedPhaseId = yield* phases.approve({ ...grant, assignmentId });
+        if (!approvedPhaseId) return yield* Effect.die("Missing approval");
+        return {
+          approvedPhaseId,
+          threadId: OWN_HELPER,
+          message: "Verify",
+          requirements: {
+            dependsOn,
+            capabilities: ["linux"] as const,
+            exclusiveWriter,
+            nextPhase: { workload: "verify", bytes: 2048, millicores: 100 },
+          },
+        };
+      });
+      const first = yield* item("first", "branch");
+      const second = yield* item("second", "branch");
+      const dependent = yield* item("dependent", "other", [first.approvedPhaseId]);
+      yield* h.backlog({ assignments: [dependent, second, first] }, STANDING);
+      const source = (yield* phases.waiting(PROJECT_ID))[0]!.source_json!;
+      const decoded = yield* decodeRoute(source);
+      expect(decoded.backlog?.nextPhase).toEqual(first.requirements.nextPhase);
+      expect(yield* encodePhaseValue(decoded)).toBe(source);
+      expect(
+        yield* phases
+          .reason(first.approvedPhaseId)
+          .pipe(Effect.provideService(HostProcessPlatform, "darwin")),
+      ).toBe("Required host capability unavailable");
+      yield* sql`UPDATE manager_phases SET accepted=1,adopted_turn_id='actual' WHERE request_id=${first.approvedPhaseId}`;
+      yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
+        VALUES(${OWN_HELPER},'other',${first.approvedPhaseId},'completed',${NOW},'[]')`;
+      expect(yield* phases.reason(second.approvedPhaseId)).toBe("Exclusive writer still active");
+      expect(yield* phases.reason(dependent.approvedPhaseId)).toBe(
+        "Waiting for approved dependencies",
+      );
+      yield* sql`UPDATE projection_turns SET turn_id='actual' WHERE thread_id=${OWN_HELPER}`;
+      expect(yield* phases.reason(second.approvedPhaseId)).not.toBe(
+        "Exclusive writer still active",
+      );
+      expect(yield* phases.reason(dependent.approvedPhaseId)).not.toBe(
+        "Waiting for approved dependencies",
+      );
+    }).pipe(
+      Effect.provideService(HostProcessPlatform, "linux"),
+      Effect.provide(SqlitePersistenceMemory),
+    ),
   );
 
   it.effect("binds an independent approved manager phase only to an owned worker", () =>
@@ -906,13 +1054,12 @@ describe("cp_thread_send to an agent on a linked machine", () => {
           remote: { ...found(), send: () => Effect.fail(new RemoteAgentError({ detail })) },
         });
         const input = { message: "Use the original checkout", threadId: remoteRecord.threadId };
-        const error = yield* (
+        const error =
           tool === "cp_thread_send"
-            ? harness.send(input, COORDINATOR)
-            : harness.message(input, COORDINATOR)
-        ).pipe(Effect.flip);
+            ? yield* Effect.flip(harness.send(input, COORDINATOR))
+            : yield* Effect.flip(harness.message(input, COORDINATOR));
         expect(error._tag).toBe("ThreadSendFailedError");
-        expect(error.message).toBe(detail);
+        expect(error).toHaveProperty("message", detail);
       }),
     );
   }

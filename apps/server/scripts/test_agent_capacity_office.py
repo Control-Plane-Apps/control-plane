@@ -286,5 +286,42 @@ class Fixture(unittest.TestCase):
         self.assertEqual(office.idle_cpu(a, b), 300)
 
 
+class Recovery(unittest.TestCase):
+    def test_short_recovery_requires_two_independent_windows_and_a_falling_tail(self):
+        for stream in ("host", "service"):
+            def read(at, short, long, prior=None):
+                io = dict(CLEAR, **{stream+"Avg10": short, stream+"Avg60": long})
+                return office.io_recovery(io, at, prior)
+            first = read(10, .02, 6.8)
+            self.assertEqual(first["mode"], "defer")
+            for at, short, long in ((10, .02, 6.54), (11, .02, 6.54), (17, .02, 6.54),
+                                    (12, 1, 6.54), (12, .02, 6.8), (12, .02, 7)):
+                self.assertEqual(read(at, short, long, first)["mode"], "defer")
+            light = read(12, .02, 6.54, first)
+            self.assertEqual(light["mode"], "dispatch")
+            self.assertEqual(read(14, 2, 6, light)["mode"], "dispatch")
+            self.assertEqual(read(14, 3, 6, light)["mode"], "defer")
+            self.assertEqual(read(14, .02, 4.9, light)["mode"], "dispatch")
+            self.assertEqual(read(14, .02, 3.9, light)["mode"], "clear")
+
+    def test_fast_polls_do_not_count_as_independent_windows(self):
+        io = dict(CLEAR, hostAvg10=.02, hostAvg60=6.8)
+        prior = office.io_recovery(io, 10)
+        for at in (10.4, 11, 11.5):
+            prior = office.io_recovery(io, at, prior)
+            self.assertEqual(prior["mode"], "defer")
+        recovered = office.io_recovery(dict(io, hostAvg60=6.54), 12, prior)
+        self.assertEqual(recovered["mode"], "dispatch")
+        for bad in (dict(since=11), dict(short=False), dict(at=float("inf")), dict(mode="clear")):
+            with self.assertRaises(ValueError):
+                office.validate_io_recovery(dict(recovered, **bad))
+
+    def test_severe_or_invalid_windows_never_recover(self):
+        for key, value in (("hostAvg10", 25), ("serviceAvg60", 8),
+                           ("hostAvg60", float("nan")), ("serviceAvg10", True)):
+            with self.assertRaises(ValueError):
+                office.io_recovery(dict(CLEAR, **{key:value}), 10)
+
+
 if __name__ == "__main__":
     unittest.main()

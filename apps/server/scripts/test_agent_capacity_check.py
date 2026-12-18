@@ -83,7 +83,7 @@ class Stock121(unittest.TestCase):
         def read(request, observe):
             return observe(records={})
 
-        def sample(records, pin):
+        def sample(records, pin, dispatch):
             pin(next(ids))
             raise check.PublicationChanged()
 
@@ -133,7 +133,7 @@ class Stock121(unittest.TestCase):
                 io = dict(hostAvg10=0, serviceAvg10=0, hostAvg60=0, serviceAvg60=0,
                           severe=False, sustained=False, reason="clear")
                 mock(office,"live_io",return_value=io)
-                ticks = iter(range(50))
+                ticks = iter(range(100))
                 def sample(_server):
                     tick = next(ticks)
                     return (tick/4, {0:(100*tick,75*tick)}, {0}, [], (0,0))
@@ -160,6 +160,41 @@ class Stock121(unittest.TestCase):
                             sys.modules, demand=SimpleNamespace(contention=lambda: False)):
                         with self.assertRaisesRegex(ValueError, "sustained I/O pressure"):
                             check.linux_room()
+                # A verified controller can distinguish a fading backlog from
+                # active contention. The long window alone cannot grant room.
+                recent = dict(io, hostAvg10=.02, serviceAvg10=.02, hostAvg60=6.54,
+                              serviceAvg60=6.54, reason="clear")
+                at = report["mono"]
+                first = office.io_recovery(dict(recent, hostAvg60=6.8), at - 2)
+                recovery = office.io_recovery(recent, at, first)
+                records[str(office_launch.broker.profile().directory / "allocator.json")] = {"ledger":"fixture"}
+                def inspect(request, observe):
+                    return observe({})
+                with patch.dict(io, recent), patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: False)), \
+                        patch.object(office, "trusted"), patch.object(check.Path, "stat"), \
+                        patch.object(office_allocator, "inspect", side_effect=inspect):
+                    dispatch = {"phase":"dispatch"}
+                    with self.assertRaisesRegex(ValueError, "sustained I/O"):
+                        check.inspect_room(dispatch)
+                    with patch.dict(report, ioRecovery=recovery):
+                        self.assertEqual(check.inspect_room(dispatch)[:4], (machine,boot,5*G,750))
+                        for phase in ("setup","build","test",None):
+                            with self.assertRaisesRegex(ValueError, "restricted"):
+                                check.inspect_room({"phase":phase})
+                        with self.assertRaisesRegex(ValueError, "restricted"):
+                            check.linux_room()
+                        with patch.dict(report, mode="unsafe", cap=0, pressure=True, contentionOnly=True):
+                            self.assertEqual(check.inspect_room(dispatch)[2:4], (0,0))
+                        with patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: True)), self.assertRaises(ValueError):
+                            check.inspect_room(dispatch)
+                        for changes in (dict(hold=True),dict(ci_growth=G),dict(unknown=True),
+                                        dict(ioRecovery=first),dict(ioRecovery=dict(recovery,at=at-7))):
+                            with patch.dict(report, changes), self.assertRaises(ValueError):
+                                check.inspect_room(dispatch)
+                        with patch.dict(io, serviceAvg10=3), self.assertRaises(ValueError):
+                            check.inspect_room(dispatch)
+                        with patch.dict(host, game=1), self.assertRaises(ValueError):
+                            check.inspect_room(dispatch)
                 del report["pressureWindows"], report["contentionOnly"]
                 io.update(hostAvg10=0, reason="clear")
                 def advance():

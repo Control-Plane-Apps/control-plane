@@ -1,9 +1,14 @@
+import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
 import {
   completedAssignment,
   recoveredDelivery,
 } from "../../../orchestration/managedContinuation.ts";
 import { answerClaim } from "../../../orchestration/managedClarification.ts";
-import { managerPhases } from "../../../orchestration/managerPhases.ts";
+import {
+  managerPhases,
+  decodeRoute,
+  encodePhaseValue,
+} from "../../../orchestration/managerPhases.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import {
   CommandId,
@@ -77,6 +82,7 @@ import { ProjectionThreadMessageRepositoryLive } from "../../../persistence/Laye
 import { ProjectionTurnRepositoryLive } from "../../../persistence/Layers/ProjectionTurns.ts";
 import { ProjectionThreadMessageRepository } from "../../../persistence/Services/ProjectionThreadMessages.ts";
 import { ProjectionTurnRepository } from "../../../persistence/Services/ProjectionTurns.ts";
+import { AgentAdmission } from "../../../agentMachines/admission.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import {
   PeerAmbiguousError,
@@ -93,6 +99,7 @@ import {
   AgentPeer,
   type AgentPeerRole,
   type ThreadSendInput,
+  type BacklogItem,
   ThreadSendResult,
 } from "./tools.ts";
 
@@ -130,6 +137,7 @@ const isOpenRemote = (record: RemoteAgentRecord) =>
   record.state === "open" || record.state === "pending";
 
 const make = Effect.gen(function* () {
+  const admission = Option.getOrUndefined(yield* Effect.serviceOption(AgentAdmission));
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
   const turns = yield* ProjectionTurnRepository;
@@ -141,6 +149,7 @@ const make = Effect.gen(function* () {
   const reach = yield* Reach;
   const workerSql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const phaseDb = Option.getOrNull(workerSql);
+  const completion = yield* Effect.serviceOption(AgentCompletionReactor);
 
   const randomUuid = crypto.randomUUIDv4.pipe(Effect.orDie);
   const mintId = (tag: string, threadId: ThreadId) =>
@@ -1378,7 +1387,126 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const denied = () =>
+    new ThreadSendFailedError({
+      detail: "No matching approved local manager phase",
+      cause: new Error("Phase unavailable"),
+    });
+  const approvedRoute = (sender: OrchestrationThreadShell, input: ThreadSendInput) =>
+    Effect.gen(function* () {
+      if (!phaseDb || !input.threadId || input.threadTitle || (yield* placementHomeOf(sender)))
+        return yield* denied();
+      const target = Option.getOrNull(
+        yield* toSendFailure(snapshots.getThreadShellById(input.threadId)),
+      );
+      const project = Option.getOrUndefined(
+        yield* toSendFailure(snapshots.getProjectShellById(sender.projectId)),
+      );
+      if (
+        !target ||
+        target.id === sender.id ||
+        target.projectId !== sender.projectId ||
+        !project?.assistant ||
+        (target.pinnedAt
+          ? project.assistant.coordinatorThreadId !== sender.id
+          : agentManagerRole(project, sender) !== "standing") ||
+        (yield* placementHomeOf(target))
+      )
+        return yield* denied();
+      const route = yield* toSendFailure(
+        routeInProject(sender, target, project, DateTime.formatIso(yield* DateTime.now)),
+      );
+      if (route?.replyTo !== sender.id) return yield* denied();
+      const source: OrchestrationAgentMessageSource = {
+        kind: "agent",
+        threadId: sender.id,
+        threadTitle: sender.title,
+        replyPath: [sender.id],
+        ...(yield* replyRoute(sender, target.id, target.title, { intent: "bind" })),
+        replyTo: sender.id,
+      };
+      return { target, project, source };
+    });
+
   return ThreadsToolkit.of({
+    cp_agent_phase: (input) =>
+      Effect.gen(function* () {
+        const invocation = yield* McpInvocationContext.McpInvocationContext;
+        if (!admission) return { reason: "No host allocator" };
+        return yield* admission.phase(invocation.threadId, input).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ThreadSendFailedError({
+                cause,
+                detail: "Phase outcome uncertain. Retry with identical IDs.",
+              }),
+          ),
+        );
+      }),
+    cp_agent_submit_backlog: ({ assignments }) =>
+      Effect.gen(function* () {
+        const invocation = yield* McpInvocationContext.McpInvocationContext;
+        const sender = Option.getOrNull(
+          yield* toSendFailure(snapshots.getThreadShellById(invocation.threadId)),
+        );
+        if (!phaseDb || !sender || !assignments.length) return yield* denied();
+        const items = new Map(assignments.map((item) => [item.approvedPhaseId, item]));
+        if (items.size !== assignments.length) return yield* denied();
+        // Only a closed, acyclic set can become ready without another submission.
+        const pending = new Set(items.keys());
+        while (pending.size) {
+          const count = pending.size;
+          for (const id of pending)
+            if (
+              items
+                .get(id)!
+                .requirements.dependsOn.every((dep) => items.has(dep) && !pending.has(dep))
+            )
+              pending.delete(id);
+          if (count === pending.size) return yield* denied();
+        }
+        const bind = (item: typeof BacklogItem.Type) =>
+          Effect.gen(function* () {
+            const { target, project, source } = yield* approvedRoute(sender, item);
+            if (target.pinnedAt || agentManagerRole(project, sender) !== "standing")
+              return yield* denied();
+            const { approvedPhaseId, requirements } = item;
+            const [prior] = yield* phaseDb<{
+              source_json: string | null;
+            }>`SELECT source_json FROM manager_phases
+          WHERE request_id=${approvedPhaseId} AND manager_id=${sender.id} AND project_id=${project.id}
+          AND next_worker_id=${target.id} AND action=${item.message}`;
+            if (!prior) return yield* denied();
+            if (prior.source_json !== null) {
+              const saved = yield* decodeRoute(prior.source_json);
+              if (
+                !saved.backlog ||
+                (yield* encodePhaseValue(saved.backlog)) !== (yield* encodePhaseValue(requirements))
+              )
+                return yield* denied();
+              return { approvedPhaseId, status: "existing" as const };
+            }
+            if (
+              !(yield* managerPhases(phaseDb).bind(
+                approvedPhaseId,
+                project.id,
+                target.id,
+                item.message,
+                { ...source, backlog: requirements },
+              ))
+            )
+              return yield* denied();
+            return { approvedPhaseId, status: "queued" as const };
+          });
+        const receipts = yield* toSendFailure(
+          phaseDb.withTransaction(Effect.forEach(assignments, bind)),
+        );
+        // Notify only after commit. Startup and periodic discovery recover a missed wake.
+        if (Option.isSome(completion) && receipts.some((item) => item.status === "queued"))
+          yield* completion.value.enqueueProject(sender.projectId);
+        return { assignments: receipts };
+      }),
+
     cp_thread_send: (input) =>
       Effect.gen(function* () {
         const invocation = yield* McpInvocationContext.McpInvocationContext;
@@ -1401,48 +1529,9 @@ const make = Effect.gen(function* () {
           input = { ...input, message: followUpMessage(input.followUp) };
         }
         if (input.approvedPhaseId !== undefined) {
-          const denied = () =>
-            new ThreadSendFailedError({
-              detail: "No matching approved local manager phase",
-              cause: new Error("Phase unavailable"),
-            });
+          const { target, project, source } = yield* approvedRoute(sender.value, input);
           if (
             !phaseDb ||
-            !input.threadId ||
-            input.threadTitle ||
-            (yield* placementHomeOf(sender.value))
-          )
-            return yield* denied();
-          const target = Option.getOrNull(
-            yield* toSendFailure(snapshots.getThreadShellById(input.threadId)),
-          );
-          const project = Option.getOrUndefined(
-            yield* toSendFailure(snapshots.getProjectShellById(sender.value.projectId)),
-          );
-          if (
-            !target ||
-            target.id === sender.value.id ||
-            target.projectId !== sender.value.projectId ||
-            !project?.assistant ||
-            (target.pinnedAt
-              ? project.assistant.coordinatorThreadId !== sender.value.id
-              : agentManagerRole(project, sender.value) !== "standing") ||
-            (yield* placementHomeOf(target))
-          )
-            return yield* denied();
-          const route = yield* toSendFailure(
-            routeInProject(sender.value, target, project, DateTime.formatIso(yield* DateTime.now)),
-          );
-          if (route?.replyTo !== sender.value.id) return yield* denied();
-          const source: OrchestrationAgentMessageSource = {
-            kind: "agent",
-            threadId: sender.value.id,
-            threadTitle: sender.value.title,
-            replyPath: [sender.value.id],
-            ...(yield* replyRoute(sender.value, target.id, target.title, { intent: "bind" })),
-            replyTo: sender.value.id,
-          };
-          if (
             !(yield* toSendFailure(
               managerPhases(phaseDb).bind(
                 input.approvedPhaseId,

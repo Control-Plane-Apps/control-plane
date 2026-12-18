@@ -11,6 +11,7 @@ type Request = {
   projectId: string;
   role: string;
   demand: Demand;
+  phase?: "dispatch" | "work";
   launch: boolean;
   ledger: string;
   providerPids?: readonly number[];
@@ -37,7 +38,8 @@ export const providerRoot = (threadId: string) => roots.get(threadId);
 // Service configuration only. Never consult the checkout, a provider's PATH,
 // or the remote caller for the program to run.
 export async function trustedController(file: string) {
-  if (!NodePath.isAbsolute(file) || (await NodeFSP.realpath(file)) !== file) throw new Error("Invalid controller");
+  if (!NodePath.isAbsolute(file) || (await NodeFSP.realpath(file)) !== file)
+    throw new Error("Invalid controller");
   for (let entry = file; ; entry = NodePath.dirname(entry)) {
     const info = await NodeFSP.stat(entry);
     if (
