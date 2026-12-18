@@ -4,7 +4,12 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { TestClock } from "effect/testing";
 import { expect } from "vite-plus/test";
-import { makeAdmissionRefill } from "./admissionRefill.ts";
+import {
+  makeCapacityPublications,
+  CapacityPublications,
+  capacityWake,
+  makeAdmissionRefill,
+} from "./admissionRefill.ts";
 
 it.effect("does not lose a release between a refused attempt and parking", () =>
   Effect.gen(function* () {
@@ -51,6 +56,34 @@ it.effect("rechecks external capacity and propagates a lost authorization", () =
       .pipe(Effect.flip, Effect.forkChild);
     yield* TestClock.adjust("1 second");
     expect(yield* Fiber.join(fiber)).toBe("unauthorized");
+    expect(calls).toBe(2);
+  }),
+);
+
+it.effect("only a publication wakes stale discovery, then a drain ends the retry", () =>
+  Effect.gen(function* () {
+    const publications = yield* makeCapacityPublications;
+    const refill = yield* makeAdmissionRefill.pipe(
+      Effect.provideService(CapacityPublications, publications),
+    );
+    const attempted = yield* Deferred.make<void>();
+    let calls = 0;
+    const attempt = Effect.gen(function* () {
+      calls++;
+      yield* Deferred.succeed(attempted, undefined);
+      return yield* Effect.fail(
+        calls === 1 ? "stale capacity decision" : "capacity controller: drain",
+      );
+    });
+    const waiting = yield* refill
+      .retry(attempt, (error) => capacityWake(error) ?? false)
+      .pipe(Effect.flip, Effect.forkChild);
+    yield* Deferred.await(attempted);
+    yield* refill.notify;
+    yield* Effect.yieldNow;
+    expect(calls).toBe(1);
+    yield* publications.published;
+    expect(yield* Fiber.join(waiting)).toBe("capacity controller: drain");
     expect(calls).toBe(2);
   }),
 );

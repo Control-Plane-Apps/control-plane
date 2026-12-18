@@ -1,4 +1,5 @@
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 
@@ -20,14 +21,45 @@ export function capacityWake(reason: string | null): true | "publication" | unde
 
 // A signal is a reason to re-evaluate, never a reservation. Capture it before
 // the attempt so a release between refusal and parking cannot be missed.
-export const makeAdmissionRefill = Effect.gen(function* () {
+export const makeCapacityPublications = Effect.gen(function* () {
   let changed = yield* Deferred.make<void>();
+  let publication = yield* Deferred.make<void>();
+  const listeners = new Set<Effect.Effect<void>>();
+  const subscribe = (wake: Effect.Effect<void>) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        listeners.add(wake);
+      }),
+      () =>
+        Effect.sync(() => {
+          listeners.delete(wake);
+        }),
+    );
   const notify = Effect.gen(function* () {
     const next = yield* Deferred.make<void>();
     const previous = changed;
     changed = next;
     yield* Deferred.succeed(previous, undefined);
+    // Listeners only enqueue a pass. Never run discovery on the dispatch fiber.
+    yield* Effect.forEach([...listeners], (wake) => wake, { discard: true });
   });
+  const published = Effect.gen(function* () {
+    const next = yield* Deferred.make<void>();
+    const previous = publication;
+    publication = next;
+    yield* Deferred.succeed(previous, undefined);
+    yield* notify;
+  });
+  return { published, notify, subscribe, capture: () => ({ changed, publication }) };
+});
+
+export const CapacityPublications = Context.Reference<
+  Effect.Success<typeof makeCapacityPublications> | undefined
+>("t3/agentMachines/CapacityPublications", { defaultValue: () => undefined });
+
+export const makeAdmissionRefill = Effect.gen(function* () {
+  const { notify, subscribe, capture } =
+    (yield* CapacityPublications) ?? (yield* makeCapacityPublications);
   const retry = <A, E, R>(
     attempt: Effect.Effect<A, E, R>,
     deferred: (error: E) => boolean | "publication",
@@ -37,7 +69,7 @@ export const makeAdmissionRefill = Effect.gen(function* () {
       // interrupt a dispatch that may already have committed.
       const deadline = (yield* Clock.currentTimeNanos) + 6_000_000_000n;
       while (true) {
-        const signal = changed;
+        const { changed, publication } = capture();
         const result = yield* attempt.pipe(
           Effect.match({
             onFailure: (error) => ({ ok: false, error }) as const,
@@ -52,10 +84,12 @@ export const makeAdmissionRefill = Effect.gen(function* () {
         const left = deadline - (yield* Clock.currentTimeNanos);
         if (left <= 0n) return yield* Effect.fail(result.error);
         const delay = Math.min(1000, Math.ceil(Number(left) / 1e6));
-        if (wait === "publication") yield* Effect.sleep(delay);
-        else yield* Deferred.await(signal).pipe(Effect.timeoutOption(delay));
+        yield* Deferred.await(wait === "publication" ? publication : changed).pipe(
+          Effect.timeoutOption(delay),
+        );
         if ((yield* Clock.currentTimeNanos) >= deadline) return yield* Effect.fail(result.error);
       }
     });
-  return { notify, retry };
+  const signals: { subscribe?: typeof subscribe } = { subscribe };
+  return { notify, retry, ...signals };
 });
