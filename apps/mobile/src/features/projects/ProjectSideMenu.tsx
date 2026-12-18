@@ -5,51 +5,19 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import { StackActions } from "@react-navigation/native";
 import { useMemo } from "react";
+import { View } from "react-native";
 
-import { StatusDot } from "../../components/FoundationSurfaces";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { useEnvironmentServerConfig, useProjects, useThreadShells } from "../../state/entities";
-import {
-  PhoneSideMenu,
-  PhoneSideMenuItem,
-  PhoneSideMenuRow,
-  PhoneSideMenuSection,
-  type PhoneSideMenuAction,
-} from "../layout/PhoneSideMenu";
-import { useThreadStatusDot } from "../threads/thread-status-dot";
+import { PhoneSideMenu, PhoneSideMenuRow, type PhoneSideMenuAction } from "../layout/PhoneSideMenu";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
+import { scopedProjectKey } from "../../lib/scopedEntities";
+import { ProjectManagersSection } from "./ProjectManagersSection";
 import { useProjectActions } from "./useProjectActions";
 
-// Fork-owned. The coordinator's left menu on the iPhone (board
-// Phone-Coordinator-Menu): Summary, Memory, Schedules, Project settings, then
-// the Project's agents with a working or finished dot, and New thread.
-
-function AgentRow(props: {
-  readonly thread: EnvironmentThreadShell;
-  readonly onPress: (thread: EnvironmentThreadShell) => void;
-}) {
-  const dot = useThreadStatusDot(props.thread);
-  const state =
-    dot.label === "Working" || dot.label === "Monitoring"
-      ? "Working"
-      : dot.unread
-        ? "Finished"
-        : null;
-  return (
-    <PhoneSideMenuItem
-      label={props.thread.title}
-      accessibilityLabel={state ? `${props.thread.title}, ${state}` : props.thread.title}
-      trailing={
-        state === "Working" ? (
-          <StatusDot size={8} />
-        ) : state === "Finished" ? (
-          <StatusDot state="done" size={8} />
-        ) : null
-      }
-      onPress={() => props.onPress(props.thread)}
-    />
-  );
-}
+// Fork-owned. The coordinator's left menu on the iPhone (boards
+// Phone-Coordinator-Menu, Clean-Phone-1 to 4): Summary, Memory, Schedules,
+// Project settings, then the Project's managers with their workers, and New thread.
 
 export function ProjectSideMenu(props: {
   readonly project: EnvironmentProject;
@@ -145,10 +113,13 @@ export function ProjectSideMenu(props: {
       }
       actions={actions}
     >
-      <PhoneSideMenuSection title="Agents">
-        {agents.map((thread) => (
-          <AgentRow key={thread.id} thread={thread} onPress={openAgent} />
-        ))}
+      <ProjectManagersSection
+        projectKey={scopedProjectKey(project.environmentId, project.id)}
+        agents={agents}
+        onOpenThread={openAgent}
+      />
+      {/* With no managers, keep the gap the section title would have left. */}
+      <View className={agents.length === 0 ? "pt-6" : undefined}>
         <PhoneSideMenuRow
           label="New thread"
           icon="add"
@@ -158,7 +129,7 @@ export function ProjectSideMenu(props: {
             props.onNewThread();
           }}
         />
-      </PhoneSideMenuSection>
+      </View>
     </PhoneSideMenu>
   );
 }

@@ -265,6 +265,8 @@ function TodayRow({ row, last }: { readonly row: AssistantTodayRow; readonly las
 export function AssistantToday(props: {
   readonly greeting: string;
   readonly rows: ReadonlyArray<AssistantTodayRow>;
+  /** Under the greeting: Make decisions (board Phone-Assistant-Decide). */
+  readonly action?: ReactNode;
 }) {
   return (
     <View className="gap-6 pt-10 pb-6">
@@ -278,6 +280,7 @@ export function AssistantToday(props: {
           </Text>
         ) : null}
       </View>
+      {props.action ? <View className="flex-row justify-center">{props.action}</View> : null}
       {props.rows.length > 0 ? (
         <RaisedCard>
           {props.rows.map((row, index) => (

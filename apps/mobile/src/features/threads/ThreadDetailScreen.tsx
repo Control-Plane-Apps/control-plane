@@ -42,6 +42,7 @@ import {
   useRef,
   useState,
   type ReactElement,
+  type ReactNode,
 } from "react";
 import {
   Alert,
@@ -158,8 +159,9 @@ export interface ThreadDetailScreenProps {
   readonly feedListHeader?: ThreadFeedProps["listHeader"];
   /** The Assistant's ask cards under their replies. */
   readonly renderFeedEntryAccessory?: ThreadFeedProps["renderEntryAccessory"];
-  /** Drawn right above the composer (the Assistant's Needs-you pill). */
   readonly composerPlaceholder?: string;
+  /** Drawn right above the composer: Make decisions and its deck on the Assistant and coordinators. */
+  readonly composerAccessory?: ReactNode;
   /** iPhone: extra space under the composer for a bar drawn below it (the Assistant's tab bar). */
   readonly composerBottomLift?: number;
   /** After the last message: a coordinator's proposed tasks, a thread's linked task. */
@@ -1051,6 +1053,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                       onEditTask={props.creationState.onEditTask}
                     />
                   </Animated.View>
+                ) : null}
+                {props.composerAccessory && activeUserInputRequestId === null ? (
+                  <View className="shrink-0 px-4 pb-3">{props.composerAccessory}</View>
                 ) : null}
                 {(!approvalInComposer && approvalPanel) || props.activePendingUserInput ? (
                   <Animated.View

@@ -41,13 +41,16 @@ import {
   latestAssistantBrief,
   withoutAnsweredMessages,
 } from "./assistantScreen.logic";
-import { useMobileStatusOverview } from "./useMobileNeedsYou";
+import { useComposerDecisions } from "./MakeDecisions";
+import { useMobileStatusOverview, type NeedsYouItem } from "./useMobileNeedsYou";
 import { useNeedsYouActions, useOpenThread } from "./useNeedsYouActions";
 
 // Fork-owned. Turns the thread screen into the iPhone Assistant when the open
 // thread is the cross-Project Assistant's coordinator: its compact header,
 // the overview above the conversation, ask cards inside it, and the
 // Needs-you pill above the composer. Null for every other thread.
+
+const NO_DECISIONS: ReadonlyArray<NeedsYouItem> = [];
 
 export interface AssistantScreen<E> {
   readonly feed: ReadonlyArray<E>;
@@ -62,6 +65,8 @@ export interface AssistantScreen<E> {
   readonly iosLeftItems: ReadonlyArray<NativeStackHeaderItem>;
   /** iPhone: the Assistant menu drawer, mounted once by the thread screen. */
   readonly menu: ReactNode;
+  /** iPhone: Make decisions or its deck, drawn right above the composer. */
+  readonly composerAccessory: ReactNode;
   /** iPhone: the screen shows the Assistant / Main screen tab bar under the composer. */
   readonly showTabBar: boolean;
   readonly androidActions: ReadonlyArray<AndroidHeaderAction>;
@@ -134,6 +139,13 @@ export function useAssistantScreen<
   const feed = split.today;
   const anchoredCards = useMemo(() => anchorAskCards(feed, askCards), [askCards, feed]);
   const [menuOpen, setMenuOpen] = useState(false);
+  // Make decisions (boards Phone-Assistant-Decide, Phone-Decide): the pill
+  // under the greeting, or above the composer once there's a conversation;
+  // the deck answers them one at a time above the composer.
+  const decide = useComposerDecisions(
+    active && isIPhone ? overview.decisions : NO_DECISIONS,
+    actions,
+  );
   const openThread = useOpenThread();
 
   const seeAllNeedsYou = useCallback(() => {
@@ -330,19 +342,9 @@ export function useAssistantScreen<
           direct ? openThread(board.environmentId, board.coordinatorThreadId) : seeAllNeedsYou(),
       };
     });
-    const questions = overview.decisions.length;
-    if (questions > 0) {
-      rows.push({
-        key: "questions",
-        title: questions === 1 ? "1 question" : `${questions} questions`,
-        detail: "Waiting on you",
-        age: "",
-        icon: <AssistantMark size={26} />,
-        onPress: seeAllNeedsYou,
-      });
-    }
+    // Decisions are answered from Make decisions, not listed here.
     return rows;
-  }, [active, now, openThread, overview.decisions.length, overview.moves, seeAllNeedsYou]);
+  }, [active, now, openThread, overview.moves, seeAllNeedsYou]);
 
   const hasConversation = feed.some(
     (entry) => entry.type === "message" && entry.message?.role === "assistant",
@@ -365,7 +367,11 @@ export function useAssistantScreen<
       return (
         <>
           {earlier}
-          <AssistantToday greeting={assistantGreeting(new Date(now).getHours())} rows={todayRows} />
+          <AssistantToday
+            greeting={assistantGreeting(new Date(now).getHours())}
+            rows={todayRows}
+            action={decide.button}
+          />
         </>
       );
     }
@@ -376,6 +382,7 @@ export function useAssistantScreen<
     );
   }, [
     actions,
+    decide.button,
     showOverview,
     brief,
     earlierCount,
@@ -394,6 +401,9 @@ export function useAssistantScreen<
     iosRightItems: header.iosRightItems,
     iosLeftItems: header.iosLeftItems,
     menu,
+    composerAccessory: isIPhone
+      ? (decide.deck ?? (hasConversation || !showOverview ? decide.button : null))
+      : null,
     showTabBar: isIPhone,
     androidActions: header.androidActions,
   };

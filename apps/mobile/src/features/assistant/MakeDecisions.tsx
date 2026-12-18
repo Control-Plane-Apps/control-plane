@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Pressable, View, type StyleProp, type ViewStyle } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
@@ -168,4 +168,32 @@ export function MakeDecisions(props: {
       ) : null}
     </View>
   );
+}
+
+/**
+ * Make decisions above a composer (boards Phone-Assistant-Decide, Phone-Decide):
+ * `button` is the pill while the deck is closed, `deck` the card while open.
+ * Both are null with no open decision. The host places them.
+ */
+export function useComposerDecisions(
+  items: ReadonlyArray<NeedsYouItem>,
+  actions: NeedsYouActions,
+): { readonly button: ReactNode; readonly deck: ReactNode } {
+  const [open, setOpen] = useState(false);
+  const sent = useSentNeedsYouKeys();
+  const count = items.filter((item) => !sent.has(sentNeedsYouKey(item))).length;
+  const close = useCallback(() => setOpen(false), []);
+  // Memoized: hosts put these in list headers and header options.
+  const button = useMemo(
+    () =>
+      open ? null : (
+        <MakeDecisionsButton count={count} expanded={false} onPress={() => setOpen(true)} />
+      ),
+    [count, open],
+  );
+  const deck = useMemo(
+    () => (open ? <DecisionDeck items={items} actions={actions} onClose={close} /> : null),
+    [actions, close, items, open],
+  );
+  return { button, deck };
 }
