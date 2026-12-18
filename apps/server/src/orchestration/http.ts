@@ -84,6 +84,8 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
     const receipts = yield* OrchestrationCommandReceiptRepository;
     const git = yield* GitVcsDriver;
     const fs = yield* FileSystem.FileSystem;
+    // Effect exposes the class name HttpApiEndpoint at runtime. Bind each guard
+    // to its registered route explicitly.
     const dispatch = Effect.fn("environment.orchestration.dispatch")(function* (
       endpoint: string,
       payload: ClientOrchestrationCommand,
@@ -455,14 +457,14 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         }),
       )
       .handle("remoteManagerCreate", (args) =>
-        dispatch(args.endpoint.name, args.payload.command, undefined, args.payload.manager),
+        dispatch("remoteManagerCreate", args.payload.command, undefined, args.payload.manager),
       )
       .handle("estimatedAgentStart", (args) =>
-        dispatch(args.endpoint.name, args.payload.command, args.payload.estimate),
+        dispatch("estimatedAgentStart", args.payload.command, args.payload.estimate),
       )
-      .handle("agentStart", (args) => dispatch(args.endpoint.name, args.payload))
-      .handle("dispatch", (args) => dispatch(args.endpoint.name, args.payload))
-      .handle("agentLifecycle", (args) => dispatch(args.endpoint.name, args.payload))
-      .handle("handoffDispatch", (args) => dispatch(args.endpoint.name, args.payload));
+      .handle("agentStart", (args) => dispatch("agentStart", args.payload))
+      .handle("dispatch", (args) => dispatch("dispatch", args.payload))
+      .handle("agentLifecycle", (args) => dispatch("agentLifecycle", args.payload))
+      .handle("handoffDispatch", (args) => dispatch("handoffDispatch", args.payload));
   }),
 ).pipe(Layer.provide([ProjectionTurnRepositoryLive, OrchestrationCommandReceiptRepositoryLive]));
