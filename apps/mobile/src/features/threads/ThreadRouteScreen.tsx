@@ -141,7 +141,7 @@ function firstRouteParam(value: string | string[] | undefined): string | null {
 }
 
 function OpeningThreadLoadingScreen() {
-  return <LoadingScreen message="Opening thread…" messagePlacement="above-spinner" />;
+  return <LoadingScreen message="Opening thread…" variant="chat" />;
 }
 
 type ThreadRouteScreenRouteProps = StaticScreenProps<{

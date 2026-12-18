@@ -142,6 +142,8 @@ export const COMPOSER_EXPANDED_CHROME = 156;
 export interface ThreadComposerProps {
   readonly approvalPanel?: ReactNode;
   readonly replyBar?: ReactNode;
+  /** Takes the resting iPhone pill's placeholder slot, e.g. the Reconnecting line. */
+  readonly placeholderAccessory?: ReactNode;
   readonly draftMessage: string;
   readonly draftAttachments: ReadonlyArray<DraftComposerAttachment>;
   readonly placeholder: string;
@@ -945,10 +947,15 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 }}
               />
               {phonePill && props.draftMessage.length === 0 ? (
-                <View className="absolute inset-0 items-center justify-center" pointerEvents="none">
-                  <Text className="text-placeholder" numberOfLines={1} style={bodyText}>
-                    {props.placeholder}
-                  </Text>
+                <View
+                  className="absolute inset-0 items-center justify-center"
+                  pointerEvents={props.placeholderAccessory ? "box-none" : "none"}
+                >
+                  {props.placeholderAccessory ?? (
+                    <Text className="text-placeholder" numberOfLines={1} style={bodyText}>
+                      {props.placeholder}
+                    </Text>
+                  )}
                 </View>
               ) : null}
             </Animated.View>

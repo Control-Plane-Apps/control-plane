@@ -1,4 +1,6 @@
 import { ShareDestinationControl } from "../sharing/ShareDestinationControl";
+import { useChatLoadingPresentation } from "../connection/useChatLoadingPresentation";
+import { ConnectionStatusLine } from "../connection/ConnectionStatusLine";
 import { useConnectionStatusVisible } from "../connection/useConnectionStatusVisible";
 import type { WorktreeSetupCardProps } from "./worktree-setup-card";
 import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
@@ -347,22 +349,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
       ? 0
       : Math.max(insets.bottom, 12);
   const contentPresentationKind = props.contentPresentation.kind;
-  // The raw sync status enters "synchronizing" on every full fetch, cached or
-  // not. Whether messages are already on screen decides the pill label: no
-  // data yet → "Loading messages", cached data reconciling → "Syncing".
-  const threadSyncLabel = (() => {
-    switch (props.threadSyncStatus) {
-      case "empty":
-      case "cached":
-      case "synchronizing":
-        if (contentPresentationKind === "ready") {
-          return "Syncing messages...";
-        }
-        return contentPresentationKind === "loading" ? "Loading messages..." : null;
-      default:
-        return null;
-    }
-  })();
   // One floating pill above the composer: it reads the connection phase while
   // disconnected, the sync state while messages load, then the working timer
   // once the feed is settled.
@@ -371,7 +357,23 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     props.connectionStateLabel === "offline",
     props.environmentId,
   );
+  // Loading lines replace the sync pill; on iPhone the connection line takes the composer
+  // placeholder's place, so only iPad and Android keep it in the floating pill.
+  const chatLoading = useChatLoadingPresentation({
+    scope: selectedThreadKey,
+    contentKind: contentPresentationKind,
+    syncStatus: props.threadSyncStatus,
+    connectionPhase: props.connectionStateLabel,
+    environmentLabel: props.environmentLabel,
+  });
+  const composerConnectionLine =
+    phoneComposer && chatLoading.connection !== null ? (
+      <ConnectionStatusLine line={chatLoading.connection} onRetry={props.onReconnectEnvironment} />
+    ) : null;
   const floatingStatus = ((): FloatingWorkingStatus | null => {
+    if (phoneComposer && props.connectionStateLabel !== "connected") {
+      return null;
+    }
     const connectionStatus = connectionFloatingStatus({
       connectionError: props.connectionError,
       connectionState: props.connectionStateLabel,
@@ -395,9 +397,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     if (props.creationState?.kind === "failed") {
       return null;
     }
-    if (threadSyncLabel !== null) {
-      return { kind: "syncing", label: threadSyncLabel };
-    }
     if (props.isCompacting && contentPresentationKind === "ready") {
       return { kind: "compacting" };
     }
@@ -411,7 +410,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   // stable when reconnecting hands off to syncing and then to a running turn.
   const showFloatingStatus =
     showWorkingControl ||
-    props.connectionStateLabel !== "connected" ||
+    (!phoneComposer && props.connectionStateLabel !== "connected") ||
     props.queuedMessages.length > 0 ||
     props.selectedThreadFeed.some(
       (entry) => "acknowledged" in entry && entry.acknowledged === true,
@@ -979,6 +978,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
             }
             renderEntryAccessory={props.renderFeedEntryAccessory}
             footer={props.feedFooter}
+            loadingLines={chatLoading.lines}
           />
         </View>
       ) : (
@@ -1132,6 +1132,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   }
                   contentMaxWidth={contentMaxWidth}
                   connectionState={props.connectionStateLabel}
+                  placeholderAccessory={composerConnectionLine}
                   environmentLabel={props.environmentLabel}
                   selectedThread={props.selectedThread}
                   hasCompactableConversation={hasCompactableConversation && !props.isCompacting}
