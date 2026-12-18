@@ -28,7 +28,7 @@ export function ClaudeAccountOutCard(props: {
       {suggestion ? (
         <View
           accessibilityRole="alert"
-          className="gap-3.5 rounded-[28px] border border-border-subtle bg-card pt-[17px] pr-3 pb-3 pl-[18px]"
+          className="gap-3.5 rounded-[28px] border border-hairline bg-card pt-[17px] pr-3 pb-3 pl-[18px]"
           style={props.style}
         >
           <View className="flex-row flex-wrap items-baseline gap-2">

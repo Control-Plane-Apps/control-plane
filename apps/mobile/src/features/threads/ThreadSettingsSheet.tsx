@@ -45,6 +45,7 @@ import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView } from "../../components/AppSymbol";
+import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { AppText as Text } from "../../components/AppText";
 import { AndroidScreenHeader } from "../../components/AndroidScreenHeader";
 import { MaterialRadioIndicator } from "../../components/MaterialRadioIndicator";
@@ -197,17 +198,17 @@ function SwitchRow(props: {
 /** Round 44pt header button used by the sheet pages (Phone-Model). */
 function SheetCircleButton(props: {
   readonly accessibilityLabel: string;
-  readonly icon: "xmark";
+  readonly icon: "close";
   readonly onPress: () => void;
 }) {
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={props.accessibilityLabel}
-      className="size-11 items-center justify-center rounded-full border border-border-subtle bg-card active:opacity-70"
+      className="size-11 items-center justify-center rounded-full border border-hairline bg-card active:opacity-70"
       onPress={props.onPress}
     >
-      <SymbolView name={props.icon} size={16} tintColorClassName="accent-icon" type="monochrome" />
+      <AppGlyph name={props.icon} size={20} colorClassName="accent-icon" />
     </Pressable>
   );
 }
@@ -218,7 +219,7 @@ function SheetHeader(props: { readonly title: string; readonly left?: ReactNode 
       <View className="w-11">{props.left}</View>
       <Text
         accessibilityRole="header"
-        className="flex-1 text-center text-[17px] leading-[22px] font-t3-semibold text-foreground"
+        className="flex-1 text-center text-row font-t3-semibold text-foreground"
         numberOfLines={1}
       >
         {props.title}
@@ -641,12 +642,11 @@ function ThreadSettingsEffortScreen() {
                 session.applyOptionChange(fastMode.id, !fastOn);
               }}
             >
-              <SymbolView
-                name={{ ios: fastOn ? "bolt.fill" : "bolt", android: "bolt" }}
-                size={20}
-                tintColor={fastOn ? accent : undefined}
-                tintColorClassName={fastOn ? undefined : "accent-icon-subtle"}
-                type="monochrome"
+              <AppGlyph
+                name="fast-mode"
+                size={22}
+                color={fastOn ? accent : undefined}
+                colorClassName={fastOn ? undefined : "accent-icon-subtle"}
               />
             </Pressable>
           ) : null}
@@ -695,12 +695,7 @@ function ThreadSettingsEffortScreen() {
           className="size-11 items-center justify-center active:opacity-60"
           onPress={() => navigation.navigate("ThreadSettingsOptions")}
         >
-          <SymbolView
-            name="slider.horizontal.3"
-            size={20}
-            tintColorClassName="accent-icon-subtle"
-            type="monochrome"
-          />
+          <AppGlyph name="composer-options" size={22} colorClassName="accent-icon-subtle" />
         </Pressable>
       </View>
       {effort && choices.length > 1 ? (
@@ -768,7 +763,7 @@ function ThreadSettingsModelsScreen() {
           left={
             <SheetCircleButton
               accessibilityLabel="Close"
-              icon="xmark"
+              icon="close"
               onPress={presentation.onClose}
             />
           }
@@ -841,26 +836,15 @@ function ThreadSettingsModelsScreen() {
                 />
               ) : null}
               {selected ? (
-                <SymbolView
-                  name="checkmark"
-                  size={17}
-                  tintColorClassName="accent-icon"
-                  type="monochrome"
-                  weight="semibold"
-                />
+                <AppGlyph name="done" size={19} colorClassName="accent-icon" strokeWidth={1.64} />
               ) : null}
             </Pressable>
           );
         }}
       />
       <View className="px-5 pt-2" style={{ paddingBottom: Math.max(insets.bottom, 12) + 8 }}>
-        <View className="h-12 flex-row items-center gap-3.5 rounded-full border border-border-subtle bg-card px-[15px]">
-          <SymbolView
-            name="magnifyingglass"
-            size={20}
-            tintColorClassName="accent-icon"
-            type="monochrome"
-          />
+        <View className="h-12 flex-row items-center gap-3.5 rounded-full border border-hairline bg-card px-[15px]">
+          <AppGlyph name="search" size={22} colorClassName="accent-icon" />
           <TextInput
             accessibilityLabel="Search models"
             autoCapitalize="none"
@@ -934,7 +918,7 @@ function ThreadSettingsOptionsScreen() {
               </Text>
             </View>
           ) : null}
-          <View className="mx-4 overflow-hidden rounded-[24px] border border-border-subtle bg-card">
+          <View className="mx-4 overflow-hidden rounded-[24px] border border-hairline bg-card">
             {session.descriptors.map((descriptor) =>
               descriptor.type === "select" ? (
                 <DisclosureRow
@@ -1030,7 +1014,7 @@ function ThreadSettingsChoiceContent(props: {
       contentInsetAdjustmentBehavior="automatic"
       showsVerticalScrollIndicator={false}
     >
-      <View className="overflow-hidden rounded-[24px] border border-border-subtle bg-card">
+      <View className="overflow-hidden rounded-[24px] border border-hairline bg-card">
         {rows.map((row, index) => (
           <ChoiceRow
             key={row.id}
