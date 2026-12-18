@@ -69,6 +69,7 @@ import {
   ExistingThreadSettingsRouteProvider,
   ExistingThreadSettingsRouteScreen,
   NewTaskThreadSettingsRouteScreen,
+  THREAD_SETTINGS_SHEET_DETENTS,
 } from "./features/threads/ThreadSettingsSheet";
 import { NewTaskFlowProvider } from "./features/threads/new-task-flow-provider";
 import { NewTaskRouteScreen } from "./features/threads/NewTaskRouteScreen";
@@ -456,7 +457,7 @@ const NewTaskSheetStack = createNativeStackNavigator({
           ? { presentation: "card" as const }
           : {
               ...FORM_SHEET_PRESENTATION_OPTIONS,
-              sheetAllowedDetents: [1],
+              sheetAllowedDetents: THREAD_SETTINGS_SHEET_DETENTS,
               sheetGrabberVisible: true,
             }),
       },
@@ -741,7 +742,7 @@ export const RootStack = createNativeStackNavigator({
           ? { presentation: "card" as const }
           : {
               ...FORM_SHEET_PRESENTATION_OPTIONS,
-              sheetAllowedDetents: [1],
+              sheetAllowedDetents: THREAD_SETTINGS_SHEET_DETENTS,
               sheetGrabberVisible: true,
             }),
       },
