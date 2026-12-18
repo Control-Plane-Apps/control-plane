@@ -1845,8 +1845,14 @@ const make = Effect.gen(function* () {
         if (!answering) {
           if (busy || saved.value.queuedSends[0]?.messageId !== messageId)
             return { queued: true, messageId };
-          yield* startQueued(saved.value, view, shell);
-          return { queued: false, messageId };
+          // The queue and receipt are durable. Only the bridge retries a deferred head.
+          const queued = yield* startQueued(saved.value, view, shell).pipe(
+            Effect.as(false),
+            Effect.catch((error) =>
+              error.capacityDeferred ? Effect.succeed(true) : Effect.fail(error),
+            ),
+          );
+          return { queued, messageId };
         }
       }
       // Completion clears inFlight before the next poll starts the queue.
