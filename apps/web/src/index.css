@@ -246,8 +246,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --radius-segment: var(--r-segment);
   --radius-segment-item: var(--r-segment-item);
   --shadow-card: var(--card-shadow);
-  --shadow-pop: var(--shadow-pop);
-  --shadow-toggle: var(--shadow-toggle);
+  --shadow-popover: var(--shadow-pop);
+  --shadow-segment: var(--shadow-toggle);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
