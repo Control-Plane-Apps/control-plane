@@ -34,7 +34,7 @@ export function HeaderCircleButton(props: {
   const content =
     props.children ??
     (props.glyph ? (
-      <AppGlyph name={props.glyph} size={20} colorClassName="accent-foreground" />
+      <AppGlyph name={props.glyph} size={24} colorClassName="accent-foreground" />
     ) : props.icon ? (
       <SymbolView
         name={props.icon}
@@ -142,5 +142,5 @@ export function SectionHeading(props: { readonly label: string; readonly count?:
 
 /** The working dot; pulses while work runs, still under Reduce Motion. */
 export function WorkingDot() {
-  return <StatusDot state="working" />;
+  return <StatusDot state="working" size={8} />;
 }
