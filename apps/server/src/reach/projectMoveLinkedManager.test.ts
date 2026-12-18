@@ -573,7 +573,8 @@ it.live("reports a transferred manager's completion once across reconnect", () =
       yield* fixture.setSession(manager, "running", turnId);
       const url = addresses.get(guest.machine)!;
       addresses.delete(guest.machine);
-      yield* (yield* dst.bridge).pollOnce;
+      // The link is judged down after three consecutive misses, then the outage starts.
+      for (let miss = 0; miss < 3; miss++) yield* (yield* dst.bridge).pollOnce;
       expect(Option.getOrThrow(yield* dst.store.get(manager)).unreachableSince).toBeTruthy();
       yield* fixture.dispatch({
         type: "thread.message.assistant.delta",
