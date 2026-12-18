@@ -1,5 +1,4 @@
 import type { ProposedPlanActions } from "./ComposerPlanFollowUpBanner";
-import { WorkingTimer } from "./WorkingTimer";
 import "./timeline.css";
 import { ArrowUpIcon, ClockIcon, ReplyIcon } from "~/icons";
 import { AssistantTimelineCard } from "../assistant/AssistantTimelineCards";
@@ -204,6 +203,7 @@ import {
   workEntryIsActiveTurnActivity,
   resolveAssistantMessageCopyState,
   resolveTimelineIsAtEnd,
+  resolveTimelineScrolledUp,
   resolveTimelineMinimapHasPersistentGutter,
   resolveTimelineMinimapCurrentIndex,
   resolveTimelineMinimapHeightStyle,
@@ -502,6 +502,8 @@ interface MessagesTimelineProps {
    */
   liveFollowEnabled: boolean;
   onIsAtEndChange: (isAtEnd: boolean) => void;
+  /** Whether the viewport sits any distance above the end; drives the scroll caret. */
+  onScrolledUpChange?: (scrolledUp: boolean) => void;
   /**
    * Whether the real rows extend past the viewport above the composer.
    * Reported after scrolls, row size changes, and viewport resizes.
@@ -577,6 +579,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   contentInsetEndAdjustment,
   liveFollowEnabled,
   onIsAtEndChange,
+  onScrolledUpChange,
   onContentOverflowChange,
   onToolOutputCollapsedAtEnd,
   onManualNavigation,
@@ -1117,6 +1120,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     if (isAtEnd !== undefined && !citationPositioning) {
       onIsAtEndChange(isAtEnd);
     }
+    const scrolledUp = resolveTimelineScrolledUp(state);
+    if (scrolledUp !== undefined && !citationPositioning) {
+      onScrolledUpChange?.(scrolledUp);
+    }
     reportContentOverflow();
     if (!state || minimapItems.length === 0) {
       return;
@@ -1166,6 +1173,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     minimapItems,
     minimapStripMap,
     onIsAtEndChange,
+    onScrolledUpChange,
     reportContentOverflow,
   ]);
 
@@ -1898,7 +1906,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       ) : null}
       {row.kind === "assistant-meta" ? <AssistantMetaTimelineRow row={row} /> : null}
       {row.kind === "proposed-plan" ? <ProposedPlanTimelineRow row={row} /> : null}
-      {row.kind === "working" ? <WorkingTimelineRow row={row} /> : null}
+      {row.kind === "working" ? <WorkingTimelineRow /> : null}
       {row.kind === "thinking" ? <ThinkingTimelineRow /> : null}
       {row.kind === "worktree-setup" ? <WorktreeSetupTimelineRow row={row} /> : null}
       {row.kind === "queued-message" ? <QueuedMessageTimelineRow row={row} /> : null}
@@ -2468,7 +2476,7 @@ function UserTimelineRow({
         <div
           data-quote-reply-flash-target
           data-user-message-bubble
-          className="relative w-fit min-w-0 max-w-[clamp(70%,24rem,90%)] rounded-(--r-bubble) bg-message px-4 py-2.5 text-message-foreground"
+          className="relative w-fit min-w-0 max-w-[min(var(--bubble-max-w,500px),90%)] rounded-(--r-bubble) bg-message px-4 py-[9px] text-message-foreground"
         >
           {unchippedFiles.length > 0 || unknownAttachments.length > 0 ? (
             <div className="mb-2 flex flex-col gap-1">
@@ -2899,7 +2907,7 @@ function ProposedPlanTimelineRow({
   );
 }
 
-function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "working" }> }) {
+function WorkingTimelineRow() {
   const { isCompacting, isPreparingWorktree, backgroundWorktreeSetup } =
     use(TimelineRowActivityCtx);
   // One span for every label so the setup-to-working handoff swaps text in
@@ -2908,12 +2916,9 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
     "Setting up worktree…"
   ) : isCompacting ? (
     <CompactingLabel />
-  ) : row.createdAt ? (
-    <>
-      Working for <WorkingTimer createdAt={row.createdAt} />
-    </>
   ) : (
-    "Working..."
+    // Loading-Flow drops the elapsed timer; the separate thinking row says "Thinking".
+    "Working"
   );
   return (
     <div className="pt-1">

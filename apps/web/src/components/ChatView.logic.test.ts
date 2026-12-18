@@ -45,6 +45,7 @@ import {
   deriveLockedProvider,
   dismissBranchMismatchForSession,
   ENVIRONMENT_RECONNECT_WARNING_GRACE_MS,
+  resolveChatConnectionNotice,
   getAntigravitySendBlockReason,
   getStartedThreadModelChangeBlockReason,
   hasEnvironmentReconnectWarningGraceElapsed,
@@ -940,6 +941,62 @@ describe("shouldReleaseTimelineAnchorForToolActivity", () => {
     expect(shouldReleaseTimelineAnchorForToolActivity({ ...input, runningTurnId: null })).toBe(
       false,
     );
+  });
+});
+
+describe("resolveChatConnectionNotice", () => {
+  it("stays silent while a reconnect is inside the grace period", () => {
+    expect(
+      resolveChatConnectionNotice({
+        phase: "reconnecting",
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: false,
+      }),
+    ).toBeNull();
+  });
+
+  it("names the machine once a reconnect outlasts the grace period", () => {
+    expect(
+      resolveChatConnectionNotice({
+        phase: "connecting",
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: true,
+      }),
+    ).toEqual({ kind: "reconnecting", text: "Reconnecting to Office-1…" });
+  });
+
+  it("says the network is gone without waiting", () => {
+    expect(
+      resolveChatConnectionNotice({
+        phase: "offline",
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: false,
+      }),
+    ).toEqual({ kind: "offline", text: "You are offline" });
+  });
+
+  it("reports a failed or outdated machine and stays quiet when connected", () => {
+    expect(
+      resolveChatConnectionNotice({
+        phase: "error",
+        machineLabel: null,
+        reconnectGraceElapsed: false,
+      }),
+    ).toEqual({ kind: "unreachable", text: "Can’t reach this machine" });
+    expect(
+      resolveChatConnectionNotice({
+        phase: "unsupported",
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: false,
+      }),
+    ).toEqual({ kind: "offline", text: "Update Control Plane to connect" });
+    expect(
+      resolveChatConnectionNotice({
+        phase: "connected",
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: true,
+      }),
+    ).toBeNull();
   });
 });
 

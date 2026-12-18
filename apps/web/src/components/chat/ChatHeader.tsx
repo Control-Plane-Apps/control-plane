@@ -41,11 +41,17 @@ import {
   WorkspaceBreadcrumbSeparator,
 } from "../WorkspaceBreadcrumb";
 import { cn } from "~/lib/utils";
+import { observeVisibleAnimation } from "~/lib/visibleAnimation";
+import type { ChatConnectionNotice } from "../ChatView.logic";
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
   activeThreadId: ThreadId;
   activeThreadTitle: string;
+  /** Reconnecting or offline line beside the title; null while connected. */
+  connectionNotice?: ChatConnectionNotice | null | undefined;
+  /** Retries the thread's machine; clicking a reconnect notice calls it. */
+  onRetryConnection?: (() => void) | undefined;
   /** Drafts have no server thread yet, so the title carries no action menu. */
   isServerThread: boolean;
   activeProject: EnvironmentProject | null;
@@ -110,6 +116,8 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadEnvironmentId,
   activeThreadId,
   activeThreadTitle,
+  connectionNotice,
+  onRetryConnection,
   isServerThread,
   activeProject,
   rightPanelOpen,
@@ -380,6 +388,9 @@ export const ChatHeader = memo(function ChatHeader({
           {isServerThread && coordinatorProject === null ? (
             <ThreadMachineBadge environmentId={activeThreadEnvironmentId} />
           ) : null}
+          {connectionNotice ? (
+            <ChatConnectionNoticeLabel notice={connectionNotice} onRetry={onRetryConnection} />
+          ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
       <div data-chat-header-actions className="flex shrink-0 items-center justify-end gap-1">
@@ -395,6 +406,60 @@ export const ChatHeader = memo(function ChatHeader({
     </div>
   );
 });
+
+/**
+ * Loading-Flow's connection line. Reconnecting shimmers and an unreachable
+ * machine is plain text, both retry on click; offline never offers a retry.
+ */
+function ChatConnectionNoticeLabel({
+  notice,
+  onRetry,
+}: {
+  notice: ChatConnectionNotice;
+  onRetry: (() => void) | undefined;
+}) {
+  const textClassName = "truncate text-[13px] font-normal text-muted-foreground";
+  if (notice.kind === "unreachable" && onRetry) {
+    return (
+      <button
+        type="button"
+        data-chat-connection-notice={notice.kind}
+        aria-label={`${notice.text}. Retry now`}
+        onClick={onRetry}
+        className={cn(
+          "ml-1 min-w-0 shrink cursor-pointer rounded-sm hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
+          textClassName,
+        )}
+      >
+        {notice.text}
+      </button>
+    );
+  }
+  if (notice.kind === "reconnecting" && onRetry) {
+    return (
+      <button
+        type="button"
+        data-chat-connection-notice={notice.kind}
+        aria-label={`${notice.text.replace(/…$/u, "")}. Retry now`}
+        onClick={onRetry}
+        className="ml-1 inline-flex min-w-0 shrink cursor-pointer rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <span ref={observeVisibleAnimation} className={cn("live-tool-shine", textClassName)}>
+          {notice.text}
+        </span>
+      </button>
+    );
+  }
+  return (
+    <span
+      role="status"
+      data-chat-connection-notice={notice.kind}
+      className={cn("ml-1 min-w-0 shrink", textClassName)}
+    >
+      {notice.text}
+    </span>
+  );
+}
 
 /** Names the machine a thread runs on. Hidden until a second machine is connected. */
 export function ThreadMachineBadge({ environmentId }: { environmentId: EnvironmentId }) {

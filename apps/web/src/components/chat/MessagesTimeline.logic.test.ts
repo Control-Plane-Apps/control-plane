@@ -27,6 +27,8 @@ import {
   liveWorkEntryLabel,
   normalizeCompactToolLabel,
   resolveAssistantMessageCopyState,
+  resolveTimelineIsAtEnd,
+  resolveTimelineScrolledUp,
   resolveWorkGroupScrollIndex,
   shouldFollowWorkGroupAppend,
   shouldHighlightCommand,
@@ -3939,5 +3941,21 @@ describe("computeStableMessagesTimelineRows", () => {
 
     expect(reordered).not.toBe(initial);
     expect(reordered.result).toEqual([initial.result[1], initial.result[0]]);
+  });
+});
+
+describe("resolveTimelineScrolledUp", () => {
+  it("raises the caret for any upward scroll, inside the follow re-arm band", () => {
+    const state = { contentLength: 2000, scroll: 990, scrollLength: 1000 };
+    expect(resolveTimelineIsAtEnd(state)).toBe(true);
+    expect(resolveTimelineScrolledUp(state)).toBe(true);
+  });
+
+  it("stays down at the end and falls back to isAtEnd without geometry", () => {
+    expect(
+      resolveTimelineScrolledUp({ contentLength: 2000, scroll: 1000, scrollLength: 1000 }),
+    ).toBe(false);
+    expect(resolveTimelineScrolledUp({ isAtEnd: false })).toBe(true);
+    expect(resolveTimelineScrolledUp(undefined)).toBeUndefined();
   });
 });

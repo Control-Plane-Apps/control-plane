@@ -6,7 +6,7 @@ function Shell({ className, ...props }: ComponentProps<"div">) {
     <div
       data-slot="composer-shell"
       className={cn(
-        "@container/composer-surface group/composer-surface relative isolate mx-auto w-full max-w-(--msg-width) [--chat-composer-drawer-inset:0px] [--chat-composer-glass-surface:var(--composer)] [--chat-composer-outline:color-mix(in_srgb,var(--text)_15%,transparent)]",
+        "@container/composer-surface group/composer-surface relative isolate mx-auto w-full max-w-(--msg-width) [--chat-composer-drawer-inset:0px] [--chat-composer-glass-surface:var(--composer)] [--chat-composer-outline:var(--hairline)]",
         className,
       )}
       {...props}

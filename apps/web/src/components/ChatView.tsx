@@ -273,6 +273,7 @@ import {
   foldSubagentActivities,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import { BranchToolbar, type BranchToolbarHandle } from "./BranchToolbar";
+import { ThreadLoadingLines } from "./chat/ComposerActivityStatus";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "../keybindings";
 import ThreadTerminalDrawer from "./ThreadTerminalDrawer";
 import {
@@ -485,6 +486,7 @@ import {
   deriveComposerSendState,
   dismissBranchMismatchForSession,
   hasEnvironmentReconnectWarningGraceElapsed,
+  resolveChatConnectionNotice,
   latestTurnStartFailureId,
   scheduleEnvironmentReconnectWarning,
   hasServerAcknowledgedLocalDispatch,
@@ -2444,6 +2446,14 @@ export default function ChatView(props: ChatViewProps) {
       connection: activeEnvironment.connection,
     };
   }, [activeEnvironment, activeEnvironmentUnavailable, activeEnvironmentUnavailableLabel]);
+  const chatConnectionNotice =
+    activeEnvironment === null
+      ? null
+      : resolveChatConnectionNotice({
+          phase: activeEnvironmentConnectionPhase,
+          machineLabel: activeEnvironmentUnavailableLabel,
+          reconnectGraceElapsed: reconnectWarningGraceElapsed,
+        });
   const handleReconnectActiveEnvironment = useCallback(
     async (environmentId: EnvironmentId) => {
       const result = await retryEnvironment(environmentId);
@@ -2778,9 +2788,10 @@ export default function ChatView(props: ChatViewProps) {
     // While an update runs, transient connect blips are expected (the server
     // restarts) and the update banner already shows progress. Hard failure
     // phases still surface so the Reconnect action stays reachable.
+    // A plain reconnect shows beside the thread title (chatConnectionNotice),
+    // so the banner only carries the version-skew fold and hard failures.
     const suppressUnavailableBanner =
-      environmentReconnecting &&
-      (updateRunning || (!reconnectingThroughVersionSkew && !reconnectWarningGraceElapsed));
+      environmentReconnecting && (updateRunning || !reconnectingThroughVersionSkew);
     if (activeEnvironmentUnavailableState && unavailableConnection && !suppressUnavailableBanner) {
       if (reconnectingThroughVersionSkew) {
         items.push({
@@ -5726,6 +5737,7 @@ export default function ChatView(props: ChatViewProps) {
     activeTimelineAnchorIndexRef.current = null;
     showScrollDebouncer.current.cancel();
     setShowScrollToBottom(false);
+    setTimelineScrolledUp(false);
     setTimelineAnchor(releaseChatTimelineAnchor);
     requestAnimationFrame(() => {
       void legendListRef.current?.scrollToEnd?.({ animated });
@@ -5986,6 +5998,32 @@ export default function ChatView(props: ChatViewProps) {
     }
   }, []);
 
+  // The caret shows as soon as the user scrolls up at all, not only past the
+  // follow re-arm band. Programmatic offsets (anchoring a new turn, restoring
+  // a position) keep the follow generation, so they never raise it.
+  const [timelineScrolledUp, setTimelineScrolledUp] = useState(false);
+  const onTimelineScrolledUpChange = useCallback((scrolledUp: boolean) => {
+    setTimelineScrolledUp(scrolledUp && liveFollowUserScrollGenerationRef.current === null);
+  }, []);
+  const scrollCaretVisible = showScrollToBottom || timelineScrolledUp;
+  // The caret's dot marks messages that arrived below while it was showing.
+  const scrollCaretBaselineRef = useRef<{ key: string | null; count: number } | null>(null);
+  const [scrollCaretHasNewMessages, setScrollCaretHasNewMessages] = useState(false);
+  const visibleTimelineMessageCount = visibleTimelineMessages.length;
+  useEffect(() => {
+    const baseline = scrollCaretBaselineRef.current;
+    if (!scrollCaretVisible || baseline?.key !== routeThreadKey) {
+      scrollCaretBaselineRef.current = scrollCaretVisible
+        ? { key: routeThreadKey, count: visibleTimelineMessageCount }
+        : null;
+      setScrollCaretHasNewMessages(false);
+      return;
+    }
+    if (visibleTimelineMessageCount > baseline.count) {
+      setScrollCaretHasNewMessages(true);
+    }
+  }, [routeThreadKey, scrollCaretVisible, visibleTimelineMessageCount]);
+
   // Anchored end space intentionally disables LegendList's normal end-follow so
   // the sent message can stay near the top. T3 only owns streaming adjustments
   // during that mode; LegendList owns ordinary end-follow everywhere else.
@@ -6054,6 +6092,7 @@ export default function ChatView(props: ChatViewProps) {
     activeTimelineAnchorIndexRef.current = null;
     showScrollDebouncer.current.cancel();
     setShowScrollToBottom(!followEnd);
+    setTimelineScrolledUp(false);
     // activeThreadRef resets transitively with the active thread.
   }, [activeThread?.id, routeThreadKey]);
 
@@ -6294,7 +6333,7 @@ export default function ChatView(props: ChatViewProps) {
   useLayoutEffect(() => {
     if (!composerOverlayElement) return;
     publishScrollToEndClearance(composerOverlayHeightRef.current);
-  }, [composerOverlayElement, publishScrollToEndClearance, showScrollToBottom]);
+  }, [composerOverlayElement, publishScrollToEndClearance, scrollCaretVisible]);
   const openPanelPullRequestUrl = useOpenPanelPullRequestUrl(activeThreadRef);
   const activeThreadReferenceCopyTarget = useMemo(
     () =>
@@ -10529,6 +10568,13 @@ export default function ChatView(props: ChatViewProps) {
               activeThreadEnvironmentId={activeThread.environmentId}
               activeThreadId={activeThread.id}
               activeThreadTitle={activeThread.title}
+              connectionNotice={chatConnectionNotice}
+              {...(activeEnvironment
+                ? {
+                    onRetryConnection: () =>
+                      void handleReconnectActiveEnvironment(activeEnvironment.environmentId),
+                  }
+                : {})}
               isServerThread={isServerThread}
               activeProject={activeProject}
               rightPanelOpen={rightPanelOpen}
@@ -10663,6 +10709,7 @@ export default function ChatView(props: ChatViewProps) {
                   contentInsetEndAdjustment={composerTimelineInset}
                   liveFollowEnabled={!paintOnlyDisplayedTimeline && timelineLiveFollowEnabled}
                   onIsAtEndChange={onIsAtEndChange}
+                  onScrolledUpChange={onTimelineScrolledUpChange}
                   onContentOverflowChange={setTimelineOverflows}
                   onToolOutputCollapsedAtEnd={onToolOutputCollapsedAtEnd}
                   onManualNavigation={cancelTimelineLiveFollowForUserNavigation}
@@ -10699,26 +10746,38 @@ export default function ChatView(props: ChatViewProps) {
                 />,
               )}
 
-              {/* scroll to end pill — shown when user has scrolled away from the live edge */}
-              {showScrollToBottom && (
+              {/* Loading lines fill the chat until a thread with nothing cached loads. */}
+              {threadSyncPhase !== null &&
+              !activeEnvironmentUnavailable &&
+              displayedTimeline.entries.length === 0 ? (
+                <div className="pointer-events-none absolute inset-x-0 top-0 z-20 px-8 pt-[18px]">
+                  <ThreadLoadingLines phase={threadSyncPhase} />
+                </div>
+              ) : null}
+              {/* Scroll caret: shown once the user scrolls up at all; the dot marks new messages below. */}
+              {scrollCaretVisible && (
                 <div
                   className="pointer-events-none absolute left-1/2 z-30 flex -translate-x-1/2 justify-center py-1.5"
                   style={{ bottom: scrollToEndClearance + 4 }}
                 >
-                  <Button
-                    aria-label="Scroll to end"
+                  <button
+                    type="button"
+                    data-chat-scroll-caret="true"
+                    aria-label={
+                      scrollCaretHasNewMessages ? "New messages, scroll to end" : "Scroll to end"
+                    }
                     onPointerDown={(event) => event.preventDefault()}
                     onClick={() => {
                       composerRef.current?.restoreAfterTimelineReachedEnd();
                       scrollToEnd(true);
                     }}
-                    className="pointer-events-auto gap-1.5 rounded-full px-3 text-muted-foreground hover:text-foreground"
-                    size="xs"
-                    variant="glass"
+                    className="chat-scroll-caret pointer-events-auto relative flex size-9 items-center justify-center rounded-full text-foreground"
                   >
-                    <ChevronDownIcon className="size-3.5" />
-                    Scroll to end
-                  </Button>
+                    <ChevronDownIcon className="size-[18px]" strokeWidth={1.75} />
+                    {scrollCaretHasNewMessages ? (
+                      <span aria-hidden="true" className="chat-scroll-caret-dot" />
+                    ) : null}
+                  </button>
                 </div>
               )}
             </div>
