@@ -915,6 +915,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   });
               }
               let phaseClaim: PhaseClaim | undefined;
+              let phaseEstimate: AgentWorkloadEstimate | undefined;
               if (phaseTurn) {
                 if (!envelope.managerPhaseStart)
                   return yield* new AgentCapacityDeferred({
@@ -944,7 +945,11 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   return yield* new AgentCapacityDeferred({
                     detail: "Unverified phase route or admission",
                   });
-                const decision = yield* admission.inspect(grant.project_id);
+                phaseEstimate =
+                  command.message.source?.kind === "agent"
+                    ? command.message.source.backlog?.nextPhase
+                    : undefined;
+                const decision = yield* admission.inspect(grant.project_id, phaseEstimate);
                 if ("reason" in decision || decision.offer.environmentId !== grant.destination_id)
                   return yield* new AgentCapacityDeferred({
                     detail:
@@ -1048,7 +1053,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                         thread.projectId,
                         thread.id,
                         start.payload.messageId,
-                        envelope.agentEstimate,
+                        phaseEstimate ?? envelope.agentEstimate,
                       )
                     : "capacity controller unavailable";
                 if (typeof reservation === "string")

@@ -632,6 +632,13 @@ export const OrchestrationMessageRole = Schema.Literals([
 ]);
 export type OrchestrationMessageRole = typeof OrchestrationMessageRole.Type;
 
+export const ManagerBacklogRequirements = Schema.Struct({
+  dependsOn: Schema.Array(TrimmedNonEmptyString),
+  capabilities: Schema.Array(Schema.Literals(["linux", "darwin", "win32", "arm64", "x64"])),
+  exclusiveWriter: Schema.optionalKey(TrimmedNonEmptyString),
+  nextPhase: AgentWorkloadEstimate,
+});
+
 /** Another thread or subagent sent this user-role message. The model still
  *  sees it as a user prompt; the UI renders it as a tool row. */
 export const OrchestrationAgentMessageSource = Schema.Struct({
@@ -686,6 +693,7 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
   placementContext: Schema.optionalKey(Schema.String),
   /** The Project schedule that sent this prompt; `threadTitle` is its name. */
   scheduleId: Schema.optional(TrimmedNonEmptyString),
+  backlog: Schema.optionalKey(ManagerBacklogRequirements),
 });
 export type OrchestrationAgentMessageSource = typeof OrchestrationAgentMessageSource.Type;
 
