@@ -111,7 +111,7 @@ function SidebarControl() {
 
   return (
     <div
-      className="pointer-events-none fixed left-[var(--workspace-controls-left)] top-[var(--workspace-controls-top)] z-50 flex h-[var(--workspace-topbar-height)] items-center md:group-data-[sidebar-state=expanded]/sidebar-wrapper:left-[calc(var(--sidebar-width)-46px)]"
+      className="pointer-events-none fixed left-[var(--workspace-controls-left)] top-[var(--workspace-controls-top)] z-50 flex h-[var(--workspace-topbar-height)] items-center md:group-data-[sidebar-state=expanded]/sidebar-wrapper:left-[calc(var(--sidebar-width)-39.5px)]"
       data-sidebar-control=""
     >
       <Tooltip>

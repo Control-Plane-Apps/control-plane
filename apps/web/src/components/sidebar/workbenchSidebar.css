@@ -89,3 +89,26 @@
   min-width: 0;
   padding-inline: 0;
 }
+
+/* An open manager's workers sit on a small raised card under its row. */
+.workbench-sidebar-worker-card {
+  --row-h: calc(30px * var(--ui-scale));
+  --r-row: 7px;
+  --sidebar-row-content-inset: 6px;
+  margin: 3px 0 5px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow:
+    0 0 0 0.5px var(--hairline),
+    0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.workbench-sidebar-worker-card [data-testid="sidebar-row-slim"] {
+  padding-left: 6px;
+}
+
+.workbench-sidebar-worker-more {
+  height: var(--row-h);
+  color: var(--text-3);
+}
