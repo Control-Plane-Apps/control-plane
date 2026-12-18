@@ -1,4 +1,4 @@
-import { SidebarWorkingDot } from "./SidebarWorkingDot";
+import { SidebarFinishedDot, SidebarWorkingDot } from "./SidebarWorkingDot";
 import { useShallow } from "zustand/react/shallow";
 import type { EnvironmentPresentation } from "@t3tools/client-runtime/connection";
 import {
@@ -291,6 +291,7 @@ function SidebarAssistantRow(props: {
     animateLayoutChanges: animateSidebarLayoutChanges,
   });
   const { project } = model.entry;
+  const needsYouCount = countStatusesNeedingUser(project.assistant?.statuses);
   const { titleState, hasWorking } = useUiStateStore(
     useShallow((state) => {
       if (expanded) return { titleState: undefined, hasWorking: false };
@@ -306,7 +307,6 @@ function SidebarAssistantRow(props: {
         );
       };
       const states = threads.map(threadState);
-      if (countStatusesNeedingUser(project.assistant?.statuses) > 0) states.push("needs-you");
       return {
         titleState: rollupSidebarTitleState(states),
         hasWorking:
@@ -388,7 +388,7 @@ function SidebarAssistantRow(props: {
         aria-description={props.environmentLabel ?? undefined}
         aria-keyshortcuts={props.sortable ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
         className={cn(
-          "group/assistant relative flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-row)] pl-2.5 pr-2 text-left workbench-sidebar-row-type leading-tight text-sidebar-foreground outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
+          "group/assistant relative flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-row)] pl-2.5 pr-[var(--sidebar-row-content-inset)] text-left workbench-sidebar-row-type leading-tight text-sidebar-foreground outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
           props.isActive || (!expanded && props.containsRoute)
             ? "bg-sidebar-row-active"
             : "hover:bg-sidebar-row-hover",
@@ -434,16 +434,29 @@ function SidebarAssistantRow(props: {
         ) : (
           projectLabel
         )}
-        {hasWorking && (
+        {needsYouCount > 0 ? (
+          <span
+            aria-label={`${needsYouCount} need you`}
+            className="workbench-sidebar-row-count shrink-0 group-hover/assistant:invisible group-focus-within/assistant:invisible"
+          >
+            {needsYouCount}
+          </span>
+        ) : null}
+        {hasWorking ? (
           <SidebarWorkingDot
             announce
-            className="absolute right-3 group-hover/assistant:invisible group-focus-within/assistant:invisible"
+            className="group-hover/assistant:invisible group-focus-within/assistant:invisible"
           />
-        )}
+        ) : titleState === "finished" ? (
+          <SidebarFinishedDot
+            announce
+            className="group-hover/assistant:invisible group-focus-within/assistant:invisible"
+          />
+        ) : null}
         <button
           type="button"
           aria-label={`New thread in ${project.title}`}
-          className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-(--text-3) opacity-0 outline-none hover:text-(--text) focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/assistant:opacity-100"
+          className="absolute right-1.5 inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-(--text-3) opacity-0 outline-none hover:text-(--text) focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/assistant:opacity-100"
           onPointerDown={(event) => event.stopPropagation()}
           onClick={() => props.onNewThread(project)}
         >
