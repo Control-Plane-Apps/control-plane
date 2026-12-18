@@ -2146,7 +2146,7 @@ export const make = Effect.gen(function* () {
     });
     return mergeGitStatusParts(local, remote);
   });
-  const branchPullRequest: GitManager["Service"]["branchPullRequest"] = Effect.fn(
+  const branchPullRequestUncached: GitManager["Service"]["branchPullRequest"] = Effect.fn(
     "branchPullRequest",
   )(function* ({ cwd, branch }, options) {
     const cacheCwd = yield* normalizeStatusCacheKey(cwd);
@@ -2298,6 +2298,30 @@ export const make = Effect.gen(function* () {
       // The returned PR URL names the repository that actually owns it.
       repositoryKey: pullRequestRepositoryKey(latest.url),
     };
+  });
+  // PR discovery and automatic settlement both sweep every unsettled branch each
+  // minute, in the same second. Each lookup spawns several git processes before it
+  // reaches the PR cache, and spawn() runs on the event loop. Concurrent identical
+  // lookups share one run; a finished answer is never reused, so the identity check
+  // still runs on every later call.
+  const branchPullRequestMemo = yield* Cache.makeWith(
+    (key: string) => {
+      const [cwd, branch] = JSON.parse(key) as [string, string, number];
+      return branchPullRequestUncached({ cwd, branch });
+    },
+    {
+      capacity: STATUS_RESULT_CACHE_CAPACITY,
+      timeToLive: () => Duration.zero,
+    },
+  );
+  const branchPullRequest: GitManager["Service"]["branchPullRequest"] = Effect.fn(
+    "branchPullRequest.shared",
+  )(function* ({ cwd, branch }, options) {
+    const cacheCwd = yield* normalizeStatusCacheKey(cwd);
+    const key = JSON.stringify([cacheCwd, branch, prLookupEpoch(cacheCwd)]);
+    if (!options?.refresh) return yield* Cache.get(branchPullRequestMemo, key);
+    yield* Cache.invalidate(branchPullRequestMemo, key);
+    return yield* branchPullRequestUncached({ cwd, branch }, options);
   });
   const invalidateLocalStatus: GitManager["Service"]["invalidateLocalStatus"] = Effect.fn(
     "invalidateLocalStatus",
