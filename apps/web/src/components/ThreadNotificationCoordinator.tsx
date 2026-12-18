@@ -5,7 +5,7 @@ import {
   diffScheduleRunAlerts,
   type ScheduleRunsSeen,
 } from "@t3tools/client-runtime/state/schedules";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { assistantThreadRole, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { useCallback, useEffect, useRef } from "react";
 
@@ -24,7 +24,6 @@ import {
   unlockNotificationAudio,
 } from "../threadNotifications";
 import { resolveSidebarThreadStatus } from "./Sidebar.logic";
-import { toastManager } from "./ui/toast";
 
 export function ThreadNotificationCoordinator() {
   const { environments } = useEnvironments();
@@ -177,28 +176,27 @@ function EnvironmentNotifications({
             params: { environmentId, threadId: thread.id },
           });
         };
-        if (status === "failed") {
-          const toastId = toastManager.add({
-            type: "error",
-            title,
-            description: thread.title,
-            data: { hideCopyButton: true },
-            actionProps: {
-              children: "Open thread",
-              onClick: () => {
-                toastManager.close(toastId);
-                onOpen();
-              },
-            },
-          });
-        } else {
-          addSidebarNotice({
-            id: JSON.stringify([environmentId, thread.id]),
-            kind: kind === "completion" ? "success" : "needs-you",
-            ...copy,
-            onOpen,
-          });
-        }
+        // A coordinator's card leads with its Project and shows what it said; any other agent's
+        // card leads with the thread and says what happened to it.
+        const coordinator = assistantThreadRole(project, thread.id) === "coordinator";
+        const statusLine =
+          status === "failed"
+            ? "Failed"
+            : kind === "completion"
+              ? "Finished"
+              : status === "approval"
+                ? "Needs your approval"
+                : "Needs your answer";
+        const quoted = coordinator && status !== "failed";
+        addSidebarNotice({
+          id: JSON.stringify([environmentId, thread.id]),
+          kind: status === "failed" ? "failed" : kind === "completion" ? "success" : "needs-you",
+          title: coordinator ? copy.projectName || thread.title : thread.title,
+          body: quoted ? copy.fullText : statusLine,
+          countable: !quoted,
+          ...(project ? { mark: project } : {}),
+          onOpen,
+        });
         continue;
       }
       if (
@@ -282,18 +280,14 @@ function EnvironmentNotifications({
         document.visibilityState === "visible" &&
         document.hasFocus()
       ) {
-        const toastId = toastManager.add({
-          type: "warning",
-          title,
-          description: body,
-          data: { hideCopyButton: true },
-          actionProps: {
-            children: "Open schedules",
-            onClick: () => {
-              toastManager.close(toastId);
-              openSchedules();
-            },
-          },
+        const project = projects.find(({ id }) => id === alert.projectId);
+        addSidebarNotice({
+          id: JSON.stringify([environmentId, "schedule", alert.projectId, alert.scheduleId]),
+          kind: "needs-you",
+          title: alert.projectTitle,
+          body: `${title}: ${alert.scheduleName}`,
+          ...(project ? { mark: project } : {}),
+          onOpen: openSchedules,
         });
         continue;
       }

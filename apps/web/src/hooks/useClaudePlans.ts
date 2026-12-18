@@ -191,18 +191,16 @@ export function useClaudePlans(
     const aligned = (["assistant", "projects"] as const).every(
       (role) => state?.[role].accountId === inputs[0]?.accountId,
     );
-    const title = aligned
-      ? "Assistant and Projects now use " + label
-      : "Claude accounts changed on another device";
+    const title = aligned ? "Now using " + label : "Claude accounts changed on another device";
     const description = state.machines.some((machine) => machine.status !== "switched")
       ? "Some machines are still waiting or need attention."
       : "Running turns may finish on the previous account.";
     addSidebarNotice({
       id: "claude-plan-selection",
-      kind: aligned ? "success" : "needs-you",
+      kind: aligned ? "info" : "needs-you",
       title,
-      description,
-      fullText: title + ". " + description,
+      // A clean switch reads as one line with Undo; a split one says what is still pending.
+      ...(aligned ? {} : { body: description }),
       onOpen: () => {
         void navigate({
           to: "/settings/providers",

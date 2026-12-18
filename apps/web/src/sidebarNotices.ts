@@ -1,16 +1,22 @@
+import type { ProjectSource, resolveProjectMark } from "@t3tools/contracts";
 import { create } from "zustand";
 
-interface NoticeBase {
-  id: string;
-  kind: "success" | "needs-you";
-  title: string;
-  fullText?: string;
-  onUndo?: () => void;
-  onOpen: () => void;
-}
+/** The project whose mark leads the card. */
+export type SidebarNoticeMark = Parameters<typeof resolveProjectMark>[0] & ProjectSource;
 
-type NoticeInput = NoticeBase &
-  ({ projectName: string; description?: never } | { description: string; projectName?: never });
+interface NoticeInput {
+  id: string;
+  /** "info" is a plain confirmation: no mark, title only (with Undo when given). */
+  kind: "success" | "needs-you" | "failed" | "info";
+  title: string;
+  /** Up to two lines on the card; hovering shows all of it. */
+  body?: string;
+  /** The body is a short status, so "1 of N" follows it when several notices wait. */
+  countable?: boolean;
+  mark?: SidebarNoticeMark;
+  onUndo?: () => void;
+  onOpen?: () => void;
+}
 
 type Notice = NoticeInput & {
   arrived: number;
