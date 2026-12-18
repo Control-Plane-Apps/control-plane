@@ -3,8 +3,11 @@ import {
   statusKindOf,
   visibleProjectStatuses,
   type ProjectStatus,
+  type OrchestrationThreadShell,
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
+
+import { resolveSidebarThreadStatus } from "./threadStatus.ts";
 
 // Pure presentation for a Project's Summary (desktop right panel and iPhone).
 // Sections with nothing in them are left out entirely, heading included.
@@ -71,7 +74,7 @@ export function groupSummaryWaiting(
   }
   return [...groups.values()]
     .map(({ label, statusIds }) => ({ label, count: statusIds.length, statusIds }))
-    .toSorted((left, right) => right.count - left.count);
+    .sort((left, right) => right.count - left.count);
 }
 
 /** Work in progress: open rows being worked, plus answered questions waiting on the coordinator. */
@@ -152,7 +155,7 @@ export function summaryPullRequests(
       if (existing === undefined || existing.sortAt < next.sortAt) byKey.set(key, next);
     }
   }
-  return [...byKey.values()].toSorted((left, right) => right.sortAt - left.sortAt);
+  return [...byKey.values()].sort((left, right) => right.sortAt - left.sortAt);
 }
 
 /** The Summary list: active pull requests only. The heading count is this length. */
@@ -187,4 +190,41 @@ export function visibleSummarySections(counts: {
     ["pull-requests", counts.activePullRequests],
   ];
   return sections.filter(([, count]) => count > 0).map(([id]) => id);
+}
+
+type SummaryAgentShell = Pick<
+  OrchestrationThreadShell,
+  | "id"
+  | "archivedAt"
+  | "settledAt"
+  | "latestTurn"
+  | "hasPendingApprovals"
+  | "hasPendingUserInput"
+  | "session"
+  | "backgroundLiveness"
+>;
+
+/**
+ * The Project's agents other than its coordinator: those running now, and
+ * those whose last turn finished and that are not settled yet.
+ */
+export function summaryAgents<T extends SummaryAgentShell>(
+  threads: ReadonlyArray<T>,
+  coordinatorThreadId: string | null,
+): { readonly working: ReadonlyArray<T>; readonly finished: ReadonlyArray<T> } {
+  const working: T[] = [];
+  const finished: T[] = [];
+  for (const thread of threads) {
+    if (thread.id === coordinatorThreadId || thread.archivedAt !== null) continue;
+    const status = resolveSidebarThreadStatus(thread);
+    if (status === "working" || status === "monitoring") working.push(thread);
+    else if (
+      status === "ready" &&
+      thread.settledAt === null &&
+      thread.latestTurn?.state === "completed"
+    ) {
+      finished.push(thread);
+    }
+  }
+  return { working, finished };
 }

@@ -233,6 +233,7 @@ import { RightPanelTabs } from "./RightPanelTabs";
 import { AgentsPanel } from "./AgentsPanel";
 import { SchedulesPanel } from "./schedules/SchedulesPanel";
 import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
+import { DecisionDeckSlot } from "./status/DecisionDeck";
 import { ComposerReplyBar } from "./chat/ComposerReplyBar";
 import { setComposerReply, clearComposerReply } from "./chat/composerReplyContext";
 import {
@@ -10762,6 +10763,7 @@ export default function ChatView(props: ChatViewProps) {
                       </div>
                     </div>
                   ) : null}
+                  <DecisionDeckSlot className="pb-2.5" />
                   <div
                     className="relative"
                     style={
