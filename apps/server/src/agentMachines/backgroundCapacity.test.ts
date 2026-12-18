@@ -36,39 +36,60 @@ it.effect("refreshes without a reader and never serves an expired or replaced pu
   }).pipe(Effect.scoped),
 );
 
-it.effect("discards a racing publication, a failed refresh and a stale controller replay", () =>
-  Effect.gen(function* () {
-    const publications = yield* makeCapacityPublications;
-    let wakes = 0;
-    yield* publications.subscribe(
-      Effect.sync(() => {
-        wakes++;
-      }),
-    );
-    let generation = 0;
-    let probes = 0;
-    const read = yield* sampleCapacity(
-      Effect.gen(function* () {
-        probes++;
-        if (probes === 1) generation++;
-        if (probes === 3) return yield* Effect.fail("hold");
-        const sampledAt = probes === 4 ? 0 : yield* Clock.currentTimeMillis;
-        return JSON.stringify({ sampledAt, expiresAt: sampledAt + 6000 });
-      }),
-      Effect.sync(() => String(generation)),
-    ).pipe(Effect.provideService(CapacityPublications, publications));
-    yield* TestClock.adjust(1);
-    expect(yield* read).toBeUndefined();
-    yield* TestClock.adjust(1000);
-    expect(yield* read).toBeDefined();
-    yield* TestClock.adjust(1000);
-    expect(yield* read).toBeUndefined();
-    yield* TestClock.adjust(1000);
-    expect(yield* read).toBeUndefined();
-    yield* TestClock.adjust(1000);
-    expect(yield* read).toBeDefined();
-    expect(wakes).toBe(2);
-  }).pipe(Effect.scoped),
+it.effect(
+  "wakes once per fresh hold or drain, never for reads, races, failures or stale replays",
+  () =>
+    Effect.gen(function* () {
+      const publications = yield* makeCapacityPublications;
+      let wakes = 0;
+      yield* publications.subscribe(
+        Effect.sync(() => {
+          wakes++;
+        }),
+      );
+      let generation = 0;
+      let probes = 0;
+      const read = yield* sampleCapacity(
+        Effect.gen(function* () {
+          probes++;
+          if (probes === 1) generation++;
+          if (probes === 3) return yield* Effect.fail("probe unavailable");
+          const sampledAt = probes === 4 ? 0 : yield* Clock.currentTimeMillis;
+          return JSON.stringify({
+            environmentId: "host",
+            machine: "synthetic",
+            boot: "boot",
+            issuer: "controller",
+            execution: { worker: true, manager: true, standing: true },
+            generation: String(probes),
+            state: probes === 2 ? "hold" : "drain",
+            available: { bytes: 0, millicores: 0 },
+            sampledAt,
+            expiresAt: sampledAt + 6000,
+          });
+        }),
+        Effect.sync(() => String(generation)),
+        hostHeadroom(),
+      ).pipe(Effect.provideService(CapacityPublications, publications));
+      yield* TestClock.adjust(1);
+      expect(yield* read).toBeUndefined();
+      expect(wakes).toBe(0);
+      yield* TestClock.adjust(1000);
+      expect(wakes).toBe(1);
+      expect(yield* read).toContain('"state":"hold"');
+      expect(yield* read).toContain('"state":"hold"');
+      expect(wakes).toBe(1);
+      yield* TestClock.adjust(1000);
+      expect(yield* read).toBeUndefined();
+      expect(wakes).toBe(1);
+      yield* TestClock.adjust(1000);
+      expect(yield* read).toBeUndefined();
+      expect(wakes).toBe(1);
+      yield* TestClock.adjust(1000);
+      expect(wakes).toBe(2);
+      expect(yield* read).toContain('"state":"drain"');
+      expect(wakes).toBe(2);
+    }).pipe(Effect.scoped),
 );
 
 it("invalidates Mac samples for competing reservations, holds and legacy slots", async () => {
