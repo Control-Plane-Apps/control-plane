@@ -4768,16 +4768,21 @@ export default function Sidebar() {
   );
 }
 
-function RemoteAgentBadge({agent}: {agent: Parameters<typeof isRemoteAgentOffline>[0]}) {
-  if (isRemoteAgentOffline(agent,Date.now())) return <span className="text-xs text-muted-foreground">Offline</span>;
+function RemoteAgentBadge({ agent }: { agent: Parameters<typeof isRemoteAgentOffline>[0] }) {
+  if (isRemoteAgentOffline(agent, Date.now())) {
+    return <span className="shrink-0 text-xs text-muted-foreground">Offline</span>;
+  }
   if (!agent.verificationRequired) return null;
   return (
     <Tooltip>
-      <TooltipTrigger render={<span className="shrink-0 text-xs text-muted-foreground" />}>
+      <TooltipTrigger
+        render={<span className="max-w-[40%] shrink-0 truncate text-xs text-muted-foreground" />}
+      >
         Needs verification
       </TooltipTrigger>
       <TooltipPopup>
-        Check the original workspace for {agent.machineLabel} in Settings, Connections, Agent machines.
+        Needs verification. Check the original workspace for {agent.machineLabel} in Settings,
+        Connections, Agent machines.
       </TooltipPopup>
     </Tooltip>
   );
