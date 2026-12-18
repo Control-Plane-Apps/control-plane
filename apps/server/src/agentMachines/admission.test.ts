@@ -97,7 +97,10 @@ describe("host controller", () => {
     const ample = { ...sample, available: { bytes: 4096, millicores: 1500 } };
     expect(inspect(ample)).toMatchObject({
       peak: { bytes: 2048, millicores: 500 },
-      offer: { headroom: 2 },
+      offer: {
+        headroom: 2,
+        resources: { available: ample.available, peak: { bytes: 2048, millicores: 500 } },
+      },
     });
     expect(inspect({ ...ample, projects: {} })).toHaveProperty("reason");
     expect(inspect({ ...ample, state: "hold" })).toHaveProperty("reason");
@@ -117,7 +120,7 @@ describe("host controller", () => {
         150,
         [claim],
       ),
-    ).toHaveProperty("offer.headroom", 1);
+    ).toMatchObject({ offer: { headroom: 1, resources: { available: demand, peak: demand } } });
     expect(
       evaluateCapacity(
         { ...sample, accounted: { agent: { requestId: "req", bytes: 9999, millicores: 500 } } },

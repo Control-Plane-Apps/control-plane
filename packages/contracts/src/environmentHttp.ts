@@ -28,6 +28,7 @@ import {
   DpopFailureReason,
   AuthSessionId,
   CommandId,
+  PositiveInt,
   ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
@@ -543,6 +544,8 @@ const EnvironmentOrchestrationThreadSnapshotQuery = {
   beforeCursor: Schema.optional(TrimmedNonEmptyString),
 };
 
+const PlacementResources = Schema.Struct({ bytes: PositiveInt, millicores: PositiveInt });
+
 export const AgentProjectReadiness = Schema.Struct({
   checkout: Schema.Boolean,
   gh: Schema.Boolean,
@@ -620,6 +623,9 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
             environmentId: Schema.String,
             expiresAt: Schema.Int,
             headroom: Schema.Number,
+            resources: Schema.optionalKey(
+              Schema.Struct({ available: PlacementResources, peak: PlacementResources }),
+            ),
             platform: Schema.optionalKey(Schema.String),
             architecture: Schema.optionalKey(Schema.String),
             execution: Schema.optionalKey(AgentExecutionCapabilities),

@@ -98,8 +98,16 @@ export const makeLinkedBatch = Effect.fnUntraced(function* (size: number) {
       const used = booked.get(candidate.id);
       const offer = candidate.capacity;
       if (!used || !offer) return candidate;
-      // Headroom is the number of these requests the peer could fit.
-      // Convert earlier bookings to the same units on both axes.
+      if (offer.resources) {
+        const { available, peak } = offer.resources;
+        const headroom = Math.min(
+          offer.headroom,
+          (available.bytes - used.bytes) / peak.bytes,
+          (available.millicores - used.millicores) / peak.millicores,
+        );
+        return { ...candidate, capacity: { ...offer, headroom } };
+      }
+      // Older peers report only the limiting ratio. Charge the larger fraction.
       const spent = Math.max(used.bytes / demand.bytes, used.millicores / demand.millicores);
       return { ...candidate, capacity: { ...offer, headroom: offer.headroom - spent } };
     });
@@ -112,9 +120,11 @@ export const makeLinkedBatch = Effect.fnUntraced(function* (size: number) {
     );
     if (selected) {
       const previous = booked.get(selected.machineId);
+      const peak =
+        candidates.find((c) => c.id === selected.machineId)?.capacity?.resources?.peak ?? demand;
       booked.set(selected.machineId, {
-        bytes: (previous?.bytes ?? 0) + demand.bytes,
-        millicores: (previous?.millicores ?? 0) + demand.millicores,
+        bytes: (previous?.bytes ?? 0) + peak.bytes,
+        millicores: (previous?.millicores ?? 0) + peak.millicores,
       });
     }
     // A shortage response has no platform or architecture. A smaller probe

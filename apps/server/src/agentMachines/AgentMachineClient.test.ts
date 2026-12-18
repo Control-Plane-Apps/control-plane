@@ -699,16 +699,25 @@ describe("dispatchPeerCommand", () => {
       posthog: false,
       mcp: true,
     };
+    const capacity = {
+      environmentId: "peer",
+      expiresAt: 5000,
+      headroom: 2,
+      resources: {
+        available: { bytes: 8192, millicores: 3000 },
+        peak: { bytes: 4096, millicores: 750 },
+      },
+    };
     const replies = [undefined, { ...estimate, bytes: 1 }, estimate];
     const peer = fakePeer(() => ({
       status: 200,
-      body: { ...readiness, estimate: replies.shift() },
+      body: { ...readiness, capacity, estimate: replies.shift() },
     }));
     return Effect.gen(function* () {
       const probe = fetchPeerReadiness(BASE_URL, "token", "project", "codex", "model", estimate);
       expect((yield* failureOf(probe)).kind).toBe("incompatible");
       expect((yield* failureOf(probe)).kind).toBe("incompatible");
-      expect((yield* probe).estimate).toEqual(estimate);
+      expect(yield* probe).toMatchObject({ estimate, capacity });
       expect(
         decodeJson(new URL(peer.requests[0]!.url).searchParams.get("estimate") ?? "null"),
       ).toEqual(estimate);

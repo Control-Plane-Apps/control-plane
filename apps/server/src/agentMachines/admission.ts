@@ -103,6 +103,7 @@ export type Offer = {
   environmentId: string;
   expiresAt: number;
   headroom: number;
+  resources?: { available: Demand; peak: Demand };
   machine?: string;
   execution?: AgentExecutionCapabilities;
   managerCapable?: boolean;
@@ -173,6 +174,7 @@ export function evaluateCapacity(
       managerCapable: execution.manager,
       expiresAt: sample.expiresAt,
       headroom: Math.min(bytes / peak.bytes, millicores / peak.millicores),
+      resources: { available: { bytes, millicores }, peak },
     },
   };
 }
