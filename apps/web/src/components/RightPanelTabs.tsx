@@ -459,7 +459,7 @@ function RightPanelEmptyState(props: {
       badgeCount: 0,
     },
     {
-      label: "Status",
+      label: "Summary",
       icon: ListChecksIcon,
       shortcut: "S",
       available: props.statusAvailable,
@@ -708,7 +708,7 @@ function surfaceTitle(
     case "schedules":
       return "Schedules";
     case "status":
-      return "Status";
+      return "Summary";
     case "overview":
       return "Overview";
     case "device":
@@ -1026,7 +1026,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
       onClick: props.onAddOverview,
     },
     {
-      label: "Status",
+      label: "Summary",
       icon: ListChecksIcon,
       shortcut: "S",
       available: props.statusAvailable,
