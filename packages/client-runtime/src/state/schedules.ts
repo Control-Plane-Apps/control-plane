@@ -1075,11 +1075,3 @@ export function scheduleRunNotice(
       };
   }
 }
-
-/** Move to Tasks deletes a Project's schedules; its confirmation says how many. */
-export function scheduleDeletionWarning(
-  assistant: Pick<ProjectAssistant, "schedules"> | null | undefined,
-): string | null {
-  const count = assistant?.schedules?.length ?? 0;
-  return count === 0 ? null : `${count} ${count === 1 ? "schedule" : "schedules"} will be deleted.`;
-}

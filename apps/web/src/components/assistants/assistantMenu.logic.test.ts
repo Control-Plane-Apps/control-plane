@@ -11,7 +11,6 @@ describe("buildAssistantProjectMenuItems", () => {
       "Schedules",
       "Open folder",
       "Archive",
-      "Move to Tasks",
       "Delete",
     ]);
     expect(items.at(-1)).toMatchObject({ id: "delete", destructive: true });
@@ -22,7 +21,7 @@ describe("buildAssistantProjectMenuItems", () => {
       (item) => item.id,
     );
     expect(ids).not.toContain("open-folder");
-    expect(ids).toHaveLength(6);
+    expect(ids).toHaveLength(5);
   });
 
   it("offers Schedules only when the Project's server stores them", () => {
@@ -30,7 +29,7 @@ describe("buildAssistantProjectMenuItems", () => {
       (item) => item.id,
     );
     expect(ids).not.toContain("schedules");
-    expect(ids).toHaveLength(6);
+    expect(ids).toHaveLength(5);
   });
 
   it("offers Status only when the Project's server keeps a Status board", () => {

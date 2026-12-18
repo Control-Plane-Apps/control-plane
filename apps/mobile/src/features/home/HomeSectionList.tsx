@@ -331,7 +331,7 @@ export function HomeSectionList(
   } = useThreadListActions();
   const { openPendingTask, confirmDeletePendingTask } = usePendingTaskListActions();
   const projectActions = useProjectActions();
-  const { openNewProject, openConvertToProject } = useOpenNewProject();
+  const { openNewProject } = useOpenNewProject();
   // New Project needs an environment whose cached or live config supports Projects.
   const canCreateProject = capabilities.assistants.size > 0;
   // The iPhone closes each open section with its action row; search shows hits only.
@@ -687,12 +687,8 @@ export function HomeSectionList(
               rollup={item.rollup}
               isFirst={item.isFirst}
               newThreadTarget={item.newThreadTarget}
-              members={item.members}
-              convertEnvironmentIds={capabilities.assistants}
-              environmentLabelFor={environmentLabelFor}
               onToggle={sectionPreferences.toggleCollapsed}
               onNewThread={onNewThreadInProject}
-              onConvert={openConvertToProject}
             />
           );
         case "v2-thread": {
@@ -766,7 +762,6 @@ export function HomeSectionList(
     },
     [
       canCreateProject,
-      capabilities.assistants,
       capabilities.machineByEnvironmentId,
       capabilities.schedules,
       confirmDeletePendingTask,
@@ -777,7 +772,6 @@ export function HomeSectionList(
       onAddWorkspace,
       onNewAgent,
       onNewThreadInProject,
-      openConvertToProject,
       openNewProjectHere,
       openPendingTask,
       pane,

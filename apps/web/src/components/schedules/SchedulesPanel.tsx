@@ -40,7 +40,7 @@ const MINUTE_MS = 60_000;
 
 /**
  * The Schedules right-panel surface. Closes itself when the thread's Project
- * is gone (Move to Tasks) or its server does not store schedules.
+ * is gone or its server does not store schedules.
  */
 export function SchedulesPanel(props: {
   readonly threadRef: ScopedThreadRef;

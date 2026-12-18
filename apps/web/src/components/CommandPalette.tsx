@@ -184,7 +184,7 @@ import { ProjectFavicon } from "./ProjectFavicon";
 import { AssistantMark } from "./assistant/AssistantMark";
 import { useOpenAssistant } from "./assistant/useAssistant";
 import { AssistantRollupBadge } from "./assistants/AssistantStatusDot";
-import { openConvertToProject, openNewProject } from "./assistants/assistantDialogStore";
+import { openNewProject } from "./assistants/assistantDialogStore";
 import { ProjectFilePicker } from "./files/ProjectFilePicker";
 import { openLinkPullRequestDialog } from "./pullRequest/LinkPullRequestDialog";
 import { ProjectContentSearchDialog } from "./search/ProjectContentSearchDialog";
@@ -2160,24 +2160,6 @@ function OpenCommandPaletteDialog(props: {
         });
       },
     });
-    if (
-      contextualProject !== null &&
-      serverConfigs.get(contextualProject.environmentId)?.environment.capabilities.assistants ===
-        true
-    ) {
-      const workspace = contextualProject;
-      actionItems.push({
-        kind: "action",
-        value: "action:convert-to-project",
-        searchTerms: ["convert", "project", "coordinator", "agents", "workspace"],
-        title: "Convert to Project…",
-        description: workspace.title,
-        icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
-        run: async () => {
-          openConvertToProject(scopeProjectRef(workspace.environmentId, workspace.id));
-        },
-      });
-    }
   }
 
   const projectItems: CommandPaletteActionItem[] = assistantPartition.assistants.map((entry) => {

@@ -3,7 +3,6 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   convertSummaryText,
-  defaultCoordinatorMode,
   resolveNewProjectStatus,
   selectProjectEnvironments,
 } from "./newProjectSheet.logic";
@@ -61,15 +60,6 @@ describe("resolveNewProjectStatus", () => {
       formMessage: "No providers are available on this environment.",
       canSubmit: false,
     });
-  });
-});
-
-describe("defaultCoordinatorMode", () => {
-  it("starts Convert on an existing thread when the folder has a Local one", () => {
-    expect(defaultCoordinatorMode({ mode: "convert", candidateCount: 2 })).toBe("existing");
-    expect(defaultCoordinatorMode({ mode: "convert", candidateCount: 0 })).toBe("new");
-    // New Project on an existing folder keeps the desktop default.
-    expect(defaultCoordinatorMode({ mode: "new", candidateCount: 2 })).toBe("new");
   });
 });
 
