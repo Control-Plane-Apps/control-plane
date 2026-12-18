@@ -2426,6 +2426,52 @@ describe("RemoteAgentBridge machine health", () => {
     }),
   );
 
+  it.effect("starts no outage while failed polls have not judged the link down", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const results = yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          yield* seed(
+            h,
+            { lastPhase: "running" },
+            { latestTurn: completedTurn() },
+            finishedMessages,
+          );
+          // Slow home or slow peer: polls fail, but the link is not judged down.
+          h.peer.state.reachable = false;
+          h.peer.state.linkUp = true;
+          const phases: Array<string> = [];
+          for (let pass = 0; pass < 40; pass++) {
+            yield* bridge.pollOnce;
+            yield* TestClock.adjust(Duration.seconds(3));
+            phases.push((yield* remote.list(HOME_PROJECT))[0]!.phase);
+          }
+          const during = Option.getOrThrow(yield* store.get("remote-1"));
+          h.peer.state.reachable = true;
+          h.peer.state.linkUp = undefined;
+          yield* bridge.pollOnce;
+          yield* bridge.pollOnce;
+          yield* TestClock.adjust(Duration.minutes(2));
+          yield* bridge.pollOnce;
+          return { phases, during, after: Option.getOrThrow(yield* store.get("remote-1")) };
+        }),
+      );
+      expect(results.phases.filter((phase) => phase === "stale")).toHaveLength(0);
+      expect(results.during.unreachableSince).toBeUndefined();
+      expect(results.during.waitId).toBeFalsy();
+      expect(results.during.lastPhase).toBe("running");
+      expect(results.during.inFlight).not.toBeNull();
+      expect(h.appended.filter((c) => c.type === "thread.activity.append")).toHaveLength(0);
+      // Recovery delivers the result once, however many passes follow.
+      expect(h.pushes()).toHaveLength(1);
+      expect(results.after.inFlight).toBeNull();
+      expect(results.after.state).toBe("open");
+    }),
+  );
+
   it.effect(
     "holds after a minute of failed polls and releases a waiting turn in its original root",
     () =>

@@ -775,8 +775,11 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     const snapshot = yield* Effect.result(machines.shell(machineId, { fresh: true }));
     if (snapshot._tag === "Failure") {
       const error: PeerError = snapshot.failure;
-      const unreachableSince = yield* nowIso;
       const unauthorized = error.kind === "unauthorized";
+      // One slow or missed answer, or a timeout while this machine stalled, is
+      // not an outage. Retry on the next pass until the link is judged down.
+      if (!unauthorized && (yield* machines.isReachable(machineId))) return;
+      const unreachableSince = yield* nowIso;
       const wait = unauthorized
         ? BACKOFF_MAX_MS
         : Math.min((backoffMs.get(machineId) ?? 3_000) * 2, BACKOFF_MAX_MS);

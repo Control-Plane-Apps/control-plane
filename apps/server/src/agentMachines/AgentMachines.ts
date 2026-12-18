@@ -94,6 +94,13 @@ import { AgentAdmission, inspectAdmission, type Offer } from "./admission.ts";
 import { isThreadBusy } from "./remoteAgentState.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
+import {
+  classifyMiss,
+  LINK_UP,
+  LocalStallMeter,
+  observeLink,
+  type LinkLiveness,
+} from "./linkLiveness.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts";
 import { resolveAgentModel } from "../mcp/toolkits/agents/agentScope.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -266,6 +273,7 @@ const make = Effect.gen(function* () {
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
   const store = yield* RemoteAgentStore;
   const sql = yield* SqlClient.SqlClient;
+  const stallMeter = yield* LocalStallMeter;
   const withAgentWriter = <A>(threadId: string, operation: Effect.Effect<A, AgentMachinesError>) =>
     Effect.gen(function* () {
       const record = Option.getOrNull(
@@ -283,6 +291,8 @@ const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
 
   const health = new Map<string, Health>();
+  /** Consecutive answers and misses; `health` turns offline only once this says down. */
+  const liveness = new Map<string, LinkLiveness>();
   const lastSeen = new Map<string, number>();
   // Other peer calls and token renewals update lastSeen without observing inventory.
   const lastReports = new Map<string, string>();
@@ -353,73 +363,100 @@ const make = Effect.gen(function* () {
     freshIdentity: boolean | "remoteManager" = false,
     operation: "machine" | "plan" = "machine",
   ): Effect.Effect<A, PeerError> =>
-    Effect.gen(function* () {
-      const config = yield* machineConfig(machineId);
-      const stored = yield* readToken(machineId);
-      if (Option.isNone(stored)) {
-        yield* record(machineId, { status: "needs-relink", detail: "No stored token." });
-        return yield* new PeerError({
-          kind: "unauthorized",
-          detail: "This machine needs to be linked again.",
-        });
-      }
-      const verifiedAt = identities.get(machineId)?.verifiedAt;
-      const now = yield* nowMs;
-      if (freshIdentity || verifiedAt === undefined || now - verifiedAt > IDENTITY_TTL_MS) {
-        const descriptor = yield* requirePeerIdentity(config.baseUrl, machineId);
-        if (freshIdentity === "remoteManager" && descriptor.capabilities.remoteManagerV1 !== true)
+    Effect.suspend(() => {
+      const stallAtStart = stallMeter();
+      return Effect.gen(function* () {
+        const config = yield* machineConfig(machineId);
+        const stored = yield* readToken(machineId);
+        if (Option.isNone(stored)) {
+          yield* record(machineId, { status: "needs-relink", detail: "No stored token." });
           return yield* new PeerError({
-            kind: "incompatible",
-            detail: "Update Control Plane on this machine to place a manager there.",
+            kind: "unauthorized",
+            detail: "This machine needs to be linked again.",
           });
-        identities.set(machineId, {
-          verifiedAt: now,
-          statusActions: supportsAssistantStatusActions(descriptor),
-          statusQuestions: descriptor.capabilities.assistantStatusQuestions === true,
-          remoteManagerV1: descriptor.capabilities.remoteManagerV1 === true,
+        }
+        const verifiedAt = identities.get(machineId)?.verifiedAt;
+        const now = yield* nowMs;
+        if (freshIdentity || verifiedAt === undefined || now - verifiedAt > IDENTITY_TTL_MS) {
+          const descriptor = yield* requirePeerIdentity(config.baseUrl, machineId);
+          if (freshIdentity === "remoteManager" && descriptor.capabilities.remoteManagerV1 !== true)
+            return yield* new PeerError({
+              kind: "incompatible",
+              detail: "Update Control Plane on this machine to place a manager there.",
+            });
+          identities.set(machineId, {
+            verifiedAt: now,
+            statusActions: supportsAssistantStatusActions(descriptor),
+            statusQuestions: descriptor.capabilities.assistantStatusQuestions === true,
+            remoteManagerV1: descriptor.capabilities.remoteManagerV1 === true,
+          });
+        }
+        const result = yield* use({
+          baseUrl: config.baseUrl,
+          token: stored.value.token,
+          config,
+          // A tagged link is necessary. The destination still checks the authenticated home.
+          managerLink:
+            stored.value.tagged === true && identities.get(machineId)?.remoteManagerV1 === true,
         });
-      }
-      const result = yield* use({
-        baseUrl: config.baseUrl,
-        token: stored.value.token,
-        config,
-        // A tagged link is necessary. The destination still checks the authenticated home.
-        managerLink:
-          stored.value.tagged === true && identities.get(machineId)?.remoteManagerV1 === true,
-      });
-      // A plan receipt only confirms the plan endpoint. It cannot clear a
-      // shell refusal or establish placement readiness.
-      if (operation === "machine") {
-        yield* record(machineId, { status: "connected" });
-        lastSeen.set(machineId, yield* nowMs);
-      }
-      return result;
-    }).pipe(
-      withHttp,
-      Effect.tapError((error) => {
-        if (error.kind === "plan-forbidden" || error.kind === "deferred") return Effect.void;
-        return record(machineId, {
-          status:
-            error.kind === "unauthorized"
-              ? "needs-relink"
-              : error.kind === "incompatible"
-                ? "incompatible"
-                : error.kind === "wrong-environment"
-                  ? "wrong-environment"
-                  : "offline",
-          detail: error.detail,
-          ...(error.kind === "timeout" ? { timedOut: true } : {}),
-        }).pipe(
-          Effect.tap(() =>
-            Effect.sync(() => {
-              identities.delete(machineId);
-              shells.delete(machineId);
-            }),
-          ),
-          Effect.asVoid,
-        );
-      }),
-    );
+        // A plan receipt only confirms the plan endpoint. It cannot clear a
+        // shell refusal or establish placement readiness.
+        if (operation === "machine") {
+          const next = observeLink(liveness.get(machineId) ?? LINK_UP, "answered");
+          liveness.set(machineId, next);
+          if (!next.down) yield* record(machineId, { status: "connected" });
+          lastSeen.set(machineId, yield* nowMs);
+        }
+        return result;
+      }).pipe(
+        withHttp,
+        Effect.tapError((error) => {
+          // The peer answered: a refusal or deferral says nothing against its liveness.
+          if (
+            error.kind === "plan-forbidden" ||
+            error.kind === "deferred" ||
+            error.kind === "rejected" ||
+            error.kind === "turn-refused"
+          )
+            return Effect.void;
+          if (error.kind === "timeout" || error.kind === "unreachable") {
+            const observation = classifyMiss(error.kind, stallMeter() - stallAtStart);
+            if (observation === "inconclusive") {
+              return Effect.logInfo("linked machine call timed out while this machine stalled", {
+                machineId,
+                localStallMs: Math.round(stallMeter() - stallAtStart),
+              });
+            }
+            const next = observeLink(liveness.get(machineId) ?? LINK_UP, observation);
+            liveness.set(machineId, next);
+            identities.delete(machineId);
+            shells.delete(machineId);
+            // Below the miss threshold the machine stays up; the caller still gets the error.
+            if (!next.down) return Effect.void;
+          }
+          return record(machineId, {
+            status:
+              error.kind === "unauthorized"
+                ? "needs-relink"
+                : error.kind === "incompatible"
+                  ? "incompatible"
+                  : error.kind === "wrong-environment"
+                    ? "wrong-environment"
+                    : "offline",
+            detail: error.detail,
+            ...(error.kind === "timeout" ? { timedOut: true } : {}),
+          }).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                identities.delete(machineId);
+                shells.delete(machineId);
+              }),
+            ),
+            Effect.asVoid,
+          );
+        }),
+      );
+    });
 
   const shell: AgentMachinesShape["shell"] = (machineId, options) =>
     Effect.gen(function* () {
@@ -821,6 +858,7 @@ const make = Effect.gen(function* () {
         );
       lastReports.delete(descriptor.environmentId);
       health.delete(descriptor.environmentId);
+      liveness.delete(descriptor.environmentId);
       shells.delete(descriptor.environmentId);
       identities.delete(descriptor.environmentId);
       renewal.delete(descriptor.environmentId);
@@ -864,6 +902,7 @@ const make = Effect.gen(function* () {
         }
         lastReports.delete(id);
         health.delete(id);
+        liveness.delete(id);
         shells.delete(id);
         identities.delete(id);
         renewal.delete(id);

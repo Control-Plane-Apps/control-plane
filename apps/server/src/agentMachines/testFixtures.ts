@@ -167,7 +167,13 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
   const details = new Map<string, Partial<OrchestrationThread>>();
   const commands: Array<PeerCommand> = [];
   const failOn = new Set(options.failOn ?? []);
-  const state = { reachable: true, unauthorized: false, needsRelink: false };
+  const state = {
+    reachable: true,
+    unauthorized: false,
+    needsRelink: false,
+    /** Whether the link is still judged up; set it to keep a failing machine up. */
+    linkUp: undefined as boolean | undefined,
+  };
 
   const guard = <A>(effect: Effect.Effect<A, PeerError>): Effect.Effect<A, PeerError> =>
     state.unauthorized
@@ -267,7 +273,7 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
     thread: threadApi,
     dispatch: dispatchApi,
     markNeedsRelink: () => Effect.sync(() => void (state.needsRelink = true)),
-    isReachable: () => Effect.sync(() => state.reachable && !state.unauthorized),
+    isReachable: () => Effect.sync(() => (state.linkUp ?? state.reachable) && !state.unauthorized),
     homeLabel: Effect.succeed("This Mac"),
     linked: Effect.succeed([{ id: machineId, label: "Mac Mini" }]),
     reach: () => Effect.die("not stubbed"),

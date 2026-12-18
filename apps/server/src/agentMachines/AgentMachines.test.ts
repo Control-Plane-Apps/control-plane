@@ -21,6 +21,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -35,6 +36,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { ClaudePlanChoiceStore } from "../claudePlans/choiceStore.ts";
 import { CLAUDE_PLAN_PEER_PATH } from "../claudePlans/peer.ts";
 import { LINK_SCOPE_DENIED_HEADER } from "./linkToken.ts";
+import { LocalStallMeter } from "./linkLiveness.ts";
 import { TurnoverReader, type TurnoverSnapshot } from "./turnoverReport.ts";
 import { placeAgent } from "./placement.ts";
 import * as ServerConfig from "../config.ts";
@@ -101,6 +103,9 @@ interface PeerState {
   /** The issuer renews but the answer is lost (connection reset) this many times. */
   dropRenewAnswers: number;
   renewSeen: Deferred.Deferred<void> | null;
+  /** The shell answer takes this long; runs `onShell` when the request arrives. */
+  shellDelayMs: number;
+  onShell: (() => void) | null;
 }
 
 /** One linked machine answering the routes the service uses; every request is recorded. */
@@ -124,6 +129,8 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
     renewGate: null,
     dropRenewAnswers: 0,
     renewSeen: null,
+    shellDelayMs: 0,
+    onShell: null,
     ...overrides,
   };
   const requests: Array<{
@@ -274,12 +281,17 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
             traceId: "synthetic",
           });
         }
-        return answer(200, {
-          snapshotSequence: 1,
-          projects: state.projects,
-          threads: state.threads,
-          updatedAt: TEST_NOW,
-        });
+        state.onShell?.();
+        return Effect.sleep(Duration.millis(state.shellDelayMs)).pipe(
+          Effect.andThen(
+            answer(200, {
+              snapshotSequence: 1,
+              projects: state.projects,
+              threads: state.threads,
+              updatedAt: TEST_NOW,
+            }),
+          ),
+        );
       }
       return answer(404, {});
     }),
@@ -294,6 +306,8 @@ interface HarnessInput {
   readonly peer?: ReturnType<typeof makePeer>;
   readonly homeProject?: OrchestrationProjectShell;
   readonly homeThreads?: ReadonlyArray<ReturnType<typeof makePeerThread>>;
+  /** Replaces the local event-loop stall meter. */
+  readonly stallMeter?: () => number;
 }
 
 const harness = (input: HarnessInput = {}) => {
@@ -302,6 +316,9 @@ const harness = (input: HarnessInput = {}) => {
     ? AgentMachinesLive.pipe(Layer.provide(Layer.succeed(TurnoverReader, input.turnover)))
     : AgentMachinesLive;
   const layer = live.pipe(
+    Layer.provide(
+      input.stallMeter ? Layer.succeed(LocalStallMeter, input.stallMeter) : Layer.empty,
+    ),
     Layer.provide(SqlitePersistenceMemory),
     Layer.provide(Layer.succeed(HostProcessPlatform, "linux")),
     Layer.provide(Layer.succeed(HostProcessEnvironment, {})),
@@ -1548,6 +1565,114 @@ describe("AgentMachines.manage unlink and check", () => {
   });
 });
 
+describe("AgentMachines link liveness", () => {
+  /**
+   * One fresh shell read given five seconds of test time once the peer has the
+   * request. `stallMs` is how long this machine's event loop blocks meanwhile.
+   */
+  const pollShell = (peer: ReturnType<typeof makePeer>, stall?: { ms: number; per: number }) =>
+    Effect.gen(function* () {
+      const machines = yield* AgentMachines;
+      const arrived = yield* Deferred.make<void>();
+      peer.state.onShell = () => {
+        if (stall) stall.ms += stall.per;
+        Deferred.doneUnsafe(arrived, Effect.void);
+      };
+      const fiber = yield* machines
+        .shell("env-mini", { fresh: true })
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Effect.raceFirst(Deferred.await(arrived), Fiber.await(fiber));
+      yield* TestClock.adjust(Duration.seconds(5));
+      const outcome = yield* Fiber.join(fiber);
+      return outcome._tag === "Success" ? "answered" : outcome.failure.kind;
+    });
+  const linkState = Effect.gen(function* () {
+    const machines = yield* AgentMachines;
+    return {
+      reachable: yield* machines.isReachable("env-mini"),
+      status: (yield* machines.healthOf("env-mini")).status,
+    };
+  });
+
+  it.effect("keeps a healthy peer up while this machine stalls past the call timeout", () => {
+    // The home's event loop blocks for 3.5 s during every read, so every read times out.
+    const stall = { ms: 0, per: 3_500 };
+    const peer = makePeer({ shellDelayMs: 4_000 });
+    const h = harness({ placement: linkedMini, peer, stallMeter: () => stall.ms });
+    return h.run(
+      Effect.gen(function* () {
+        yield* storeToken();
+        const outcomes: Array<string> = [];
+        const states: Array<{ reachable: boolean; status: string }> = [];
+        for (let poll = 0; poll < 10; poll++) {
+          outcomes.push(yield* pollShell(peer, stall));
+          states.push(yield* linkState);
+        }
+        expect(outcomes.every((outcome) => outcome === "timeout")).toBe(true);
+        expect(states.filter((state) => !state.reachable)).toHaveLength(0);
+        expect(states.filter((state) => state.status === "offline")).toHaveLength(0);
+      }),
+    );
+  });
+
+  it.effect("rides out a slow peer that misses fewer reads in a row than the threshold", () => {
+    const peer = makePeer({ shellDelayMs: 4_000 });
+    const h = harness({ placement: linkedMini, peer, stallMeter: () => 0 });
+    return h.run(
+      Effect.gen(function* () {
+        yield* storeToken();
+        const states: Array<{ reachable: boolean; status: string }> = [];
+        for (let round = 0; round < 5; round++) {
+          peer.state.shellDelayMs = 4_000;
+          expect(yield* pollShell(peer)).toBe("timeout");
+          states.push(yield* linkState);
+          expect(yield* pollShell(peer)).toBe("timeout");
+          states.push(yield* linkState);
+          peer.state.shellDelayMs = 2_000;
+          expect(yield* pollShell(peer)).toBe("answered");
+          states.push(yield* linkState);
+        }
+        expect(states.filter((state) => !state.reachable)).toHaveLength(0);
+        expect(states.at(-1)?.status).toBe("connected");
+      }),
+    );
+  });
+
+  it.effect("judges an unreachable peer down after three misses and up after two answers", () => {
+    const peer = makePeer({ reachable: false });
+    const h = harness({ placement: linkedMini, peer, stallMeter: () => 0 });
+    return h.run(
+      Effect.gen(function* () {
+        yield* storeToken();
+        const down: Array<boolean> = [];
+        for (let miss = 0; miss < 3; miss++) {
+          expect(yield* pollShell(peer)).toBe("unreachable");
+          down.push(!(yield* linkState).reachable);
+        }
+        expect(down).toEqual([false, false, true]);
+        expect((yield* linkState).status).toBe("offline");
+        peer.state.reachable = true;
+        expect(yield* pollShell(peer)).toBe("answered");
+        expect((yield* linkState).reachable).toBe(false);
+        expect(yield* pollShell(peer)).toBe("answered");
+        expect(yield* linkState).toEqual({ reachable: true, status: "connected" });
+      }),
+    );
+  });
+
+  it.effect("still judges a silent peer down when this machine is not stalled", () => {
+    const peer = makePeer({ shellDelayMs: 60_000 });
+    const h = harness({ placement: linkedMini, peer, stallMeter: () => 0 });
+    return h.run(
+      Effect.gen(function* () {
+        yield* storeToken();
+        for (let miss = 0; miss < 3; miss++) expect(yield* pollShell(peer)).toBe("timeout");
+        expect(yield* linkState).toEqual({ reachable: false, status: "offline" });
+      }),
+    );
+  });
+});
+
 describe("AgentMachines.placementInputs", () => {
   const project = { id: HOME_PROJECT_ID, title: "Acme", workspaceRoot: "/work/acme" };
 
@@ -1643,7 +1768,8 @@ describe("AgentMachines.placementInputs", () => {
 
   for (const [reason, overrides, status] of [
     ["wrong identity", { descriptor: descriptorBody("other") }, "wrong-environment"],
-    ["offline peer", { reachable: false }, "offline"],
+    // A miss or two is not yet an outage: the link is judged down after three in a row.
+    ["offline peer", { reachable: false }, "unknown"],
     ["missing link", {}, "needs-relink"],
     ["invalid token", { planStatus: 401 }, "needs-relink"],
     ["invalid link scopes", { scopeDenied: true }, "needs-relink"],
