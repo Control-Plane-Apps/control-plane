@@ -1558,6 +1558,11 @@ const make = Effect.gen(function* () {
           !canManage(stored, input.sender.id, managed))
       )
         return yield* placementChanged();
+      if (
+        input.requiredAnswer &&
+        (!stored || !samePlacement(stored, record) || !isActivePlacement(stored))
+      )
+        return yield* placementChanged();
       if (input.revisionOf && (!stored || !samePlacement(stored, record) || stored.waitId))
         return yield* placementChanged();
       const latest =
@@ -1612,7 +1617,8 @@ const make = Effect.gen(function* () {
           view.latestTurn.state !== "completed")
       )
         return yield* placementChanged();
-      if (managed && !livePlacement(shell, latest)) return yield* placementChanged();
+      if ((managed || (input.requiredAnswer && latest.manager)) && !livePlacement(shell, latest))
+        return yield* placementChanged();
       const request = latest.inFlight;
       const busy = request !== null || isThreadBusy(view);
       // Only the recipient of an outstanding worker message can answer it mid-turn.
@@ -1645,6 +1651,7 @@ const make = Effect.gen(function* () {
             SELECT message_id, json_extract(source_json, '$.clarificationOf') AS assignment
             FROM projection_thread_messages
             WHERE thread_id = ${input.sender.id} AND role = 'user' AND created_at >= ${request.sentAt}
+              AND (${input.requiredAnswer?.question ?? null} IS NULL OR message_id = ${input.requiredAnswer?.question ?? null})
               AND instr(message_id, ${prefix}) = 1 AND json_extract(source_json, '$.kind') = 'agent'
               AND json_extract(source_json, '$.threadId') = ${latest.threadId}
             ORDER BY created_at DESC, rowid DESC LIMIT 1
@@ -1656,7 +1663,8 @@ const make = Effect.gen(function* () {
           if (
             message &&
             message.message_id !== request.answeredPeerMessageId &&
-            (message.assignment === null || message.assignment === request.messageId)
+            ((!input.requiredAnswer && message.assignment === null) ||
+              message.assignment === request.messageId)
           ) {
             // A running thread may already be on a later human turn. Only
             // convert ordinary work to a steer after proving ownership. If
@@ -1665,7 +1673,7 @@ const make = Effect.gen(function* () {
               yield* readView(latest, 2).pipe(Effect.orElseSucceed(() => Option.none())),
             );
             if (
-              input.revisionOf &&
+              (input.revisionOf || input.requiredAnswer) &&
               detail &&
               (detail.thread.createdAt !== view.createdAt || detail.thread.settledAt !== null)
             )
@@ -1818,9 +1826,31 @@ const make = Effect.gen(function* () {
           return yield* placementChanged();
         return { queued: true };
       }
+      // Peer reads can outlive the coordinator or its adopted question.
+      // Recheck immediately before dispatch, including after a workspace probe.
+      const question = input.requiredAnswer?.question;
+      const recheckCaller =
+        latest.manager && question
+          ? Effect.gen(function* () {
+              const [owner] = yield* sql`
+          SELECT 1 FROM projection_projects p
+          JOIN projection_threads t ON t.project_id=p.project_id
+          JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
+          JOIN projection_turns turn ON turn.thread_id=t.thread_id AND turn.turn_id=s.active_turn_id
+          WHERE p.project_id=${latest.homeProjectId} AND p.deleted_at IS NULL
+            AND json_extract(p.assistant_json,'$.coordinatorThreadId')=t.thread_id
+            AND json_extract(p.assistant_json,'$.archivedAt') IS NULL
+            AND t.thread_id=${latest.creatorThreadId} AND t.thread_id=${input.sender.id}
+            AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.settled_at IS NULL
+            AND t.pending_approval_count=0 AND t.pending_user_input_count=0
+            AND s.status='running' AND turn.state='running' AND turn.pending_message_id=${question}
+        `.pipe(Effect.mapError(placementChanged));
+              if (!owner) return yield* placementChanged();
+            })
+          : caller?.recheck;
       yield* startRequest(latest, {
         managed,
-        recheckCaller: caller?.recheck,
+        recheckCaller,
         origin: input.peer ? "peer" : "follow-up",
         peerMessageLimits: input.peerMessageLimits ? limits : undefined,
         replyPath: input.replyPath,

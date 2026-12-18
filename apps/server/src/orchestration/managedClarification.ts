@@ -50,6 +50,8 @@ export const verifyManagedAnswer = Effect.fnUntraced(function* (
           ORDER BY sequence DESC LIMIT 1)))
       AND owner.archived_at IS NULL AND owner.deleted_at IS NULL AND owner.settled_at IS NULL
       AND worker.archived_at IS NULL AND worker.deleted_at IS NULL AND worker.settled_at IS NULL
+      AND owner.pending_approval_count=0 AND owner.pending_user_input_count=0
+      AND worker.pending_approval_count=0 AND worker.pending_user_input_count=0
       AND os.status='running' AND os.active_turn_id=${answeringTurn}
       AND answer.pending_message_id=${question} AND answer.state='running'
       AND ((${askingTurn} IS NULL AND ask.state='completed' AND ws.status IN ('ready','idle')
@@ -63,7 +65,9 @@ export const verifyManagedAnswer = Effect.fnUntraced(function* (
       AND json_extract(q.payload_json,'$.source.kind')='agent'
       AND json_extract(q.payload_json,'$.source.threadId')=worker.thread_id
       AND json_extract(q.payload_json,'$.source.clarificationOf')=${assignment}
-      AND json_extract(q.payload_json,'$.source.replyPath')=json_array(owner.thread_id,worker.thread_id)
+      AND (json_extract(q.payload_json,'$.source.replyPath')=json_array(owner.thread_id,worker.thread_id)
+        OR (worker.pinned_at IS NOT NULL AND json_extract(q.payload_json,'$.source.replyPath')=
+          json_insert(json_extract(a.payload_json,'$.source.replyPath'),'$[#]',worker.thread_id)))
       AND json_extract(a.metadata_json,'$.localAgentSender')=owner.thread_id
       AND json_extract(a.payload_json,'$.threadId')=worker.thread_id
       AND json_extract(a.payload_json,'$.role')='user'
@@ -85,9 +89,21 @@ export const verifyManagedAnswer = Effect.fnUntraced(function* (
             OR (later.event_type='thread.session-set' AND json_extract(later.payload_json,'$.session.status')
               IN ('stopped','error','interrupted'))
             OR (later.stream_id=worker.thread_id AND (
+              -- A committed answer on this same turn does not supersede
+              -- the assignment. Its claim and start share one sequence.
+              NOT EXISTS (SELECT 1 FROM orchestration_command_receipts start
+                JOIN orchestration_events steer ON steer.command_id=start.command_id
+                  AND steer.stream_id=worker.thread_id AND steer.event_type='thread.message-sent'
+                  AND json_extract(steer.payload_json,'$.source.answerTurnId')=ask.turn_id
+                JOIN orchestration_command_receipts claim ON claim.result_sequence=start.result_sequence
+                  AND claim.aggregate_id=owner.thread_id AND claim.status='accepted'
+                  AND instr(claim.command_id,'cp-clarification:' || worker.thread_id || ':')=1
+                WHERE start.command_id=later.command_id AND start.aggregate_id=worker.thread_id
+                  AND start.status='accepted' AND later.event_type IN ('thread.message-sent','thread.turn-start-requested'))
+              AND (
               (later.event_type='thread.message-sent' AND json_extract(later.payload_json,'$.role')='user')
               OR (later.event_type='thread.turn-start-requested' AND json_extract(later.payload_json,'$.messageId')<>${assignment})
-              OR (later.event_type='thread.session-set' AND json_extract(later.payload_json,'$.session.activeTurnId')<>ask.turn_id)))))
+              OR (later.event_type='thread.session-set' AND json_extract(later.payload_json,'$.session.activeTurnId')<>ask.turn_id))))))
       AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id=${answerClaim(target, question)})
     LIMIT 1`;
   return !!row;

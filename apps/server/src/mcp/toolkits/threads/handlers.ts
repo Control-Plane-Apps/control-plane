@@ -322,6 +322,7 @@ const make = Effect.gen(function* () {
     if (
       valid &&
       peer &&
+      !managedRequest &&
       from === target &&
       !push &&
       messageId &&
@@ -344,8 +345,8 @@ const make = Effect.gen(function* () {
       assignment &&
       !push &&
       from === target &&
-      path.length === 2 &&
-      path[0] === sender.id &&
+      path.at(-2) === sender.id &&
+      (path.length === 2 || directTarget.pinnedAt != null) &&
       !agent?.replyTo &&
       !agent?.handoffWorkerId &&
       !agent?.linkedResult &&
@@ -403,8 +404,13 @@ const make = Effect.gen(function* () {
       }
       if (peer.kind === "remote") {
         const request = peer.record.inFlight;
+        const assignedPath = request?.replyPath ?? [sender.id];
         if (
           request?.messageId === assignment &&
+          (!peer.record.manager ||
+            (isActiveManager(peer.record, sender.id) &&
+              path.length === assignedPath.length + 1 &&
+              assignedPath.every((id, index) => path[index] === id))) &&
           request.replyTo === sender.id &&
           !request.suppressed &&
           !request.noResult &&
@@ -720,15 +726,31 @@ const make = Effect.gen(function* () {
       );
       if (handoff) return handoff;
     }
+    // An answer to a linked manager is a peer steer on the existing
+    // assignment. Both tools must compete for the same question receipt.
+    const scope = peerScopeOf(sender, project);
+    const manager =
+      scope?.coordinatorId === sender.id &&
+      isActiveManager(record, sender.id) &&
+      !sender.hasPendingApprovals &&
+      !sender.hasPendingUserInput &&
+      !sender.settledAt;
+    const target = { kind: "remote", record } as const;
+    const reply = yield* resolveReply(sender, ThreadId.make(record.threadId), record.title, {
+      managedRequest: record,
+      ...(manager ? { peer: target } : {}),
+      intent:
+        input.threadId === record.threadId && input.message === resumeAssignment
+          ? "resume"
+          : undefined,
+    });
+    if (manager && reply.claim) {
+      const sent = yield* sendPeer(scope, target, input.message, false, reply);
+      return { threadId: sent.threadId, threadTitle: sent.title, queued: sent.queued };
+    }
     const { queued } = yield* remote
       .send(record, {
-        ...(yield* replyRoute(sender, ThreadId.make(record.threadId), record.title, {
-          managedRequest: record,
-          intent:
-            input.threadId === record.threadId && input.message === resumeAssignment
-              ? "resume"
-              : undefined,
-        })),
+        ...reply.route,
         text: input.message,
         sender: { id: sender.id, title: sender.title },
         replyTo: sender.id,
@@ -988,6 +1010,7 @@ const make = Effect.gen(function* () {
     target: PeerTarget,
     message: string,
     notify: boolean,
+    claimed?: Extract<Effect.Success<ReturnType<typeof resolveReply>>, { claim: unknown }>,
   ) {
     const { sender, coordinatorId } = scope;
     if (target.kind === "home") {
@@ -1022,9 +1045,17 @@ const make = Effect.gen(function* () {
     if (target.kind === "remote") {
       const { record } = target;
       // A linked machine cannot call back into this one, so its reply comes back as a result.
-      const text = formatPeerMessage({ ...header, resultReturns: true });
       const receiptId = yield* randomUuid;
-      const reply = yield* resolveReply(sender, toId, record.title, { peer: target });
+      const reply = claimed ?? (yield* resolveReply(sender, toId, record.title, { peer: target }));
+      // Peer budgets deduplicate identical text. Distinct questions can
+      // legitimately have the same answer, including after a restart.
+      const text = formatPeerMessage({
+        ...header,
+        resultReturns: true,
+        ...(record.manager && reply.claim
+          ? { message: `Answer to ${reply.route.requiredAnswer.question}:\n${message}` }
+          : {}),
+      });
       const { queued, duplicate, messageId } = yield* remote
         .send(record, {
           ...reply.route,
