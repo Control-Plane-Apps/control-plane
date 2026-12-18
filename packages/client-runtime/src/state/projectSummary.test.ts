@@ -6,6 +6,7 @@ import {
   groupSummaryWaiting,
   nextSummaryDecision,
   summaryDecisionQueue,
+  summaryAgents,
   summaryNeedsYou,
   summaryPullRequests,
   summaryWorking,
@@ -120,11 +121,9 @@ describe("status sections", () => {
   });
 
   it("puts answered questions with the work in progress", () => {
-    expect(
-      summaryWorking(statuses)
-        .map((row) => row.id)
-        .toSorted(),
-    ).toEqual(["answered", "work"]);
+    expect(new Set(summaryWorking(statuses).map((row) => row.id))).toEqual(
+      new Set(["answered", "work"]),
+    );
   });
 
   it("lists your-move items as Needs you", () => {
@@ -169,5 +168,37 @@ describe("nextSummaryDecision", () => {
   it("wraps to the start and ends when nothing is left", () => {
     expect(nextSummaryDecision([{ id: "a" }], "c", ["a", "b", "c"])).toEqual({ id: "a" });
     expect(nextSummaryDecision([{ id: "c" }], "c", ["c"])).toBeNull();
+  });
+});
+
+describe("summaryAgents", () => {
+  const shell = (id: string, fields: Record<string, unknown>) =>
+    ({
+      id,
+      archivedAt: null,
+      settledAt: null,
+      latestTurn: null,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      session: null,
+      backgroundLiveness: undefined,
+      ...fields,
+    }) as never;
+  const completed = { state: "completed" };
+
+  it("splits running agents from finished unsettled ones and leaves out the coordinator", () => {
+    const { working, finished } = summaryAgents(
+      [
+        shell("coordinator", { session: { status: "running" } }),
+        shell("running", { session: { status: "running" } }),
+        shell("done", { latestTurn: completed }),
+        shell("settled", { latestTurn: completed, settledAt: AT }),
+        shell("archived", { latestTurn: completed, archivedAt: AT }),
+        shell("fresh", {}),
+      ],
+      "coordinator",
+    );
+    expect(working.map((thread: { id: string }) => thread.id)).toEqual(["running"]);
+    expect(finished.map((thread: { id: string }) => thread.id)).toEqual(["done"]);
   });
 });

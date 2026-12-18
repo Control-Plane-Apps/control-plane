@@ -17,7 +17,11 @@ import {
 import { useNavigate } from "@tanstack/react-router";
 import { tasksForStatus } from "@t3tools/client-runtime/state/projects";
 import type { Task } from "@t3tools/contracts";
-import { ChevronRightIcon, ListTodoIcon } from "~/icons";
+import {
+  nextSummaryDecision,
+  summaryDecisionQueue,
+} from "@t3tools/client-runtime/state/projectSummary";
+import { ChevronLeftIcon, ChevronRightIcon, ListTodoIcon } from "~/icons";
 import { useEffect, useId, useMemo, useState } from "react";
 
 import { cn } from "../../lib/utils";
@@ -31,6 +35,8 @@ import { StatusRowDetails, useStatusAutomation } from "./StatusRowDetails";
 import { YourMoveActions } from "./YourMoveActions";
 import { StatusRowReply } from "./StatusRowReply";
 import { DecisionAge } from "./DecisionAge";
+import { DecisionDeck } from "./DecisionDeck";
+import { ProjectSummary } from "./ProjectSummary";
 import {
   STATUS_GROUP_LABEL,
   describeLiveAgent,
@@ -162,6 +168,21 @@ export function ProjectStatusPanelContent(
 
   // Expanded rows, by workstream id. Session only: a reopened panel starts collapsed.
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  // The Summary first; the full board behind its rows and "View all".
+  const [view, setView] = useState<"summary" | "board">("summary");
+  const openBoard = (statusId?: string) => {
+    if (statusId !== undefined) setExpanded(new Set([statusId]));
+    setView("board");
+  };
+  const decisions = useDecisionRound({
+    statuses: project.assistant?.statuses ?? [],
+    isPending: (status) =>
+      isRecommendationPending({
+        status,
+        queue: queuedMessages,
+        sentKeys: props.sentRecommendations,
+      }),
+  });
   const toggleRow = (id: string) =>
     setExpanded((current) => {
       const next = new Set(current);
@@ -170,13 +191,65 @@ export function ProjectStatusPanelContent(
       return next;
     });
 
+  const phaseApproval =
+    project.assistant?.coordinatorThreadId === threadRef.threadId &&
+    project.environmentId === threadRef.environmentId ? (
+      <PhaseApprovalAction key={threadKey} project={project} threads={threads} />
+    ) : null;
+  const deck =
+    decisions.current !== null ? (
+      <DecisionDeck
+        status={decisions.current}
+        position={decisions.position}
+        total={decisions.total}
+        sending={isRecommendationPending({
+          status: decisions.current,
+          queue: queuedMessages,
+          sentKeys: props.sentRecommendations,
+        })}
+        onAnswer={(status) => {
+          props.onGoWithRecommendation(status);
+          decisions.answered(status.id);
+        }}
+        onOther={props.onReply}
+        onClose={decisions.close}
+      />
+    ) : null;
+
+  if (view === "summary") {
+    return (
+      <section aria-label="Summary" className="flex h-full min-h-0 flex-col bg-(--surface) text-sm">
+        <ScrollArea className="min-h-0 flex-1">
+          <ProjectSummary
+            project={project}
+            threads={threads}
+            decisionCount={decisions.count}
+            decisionsOpen={decisions.open}
+            onToggleDecisions={decisions.toggle}
+            onOpenBoard={openBoard}
+          >
+            {phaseApproval}
+          </ProjectSummary>
+        </ScrollArea>
+        {deck}
+      </section>
+    );
+  }
+
   return (
     <section aria-label="Status" className="flex h-full min-h-0 flex-col bg-(--surface) text-sm">
       <ScrollArea className="min-h-0 flex-1">
-        {project.assistant?.coordinatorThreadId === threadRef.threadId &&
-          project.environmentId === threadRef.environmentId && (
-            <PhaseApprovalAction key={threadKey} project={project} threads={threads} />
-          )}
+        <div className="px-3 pt-2">
+          <button
+            type="button"
+            onClick={() => setView("summary")}
+            className="-ms-1 flex h-8 cursor-pointer items-center gap-1 rounded-full ps-1.5 pe-3 text-[13px] font-medium text-(--text-2) hover:bg-(--hover) hover:text-(--text)"
+          >
+            <ChevronLeftIcon aria-hidden className="size-4" />
+            Summary
+          </button>
+        </div>
+        {phaseApproval}
         {groups.length === 0 ? (
           <div className="flex flex-col gap-1 px-3 py-4 text-muted-foreground">
             {refreshButton !== null ? (
@@ -192,17 +265,10 @@ export function ProjectStatusPanelContent(
                 <div className="group/heading flex min-h-[46px] items-center justify-between gap-1.5 ps-2.5 pe-1 pt-4 pb-1.5">
                   <h3
                     id={`${groupIdPrefix}-${group}`}
-                    className="flex items-center gap-1.5 text-(length:--fs-secondary) font-semibold leading-(--lh-secondary) text-(--text)"
+                    className="flex items-center gap-1.5 text-[13px] leading-[18px] font-normal text-(--text-2)"
                   >
                     {STATUS_GROUP_LABEL[group]}
-                    <span
-                      className={cn(
-                        "font-medium tabular-nums",
-                        group === "decide" ? "text-(--you-text)" : "text-(--text-3)",
-                      )}
-                    >
-                      {members.length}
-                    </span>
+                    <span className="tabular-nums">{members.length}</span>
                   </h3>
                   {index === 0 ? refreshButton : null}
                 </div>
@@ -238,8 +304,70 @@ export function ProjectStatusPanelContent(
           </div>
         )}
       </ScrollArea>
+      {deck}
     </section>
   );
+}
+
+/**
+ * One round of "Make decisions": the questions open when it started plus any
+ * that arrive, answered one at a time. Answering (here, in the thread, or on
+ * another device) moves on to the next; the round ends when none are left.
+ */
+function useDecisionRound(input: {
+  readonly statuses: ReadonlyArray<ProjectStatus>;
+  readonly isPending: (status: ProjectStatus) => boolean;
+}) {
+  const [round, setRound] = useState<{
+    readonly order: ReadonlyArray<string>;
+    readonly currentId: string;
+    readonly answeredIds: ReadonlySet<string>;
+  } | null>(null);
+  const answeredIds = round?.answeredIds;
+  const queue = summaryDecisionQueue(input.statuses).filter(
+    (status) => !input.isPending(status) && !(answeredIds?.has(status.id) ?? false),
+  );
+  const queueIds = new Set(queue.map((status) => status.id));
+  const current =
+    round === null
+      ? null
+      : (queue.find((status) => status.id === round.currentId) ??
+        nextSummaryDecision(queue, round.currentId, round.order));
+  const done = round === null ? 0 : round.order.filter((id) => !queueIds.has(id)).length;
+  const start = () => {
+    const first = queue[0];
+    if (first === undefined) return;
+    setRound({
+      order: queue.map((status) => status.id),
+      currentId: first.id,
+      answeredIds: new Set(),
+    });
+  };
+  const close = () => setRound(null);
+  // A round with nothing left to answer is over.
+  const open = round !== null && current !== null;
+  return {
+    open,
+    count: queue.length,
+    current,
+    position: done + 1,
+    total: done + queue.length,
+    toggle: () => (open ? close() : start()),
+    close,
+    answered: (statusId: string) =>
+      setRound((existing) => {
+        if (existing === null) return existing;
+        const answered = new Set(existing.answeredIds).add(statusId);
+        const remaining = queue.filter((status) => !answered.has(status.id));
+        const next = nextSummaryDecision(remaining, statusId, existing.order);
+        if (next === null) return null;
+        return {
+          order: existing.order.includes(next.id) ? existing.order : [...existing.order, next.id],
+          currentId: next.id,
+          answeredIds: answered,
+        };
+      }),
+  };
 }
 
 function StatusRow(props: {
@@ -278,7 +406,8 @@ function StatusRow(props: {
     <li
       className={cn(
         "group/row rounded-(--r-row)",
-        asking && "my-0.5 rounded-(--r-panel) border border-(--border) bg-(--surface-2) p-3",
+        asking &&
+          "my-1 rounded-[20px] border border-black/9 bg-(--surface) px-4 py-3.5 shadow-[0_6px_24px_rgba(0,0,0,0.06)] dark:border-white/10 dark:shadow-[0_6px_24px_rgba(0,0,0,0.4)]",
       )}
     >
       <div className="flex min-w-0 items-start">
@@ -431,7 +560,7 @@ function StatusRow(props: {
             <Button
               type="button"
               size="xs"
-              className="h-7 max-w-full px-3 text-(length:--fs-secondary)"
+              className="h-8 max-w-full rounded-full border-0 bg-(--text) px-3.5 text-[13px] text-(--surface) [:hover,[data-pressed]]:bg-(--text)/90"
               disabled={props.sending}
               aria-label={`${recommendationButtonLabel(decision)}, the recommended answer to ${status.title}`}
               onClick={() => actions.onGoWithRecommendation(status)}
@@ -444,7 +573,7 @@ function StatusRow(props: {
               type="button"
               size="xs"
               variant="ghost"
-              className="h-7 px-3 text-(length:--fs-secondary) text-(--text-2)"
+              className="h-8 rounded-full px-2.5 text-[13px] text-(--text-2)"
               aria-label={`Other answer to ${status.title}`}
               onClick={() => actions.onReply(status)}
             >
