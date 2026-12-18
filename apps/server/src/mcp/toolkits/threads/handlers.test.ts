@@ -1340,6 +1340,7 @@ describe("cp_agent_message and cp_agent_peers", () => {
               {
                 record: makeRecord({
                   threadId: "remote-agent-1",
+                  manager: true,
                   title: "Pricing",
                   homeProjectId: PROJECT_ID,
                   machineLabel: "Mac Mini",
@@ -1372,7 +1373,7 @@ describe("cp_agent_message and cp_agent_peers", () => {
         { threadId: STANDING, role: "standing", phase: "idle", machine: null },
         { threadId: PEER_STANDING, role: "standing", phase: "idle", machine: null },
         { threadId: PEER_HELPER, role: "agent", phase: "running", machine: null },
-        { threadId: "remote-agent-1", role: "agent", phase: "running", machine: "Mac Mini" },
+        { threadId: "remote-agent-1", role: "standing", phase: "running", machine: "Mac Mini" },
       ]);
 
       const error = yield* harness.peers(PLAIN).pipe(Effect.flip);

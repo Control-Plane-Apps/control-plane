@@ -52,6 +52,7 @@ import {
 } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import {
   localOnlyRemoteAgents,
+  fixtureCapacityHost,
   makeFakePeer,
   makePeerThread,
   MemoryRemoteAgentStore,
@@ -135,6 +136,7 @@ const EngineLayer = withEngineDependencies(
   OrchestrationEngineLive.pipe(
     Layer.provide(
       admissionLayer.pipe(
+        Layer.provide(fixtureCapacityHost),
         Layer.provide(
           Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(environmentId) }),
         ),
@@ -3706,7 +3708,9 @@ describe("Causal agent replies", () => {
             yield* f.withReactor(() => Effect.void);
             yield* f.withReactor(() => Effect.void);
             assert.isFalse(
-              (yield* f.userMessages(owner)).some((m) => m.id === pushIdOf(asker, M(messages[1]!.id))),
+              (yield* f.userMessages(owner)).some(
+                (m) => m.id === pushIdOf(asker, M(messages[1]!.id)),
+              ),
             );
           }
           assert.lengthOf(yield* f.receipts("cp-clarification:"), 1);

@@ -7,7 +7,11 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
 import { RemoteAgents } from "../agentMachines/RemoteAgents.ts";
-import { remotePhase, remoteReadTurns } from "../agentMachines/remoteAgentState.ts";
+import {
+  isActiveManager,
+  remotePhase,
+  remoteReadTurns,
+} from "../agentMachines/remoteAgentState.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { agentPeerMessageId, agentPeerFyiId } from "../orchestration/agentProtocol.ts";
@@ -147,11 +151,11 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
           peers.push({
             threadId: ThreadId.make(record.threadId),
             title: record.title,
-            role: "agent",
+            role: isActiveManager(record, coordinator) ? "standing" : "agent",
             phase,
             machine: record.machineLabel,
           });
-        return { peers };
+        return { peers, ...(isActiveManager(caller, coordinator) ? { manager: true } : {}) };
       }
       const id = input.action === "read" ? input.target.agent : input.thread;
       const thread = local.find((t) => t.id === id);

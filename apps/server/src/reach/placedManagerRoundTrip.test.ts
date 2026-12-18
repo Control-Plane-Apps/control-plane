@@ -3,6 +3,7 @@ import { expect, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  MessageId,
   OrchestrationCommand,
   ProjectId,
   ProviderDriverKind,
@@ -28,6 +29,7 @@ import { RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
 import { RemoteAgentStore, RemoteAgentStoreLive } from "../agentMachines/RemoteAgentStore.ts";
 import { verifiedRemoteManager } from "../agentMachines/remoteManager.ts";
 import {
+  fixtureCapacityHost,
   makeFakePeer,
   RemoteAgentsLocalOnly,
   TEST_NOW,
@@ -35,6 +37,8 @@ import {
 import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
+import { ThreadsToolkitHandlers } from "../mcp/toolkits/threads/handlers.ts";
+import { AgentPeersResult, ThreadsToolkit } from "../mcp/toolkits/threads/tools.ts";
 import { AgentCreateLock } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { AgentsToolkitHandlers } from "../mcp/toolkits/agents/handlers.ts";
 import {
@@ -79,6 +83,7 @@ const server = (dir: string, machine: string) =>
     OrchestrationEngineLive.pipe(
       Layer.provideMerge(
         admissionLayer.pipe(
+          Layer.provide(fixtureCapacityHost),
           Layer.provide(
             Layer.effectDiscard(
               Effect.gen(function* () {
@@ -148,6 +153,7 @@ const server = (dir: string, machine: string) =>
   );
 
 const toolsFor = Effect.fn("toolsFor")(function* (machine: string, threadId: ThreadId) {
+  const threads = yield* ThreadsToolkit.pipe(Effect.provide(ThreadsToolkitHandlers));
   const toolkit = yield* AgentsToolkit.pipe(Effect.provide(AgentsToolkitHandlers));
   const run = <S extends Schema.ConstraintDecoder<unknown>, E, R>(
     handled: Effect.Effect<Stream.Stream<{ readonly result: unknown }, E, R>, E, R>,
@@ -169,6 +175,7 @@ const toolsFor = Effect.fn("toolsFor")(function* (machine: string, threadId: Thr
   return {
     create: (input: Parameters<typeof toolkit.handle<"cp_agent_create">>[1]) =>
       run(toolkit.handle("cp_agent_create", input), AgentCreateResult),
+    peers: () => run(threads.handle("cp_agent_peers", {}), AgentPeersResult),
     list: () => run(toolkit.handle("cp_agent_list", {}), AgentListResult),
     stop: (agent: ThreadId) => run(toolkit.handle("cp_agent_stop", { agent }), AgentStopResult),
   };
@@ -224,9 +231,7 @@ const connect = Effect.fn("connect")(function* (
         dispatched.push(command.type);
         if (manager && !capabilities.remoteManagerV1)
           return yield* new PeerError({ kind: "incompatible", detail: "Update Control Plane" });
-        const decoded = yield* decodeCommand(command).pipe(
-          Effect.orDie,
-        );
+        const decoded = yield* decodeCommand(command).pipe(Effect.orDie);
         yield* peerEngine
           .dispatch(decoded, manager ? { remoteManager: manager } : {})
           .pipe(Effect.orDie);
@@ -370,6 +375,19 @@ it.effect("a placed manager delegates and stops only its home children across a 
           const { threadId: sibling } = yield* link.home(
             owner.create({ title: "Independent", message: "Check totals", machine: "local" }),
           );
+          yield* link.peerEngine.dispatch({
+            type: "thread.message.user.append",
+            threadId: manager,
+            commandId: CommandId.make("follow-up"),
+            createdAt: TEST_NOW,
+            message: {
+              messageId: MessageId.make("cp-remote-send:manager:follow-up"),
+              text: "Resume the review",
+              attachments: [],
+              source: { kind: "agent", threadId: coordinator, threadTitle: "Coordinator" },
+            },
+          });
+          expect(yield* link.grant(manager)).toMatchObject({ creatorThreadId: coordinator });
           const client = yield* link.destination(toolsFor("peer", manager));
           const { threadId: child } = yield* link.destination(
             client.create({ title: "Reviewer", message: "Review changes", machine: "local" }),
@@ -406,6 +424,7 @@ it.effect("a placed manager delegates and stops only its home children across a 
       // Close the destination engine and SQLite connection before reopening the same file.
       const link = yield* connect(dir);
       const client = yield* link.destination(toolsFor("peer", manager));
+      expect((yield* link.destination(client.peers())).self.role).toBe("standing");
       expect((yield* link.destination(client.list())).agents).toMatchObject([{ threadId: child }]);
       yield* Effect.flip(link.destination(client.stop(sibling)));
       yield* Effect.flip(link.destination(client.create(assignment)));
@@ -413,11 +432,13 @@ it.effect("a placed manager delegates and stops only its home children across a 
         threadId: child,
         stopped: true,
       });
-      expect(yield* sql`
+      expect(
+        yield* sql`
         SELECT stream_id, event_type FROM orchestration_events
         WHERE event_type IN ('thread.turn-interrupt-requested', 'thread.session-stop-requested')
         ORDER BY sequence
-      `).toEqual([
+      `,
+      ).toEqual([
         { stream_id: child, event_type: "thread.turn-interrupt-requested" },
         { stream_id: child, event_type: "thread.session-stop-requested" },
       ]);
@@ -425,6 +446,7 @@ it.effect("a placed manager delegates and stops only its home children across a 
       // A still-pinned destination cannot use a revoked home grant.
       const active = Option.getOrThrow(yield* records.get(manager));
       yield* records.put({ ...active, manager: false });
+      expect((yield* link.destination(client.peers())).self.role).toBe("agent");
       const sent = link.calls();
       yield* Effect.flip(link.destination(client.list()));
       expect(link.calls()).toBe(sent + 1);
@@ -432,12 +454,18 @@ it.effect("a placed manager delegates and stops only its home children across a 
 
       // Re-pinning manually must not restore the original destination grant.
       for (const type of ["thread.unpin", "thread.pin"] as const) {
-        yield* link.peerEngine.dispatch({ type, threadId: manager, commandId: CommandId.make(type) });
+        yield* link.peerEngine.dispatch({
+          type,
+          threadId: manager,
+          commandId: CommandId.make(type),
+        });
       }
       expect(yield* link.grant(manager)).toBeNull();
       yield* Effect.flip(link.destination(client.create({ title: "Denied", message: "Review" })));
       expect(link.calls()).toBe(sent + 1);
-      expect((yield* link.peerQuery.getShellSnapshot()).threads.map((t) => t.id)).toEqual([manager]);
+      expect((yield* link.peerQuery.getShellSnapshot()).threads.map((t) => t.id)).toEqual([
+        manager,
+      ]);
       expect((yield* snapshots.getShellSnapshot()).threads).toHaveLength(3);
     }).pipe(Effect.provide(home));
   }).pipe(Effect.provide(NodeServices.layer)),
@@ -516,7 +544,9 @@ it.effect("deduplicates one placed manager request across two handlers and a ful
         const { threadId: standing } = yield* placement.home(
           owner.create({ title: "Pinned", message: "Inspect", machine: "local", standing: true }),
         );
-        expect(Option.getOrThrow(yield* snapshots.getThreadShellById(standing)).pinnedAt).toBeTruthy();
+        expect(
+          Option.getOrThrow(yield* snapshots.getThreadShellById(standing)).pinnedAt,
+        ).toBeTruthy();
         const records = yield* RemoteAgentStore;
         expect(yield* records.get(standing)).toEqual(Option.none());
 
@@ -572,11 +602,13 @@ it.effect("deduplicates one placed manager request across two handlers and a ful
       expect(attempts).toEqual(["thread.create", "thread.turn.start"]);
       expect(yield* receipts(child)).toEqual(accepted);
       const sql = yield* SqlClient.SqlClient;
-      expect(yield* sql`
+      expect(
+        yield* sql`
         SELECT event_type FROM orchestration_events
         WHERE stream_id = ${child} AND event_type IN ('thread.created', 'thread.turn-start-requested')
         ORDER BY sequence
-      `).toEqual([{ event_type: "thread.created" }, { event_type: "thread.turn-start-requested" }]);
+      `,
+      ).toEqual([{ event_type: "thread.created" }, { event_type: "thread.turn-start-requested" }]);
       const snapshots = yield* ProjectionSnapshotQuery;
       const detail = Option.getOrThrow(yield* snapshots.getThreadDetailSnapshot(child));
       expect(detail.thread.messages).toMatchObject([
@@ -585,7 +617,6 @@ it.effect("deduplicates one placed manager request across two handlers and a ful
     }).pipe(Effect.provide(server(dir, "home")));
   }).pipe(Effect.provide(NodeServices.layer)),
 );
-
 
 it.effect("a duplicate waiter sees a committed local Stop before the session projection", () =>
   Effect.gen(function* () {
@@ -612,22 +643,30 @@ it.effect("a duplicate waiter sees a committed local Stop before the session pro
             return receipt;
           }),
       });
-      const client = yield* link.home(toolsFor("home", coordinator)).pipe(
-        Effect.provideService(OrchestrationEngineService, observed),
-      );
-      const submit = link.home(client.create({
-        title: "Review",
-        message: "Check totals",
-        machine: "local",
-        clientRequestId: "local-stop",
-      })).pipe(Effect.result);
+      const client = yield* link
+        .home(toolsFor("home", coordinator))
+        .pipe(Effect.provideService(OrchestrationEngineService, observed));
+      const submit = link
+        .home(
+          client.create({
+            title: "Review",
+            message: "Check totals",
+            machine: "local",
+            clientRequestId: "local-stop",
+          }),
+        )
+        .pipe(Effect.result);
       const results = yield* Effect.all([submit, submit], { concurrency: 2 });
-      expect(results).toContainEqual(expect.objectContaining({
-        success: expect.objectContaining({ created: true }),
-      }));
-      expect(results).toContainEqual(expect.objectContaining({
-        failure: expect.objectContaining({ detail: expect.stringContaining("stopped") }),
-      }));
+      expect(results).toContainEqual(
+        expect.objectContaining({
+          success: expect.objectContaining({ created: true }),
+        }),
+      );
+      expect(results).toContainEqual(
+        expect.objectContaining({
+          failure: expect.objectContaining({ detail: expect.stringContaining("stopped") }),
+        }),
+      );
       expect(attempts).toEqual(["thread.create", "thread.turn.start"]);
     }).pipe(Effect.provide(server(dir, "home")));
   }).pipe(Effect.provide(NodeServices.layer)),

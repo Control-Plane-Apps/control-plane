@@ -28,6 +28,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { hasCheckpointedEdit } from "../../../orchestration/ActivityPayloadProjection.ts";
+import { isActiveManager } from "../../../agentMachines/remoteAgentState.ts";
 import { verifiedRemoteManager } from "../../../agentMachines/remoteManager.ts";
 import { callManagerHome } from "../agents/placedManagerClient.ts";
 import { readLocalPeer } from "../../../reach/placedAgentPeers.ts";
@@ -106,6 +107,7 @@ type DirectHome = {
 interface HomePeer {
   readonly direct?: DirectHome;
   readonly kind: "home";
+  readonly manager?: boolean;
   readonly machine: ReachMachine;
   readonly peer: AgentPeer;
 }
@@ -704,12 +706,16 @@ const make = Effect.gen(function* () {
             machine,
             sender,
             { action: "list" },
-            Schema.Struct({ peers: Schema.Array(AgentPeer) }),
+            Schema.Struct({
+              peers: Schema.Array(AgentPeer),
+              manager: Schema.optionalKey(Schema.Boolean),
+            }),
             direct,
           ).pipe(
-            Effect.map(({ peers }) =>
+            Effect.map(({ peers, manager }) =>
               peers.map((peer) => ({
                 kind: "home" as const,
+                ...(manager ? { manager } : {}),
                 ...(direct ? { direct } : {}),
                 machine,
                 peer: { ...peer, machine: peer.machine ?? machine.label },
@@ -1628,11 +1634,20 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const { scope, homes, environmentId } = yield* requirePeerScope();
         const now = DateTime.formatIso(yield* DateTime.now);
-        if (scope.homeOnly)
+        if (scope.homeOnly) {
+          const manager =
+            homes[0]?.manager && sql && scope.sender.pinnedAt
+              ? yield* verifiedRemoteManager(sql, scope.sender.id)
+              : null;
           return {
-            self: { threadId: scope.sender.id, title: scope.sender.title, role: "agent" as const },
+            self: {
+              threadId: scope.sender.id,
+              title: scope.sender.title,
+              role: manager ? ("standing" as const) : ("agent" as const),
+            },
             peers: homes.map(({ peer }) => peer),
           };
+        }
         const local = (yield* activeLocalThreads(scope))
           .filter((thread) => thread.id !== scope.sender.id)
           .map((thread): AgentPeer => ({
@@ -1647,7 +1662,7 @@ const make = Effect.gen(function* () {
           .map(({ record, phase }): AgentPeer => ({
             threadId: ThreadId.make(record.threadId),
             title: record.title,
-            role: "agent",
+            role: isActiveManager(record, scope.coordinatorId) ? "standing" : "agent",
             phase,
             machine: record.machineLabel,
           }));

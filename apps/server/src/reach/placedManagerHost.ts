@@ -9,8 +9,11 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { PeerError } from "../agentMachines/AgentMachineClient.ts";
+import { isActivePlacement } from "../agentMachines/remoteAgentState.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { RemoteAgents } from "../agentMachines/RemoteAgents.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
@@ -43,6 +46,8 @@ import {
 import { projectMoveFenceOwner } from "./projectMoveFence.ts";
 import { opFailed, type ReachRequest } from "./reachProtocol.ts";
 
+const isPeerError = Schema.is(PeerError);
+
 function matchesManagerPlacement(
   input: PlacedManagerRequest,
   machineId: string,
@@ -52,10 +57,7 @@ function matchesManagerPlacement(
 ) {
   return (
     record?.manager === true &&
-    record.state === "open" &&
-    !record.stoppingAt &&
-    !record.waitId &&
-    !record.handoff &&
+    isActivePlacement(record) &&
     record.homeProjectId === projectId &&
     record.creatorThreadId === input.creatorThreadId &&
     (record.placementOrigin?.projectId ?? projectId) === input.homeProjectId &&
@@ -66,7 +68,7 @@ function matchesManagerPlacement(
     thread?.id === input.threadId &&
     thread.projectId === input.projectId &&
     thread.createdAt === input.createdAt &&
-    thread.pinnedAt != null &&
+    thread.pinnedAt === thread.createdAt &&
     thread.archivedAt === null &&
     thread.settledAt === null
   );
@@ -118,7 +120,13 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const machineId = request.caller.environmentId;
       const denied = new AgentsUnavailableError();
       if (request.caller.threadId !== input.threadId) return yield* denied;
-      const shell = yield* machines.shell(machineId, { fresh: true });
+      // Only retry the read. A lost response to the operation itself can follow a commit.
+      const shell = yield* machines.shell(machineId, { fresh: true }).pipe(
+        Effect.retry({
+          times: 1,
+          while: (error) => error.kind === "timeout" || error.kind === "unreachable",
+        }),
+      );
       const workspace = shell.projects.find((p) => p.id === input.projectId);
       if (!workspace || workspace.assistant != null) return yield* denied;
       const thread = shell.threads.find((t) => t.id === input.threadId);
@@ -132,6 +140,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         project.assistant.retiredAt != null ||
         project.assistant.scope === "global" ||
         project.assistant.coordinatorThreadId === input.threadId ||
+        project.assistant.coordinatorThreadId !== input.creatorThreadId ||
         !thread ||
         !record ||
         !matchesManagerPlacement(input, machineId, projectId, record, thread) ||
@@ -156,7 +165,16 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           pinnedAt: thread.pinnedAt,
         },
       };
-    }).pipe(Effect.mapError(() => new AgentsUnavailableError()));
+    }).pipe(
+      Effect.mapError(
+        (error) =>
+          new AgentsUnavailableError(
+            isPeerError(error)
+              ? { detail: `Could not verify the linked manager. ${error.detail}` }
+              : {},
+          ),
+      ),
+    );
     const authority: ManagerAuthority = {
       validate: check.pipe(
         Effect.map((manager) => ({ ...manager, revalidate: Effect.asVoid(check) })),

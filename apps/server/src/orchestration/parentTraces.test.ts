@@ -30,7 +30,7 @@ import { vi } from "vite-plus/test";
 import { makeAgentPushQueries } from "./agentPushes.ts";
 import { AgentAdmission, admissionLayer } from "../agentMachines/admission.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
-import { RemoteAgentsLocalOnly } from "../agentMachines/testFixtures.ts";
+import { fixtureCapacityHost, RemoteAgentsLocalOnly } from "../agentMachines/testFixtures.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { ThreadsToolkitHandlersLive } from "../mcp/toolkits/threads/handlers.ts";
 import { ThreadsToolkit } from "../mcp/toolkits/threads/tools.ts";
@@ -98,6 +98,7 @@ const EngineLayer = withEngineDependencies(
   OrchestrationEngineLive.pipe(
     Layer.provideMerge(
       admissionLayer.pipe(
+        Layer.provide(fixtureCapacityHost),
         Layer.provide(
           Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(environmentId) }),
         ),

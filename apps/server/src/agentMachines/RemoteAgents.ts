@@ -42,6 +42,7 @@ import { resumeBlocker } from "./workspaceResume.ts";
 import { capacityWake } from "./admissionRefill.ts";
 import { findRequested, placeAgent, type PlacementDecision } from "./placement.ts";
 import {
+  isActivePlacement,
   isThreadBusy,
   remotePhase,
   remoteReadTurns,
@@ -414,15 +415,7 @@ const make = Effect.gen(function* () {
       manager.threadId !== child.creatorThreadId ||
       manager.homeProjectId !== child.homeProjectId ||
       (!reserving && !sameIdentity(child.creatorPlacement, placementIdentity(manager))) ||
-      manager.state !== "open" ||
-      manager.endedAt !== null ||
-      manager.lastPhase === "stale" ||
-      manager.unreachableSince ||
-      manager.preservedMoveWaitId ||
-      manager.stoppingAt ||
-      manager.waitId ||
-      manager.handoff ||
-      manager.inFlight?.suppressed
+      !isActivePlacement(manager)
     )
       return yield* placementChanged();
     return manager;

@@ -42,7 +42,7 @@ import { RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
 import { RemoteAgentStore, RemoteAgentStoreLive } from "../agentMachines/RemoteAgentStore.ts";
 import { registerProjectTerminalCheck } from "./projectMoveFence.ts";
 import { verifyMoveWaits, isMoveWaitCandidate } from "./projectMoveAgentRoutes.ts";
-import { makeRecord } from "../agentMachines/testFixtures.ts";
+import { fixtureCapacityHost, makeRecord } from "../agentMachines/testFixtures.ts";
 import { ServerConfig } from "../config.ts";
 import { agentDeliveryStartId } from "../orchestration/agentProtocol.ts";
 import { AgentLineage } from "../orchestration/agentLineage.ts";
@@ -143,7 +143,7 @@ const exerciseMove = (firstOffice: string, nextOffice: string, awake: boolean) =
                 makeScheduleEngineLayer("move-route-" + machine, {
                   ...identity,
                   getDescriptor: Effect.succeed(descriptor),
-                }),
+                }).pipe(Layer.provide(fixtureCapacityHost)),
               ),
             );
             const base = ProjectCoordinatorMoveLive.pipe(
