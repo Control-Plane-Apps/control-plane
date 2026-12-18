@@ -4220,6 +4220,13 @@ describe("Causal agent replies", () => {
           yield* ask("question1", "Capacity reading?");
           yield* f.withReactor(() => Effect.void);
           yield* f.beginTurn(COORDINATOR, T("question"));
+          if (mode === "manager-initial") {
+            // Recovery may record a later send timestamp than the exact question.
+            yield* store.update(linked, (r) => ({
+              ...r,
+              inFlight: { ...r.inFlight!, sentAt: "2099-01-01T00:00:00.000Z" },
+            }));
+          }
           if (manager) {
             if (mode === "manager-unpinned" || mode === "manager-replaced") {
               const original = peer.threads.get(linked)!;

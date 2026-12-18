@@ -327,8 +327,14 @@ const makeFixture = Effect.gen(function* () {
       ORDER BY rowid
     `;
   const toolkit = yield* ThreadsToolkit.pipe(Effect.provide(ThreadsToolkitHandlersLive));
-  const send = (from: ThreadId, to: ThreadId, message: string, approvedPhaseId?: string) =>
-    toolkit.handle("cp_thread_send", { threadId: to, message, approvedPhaseId }).pipe(
+  const send = (
+    from: ThreadId,
+    to: ThreadId,
+    message: string,
+    approvedPhaseId?: string,
+    followUp?: string,
+  ) =>
+    toolkit.handle("cp_thread_send", { threadId: to, message, approvedPhaseId, followUp }).pipe(
       Stream.unwrap,
       Stream.runCollect,
       Effect.provideService(McpInvocationContext, {
@@ -508,6 +514,106 @@ it.effect("continues one read-only assignment across a reactor restart without c
     yield* f.send(manager, worker, resume).pipe(Effect.flip);
     assert.lengthOf(yield* f.userMessages(worker), 2);
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("accepts bounded evidence and distinct capacity results across restarts", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    const { manager, worker } = f;
+    yield* f.parent("cp-send:manager:release");
+    yield* f.beginTurn(manager, TurnId.make("assign"));
+    yield* f.send(manager, worker, "Check legacy records and finish verification");
+    yield* f.endTurn(manager, TurnId.make("assign"), "Assigned");
+    for (const [index, action] of [
+      "missing-field:firstMessageId",
+      "capacity-ready",
+      "capacity-ready",
+      "verification-ready",
+    ].entries()) {
+      yield* f.finishTurn(worker, TurnId.make("wait-" + index), "Read-only result");
+      yield* f.drain;
+      const review = TurnId.make("review-" + index);
+      yield* f.beginTurn(manager, review);
+      yield* f.send(manager, worker, "Change scope", undefined, action).pipe(Effect.flip);
+      yield* f
+        .send(manager, worker, resumeAssignment, undefined, "missing-field:id\nPublish")
+        .pipe(Effect.flip);
+      yield* f.send(manager, worker, resumeAssignment, undefined, action);
+      yield* f.drain;
+      yield* f.send(manager, worker, resumeAssignment, undefined, "review-ready").pipe(Effect.flip);
+      assert.lengthOf(yield* f.pending(worker), 1);
+      yield* f.endTurn(manager, review, "Sent");
+    }
+    const messages = yield* f.userMessages(worker);
+    assert.lengthOf(messages, 5);
+    assert.include(messages[1]!.text, "firstMessageId");
+    yield* f.finishTurn(worker, TurnId.make("done"), "Done");
+    yield* f.drain;
+    yield* f.beginTurn(manager, TurnId.make("final"));
+    yield* f.send(manager, worker, resumeAssignment, undefined, "capacity-ready").pipe(Effect.flip);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect(
+  "routes fixture evidence and later waits to the same linked manager exactly once per result",
+  () =>
+    Effect.gen(function* () {
+      const manager = ThreadId.make("linked-manager");
+      const record = makeRecord({
+        manager: true,
+        threadId: manager,
+        homeProjectId: PROJECT,
+        creatorThreadId: COORDINATOR,
+      });
+      const attempts: string[] = [];
+      let path: readonly ThreadId[] = [COORDINATOR];
+      const f = yield* makeFixture.pipe(
+        Effect.provide(
+          Layer.mock(RemoteAgents)({
+            ...localOnlyRemoteAgents,
+            find: () => Effect.succeed([record]),
+            verifyRevision: (_, proof, resume) =>
+              Effect.succeed(resume === true && proof.turnId === "read-" + attempts.length),
+            send: (_, input) =>
+              Effect.sync(() => {
+                attempts.push(input.text);
+                path = input.replyPath!;
+                return { queued: true };
+              }),
+          }),
+        ),
+      );
+      for (const [index, action] of [
+        "missing-field:firstMessageId",
+        "capacity-ready",
+        "capacity-ready",
+      ].entries()) {
+        const requestId = MessageId.make("cp-remote-send:linked-manager:" + index);
+        const turnId = TurnId.make("read-" + index);
+        yield* f.startTurn(COORDINATOR, MessageId.make(agentPushId(manager, requestId)), {
+          kind: "agent",
+          threadId: manager,
+          replyPath: [...path, manager],
+          linkedResult: {
+            requestId,
+            turnId,
+            machineId: record.machineId,
+            projectId: ProjectId.make(record.peerProjectId),
+            recipient: COORDINATOR,
+            peerCreatedAt: record.createdAt,
+          },
+        });
+        const review = TurnId.make("review-" + index);
+        yield* f.beginTurn(COORDINATOR, review);
+        yield* f.send(COORDINATOR, manager, "Publish another release").pipe(Effect.flip);
+        yield* f.send(COORDINATOR, manager, resumeAssignment, undefined, action);
+        yield* f.drain;
+        yield* f.send(COORDINATOR, manager, resumeAssignment, undefined, action).pipe(Effect.flip);
+        yield* f.endTurn(COORDINATOR, review, "Sent");
+        assert.lengthOf(attempts, index + 1);
+        assert.include(attempts[index]!, action);
+      }
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
 it.effect("does not replay a linked manager continuation after a lost acknowledgement", () =>

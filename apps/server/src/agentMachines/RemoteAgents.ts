@@ -59,7 +59,7 @@ import type { AgentPhase } from "./agentPhase.ts";
 import {
   agentPeerMessageId,
   type agentCreateIds,
-  resumeAssignment,
+  isContinuation,
 } from "../orchestration/agentProtocol.ts";
 
 export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("RemoteAgentError", {
@@ -561,7 +561,8 @@ const make = Effect.gen(function* () {
       view.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
       !latest ||
       view.settledAt !== null ||
-      !currentRevision(latest, record)
+      !currentRevision(latest, record) ||
+      (record.manager && !livePlacement(shell, record))
     )
       return yield* placementChanged();
     return view;
@@ -696,7 +697,7 @@ const make = Effect.gen(function* () {
             live.latestTurn.turnId === input.answerTurnId
           : !isThreadBusy(live) &&
             (!input.revisionOf ||
-              input.text !== resumeAssignment ||
+              !isContinuation(input.text) ||
               (live.latestTurn?.turnId === input.revisionOf &&
                 live.latestTurn.state === "completed" &&
                 (!live.session || live.session.status === "ready")));
@@ -1702,7 +1703,7 @@ const make = Effect.gen(function* () {
         return yield* placementChanged();
       if (
         input.revisionOf &&
-        input.text === resumeAssignment &&
+        isContinuation(input.text) &&
         (!isActivePlacement(latest) ||
           latest.inFlight ||
           latest.queuedSends.length ||
@@ -1719,6 +1720,7 @@ const make = Effect.gen(function* () {
       // This also finds messages that 0.0.107 delivered before the home updated.
       let answering: string | undefined;
       let answerTurnId: TurnId | undefined;
+      let unverified = "The assignment is no longer the active running turn.";
       if (
         request &&
         !request.suppressed &&
@@ -1740,12 +1742,16 @@ const make = Effect.gen(function* () {
           view.latestTurn?.state === "running" &&
           view.latestTurn.turnId !== request.baselineTurnId
         ) {
+          unverified = "No unanswered question matched this assignment.";
           const prefix = agentPeerMessageId(input.sender.id, latest.threadId, "");
+          // Recovery can stamp sentAt after the question. An exact question is
+          // bound to the assignment and guarded running turn below, irrespective of clocks.
           const [message] = yield* sql<{ message_id: string; assignment: string | null }>`
             SELECT message_id, json_extract(source_json, '$.clarificationOf') AS assignment
             FROM projection_thread_messages
-            WHERE thread_id = ${input.sender.id} AND role = 'user' AND created_at >= ${request.sentAt}
-              AND (${input.requiredAnswer?.question ?? null} IS NULL OR message_id = ${input.requiredAnswer?.question ?? null})
+            WHERE thread_id = ${input.sender.id} AND role = 'user'
+              AND CASE WHEN ${input.requiredAnswer?.question ?? null} IS NULL
+                THEN created_at >= ${request.sentAt} ELSE message_id = ${input.requiredAnswer?.question ?? null} END
               AND instr(message_id, ${prefix}) = 1 AND json_extract(source_json, '$.kind') = 'agent'
               AND json_extract(source_json, '$.threadId') = ${latest.threadId}
             ORDER BY created_at DESC, rowid DESC LIMIT 1
@@ -1772,6 +1778,9 @@ const make = Effect.gen(function* () {
               (detail.thread.createdAt !== view.createdAt || detail.thread.settledAt !== null)
             )
               return yield* placementChanged();
+            unverified = detail
+              ? "The linked machine did not confirm this assignment on the guarded running turn."
+              : "The linked machine did not return turn details.";
             const current = view.latestTurn.turnId;
             if (
               detail &&
@@ -1801,8 +1810,7 @@ const make = Effect.gen(function* () {
           answering !== input.requiredAnswer.question)
       )
         return yield* new RemoteAgentError({
-          detail:
-            "Could not verify the original worker turn. Nothing was sent or queued. Reconcile the original assignment before continuing.",
+          detail: `Could not verify the original worker turn. ${unverified} Nothing was sent or queued. Reconcile the original assignment before continuing.`,
         });
       if (answering) {
         // Retry the same command if the peer accepted the reply but the acknowledgment was lost.
@@ -1888,7 +1896,7 @@ const make = Effect.gen(function* () {
       if (
         (busy ||
           latest.queuedSends.length > 0 ||
-          (input.revisionOf && input.text === resumeAssignment)) &&
+          (input.revisionOf && isContinuation(input.text))) &&
         !answering
       ) {
         if (managed) yield* verifyManagedSend(latest, input.sender.id, managed);

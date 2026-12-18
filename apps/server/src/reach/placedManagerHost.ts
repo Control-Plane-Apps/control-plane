@@ -31,7 +31,13 @@ import {
 import { AgentLineage } from "../orchestration/agentLineage.ts";
 import { stricterRuntimeMode } from "../mcp/toolkits/agents/agentScope.ts";
 import { completedAssignment } from "../orchestration/managedContinuation.ts";
-import { agentPushId, agentSendId, resumeAssignment } from "../orchestration/agentProtocol.ts";
+import {
+  agentPushId,
+  agentSendId,
+  allowsContinuation,
+  isContinuation,
+  isFollowUp,
+} from "../orchestration/agentProtocol.ts";
 import { isDeliveryIdle } from "../orchestration/agentPushes.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -196,6 +202,8 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const repeated = target.replyPath.some(
         (id, i) => id === caller.id && target.replyPath[i + 1] === target.threadId,
       );
+      const observed = isFollowUp(target.message);
+      if (observed && !repeated) return yield* denied;
       const manager = repeated ? Option.getOrNull(yield* remote.get(caller.id)) : null;
       const prefix = agentPushId(target.threadId, "");
       const result = manager?.resultReceipts?.find(
@@ -205,17 +213,23 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
             `cp-remote-send:${caller.id}:result:${encodeURIComponent(id)}`,
       );
       const assignment = result?.slice(prefix.length);
+      const adopted = manager?.inFlight?.replyPath;
+      if (
+        observed &&
+        (!adopted ||
+          adopted.length !== target.replyPath.length - 1 ||
+          !adopted.every((id, index) => id === target.replyPath[index]))
+      )
+        return yield* denied;
       if (
         repeated &&
-        (target.message !== resumeAssignment ||
+        (!isContinuation(target.message) ||
           !assignment ||
           !manager ||
           !isActivePlacement(manager) ||
           manager.queuedSends.length ||
           manager.inFlight?.replyTo !== input.creatorThreadId ||
-          target.replyPath.at(-2) !== target.threadId ||
-          target.replyPath.at(-3) !== caller.id ||
-          target.replyPath.slice(0, -2).includes(target.threadId))
+          !allowsContinuation(target.replyPath.slice(0, -1), caller.id, target.threadId, observed))
       )
         return yield* denied;
       const record = Option.getOrNull(yield* remote.get(target.threadId));

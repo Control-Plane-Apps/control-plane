@@ -27,6 +27,7 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { callManagerHome } from "../mcp/toolkits/agents/placedManagerClient.ts";
 import { AgentListResult } from "../mcp/toolkits/agents/tools.ts";
 import { unlinkedReach, type ReachShape } from "./Reach.ts";
+import { followUpMessage } from "../orchestration/agentProtocol.ts";
 import { AgentLineage } from "../orchestration/agentLineage.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -220,47 +221,66 @@ const fixture = Effect.gen(function* () {
   };
 });
 
-it.effect("rechecks a placed manager's result receipt and child placement before resuming", () =>
-  Effect.gen(function* () {
-    const f = yield* fixture;
-    const threadId = ThreadId.make("linked-child");
-    const push = "cp-push:linked-child:assignment";
-    const send = (message = "Continue the existing assignment within its original scope.") =>
-      f.call(
-        request({
-          op: "send",
-          input: { threadId, message, replyPath: [manager.id, threadId, manager.id] },
-        }),
-      );
-    f.finishWorker();
-    expect((yield* Effect.result(send()))._tag).toBe("Failure");
-    const inFlight = {
-      messageId: "cp-remote-send:manager:result:" + encodeURIComponent(push),
-      replyTo: "coordinator",
-      sentAt: TEST_NOW,
-      baselineTurnId: null,
-      suppressed: false,
-    };
-    f.change({ inFlight, resultReceipts: [push] });
-    expect((yield* Effect.result(send()))._tag).toBe("Failure");
-    f.change({
-      resultPlacements: {
-        [push]: {
-          threadId,
-          machineId: "linked-worker",
-          peerProjectId: "peer-project",
-          createdAt: TEST_NOW,
-          peerCreatedAt: TEST_NOW,
-        },
-      },
-    });
-    expect((yield* Effect.result(send("Change scope")))._tag).toBe("Failure");
-    yield* send();
-    f.change({ inFlight: { ...inFlight, suppressed: true } });
-    expect((yield* Effect.result(send()))._tag).toBe("Failure");
-    expect(f.sent).toEqual([threadId]);
-  }),
-);
+for (const explicit of [false, true])
+  it.effect(
+    `rechecks a placed manager result receipt and child placement (explicit: ${explicit})`,
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        const threadId = ThreadId.make("linked-child");
+        const push = "cp-push:linked-child:assignment";
+        const send = (message = "Continue the existing assignment within its original scope.") =>
+          f.call(
+            request({
+              op: "send",
+              input: { threadId, message, replyPath: [manager.id, threadId, manager.id] },
+            }),
+          );
+        f.finishWorker();
+        expect((yield* Effect.result(send()))._tag).toBe("Failure");
+        const inFlight = {
+          messageId: "cp-remote-send:manager:result:" + encodeURIComponent(push),
+          replyTo: "coordinator",
+          sentAt: TEST_NOW,
+          baselineTurnId: null,
+          suppressed: false,
+        };
+        f.change({ inFlight, resultReceipts: [push] });
+        expect((yield* Effect.result(send()))._tag).toBe("Failure");
+        f.change({
+          resultPlacements: {
+            [push]: {
+              threadId,
+              machineId: "linked-worker",
+              peerProjectId: "peer-project",
+              createdAt: TEST_NOW,
+              peerCreatedAt: TEST_NOW,
+            },
+          },
+        });
+        expect((yield* Effect.result(send("Change scope")))._tag).toBe("Failure");
+        if (!explicit) yield* send();
+        else {
+          const path = [manager.id, threadId, manager.id, threadId];
+          const repeated = f.call(
+            request({
+              op: "send",
+              input: {
+                threadId,
+                message: followUpMessage("capacity-ready"),
+                replyPath: [...path, manager.id],
+              },
+            }),
+          );
+          expect((yield* Effect.result(repeated))._tag).toBe("Failure");
+          f.change({ inFlight: { ...inFlight, replyPath: path } });
+          yield* repeated;
+        }
+        f.change({ inFlight: { ...inFlight, suppressed: true } });
+        expect((yield* Effect.result(send()))._tag).toBe("Failure");
+        expect(f.sent).toEqual([threadId]);
+      }),
+  );
 
 it.effect("rechecks a transient shell timeout without replaying a manager command", () =>
   Effect.gen(function* () {
