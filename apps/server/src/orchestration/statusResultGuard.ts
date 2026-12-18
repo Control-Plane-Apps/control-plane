@@ -21,6 +21,46 @@ import type { AgentLineageShape } from "./agentLineage.ts";
 import { openStatusesForAgent } from "./statusFreshness.ts";
 import { agentPushId, agentDeliveryStartId, agentDeliveryRetryId } from "./agentProtocol.ts";
 
+// Settlement can follow delivery before the manager reports back. Only Status
+// may use that history. Stop with archive also settles and clears stoppingAt,
+// so an archived placement cannot prove ordinary settlement.
+function matchesReportingChild(child: RemoteAgentRecord, manager: RemoteAgentRecord) {
+  if (
+    child.lastPhase !== "completed" ||
+    child.inFlight ||
+    child.queuedSends.length ||
+    child.archiveConfirmed
+  )
+    return false;
+  if (child.state === "open") return boundManagerPlacement(child, manager);
+  const creator = child.creatorPlacement;
+  return (
+    child.state === "settled" &&
+    !!child.endedAt &&
+    !child.stoppingAt &&
+    !child.waitId &&
+    !child.preservedMoveWaitId &&
+    !child.unreachableSince &&
+    !child.handoff &&
+    !child.manager &&
+    !!child.threadId &&
+    !!child.machineId &&
+    !!child.peerProjectId &&
+    !!child.createdAt &&
+    child.creatorThreadId === manager.threadId &&
+    child.homeProjectId === manager.homeProjectId &&
+    !!creator &&
+    !!creator.createdAt &&
+    creator.createdAt === manager.createdAt &&
+    !!creator.peerCreatedAt &&
+    creator.peerCreatedAt === (manager.peerCreatedAt ?? manager.createdAt) &&
+    !!creator.machineId &&
+    creator.machineId === manager.machineId &&
+    !!creator.peerProjectId &&
+    creator.peerProjectId === manager.peerProjectId
+  );
+}
+
 const assignmentOf = (record: RemoteAgentRecord, coordinator: ThreadId, assignment: string) => ({
   coordinator,
   manager: ThreadId.make(record.threadId),
@@ -285,7 +325,7 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
           placed
             ? extra ||
               local ||
-              !boundManagerPlacement(placed, live) ||
+              !matchesReportingChild(placed, live) ||
               !prior ||
               prior.threadId !== childId ||
               prior.createdAt !== placed.createdAt ||

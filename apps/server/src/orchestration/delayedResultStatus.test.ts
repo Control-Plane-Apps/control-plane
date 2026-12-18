@@ -818,6 +818,7 @@ for (const variant of [
             {
               pushId: receipt,
               linkedChild,
+              completed: true,
               replyPath: [manager, reporter],
               sender: { id: reporter, title: "Worker" },
               text: "Complete",
@@ -825,14 +826,22 @@ for (const variant of [
             },
           ),
         );
-        yield* store.put({ ...linkedChild, state: "settled", endedAt: NOW, inFlight: null });
+        yield* store.put({
+          ...linkedChild,
+          state: "settled",
+          endedAt: NOW,
+          lastPhase: "completed",
+          inFlight: null,
+        });
       }
       const queued = Option.getOrThrow(yield* store.get(manager));
-      if (child) assert.strictEqual(queued.queuedSends[0]?.messageId, request);
+      if (child) {
+        assert.strictEqual(queued.queuedSends[0]?.messageId, request);
+        assert.deepStrictEqual(queued.resultAssignments?.[receipt], { assignment, child: reporter });
+      }
       const replyPath = queued.queuedSends[0]?.replyPath ?? [COORDINATOR];
       yield* store.put({
         ...queued,
-        ...(child ? { resultAssignments: { [receipt]: { assignment, child: reporter } } } : {}),
         lastPhase: "running",
         queuedSends: [],
         inFlight: {
@@ -1009,7 +1018,26 @@ for (const variant of [
       assert.strictEqual(Option.getOrThrow(yield* store.get(manager)).stoppingAt, NOW);
       yield* store.put(original);
       if (child) {
+        const { resultAssignments: _evidence, ...withoutCompletion } = original;
+        yield* store.put(withoutCompletion);
+        yield* Effect.flip(write("missing-completion", true));
+        yield* store.put(original);
         const prior = Option.getOrThrow(yield* store.get(reporter));
+        for (const block of [
+          { stoppingAt: NOW },
+          { archiveConfirmed: true as const },
+          { waitId: "hold" },
+          { preservedMoveWaitId: "move" },
+          { unreachableSince: NOW },
+          { lastPhase: "failed" as const },
+          { endedAt: null },
+          { creatorThreadId: writer },
+          { creatorPlacement: { ...prior.creatorPlacement!, machineId: "replacement" } },
+        ]) {
+          yield* store.put({ ...prior, ...block });
+          yield* Effect.flip(write(f.nextId("blocked-child"), true));
+        }
+        yield* store.put(prior);
         afterRead = store.put({ ...prior, machineId: "replacement" }).pipe(Effect.orDie);
         yield* Effect.flip(write("replaced-child", true));
         afterRead = Effect.void;
