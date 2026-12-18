@@ -18,8 +18,8 @@ from agent_capacity_office import require, uint
 from office_launch_broker import profile
 
 DEMAND = {
-    "Office-1": "bfa4054f638e2adb2e24af57ae3fbfc1169709a62e8265be4229ddf969326b80",
-    "Office-2": "ff49826ba6db9dc9c818f54ab768ba1ef9e5b370b294a1e473da2e7662fd38bd",
+    "Office-1": "6d973a3e0311cf9134742b848c3561db1471e6e11ed43fe93f5ac7db6cb1ee1f",
+    "Office-2": "46e905a9c2dd524be52a371550be9521f7d2ebf3ae87ba3d1b9af582299c1e1a",
 }
 STOCK = {
     "Office-1": "69ed85de6801a3886d6aff5679b86c68f59c6bdfa77a68a2371c3f6ff55ffbb3",
@@ -360,10 +360,8 @@ RemoveOnStop=yes
 """
     require(kind == "service", "unknown unit")
     helper = "/home/cpagent/.local/bin/" + machine.lower() + "-capacity"
-    readings = ""
     if machine == "Office-2":
         helper = "/home/cpagent/.local/bin/nickpc-capacity:" + helper
-        readings = "BindReadOnlyPaths=/home/cpagent/architecture-inputs/host-readings.txt\n"
     ledger = "/home/cpagent/control-plane-state/userdata/state.sqlite"
     return f"""[Unit]
 PartOf=control-plane-agent.service
@@ -383,7 +381,7 @@ ProtectHome=tmpfs
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX
 BindReadOnlyPaths={helper} /home/cpagent/tools/memcap
-{readings}BindPaths={ledger} {ledger}-wal {ledger}-shm
+BindPaths={ledger} {ledger}-wal {ledger}-shm
 UMask=0077
 RuntimeMaxSec=6
 """

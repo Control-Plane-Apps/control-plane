@@ -1,7 +1,7 @@
 """Offline interoperability check. Requires the archived, pinned stock sources.
 
 Usage: python3 -IB verify_stock121.py ORIGINALS COHERENCE OFFICE1_KIT OFFICE2_KIT [EXTRACTED_OWNER]
-Office-1 accepts the original or windowed demand.py fixture. The original must
+Each machine accepts the original or windowed demand.py fixture. The original must
 fail allocator policy, while the windowed controller must pass end to end.
 Every path is local. Linux identity, counters and filesystem layout are synthetic.
 The stock helper runs its Linux branch in a child, never the Mac refresh branch.
@@ -28,7 +28,9 @@ from unittest.mock import patch
 
 G = 1 << 30
 HERE = Path(__file__).resolve()
-WINDOWED_DEMAND = "bfa4054f638e2adb2e24af57ae3fbfc1169709a62e8265be4229ddf969326b80"
+WINDOWED_DEMAND = ('6d973a3e0311cf9134742b848c3561db1471e6e11ed43fe93f5ac7db6cb1ee1f', '46e905a9c2dd524be52a371550be9521f7d2ebf3ae87ba3d1b9af582299c1e1a')
+STOCK_HELPERS = ("13b57949af9a125e4d3a58a71178ecc3119a230d223e0d4194898fe0101ea64b",
+                 "44a5ce8f57d2260b41a529b6780c5b3e539bf9a2c039a4604aaccac690e2c303")
 PINS = (
     {
         "broker.py": "69ed85de6801a3886d6aff5679b86c68f59c6bdfa77a68a2371c3f6ff55ffbb3",
@@ -129,10 +131,10 @@ def verify(number, originals, coherence, kit, adapter):
                   kit / name if name == "launch.py" else originals / f"pc{number}" / name)
         data = source.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
-        if number == 1 and name == "demand.py" and digest == WINDOWED_DEMAND:
+        if name == "demand.py" and digest == WINDOWED_DEMAND[number-1]:
             windowed = True
         else:
-            assert digest == pin, name
+            assert digest == pin or (name == helper and digest == STOCK_HELPERS[number-1]), name
         lib.mkdir(parents=True, exist_ok=True)
         (lib / name).write_bytes(data)
     write("home/cpagent/tools/memcap", (lib / "launch.py").read_text())
@@ -309,7 +311,7 @@ def verify(number, originals, coherence, kit, adapter):
     process(43, 1, 100, 80)
     process(44, 43, 110, 530, children="45")
     process(45, 44, 120, 300)
-    legacy = number == 1 and not windowed
+    legacy = not windowed
     if legacy:
         try:
             allocator.policy(launch.broker.profile())
@@ -318,6 +320,20 @@ def verify(number, originals, coherence, kit, adapter):
         else:
             raise AssertionError("legacy controller passed allocator policy")
     else:
+        blocked = publish()
+        blocked.update(mode="unsafe", pressure=True, contentionOnly=True, cap=0)
+        write(d.STATUS, json.dumps(blocked))
+        request = dict(environmentId="fixture", projectId="p", ledger=str(ledger), launch=True)
+        with patch.object(launch, "helper", side_effect=AssertionError("blocked launch")):
+            refusal = run(decision=request)
+            assert refusal["state"] == "unsafe" and refusal["available"] == dict(bytes=0, millicores=0)
+            write(d.STATUS, json.dumps({**blocked, "unknown": True}))
+            try:
+                run(decision=request)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("unknown authority became a retry")
         charge = d.DEV / "memory.current"
         try:
             exhausted = measured(lambda: write(charge, int((d.DEV / "memory.high").read_text())))

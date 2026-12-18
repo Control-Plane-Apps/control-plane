@@ -393,9 +393,9 @@ describe("RemoteAgentBridge delivery", () => {
             };
             yield* seed(h, pending, { latestTurn: completedTurn() }, [first, finishedMessages[1]!]);
             if (scenario === "Stop")
-              h.detail.afterRead = store.put({ ...pending, stoppingAt: TEST_NOW });
+              h.detail.afterRead = store.put({ ...pending, stoppingAt: TEST_NOW }).pipe(Effect.orDie);
             if (scenario === "replacement")
-              h.detail.afterRead = store.put({ ...pending, createdAt: "other" });
+              h.detail.afterRead = store.put({ ...pending, createdAt: "other" }).pipe(Effect.orDie);
             yield* bridge.pollOnce;
             yield* bridge.pollOnce;
             const saved = Option.getOrThrow(yield* store.get("remote-1"));

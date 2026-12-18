@@ -140,21 +140,20 @@ class Stock121(unittest.TestCase):
                 mock(office,"counters",side_effect=sample)
                 self.assertEqual(check.linux_room()[:4], (machine,boot,5*G,750))
                 helper.assert_called_once()
-                if machine == "Office-1":
-                    io.update(hostAvg10=18, reason="transient")
-                    with self.assertRaises(ValueError):
-                        check.linux_room()
-                    report["pressureWindows"] = True
-                    with patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: False)):
-                        self.assertEqual(check.linux_room()[:4], (machine,boot,5*G,750))
-                    with patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: True)), self.assertRaises(ValueError):
-                        check.linux_room()
-                    io["serviceAvg60"] = 5
-                    with patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: False)), self.assertRaises(ValueError):
-                        check.linux_room()
-                    io["serviceAvg60"] = 0
-                    del report["pressureWindows"]
-                    io.update(hostAvg10=0, reason="clear")
+                io.update(hostAvg10=18, reason="transient")
+                with self.assertRaises(ValueError):
+                    check.linux_room()
+                report["pressureWindows"] = True
+                with patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: False)):
+                    self.assertEqual(check.linux_room()[:4], (machine,boot,5*G,750))
+                with patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: True)), self.assertRaises(ValueError):
+                    check.linux_room()
+                io["serviceAvg60"] = 5
+                with patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: False)), self.assertRaises(ValueError):
+                    check.linux_room()
+                io["serviceAvg60"] = 0
+                del report["pressureWindows"]
+                io.update(hostAvg10=0, reason="clear")
                 def advance():
                     report.update(generation="b"*32, mono=time.monotonic())
                 helper.side_effect = advance

@@ -97,7 +97,7 @@ class PublicationChanged(ValueError):
     """A fresh safe publisher advanced during a read-only observation."""
 
 
-def validate_stock(local, report, host, inv):
+def validate_stock(local, report, host, inv, *, contention=False):
     import agent_capacity_office as office
     boot = office.BOOT.read_text().strip()
     now = time.time()
@@ -111,10 +111,11 @@ def validate_stock(local, report, host, inv):
                    inv["direct"]["growth"] <= inv["growth"] and
                    inv["direct"]["untracked"] <= G // 4, "direct inventory changed")
     office.require(office.uint(pid) > 0 and writer_birth(pid) == office.uint(birth)
-                   and office.uint(report["protocol"]) == 121 and report["mode"] == "idle"
+                   and office.uint(report["protocol"]) == 121 and report["mode"] == ("unsafe" if contention else "idle")
                    and re.fullmatch("[a-f0-9]{32}", report["generation"])
                    and "intended" not in report and "error" not in report
-                   and all(report[k] is False for k in ("pressure", "unknown", "busy", "hold", "pending"))
+                   and report["pressure"] is contention
+                   and all(report[k] is False for k in ("unknown", "busy", "hold", "pending"))
                    and report["active"] == []
                    and 0 <= time.monotonic() - report["mono"] < 6
                    and boot == report["boot"] == host["boot"] == inv["boot"]
@@ -184,7 +185,11 @@ def linux_room(watchdog=None, records=None, pin=None):
     report = json.loads(office.read(local.status))
     host = json.loads(office.read(windows))
     inv = json.loads(office.read(inventory))
-    boot, total, first = validate_stock(local, report, host, inv)
+    inspecting = pin is not None and watchdog is None
+    # A verified controller refusal can park a request but cannot grant room.
+    contention = (inspecting and report.get("pressureWindows") is True
+                  and report.get("contentionOnly") is True and report.get("cap") == 0)
+    boot, total, first = validate_stock(local, report, host, inv, contention=contention)
     pid, birth = report["writer"]
     # The helper checks a coherent generation internally. Require the same
     # generation across its execution and our independent kernel observations.
@@ -200,6 +205,17 @@ def linux_room(watchdog=None, records=None, pin=None):
     office.require(previous[0] == report["limits"], "service limits changed")
     if report["host"] != host:
         raise PublicationChanged("host publication in progress")
+    if contention:
+        time.sleep(.2)
+        office.require(stock_access(local) == access and not os.path.lexists(hold)
+                       and writer_birth(pid) == birth and stock_limits(office.DEV)[1] == report["limits"]
+                       and [json.loads(office.read(path)) for path in (local.status, windows, inventory)]
+                           == [report, host, inv], "pressure authority changed")
+        validate_stock(local, report, host, inv, contention=True)
+        records.update(report=report, inventory=inv)
+        return local.machine, boot, 0, 0, int(1000 * min(
+            6 - (time.monotonic() - report["mono"]), 18 - (time.time() - host["ts"]),
+            6 - (time.time() - inv["ts"])))
     launch.helper()
     time.sleep(.2)
     # Stock 121C publishes a combined pressure flag. Never invent I/O history.
@@ -209,7 +225,7 @@ def linux_room(watchdog=None, records=None, pin=None):
                        (("cpu.some", 70), ("memory.some", 2), ("memory.full", .5))),
                    "unsafe pressure")
     io = office.live_io()
-    if first and report.get("pressureWindows") is True:
+    if report.get("pressureWindows") is True:
         import demand
         office.require(not demand.contention(), "live CPU or I/O pressure")
         office.io_transient(io)
@@ -234,7 +250,6 @@ def linux_room(watchdog=None, records=None, pin=None):
     room -= office.uint(report["protected"]) + office.uint(report["swap_charge"])
     # Only read-only inspections may report exhaustion. Launches and the
     # broker still require positive room before any booking.
-    inspecting = pin is not None and watchdog is None
     cpu = office.idle_cpu(start, counters(), allow_zero=inspecting)
     office.require(stock_access(local) == access, "reservation authority changed")
     office.require(not os.path.lexists(hold) and writer_birth(pid) == birth, "stock authority changed")

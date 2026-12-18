@@ -197,6 +197,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
             messages: [
               {
                 ...command.message,
+                attachments: [],
                 id: command.message.messageId,
                 createdAt: command.createdAt,
                 updatedAt: command.createdAt,
@@ -725,6 +726,28 @@ describe("cp_agent_create placement", () => {
       }),
     );
   }
+
+  it.effect("reports the retained thread when pressure outlasts a linked start", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(), miniCandidate()];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        refusal: unsafe,
+        firstShortage: "peer",
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h.create(pressureRequest).pipe(Effect.flip, Effect.forkChild);
+      yield* h.blocked;
+      const [record] = yield* h.records;
+      if (!record) return yield* Effect.die("Missing pending placement");
+      candidates[1] = miniCandidate(0, unsafe);
+      yield* TestClock.adjust("6 seconds");
+      expect((yield* Fiber.join(waiting)).message).toContain(record.threadId);
+      candidates[1] = miniCandidate();
+      expect((yield* h.create(pressureRequest)).threadId).toBe(record.threadId);
+      expect(types(h.peer.commands)).toEqual(["thread.create", "thread.turn.start"]);
+    }),
+  );
 
   for (const withdrawal of ["Stop", "approval"] as const) {
     it.effect("respects " + withdrawal + " while waiting after a refused linked start", () =>

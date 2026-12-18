@@ -1003,13 +1003,23 @@ export const makeAgentHandlers = Effect.gen(function* () {
         });
         // Parking is outside the create lock and uninterruptible dispatch.
         // Keep both generated and caller-supplied IDs stable across retries.
-        const run = admission
+        const retry = admission
           ? admission.refill.retry(attempt, (error) => {
               if (!isCapacityWait(error)) return false;
               retrying = true;
               return error.wake;
             })
           : attempt;
+        const run = retry.pipe(
+          Effect.mapError((error) =>
+            dispatchedTo && dispatchedTo !== LOCAL_AGENT_MACHINE && isCapacityWait(error)
+              ? capacityFailure(
+                  error.detail + ". Linked thread " + threadId + " is still pending. Retry with the original clientRequestId if supplied.",
+                  error.wake,
+                )
+              : error,
+          ),
+        );
         if (input.clientRequestId === undefined) return yield* run;
         // Only the owner retries capacity or dispatches. A matching caller can
         // observe success, but must still validate its own current authority.

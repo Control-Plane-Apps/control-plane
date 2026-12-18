@@ -458,7 +458,12 @@ const make = Effect.gen(function* () {
           : globalSettings;
       const requirements = settings.projectRequirements?.[project.id] ?? [];
       const baseInstanceId = project.baseModel?.instanceId ?? "";
-      const homeReadiness = yield* Effect.gen(function* () {
+      const wanted = options.requested?.trim().toLowerCase();
+      const matches = (id: string, label: string) =>
+        wanted === undefined ||
+        id.toLowerCase() === wanted ||
+        normalizeMachineLabel(label) === normalizeMachineLabel(wanted);
+      const homeReadiness = Effect.gen(function* () {
         const instances = yield* providers.getProviders;
         const model =
           project.baseModel &&
@@ -475,12 +480,20 @@ const make = Effect.gen(function* () {
       });
       const localCandidate = Effect.gen(function* () {
         const descriptor = yield* environment.getDescriptor;
+        if (!matches(LOCAL_AGENT_MACHINE, descriptor.label))
+          return {
+            id: LOCAL_AGENT_MACHINE,
+            label: descriptor.label,
+            ineligibleReason: "another machine was requested",
+            capacity: null,
+          } satisfies PlacementCandidate;
+        const ready = yield* homeReadiness;
         const decision = yield* inspect(project.id, project.estimate);
         return {
           id: LOCAL_AGENT_MACHINE,
           label: descriptor.label,
           ineligibleReason:
-            missingReadiness(homeReadiness, requirements) ??
+            missingReadiness(ready, requirements) ??
             ("reason" in decision ? decision.reason : null),
           capacity: "offer" in decision ? decision.offer : null,
         } satisfies PlacementCandidate;
@@ -494,18 +507,15 @@ const make = Effect.gen(function* () {
           peerProjectIds: new Map<string, string>(),
         } satisfies PlacementInputs;
       }
-      const wanted = options.requested?.trim().toLowerCase();
       const enabled = Object.entries(settings.machines).filter(([id, config]) => {
-        if (!config.enabled) return false;
+        if (!config.enabled || !matches(id, config.label)) return false;
         if (settings.mode === "priority") {
           return (settings.machineOrder ?? [LOCAL_AGENT_MACHINE]).includes(id);
         }
         return (
           settings.mode === "balanced" ||
-          (wanted !== undefined
-            ? id.toLowerCase() === wanted ||
-              normalizeMachineLabel(config.label) === normalizeMachineLabel(wanted)
-            : id === settings.singleMachineId)
+          wanted !== undefined ||
+          id === settings.singleMachineId
         );
       });
       const requestingHome = project.manager ? yield* environment.getEnvironmentId : undefined;

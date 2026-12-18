@@ -1,4 +1,8 @@
-import { HostProcessEnvironment, HostProcessHostname, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import {
+  HostProcessEnvironment,
+  HostProcessHostname,
+  HostProcessPlatform,
+} from "@t3tools/shared/hostProcess";
 import {
   AgentExecutionCapabilities,
   AgentWorkloadEstimate,
@@ -165,7 +169,11 @@ const decodeCreationMetadata = Schema.decodeUnknownEffect(
 function peakDemand(previous?: Demand, next?: Demand): Demand {
   return {
     bytes: Math.max(initialDemand.bytes, previous?.bytes ?? 0, next?.bytes ?? 0),
-    millicores: Math.max(initialDemand.millicores, previous?.millicores ?? 0, next?.millicores ?? 0),
+    millicores: Math.max(
+      initialDemand.millicores,
+      previous?.millicores ?? 0,
+      next?.millicores ?? 0,
+    ),
   };
 }
 
@@ -219,11 +227,15 @@ export const makeAdmission = Effect.gen(function* () {
         const projectKey = JSON.stringify([projectId]);
         const key = workload ? JSON.stringify([projectId, workload]) : projectKey;
         const demand = peakDemand(observed.get(key), reserved?.peak ?? estimate);
-        const running = otherClaims.length > 0
-          ? yield* sql<{ thread_id: string; request_id: string }>`SELECT a.thread_id,a.request_id FROM agent_admission a
+        const running =
+          otherClaims.length > 0
+            ? yield* sql<{
+                thread_id: string;
+                request_id: string;
+              }>`SELECT a.thread_id,a.request_id FROM agent_admission a
               JOIN projection_threads t ON t.thread_id = a.thread_id
               WHERE a.running=1 AND t.project_id=${projectId}`
-          : [];
+            : [];
         const matching = workload
           ? yield* Effect.filter(running, ({ thread_id }) =>
               Effect.map(creationEstimate(thread_id), (prior) => prior?.workload === workload),
@@ -467,12 +479,16 @@ export const makeAdmission = Effect.gen(function* () {
       let revision = "";
       let authority: string | undefined;
       const forecast = original ?? estimate;
+      // Direct controllers measure once, at commit. The provisional row
+      // is invisible outside this transaction and rolls back on refusal.
       const decision = existing
         ? { peak: { bytes: existing.peak_bytes, millicores: existing.peak_millicores } }
-        : yield* checkCapacity(projectId, forecast, role, (raw, _snapshot, gate) => {
-            authority = gate;
-            revision = raw;
-          });
+        : controller
+          ? { peak: peakDemand(undefined, forecast) }
+          : yield* checkCapacity(projectId, forecast, role, (raw, _snapshot, gate) => {
+              authority = gate;
+              revision = raw;
+            });
       if ("reason" in decision) return decision.reason;
       if (!existing)
         yield* sql`INSERT INTO agent_admission (thread_id, request_id, peak_bytes, peak_millicores)
@@ -489,15 +505,25 @@ export const makeAdmission = Effect.gen(function* () {
           requestId,
           hold,
         }).pipe(
-          Effect.map((latest) => {
-            if ("reason" in latest) return latest.reason;
-            if (
-              latest.peak.bytes > decision.peak.bytes ||
-              latest.peak.millicores > decision.peak.millicores
-            )
-              return "destination demand changed during admission";
-            return null;
-          }),
+          Effect.flatMap((latest) =>
+            Effect.gen(function* () {
+              if ("reason" in latest) return latest.reason;
+              if (controller && !existing) {
+                const updated = yield* sql`UPDATE agent_admission
+                SET peak_bytes=${latest.peak.bytes}, peak_millicores=${latest.peak.millicores}
+                WHERE thread_id=${threadId} AND request_id=${requestId}
+                RETURNING thread_id`;
+                return updated.length === 1 ? null : "missing destination reservation";
+              }
+              if (
+                latest.peak.bytes > decision.peak.bytes ||
+                latest.peak.millicores > decision.peak.millicores
+              )
+                return "destination demand changed during admission";
+              return null;
+            }),
+          ),
+          Effect.orElseSucceed(() => "capacity controller unavailable"),
         );
     });
 

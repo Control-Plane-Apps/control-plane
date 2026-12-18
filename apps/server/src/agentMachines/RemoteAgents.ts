@@ -1249,33 +1249,36 @@ const make = Effect.gen(function* () {
         if (Option.isNone(latest) || !pending(latest.value) || !latest.value.createAttempted)
           return yield* placementChanged();
       }
-      yield* send(
-        {
-          type: "thread.create",
-          commandId: CommandId.make(input.ids.createCommandId),
-          threadId: ThreadId.make(record.threadId),
-          projectId: ProjectId.make(record.peerProjectId),
-          title: record.title,
-          modelSelection,
-          runtimeMode: record.runtimeMode,
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          createdAt: record.createdAt,
-        },
-        record,
-        undefined,
-        record.manager && input.home.machineId
-          ? {
-              machineId: input.home.machineId,
-              projectId: ProjectId.make(record.homeProjectId),
-              creatorThreadId: ThreadId.make(record.creatorThreadId),
-            }
-          : undefined,
-      ).pipe(
-        // A lost response can follow a successful create. Keep the original placement.
-        Effect.mapError((error) => new RemoteAgentError({ detail: error.detail, stage: "start" })),
-      );
+      // A deferred first turn can already have a verified peer shell.
+      if (!possiblyDispatched || !livePlacement(peerShell, record)) {
+        yield* send(
+          {
+            type: "thread.create",
+            commandId: CommandId.make(input.ids.createCommandId),
+            threadId: ThreadId.make(record.threadId),
+            projectId: ProjectId.make(record.peerProjectId),
+            title: record.title,
+            modelSelection,
+            runtimeMode: record.runtimeMode,
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdAt: record.createdAt,
+          },
+          record,
+          undefined,
+          record.manager && input.home.machineId
+            ? {
+                machineId: input.home.machineId,
+                projectId: ProjectId.make(record.homeProjectId),
+                creatorThreadId: ThreadId.make(record.creatorThreadId),
+              }
+            : undefined,
+        ).pipe(
+          // A lost response can follow a successful create. Keep the original placement.
+          Effect.mapError((error) => new RemoteAgentError({ detail: error.detail, stage: "start" })),
+        );
+      }
 
       const checkpoint = yield* machines
         .workspace(record.machineId, record.peerProjectId, record.threadId)
