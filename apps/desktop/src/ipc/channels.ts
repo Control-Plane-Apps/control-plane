@@ -124,3 +124,6 @@ export const CREATOR_MICRO_RESTORE_CHANNEL = "desktop:creator-micro-restore";
 export const CREATOR_MICRO_OPEN_PERMISSION_SETTINGS_CHANNEL =
   "desktop:creator-micro-open-permission-settings";
 export const CREATOR_MICRO_KEY_PRESS_CHANNEL = "desktop:creator-micro-key-press";
+export const UI_CHECK = "desktop:ui-check";
+export const UI_ACTIVATE = "desktop:ui-activate";
+export const UI_HEALTH = "desktop:ui-health";

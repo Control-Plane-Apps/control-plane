@@ -425,3 +425,24 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     },
   },
 } satisfies DesktopBridge);
+
+declare const __T3CODE_DESKTOP_UI_PUBLIC_KEY__: string;
+if (
+  typeof __T3CODE_DESKTOP_UI_PUBLIC_KEY__ !== "undefined" &&
+  __T3CODE_DESKTOP_UI_PUBLIC_KEY__ &&
+  clientPlatform === "darwin" &&
+  window.location.protocol === "t3code:"
+) {
+  const uiTicket = new URL(window.location.href).searchParams.get("__uiTicket");
+  contextBridge.exposeInMainWorld("desktopUiUpdates", {
+    check: () => ipcRenderer.invoke(IpcChannels.UI_CHECK).catch(() => null),
+    activate: (revision: string) =>
+      ipcRenderer.invoke(IpcChannels.UI_ACTIVATE, revision).catch(() => false),
+    rendered: () => {
+      if (uiTicket) ipcRenderer.send(IpcChannels.UI_HEALTH, uiTicket, "rendered");
+    },
+    connected: () => {
+      if (uiTicket) ipcRenderer.send(IpcChannels.UI_HEALTH, uiTicket, "connected");
+    },
+  });
+}

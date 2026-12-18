@@ -14,7 +14,15 @@ const repoEnv = loadRepoEnv();
 const isMainProcessExternal = (id: string) =>
   id === "electron" || id.startsWith("electron/") || isDesktopRuntimeExternalDependency(id);
 const shouldLaunchElectronAfterPack = process.env.T3CODE_DESKTOP_DEV === "1";
+const uiPublicKey = repoEnv.T3CODE_DESKTOP_UI_PUBLIC_KEY?.trim() ?? "";
+if (
+  uiPublicKey &&
+  !/^-----BEGIN PUBLIC KEY-----[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----$/.test(uiPublicKey)
+) {
+  throw new Error("Expected a desktop UI public key in SPKI PEM format");
+}
 const publicConfigDefine = {
+  __T3CODE_DESKTOP_UI_PUBLIC_KEY__: JSON.stringify(uiPublicKey),
   __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(
     repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY?.trim() ?? "",
   ),

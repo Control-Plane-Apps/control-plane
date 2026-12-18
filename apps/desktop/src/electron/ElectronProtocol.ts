@@ -12,6 +12,15 @@ import * as Scope from "effect/Scope";
 
 import * as Electron from "electron";
 
+import { openSignedUi } from "../updates/DesktopUiSignature.ts";
+import { createUiWindows } from "../updates/DesktopUiWindow.ts";
+
+let uiWindows: ReturnType<typeof createUiWindows> | undefined;
+
+export function attachDesktopUi(contents: Electron.WebContents, home: string) {
+  return uiWindows?.attach(contents, home);
+}
+
 export const DESKTOP_HOST = "app";
 const DESKTOP_PRODUCTION_SCHEME = "t3code";
 const DESKTOP_DEVELOPMENT_SCHEME = "t3code-dev";
@@ -55,6 +64,7 @@ export class ElectronProtocolUnregistrationError extends Schema.TaggedError<Elec
 // The scheme either proxies to a dev server (`targetOrigin`) or serves the
 // built client from disk (`assetDirectory`).
 export type DesktopProtocolRegistrationInput = {
+  readonly ui?: { root: string; version: string };
   readonly scheme: string;
   readonly clerkFrontendApiHostname: string | undefined;
 } & ({ readonly targetOrigin: URL } | { readonly assetDirectory: string });
@@ -207,6 +217,22 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response(null, { status: 405 });
   }
+  const windows = uiWindows;
+  if (windows) {
+    const asset = yield* Effect.promise(() => windows.serve(url));
+    if (asset) {
+      if (!asset.bytes) return new Response(null, { status: 404 });
+      return new Response(request.method === "HEAD" ? null : new Uint8Array(asset.bytes), {
+        headers: {
+          "content-type": Option.getOrElse(
+            Mime.getType(asset.file),
+            () => "application/octet-stream",
+          ),
+          "cache-control": "no-store",
+        },
+      });
+    }
+  }
   const pathname = yield* Effect.try(() => decodeURIComponent(url.pathname)).pipe(
     Effect.orElseSucceed(() => null),
   );
@@ -262,11 +288,15 @@ export const make = Effect.gen(function* () {
     function* (input: DesktopProtocolRegistrationInput) {
       if (yield* Ref.get(registered)) return;
 
+      const config = input.ui;
+      const loader =
+        config && (yield* Effect.promise(() => openSignedUi(config).catch(() => null)));
       const contentSecurityPolicy = makeDesktopContentSecurityPolicy(input);
 
       yield* Effect.acquireRelease(
         Effect.try({
           try: () => {
+            uiWindows = loader ? createUiWindows(loader) : undefined;
             Electron.protocol.handle(input.scheme, async (request) => {
               if ("assetDirectory" in input) {
                 return withContentSecurityPolicy(
@@ -281,7 +311,10 @@ export const make = Effect.gen(function* () {
         }).pipe(Effect.andThen(Ref.set(registered, true))),
         () =>
           Effect.try({
-            try: () => Electron.protocol.unhandle(input.scheme),
+            try: () => {
+              uiWindows = undefined;
+              Electron.protocol.unhandle(input.scheme);
+            },
             catch: (cause) =>
               new ElectronProtocolUnregistrationError({
                 scheme: input.scheme,
