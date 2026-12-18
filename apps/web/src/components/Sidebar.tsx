@@ -1,4 +1,4 @@
-import { SidebarWorkingDot } from "./sidebar/SidebarWorkingDot";
+import { SidebarFinishedDot, SidebarWorkingDot } from "./sidebar/SidebarWorkingDot";
 import { useShallow } from "zustand/react/shallow";
 import {
   resolveSidebarTitleState,
@@ -1488,6 +1488,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     <>
       {props.jumpLabel ? <JumpHintBadge inline label={props.jumpLabel} /> : null}
       {titleState === "working" && <SidebarWorkingDot />}
+      {titleState === "finished" && <SidebarFinishedDot />}
     </>
   );
 
@@ -1523,9 +1524,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         >
           {title}
           {thread.remoteAgent && <RemoteAgentBadge agent={thread.remoteAgent} />}
-          {titleState === "finished" && (
-            <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-primary" />
-          )}
           {isRegeneratingTitle ? (
             <span role="status" className="sr-only">
               Regenerating title
@@ -1964,9 +1962,7 @@ const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
           </span>
           {thread.remoteAgent && <RemoteAgentBadge agent={thread.remoteAgent} />}
           {titleState === "working" && <SidebarWorkingDot />}
-          {titleState === "finished" && (
-            <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-primary" />
-          )}
+          {titleState === "finished" && <SidebarFinishedDot />}
         </TooltipTrigger>
         <SidebarThreadTooltip
           thread={thread}
@@ -4265,7 +4261,7 @@ export default function Sidebar() {
           threadSearchFieldVisible || showPinnedRows ? (
             // Lifted above the stage backdrop, whose fade bleeds below the
             // header and would otherwise paint across the search row's outline.
-            <SidebarGroup className="relative z-[1] p-[var(--sidebar-content-inset)] pt-1.5 pb-0">
+            <SidebarGroup className="relative z-[1] p-[var(--sidebar-content-inset)] pt-0.5 pb-0">
               {threadSearchFieldVisible ? (
                 <SidebarThreadHeader
                   searchInputRef={threadSearchInputRef}
@@ -4321,7 +4317,7 @@ export default function Sidebar() {
       >
         <SidebarGroup
           className={cn(
-            "flex-1 px-[var(--sidebar-content-inset)] pb-1 pt-[0.9375rem]",
+            "flex-1 px-[var(--sidebar-content-inset)] pb-1 pt-5",
             !shellCachesSettled && "invisible",
           )}
         >
@@ -4786,8 +4782,7 @@ function RemoteAgentBadge({ agent }: { agent: Parameters<typeof isRemoteAgentOff
         Needs verification
       </TooltipTrigger>
       <TooltipPopup>
-        Needs verification. Check the original workspace for {agent.machineLabel} in Settings,
-        Connections, Agent machines.
+        Needs verification. Check the original workspace in Settings, Connections, Agent machines.
       </TooltipPopup>
     </Tooltip>
   );
