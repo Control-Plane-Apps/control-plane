@@ -253,6 +253,102 @@ def inspect(request, sample):
         return machine, boot, memory, idle, int((deadline - time.monotonic()) * 1000), credit, issuer
 
 
+def phase_slot(pid):
+    # Optional memcap launch selector. The caller names a slot, never the
+    # amount to credit. CP_JOB_PHASE is JSON [thread, request, phase,
+    # zero-based nested index]. The stored estimate starts with the parent.
+    prefix = b"CP_JOB_PHASE="
+    values = [field[len(prefix):] for field in
+              Path("/proc", str(pid), "environ").read_bytes().split(b"\0")
+              if field.startswith(prefix)]
+    if len(values) != 1:
+        return None
+    slot = json.loads(values[0])
+    if (not isinstance(slot, list) or len(slot) != 4
+            or not all(isinstance(v, str) and v for v in slot[:3])
+            or type(slot[3]) is not int or slot[3] < 0):
+        return None
+    return tuple(slot)
+
+
+def provider_chain(pid, started, providers):
+    import agent_capacity_processes as processes
+    reader = processes._Linux()
+    chain = []
+    seen = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        row = reader.read(pid)
+        if not chain and int(row.start) != started:
+            return None
+        chain.append((pid, int(row.start)))
+        # Never cross a different provider to claim an ancestor's budget.
+        if pid in providers:
+            return chain
+        pid = row.parent
+    return None
+
+
+def nested_matches(db, boot, bookings):
+    # The broker has already charged each watcher to stock. Match under
+    # the same writer lock as the grant, once per live nested slot. Keep
+    # the original ledger intact so death or failed handoff restores the
+    # full outstanding forecast without a second transaction.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_phase_demand'").fetchone():
+        return {}
+    providers = {r[0] for r in db.execute("SELECT pid FROM office_provider WHERE boot=?", (boot,))}
+    if not providers:
+        return {}
+    matches = {}
+    for session, pid, started, memory, cpu, *_ in bookings:
+        if session != boot:
+            continue
+        try:
+            if birth(pid) != started:
+                continue
+            slot = phase_slot(pid)
+            if not slot:
+                continue
+            thread, request, phase, index = slot
+            grant = db.execute("""
+                SELECT p.pid,p.birth,d.estimate,d.bytes,d.millicores
+                FROM agent_phase_demand d JOIN agent_admission a USING(thread_id,request_id)
+                JOIN office_provider p USING(thread_id,request_id)
+                WHERE d.thread_id=? AND d.request_id=? AND d.phase_id=? AND p.boot=?
+                  AND d.released=0 AND a.running=1 AND a.peak_bytes>=d.bytes
+                  AND a.peak_millicores>=d.millicores""", (thread, request, phase, boot)).fetchone()
+            if not grant:
+                continue
+            latest = db.execute("""
+                SELECT event_type,payload_json FROM orchestration_events
+                WHERE aggregate_kind='thread' AND stream_id=? AND event_type IN
+                ('thread.turn-start-requested','thread.turn-interrupt-requested',
+                 'thread.session-stop-requested') ORDER BY sequence DESC LIMIT 1""",
+                                (thread,)).fetchone()
+            if not latest or latest[0] != "thread.turn-start-requested":
+                continue
+            payload = json.loads(latest[1])
+            if not isinstance(payload, dict) or payload.get("messageId") != request:
+                continue
+            parts = json.loads(grant[2])
+            if (not isinstance(parts, list) or index + 1 >= len(parts)
+                    or not all(isinstance(part, list) and len(part) == 3
+                               and isinstance(part[0], str) and part[0]
+                               and uint(part[1]) and uint(part[2]) for part in parts)
+                    or sum(part[1] for part in parts) != grant[3]
+                    or sum(part[2] for part in parts) != grant[4]
+                    or parts[index + 1][1:] != [memory, cpu]):
+                continue
+            chain = provider_chain(pid, started, providers)
+            if not chain or chain[-1] != grant[:2]:
+                continue
+            # Two watchers naming one slot cannot each consume its credit.
+            matches.setdefault(slot, (chain, memory, cpu))
+        except (OSError, ValueError, RecursionError, TypeError):
+            continue
+    return matches
+
+
 def reserve(db, local, pid, peak, direct, generation, residual, cpu, sample):
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -260,7 +356,10 @@ def reserve(db, local, pid, peak, direct, generation, residual, cpu, sample):
         require(start and min(uint(cpu), uint(peak)) > 0, "watchdog unavailable")
         boot = office.BOOT.read_text().strip()
         jobs = active(db, local, boot, True)
-        finish = measure(db, jobs, boot)
+        bookings = [*jobs, (boot, pid, start, peak, cpu)]
+        matched = nested_matches(db, boot, bookings)
+        # Exclude the incoming watchdog from the provider's resident credit.
+        finish = measure(db, bookings if matched else jobs, boot)
         current, report, inv, idle = sample()
         require(boot == current, "boot changed")
         require(report["generation"] == generation and report["boot"] == boot == inv["boot"],
@@ -268,11 +367,23 @@ def reserve(db, local, pid, peak, direct, generation, residual, cpu, sample):
         residual = min(residual, uint(report["checkedRoom"]))
         credit, usage = finish()
         idle = remaining(jobs, report, inv, idle, usage)
+        confirmed = nested_matches(db, boot, bookings) if matched else {}
+        covered = {}
+        for slot, evidence in matched.items():
+            if confirmed.get(slot) != evidence:
+                continue
+            thread, request, _, _ = slot
+            resident = credit.get(thread)
+            if resident and resident.get("requestId") == request:
+                previous = covered.get(thread, (0, 0))
+                covered[thread] = previous[0] + evidence[1], previous[1] + evidence[2]
         # The broker's live matched inventory already includes this watchdog.
         for thread, memory, cores in db.execute("SELECT thread_id,peak_bytes,peak_millicores FROM agent_admission"):
             require(min(uint(memory), uint(cores)) > 0, "unknown agent demand")
-            residual -= max(0, memory - credit.get(thread, {}).get("bytes", 0))
-            idle -= max(0, cores - credit.get(thread, {}).get("millicores", 0))
+            nested_bytes, nested_cpu = covered.get(thread, (0, 0))
+            resident = credit.get(thread, {})
+            residual -= max(0, memory - resident.get("bytes", 0) - nested_bytes)
+            idle -= max(0, cores - resident.get("millicores", 0) - nested_cpu)
         require(residual >= 0 and idle >= cpu and birth(pid) == start, "capacity exhausted")
         require(time.monotonic() < report["deadline"], "expired launch observation")
         db.execute("INSERT INTO office_admission VALUES(?,?,?,?,?,?,?,?)",
