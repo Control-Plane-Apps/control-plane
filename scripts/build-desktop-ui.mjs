@@ -44,6 +44,20 @@ function inspect(base, dist, destination) {
     if (stat.isDirectory()) {
       if (destination) NodeFS.mkdirSync(NodePath.join(destination, relative));
       for (const name of NodeFS.readdirSync(input).sort()) {
+        // Vite emits build metadata alongside the runtime assets.
+        if (
+          !relative &&
+          name === ".vite" &&
+          NodeFS.lstatSync(NodePath.join(input, name)).isDirectory()
+        ) {
+          const metadata = NodeFS.readdirSync(NodePath.join(input, name));
+          if (
+            metadata.length === 1 &&
+            metadata[0] === "manifest.json" &&
+            NodeFS.lstatSync(NodePath.join(input, name, "manifest.json")).isFile()
+          )
+            continue;
+        }
         if (name.startsWith(".") || /[\\?#%\p{Cc}]/u.test(name)) throw Error("Unsafe asset name");
         visit(NodePath.join(relative, name));
       }

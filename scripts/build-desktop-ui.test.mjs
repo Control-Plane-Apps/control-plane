@@ -137,7 +137,9 @@ test("mixed changes and uncommitted inputs cannot use the UI feed", () =>
   }));
 
 test("stages verified bytes before replacing the pointer and resumes interrupted placement", () =>
-  fixture(({ sign, revision, output, pin }) => {
+  fixture(({ sign, revision, output, pin, dist }) => {
+    NodeFS.mkdirSync(NodePath.join(dist, ".vite"));
+    NodeFS.writeFileSync(NodePath.join(dist, ".vite/manifest.json"), "{}");
     sign();
     const root = NodePath.join(NodePath.dirname(output), "desktop-ui");
     const pointer = NodePath.join(root, "candidate.json");
