@@ -1,7 +1,7 @@
 import { answerClaim, verifyManagedAnswer, type ManagedAnswer } from "../managedClarification.ts";
 import { issuePhaseClaim } from "../managerPhaseClaim.ts";
 import type { PhaseClaim } from "../managerPhaseProvenance.ts";
-import { permitsResultStatusWrite } from "../statusResultGuard.ts";
+import { permitsResultStatusWrite, statusAssignmentAtWrite } from "../statusResultGuard.ts";
 import type { ManagerPhaseApproval } from "@t3tools/contracts";
 import {
   recordPhaseEvent,
@@ -453,13 +453,24 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               statusPlacements,
               lineage,
               envelope.statusPeer,
-            ).pipe(Effect.orElseSucceed(() => false as const))
+            ).pipe(
+              Effect.orElseSucceed(
+                () =>
+                  "Could not read delivery or linked machine evidence. Check connectivity before retrying." as const,
+              ),
+            )
           : true;
-        const staleStatus = () =>
+        const staleStatus = (revision = false) =>
           new OrchestrationCommandInvariantError({
             commandType: "project.status.set",
-            detail:
-              "Cannot verify this result against the current request and unchanged Status row. Check the assignment, delivery receipt, linked machine and row history. Leave newer edits and outstanding approvals in place.",
+            detail: revision
+              ? "Cannot verify this result. The Status revision, assignment or active delivery changed. Preserve the current row and reconcile the original assignment."
+              : "Cannot verify this result against the current request and unchanged Status row. Check the assignment, delivery receipt, linked machine and row history. Leave newer edits and outstanding approvals in place.",
+          });
+        if (typeof statusGuard === "string")
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: "project.status.set",
+            detail: `Cannot verify this result. ${statusGuard}`,
           });
         if (!statusGuard) return yield* staleStatus();
         const verifiedManager = envelope.manager
@@ -1051,7 +1062,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 statusGuard !== true &&
                 !(yield* statusGuard.pipe(Effect.orElseSucceed(() => false)))
               )
-                return yield* staleStatus();
+                return yield* staleStatus(true);
               if (verifiedPlacements && statusCommand) {
                 const linked = verifiedPlacements.filter(
                   (row) => row.statusOwnerId && row.creatorPlacement,
@@ -1100,7 +1111,27 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               let nextCommandReadModel = commandReadModel;
 
               for (const nextEvent of eventBases) {
-                const savedEvent = yield* eventStore.append(nextEvent);
+                const assignment =
+                  statusCommand &&
+                  statusGuard === true &&
+                  verifiedPlacements?.some((r) => r.manager) &&
+                  nextEvent.type === "project.status-updated"
+                    ? yield* statusAssignmentAtWrite(
+                        sql,
+                        commandReadModel,
+                        statusCommand,
+                        nextEvent.payload.status,
+                        yield* statusPlacements.pipe(Effect.mapError(() => staleStatus())),
+                      ).pipe(Effect.mapError(() => staleStatus()))
+                    : undefined;
+                const savedEvent = yield* eventStore.append(
+                  assignment
+                    ? {
+                        ...nextEvent,
+                        metadata: { ...nextEvent.metadata, statusAssignment: assignment },
+                      }
+                    : nextEvent,
+                );
                 appendedEventIds.add(savedEvent.eventId);
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);

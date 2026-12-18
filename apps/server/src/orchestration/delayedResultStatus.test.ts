@@ -731,7 +731,15 @@ for (const { manager, answered } of [
   );
 }
 
-for (const variant of ["direct", "child", "ABA", "recreated", "mixed"] as const) {
+for (const variant of [
+  "direct",
+  "child",
+  "ABA",
+  "recreated",
+  "mixed",
+  "before append",
+  "before append ABA",
+] as const) {
   it.effect(`linked manager Status after assignment: ${variant}`, () => {
     const child = variant === "child";
     const delayed = variant !== "direct" && !child;
@@ -765,11 +773,24 @@ for (const variant of ["direct", "child", "ABA", "recreated", "mixed"] as const)
       );
       const turnId = T("remote-turn");
       const store = yield* RemoteAgentStore;
-      const placement = makeRecord({ createdAt: NOW, homeProjectId: PROJECT, manager: true });
+      const assignment = M("cp-agent-message:coordinator:r1");
+      const placement = makeRecord({
+        createdAt: NOW,
+        homeProjectId: PROJECT,
+        manager: true,
+        firstMessageId: assignment,
+        firstMessageAccepted: true,
+      });
       yield* store.put(placement);
       if (child) {
         const linkedChild = makeRecord({
           threadId: reporter,
+          creatorPlacement: {
+            createdAt: NOW,
+            peerCreatedAt: NOW,
+            machineId: placement.machineId,
+            peerProjectId: placement.peerProjectId,
+          },
           homeProjectId: PROJECT,
           creatorThreadId: manager,
           inFlight: {
@@ -803,6 +824,7 @@ for (const variant of ["direct", "child", "ABA", "recreated", "mixed"] as const)
       const replyPath = queued.queuedSends[0]?.replyPath ?? [COORDINATOR];
       yield* store.put({
         ...queued,
+        ...(child ? { resultAssignments: { [receipt]: { assignment, child: reporter } } } : {}),
         lastPhase: "running",
         queuedSends: [],
         inFlight: {
@@ -829,6 +851,10 @@ for (const variant of ["direct", "child", "ABA", "recreated", "mixed"] as const)
           id,
         );
       yield* write("initial");
+      if (variant.startsWith("before append")) {
+        yield* write("pre-edit", true);
+        if (variant === "before append ABA") yield* write("pre-restore");
+      }
       if (delayed) {
         yield* f.startTurn(COORDINATOR, M("busy"));
         yield* f.beginTurn(COORDINATOR, T("busy"));
@@ -874,7 +900,7 @@ for (const variant of ["direct", "child", "ABA", "recreated", "mixed"] as const)
             yield* f.request(writer, M("other"), COORDINATOR);
             yield* f.finishTurn(writer, T("other"), "Done");
             yield* completion.drain;
-          } else {
+          } else if (!variant.startsWith("before append")) {
             if (variant === "recreated")
               yield* core.set(
                 { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
@@ -896,7 +922,10 @@ for (const variant of ["direct", "child", "ABA", "recreated", "mixed"] as const)
           2,
         );
       const before = yield* core.list(PROJECT);
-      assert.deepStrictEqual(before.statuses[0]?.agents, [manager, writer]);
+      assert.deepStrictEqual(before.statuses[0]?.agents, [
+        manager,
+        variant === "before append" ? reviewer : writer,
+      ]);
       if (delayed) {
         assert.include(
           String(yield* Effect.flip(write("stale", true))),
@@ -913,7 +942,16 @@ for (const variant of ["direct", "child", "ABA", "recreated", "mixed"] as const)
         { machineId: "replacement" },
         { creatorThreadId: writer },
         { lastPhase: "waiting_for_approval" as const },
-        ...(child ? [{ resultReceipts: [] }] : []),
+        { firstMessageAccepted: false },
+        { firstMessageId: "another" },
+        ...(child
+          ? [
+              { resultReceipts: [] },
+              { resultPlacements: {} },
+              { resultAssignments: {} },
+              { resultAssignments: { [receipt]: { assignment: "another", child: reporter } } },
+            ]
+          : []),
       ]) {
         yield* store.put({ ...original, ...block });
         yield* Effect.flip(write(f.nextId("blocked"), true));

@@ -1,6 +1,9 @@
 import * as NodeUtil from "node:util";
 import {
   MessageId,
+  ThreadId,
+  ProjectId,
+  type ProjectStatus,
   type RemoteAgentRecord,
   isAgentPushMessageId,
   statusKindOf,
@@ -11,11 +14,79 @@ import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Option from "effect/Option";
 import type { AgentMachinesShape } from "../agentMachines/AgentMachines.ts";
-import { isActiveManager, remotePhase } from "../agentMachines/remoteAgentState.ts";
+import { boundManagerPlacement } from "../agentMachines/verifiedManagerCreator.ts";
+import { isActiveManager, remotePhase, managerReport } from "../agentMachines/remoteAgentState.ts";
 import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import type { AgentLineageShape } from "./agentLineage.ts";
 import { openStatusesForAgent } from "./statusFreshness.ts";
 import { agentPushId, agentDeliveryStartId } from "./agentProtocol.ts";
+
+const assignmentOf = (record: RemoteAgentRecord, coordinator: ThreadId, assignment: string) => ({
+  coordinator,
+  manager: ThreadId.make(record.threadId),
+  assignment: MessageId.make(assignment),
+  machine: record.machineId,
+  peerProject: ProjectId.make(record.peerProjectId),
+  createdAt: record.createdAt,
+  peerCreatedAt: record.peerCreatedAt ?? record.createdAt,
+});
+
+// Only the first explicit link for this assignment receives evidence. Rewriting,
+// unlinking or recreating the row cannot renew an outstanding result.
+export const statusAssignmentAtWrite = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  model: OrchestrationReadModel,
+  command: Extract<OrchestrationCommand, { type: "project.status.set" }>,
+  row: ProjectStatus | null | undefined,
+  records: readonly RemoteAgentRecord[],
+) {
+  const { actorThreadId, projectId, change } = command;
+  const board = model.projects.find((p) => p.id === projectId)?.assistant;
+  if (
+    command.remoteActor ||
+    board?.coordinatorThreadId !== actorThreadId ||
+    board.scope === "global" ||
+    board.archivedAt ||
+    board.retiredAt ||
+    change.kind !== "upsert" ||
+    !change.agents?.length ||
+    !row ||
+    row.decision ||
+    statusKindOf(row) !== "in-progress"
+  )
+    return;
+  const [manager, extra] = records.filter(
+    (r) => r.manager && row.agents?.some((id) => id === r.threadId),
+  );
+  if (
+    !manager ||
+    extra ||
+    !isActiveManager(manager, actorThreadId) ||
+    manager.homeProjectId !== projectId ||
+    !manager.firstMessageAccepted ||
+    !manager.firstMessageId ||
+    manager.queuedSends.length ||
+    model.threads.some((t) => t.id === manager.threadId) ||
+    records.some((r) => r.threadId === actorThreadId)
+  )
+    return;
+  const request = manager.inFlight;
+  if (
+    !request ||
+    request.noResult ||
+    request.replyTo !== actorThreadId ||
+    request.answeredPeerMessageId
+  )
+    return;
+  const assignment = manager.firstMessageId;
+  if (request.messageId !== assignment && !managerReport(manager, request.messageId)) return;
+  const prior = yield* sql`SELECT 1 FROM orchestration_events WHERE aggregate_kind='project'
+    AND stream_id=${projectId} AND event_type='project.status-updated'
+    AND (json_extract(metadata_json,'$.statusAssignment.manager')=${manager.threadId}
+      OR EXISTS (SELECT 1 FROM json_each(payload_json,'$.status.agents') WHERE value=${manager.threadId}))
+    LIMIT 1`;
+  if (!prior.length) return assignmentOf(manager, actorThreadId, assignment);
+});
 
 // Run inside serialized command processing. Appended results may still be
 // waiting behind a different turn, so a message alone cannot identify the actor's task.
@@ -61,13 +132,13 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
     return false;
 
   const batch = yield* resultBatch(sql)({ messageId: MessageId.make(start.messageId) });
-  if (
-    batch.length > 1 ||
-    (worker && batch[0]?.source?.kind === "agent" && batch[0].source.linkedResult)
-  )
-    return false;
+  if (batch.length > 1)
+    return "The turn contains multiple results. Reconcile each assignment separately." as const;
+  if (worker && batch[0]?.source?.kind === "agent" && batch[0].source.linkedResult) return false;
   if (!worker) {
-    if (!peer || board.archivedAt || board.retiredAt || board.scope === "global") return false;
+    if (!peer)
+      return "The linked machine reader is unavailable. Verify the link before retrying." as const;
+    if (board.archivedAt || board.retiredAt || board.scope === "global") return false;
     const actor = model.threads.find((t) => t.id === actorThreadId);
     const turn = actor?.session?.activeTurnId;
     if (!actor || !turn || actor.projectId !== projectId || actor.session?.status !== "running")
@@ -102,11 +173,13 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
       manager.peerProjectId !== binding.projectId ||
       (manager.peerCreatedAt ?? manager.createdAt) !== binding.peerCreatedAt
     )
-      return false;
+      return "The manager placement has changed or has pending work. Review the current assignment and holds." as const;
 
     // Only the peer can bind a completed turn to the original request. Read it
     // outside SQLite. A manager can also be reporting a queued child result.
-    const detail = Option.getOrUndefined(yield* peer.thread(manager.machineId, sender, 16));
+    const detail = Option.getOrUndefined(
+      yield* peer.thread(manager.machineId, sender, 16).pipe(Effect.timeout("3 seconds")),
+    );
     const thread = detail?.thread;
     const evidence = detail?.page?.agentTurns?.filter((t) => t.requestId === binding.requestId);
     const request = thread?.messages.findLast((m) => m.role === "user");
@@ -128,10 +201,13 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
       request?.id !== binding.requestId ||
       request.source?.kind !== "agent"
     )
-      return false;
-    const shell = yield* peer.shell(manager.machineId, { fresh: true });
+      return "The original completed request is no longer current on the peer. Check its turn and any newer work." as const;
+    const shell = yield* peer
+      .shell(manager.machineId, { fresh: true })
+      .pipe(Effect.timeout("3 seconds"));
     const workspace = shell.projects.filter((p) => p.id === binding.projectId);
-    if (workspace.length !== 1 || workspace[0]?.assistant != null) return false;
+    if (workspace.length !== 1 || workspace[0]?.assistant != null)
+      return "Check the linked manager role, completed turn and any outstanding approvals." as const;
     const [liveManager, collision] = shell.threads.filter((t) => t.id === sender);
     if (
       !liveManager ||
@@ -144,36 +220,32 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
       liveManager.latestTurn?.turnId !== binding.turnId ||
       remotePhase({ thread: liveManager, reachable: true, requestPending: false }) !== "completed"
     )
-      return false;
+      return "Check the linked manager role, completed turn and any outstanding approvals." as const;
     const from = request.source.threadId;
     if (!from || (request.source.replyTo && request.source.replyTo !== from)) return false;
-    const prefix = `cp-remote-send:${sender}:result:`;
-    let childReceipt: string | undefined;
-    if (binding.requestId.startsWith(prefix)) {
-      const receipts = manager.resultReceipts?.filter(
-        (id) =>
-          id.startsWith(agentPushId(from, "")) &&
-          prefix + encodeURIComponent(id) === binding.requestId,
-      );
+    const childId = managerReport(manager, binding.requestId);
+    if (!manager.firstMessageAccepted || !manager.firstMessageId)
+      return "The report does not match the accepted assignment. Reconcile the original request and child result receipts." as const;
+    if (childId) {
       if (
+        from !== childId ||
         from === sender ||
         from === actorThreadId ||
-        receipts?.length !== 1 ||
-        receipts[0] === agentPushId(from, "") ||
         source.replyPath.at(-3) !== sender ||
-        source.replyPath.at(-2) !== from
-      )
-        return false;
-      childReceipt = receipts[0];
-      if (
-        !childReceipt ||
+        source.replyPath.at(-2) !== from ||
         !NodeUtil.isDeepStrictEqual(request.source.replyPath, source.replyPath.slice(0, -1))
       )
-        return false;
-    } else if (from !== actorThreadId || source.replyPath.at(-2) !== actorThreadId) return false;
+        return "The report does not match the accepted assignment. Reconcile the original request and child result receipts." as const;
+    } else if (
+      binding.requestId !== manager.firstMessageId ||
+      from !== actorThreadId ||
+      source.replyPath.at(-2) !== actorThreadId
+    )
+      return "The report does not match the accepted assignment. Reconcile the original request and child result receipts." as const;
+    const expected = assignmentOf(manager, actorThreadId, manager.firstMessageId);
 
     // Recheck the local placement and active single delivery under the write
-    // transaction. The original append freezes the row even across retries.
+    // transaction. The exact stamped revision must still be current.
     return Effect.gen(function* () {
       const current = yield* placements;
       const [live, duplicate] = current.filter((r) => r.threadId === sender);
@@ -184,47 +256,53 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
         !NodeUtil.isDeepStrictEqual(live, manager)
       )
         return false;
-      if (childReceipt) {
-        const child = manager.resultPlacements?.[childReceipt];
-        const matches = current.filter((r) => r.threadId === from);
-        const placed = matches[0];
-        if (
-          child
-            ? !placed ||
-              matches.length !== 1 ||
-              placed.manager ||
-              placed.homeProjectId !== projectId ||
-              placed.creatorThreadId !== sender ||
-              child.threadId !== from ||
-              child.machineId !== placed.machineId ||
-              child.peerProjectId !== placed.peerProjectId ||
-              child.createdAt !== placed.createdAt ||
-              child.peerCreatedAt !== (placed.peerCreatedAt ?? placed.createdAt)
-            : !!placed
-        )
-          return false;
-        const localChild = model.threads.find((t) => t.id === from);
-        if (
-          child
-            ? !!localChild
-            : !localChild ||
-              localChild.projectId !== projectId ||
-              localChild.deletedAt ||
-              (yield* lineage.creatorOf(from)) !== sender
-        )
-          return false;
-        const queued =
-          yield* sql`SELECT 1 FROM orchestration_events WHERE stream_id=${actorThreadId}
-          AND command_id=${childReceipt} AND event_type='thread.activity-appended'
+      if (childId) {
+        // managerReport proved the request. Resolve its queued activity to check
+        // the recorded placement, including replacement children with the same ID.
+        const queued = yield* sql<{
+          push: string;
+        }>`SELECT command_id AS push FROM orchestration_events
+          WHERE aggregate_kind='thread' AND stream_id=${actorThreadId} AND sequence<${start.sequence}
+          AND event_type='thread.activity-appended'
           AND json_extract(payload_json,'$.activity.kind')='agent-results.queued'
-          AND json_extract(payload_json,'$.activity.payload.agentThreadId')=${from}
           AND json_extract(payload_json,'$.activity.payload.managerThreadId')=${sender}
-          AND sequence<${start.sequence}`;
-        if (queued.length !== 1) return false;
+          AND json_extract(payload_json,'$.activity.payload.agentThreadId')=${childId}`;
+        const [report, other] = queued.filter(
+          ({ push }) =>
+            `cp-remote-send:${sender}:result:${encodeURIComponent(push)}` === binding.requestId,
+        );
+        if (!report || other) return false;
+        const prior = live.resultPlacements?.[report.push];
+        const local = model.threads.find((t) => t.id === childId);
+        const [placed, extra] = current.filter((r) => r.threadId === childId);
+        if (
+          placed
+            ? extra ||
+              local ||
+              !boundManagerPlacement(placed, live) ||
+              !prior ||
+              prior.threadId !== childId ||
+              prior.createdAt !== placed.createdAt ||
+              prior.machineId !== placed.machineId ||
+              prior.peerProjectId !== placed.peerProjectId ||
+              prior.peerCreatedAt !== (placed.peerCreatedAt ?? placed.createdAt)
+            : prior ||
+              !local ||
+              local.deletedAt ||
+              local.projectId !== projectId ||
+              (yield* lineage.creatorOf(childId)) !== sender
+        )
+          return false;
       }
       const rows = yield* sql<{
         original: string;
-      }>`SELECT json_extract(delivery.payload_json,'$.source') AS original FROM orchestration_events delivery
+        assignment: string | null;
+      }>`SELECT json_extract(delivery.payload_json,'$.source') AS original,
+        json_extract(revision.metadata_json,'$.statusAssignment') AS assignment
+        FROM orchestration_events delivery
+        JOIN orchestration_events revision ON revision.sequence=(SELECT MAX(sequence) FROM orchestration_events
+          WHERE aggregate_kind='project' AND stream_id=${projectId} AND event_type='project.status-updated'
+          AND json_extract(payload_json,'$.statusId')=${row.id})
         JOIN orchestration_events start ON start.sequence=${start.sequence}
         JOIN orchestration_command_receipts receipt ON receipt.command_id=start.command_id
           AND receipt.result_sequence=start.sequence AND receipt.status='accepted'
@@ -249,10 +327,14 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
           AND json_extract(p.assistant_json,'$.retiredAt') IS NULL
           AND json_extract(p.assistant_json,'$.scope') IS NOT 'global'
           AND NOT EXISTS (SELECT 1 FROM projection_threads WHERE thread_id=${sender})
-          AND delivery.sequence > (SELECT MAX(sequence) FROM orchestration_events
-            WHERE aggregate_kind='project' AND stream_id=p.project_id AND event_type='project.status-updated'
-            AND json_extract(payload_json,'$.statusId')=${row.id})`;
-      return rows.length === 1 && NodeUtil.isDeepStrictEqual(JSON.parse(rows[0]!.original), source);
+          AND delivery.sequence > revision.sequence`;
+      const [match] = rows;
+      return (
+        rows.length === 1 &&
+        !!match?.assignment &&
+        NodeUtil.isDeepStrictEqual(JSON.parse(match.assignment), expected) &&
+        NodeUtil.isDeepStrictEqual(JSON.parse(match.original), source)
+      );
     });
   }
   if (
