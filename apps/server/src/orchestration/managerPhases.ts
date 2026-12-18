@@ -271,6 +271,10 @@ export function managerPhases(sql: SqlClient.SqlClient) {
       linked_route=CASE WHEN accepted=0 AND linked_sent IN (0,2,3) THEN NULL ELSE linked_route END
       WHERE request_id=${id} AND stopped IS NULL AND (accepted=0 OR
        (linked_grant IS NOT NULL AND linked_route IS NOT NULL AND linked_completed IS NULL))`;
+  // Stop outranks acceptance: an accepted linked writer must still learn of it.
+  const stoppedAfterApproval = sql`
+   WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id IN (q.manager_id,q.coordinator_id,q.next_worker_id)
+     AND e.sequence>q.approved_sequence AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested')) THEN 'Stopped after approval'`;
   // Both checks use q for the grant, p for its Project and t for its manager.
   // Acceptance changes the idle and pending predicates, never this authority.
   const authority = sql`
@@ -281,8 +285,7 @@ export function managerPhases(sql: SqlClient.SqlClient) {
    WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id IN (q.manager_id,q.coordinator_id,q.next_worker_id)
      AND e.sequence>q.approved_sequence AND (e.event_type='thread.created' OR (e.event_type='thread.history-restored'
        AND json_extract(e.payload_json,'$.event.type')='thread.created'))) THEN 'Assignment owner or target recreated after approval'
-   WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id IN (q.manager_id,q.coordinator_id,q.next_worker_id)
-     AND e.sequence>q.approved_sequence AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested')) THEN 'Stopped after approval'`;
+   ${stoppedAfterApproval}`;
   const workerAuthority = sql`
    WHEN q.linked_grant IS NULL AND q.next_worker_id IS NOT NULL AND NOT EXISTS(
       SELECT 1 FROM projection_threads child WHERE child.thread_id=q.next_worker_id AND child.project_id=q.project_id
@@ -313,6 +316,7 @@ export function managerPhases(sql: SqlClient.SqlClient) {
         reason: string | null;
       }>`SELECT COALESCE(q.next_worker_id,q.manager_id) AS manager_id, CASE
    WHEN q.stopped IS NOT NULL THEN q.stopped
+   ${stoppedAfterApproval}
    WHEN q.accepted=1 THEN 'Start already accepted'
    WHEN EXISTS(SELECT 1 FROM projection_thread_messages m WHERE m.message_id=q.request_id)
      OR EXISTS(SELECT 1 FROM orchestration_command_receipts c WHERE c.command_id=q.request_id)

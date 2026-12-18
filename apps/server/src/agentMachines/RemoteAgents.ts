@@ -74,6 +74,8 @@ export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("Re
    * with the same ids is safe.
    */
   stage: Schema.optional(Schema.Literals(["create", "start"])),
+  /** The first-turn claim committed, but a later recheck refused before anything was sent. */
+  firstTurnUnsent: Schema.optionalKey(Schema.Literal(true)),
 }) {
   override get message(): string {
     return this.detail;
@@ -792,7 +794,30 @@ const make = Effect.gen(function* () {
           }),
         );
       }
-      if (input.beforeFirstTurn) yield* input.beforeFirstTurn;
+      if (input.beforeFirstTurn) {
+        yield* input.beforeFirstTurn;
+        // The claim yields to the database. Stop or a hold can land before the send.
+        yield* Effect.gen(function* () {
+          if (input.recheckCaller) yield* input.recheckCaller;
+          const latest = Option.getOrNull(
+            yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
+          );
+          if (
+            !latest ||
+            !sameManagedState(latest, current) ||
+            latest.stoppingAt ||
+            latest.handoff ||
+            latest.waitId ||
+            latest.inFlight?.suppressed ||
+            (input.origin === "create" && latest.firstMessageAccepted)
+          )
+            return yield* placementChanged();
+        }).pipe(
+          Effect.mapError(
+            (error) => new RemoteAgentError({ detail: error.detail, firstTurnUnsent: true }),
+          ),
+        );
+      }
       yield* send(
         {
           type: "thread.turn.start",
@@ -1388,6 +1413,7 @@ const make = Effect.gen(function* () {
                   : error.detail,
               stage: "start",
               ...(error.capacityDeferred ? { capacityDeferred: error.capacityDeferred } : {}),
+              ...(error.firstTurnUnsent ? { firstTurnUnsent: true } : {}),
             }),
         ),
       );

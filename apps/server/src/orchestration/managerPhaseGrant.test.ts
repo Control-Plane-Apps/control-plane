@@ -765,12 +765,9 @@ for (const scenario of [
                 if (input.threadId !== "owner" || scenario === "accepted before Stop")
                   return yield* remote.start(input, record, guard, before);
                 if (!before) return yield* Effect.die("Missing first-turn claim");
-                const started = yield* remote.start(
-                  input,
-                  record,
-                  guard,
-                  before.pipe(Effect.andThen(phases.stop(owner, "Stopped").pipe(Effect.orDie))),
-                );
+                // Stop lands after the first turn reached the peer, before its acceptance is recorded.
+                const started = yield* remote.start(input, record, guard, before);
+                yield* phases.stop(owner, "Stopped").pipe(Effect.orDie);
                 if (scenario === "lost acceptance")
                   return yield* new RemoteAgentError({ stage: "start", detail: "lost reply" });
                 return started;
@@ -834,4 +831,164 @@ for (const scenario of [
       );
     }).pipe(Effect.provide(layer));
   });
+}
+
+for (const boundary of ["before", "after"] as const) {
+  it.effect(`Stop just ${boundary} the dispatch marker commits sends no first turn`, () => {
+    const peer = makeFakePeer({ machineId: "b" });
+    const layer = RemoteAgentsLive.pipe(
+      Layer.provide(MemoryRemoteAgentStore),
+      Layer.provide(peer.layer),
+      Layer.provideMerge(EngineLayer),
+    );
+    return Effect.gen(function* () {
+      yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      const phases = managerPhases(sql);
+      const remote = yield* RemoteAgents;
+      const snapshots = yield* ProjectionSnapshotQuery;
+      const id = yield* bindLinked("racing");
+      const inputs = offers(DateTime.toEpochMillis(yield* DateTime.now), 1, 0);
+      const stop = phases.stop(id, "Stopped").pipe(Effect.orDie);
+      const markers: unknown[] = [];
+      yield* linkedBacklog(
+        sql,
+        {
+          placementInputs: () =>
+            Effect.succeed({ ...inputs, peerProjectIds: new Map([["b", "peer-project"]]) }),
+        },
+        {
+          ...remote,
+          start: (input, record, guard, before) => {
+            if (!before) return Effect.die("Missing first-turn claim");
+            const claim = Effect.gen(function* () {
+              if (boundary === "before") yield* stop;
+              yield* before;
+              markers.push(
+                ...(yield* sql`SELECT linked_sent FROM manager_phases`.pipe(Effect.orDie)),
+              );
+              if (boundary === "after") yield* stop;
+            });
+            return remote.start(input, record, guard, claim);
+          },
+        },
+        snapshots,
+        "home",
+        () => Effect.succeed(undefined),
+      );
+      assert.deepStrictEqual(markers, boundary === "after" ? [{ linked_sent: 1 }] : []);
+      assert.deepStrictEqual(
+        peer.commands.map((c) => c.type),
+        ["thread.create"],
+      );
+      assert.deepStrictEqual(
+        yield* sql`SELECT stopped,linked_route,linked_sent,accepted FROM manager_phases`,
+        [{ stopped: "Stopped", linked_route: null, linked_sent: 3, accepted: 0 }],
+      );
+      assert.isNull(yield* phases.reason(yield* bindLinked("next")));
+    }).pipe(Effect.provide(layer));
+  });
+}
+
+for (const stop of [false, true]) {
+  for (const receipt of ["exact", "foreign"] as const) {
+    it.effect(
+      `an accepted writer without a registry entry is released only by an exact receipt: ${receipt}${stop ? " after Stop" : ""}`,
+      () => {
+        const peer = makeFakePeer({ machineId: "b" });
+        const layer = RemoteAgentsLive.pipe(
+          Layer.provide(MemoryRemoteAgentStore),
+          Layer.provide(peer.layer),
+          Layer.provideMerge(EngineLayer),
+        );
+        return Effect.gen(function* () {
+          yield* setup;
+          const sql = yield* SqlClient.SqlClient;
+          const phases = managerPhases(sql);
+          const remote = yield* RemoteAgents;
+          const snapshots = yield* ProjectionSnapshotQuery;
+          const engine = yield* OrchestrationEngineService;
+          const owner = yield* bindLinked("owner");
+          const inputs = offers(DateTime.toEpochMillis(yield* DateTime.now), 1, 0);
+          let removed = false;
+          const pass = () =>
+            linkedBacklog(
+              sql,
+              {
+                placementInputs: () =>
+                  Effect.succeed({ ...inputs, peerProjectIds: new Map([["b", "peer-project"]]) }),
+              },
+              {
+                ...remote,
+                get: (threadId) => (removed ? Effect.succeed(Option.none()) : remote.get(threadId)),
+                recoverStart: () => Effect.die("Accepted assignments cannot retry"),
+              },
+              snapshots,
+              "home",
+              () => Effect.succeed(undefined),
+            );
+          yield* pass();
+          assert.deepStrictEqual(yield* sql`SELECT accepted FROM manager_phases`, [
+            { accepted: 1 },
+          ]);
+          const created = peer.threads.get(ThreadId.make("owner"))?.createdAt;
+          if (!created) return assert.fail("missing linked worker");
+          removed = true;
+          if (stop)
+            yield* engine.dispatch({
+              type: "thread.session.stop",
+              commandId: CommandId.make("stop-manager"),
+              threadId: managerId,
+              createdAt: NOW,
+            });
+          const next = yield* bindLinked("next");
+          yield* pass();
+          assert.strictEqual(yield* phases.reason(next), "Exclusive writer still active");
+          const thread = ThreadId.make("owner");
+          const request = agentCreateIds(managerId, owner).messageId;
+          const push = agentPushId(thread, request);
+          yield* engine.dispatch({
+            type: "thread.message.user.append",
+            commandId: CommandId.make(push),
+            threadId: managerId,
+            message: {
+              messageId: MessageId.make(push),
+              text: "Verified",
+              attachments: [],
+              source: {
+                kind: "agent",
+                threadId: thread,
+                replyPath: [managerId, thread],
+                linkedResult: {
+                  recipient: managerId,
+                  requestId: MessageId.make(receipt === "exact" ? request : "another"),
+                  projectId: ProjectId.make("peer-project"),
+                  machineId: "b",
+                  peerCreatedAt: created,
+                  turnId: TurnId.make("terminal"),
+                },
+              },
+            },
+            createdAt: NOW,
+          });
+          yield* pass();
+          const stopped = stop ? "Stopped after approval" : null;
+          assert.deepStrictEqual(
+            yield* sql`SELECT stopped,accepted,linked_completed FROM manager_phases WHERE request_id=${owner}`,
+            [{ stopped, accepted: 1, linked_completed: receipt === "exact" ? push : null }],
+          );
+          // The released writer lets the next assignment start, and never starts more work itself.
+          const sent = (thread: string) =>
+            peer.commands.filter((c) => c.threadId === thread).map((c) => c.type);
+          assert.deepStrictEqual(sent("owner"), ["thread.create", "thread.turn.start"]);
+          assert.deepStrictEqual(
+            sent("next"),
+            receipt === "exact" ? ["thread.create", "thread.turn.start"] : [],
+          );
+          if (receipt !== "exact")
+            assert.strictEqual(yield* phases.reason(next), "Exclusive writer still active");
+        }).pipe(Effect.provide(layer));
+      },
+    );
+  }
 }

@@ -224,17 +224,29 @@ export function linkedBacklog(
         AND json_extract(m.source_json,'$.linkedResult.peerCreatedAt')=${peerCreatedAt}
         AND length(trim(json_extract(m.source_json,'$.linkedResult.turnId')))>0)`;
         });
-      // A stopped claim is receipt-only. Its immutable creation timestamp binds the
-      // peer even after the local worker registry has been cleaned up.
-      if (q.stopped !== null) {
+      // Stop and an exact terminal receipt settle the writer before acceptance or
+      // registry checks. A stopped or accepted claim is receipt-only: its immutable
+      // creation timestamp binds the peer even after the registry entry is gone.
+      const reason = q.stopped === null ? yield* phases.reason(id) : q.stopped;
+      if (q.stopped === null && reason === "Stopped after approval") yield* phases.stop(id, reason);
+      const stopped = q.stopped !== null || reason === "Stopped after approval";
+      const prior = stopped ? null : Option.getOrNull(yield* remote.get(threadId));
+      if (stopped || q.accepted) {
         if (!q.linked_route) return;
         const route = yield* decodePin(q.linked_route);
-        return yield* reconcile(route, route.createdAt);
+        const live =
+          prior &&
+          prior.machineId === route.machineId &&
+          prior.peerProjectId === route.peerProjectId &&
+          prior.createdAt === route.createdAt;
+        return yield* reconcile(
+          route,
+          live ? (prior.peerCreatedAt ?? prior.createdAt) : route.createdAt,
+        );
       }
       const grant = yield* decodeGrant(q.linked_grant);
       const requirements = (yield* decodeRoute(q.source_json)).backlog;
       if (!requirements) return;
-      const prior = Option.getOrNull(yield* remote.get(threadId));
       // A crash before reservation leaves no worker or dispatch marker. Recheck all approved offers.
       const pin =
         q.linked_route && (prior || q.linked_sent) ? yield* decodePin(q.linked_route) : null;
@@ -256,12 +268,6 @@ export function linkedBacklog(
           prior.inFlight?.suppressed)
       )
         return yield* phases.block(id, "Linked identity changed or held");
-      if (q.accepted) {
-        if (!prior || !pin) return;
-        return yield* reconcile(pin, prior.peerCreatedAt ?? prior.createdAt);
-      }
-      const reason = yield* phases.reason(id);
-      if (reason === "Stopped after approval") return yield* phases.stop(id, reason);
       if (reason) return yield* phases.block(id, reason);
       const confirm = sql`UPDATE manager_phases SET accepted=1,blocker=COALESCE(stopped,'Linked start confirmed') WHERE request_id=${id} AND linked_route IS NOT NULL AND linked_completed IS NULL`;
       if (!prior && q.linked_sent)
@@ -455,6 +461,11 @@ export function linkedBacklog(
       const started = yield* remote.start(input, record, guard, beforeFirstTurn).pipe(
         Effect.tapError((error) =>
           Effect.gen(function* () {
+            // Nothing reached the peer after the marker: undo it so Stop can release the writer.
+            if (error.firstTurnUnsent)
+              yield* sql`UPDATE manager_phases SET linked_sent=3,
+                linked_route=CASE WHEN stopped IS NOT NULL THEN NULL ELSE linked_route END
+                WHERE request_id=${id} AND linked_route=${encoded} AND linked_sent=1 AND accepted=0`;
             if (error.capacityDeferred)
               yield* sql`UPDATE manager_phases SET linked_sent=2 WHERE request_id=${id} AND linked_route=${encoded} AND accepted=0`;
             // Only the transport can prove that no create was sent.
