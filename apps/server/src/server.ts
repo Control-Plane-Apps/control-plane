@@ -87,6 +87,7 @@ import { CheckpointReactorLive } from "./orchestration/Layers/CheckpointReactor.
 import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletionReactor.ts";
 import * as ThreadSettlementReactor from "./orchestration/ThreadSettlementReactor.ts";
 import { admissionLayer, BackgroundCapacity } from "./agentMachines/admission.ts";
+import { CapacityPublications, makeCapacityPublications } from "./agentMachines/admissionRefill.ts";
 import { makeBackgroundCapacity } from "./agentMachines/backgroundCapacity.ts";
 import { ManagerPhaseTurnoverLive } from "./orchestration/managerPhaseTurnover.ts";
 import { AgentMachineLinkRenewalLive, AgentMachinesLive } from "./agentMachines/AgentMachines.ts";
@@ -572,7 +573,10 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   // The snapshot query and command engine capture link settings at construction.
   Layer.provideMerge(ServerSettingsLayerLive),
   Layer.provideMerge(
-    admissionLayer.pipe(Layer.provide(Layer.effect(BackgroundCapacity, makeBackgroundCapacity))),
+    admissionLayer.pipe(
+      Layer.provide(Layer.effect(BackgroundCapacity, makeBackgroundCapacity)),
+      Layer.provide(Layer.effect(CapacityPublications, makeCapacityPublications)),
+    ),
   ),
   Layer.provideMerge(Layer.mergeAll(TerminalLayerLive, PreviewLayerLive, DeviceLayerLive)),
   Layer.provideMerge(PersistenceLayerLive),

@@ -12,6 +12,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { CapacityPublications } from "./admissionRefill.ts";
 import { configuredController, initialDemand, trustedController } from "./onDemandCapacity.ts";
 
 const decodeWriter = Schema.decodeUnknownSync(
@@ -33,6 +34,7 @@ export const sampleCapacity = Effect.fnUntraced(function* (
   probe: Effect.Effect<string, unknown>,
   inputs: Effect.Effect<string, unknown>,
 ) {
+  const publications = yield* CapacityPublications;
   let latest: { raw: string; stamp: string; sampledAt: number; expiresAt: number } | undefined;
   const refresh = Effect.gen(function* () {
     const stamp = yield* inputs;
@@ -44,13 +46,15 @@ export const sampleCapacity = Effect.fnUntraced(function* (
       sampledAt > (yield* Clock.currentTimeMillis) ||
       expiresAt <= sampledAt ||
       expiresAt - sampledAt > 6000 ||
-      stamp !== (yield* inputs)
+      stamp !== (yield* inputs) ||
+      expiresAt <= (yield* Clock.currentTimeMillis)
     )
       return;
     return { raw, stamp, sampledAt, expiresAt };
   }).pipe(Effect.orElseSucceed(() => undefined));
   yield* Effect.gen(function* () {
     latest = yield* refresh;
+    if (latest && publications) yield* publications.published;
     yield* Effect.sleep(1000);
   }).pipe(Effect.forever, Effect.forkScoped);
   return Effect.gen(function* () {
