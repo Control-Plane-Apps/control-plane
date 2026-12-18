@@ -268,7 +268,9 @@ export function managerPhases(sql: SqlClient.SqlClient) {
   // or a confirmed refusal (2) can release its writer. A refusal can arrive after Stop.
   const stop = (id: string, reason: string) =>
     sql`UPDATE manager_phases SET stopped=${reason},blocker=${reason},
-      linked_route=CASE WHEN linked_sent IN (0,2,3) THEN NULL ELSE linked_route END WHERE request_id=${id} AND accepted=0 AND stopped IS NULL`;
+      linked_route=CASE WHEN accepted=0 AND linked_sent IN (0,2,3) THEN NULL ELSE linked_route END
+      WHERE request_id=${id} AND stopped IS NULL AND (accepted=0 OR
+       (linked_grant IS NOT NULL AND linked_route IS NOT NULL AND linked_completed IS NULL))`;
   // Both checks use q for the grant, p for its Project and t for its manager.
   // Acceptance changes the idle and pending predicates, never this authority.
   const authority = sql`
