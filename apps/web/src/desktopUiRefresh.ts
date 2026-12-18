@@ -37,11 +37,11 @@ function route(url: URL) {
   return copy.href;
 }
 
-// Only this window can consume its snapshot. Ordinary reloads must not revive stale drafts.
+// Claim once per navigation. A fallback gets a new ticket and needs the same
+// draft and scroll snapshot if the candidate died before its server welcome.
 export function takeCheckpoint(storage: Storage, url: URL) {
   const raw = storage.getItem(checkpointKey);
   if (!raw) return null;
-  storage.removeItem(checkpointKey);
   const data = JSON.parse(raw) as {
     route: string;
     ticket: string | null;
@@ -49,7 +49,17 @@ export function takeCheckpoint(storage: Storage, url: URL) {
     positions: string;
   };
   const ticket = url.searchParams.get("__uiTicket");
-  return ticket && ticket !== data.ticket && data.route === route(url) ? data : null;
+  if (!ticket || ticket === data.ticket || data.route !== route(url)) return null;
+  let claimed = JSON.stringify({ ...data, ticket });
+  storage.setItem(checkpointKey, claimed);
+  return {
+    drafts: data.drafts,
+    positions: data.positions,
+    complete() {
+      if (storage.getItem(checkpointKey) === claimed) storage.removeItem(checkpointKey);
+      claimed = "";
+    },
+  };
 }
 
 function restore() {
@@ -64,6 +74,42 @@ function restore() {
 
 export const restoredUi = restore();
 
+export function createUiReceipts(checkpoint: { complete(): void } | null) {
+  let rendered = false;
+  let connected = false;
+  function reportRender() {
+    const bridge = window.desktopUiUpdates;
+    if (!bridge || rendered) return;
+    bridge.rendered();
+    rendered = true;
+  }
+  return {
+    // The initial router.load() waits for authentication before React mounts.
+    // The bundled splash is already on screen while that request is pending.
+    loadAuth<T>(resolveAuth: () => Promise<T>) {
+      if (window.desktopUiUpdates && document.getElementById("boot-shell")) reportRender();
+      return resolveAuth();
+    },
+    rendered: reportRender,
+    connected() {
+      const bridge = window.desktopUiUpdates;
+      if (!bridge || connected) return;
+      // The welcome observer mounts inside the rendered route. Child effects
+      // may run before the root's render effect.
+      reportRender();
+      bridge.connected();
+      connected = true;
+      try {
+        checkpoint?.complete();
+      } catch {
+        // Storage can become unavailable after startup.
+      }
+    },
+  };
+}
+
+export const desktopUiReceipts = createUiReceipts(restoredUi);
+
 export async function activateUi(
   revision: string,
   capture: () => { drafts: string; positions: string } | null,
@@ -71,6 +117,7 @@ export async function activateUi(
   const bridge = window.desktopUiUpdates;
   if (!bridge || !refreshIdle()) return false;
   let accepted = false;
+  let written: string | undefined;
   const body = document.body;
   const inert = body.inert;
   activating = true;
@@ -84,6 +131,7 @@ export async function activateUi(
       ticket: url.searchParams.get("__uiTicket"),
     });
     window.sessionStorage.setItem(checkpointKey, raw);
+    written = raw;
     if (window.sessionStorage.getItem(checkpointKey) !== raw) return false;
     body.inert = true;
     accepted = await bridge.activate(revision);
@@ -95,7 +143,9 @@ export async function activateUi(
       activating = false;
       body.inert = inert;
       try {
-        window.sessionStorage.removeItem(checkpointKey);
+        if (written && window.sessionStorage.getItem(checkpointKey) === written) {
+          window.sessionStorage.removeItem(checkpointKey);
+        }
       } catch {
         /* Storage unavailable. */
       }

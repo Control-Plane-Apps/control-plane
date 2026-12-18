@@ -1,3 +1,4 @@
+import { desktopUiReceipts } from "../desktopUiRefresh";
 import { watchDesktopUi } from "../desktopUiOffer";
 import { type ServerLifecycleWelcomePayload } from "@t3tools/contracts";
 import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
@@ -93,7 +94,7 @@ export const Route = createRootRoute({
       };
     }
 
-    const authGateState = await resolveInitialServerAuthGateState();
+    const authGateState = await desktopUiReceipts.loadAuth(resolveInitialServerAuthGateState);
     if (
       authGateState.status === "authenticated" &&
       getDesktopSnapShotBridge() &&
@@ -131,7 +132,7 @@ function RootRouteNotFoundView() {
 
 function RootRouteView() {
   useEffect(() => {
-    window.desktopUiUpdates?.rendered();
+    desktopUiReceipts.rendered();
   }, []);
   useEffect(() => installDesktopPasteAsText(window.desktopBridge, window), []);
   const pathname = useLocation({ select: (location) => location.pathname });
@@ -512,7 +513,7 @@ function EventRouter() {
   }, [serverConfig]);
 
   useEffect(() => {
-    if (serverWelcome) window.desktopUiUpdates?.connected();
+    if (serverWelcome) desktopUiReceipts.connected();
     handleWelcome(serverWelcome);
   }, [serverWelcome]);
 

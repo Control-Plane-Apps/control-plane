@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { activateUi, createSendGuard, refreshIdle, takeCheckpoint } from "./desktopUiRefresh";
+import {
+  activateUi,
+  createUiReceipts,
+  createSendGuard,
+  refreshIdle,
+  takeCheckpoint,
+} from "./desktopUiRefresh";
 import {
   captureTimelinePositions,
   restoreTimelinePositions,
@@ -15,13 +21,18 @@ function setup() {
     removeItem: (key: string) => items.delete(key),
   };
   const activate = vi.fn(async (_revision: string) => false);
+  const rendered = vi.fn();
+  const connected = vi.fn();
   vi.stubGlobal("window", {
     location: { href: "app://control/thread/123?__uiTicket=old#details" },
-    desktopUiUpdates: { activate },
+    desktopUiUpdates: { activate, rendered, connected },
     sessionStorage,
   });
-  vi.stubGlobal("document", { body: { inert: false } });
-  return { activate, items };
+  vi.stubGlobal("document", {
+    body: { inert: false },
+    getElementById: (id: string) => (id === "boot-shell" ? {} : null),
+  });
+  return { activate, items, rendered, connected };
 }
 const snapshot = () => ({ drafts: "unsent", positions: "[]" });
 afterEach(() => vi.unstubAllGlobals());
@@ -46,23 +57,62 @@ describe("desktop refresh", () => {
     expect(activate).not.toHaveBeenCalled();
     expect(refreshIdle()).toBe(true);
   });
-  it("restores only this selection once and unlocks if rejected", async () => {
+  it("reports the boot shell even when initial authentication cannot reach the server", async () => {
+    const { rendered, connected } = setup();
+    const receipts = createUiReceipts(null);
+    let rejectAuth!: (error: Error) => void;
+    const auth = new Promise<void>((_, reject) => {
+      rejectAuth = reject;
+    });
+    const loading = receipts.loadAuth(() => auth);
+    expect(rendered).toHaveBeenCalledOnce();
+    expect(connected).not.toHaveBeenCalled();
+    rejectAuth(new Error("offline"));
+    await expect(loading).rejects.toThrow("offline");
+    expect(connected).not.toHaveBeenCalled();
+  });
+
+  it("unlocks and discards an unclaimed checkpoint when activation is rejected", async () => {
     const { activate, items } = setup();
-    let observed = false;
+    let locked = false;
     activate.mockImplementation(async () => {
-      expect(document.body.inert).toBe(true);
-      expect(createSendGuard().current).toBe(true);
-      const url = new URL("app://control/thread/123?__uiTicket=new#details");
-      expect(takeCheckpoint(window.sessionStorage, url)?.drafts).toBe("unsent");
-      expect(takeCheckpoint(window.sessionStorage, url)).toBeNull();
-      observed = true;
+      locked = document.body.inert && createSendGuard().current;
       return false;
     });
     expect(await activateUi("rev", snapshot)).toBe(false);
-    expect(observed).toBe(true);
-    expect(activate).toHaveBeenCalledOnce();
+    expect(locked).toBe(true);
     expect(document.body.inert).toBe(false);
     expect(items.size).toBe(0);
+  });
+
+  it("keeps a failed candidate's snapshot for fallback until render and welcome, without replay", async () => {
+    const { activate, items, rendered, connected } = setup();
+    const read = (ticket: string, thread = "123") =>
+      takeCheckpoint(
+        window.sessionStorage,
+        new URL(`app://control/thread/${thread}?__uiTicket=${ticket}#details`),
+      );
+    // Simulate losing the IPC response as the old document unloads.
+    activate.mockImplementation(async () => {
+      read("candidate");
+      return false;
+    });
+    await activateUi("rev", snapshot);
+    expect(read("candidate")).toBeNull();
+    expect(read("fallback", "456")).toBeNull();
+    const fallback = read("fallback");
+    expect(fallback).toMatchObject(snapshot());
+    expect(read("fallback")).toBeNull();
+    const receipts = createUiReceipts(fallback);
+    receipts.rendered();
+    expect(items.size).toBe(1);
+    receipts.connected();
+    receipts.connected();
+    expect(rendered).toHaveBeenCalledOnce();
+    expect(connected).toHaveBeenCalledOnce();
+    expect(items.size).toBe(0);
+    expect(read("later")).toBeNull();
+    expect(activate).toHaveBeenCalledOnce();
   });
   it("restores the scoped reading anchor", () => {
     const position = { rowId: "a", offsetWithinRow: 2, scrollOffset: 71, atEnd: false };
