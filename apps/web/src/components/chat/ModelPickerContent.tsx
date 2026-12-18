@@ -845,7 +845,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           >
             {/* Search bar */}
             <div className="px-[7px] pt-[7px]">
-              <div className="flex h-9 items-center rounded-[10px] px-2.5">
+              <div className="flex h-9 items-center rounded-(--r-row) px-2.5">
                 <ComboboxInput
                   ref={searchInputRef}
                   className="w-full [&_input]:h-6.5 [&_input]:font-sans [&_input]:leading-6.5"

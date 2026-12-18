@@ -1,5 +1,5 @@
 import type { EnvironmentId, ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
-import { ChevronRightIcon, SlidersHorizontalIcon } from "~/icons";
+import { ChevronRightIcon, ComposerOptionsIcon } from "~/icons";
 import {
   createContext,
   type KeyboardEvent,
@@ -102,7 +102,7 @@ export function ComposerEffortHeader(props: {
         className={iconButton}
         onClick={nav.onOpenSettings}
       >
-        <SlidersHorizontalIcon aria-hidden="true" className="size-[18px]" />
+        <ComposerOptionsIcon aria-hidden="true" className="size-[18px]" />
       </button>
     </div>
   );
@@ -326,7 +326,7 @@ export function ComposerSettingSegments(props: {
 }
 
 const row =
-  "relative flex h-9 w-full min-w-0 items-center gap-1.5 rounded-[10px] px-2.5 text-left text-sm text-(--text) hover:bg-(--hover) focus-within:outline-2 focus-within:outline-ring disabled:hover:bg-transparent";
+  "relative flex h-9 w-full min-w-0 items-center gap-1.5 rounded-(--r-row) px-2.5 text-left text-sm text-(--text) hover:bg-(--hover) focus-within:outline-2 focus-within:outline-ring disabled:hover:bg-transparent";
 const labelClass = "flex-1 shrink-0";
 const valueClass = "min-w-0 truncate text-(--text-2)";
 const chevron = (
