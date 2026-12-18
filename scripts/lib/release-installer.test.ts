@@ -234,7 +234,7 @@ it("probes the host and restores a service with its original process gone", asyn
 });
 
 it("holds delivery if rollback loses a newly observed receipt", async () => {
-  const { host, target, activate, status } = await fixture();
+  const { host, target, activate, inspect, status } = await fixture();
   const delivery: string[] = [];
   host.acquire = async () => async (action) => {
     delivery.push(action);
@@ -245,7 +245,8 @@ it("holds delivery if rollback loses a newly observed receipt", async () => {
       ? { ...(await session()), queued: ["b", "c"], delivered: ["prior", "a"], signedIn: false }
       : session();
   await expect(activate(target)).rejects.toThrow("Queue receipt mismatch");
-  expect(delivery).toEqual(["pause"]);
+  expect(await inspect(target)).toBeUndefined();
+  expect(delivery).toEqual(["pause", "pause"]);
 });
 
 it("defers competing installers without stopping work", async () => {

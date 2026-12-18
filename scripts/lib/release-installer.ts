@@ -218,8 +218,12 @@ async function switchHost(
     await record("launch", next);
     await host.launch(next);
     blocker = "Target health or queue verification failed";
-    await healthy(host, t, next, queue, evidence);
-    await checkpoint(queue, previous);
+    try {
+      await healthy(host, t, next, queue, evidence);
+    } finally {
+      // Preserve newly observed delivery receipts even when session checks fail.
+      await checkpoint(queue, previous);
+    }
     return { state: "healthy", installed: next, evidence };
   } catch {
     // Probe independently before recovery, including when replace lost its reply.
@@ -270,39 +274,67 @@ export function releaseInstaller(host: InstallerHost) {
     const file = receipt(t);
     if (!NodeFS.existsSync(file)) return undefined;
     const saved: Intent = JSON.parse(await NodeFSP.readFile(file, "utf8"));
-    if (saved.state !== "switching") return confirm(t, saved);
-    if (host.held() || !host.reversible || (await host.status()).running !== null) return undefined;
+    if (saved.state === "complete") return confirm(t, saved);
+    if (saved.state !== "switching" && saved.state !== "releasing") return undefined;
+    if (saved.state === "releasing" && (await host.released(saved.evidence)))
+      return confirm(t, saved);
+    if (host.held() || !host.reversible) return undefined;
     const { evidence, queue, previous } = saved;
     const release = await host.acquire(evidence, "recover");
     if (!release) return undefined;
     let pending: Intent | undefined;
     try {
+      // A different supervisor may have advanced this attempt while we acquired the fence.
       const current = JSON.parse(await NodeFSP.readFile(file, "utf8"));
-      if (current.state !== "switching" || current.evidence !== evidence || host.held())
-        return undefined;
+      if (JSON.stringify(current) !== JSON.stringify(saved) || host.held()) return undefined;
       const status = await host.status();
-      check(status, t.host, status.installed, null);
       reconcile(queue, queue);
-      if (status.installed === t.target) {
+      let result: Terminal;
+      if (saved.state === "releasing") {
+        result = saved.result;
         if (
-          !previous ||
-          previous.file !== NodePath.join(NodePath.dirname(evidence), "previous") ||
-          (await digest(previous.file)) !== previous.sha512 ||
-          host.held()
+          result.evidence !== evidence ||
+          (result.state !== "healthy" && result.state !== "rolled-back") ||
+          (result.state === "healthy" && result.installed !== t.target)
         )
           return undefined;
-        await host.replace(t.target, t.installed, previous.file, previous.sha512);
+      } else {
+        const runningTarget = status.running === t.target;
+        if (status.installed === t.target) {
+          check(status, t.host, t.target, runningTarget ? t.target : null);
+          if (
+            !previous ||
+            previous.file !== NodePath.join(NodePath.dirname(evidence), "previous") ||
+            (await digest(previous.file)) !== previous.sha512 ||
+            host.held()
+          )
+            return undefined;
+          if (!runningTarget)
+            await host.replace(t.target, t.installed, previous.file, previous.sha512);
+        } else {
+          check(status, t.host, t.installed, status.running === null ? null : t.installed);
+        }
+        if (status.running === null) {
+          check(await host.status(), t.host, t.installed, null);
+          if (host.held()) return undefined;
+          await host.launch(t.installed);
+        }
+        result = runningTarget
+          ? { state: "healthy", installed: t.target, evidence }
+          : { state: "rolled-back", blocker: "Recovered interrupted switch", evidence };
       }
-      check(await host.status(), t.host, t.installed, null);
-      if (host.held()) return undefined;
-      await host.launch(t.installed);
-      await healthy(host, t, t.installed, queue, evidence);
-      const recovered: Intent = {
-        ...saved,
-        state: "releasing",
-        result: { state: "rolled-back", blocker: "Recovered interrupted switch", evidence },
-      };
+      // A live service is observed, never relaunched. Recheck before resuming delivery.
+      const version = result.state === "healthy" ? t.target : t.installed;
+      check(await host.status(), t.host, version, version);
+      try {
+        await healthy(host, t, version, queue, evidence);
+      } catch {
+        await save(file, saved);
+        return undefined;
+      }
+      const recovered: Intent = { ...saved, state: "releasing", result };
       await save(file, recovered);
+      if (host.held()) return undefined;
       pending = recovered;
     } finally {
       await release(pending ? "resume" : "pause");
