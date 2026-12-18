@@ -1523,9 +1523,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         >
           {title}
           {thread.remoteAgent && <RemoteAgentBadge agent={thread.remoteAgent} />}
-          {titleState === "finished" && (
-            <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-primary" />
-          )}
           {isRegeneratingTitle ? (
             <span role="status" className="sr-only">
               Regenerating title
@@ -1584,6 +1581,12 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
             </span>
           )}
           {trailingIndicators}
+          {titleState === "finished" && (
+            <span
+              aria-hidden
+              className="size-[calc(6px*var(--ui-scale))] shrink-0 rounded-full bg-primary"
+            />
+          )}
         </div>
       </li>
     );
