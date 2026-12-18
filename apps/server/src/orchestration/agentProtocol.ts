@@ -13,6 +13,9 @@ import { AGENT_PUSH_MESSAGE_PREFIX, DEFAULT_PEER_MESSAGE_LIMITS } from "@t3tools
 
 export { AGENT_PUSH_MESSAGE_PREFIX, isAgentPushMessageId } from "@t3tools/contracts";
 
+// No agent-supplied additions to the assignment or its authority.
+export const resumeAssignment = "Continue the existing assignment within its original scope.";
+
 /** Peer messages a thread takes between instructions from the user or a manager. */
 export const AGENT_PEER_MESSAGE_BUDGET = DEFAULT_PEER_MESSAGE_LIMITS.total;
 /** Of those, how many may come from one sender. Stops two agents ping-ponging. */

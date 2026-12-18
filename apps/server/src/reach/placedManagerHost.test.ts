@@ -6,6 +6,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  TurnId,
   type OrchestrationCommand,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -100,6 +101,14 @@ const fixture = Effect.gen(function* () {
       ...localOnlyRemoteAgents,
       get: (id) =>
         Effect.sync(() => Option.fromNullishOr([record, linked].find((r) => r.threadId === id))),
+      verifyRevision: (target, binding, resume) =>
+        Effect.succeed(
+          resume === true &&
+            target.threadId === linked.threadId &&
+            binding.requestId === "assignment" &&
+            binding.turnId === "completed" &&
+            binding.recipient === manager.id,
+        ),
       send: (target, delivery) =>
         Effect.sync(() => {
           expect(delivery.replyTo).toBe(manager.id);
@@ -172,6 +181,19 @@ const fixture = Effect.gen(function* () {
     change: (patch: Partial<typeof record>) => {
       record = { ...record, ...patch };
     },
+    finishWorker: () => {
+      worker = {
+        ...worker,
+        latestTurn: {
+          turnId: TurnId.make("completed"),
+          state: "completed",
+          requestedAt: TEST_NOW,
+          startedAt: TEST_NOW,
+          completedAt: TEST_NOW,
+          assistantMessageId: null,
+        },
+      };
+    },
     pinWorker: () => {
       worker = { ...worker, pinnedAt: TEST_NOW };
     },
@@ -197,6 +219,48 @@ const fixture = Effect.gen(function* () {
     },
   };
 });
+
+it.effect("rechecks a placed manager's result receipt and child placement before resuming", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const threadId = ThreadId.make("linked-child");
+    const push = "cp-push:linked-child:assignment";
+    const send = (message = "Continue the existing assignment within its original scope.") =>
+      f.call(
+        request({
+          op: "send",
+          input: { threadId, message, replyPath: [manager.id, threadId, manager.id] },
+        }),
+      );
+    f.finishWorker();
+    expect((yield* Effect.result(send()))._tag).toBe("Failure");
+    const inFlight = {
+      messageId: "cp-remote-send:manager:result:" + encodeURIComponent(push),
+      replyTo: "coordinator",
+      sentAt: TEST_NOW,
+      baselineTurnId: null,
+      suppressed: false,
+    };
+    f.change({ inFlight, resultReceipts: [push] });
+    expect((yield* Effect.result(send()))._tag).toBe("Failure");
+    f.change({
+      resultPlacements: {
+        [push]: {
+          threadId,
+          machineId: "linked-worker",
+          peerProjectId: "peer-project",
+          createdAt: TEST_NOW,
+          peerCreatedAt: TEST_NOW,
+        },
+      },
+    });
+    expect((yield* Effect.result(send("Change scope")))._tag).toBe("Failure");
+    yield* send();
+    f.change({ inFlight: { ...inFlight, suppressed: true } });
+    expect((yield* Effect.result(send()))._tag).toBe("Failure");
+    expect(f.sent).toEqual([threadId]);
+  }),
+);
 
 it.effect("rechecks a transient shell timeout without replaying a manager command", () =>
   Effect.gen(function* () {

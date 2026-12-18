@@ -55,7 +55,11 @@ import {
   type RemoteAgentRequest,
 } from "./RemoteAgentStore.ts";
 import type { AgentPhase } from "./agentPhase.ts";
-import { agentPeerMessageId, type agentCreateIds } from "../orchestration/agentProtocol.ts";
+import {
+  agentPeerMessageId,
+  type agentCreateIds,
+  resumeAssignment,
+} from "../orchestration/agentProtocol.ts";
 
 export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("RemoteAgentError", {
   detail: Schema.String,
@@ -328,6 +332,7 @@ export interface RemoteAgentsShape {
   readonly verifyRevision: (
     record: RemoteAgentRecord,
     binding: NonNullable<OrchestrationAgentMessageSource["linkedResult"]>,
+    resume?: boolean,
   ) => Effect.Effect<boolean>;
   readonly stop: (
     record: RemoteAgentRecord,
@@ -683,7 +688,12 @@ const make = Effect.gen(function* () {
             !live.hasPendingUserInput &&
             live.latestTurn?.state === "running" &&
             live.latestTurn.turnId === input.answerTurnId
-          : !isThreadBusy(live);
+          : !isThreadBusy(live) &&
+            (!input.revisionOf ||
+              input.text !== resumeAssignment ||
+              (live.latestTurn?.turnId === input.revisionOf &&
+                live.latestTurn.state === "completed" &&
+                (!live.session || live.session.status === "ready")));
       if (input.revisionOf) {
         const live = yield* verifyRevisionTarget(current);
         if (!checkAvailability(live)) {
@@ -1591,6 +1601,17 @@ const make = Effect.gen(function* () {
         (view.settledAt !== null || view.createdAt !== (latest.peerCreatedAt ?? latest.createdAt))
       )
         return yield* placementChanged();
+      if (
+        input.revisionOf &&
+        input.text === resumeAssignment &&
+        (!isActivePlacement(latest) ||
+          latest.inFlight ||
+          latest.queuedSends.length ||
+          isThreadBusy(view) ||
+          view.latestTurn?.turnId !== input.revisionOf ||
+          view.latestTurn.state !== "completed")
+      )
+        return yield* placementChanged();
       if (managed && !livePlacement(shell, latest)) return yield* placementChanged();
       const request = latest.inFlight;
       const busy = request !== null || isThreadBusy(view);
@@ -1679,7 +1700,7 @@ const make = Effect.gen(function* () {
       )
         return yield* new RemoteAgentError({
           detail:
-            "Could not verify the original worker turn. Nothing was sent or queued. Start a fresh request to continue.",
+            "Could not verify the original worker turn. Nothing was sent or queued. Reconcile the original assignment before continuing.",
         });
       if (answering) {
         // Retry the same command if the peer accepted the reply but the acknowledgment was lost.
@@ -1754,7 +1775,12 @@ const make = Effect.gen(function* () {
       }
       // Completion clears inFlight before the next poll starts the queue.
       // During that gap a new manager request still joins behind the head.
-      if ((busy || latest.queuedSends.length > 0) && !answering) {
+      if (
+        (busy ||
+          latest.queuedSends.length > 0 ||
+          (input.revisionOf && input.text === resumeAssignment)) &&
+        !answering
+      ) {
         if (managed) yield* verifyManagedSend(latest, input.sender.id, managed);
         if (caller) yield* caller.recheck;
         if (input.revisionOf) yield* verifyRevisionTarget(latest);
@@ -1946,13 +1972,18 @@ const make = Effect.gen(function* () {
         );
       }),
     read,
-    verifyRevision: (record, binding) =>
+    verifyRevision: (record, binding, resume) =>
       Effect.gen(function* () {
         if (
           record.state !== "open" ||
           record.handoff ||
           record.stoppingAt ||
           record.waitId ||
+          (resume &&
+            (!isActivePlacement(record) ||
+              record.inFlight ||
+              record.queuedSends.length ||
+              record.creatorThreadId !== binding.recipient)) ||
           !binding.peerCreatedAt ||
           binding.peerCreatedAt !== (record.peerCreatedAt ?? record.createdAt) ||
           binding.machineId !== record.machineId ||
@@ -1981,7 +2012,13 @@ const make = Effect.gen(function* () {
               t.requestId === binding.requestId &&
               t.turnId === binding.turnId &&
               t.state === "completed" &&
-              t.verifiedEdit === true,
+              (resume
+                ? detail.thread.latestTurn?.turnId === t.turnId &&
+                  detail.thread.latestTurn.state === "completed" &&
+                  detail.thread.messages.findLast((m) => m.role === "user")?.id ===
+                    binding.requestId &&
+                  (!detail.thread.session || detail.thread.session.status === "ready")
+                : t.verifiedEdit === true),
           ) === true
         );
       }).pipe(Effect.orElseSucceed(() => false)),

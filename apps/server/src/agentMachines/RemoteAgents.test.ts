@@ -257,6 +257,107 @@ describe("remote revision delivery", () => {
     });
   }
 
+  it.effect("requires the current linked assignment and no hold or outstanding send", () => {
+    const requestId = MessageId.make("assignment");
+    const turnId = input.revisionOf;
+    const binding = {
+      peerCreatedAt: later,
+      machineId: child.machineId,
+      projectId: ProjectId.make(child.peerProjectId),
+      recipient: ThreadId.make(child.creatorThreadId),
+      requestId,
+      turnId,
+    };
+    const { peer, run } = harness(undefined, [{ requestId, turnId, state: "completed" }]);
+    const latestTurn = {
+      turnId,
+      state: "completed" as const,
+      requestedAt: later,
+      startedAt: later,
+      completedAt: later,
+      assistantMessageId: null,
+    };
+    peer.threads.set(child.threadId, { ...live, latestTurn });
+    peer.details.set(child.threadId, {
+      messages: [
+        {
+          id: requestId,
+          role: "user",
+          text: "Verify",
+          turnId,
+          createdAt: later,
+          updatedAt: later,
+          streaming: false,
+          source: { kind: "agent", threadId: binding.recipient },
+        },
+      ],
+    });
+    return run(
+      Effect.gen(function* () {
+        const remote = yield* RemoteAgents;
+        expect(yield* remote.verifyRevision(child, binding)).toBe(false);
+        expect(yield* remote.verifyRevision(child, binding, true)).toBe(true);
+        for (const blocked of [
+          {
+            inFlight: {
+              messageId: "unconfirmed",
+              replyTo: child.creatorThreadId,
+              sentAt: later,
+              baselineTurnId: null,
+              suppressed: false,
+            },
+          },
+          { stoppingAt: later },
+          { waitId: "held" },
+          { creatorThreadId: "other" },
+        ])
+          expect(yield* remote.verifyRevision({ ...child, ...blocked }, binding, true)).toBe(false);
+        peer.threads.set(child.threadId, {
+          ...live,
+          latestTurn: { ...latestTurn, turnId: TurnId.make("newer") },
+        });
+        expect(yield* remote.verifyRevision(child, binding, true)).toBe(false);
+      }),
+    );
+  });
+
+  it.effect("delivers a linked continuation once from its existing queue after a wait", () => {
+    const { peer, run } = harness();
+    const completed = {
+      ...live,
+      latestTurn: {
+        turnId: input.revisionOf,
+        state: "completed" as const,
+        requestedAt: TEST_NOW,
+        startedAt: TEST_NOW,
+        completedAt: TEST_NOW,
+        assistantMessageId: null,
+      },
+    };
+    peer.threads.set(child.threadId, completed);
+    return run(
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const remote = yield* RemoteAgents;
+        yield* store.put(child);
+        const sent = yield* remote.send(child, {
+          ...input,
+          text: "Continue the existing assignment within its original scope.",
+        });
+        expect(sent.queued).toBe(true);
+        const queued = Option.getOrThrow(yield* store.get(child.threadId));
+        yield* remote.startQueued(queued, { ...completed, hasPendingUserInput: true });
+        expect(peer.commands).toHaveLength(0);
+        yield* remote.startQueued(queued, completed);
+        yield* remote.startQueued(queued, completed);
+        expect(peer.commands).toHaveLength(1);
+        expect(Option.getOrThrow(yield* store.get(child.threadId)).inFlight?.messageId).toBe(
+          queued.queuedSends[0]?.messageId,
+        );
+      }),
+    );
+  });
+
   it.effect("keeps an accepted peer revision queued until the current child is free", () => {
     const { peer, run } = harness();
     peer.threads.set(child.threadId, { ...live, hasPendingUserInput: true });

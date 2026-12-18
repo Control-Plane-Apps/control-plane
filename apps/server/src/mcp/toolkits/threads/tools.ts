@@ -1,3 +1,4 @@
+import { resumeAssignment } from "../../../orchestration/agentProtocol.ts";
 import { McpCapabilityUnavailableError, ThreadId, TrimmedNonEmptyString } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as Tool from "effect/unstable/ai/Tool";
@@ -195,8 +196,7 @@ export const AgentMessageResult = Schema.Struct({
 export type AgentMessageResult = typeof AgentMessageResult.Type;
 
 const SendThreadMessageTool = Tool.make("cp_thread_send", {
-  description:
-    'Send a message to another Control Plane thread. The receiving thread sees this as a tool call named after this thread, not as a user prompt. Pass threadId or the exact thread title. Coordinator requests for managed workers go to their manager. Use cp_agent_message for peer coordination only. threadTitle "Assistant" reaches the user\'s Assistant even on a linked machine; the Assistant can also reach any thread on a linked machine.',
+  description: `Send a message to another Control Plane thread. The receiving thread sees this as a tool call named after this thread, not as a user prompt. Pass threadId or the exact thread title. Coordinator requests for managed workers go to their manager. Use cp_agent_message for peer coordination only. After a verified result, if already approved work remains and the blocker cleared, use the exact threadId and message "${resumeAssignment}" once. Check receipts first. Never retry an uncertain send. threadTitle "Assistant" reaches the user's Assistant even on a linked machine; the Assistant can also reach any thread on a linked machine.`,
   parameters: ThreadSendInput,
   success: ThreadSendResult,
   failure: ThreadSendToolError,
