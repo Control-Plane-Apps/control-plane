@@ -1,5 +1,7 @@
 import { managerPhases, decodeRoute } from "./managerPhases.ts";
 import { pendingPhaseClaim } from "./managerPhaseClaim.ts";
+import { boundManagerPlacement } from "../agentMachines/verifiedManagerCreator.ts";
+import { isCapacityShortage } from "../agentMachines/admissionRefill.ts";
 import { AgentAdmission, inspectAdmission } from "../agentMachines/admission.ts";
 /**
  * AgentCompletionReactor - delivers each agent request's result to the thread
@@ -77,6 +79,7 @@ import {
   AGENT_SEND_MESSAGE_PREFIX,
   AGENT_STOP_PREFIX,
   AGENT_PUSH_MESSAGE_PREFIX,
+  capacityWaitId,
   agentDeliveryRetryId,
   agentDeliveryStartId,
   agentPushFailedId,
@@ -338,6 +341,7 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
   input: {
     readonly pushId: string;
     readonly linkedChild?: RemoteAgentRecord;
+    readonly completed?: boolean;
     readonly replyPath: ReadonlyArray<ThreadId>;
     readonly sender: { readonly id: string; readonly title: string };
     readonly text: string;
@@ -346,43 +350,59 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
 ) {
   if (manager.threadId === input.sender.id) return false;
   const child = input.linkedChild;
-  const admit = store.update(manager.threadId, (current) => {
-    if (
-      !sameManager(manager, current) ||
-      current.state !== "open" ||
-      current.stoppingAt ||
-      current.handoff ||
-      current.resultReceipts?.includes(input.pushId)
-    )
-      return current;
-    return {
-      ...current,
-      resultReceipts: [...(current.resultReceipts ?? []), input.pushId],
-      ...(child && {
-        resultPlacements: {
-          ...current.resultPlacements,
-          [input.pushId]: {
-            threadId: child.threadId,
-            machineId: child.machineId,
-            peerProjectId: child.peerProjectId,
-            createdAt: child.createdAt,
-            peerCreatedAt: child.peerCreatedAt ?? child.createdAt,
+  const admit = (worker?: RemoteAgentRecord) =>
+    store.update(manager.threadId, (current) => {
+      if (
+        !sameManager(manager, current) ||
+        current.state !== "open" ||
+        current.stoppingAt ||
+        current.handoff ||
+        current.resultReceipts?.includes(input.pushId)
+      )
+        return current;
+      return {
+        ...current,
+        resultReceipts: [...(current.resultReceipts ?? []), input.pushId],
+        ...(input.completed &&
+          (!worker || boundManagerPlacement(worker, current)) &&
+          current.firstMessageAccepted &&
+          current.firstMessageId &&
+          current.firstMessageId === manager.firstMessageId &&
+          input.replyPath.at(-2) === manager.threadId &&
+          input.replyPath.at(-1) === input.sender.id && {
+            resultAssignments: {
+              ...current.resultAssignments,
+              [input.pushId]: {
+                assignment: current.firstMessageId,
+                child: ThreadId.make(input.sender.id),
+              },
+            },
+          }),
+        ...(child && {
+          resultPlacements: {
+            ...current.resultPlacements,
+            [input.pushId]: {
+              threadId: child.threadId,
+              machineId: child.machineId,
+              peerProjectId: child.peerProjectId,
+              createdAt: child.createdAt,
+              peerCreatedAt: child.peerCreatedAt ?? child.createdAt,
+            },
           },
-        },
-      }),
-      queuedSends: [
-        ...current.queuedSends,
-        {
-          messageId: `cp-remote-send:${manager.threadId}:result:${encodeURIComponent(input.pushId)}`,
-          sender: input.sender,
-          replyPath: input.replyPath,
-          text: input.text,
-          replyTo: current.creatorThreadId,
-          queuedAt: input.createdAt,
-        },
-      ],
-    };
-  });
+        }),
+        queuedSends: [
+          ...current.queuedSends,
+          {
+            messageId: `cp-remote-send:${manager.threadId}:result:${encodeURIComponent(input.pushId)}`,
+            sender: input.sender,
+            replyPath: input.replyPath,
+            text: input.text,
+            replyTo: current.creatorThreadId,
+            queuedAt: input.createdAt,
+          },
+        ],
+      };
+    });
   // Lifecycle dispatch may already have passed its idle check. Wait for its
   // commit, then take the child lock only in manager-to-worker order.
   const saved = yield* withRemoteAgentLock(
@@ -393,7 +413,7 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
       const received = latest.resultReceipts?.includes(input.pushId);
       if (!received && (latest.state !== "open" || latest.stoppingAt || latest.handoff))
         return Option.none<RemoteAgentRecord>();
-      if (!child) return received ? Option.some(latest) : yield* admit;
+      if (!child) return received ? Option.some(latest) : yield* admit();
       const request = child.inFlight;
       if (child.threadId !== input.sender.id || child.manager || !request)
         return Option.none<RemoteAgentRecord>();
@@ -422,7 +442,7 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
             current.inFlight.answeredPeerMessageId !== request.answeredPeerMessageId
           )
             return Option.none<RemoteAgentRecord>();
-          return received ? Option.some(latest) : yield* admit;
+          return received ? Option.some(latest) : yield* admit(current);
         }),
       );
     }),
@@ -730,6 +750,7 @@ export const make = Effect.gen(function* () {
     if (manager && Option.isSome(remoteStore) && !managerResultBlocked(manager, pushId)) {
       const queued = yield* queueManagerResult(remoteStore.value, engine, manager, {
         pushId,
+        completed: result.outcome.kind === "finished" && owed.replyTo === manager.threadId,
         replyPath: [
           ...(owed.replyPath ?? (manager.threadId === owed.replyTo ? [owed.replyTo] : [])),
           agentThreadId,
@@ -1023,7 +1044,28 @@ export const make = Effect.gen(function* () {
         const deferred = head.deferredSequence;
         if (deferred !== null && cooling.has(head.messageId)) return;
         const id = deferred !== null ? REGISTRY_RETRY_PREFIX + deferred : commandId(head.messageId);
-        yield* startDelivery(head, id, createdAt, followers);
+        yield* startDelivery(head, id, createdAt, followers).pipe(
+          Effect.tapError((error) =>
+            error._tag === "AgentCapacityDeferred" &&
+            (isCapacityShortage(error.detail) || error.detail === "capacity controller: unsafe") &&
+            (head.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX) ||
+              (head.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) &&
+                head.source?.kind === "agent" &&
+                head.source.replyTo)) &&
+            !head.started
+              ? appendActivity({
+                  id: capacityWaitId(head.messageId),
+                  threadId: recipientId,
+                  kind: "agent-results.capacity-deferred",
+                  tone: "info",
+                  summary: "Agent delivery waiting for capacity",
+                  detail: error.detail,
+                  messageId: head.messageId,
+                  createdAt,
+                })
+              : Effect.void,
+          ),
+        );
         if (head.started) {
           cooling.add(head.messageId);
           yield* Effect.sleep("5 seconds").pipe(

@@ -77,6 +77,7 @@ const harness = (
     afterDispatch?: () => Effect.Effect<void>;
     afterWorkspace?: () => void;
     afterShell?: (machineId: string) => void;
+    coordinator?: () => ThreadId | undefined;
   },
   agentTurns?: OrchestrationThreadDetailPage["agentTurns"],
 ) => {
@@ -114,7 +115,13 @@ const harness = (
                 Effect.tap(() => Effect.sync(() => options.afterShell?.(args[0]))),
                 Effect.map((shell) => ({
                   ...shell,
-                  projects: shell.projects.map((project) => ({ ...project, assistant: null })),
+                  projects: shell.projects.map((project) => {
+                    const coordinatorThreadId = options.coordinator?.();
+                    return {
+                      ...project,
+                      assistant: coordinatorThreadId ? { coordinatorThreadId } : null,
+                    };
+                  }),
                 })),
               ),
           })
@@ -322,6 +329,49 @@ describe("remote revision delivery", () => {
       }),
     );
   });
+
+  for (const change of ["pinned", "promoted"] as const)
+    it.effect(`refuses a directly managed worker ${change} after queueing before dispatch`, () => {
+      const completed = {
+        ...live,
+        latestTurn: {
+          turnId: input.revisionOf,
+          state: "completed" as const,
+          requestedAt: TEST_NOW,
+          startedAt: TEST_NOW,
+          completedAt: TEST_NOW,
+          assistantMessageId: null,
+        },
+      };
+      let queued = false;
+      let reads = 0;
+      const { peer, run } = harness({
+        bare: true,
+        coordinator: () => (change === "promoted" && reads > 1 ? live.id : undefined),
+        afterShell: () => {
+          if (queued && ++reads === 1 && change === "pinned")
+            peer.threads.set(child.threadId, { ...completed, pinnedAt: later });
+        },
+      });
+      peer.threads.set(child.threadId, completed);
+      return run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          yield* store.put(child);
+          yield* remote.send(child, {
+            ...input,
+            text: "Continue the existing assignment within its original scope.",
+          });
+          const pending = Option.getOrThrow(yield* store.get(child.threadId));
+          queued = true;
+          const result = yield* Effect.result(remote.startQueued(pending, completed));
+          expect(peer.commands).toEqual([]);
+          expect(result._tag).toBe("Failure");
+          expect(Option.getOrThrow(yield* store.get(child.threadId))).toEqual(pending);
+        }),
+      );
+    });
 
   it.effect("delivers a linked continuation once from its existing queue after a wait", () => {
     const { peer, run } = harness();

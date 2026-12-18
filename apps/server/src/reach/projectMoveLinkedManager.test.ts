@@ -43,7 +43,7 @@ import { AgentCreateLockLive } from "./placedManagerHost.ts";
 import { reachRouteLayer } from "./route.ts";
 import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
 import { RemoteAgentStore, RemoteAgentStoreLive } from "../agentMachines/RemoteAgentStore.ts";
-import { makeRecord } from "../agentMachines/testFixtures.ts";
+import { fixtureCapacityHost, makeRecord } from "../agentMachines/testFixtures.ts";
 import { ServerConfig } from "../config.ts";
 import { agentPushId } from "../orchestration/agentProtocol.ts";
 import { AgentLineage } from "../orchestration/agentLineage.ts";
@@ -85,7 +85,7 @@ class MoveApi extends HttpApi.make("environment").add(EnvironmentOrchestrationHt
 const coordinator = ThreadId.make("coordinator");
 const manager = ThreadId.make("manager");
 const child = ThreadId.make("child");
-const scenario = (withChild = true) =>
+const scenario = (withChild = true, completed = false) =>
   Effect.gen(function* () {
     const origin = ProjectId.make("old-project"),
       target = ProjectId.make("new-project"),
@@ -163,7 +163,7 @@ const scenario = (withChild = true) =>
           Layer.provide(OrchestrationEventStoreLive),
           Layer.provide(OrchestrationCommandReceiptRepositoryLive),
           Layer.provide(RepositoryIdentityResolver.layer),
-          Layer.provideMerge(admissionLayer),
+          Layer.provideMerge(admissionLayer.pipe(Layer.provide(fixtureCapacityHost))),
           Layer.provideMerge(persistence),
         );
         const foundation = Layer.mergeAll(
@@ -423,6 +423,26 @@ const scenario = (withChild = true) =>
         },
       });
       yield* guest.fixture.setSession(id, "running", TurnId.make("task-" + id));
+      if (completed) {
+        const result = {
+          threadId: id,
+          turnId: TurnId.make("task-" + id),
+          messageId: MessageId.make("result-" + id),
+        };
+        yield* guest.fixture.dispatch({
+          ...result,
+          type: "thread.message.assistant.delta",
+          commandId: CommandId.make("delta-" + id),
+          delta: "Finished",
+          createdAt: yield* guest.fixture.now,
+        });
+        yield* guest.fixture.dispatch({
+          ...result,
+          type: "thread.message.assistant.complete",
+          commandId: CommandId.make("complete-" + id),
+          createdAt: yield* guest.fixture.now,
+        });
+      }
       yield* guest.fixture.setSession(id, "ready");
       yield* src.store.put(
         makeRecord({
@@ -435,6 +455,7 @@ const scenario = (withChild = true) =>
           peerProjectId: workerProject,
           createdAt,
           manager: id === manager,
+          ...(id === manager ? { firstMessageId: "cp-agent-message:" + suffix } : {}),
         }),
       );
     }
@@ -588,10 +609,26 @@ it.live("reports a transferred manager's completion once across reconnect", () =
 );
 
 for (const direction of ["transfer", "rollback"] as const) {
-  it.live(`blocks linked manager ${direction} after settlement without proven forwarding`, () =>
+  it.live(`rejects a settled manager without a final reply on ${direction}`, () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { src, dst, guest, transfer, ownership } = yield* scenario(false);
+        const { src, dst, transfer, ownership } = yield* scenario(false);
+        const rollback = direction === "rollback";
+        if (rollback) expect((yield* transfer)?.phase).toBe("active");
+        yield* (rollback ? dst : src).settleManager;
+        const before = yield* ownership;
+        const rejected = rollback
+          ? yield* Effect.flip(src.manage("rollback"))
+          : yield* Effect.flip(transfer);
+        expect(rejected.detail).toMatch(/settled linked manager/i);
+        expect(yield* ownership).toEqual(before);
+      }),
+    ),
+  );
+  it.live(`verifies settled manager forwarding on ${direction} without waking it`, () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { src, dst, guest, transfer, ownership } = yield* scenario(false, true);
         const rollback = direction === "rollback";
         if (rollback) expect((yield* transfer)?.phase).toBe("active");
         const owner = rollback ? dst : src;
@@ -608,11 +645,29 @@ for (const direction of ["transfer", "rollback"] as const) {
         expect((rollback ? before.destination : before.source).records).toMatchObject([
           { threadId: manager, manager: true, state: "settled" },
         ]);
-        const rejected = rollback
-          ? yield* Effect.flip(src.manage("rollback"))
-          : yield* Effect.flip(transfer);
-        expect(rejected.detail).toMatch(/settled linked manager/i);
-        expect(yield* ownership).toEqual(before);
+        const events = guest.sql`SELECT sequence FROM orchestration_events WHERE stream_id=${manager}`;
+        const original = yield* events;
+        if (!rollback) {
+          expect((yield* transfer)?.phase).toBe("active");
+          expect((yield* ownership).source.routes).toMatchObject([
+            { thread_id: manager, worker_id: guest.machine },
+          ]);
+          expect(
+            yield* guest.sql`SELECT * FROM worker_return_routes WHERE thread_id=${manager}`,
+          ).toMatchObject([
+            {
+              origin: src.machine,
+              destination: dst.machine,
+              home: "old-project",
+              target: "new-project",
+            },
+          ]);
+          expect(Option.getOrThrow(yield* dst.store.get(manager)).state).toBe("settled");
+        }
+        expect((yield* src.manage("rollback")).coordinatorMove?.phase).toBe("rolled-back");
+        expect(Option.getOrThrow(yield* src.store.get(manager)).state).toBe("settled");
+        expect(yield* dst.store.listForMove).toEqual([]);
+        expect(yield* events).toEqual(original);
       }),
     ),
   );
@@ -630,7 +685,7 @@ for (const [problem, id, change, reason] of [
     "held manager",
     manager,
     { waitId: "pending-handoff" },
-    /^The linked worker has no verified completed outcome\.$/,
+    /linked worker manager needs a completed turn/,
   ],
   ["nested manager", child, { manager: true }, /return route|manager/],
 ] as const) {
@@ -646,3 +701,163 @@ for (const [problem, id, change, reason] of [
     ),
   );
 }
+
+it.live("rejects a settled manager after its grant is revoked", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { src, guest, ownership, transfer } = yield* scenario(false);
+      yield* src.settleManager;
+      yield* guest.fixture.dispatch({
+        type: "thread.unpin",
+        threadId: manager,
+        commandId: CommandId.make("revoke"),
+      });
+      const before = yield* ownership;
+      expect((yield* Effect.flip(transfer)).detail).toMatch(/grant|manager/);
+      expect(yield* ownership).toEqual(before);
+    }),
+  ),
+);
+
+for (const startReceipt of [true, false]) {
+  it.live(
+    startReceipt
+      ? "rejects an empty worker with a conflicting start receipt"
+      : "retains an unstarted create as inert history through move and rollback",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { src, dst, guest, transfer, ownership } = yield* scenario(false);
+          const id = ThreadId.make("empty");
+          const projectId = ProjectId.make("worker-project");
+          const suffix = coordinator + ":unstarted";
+          const createdAt = yield* guest.fixture.now;
+          yield* guest.fixture.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cp-agent-create:" + suffix),
+            threadId: id,
+            projectId,
+            title: id,
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdAt,
+          });
+          const record = makeRecord({
+            threadId: id,
+            homeProjectId: "old-project",
+            peerProjectId: projectId,
+            machineId: guest.machine,
+            creatorThreadId: coordinator,
+            state: "pending",
+            createAttempted: true,
+            firstMessageId: "cp-agent-message:" + suffix,
+            createdAt: "2026-01-01T00:00:00.123Z",
+          });
+          yield* src.store.put(record);
+          yield* Effect.flip(transfer);
+          yield* guest.fixture.dispatch({
+            type: "thread.settle",
+            threadId: id,
+            // Use a command ID collision to produce a durable receipt without a turn.
+            commandId: CommandId.make(startReceipt ? "cp-agent-start:" + suffix : "settle-empty"),
+          });
+          if (startReceipt) {
+            const before = yield* ownership;
+            expect((yield* Effect.flip(transfer)).detail).toMatch(/start receipts/);
+            expect(yield* ownership).toEqual(before);
+            return;
+          }
+          for (const change of [
+            { firstMessageId: record.firstMessageId + "x" },
+            { peerCreatedAt: "wrong" },
+            { stoppingAt: createdAt },
+            { firstMessageAccepted: true },
+          ]) {
+            yield* src.store.put({ ...record, ...change });
+            const before = yield* ownership;
+            yield* Effect.flip(transfer);
+            expect(yield* ownership).toEqual(before);
+          }
+          yield* src.store.put(record);
+          expect((yield* transfer)?.phase).toBe("active");
+          const inert = {
+            threadId: id,
+            state: "lost",
+            unstartedMove: true,
+            firstMessageId: record.firstMessageId,
+          };
+          expect(Option.getOrThrow(yield* dst.store.get(id))).toMatchObject(inert);
+          yield* (yield* dst.bridge).pollOnce;
+          expect((yield* src.manage("rollback")).coordinatorMove?.phase).toBe("rolled-back");
+          expect(Option.getOrThrow(yield* src.store.get(id))).toMatchObject(inert);
+          expect(
+            yield* guest.sql`SELECT event_type FROM orchestration_events WHERE stream_id=${id} ORDER BY sequence`,
+          ).toEqual([{ event_type: "thread.created" }, { event_type: "thread.settled" }]);
+          expect(
+            yield* guest.sql`SELECT * FROM worker_return_routes WHERE thread_id=${id}`,
+          ).toEqual([]);
+        }),
+      ),
+  );
+}
+
+it.live("does not overwrite another placement's manager return route", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { src, guest, ownership, transfer } = yield* scenario(false);
+      yield* src.settleManager;
+      yield* guest.sql`INSERT INTO worker_return_routes
+      (thread_id,worker_project,origin,home,destination,target,move_id)
+      VALUES (${manager},'worker-project','origin','unrelated','target','other','previous')`;
+      const before = yield* ownership;
+      expect((yield* Effect.flip(transfer)).detail).toMatch(/different placement/);
+      expect(yield* ownership).toEqual(before);
+      expect(yield* guest.sql`SELECT move_id FROM worker_return_routes`).toEqual([
+        { move_id: "previous" },
+      ]);
+    }),
+  ),
+);
+
+it.live(
+  "keeps a settled manager's completed child held without installing an active child route",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { src, dst, guest, transfer, ownership } = yield* scenario(true, true);
+        const original = Option.getOrThrow(yield* src.store.get(child));
+        yield* src.store.remove(child);
+        yield* src.settleManager;
+        const held = {
+          ...original,
+          waitId: child + ":1234",
+          firstMessageId: "cp-agent-message:" + manager + ":" + child,
+          createdAt: "2026-01-01T00:00:00.123Z",
+        };
+        yield* src.store.put(held);
+        const before = yield* ownership;
+        yield* Effect.flip(transfer);
+        expect(yield* ownership).toEqual(before);
+        yield* guest.fixture.dispatch({
+          type: "thread.settle",
+          threadId: child,
+          commandId: CommandId.make("settle-child"),
+        });
+        const events = guest.sql`SELECT sequence FROM orchestration_events WHERE stream_id IN (${manager},${child}) ORDER BY sequence`;
+        const history = yield* events;
+        expect((yield* transfer)?.phase).toBe("active");
+        expect((yield* ownership).source.routes).toMatchObject([{ thread_id: manager }]);
+        expect(yield* guest.sql`SELECT thread_id FROM worker_return_routes`).toEqual([
+          { thread_id: manager },
+        ]);
+        const preserved = { state: "open", waitId: held.waitId, preservedMoveWaitId: held.waitId };
+        expect(Option.getOrThrow(yield* dst.store.get(child))).toMatchObject(preserved);
+        expect((yield* src.manage("rollback")).coordinatorMove?.phase).toBe("rolled-back");
+        expect(Option.getOrThrow(yield* src.store.get(child))).toMatchObject(preserved);
+        expect(yield* events).toEqual(history);
+      }),
+    ),
+);

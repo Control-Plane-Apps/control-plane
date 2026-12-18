@@ -369,7 +369,22 @@ const exerciseMove = (firstOffice: string, nextOffice: string, awake: boolean) =
         const settled = ThreadId.make("settled-worker");
         const attachWorker = (host: typeof src, home: ProjectId, id: ThreadId, execution = guest) =>
           Effect.gen(function* () {
-            yield* execution.fixture.createThread(workerProject, id, "Worker");
+            yield* execution.fixture.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make("cp-agent-create:" + coordinator + ":" + id),
+              threadId: id,
+              projectId: workerProject,
+              title: "Worker",
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex"),
+                model: "gpt-5-codex",
+              },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              createdAt: yield* execution.fixture.now,
+            });
             const begin = execution.fixture.dispatch({
               type: "thread.turn.start",
               runtimeMode: "full-access",
@@ -378,7 +393,7 @@ const exerciseMove = (firstOffice: string, nextOffice: string, awake: boolean) =
               commandId: CommandId.make("prompt-" + id),
               createdAt: yield* execution.fixture.now,
               message: {
-                messageId: MessageId.make("cp-agent-message:" + id),
+                messageId: MessageId.make("cp-agent-message:" + coordinator + ":" + id),
                 role: "user",
                 text: "Synthetic task",
                 attachments: [],
@@ -486,7 +501,23 @@ const exerciseMove = (firstOffice: string, nextOffice: string, awake: boolean) =
           endedAt: yield* src.fixture.now,
           waitId,
         };
-        yield* src.store.put(settledRecord);
+        const legacy = {
+          ...Option.getOrThrow(yield* src.store.get(settled)),
+          waitId,
+          firstMessageId: "cp-agent-message:" + coordinator + ":" + settled,
+        };
+        for (const invalid of [
+          { ...legacy, firstMessageId: "cp-agent-message:coordinator:other" },
+          { ...legacy, peerCreatedAt: "wrong" },
+          { ...legacy, creatorThreadId: "other" },
+          { ...legacy, firstMessageId: "" },
+        ]) {
+          expect(
+            (yield* Effect.result(verifyMoveWaits(src.reach, [invalid], src.machine, origin)))._tag,
+          ).toBe("Failure");
+        }
+        const transported = awake ? legacy : settledRecord;
+        yield* src.store.put(transported);
         yield* verifyMoveWaits(src.reach, [settledRecord], src.machine, origin);
         const checked = (yield* src.manage("preflight")).coordinatorMove;
         expect(checked?.ready, checked?.detail).toBe(true);
@@ -497,12 +528,18 @@ const exerciseMove = (firstOffice: string, nextOffice: string, awake: boolean) =
           worker,
         ]);
         expect(Option.getOrThrow(yield* dst.store.get(settled))).toMatchObject({
-          state: "settled",
+          state: transported.state,
           waitId,
           preservedMoveWaitId: waitId,
           inFlight: null,
           queuedSends: [],
         });
+        expect(
+          yield* guest.sql`SELECT 1 FROM worker_return_routes WHERE thread_id=${settled}`,
+        ).toEqual([]);
+        expect(
+          yield* src.sql`SELECT 1 FROM project_move_agent_relays WHERE thread_id=${settled}`,
+        ).toEqual([]);
         const reply = {
           threadId: worker,
           projectId: workerProject,
@@ -718,7 +755,7 @@ const exerciseMove = (firstOffice: string, nextOffice: string, awake: boolean) =
         expect(rolledBack?.phase, rolledBack?.detail).toBe("rolled-back");
         expect(yield* dst.store.listForMove).toHaveLength(0);
         expect(Option.getOrThrow(yield* src.store.get(settled))).toMatchObject({
-          state: "settled",
+          state: transported.state,
           waitId,
           preservedMoveWaitId: waitId,
           inFlight: null,

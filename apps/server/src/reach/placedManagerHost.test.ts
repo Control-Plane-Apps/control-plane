@@ -1,3 +1,4 @@
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
@@ -27,6 +28,11 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { callManagerHome } from "../mcp/toolkits/agents/placedManagerClient.ts";
 import { AgentListResult } from "../mcp/toolkits/agents/tools.ts";
 import { unlinkedReach, type ReachShape } from "./Reach.ts";
+import {
+  agentDeliveryStartId,
+  capacityWaitId,
+  followUpMessage,
+} from "../orchestration/agentProtocol.ts";
 import { AgentLineage } from "../orchestration/agentLineage.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -69,7 +75,7 @@ const fixture = Effect.gen(function* () {
   let record = makeRecord({ threadId: manager.id, manager: true });
   let live = manager;
   let timeouts = 0;
-  const linked = makeRecord({
+  let linked = makeRecord({
     threadId: "linked-child",
     machineId: "linked-worker",
     creatorThreadId: manager.id,
@@ -173,6 +179,32 @@ const fixture = Effect.gen(function* () {
     });
   return {
     commands,
+    sql: yield* SqlClient.SqlClient.pipe(Effect.provide(context)),
+    recoverWorker: (id: string) => {
+      linked = { ...linked, recoveredRequestId: id };
+    },
+    finishChild: () => {
+      local[0] = {
+        ...child,
+        latestTurn: {
+          turnId: TurnId.make("done"),
+          state: "completed",
+          requestedAt: TEST_NOW,
+          startedAt: TEST_NOW,
+          completedAt: TEST_NOW,
+          assistantMessageId: null,
+        },
+        session: {
+          threadId: child.id,
+          status: "ready",
+          providerName: "codex",
+          runtimeMode: child.runtimeMode,
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: TEST_NOW,
+        },
+      };
+    },
     call,
     sent,
     failReads: (count: number) => {
@@ -220,47 +252,127 @@ const fixture = Effect.gen(function* () {
   };
 });
 
-it.effect("rechecks a placed manager's result receipt and child placement before resuming", () =>
+it.effect("requires the local worker wait and later admission for the exact assignment", () =>
   Effect.gen(function* () {
     const f = yield* fixture;
-    const threadId = ThreadId.make("linked-child");
-    const push = "cp-push:linked-child:assignment";
-    const send = (message = "Continue the existing assignment within its original scope.") =>
-      f.call(
-        request({
-          op: "send",
-          input: { threadId, message, replyPath: [manager.id, threadId, manager.id] },
-        }),
-      );
-    f.finishWorker();
-    expect((yield* Effect.result(send()))._tag).toBe("Failure");
-    const inFlight = {
-      messageId: "cp-remote-send:manager:result:" + encodeURIComponent(push),
-      replyTo: "coordinator",
-      sentAt: TEST_NOW,
-      baselineTurnId: null,
-      suppressed: false,
-    };
-    f.change({ inFlight, resultReceipts: [push] });
-    expect((yield* Effect.result(send()))._tag).toBe("Failure");
+    const { sql } = f;
+    const assignment = "cp-send:child:queued";
+    const push = "cp-push:child:" + assignment;
+    const path = [manager.id, child.id];
+    f.finishChild();
     f.change({
-      resultPlacements: {
-        [push]: {
-          threadId,
-          machineId: "linked-worker",
-          peerProjectId: "peer-project",
-          createdAt: TEST_NOW,
-          peerCreatedAt: TEST_NOW,
-        },
+      resultReceipts: [push],
+      inFlight: {
+        messageId: "cp-remote-send:manager:result:" + encodeURIComponent(push),
+        replyTo: "coordinator",
+        replyPath: path,
+        sentAt: TEST_NOW,
+        baselineTurnId: null,
+        suppressed: false,
       },
     });
-    expect((yield* Effect.result(send("Change scope")))._tag).toBe("Failure");
-    yield* send();
-    f.change({ inFlight: { ...inFlight, suppressed: true } });
-    expect((yield* Effect.result(send()))._tag).toBe("Failure");
-    expect(f.sent).toEqual([threadId]);
+    yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
+      VALUES('child','done',${assignment},'completed',${TEST_NOW},'[]')`;
+    yield* sql`INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,command_id,actor_kind,payload_json,metadata_json)
+      VALUES('sent','thread','child',1,'thread.message-sent',${TEST_NOW},'send','server',
+        json_object('messageId',${assignment},'source',json_object('threadId','manager','replyTo','manager')),'{}')`;
+    const receipt = (
+      id: string,
+      seq: number,
+    ) => sql`INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
+      VALUES(${id},'thread','child',${TEST_NOW},${seq},'accepted')`;
+    yield* receipt("send", 1);
+    yield* receipt(capacityWaitId("other"), 2);
+    yield* receipt(agentDeliveryStartId("other"), 3);
+    const send = f.call(
+      request({
+        op: "send",
+        input: {
+          threadId: child.id,
+          message: followUpMessage("capacity-ready"),
+          replyPath: [...path, manager.id],
+        },
+      }),
+    );
+    expect((yield* Effect.result(send))._tag).toBe("Failure");
+    yield* receipt(capacityWaitId(assignment), 4);
+    expect((yield* Effect.result(send))._tag).toBe("Failure");
+    expect(f.commands).toHaveLength(0);
+    yield* receipt(agentDeliveryStartId(assignment), 5);
+    yield* send;
+    expect(f.commands).toMatchObject([{ type: "thread.message.user.append", threadId: child.id }]);
   }),
 );
+
+for (const explicit of [false, true])
+  it.effect(
+    `rechecks a placed manager result receipt and child placement (explicit: ${explicit})`,
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        const threadId = ThreadId.make("linked-child");
+        const push = "cp-push:linked-child:assignment";
+        const send = (message = "Continue the existing assignment within its original scope.") =>
+          f.call(
+            request({
+              op: "send",
+              input: { threadId, message, replyPath: [manager.id, threadId, manager.id] },
+            }),
+          );
+        f.finishWorker();
+        expect((yield* Effect.result(send()))._tag).toBe("Failure");
+        const inFlight = {
+          messageId: "cp-remote-send:manager:result:" + encodeURIComponent(push),
+          replyTo: "coordinator",
+          sentAt: TEST_NOW,
+          baselineTurnId: null,
+          suppressed: false,
+          replyPath: [manager.id, threadId],
+        };
+        f.change({ inFlight, resultReceipts: [push] });
+        expect((yield* Effect.result(send()))._tag).toBe("Failure");
+        f.change({
+          resultPlacements: {
+            [push]: {
+              threadId,
+              machineId: "linked-worker",
+              peerProjectId: "peer-project",
+              createdAt: TEST_NOW,
+              peerCreatedAt: TEST_NOW,
+            },
+          },
+        });
+        expect((yield* Effect.result(send("Change scope")))._tag).toBe("Failure");
+        expect((yield* Effect.result(send()))._tag).toBe("Failure");
+        f.recoverWorker("another-assignment");
+        expect((yield* Effect.result(send()))._tag).toBe("Failure");
+        if (!explicit) {
+          f.recoverWorker("assignment");
+          yield* send();
+        } else {
+          const path = [manager.id, threadId, manager.id, threadId];
+          const repeated = f.call(
+            request({
+              op: "send",
+              input: {
+                threadId,
+                message: followUpMessage("capacity-ready"),
+                replyPath: [...path, manager.id],
+              },
+            }),
+          );
+          expect((yield* Effect.result(repeated))._tag).toBe("Failure");
+          f.change({
+            recoveredRequestId: inFlight.messageId,
+            inFlight: { ...inFlight, replyPath: path },
+          });
+          yield* repeated;
+        }
+        f.change({ inFlight: { ...inFlight, suppressed: true } });
+        expect((yield* Effect.result(send()))._tag).toBe("Failure");
+        expect(f.sent).toEqual([threadId]);
+      }),
+  );
 
 it.effect("rechecks a transient shell timeout without replaying a manager command", () =>
   Effect.gen(function* () {

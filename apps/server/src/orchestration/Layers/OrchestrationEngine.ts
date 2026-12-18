@@ -1,7 +1,7 @@
 import { answerClaim, verifyManagedAnswer, type ManagedAnswer } from "../managedClarification.ts";
 import { issuePhaseClaim } from "../managerPhaseClaim.ts";
 import type { PhaseClaim } from "../managerPhaseProvenance.ts";
-import { permitsResultStatusWrite } from "../statusResultGuard.ts";
+import { permitsResultStatusWrite, statusAssignmentAtWrite } from "../statusResultGuard.ts";
 import type { ManagerPhaseApproval } from "@t3tools/contracts";
 import {
   recordPhaseEvent,
@@ -114,6 +114,7 @@ interface CommandEnvelope {
   managerPhaseStart: boolean;
   metadata: OrchestrationDispatchMetadata | undefined;
   manager: ValidatedPlacedManager | undefined;
+  statusPeer: NonNullable<Parameters<OrchestrationEngineShape["dispatch"]>[1]>["statusPeer"];
   remoteManager: RemoteManagerIdentity | undefined;
   agentExecutionRole: "standing" | "manager" | "worker" | undefined;
   agentEstimate: AgentWorkloadEstimate | undefined;
@@ -444,18 +445,34 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             : Option.none();
         const statusCommand =
           envelope.command.type === "project.status.set" ? envelope.command : null;
-        if (
-          statusCommand &&
-          !(yield* permitsResultStatusWrite(sql, commandReadModel, statusCommand).pipe(
-            Effect.orElseSucceed(() => false),
-          ))
-        ) {
-          return yield* new OrchestrationCommandInvariantError({
-            commandType: statusCommand.type,
-            detail:
-              "Cannot verify this result against the current request and unchanged Status row. Leave the board unchanged and review unresolved failures or approvals separately.",
+        const statusGuard = statusCommand
+          ? yield* permitsResultStatusWrite(
+              sql,
+              commandReadModel,
+              statusCommand,
+              statusPlacements,
+              lineage,
+              envelope.statusPeer,
+            ).pipe(
+              Effect.orElseSucceed(
+                () =>
+                  "Could not read delivery or linked machine evidence. Check connectivity before retrying." as const,
+              ),
+            )
+          : true;
+        const staleStatus = (revision = false) =>
+          new OrchestrationCommandInvariantError({
+            commandType: "project.status.set",
+            detail: revision
+              ? "Cannot verify this result. The Status revision, assignment or active delivery changed. Preserve the current row and reconcile the original assignment."
+              : "Cannot verify this result against the current request and unchanged Status row. Check the assignment, delivery receipt, linked machine and row history. Leave newer edits and outstanding approvals in place.",
           });
-        }
+        if (typeof statusGuard === "string")
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: "project.status.set",
+            detail: `Cannot verify this result. ${statusGuard}`,
+          });
+        if (!statusGuard) return yield* staleStatus();
         const verifiedManager = envelope.manager
           ? yield* placedManagerScope(lineage, commandReadModel, probe, envelope.manager)
           : undefined;
@@ -1041,6 +1058,11 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   closeGate = () => db.close();
                 });
               }
+              if (
+                statusGuard !== true &&
+                !(yield* statusGuard.pipe(Effect.orElseSucceed(() => false)))
+              )
+                return yield* staleStatus(true);
               if (verifiedPlacements && statusCommand) {
                 const linked = verifiedPlacements.filter(
                   (row) => row.statusOwnerId && row.creatorPlacement,
@@ -1089,7 +1111,27 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               let nextCommandReadModel = commandReadModel;
 
               for (const nextEvent of eventBases) {
-                const savedEvent = yield* eventStore.append(nextEvent);
+                const assignment =
+                  statusCommand &&
+                  statusGuard === true &&
+                  verifiedPlacements?.some((r) => r.manager) &&
+                  nextEvent.type === "project.status-updated"
+                    ? yield* statusAssignmentAtWrite(
+                        sql,
+                        commandReadModel,
+                        statusCommand,
+                        nextEvent.payload.status,
+                        yield* statusPlacements.pipe(Effect.mapError(() => staleStatus())),
+                      ).pipe(Effect.mapError(() => staleStatus()))
+                    : undefined;
+                const savedEvent = yield* eventStore.append(
+                  assignment
+                    ? {
+                        ...nextEvent,
+                        metadata: { ...nextEvent.metadata, statusAssignment: assignment },
+                      }
+                    : nextEvent,
+                );
                 appendedEventIds.add(savedEvent.eventId);
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
@@ -1334,6 +1376,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         managerPhaseStart: options?.managerPhaseStart === true,
         metadata: options?.metadata,
         manager,
+        statusPeer: options?.statusPeer,
         remoteManager: options?.remoteManager,
         agentExecutionRole: options?.agentExecutionRole,
         agentEstimate: options?.agentEstimate,

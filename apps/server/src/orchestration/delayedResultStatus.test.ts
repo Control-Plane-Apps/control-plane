@@ -1,3 +1,5 @@
+import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
+import { makeStatusCore } from "../mcp/toolkits/agents/statusHandlers.ts";
 import { openMessageQuestions } from "./agentPushes.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
 import { ProviderSessionDirectoryLive } from "../provider/Layers/ProviderSessionDirectory.ts";
@@ -727,4 +729,345 @@ for (const { manager, answered } of [
         Effect.provide(EngineLayer),
       ),
   );
+}
+
+for (const variant of [
+  "direct",
+  "child",
+  "ABA",
+  "recreated",
+  "mixed",
+  "before append",
+  "before append ABA",
+  "before append recreated",
+  "after append edit",
+  "ambiguous linked",
+  "no metadata",
+  "mixed retry",
+  "single retry",
+] as const) {
+  it.effect(`linked manager Status after assignment: ${variant}`, () => {
+    const child = variant === "child";
+    const retry = variant.endsWith("retry");
+    const mixed = variant.startsWith("mixed");
+    const delayed = variant !== "direct" && !child && variant !== "single retry";
+    const peer = makeFakePeer({ agentTurns: true });
+    let afterRead: Effect.Effect<void> = Effect.void;
+    const machines = {
+      ...peer.service,
+      shell: (...args: Parameters<typeof peer.service.shell>) =>
+        peer.service.shell(...args).pipe(
+          Effect.tap(() => afterRead),
+          Effect.map((shell) => ({
+            ...shell,
+            projects: shell.projects.map((p) => ({ ...p, assistant: null })),
+          })),
+        ),
+    };
+    return Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.createProject;
+      const manager = A("remote-1");
+      const writer = A("writer");
+      const reviewer = A("reviewer");
+      yield* f.createThread(writer, "Writer", { createdBy: COORDINATOR });
+      yield* f.createThread(reviewer, "Reviewer", { createdBy: COORDINATOR });
+      const reporter = A("child");
+      const receipt = agentPushId(reporter, "work");
+      const request = M(
+        child
+          ? `cp-remote-send:${manager}:result:${encodeURIComponent(receipt)}`
+          : "cp-agent-message:coordinator:r1",
+      );
+      const turnId = T("remote-turn");
+      const store = yield* RemoteAgentStore;
+      const assignment = M("cp-agent-message:coordinator:r1");
+      const placement = makeRecord({
+        createdAt: NOW,
+        homeProjectId: PROJECT,
+        manager: true,
+        firstMessageId: assignment,
+        firstMessageAccepted: true,
+      });
+      yield* store.put(placement);
+      if (child) {
+        const linkedChild = makeRecord({
+          threadId: reporter,
+          creatorPlacement: {
+            createdAt: NOW,
+            peerCreatedAt: NOW,
+            machineId: placement.machineId,
+            peerProjectId: placement.peerProjectId,
+          },
+          homeProjectId: PROJECT,
+          creatorThreadId: manager,
+          inFlight: {
+            messageId: "work",
+            replyTo: manager,
+            sentAt: NOW,
+            baselineTurnId: null,
+            suppressed: false,
+          },
+        });
+        yield* store.put(linkedChild);
+        assert.isTrue(
+          yield* AgentCompletionReactor.queueManagerResult(
+            store,
+            yield* OrchestrationEngineService,
+            placement,
+            {
+              pushId: receipt,
+              linkedChild,
+              completed: true,
+              replyPath: [manager, reporter],
+              sender: { id: reporter, title: "Worker" },
+              text: "Complete",
+              createdAt: NOW,
+            },
+          ),
+        );
+        yield* store.put({
+          ...linkedChild,
+          state: "settled",
+          endedAt: NOW,
+          lastPhase: "completed",
+          inFlight: null,
+        });
+      }
+      const queued = Option.getOrThrow(yield* store.get(manager));
+      if (child) {
+        assert.strictEqual(queued.queuedSends[0]?.messageId, request);
+        assert.deepStrictEqual(queued.resultAssignments?.[receipt], { assignment, child: reporter });
+      }
+      const replyPath = queued.queuedSends[0]?.replyPath ?? [COORDINATOR];
+      yield* store.put({
+        ...queued,
+        lastPhase: "running",
+        queuedSends: [],
+        inFlight: {
+          messageId: request,
+          replyTo: COORDINATOR,
+          sentAt: NOW,
+          baselineTurnId: null,
+          suppressed: false,
+          replyPath,
+        },
+      });
+      const core = yield* makeStatusCore;
+      const write = (id: string, update = false) =>
+        core.set(
+          { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
+          {
+            id: "work",
+            title: "Review",
+            summary: "Review",
+            ...(update && child
+              ? { kind: "waiting" as const, waitingOn: "Offline verification" }
+              : { kind: "in-progress" as const, agents: [manager, update ? reviewer : writer] }),
+          },
+          id,
+        );
+      const remove = core.set(
+        { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
+        { id: "work", kind: "done", remove: true },
+        "remove",
+      );
+      const initial = Option.getOrThrow(yield* store.get(manager));
+      if (variant === "no metadata") yield* store.put({ ...initial, firstMessageAccepted: false });
+      yield* write("initial");
+      if (variant === "no metadata") yield* store.put(initial);
+      if (variant === "ambiguous linked")
+        yield* core.set(
+          { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
+          {
+            id: "another",
+            kind: "in-progress",
+            title: "Other",
+            summary: "Other",
+            agents: [manager],
+          },
+          "other-row",
+        );
+      if (variant.startsWith("before append")) {
+        if (variant === "before append recreated") yield* remove;
+        else yield* write("pre-edit", true);
+        if (variant !== "before append") yield* write("pre-restore");
+      }
+      if (delayed) {
+        yield* f.startTurn(COORDINATOR, M("busy"));
+        yield* f.beginTurn(COORDINATOR, T("busy"));
+      }
+      peer.threads.set(
+        manager,
+        makePeerThread(manager, {
+          createdAt: NOW,
+          pinnedAt: NOW,
+          latestTurn: {
+            turnId,
+            state: "completed",
+            requestedAt: NOW,
+            startedAt: NOW,
+            completedAt: NOW,
+            assistantMessageId: M("reply"),
+          },
+        }),
+      );
+      const common = { turnId, createdAt: NOW, updatedAt: NOW, streaming: false };
+      peer.details.set(manager, {
+        messages: [
+          {
+            ...common,
+            id: request,
+            source: { kind: "agent", threadId: child ? reporter : COORDINATOR, replyPath },
+            role: "user",
+            text: "Review",
+          },
+          { ...common, id: M("reply"), role: "assistant", text: "Complete" },
+        ],
+        activities: [],
+      });
+      yield* Effect.gen(function* () {
+        const completion = yield* AgentCompletionReactor.AgentCompletionReactor;
+        yield* completion.start();
+        const bridge = yield* makeRemoteAgentBridge;
+        yield* bridge.pollOnce;
+        if (delayed) {
+          yield* completion.drain;
+          assert.strictEqual(yield* f.turnStartsOf(pushIdOf(manager, request)), 0);
+          if (mixed) {
+            yield* f.request(writer, M("other"), COORDINATOR);
+            yield* f.finishTurn(writer, T("other"), "Done");
+            yield* completion.drain;
+          } else if (
+            variant === "ABA" ||
+            variant === "recreated" ||
+            variant === "after append edit"
+          ) {
+            if (variant === "recreated") yield* remove;
+            else yield* write("newer", true);
+            if (variant !== "after append edit") yield* write("restore");
+          }
+          yield* f.endTurn(COORDINATOR, T("busy"), "");
+        }
+        yield* completion.drain;
+        if (retry) {
+          yield* f.dispatch({
+            type: "thread.activity.append",
+            threadId: COORDINATOR,
+            commandId: CommandId.make("start-failure"),
+            createdAt: NOW,
+            activity: {
+              id: EventId.make("start-failure"),
+              kind: "provider.turn.start.failed",
+              tone: "error",
+              turnId: null,
+              createdAt: NOW,
+              summary: "Unavailable",
+              payload: { requestId: pushIdOf(manager, request), detail: "Unavailable" },
+            },
+          });
+          yield* completion.drain;
+        }
+      }).pipe(Effect.provide(Layer.mergeAll(RemoteAgentsLive, f.reactorLayer)));
+      assert.strictEqual(yield* f.turnStartsOf(pushIdOf(manager, request)), retry ? 2 : 1);
+      yield* f.beginTurn(COORDINATOR, T("report"));
+      if (mixed)
+        assert.lengthOf(
+          yield* resultBatch(yield* SqlClient.SqlClient)({ messageId: pushIdOf(manager, request) }),
+          2,
+        );
+      const before = yield* core.list(PROJECT);
+      assert.deepStrictEqual(before.statuses.find((r) => r.id === "work")?.agents, [
+        manager,
+        variant === "before append" || variant === "after append edit" ? reviewer : writer,
+      ]);
+      if (delayed) {
+        assert.include(
+          String(yield* Effect.flip(write("stale", true))),
+          mixed ? "multiple results" : "Cannot verify this result",
+        );
+        assert.deepStrictEqual(yield* core.list(PROJECT), before);
+        return;
+      }
+      const original = Option.getOrThrow(yield* store.get(manager));
+      for (const block of [
+        { stoppingAt: NOW },
+        { waitId: "hold" },
+        { manager: false },
+        { machineId: "replacement" },
+        { creatorThreadId: writer },
+        { lastPhase: "waiting_for_approval" as const },
+        { firstMessageAccepted: false },
+        { firstMessageId: "another" },
+        ...(child
+          ? [
+              { resultReceipts: [] },
+              { resultPlacements: {} },
+              { resultAssignments: {} },
+              { resultAssignments: { [receipt]: { assignment: "another", child: reporter } } },
+            ]
+          : []),
+      ]) {
+        yield* store.put({ ...original, ...block });
+        yield* Effect.flip(write(f.nextId("blocked"), true));
+      }
+      yield* store.put(original);
+      afterRead = store.put({ ...original, stoppingAt: NOW }).pipe(Effect.orDie);
+      yield* Effect.flip(write("stopped-during-check", true));
+      afterRead = Effect.void;
+      assert.strictEqual(Option.getOrThrow(yield* store.get(manager)).stoppingAt, NOW);
+      yield* store.put(original);
+      if (child) {
+        const { resultAssignments: _evidence, ...withoutCompletion } = original;
+        yield* store.put(withoutCompletion);
+        yield* Effect.flip(write("missing-completion", true));
+        yield* store.put(original);
+        const prior = Option.getOrThrow(yield* store.get(reporter));
+        for (const block of [
+          { stoppingAt: NOW },
+          { archiveConfirmed: true as const },
+          { waitId: "hold" },
+          { preservedMoveWaitId: "move" },
+          { unreachableSince: NOW },
+          { lastPhase: "failed" as const },
+          { endedAt: null },
+          { creatorThreadId: writer },
+          { creatorPlacement: { ...prior.creatorPlacement!, machineId: "replacement" } },
+        ]) {
+          yield* store.put({ ...prior, ...block });
+          yield* Effect.flip(write(f.nextId("blocked-child"), true));
+        }
+        yield* store.put(prior);
+        afterRead = store.put({ ...prior, machineId: "replacement" }).pipe(Effect.orDie);
+        yield* Effect.flip(write("replaced-child", true));
+        afterRead = Effect.void;
+        yield* store.put(prior);
+      }
+      const shell = peer.threads.get(manager)!;
+      for (const block of [
+        { hasPendingApprovals: true },
+        { pinnedAt: null },
+        { latestTurn: { ...shell.latestTurn!, turnId: T("newer") } },
+      ]) {
+        peer.threads.set(manager, { ...shell, ...block });
+        yield* Effect.flip(write(f.nextId("blocked"), true));
+      }
+      peer.threads.set(manager, shell);
+      assert.deepStrictEqual(yield* core.list(PROJECT), before);
+      yield* write("update", true);
+      const after = yield* core.list(PROJECT);
+      if (child) assert.strictEqual(after.statuses[0]?.waitingOn, "Offline verification");
+      else assert.deepStrictEqual(after.statuses[0]?.agents, [manager, reviewer]);
+      yield* Effect.flip(write("retry", true));
+      assert.deepStrictEqual(yield* core.list(PROJECT), after);
+    }).pipe(
+      Effect.provide(
+        EngineLayer.pipe(
+          Layer.provideMerge(MemoryRemoteAgentStore),
+          Layer.provideMerge(ServerSettingsService.layerTest({})),
+          Layer.provideMerge(Layer.succeed(AgentMachines, machines)),
+        ),
+      ),
+    );
+  });
 }

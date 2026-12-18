@@ -43,6 +43,7 @@ import { resumeBlocker } from "./workspaceResume.ts";
 import { capacityWake } from "./admissionRefill.ts";
 import { findRequested, placeAgent, type PlacementDecision } from "./placement.ts";
 import {
+  managerReport,
   isActivePlacement,
   isThreadBusy,
   remotePhase,
@@ -59,7 +60,7 @@ import type { AgentPhase } from "./agentPhase.ts";
 import {
   agentPeerMessageId,
   type agentCreateIds,
-  resumeAssignment,
+  isContinuation,
 } from "../orchestration/agentProtocol.ts";
 
 export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("RemoteAgentError", {
@@ -533,6 +534,7 @@ const make = Effect.gen(function* () {
 
   const currentRevision = (latest: RemoteAgentRecord, record: RemoteAgentRecord) =>
     sameManagedState(latest, record) &&
+    latest.firstMessageId === record.firstMessageId &&
     latest.state === "open" &&
     !latest.waitId &&
     !latest.stoppingAt &&
@@ -549,20 +551,11 @@ const make = Effect.gen(function* () {
     const shell = yield* machines
       .shell(record.machineId, { fresh: true })
       .pipe(Effect.mapError((error) => unavailable(record.machineLabel, error)));
-    const view = shell.threads.find(
-      (t) => t.id === record.threadId && t.projectId === record.peerProjectId,
-    );
+    const view = livePlacement(shell, record);
     const latest = Option.getOrNull(
       yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
     );
-    if (
-      !view ||
-      view.archivedAt !== null ||
-      view.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
-      !latest ||
-      view.settledAt !== null ||
-      !currentRevision(latest, record)
-    )
+    if (!view || !latest || view.settledAt !== null || !currentRevision(latest, record))
       return yield* placementChanged();
     return view;
   });
@@ -696,7 +689,7 @@ const make = Effect.gen(function* () {
             live.latestTurn.turnId === input.answerTurnId
           : !isThreadBusy(live) &&
             (!input.revisionOf ||
-              input.text !== resumeAssignment ||
+              !isContinuation(input.text) ||
               (live.latestTurn?.turnId === input.revisionOf &&
                 live.latestTurn.state === "completed" &&
                 (!live.session || live.session.status === "ready")));
@@ -831,6 +824,32 @@ const make = Effect.gen(function* () {
         input.origin === "create" ? record.estimate : undefined,
       ).pipe(
         Effect.tapError((error) => {
+          if (
+            error.capacityDeferred &&
+            error.detail !== "stale capacity decision" &&
+            queued &&
+            !input.noResult &&
+            !isRemotePeerRequestId(input.messageId)
+          )
+            return store
+              .update(current.threadId, (latest) => {
+                const head = latest.queuedSends[0];
+                if (
+                  !sameManagedState(latest, current) ||
+                  !head ||
+                  head.messageId !== input.messageId ||
+                  head.capacityDeferred
+                )
+                  return latest;
+                return {
+                  ...latest,
+                  queuedSends: [
+                    { ...head, capacityDeferred: true },
+                    ...latest.queuedSends.slice(1),
+                  ],
+                };
+              })
+              .pipe(Effect.mapError(storeFailed));
           if (!error.turnRefused || !queued || !isRemotePeerRequestId(input.messageId))
             return Effect.void;
           return store
@@ -914,6 +933,7 @@ const make = Effect.gen(function* () {
             state: "open",
             endedAt: null,
             inFlight: request,
+            ...(queued?.capacityDeferred && { recoveredRequestId: input.messageId }),
             ...(!isRemotePeerRequestId(input.messageId)
               ? {
                   peerReceipts:
@@ -1657,7 +1677,13 @@ const make = Effect.gen(function* () {
         (!stored || !samePlacement(stored, record) || !isActivePlacement(stored))
       )
         return yield* placementChanged();
-      if (input.revisionOf && (!stored || !samePlacement(stored, record) || stored.waitId))
+      if (
+        input.revisionOf &&
+        (!stored ||
+          !samePlacement(stored, record) ||
+          stored.firstMessageId !== record.firstMessageId ||
+          stored.waitId)
+      )
         return yield* placementChanged();
       const latest =
         stored?.waitId && stored.machineId === record.machineId
@@ -1702,7 +1728,7 @@ const make = Effect.gen(function* () {
         return yield* placementChanged();
       if (
         input.revisionOf &&
-        input.text === resumeAssignment &&
+        isContinuation(input.text) &&
         (!isActivePlacement(latest) ||
           latest.inFlight ||
           latest.queuedSends.length ||
@@ -1719,6 +1745,7 @@ const make = Effect.gen(function* () {
       // This also finds messages that 0.0.107 delivered before the home updated.
       let answering: string | undefined;
       let answerTurnId: TurnId | undefined;
+      let unverified = "The assignment is no longer the active running turn.";
       if (
         request &&
         !request.suppressed &&
@@ -1740,12 +1767,16 @@ const make = Effect.gen(function* () {
           view.latestTurn?.state === "running" &&
           view.latestTurn.turnId !== request.baselineTurnId
         ) {
+          unverified = "No unanswered question matched this assignment.";
           const prefix = agentPeerMessageId(input.sender.id, latest.threadId, "");
+          // Recovery can stamp sentAt after the question. An exact question is
+          // bound to the assignment and guarded running turn below, irrespective of clocks.
           const [message] = yield* sql<{ message_id: string; assignment: string | null }>`
             SELECT message_id, json_extract(source_json, '$.clarificationOf') AS assignment
             FROM projection_thread_messages
-            WHERE thread_id = ${input.sender.id} AND role = 'user' AND created_at >= ${request.sentAt}
-              AND (${input.requiredAnswer?.question ?? null} IS NULL OR message_id = ${input.requiredAnswer?.question ?? null})
+            WHERE thread_id = ${input.sender.id} AND role = 'user'
+              AND CASE WHEN ${input.requiredAnswer?.question ?? null} IS NULL
+                THEN created_at >= ${request.sentAt} ELSE message_id = ${input.requiredAnswer?.question ?? null} END
               AND instr(message_id, ${prefix}) = 1 AND json_extract(source_json, '$.kind') = 'agent'
               AND json_extract(source_json, '$.threadId') = ${latest.threadId}
             ORDER BY created_at DESC, rowid DESC LIMIT 1
@@ -1772,6 +1803,9 @@ const make = Effect.gen(function* () {
               (detail.thread.createdAt !== view.createdAt || detail.thread.settledAt !== null)
             )
               return yield* placementChanged();
+            unverified = detail
+              ? "The linked machine did not confirm this assignment on the guarded running turn."
+              : "The linked machine did not return turn details.";
             const current = view.latestTurn.turnId;
             if (
               detail &&
@@ -1801,8 +1835,7 @@ const make = Effect.gen(function* () {
           answering !== input.requiredAnswer.question)
       )
         return yield* new RemoteAgentError({
-          detail:
-            "Could not verify the original worker turn. Nothing was sent or queued. Reconcile the original assignment before continuing.",
+          detail: `Could not verify the original worker turn. ${unverified} Nothing was sent or queued. Reconcile the original assignment before continuing.`,
         });
       if (answering) {
         // Retry the same command if the peer accepted the reply but the acknowledgment was lost.
@@ -1888,7 +1921,7 @@ const make = Effect.gen(function* () {
       if (
         (busy ||
           latest.queuedSends.length > 0 ||
-          (input.revisionOf && input.text === resumeAssignment)) &&
+          (input.revisionOf && isContinuation(input.text))) &&
         !answering
       ) {
         if (managed) yield* verifyManagedSend(latest, input.sender.id, managed);
@@ -2136,15 +2169,24 @@ const make = Effect.gen(function* () {
           detail.thread.settledAt !== null ||
           detail.thread.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
           detail.thread.archivedAt !== null ||
-          detail.thread.deletedAt !== null
+          detail.thread.deletedAt !== null ||
+          (resume &&
+            (record.manager
+              ? detail.thread.pinnedAt !== detail.thread.createdAt
+              : detail.thread.pinnedAt != null))
         )
           return false;
         const request = detail.thread.messages.find(
           (m) => m.id === binding.requestId && m.role === "user",
         );
+        const child = resume && managerReport(record, binding.requestId);
         return (
           request?.source?.kind === "agent" &&
-          request.source.threadId === binding.recipient &&
+          (child
+            ? request.source.threadId === child &&
+              request.source.replyPath?.at(-1) === child &&
+              request.source.replyPath.at(-2) === record.threadId
+            : request.source.threadId === binding.recipient) &&
           detail.page?.agentTurns?.some(
             (t) =>
               t.requestId === binding.requestId &&

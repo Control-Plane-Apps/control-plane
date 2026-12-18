@@ -5,6 +5,7 @@ import { ArrowRightIcon, BellIcon, ChevronRightIcon, CornerDownLeftIcon } from "
 import { createContext, use, useState } from "react";
 
 import { cn } from "~/lib/utils";
+import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import type { WorkLogEntry } from "../../session-logic";
 import ChatMarkdown from "../ChatMarkdown";
 import { ProjectFavicon } from "../ProjectFavicon";
@@ -62,6 +63,7 @@ function AskCard({ card, value }: { card: AssistantAskCard; value: AssistantTime
             Asked {onlyTargetLabel ?? `${count} coordinators`}
           </span>
           <span
+            ref={card.answeredCount < count ? observeVisibleAnimation : undefined}
             className={cn("shrink-0 tabular-nums", card.answeredCount < count && "live-tool-shine")}
           >
             {card.answeredCount === 0 && count > 0 ? "Waiting" : `${card.answeredCount} answered`}

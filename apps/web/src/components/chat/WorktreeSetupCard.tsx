@@ -15,7 +15,7 @@ import {
   TerminalIcon,
   XIcon,
 } from "~/icons";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { Spinner } from "~/components/ui/spinner";
@@ -87,20 +87,6 @@ function stageRowClassName(status: WorktreeSetupStage["status"]): string {
   }
 }
 
-/** Same shimmer treatment as the live tool rows in the timeline. */
-function ShimmerOverlay({ children }: { children: ReactNode }) {
-  return (
-    <span
-      aria-hidden
-      className="live-activity-focus pointer-events-none absolute inset-y-0 select-none"
-    >
-      <span className="live-activity-focus-counter block">
-        <span className="live-activity-focus-aligned block text-foreground">{children}</span>
-      </span>
-    </span>
-  );
-}
-
 function headerLabel(snapshot: WorktreeSetupSnapshot): string {
   switch (snapshot.phase) {
     case "running":
@@ -147,10 +133,9 @@ function SetupHeaderRow({
       >
         <span
           ref={running ? observeVisibleAnimation : undefined}
-          className="relative min-w-0 shrink overflow-hidden whitespace-nowrap"
+          className={cn("min-w-0 shrink truncate", running && "live-tool-shine")}
         >
-          <span className="block truncate">{text}</span>
-          {running ? <ShimmerOverlay>{text}</ShimmerOverlay> : null}
+          {text}
         </span>
         {snapshot.branch ? (
           <span className="truncate font-mono text-[0.78125rem] text-muted-foreground">
@@ -202,7 +187,11 @@ function StageRow({
       <span className="flex size-6 shrink-0 items-center justify-center text-icon-muted">
         <StageIcon status={stage.status} />
       </span>
-      <span className="min-w-0 flex-1 truncate">{label}</span>
+      <span className="min-w-0 flex-1">
+        <span className={cn("block w-fit max-w-full truncate", running && "live-tool-shine")}>
+          {label}
+        </span>
+      </span>
       {trailing ? (
         <span className="min-w-0 truncate text-xs text-muted-foreground tabular-nums">
           {trailing}
@@ -212,16 +201,6 @@ function StageRow({
         <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
           {formatDuration(elapsed)}
         </span>
-      ) : null}
-      {running ? (
-        <ShimmerOverlay>
-          <span className="flex min-h-6 items-center gap-1.5 px-0.5 py-0.5">
-            <span className="flex size-6 shrink-0 items-center justify-center">
-              <StageIcon status={stage.status} />
-            </span>
-            <span className="min-w-0 flex-1 truncate">{label}</span>
-          </span>
-        </ShimmerOverlay>
       ) : null}
     </div>
   );

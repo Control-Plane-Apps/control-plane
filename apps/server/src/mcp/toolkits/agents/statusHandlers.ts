@@ -42,6 +42,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Toolkit from "effect/unstable/ai/Toolkit";
 
+import { AgentMachines } from "../../../agentMachines/AgentMachines.ts";
 import { makeStatusPlacements } from "../../../agentMachines/statusPlacements.ts";
 import {
   statusStaleReason,
@@ -199,6 +200,7 @@ export interface StatusWriter {
  */
 export const makeStatusCore = Effect.gen(function* () {
   const placements = yield* makeStatusPlacements;
+  const statusPeer = Option.getOrUndefined(yield* Effect.serviceOption(AgentMachines));
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
   const crypto = yield* Crypto.Crypto;
@@ -332,15 +334,18 @@ export const makeStatusCore = Effect.gen(function* () {
       const key = commandKey ?? (yield* crypto.randomUUIDv4.pipe(Effect.orDie));
       const createdAt = DateTime.formatIso(yield* DateTime.now);
       yield* engine
-        .dispatch({
-          type: "project.status.set",
-          commandId: CommandId.make(`mcp-status:${key}`),
-          projectId,
-          actorThreadId,
-          ...(writer.remoteActor !== undefined ? { remoteActor: writer.remoteActor } : {}),
-          change,
-          createdAt,
-        })
+        .dispatch(
+          {
+            type: "project.status.set",
+            commandId: CommandId.make(`mcp-status:${key}`),
+            projectId,
+            actorThreadId,
+            ...(writer.remoteActor !== undefined ? { remoteActor: writer.remoteActor } : {}),
+            change,
+            createdAt,
+          },
+          statusPeer ? { statusPeer } : undefined,
+        )
         .pipe(Effect.catchCause(changeFailed));
       if (writer.note !== null) {
         yield* noteCoordinator(writer, writer.note, change, createdAt);

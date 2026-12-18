@@ -14,7 +14,12 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { isMoveWaitCandidate, verifyMoveWaits } from "./projectMoveAgentRoutes.ts";
+import {
+  hasUnresolvedCreate,
+  moveRecord,
+  isMoveWaitCandidate,
+  verifyMoveWaits,
+} from "./projectMoveAgentRoutes.ts";
 import { exportAttachment, importAttachment } from "./projectMoveAttachments.ts";
 import { visitMoveReceipts } from "./projectMoveReceipts.ts";
 import { MoveReporter } from "./projectMoveProgress.ts";
@@ -64,15 +69,34 @@ class ProjectMoveDataError extends Data.TaggedError("ProjectMoveDataError")<{
 }> {}
 const fail = (message: string) => new ProjectMoveDataError({ message });
 type LinkedAgent = ProjectMoveBundle["agents"][number];
-// Settled managers can be woken, but only open placements have a verified
-// forwarding route. Moving their registry entry would strand the next callback.
+const heldChildCandidate = (record: LinkedAgent) =>
+  !!record.firstMessageId && isMoveWaitCandidate(record);
+
+// The worker must separately prove the original grant and confirm settlement.
 export const checkManagerForwarding = (agents: readonly LinkedAgent[]) =>
-  agents.some((record) => record.manager && record.state === "settled")
-    ? Effect.fail(fail("Cannot move a settled linked manager without a verified forwarding route."))
+  agents.some(
+    (record) =>
+      record.manager &&
+      record.state === "settled" &&
+      (!record.endedAt ||
+        record.waitId != null ||
+        record.archiveConfirmed ||
+        !record.placementOrigin ||
+        agents.some(
+          (child) =>
+            child.creatorThreadId === record.threadId &&
+            child.state === "open" &&
+            !heldChildCandidate(child),
+        )),
+  )
+    ? Effect.fail(
+        fail("Cannot move a settled linked manager with an unresolved route, hold or open child."),
+      )
     : Effect.void;
 
 const hasPendingAgentWork = (record: LinkedAgent) =>
   record.state === "pending" ||
+  (record.unstartedMove && (record.state !== "lost" || hasUnresolvedCreate(record))) ||
   record.inFlight ||
   record.queuedSends.length ||
   record.handoff ||
@@ -91,11 +115,16 @@ function isManagedChild(
   return (
     coordinator !== null &&
     !record.manager &&
-    record.state === "open" &&
+    (record.state === "open" || record.unstartedMove === true) &&
     record.endedAt === null &&
     manager?.manager === true &&
-    manager.state === "open" &&
-    manager.endedAt === null &&
+    ((manager.state === "open" && manager.endedAt === null) ||
+      (manager.state === "settled" && (record.unstartedMove === true || heldChildCandidate(record)))) &&
+    (!record.creatorPlacement ||
+      (record.creatorPlacement.createdAt === manager.createdAt &&
+        record.creatorPlacement.peerCreatedAt === (manager.peerCreatedAt ?? manager.createdAt) &&
+        record.creatorPlacement.machineId === manager.machineId &&
+        record.creatorPlacement.peerProjectId === manager.peerProjectId)) &&
     manager.creatorThreadId === coordinator &&
     manager.homeProjectId === record.homeProjectId &&
     manager.placementOrigin?.machineId === record.placementOrigin?.machineId &&
@@ -433,6 +462,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
     const agents = (yield* remoteStore.listForMove)
       .filter((record) => record.homeProjectId === id)
       .sort((a, b) => a.threadId.localeCompare(b.threadId))
+      .map(moveRecord)
       .map((record) => ({
         ...record,
         ...(record.waitId != null ? { preservedMoveWaitId: record.waitId } : {}),
@@ -441,7 +471,9 @@ export const makeProjectMoveData = Effect.gen(function* () {
     for (const record of agents) {
       if (hasPendingAgentWork(record))
         return yield* fail(
-          "Wait for linked agent work, holds and handoffs to finish before moving.",
+          record.state === "pending"
+            ? "Review pending linked agent work for " + record.threadId + ". A move needs its original first message ID and no sends, activity or holds."
+            : "Wait for linked agent work, holds and handoffs to finish before moving.",
         );
       if (!record.placementOrigin.machineId)
         return yield* fail("The agent's original coordinator machine is unavailable.");
@@ -782,6 +814,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
         return yield* fail("The transfer must preserve the linked agent hold.");
       if (
         record.homeProjectId !== bundle.project.projectId ||
+        (record.manager && record.creatorThreadId !== bundle.coordinator) ||
         !record.placementOrigin?.machineId ||
         !record.placementOrigin.projectId ||
         hasPendingAgentWork(record) ||
