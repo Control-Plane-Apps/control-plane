@@ -1,4 +1,11 @@
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
+import {
+  SUMMARY_SECTION_LIMIT,
+  groupSummaryWaiting,
+  summaryAgents,
+  summaryPullRequests,
+  summaryWorking,
+} from "@t3tools/client-runtime/state/projectSummary";
 import { EnvironmentId, type ProjectStatus } from "@t3tools/contracts";
 import { useMemo, useState, type ReactNode } from "react";
 import { Linking, Platform, Pressable, ScrollView, View } from "react-native";
@@ -9,14 +16,6 @@ import { AppText as Text } from "../../components/AppText";
 import { ProjectMark } from "../../components/ProjectMark";
 import { useThreadShells } from "../../state/entities";
 import { FloatingHeader, HeaderCircleButton, WorkingDot } from "../status/statusUi";
-import {
-  SUMMARY_PULL_REQUEST_LABEL,
-  firstRows,
-  summaryAgents,
-  summaryPullRequests,
-  summaryWaitingOn,
-  summaryWorking,
-} from "../status/summary.logic";
 import { useTaskPalette, UndoBanner, useUndoNotice } from "../tasks/taskUi";
 import { ShimmeringWorkContent } from "../threads/thread-work-log";
 import { MakeDecisions } from "./MakeDecisions";
@@ -33,8 +32,6 @@ export type AssistantNeedsYouRouteParams = {
   readonly environmentId: string;
 };
 
-const WAITING_ROWS = 3;
-const PULL_REQUEST_ROWS = 4;
 const AGENT_MARKS = 4;
 
 export function AssistantNeedsYouRouteScreen({
@@ -66,17 +63,30 @@ export function AssistantNeedsYouRouteScreen({
     );
   }, [statuses]);
   const waiting = useMemo(
-    () => summaryWaitingOn(statuses.map((entry) => entry.status)),
+    () => groupSummaryWaiting(statuses.map((entry) => entry.status)),
     [statuses],
   );
   // Agents and pull requests come from the threads this phone can see in the
   // Assistant's Projects; boards from other machines carry no thread shells.
+  // Each Project's coordinator is left out of Agents, as on desktop.
   const projectThreads = useMemo(() => {
     const keys = new Set(boards.map((board) => `${board.environmentId}:${board.projectId}`));
-    return threads.filter((thread) => keys.has(`${thread.environmentId}:${thread.projectId}`));
+    const coordinators = new Set(boards.map((board) => String(board.coordinatorThreadId)));
+    return threads.filter(
+      (thread) =>
+        thread.archivedAt === null &&
+        !coordinators.has(String(thread.id)) &&
+        keys.has(`${thread.environmentId}:${thread.projectId}`),
+    );
   }, [boards, threads]);
-  const agents = useMemo(() => summaryAgents(projectThreads), [projectThreads]);
-  const pullRequests = useMemo(() => summaryPullRequests(projectThreads), [projectThreads]);
+  const agents = useMemo(() => summaryAgents(projectThreads, null), [projectThreads]);
+  const pullRequests = useMemo(() => {
+    const all = summaryPullRequests(projectThreads);
+    return {
+      active: all.filter((pullRequest) => pullRequest.active),
+      inactive: all.filter((pullRequest) => !pullRequest.active),
+    };
+  }, [projectThreads]);
   const boardOf = (projectId: string, environment: string) =>
     boards.find((board) => board.projectId === projectId && board.environmentId === environment);
 
@@ -89,12 +99,16 @@ export function AssistantNeedsYouRouteScreen({
 
   const waitingRows = allWaiting
     ? { shown: waiting, more: false }
-    : firstRows(waiting, WAITING_ROWS);
+    : {
+        shown: waiting.slice(0, SUMMARY_SECTION_LIMIT),
+        more: waiting.length > SUMMARY_SECTION_LIMIT,
+      };
   const prRows = allPullRequests
     ? { shown: [...pullRequests.active, ...pullRequests.inactive], more: false }
     : {
-        shown: pullRequests.active.slice(0, PULL_REQUEST_ROWS),
-        more: pullRequests.active.length > PULL_REQUEST_ROWS || pullRequests.inactive.length > 0,
+        shown: pullRequests.active.slice(0, SUMMARY_SECTION_LIMIT),
+        more:
+          pullRequests.active.length > SUMMARY_SECTION_LIMIT || pullRequests.inactive.length > 0,
       };
 
   const marksOf = (list: typeof agents.working) => {
@@ -220,7 +234,7 @@ export function AssistantNeedsYouRouteScreen({
             {prRows.shown.map((pullRequest) => (
               <SummaryRow
                 key={pullRequest.key}
-                label={`${pullRequest.title}, ${SUMMARY_PULL_REQUEST_LABEL[pullRequest.state]}`}
+                label={`${pullRequest.title}, ${pullRequest.label}`}
                 onPress={() => void Linking.openURL(pullRequest.url)}
               >
                 <AppGlyph
@@ -229,7 +243,7 @@ export function AssistantNeedsYouRouteScreen({
                   colorClassName="accent-foreground-secondary"
                 />
                 <RowTitle>{pullRequest.title}</RowTitle>
-                <RowTrailing>{SUMMARY_PULL_REQUEST_LABEL[pullRequest.state]}</RowTrailing>
+                <RowTrailing>{pullRequest.label}</RowTrailing>
               </SummaryRow>
             ))}
             {prRows.more ? <ViewAllRow onPress={() => setAllPullRequests(true)} /> : null}
