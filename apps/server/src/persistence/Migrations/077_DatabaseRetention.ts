@@ -75,10 +75,8 @@ export default Effect.gen(function* () {
     ON thread_provider_history_index(project_id, last_active_at DESC)
   `;
 
-  yield* sql`
-    CREATE INDEX IF NOT EXISTS idx_orchestration_events_occurred_at_seq
-    ON orchestration_events(occurred_at, sequence)
-  `;
+  // No index on orchestration_events(occurred_at, ...): every retention query
+  // filters by stream and is served by idx_orch_events_stream_sequence.
 
   yield* sql`DELETE FROM checkpoint_diff_blobs`;
 });

@@ -242,8 +242,8 @@ describe("DatabaseRetention", () => {
           'idx_orchestration_events_occurred_at_seq'
         )
       `;
+        // The unused occurred_at index is intentionally not created.
         expect(indexes.map((r) => r.name).sort()).toEqual([
-          "idx_orchestration_events_occurred_at_seq",
           "idx_thread_provider_history_project_active",
           "idx_thread_provider_history_thread_active",
           "idx_thread_provider_history_unique_segment",
