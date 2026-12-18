@@ -12,7 +12,6 @@ import { Alert, Pressable, ScrollView, View, type ScrollViewProps } from "react-
 
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
-import { ControlPill } from "../../components/ControlPill";
 import { StatusReplyAction } from "./StatusReplyAction";
 import { StatusRowDetails } from "./StatusRowDetails";
 import { useMinuteNow } from "../../lib/useMinuteNow";
@@ -20,8 +19,8 @@ import { cn } from "../../lib/cn";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useServerConfigs, useThreadShells } from "../../state/entities";
 import { useThreadOutboxMessages } from "../../state/use-thread-outbox";
-import { ShimmeringWorkContent } from "../threads/thread-work-log";
-import { RowSeparator, symbol, UndoBanner, useTaskPalette, useUndoNotice } from "../tasks/taskUi";
+import { symbol, UndoBanner, useTaskPalette, useUndoNotice } from "../tasks/taskUi";
+import { ChatPill, RaisedCard, SectionHeading, WorkingDot } from "./statusUi";
 import {
   ASK_FOR_UPDATE_PROMPT,
   STATUS_GROUP_LABEL,
@@ -134,6 +133,26 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
       return next;
     });
 
+  const renderRow = (status: ProjectStatus, group: StatusGroup) => (
+    <StatusRow
+      project={project}
+      status={status}
+      group={group}
+      now={now}
+      stall={stalls.get(status.id) ?? null}
+      expanded={expanded.has(status.id)}
+      onToggle={() => toggle(status.id)}
+      sending={isRecommendationPending({ status, queuedTexts, sentKeys })}
+      onAnswer={(label) => void answerDecision(status, label)}
+      onReply={(intent) => props.onReply(statusReplyTagFor(status, intent))}
+      onAskForUpdate={() =>
+        props.onReply(statusReplyTagFor(status, "header"), ASK_FOR_UPDATE_PROMPT)
+      }
+      onDone={undo.show}
+      onOpenThread={props.onOpenThread}
+    />
+  );
+
   return (
     <View className="flex-1">
       <ScrollView
@@ -158,48 +177,46 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
             </Text>
           </View>
         ) : (
-          groups.map(({ group, statuses: members }, groupIndex) => (
-            <View key={group}>
-              <View className="flex-row items-center gap-1.5 px-5 pb-2 pt-[18px]">
-                <Text accessibilityRole="header" className="text-[13px] font-t3-semibold">
-                  {STATUS_GROUP_LABEL[group]}
-                </Text>
-                <Text className="flex-1 text-[13px] font-t3-medium tabular-nums text-foreground-tertiary">
-                  {members.length}
-                </Text>
-                {groupIndex === 0 ? props.sectionAction : null}
-              </View>
-              <View className="mx-4 overflow-hidden rounded-[18px] border border-border bg-card">
-                {members.map((status, index) => (
-                  <View key={status.id}>
-                    {index > 0 ? <RowSeparator inset={0} /> : null}
-                    <StatusRow
-                      project={project}
-                      status={status}
-                      group={group}
-                      now={now}
-                      stall={stalls.get(status.id) ?? null}
-                      expanded={expanded.has(status.id)}
-                      onToggle={() => toggle(status.id)}
-                      sending={isRecommendationPending({ status, queuedTexts, sentKeys })}
-                      onAnswer={(label) => void answerDecision(status, label)}
-                      onReply={(intent) => props.onReply(statusReplyTagFor(status, intent))}
-                      onAskForUpdate={() =>
-                        props.onReply(statusReplyTagFor(status, "header"), ASK_FOR_UPDATE_PROMPT)
-                      }
-                      onDone={undo.show}
-                      onOpenThread={props.onOpenThread}
-                    />
+          <View className="gap-6 px-5 pt-2">
+            {groups.map(({ group, statuses: members }, groupIndex) => (
+              <View
+                key={group}
+                className={cn(
+                  group === "needs-you" ? "gap-3" : group === "your-move" ? "gap-2.5" : "gap-1",
+                )}
+              >
+                <View className="flex-row items-center">
+                  <View className="flex-1">
+                    <SectionHeading label={STATUS_GROUP_LABEL[group]} count={members.length} />
                   </View>
-                ))}
+                  {groupIndex === 0 ? props.sectionAction : null}
+                </View>
+                {members.map((status, index) =>
+                  group === "needs-you" && placementIsQuestion(status, group) ? (
+                    <RaisedCard key={status.id} className="gap-2 p-[18px]">
+                      {renderRow(status, group)}
+                    </RaisedCard>
+                  ) : (
+                    <View key={status.id}>
+                      {index > 0 && group === "your-move" ? (
+                        <View className="mb-2.5 h-px bg-border" />
+                      ) : null}
+                      {renderRow(status, group)}
+                    </View>
+                  ),
+                )}
               </View>
-            </View>
-          ))
+            ))}
+          </View>
         )}
       </ScrollView>
       <UndoBanner notice={undo.notice} onDismiss={undo.dismiss} />
     </View>
   );
+}
+
+function placementIsQuestion(status: ProjectStatus, group: StatusGroup): boolean {
+  return status.decision !== undefined && statusReplyPlacement(status, group) === "question";
 }
 
 function StatusRow(props: {
@@ -218,7 +235,6 @@ function StatusRow(props: {
   readonly onOpenThread: (threadId: ThreadId) => void;
 }) {
   const { status, group, now, stall, expanded } = props;
-  const palette = useTaskPalette();
   // Stale only means something for work still expected to move.
   const stale =
     (group === "needs-you" || group === "in-progress") && isStatusStale(status.updatedAt, now);
@@ -241,37 +257,30 @@ function StatusRow(props: {
           accessibilityHint={expanded ? "Collapses the details" : "Shows the details"}
           accessibilityState={{ expanded }}
           onPress={props.onToggle}
-          className={cn(
-            "min-h-11 flex-1 justify-center px-4",
-            asking ? "pt-4" : group === "needs-you" ? "py-3" : "py-[11px]",
-          )}
+          className={cn("min-h-11 flex-1 justify-center", group === "needs-you" && !asking && "py-2")}
           style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
         >
-          <View className="flex-row items-center gap-2">
-            {status.state === "working" && stall === null && !expanded ? (
-              <ShimmeringWorkContent
-                icon="clock"
-                showIcon={false}
-                iconSubtleColor={palette.mutedForeground}
-                label={status.title}
-                textClassName="text-[16px] leading-[22px] font-t3-medium"
-              />
-            ) : (
+          <View className={cn("flex-row gap-2.5", group === "your-move" ? "items-start" : "items-center")}>
+            <View className="min-w-0 flex-1">
               <Text
                 className={cn(
-                  "flex-1 text-[16px] leading-[22px]",
-                  asking
-                    ? "font-t3-semibold"
-                    : group === "queued"
-                      ? "text-foreground-secondary"
-                      : "font-t3-medium",
+                  "text-[17px] leading-[23px]",
+                  asking ? "font-t3-semibold" : group === "queued" && "text-foreground-secondary",
                 )}
               >
                 {status.title}
               </Text>
-            )}
+              {group === "your-move" ? (
+                <Text className="text-[15px] leading-[20px] text-foreground-muted">
+                  {status.action ?? status.summary}
+                </Text>
+              ) : null}
+            </View>
             {questionAge ? (
-              <Text className="text-xs tabular-nums text-foreground-muted">{questionAge}</Text>
+              <Text className="text-[15px] tabular-nums text-foreground-muted">{questionAge}</Text>
+            ) : null}
+            {status.state === "working" && stall === null && group === "in-progress" ? (
+              <WorkingDot />
             ) : null}
             {stall !== null ? (
               <View className="rounded-[5px] bg-danger px-1.5 py-px">
@@ -280,12 +289,12 @@ function StatusRow(props: {
             ) : null}
           </View>
           {group === "waiting" ? (
-            <Text className="pt-1 text-[13px] text-foreground-muted">
+            <Text className="text-[15px] leading-[20px] text-foreground-muted">
               {status.waitingOn ?? status.summary} · {formatElapsed(statusKindSince(status), now)}
             </Text>
           ) : null}
           {!expanded && ((group === "needs-you" && !asking) || stall !== null) ? (
-            <Text className="pt-0.5 text-[14px] leading-[19px] text-foreground-tertiary">
+            <Text className="pt-0.5 text-[15px] leading-[20px] text-foreground-muted">
               {status.summary}
             </Text>
           ) : null}
@@ -310,7 +319,7 @@ function StatusRow(props: {
       </View>
 
       {expanded ? (
-        <View className="gap-2 px-4 pb-3 pt-1">
+        <View className="gap-2 pb-3 pt-1">
           <StatusRowDetails
             source={{
               environmentId: props.project.environmentId,
@@ -323,17 +332,14 @@ function StatusRow(props: {
           />
           {group !== "done" ? (
             <View className="flex-row">
-              <PillButton label="Ask for update" tone="secondary" onPress={props.onAskForUpdate} />
+              <ChatPill label="Ask for update" tone="soft" onPress={props.onAskForUpdate} />
             </View>
           ) : null}
         </View>
       ) : null}
 
       {group === "your-move" ? (
-        <View className="gap-2.5 px-4 pb-4">
-          <Text className="text-[15px] text-foreground-secondary">
-            {status.action ?? status.summary}
-          </Text>
+        <View className="pt-2.5">
           <View className="flex-row items-center gap-1">
             <View className="min-w-0 flex-1">
               <YourMoveActions
@@ -349,24 +355,22 @@ function StatusRow(props: {
         </View>
       ) : null}
       {asking ? (
-        <View className="gap-2.5 px-4 pb-4 pt-2.5">
-          <Text className="text-[15px] leading-[22px] text-foreground-secondary">
+        <View className="gap-2 pt-1">
+          <Text className="text-[16px] leading-[23px] text-foreground-secondary">
             {decision.question}
           </Text>
-          <View className="flex-row items-center gap-1">
-            <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-1.5">
-              <ControlPill
+          <View className="flex-row items-center gap-1 pt-1.5">
+            <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-1">
+              <ChatPill
                 label={props.sending ? "Sending..." : answerLabel}
-                variant="primary"
-                className="max-w-full"
+                tone="primary"
                 disabled={props.sending}
                 accessibilityLabel={`${answerLabel}, the recommended answer to ${status.title}`}
                 onPress={() => props.onAnswer(answerLabel)}
               />
-              <ControlPill
+              <ChatPill
                 label="Other"
-                variant="pill"
-                className="border-0"
+                tone="ghost"
                 accessibilityLabel={`Other, reply to ${status.title}`}
                 onPress={() => props.onReply("answer")}
               />
@@ -375,16 +379,16 @@ function StatusRow(props: {
           </View>
         </View>
       ) : answered !== undefined ? (
-        <View className="gap-2 px-4 pb-3 pt-1">
-          <Text className="text-[17px] text-foreground-muted">{answered.question}</Text>
+        <View className="gap-2 pb-3 pt-1">
+          <Text className="text-[16px] leading-[23px] text-foreground-muted">{answered.question}</Text>
           <View className="flex-row flex-wrap items-center gap-2">
             <Text className={cn("flex-1 text-[14px] text-foreground-muted")}>
               <Text className="font-t3-semibold text-foreground">{answeredLabel(answered)}</Text>{" "}
               {formatStatusAge(answered.answeredAt!, now)}. Waiting on the coordinator.
             </Text>
-            <PillButton
+            <ChatPill
               label="Other"
-              tone="secondary"
+              tone="ghost"
               accessibilityLabel={`Reply to ${status.title}`}
               onPress={() => props.onReply("answer")}
             />
