@@ -12,6 +12,7 @@ import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import type { AgentMachinesShape, PlacementInputs } from "./AgentMachines.ts";
 import { RemoteAgentError, type RemoteAgentsShape } from "./RemoteAgents.ts";
+import { isReportedWait } from "./admissionRefill.ts";
 import { placeAgent } from "./placement.ts";
 import { managerPhases, decodeRoute, encodePhaseValue } from "../orchestration/managerPhases.ts";
 import { agentCreateIds, agentPushId } from "../orchestration/agentProtocol.ts";
@@ -73,6 +74,7 @@ const decodePin = Schema.decodeUnknownEffect(
 );
 interface Pending {
   request_id: string;
+  decision_id: string;
   manager_id: ThreadId;
   next_worker_id: ThreadId;
   coordinator_id: ThreadId;
@@ -87,7 +89,7 @@ interface Pending {
 }
 export function linkedBacklog(
   sql: SqlClient.SqlClient,
-  machines: Pick<AgentMachinesShape, "placementInputs">,
+  machines: Pick<AgentMachinesShape, "placementInputs" | "linkedWaits">,
   remote: Pick<RemoteAgentsShape, "get" | "reserve" | "start" | "recoverStart" | "homeLabel">,
   snapshots: Pick<ProjectionSnapshotQueryShape, "getProjectShellById" | "getThreadShellById">,
   homeId: string,
@@ -102,6 +104,7 @@ export function linkedBacklog(
         next_worker_id: threadId,
         project_id: projectId,
       } = q;
+      machines.linkedWaits?.record(id, []);
       const ids = agentCreateIds(managerId, id);
       const grant = yield* decodeGrant(q.linked_grant);
       const requirements = (yield* decodeRoute(q.source_json)).backlog;
@@ -184,8 +187,36 @@ export function linkedBacklog(
       if (
         !selected ||
         (pin && (pin.peerProjectId !== selected.peerProjectId || !eligible.includes(pin.machineId)))
-      )
-        return yield* phases.block(id, "Waiting for fresh eligible linked capacity");
+      ) {
+        const blocker = "Waiting for fresh eligible linked capacity";
+        yield* phases.block(id, blocker);
+        machines.linkedWaits?.record(
+          id,
+          inputs.candidates.flatMap((candidate) => {
+            const peer = inputs.peerProjectIds.get(candidate.id);
+            const reason = candidate.ineligibleReason;
+            if (
+              !peer ||
+              !eligible.includes(candidate.id) ||
+              (pin && (pin.machineId !== candidate.id || pin.peerProjectId !== peer)) ||
+              !reason ||
+              !isReportedWait(reason)
+            )
+              return [];
+            return [
+              {
+                decision: q.decision_id,
+                project: projectId,
+                destination: candidate.id,
+                peer,
+                blocker,
+                measurement: candidate.capacityMeasurement ?? reason,
+              },
+            ];
+          }),
+        );
+        return;
+      }
       const route = pin ?? { ...selected, createdAt: DateTime.formatIso(now) };
       const encoded = pin && q.linked_route ? q.linked_route : yield* encodePhaseValue(route);
       // The first committed route owns the writer even if the peer response is lost.
@@ -276,6 +307,7 @@ export function linkedBacklog(
     const rows =
       yield* sql<Pending>`SELECT * FROM manager_phases WHERE linked_grant IS NOT NULL AND source_json IS NOT NULL
      AND stopped IS NULL AND hold IS NULL AND linked_completed IS NULL ORDER BY rowid`;
+    machines.linkedWaits?.retain(new Set(rows.map((q) => q.request_id)));
     yield* Effect.forEach(
       rows,
       (row) =>

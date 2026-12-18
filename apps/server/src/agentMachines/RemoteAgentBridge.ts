@@ -1152,7 +1152,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       const base = any ? BRIDGE_ACTIVE_INTERVAL : BRIDGE_IDLE_INTERVAL;
       // Jitter, so several homes do not poll a machine in step.
       const jitter = yield* Random.next;
-      yield* Effect.sleep(Duration.millis(Duration.toMillis(base) * (0.8 + jitter * 0.4)));
+      const delay = Duration.toMillis(base) * (0.8 + jitter * 0.4);
+      yield* machines.linkedWaits?.sleep(delay) ?? Effect.sleep(Duration.millis(delay));
     }
   });
 

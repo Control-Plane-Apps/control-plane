@@ -626,6 +626,9 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
           }),
         ),
         capacityReason: Schema.optionalKey(Schema.String),
+        capacityMeasurement: Schema.optionalKey(
+          Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(512)),
+        ),
         modelSelection: Schema.optionalKey(ModelSelection),
       }),
       error: EnvironmentOrchestrationThreadSnapshotErrors,

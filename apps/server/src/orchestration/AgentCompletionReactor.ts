@@ -1,7 +1,12 @@
 import { managerPhases, decodeRoute } from "./managerPhases.ts";
 import { pendingPhaseClaim } from "./managerPhaseClaim.ts";
 import { boundManagerPlacement } from "../agentMachines/verifiedManagerCreator.ts";
-import { RefillTicket, isCapacityShortage } from "../agentMachines/admissionRefill.ts";
+import {
+  RefillTicket,
+  isCapacityShortage,
+  CapacityMeasurement,
+  isReportedWait,
+} from "../agentMachines/admissionRefill.ts";
 import { AgentAdmission, inspectAdmission } from "../agentMachines/admission.ts";
 /**
  * AgentCompletionReactor - delivers each agent request's result to the thread
@@ -1153,16 +1158,7 @@ export const make = Effect.gen(function* () {
         phases.block(id, reason).pipe(
           Effect.tap(() =>
             Effect.sync(() => {
-              if (
-                isCapacityShortage(reason) ||
-                [
-                  "capacity controller: unsafe",
-                  "capacity controller: drain",
-                  "capacity controller: hold",
-                  "stale capacity decision",
-                  "capacity controller unavailable",
-                ].includes(reason)
-              )
+              if (isReportedWait(reason))
                 waits?.record(id, [
                   {
                     decision: phase.decision_id,
@@ -1188,6 +1184,7 @@ export const make = Effect.gen(function* () {
         const estimate = source.backlog?.nextPhase;
         // Commit discovery separately so a deferred dispatch cannot roll back
         // its observation. The engine still owns admission and reservation.
+        const observed: { value?: string } = {};
         const decision = yield* sql.withTransaction(
           Effect.gen(function* () {
             if (!admission || !Object.hasOwn(admission, "inspectPhase"))
@@ -1218,12 +1215,15 @@ export const make = Effect.gen(function* () {
                 },
                 estimate,
               )
-              .pipe(Effect.provideService(RefillTicket, ticket));
+              .pipe(
+                Effect.provideService(RefillTicket, ticket),
+                Effect.provideService(CapacityMeasurement, observed),
+              );
           }),
         );
         if ("reason" in decision) {
           parked = isCapacityShortage(decision.reason);
-          return yield* block(decision.reason, parked ? ticket?.measurement : undefined);
+          return yield* block(decision.reason, parked ? observed.value : undefined);
         }
         if (decision.offer.environmentId !== phase.destination_id)
           return yield* phases.block(id, "Approved destination unavailable");

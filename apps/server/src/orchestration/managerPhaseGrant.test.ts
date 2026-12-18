@@ -1,3 +1,5 @@
+import { makeCapacityWaits } from "../agentMachines/capacityWaits.ts";
+import { MEMORY_SHORTAGE } from "../agentMachines/admissionRefill.ts";
 import { linkedBacklog, selectLinkedHost } from "../agentMachines/linkedBacklog.ts";
 import type { PlacementInputs } from "../agentMachines/AgentMachines.ts";
 import { RemoteAgentError } from "../agentMachines/RemoteAgents.ts";
@@ -362,10 +364,11 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
     let stored: RemoteAgentRecord | null = null;
     const starts: string[] = [];
     let reconciled = 0;
+    const linkedWaits = makeCapacityWaits();
     const pass = () =>
       linkedBacklog(
         sql,
-        { placementInputs: () => Effect.succeed(inputs) },
+        { linkedWaits, placementInputs: () => Effect.succeed(inputs) },
         {
           homeLabel: Effect.succeed("home"),
           get: () => Effect.succeed(stored ? Option.some(stored) : Option.none()),
@@ -412,7 +415,29 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
         "home",
         () => Effect.succeed(undefined),
       );
+    const healthy = inputs;
+    inputs = {
+      ...healthy,
+      candidates: healthy.candidates.map((c) => ({
+        ...c,
+        capacity: null,
+        ineligibleReason: MEMORY_SHORTAGE,
+        capacityMeasurement: "Memory shortfall",
+      })),
+    };
+    yield* pass();
+    const report = linkedWaits.read(sql, "a", new Map([[PROJECT, "peerA"]]));
+    assert.deepStrictEqual(yield* report, [
+      { projectId: PROJECT, assignmentId: grant.assignmentId, measurement: "Memory shortfall" },
+    ]);
+    assert.deepStrictEqual(yield* linkedWaits.read(sql, "a", new Map([[PROJECT, "peerB"]])), []);
+    assert.deepStrictEqual(
+      yield* linkedWaits.read(sql, "outside", new Map([[PROJECT, "peerOutside"]])),
+      [],
+    );
+    inputs = healthy;
     yield* phases.hold(id, "hold");
+    assert.deepStrictEqual(yield* report, []);
     yield* pass();
     assert.deepStrictEqual(starts, []);
     yield* phases.hold(id, null);

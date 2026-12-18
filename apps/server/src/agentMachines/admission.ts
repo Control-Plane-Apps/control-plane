@@ -38,6 +38,7 @@ import {
   MEMORY_SHORTAGE,
   makeAdmissionRefill,
   RefillTicket,
+  CapacityMeasurement,
 } from "./admissionRefill.ts";
 import {
   DestinationController,
@@ -113,7 +114,7 @@ export function evaluateCapacity(
   estimate?: AgentWorkloadEstimate | typeof resources.Type,
   role: ExecutionRole | "discovery" = "worker",
   margin?: Demand,
-  observe?: (available: Demand, peak: Demand) => void,
+  measurement?: { value?: string },
 ): Decision {
   if (sample.environmentId !== environmentId) return { reason: "wrong capacity controller" };
   if (
@@ -150,7 +151,12 @@ export function evaluateCapacity(
     (bytes - peak.bytes < margin.bytes || millicores - peak.millicores < margin.millicores)
   )
     return { reason: "thin capacity margin" };
-  observe?.({ bytes, millicores }, peak);
+  if (measurement) {
+    if (bytes < peak.bytes)
+      measurement.value = `Memory after pending demand: ${bytes} bytes available, ${peak.bytes} needed`;
+    else if (millicores < peak.millicores)
+      measurement.value = `CPU after pending demand: ${millicores} millicores available, ${peak.millicores} needed`;
+  }
   if (bytes < peak.bytes) return { reason: MEMORY_SHORTAGE };
   if (millicores < peak.millicores) return { reason: CPU_SHORTAGE };
   return {
@@ -272,21 +278,24 @@ export const makeAdmission = Effect.gen(function* () {
       if (reserved && otherClaims.length !== claims.length - 1)
         return { reason: "missing destination reservation" } as const;
       const ticket = yield* RefillTicket;
+      const measurement = yield* CapacityMeasurement;
       const evaluate = (...args: Parameters<typeof evaluateCapacity>): Decision => {
-        if (ticket?.requestId) {
-          delete ticket.measurement;
-          args[8] = (room, peak) => {
-            if (room.bytes < peak.bytes)
-              ticket.measurement = `Memory after pending demand: ${room.bytes} bytes available, ${peak.bytes} needed`;
-            else if (room.millicores < peak.millicores)
-              ticket.measurement = `CPU after pending demand: ${room.millicores} millicores available, ${peak.millicores} needed`;
-          };
-        }
-        const decision = evaluateCapacity(...args);
+        if (measurement) delete measurement.value;
+        const [sample, environment, project, now, active, forecast, execution, margin] = args;
+        const decision = evaluateCapacity(
+          sample,
+          environment,
+          project,
+          now,
+          active,
+          forecast,
+          execution,
+          margin,
+          measurement,
+        );
         if (!refill.drain || reserved?.replay || (!reserved && !ticket && !expansion))
           return decision;
         if (role === "discovery" && !ticket?.requestId) return decision;
-        const [sample, , project, , , forecast] = args;
         const approved = sample.projects[project];
         if (!approved) return decision;
         const refusal = refill.drain.check(
@@ -300,8 +309,8 @@ export const makeAdmission = Effect.gen(function* () {
           otherClaims,
           "reason" in decision ? decision.reason : undefined,
         );
-        if (refusal && ticket?.requestId && "offer" in decision)
-          ticket.measurement = "Waiting for an older capacity request to drain";
+        if (refusal && measurement && "offer" in decision)
+          measurement.value = "Waiting for an older capacity request to drain";
         return refusal ? { reason: refusal } : decision;
       };
       if (controller) {
@@ -320,7 +329,9 @@ export const makeAdmission = Effect.gen(function* () {
           !expansion &&
           demand.bytes === initialDemand.bytes &&
           demand.millicores === initialDemand.millicores &&
-          !workload?.startsWith("release:");
+          !/(?:^|[:/._ -])(?:release|build|install|setup|test|tests|suite|checkout|packaging|typecheck)(?:$|[:/._ -])/i.test(
+            workload ?? "",
+          );
         if (dispatch) {
           const cached = yield* background;
           if (cached !== undefined) {

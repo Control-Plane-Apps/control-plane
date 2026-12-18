@@ -42,7 +42,9 @@ export function makeCapacityWaits() {
     Effect.gen(function* () {
       const rows: AgentCapacityWait[] = [];
       const phases = managerPhases(sql);
-      for (const [id, observations] of [...pending]) {
+      // The scheduler can replace a request while the SQL read yields.
+      const snapshot = Array.from(pending);
+      for (const [id, observations] of snapshot) {
         const wait = observations.find(
           (w) =>
             w.destination === destination &&

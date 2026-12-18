@@ -553,6 +553,7 @@ const make = Effect.gen(function* () {
                 if (match.kind === "matched") peerProjectIds.set(id, match.projectId);
                 let capacity: Offer | null = null;
                 let reason = ineligibleReason(match, project.title);
+                let capacityMeasurement: string | undefined;
                 if (match.kind === "matched") {
                   const peer = projects.find((entry) => entry.id === match.projectId);
                   const instanceId = peer?.defaultModelSelection?.instanceId ?? baseInstanceId;
@@ -591,6 +592,8 @@ const make = Effect.gen(function* () {
                       : "check the connection and update Control Plane on the linked machine to verify Project readiness";
                   if (result._tag === "Success") {
                     const offer = result.success.capacity;
+                    if (!offer && !reason)
+                      capacityMeasurement = result.success.capacityMeasurement?.trim();
                     if (offer?.environmentId === id)
                       capacity = project.manager
                         ? {
@@ -611,6 +614,7 @@ const make = Effect.gen(function* () {
                   id,
                   label: config.label,
                   ineligibleReason: reason,
+                  ...(capacityMeasurement ? { capacityMeasurement } : {}),
                   capacity,
                 };
               }),

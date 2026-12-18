@@ -65,7 +65,19 @@ type Claim = {
   readonly peak_bytes: number;
   readonly peak_millicores: number;
 };
-type Ticket = { readonly requestId?: string; measurement?: string };
+type Ticket = { readonly requestId?: string };
+export const CapacityMeasurement = Context.Reference<{ value?: string } | undefined>(
+  "t3/agentMachines/CapacityMeasurement",
+  { defaultValue: () => undefined },
+);
+export const isReportedWait = (reason: string) =>
+  isCapacityShortage(reason) ||
+  needsPublication(reason) ||
+  [
+    "capacity controller: hold",
+    "capacity controller: drain",
+    "capacity controller unavailable",
+  ].includes(reason);
 export const RefillTicket = Context.Reference<Ticket | undefined>("t3/agentMachines/RefillTicket", {
   defaultValue: () => undefined,
 });

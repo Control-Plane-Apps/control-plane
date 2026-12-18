@@ -404,3 +404,16 @@ for (const state of ["hold", "drain"] as const)
         expect(yield* claims).toHaveLength(0);
       }),
   );
+
+check(
+  "uses detailed checks for costly phases even when estimated below the launch floor",
+  ({ admission, probes }) =>
+    Effect.gen(function* () {
+      for (const workload of ["setup", "build", "test:server", "release:upload"]) {
+        expect(
+          yield* admission.inspect("project", { workload, bytes: 1, millicores: 1 }),
+        ).toHaveProperty("offer");
+      }
+      expect(probes.synchronous).toBe(4);
+    }),
+);
