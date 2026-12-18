@@ -12,10 +12,14 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
-import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as NodeCrypto from "node:crypto";
 
 import * as ServerConfig from "../config.ts";
+import { OrchestrationProjectionSnapshotQueryLive } from "../orchestration/Layers/ProjectionSnapshotQuery.ts";
+import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import * as ThreadBackgroundLiveness from "../orchestration/ThreadBackgroundLiveness.ts";
+import * as ThreadPlanProgress from "../orchestration/ThreadPlanProgress.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import {
   REMOTE_AGENT_RETENTION_MS,
   RemoteAgentRecord,
@@ -372,44 +376,61 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
   );
 });
 
-it.live("leaves the SQLite connection free while the threadpool is busy during a write", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-remote-agent-store-pool-" });
-      const services = yield* Layer.build(
-        RemoteAgentStoreLive.pipe(
-          Layer.provideMerge(SqlitePersistenceMemory),
-          Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
-        ),
-      );
-      const store = Context.get(services, RemoteAgentStore);
-      const sql = Context.get(services, SqlClient.SqlClient);
-      yield* store.put(record("warm"));
-      // Occupy every libuv pool thread for about two seconds, as slow DNS or a
-      // stalled disk would. The registry write holds the only SQLite connection.
-      const probe = performance.now();
-      NodeCrypto.pbkdf2Sync("x", "y", 20_000, 64, "sha512");
-      const iterations = Math.ceil((20_000 * 2_000) / Math.max(1, performance.now() - probe));
-      const threads = Number(process.env.UV_THREADPOOL_SIZE ?? 4);
-      const busy = Promise.all(
-        Array.from(
-          { length: threads },
-          () =>
-            new Promise((resolve) =>
-              NodeCrypto.pbkdf2("x", "y", iterations, 64, "sha512", resolve),
+it.live(
+  "keeps thread and shell reads responsive while a registry write meets a busy thread pool",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-remote-agent-store-pool-",
+        });
+        // The registry and the reads behind subscribeShell, subscribeThread and the
+        // thread GET share the server's one SQLite connection, as in production.
+        const services = yield* Layer.build(
+          Layer.mergeAll(
+            RemoteAgentStoreLive.pipe(
+              Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
             ),
-        ),
-      );
-      const write = yield* store.put(record("during")).pipe(Effect.forkChild);
-      yield* Effect.sleep("50 millis");
-      const started = performance.now();
-      yield* sql`SELECT 1`;
-      const selectMs = performance.now() - started;
-      yield* Effect.promise(() => busy);
-      yield* Fiber.join(write);
-      assert.isBelow(selectMs, 500);
-      assert.isTrue(Option.isSome(yield* store.get("during")));
-    }),
-  ).pipe(Effect.provide(NodeServices.layer)),
+            OrchestrationProjectionSnapshotQueryLive.pipe(
+              Layer.provide(ThreadBackgroundLiveness.layer),
+              Layer.provide(ThreadPlanProgress.layer),
+              Layer.provide(RepositoryIdentityResolver.layer),
+            ),
+          ).pipe(Layer.provideMerge(SqlitePersistenceMemory)),
+        );
+        const store = Context.get(services, RemoteAgentStore);
+        const snapshots = Context.get(services, ProjectionSnapshotQuery);
+        yield* store.put(record("warm"));
+        const reads = Effect.all([
+          snapshots.getShellSnapshot(),
+          snapshots.getThreadDetailSnapshot(ThreadId.make("warm")),
+        ]);
+        yield* reads;
+        // Occupy every libuv pool thread for about two seconds, as slow DNS or a
+        // stalled disk would, then write the registry under the SQLite lock.
+        const probe = performance.now();
+        NodeCrypto.pbkdf2Sync("x", "y", 20_000, 64, "sha512");
+        const iterations = Math.ceil((20_000 * 2_000) / Math.max(1, performance.now() - probe));
+        const threads = Number(process.env.UV_THREADPOOL_SIZE ?? 4);
+        const busy = Promise.all(
+          Array.from(
+            { length: threads },
+            () =>
+              new Promise((resolve) =>
+                NodeCrypto.pbkdf2("x", "y", iterations, 64, "sha512", resolve),
+              ),
+          ),
+        );
+        const write = yield* store.put(record("during")).pipe(Effect.forkChild);
+        yield* Effect.sleep("50 millis");
+        const started = performance.now();
+        yield* reads;
+        const readMs = performance.now() - started;
+        yield* Effect.promise(() => busy);
+        yield* Fiber.join(write);
+        assert.isBelow(readMs, 500);
+        assert.isTrue(Option.isSome(yield* store.get("during")));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );
