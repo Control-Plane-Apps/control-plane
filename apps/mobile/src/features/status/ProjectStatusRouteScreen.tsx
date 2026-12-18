@@ -15,11 +15,9 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, ProjectId, type ThreadId } from "@t3tools/contracts";
 import { useCallback } from "react";
-import { Pressable, View } from "react-native";
+import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { SymbolView } from "../../components/AppSymbol";
-import { ProjectMark } from "../../components/ProjectMark";
 import { AppText as Text } from "../../components/AppText";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useProject } from "../../state/entities";
@@ -29,6 +27,7 @@ import { ProjectStatusPanel } from "./ProjectStatusPanel";
 import type { StatusReplyTag } from "./projectStatus.logic";
 import { setStatusReplyTag } from "./statusReplyStore";
 import { ProjectStatusRefreshButton } from "./StatusRefreshButton";
+import { FloatingHeader, HeaderCircleButton } from "./statusUi";
 
 // Fork-owned. Status, full screen over the coordinator thread (phone).
 
@@ -119,54 +118,44 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
     <Animated.View className="flex-1 bg-screen" style={[{ paddingTop: insets.top }, followFinger]}>
       {linked && (project === null || !overview.directIds?.has(linked.environmentId)) ? (
         <ScrollView>
-          <Pressable
-            accessibilityRole="button"
-            onPress={close}
-            className="min-h-11 justify-center px-4"
-          >
-            <Text>Close Status</Text>
-          </Pressable>
+          <FloatingHeader
+            left={
+              <HeaderCircleButton
+                label="Close Status"
+                icon={symbol("xmark", "close")}
+                onPress={close}
+              />
+            }
+            title="Status"
+          />
           <LinkedBoard board={linked} actions={actions} overview={overview} />
         </ScrollView>
       ) : project === null ? null : (
         <>
           <GestureDetector gesture={swipeToClose}>
-            <View className="h-[52px] flex-row items-center gap-2.5 px-3.5">
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Close Status"
-                hitSlop={4}
-                onPress={close}
-                className="size-9 items-center justify-center rounded-full border border-border bg-card"
-              >
-                <SymbolView
-                  name={symbol("xmark", "close")}
-                  size={17}
-                  tintColorClassName="accent-foreground"
-                  type="monochrome"
-                />
-              </Pressable>
-              <View className="flex-1 flex-row items-center justify-center gap-2">
-                <ProjectMark
-                  projectId={project.id}
-                  projectTitle={project.title}
-                  assistant={project.assistant}
-                  mark={project.mark}
-                  size={22}
-                />
-                <Text
-                  accessibilityRole="header"
-                  accessibilityLabel={`${projectSourceLabel(project)} Status`}
-                  className="text-[16px] font-t3-semibold"
-                >
-                  Status
-                </Text>
-              </View>
-              <View className="w-9" />
+            <View>
+              <FloatingHeader
+                left={
+                  <HeaderCircleButton
+                    label="Close Status"
+                    icon={symbol("xmark", "close")}
+                    onPress={close}
+                  />
+                }
+                title={
+                  <Text
+                    accessibilityRole="header"
+                    accessibilityLabel={`${projectSourceLabel(project)} Status`}
+                    className="text-[17px] leading-[22px] font-t3-semibold"
+                  >
+                    Status
+                  </Text>
+                }
+                right={<ProjectStatusRefreshButton project={project} variant="circle" />}
+              />
             </View>
           </GestureDetector>
           <ProjectStatusPanel
-            sectionAction={<ProjectStatusRefreshButton project={project} variant="section" />}
             project={project}
             onReply={(tag, draft) => {
               const threadId = prepareStatusReply(project, tag, draft);

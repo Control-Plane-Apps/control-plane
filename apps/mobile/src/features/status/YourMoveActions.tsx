@@ -13,7 +13,7 @@ import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime"
 import { statusActionFailureMessage } from "@t3tools/client-runtime/state/statusActionSupport";
 import { useEnvironmentPresentation } from "../../state/presentation";
 import { AppText } from "../../components/AppText";
-import { ControlPill } from "../../components/ControlPill";
+import { ChatPill } from "./statusUi";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useMobileTaskStore, useTaskToday } from "../tasks/useMobileTasks";
@@ -151,24 +151,19 @@ export function YourMoveActions(props: {
   return (
     <View className="gap-1">
       {reason ? <AppText className="text-sm text-foreground-muted">{reason}</AppText> : null}
-      <View className="flex-row flex-wrap items-center gap-1.5">
-        <ControlPill
-          variant="primary"
-          label="Done"
-          disabled={disabled}
-          onPress={() => void run(false)}
-        />
+      <View className="flex-row flex-wrap items-center gap-1">
+        <ChatPill tone="soft" label="Done" disabled={disabled} onPress={() => void run(false)} />
         {status.url && /^https?:\/\//i.test(status.url) ? (
-          <ControlPill
-            variant="pill"
+          <ChatPill
+            tone="ghost"
             label="Open link"
             onPress={() =>
               void Linking.openURL(status.url!).catch(() => Alert.alert("Could not open the link"))
             }
           />
         ) : null}
-        <ControlPill
-          variant="pill"
+        <ChatPill
+          tone="ghost"
           label="Add to Tasks"
           disabled={disabled || !store.available}
           onPress={() => void run(true)}
