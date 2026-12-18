@@ -1650,8 +1650,15 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   // per thread and only events after the last one read are scanned.
   const threadStreamHeadRow = SqlSchema.findOneOption({
     Request: ThreadId,
-    Result: Schema.Struct({ sequence: Schema.Number, eventId: Schema.String }),
-    execute: (threadId) => sql`SELECT sequence, event_id AS "eventId"
+    Result: Schema.Struct({
+      sequence: Schema.Number,
+      eventId: Schema.String,
+      prunedThrough: Schema.Number,
+    }),
+    execute: (threadId) => sql`SELECT
+      sequence,
+      event_id AS "eventId",
+      COALESCE((SELECT pruned_through_sequence FROM orchestration_retention_state WHERE id = 1), 0) AS "prunedThrough"
       FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
       ORDER BY sequence DESC LIMIT 1`,
   });
@@ -1686,6 +1693,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   const decodeHandoffMarker = Schema.decodeUnknownEffect(
     Schema.fromJsonString(OrchestrationThreadActivity),
   );
+  let handoffMarkerCachePrunedThrough = 0;
   const handoffMarkerCache = new Map<
     string,
     {
@@ -1700,6 +1708,10 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       if (Option.isNone(head)) {
         handoffMarkerCache.delete(id);
         return [];
+      }
+      if (head.value.prunedThrough > handoffMarkerCachePrunedThrough) {
+        handoffMarkerCache.clear();
+        handoffMarkerCachePrunedThrough = head.value.prunedThrough;
       }
       const cached = handoffMarkerCache.get(id);
       // A rolled-back transaction can take back the events a read inside it

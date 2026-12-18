@@ -19,6 +19,7 @@ import { ScheduleRunner } from "../../schedules/ScheduleRunner.ts";
 import * as StatusDeadlineReactor from "../StatusDeadlineReactor.ts";
 import * as StorageCleanup from "../../storageCleanup.ts";
 import { PushNotifier } from "../../push/PushNotifier.ts";
+import { DatabaseRetention } from "../../persistence/DatabaseRetention.ts";
 
 export const makeOrchestrationReactor = Effect.gen(function* () {
   const providerRuntimeIngestion = yield* ProviderRuntimeIngestionService;
@@ -35,6 +36,7 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
   const agentAwarenessRelay = yield* AgentAwarenessRelay.AgentAwarenessRelay;
   const storageCleanup = yield* StorageCleanup.StorageCleanup;
   const pushNotifier = yield* PushNotifier;
+  const databaseRetention = yield* DatabaseRetention;
 
   const start: OrchestrationReactorShape["start"] = Effect.fn("start")(function* () {
     yield* providerRuntimeIngestion.start();
@@ -51,6 +53,7 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
     yield* pullRequestSyncReactor.start();
     yield* agentAwarenessRelay.start();
     yield* storageCleanup.start();
+    yield* databaseRetention.start;
   });
 
   return {

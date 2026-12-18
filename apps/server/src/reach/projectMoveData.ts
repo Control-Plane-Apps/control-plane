@@ -36,6 +36,10 @@ import {
 } from "./projectMoveRecords.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ServerConfig } from "../config.ts";
+import {
+  hasCompactedLiveThreadHistory,
+  readPrunedThroughSequence,
+} from "../persistence/DatabaseRetentionState.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
@@ -119,7 +123,8 @@ function isManagedChild(
     record.endedAt === null &&
     manager?.manager === true &&
     ((manager.state === "open" && manager.endedAt === null) ||
-      (manager.state === "settled" && (record.unstartedMove === true || heldChildCandidate(record)))) &&
+      (manager.state === "settled" &&
+        (record.unstartedMove === true || heldChildCandidate(record)))) &&
     (!record.creatorPlacement ||
       (record.creatorPlacement.createdAt === manager.createdAt &&
         record.creatorPlacement.peerCreatedAt === (manager.peerCreatedAt ?? manager.createdAt) &&
@@ -447,7 +452,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
     frozenMove?: string,
   ) {
     const report = yield* MoveReporter;
-    report({step:"Checking active work"});
+    report({ step: "Checking active work" });
     yield* assertNoManagerPhases(sql, id);
     // Reject a busy Project before exporting any history. Keep the per-thread
     // digest checks below as a second guard against changes during capture.
@@ -456,7 +461,10 @@ export const makeProjectMoveData = Effect.gen(function* () {
       WHERE t.project_id=${id} AND t.deleted_at IS NULL AND
         (t.worktree_path IS NOT NULL OR s.active_turn_id IS NOT NULL OR s.status IN ('running','starting'))
       LIMIT 1`;
-    if (busy.length) return yield* fail("A Project thread requires its original worktree or still has an active turn.");
+    if (busy.length)
+      return yield* fail(
+        "A Project thread requires its original worktree or still has an active turn.",
+      );
     const project = yield* projectOf(id);
     const self = yield* reach.self;
     const agents = (yield* remoteStore.listForMove)
@@ -472,7 +480,9 @@ export const makeProjectMoveData = Effect.gen(function* () {
       if (hasPendingAgentWork(record))
         return yield* fail(
           record.state === "pending"
-            ? "Review pending linked agent work for " + record.threadId + ". A move needs its original first message ID and no sends, activity or holds."
+            ? "Review pending linked agent work for " +
+                record.threadId +
+                ". A move needs its original first message ID and no sends, activity or holds."
             : "Wait for linked agent work, holds and handoffs to finish before moving.",
         );
       if (!record.placementOrigin.machineId)
@@ -495,13 +505,46 @@ export const makeProjectMoveData = Effect.gen(function* () {
     const writer = historyWriter(emit);
     let completed = 0;
     for (const row of ids) {
-      report({step:"Reading thread history", completed:completed++, total:ids.length});
+      report({ step: "Reading thread history", completed: completed++, total: ids.length });
       yield* Effect.yieldNow;
       const threadId = ThreadId.make(row.thread_id);
       const retired = yield* retiredThrough(sql, threadId);
       let cursor = retired;
       let seen = false;
       const deleted = row.deleted_at !== null;
+      if (!deleted) {
+        const prunedBefore = yield* hasCompactedLiveThreadHistory(sql, threadId);
+        if (prunedBefore !== null) {
+          return yield* fail(
+            `Cannot move Project because live thread ${threadId} has retention-compacted history (pruned before ${prunedBefore}).`,
+          );
+        }
+        const prunedThroughSequence = yield* readPrunedThroughSequence(sql);
+        if (prunedThroughSequence > 0) {
+          const unloggedMessages = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count
+            FROM projection_thread_messages AS m
+            WHERE m.thread_id = ${threadId}
+              AND NOT EXISTS (
+                SELECT 1
+                FROM orchestration_events AS e
+                WHERE e.aggregate_kind = 'thread'
+                  AND e.stream_id = ${threadId}
+                  AND e.sequence > ${retired}
+                  AND e.sequence <= ${head}
+                  AND (
+                    (e.event_type = 'thread.message-sent' AND json_extract(e.payload_json, '$.messageId') = m.message_id)
+                    OR (e.event_type = 'thread.history-restored' AND json_extract(e.payload_json, '$.event.type') = 'thread.message-sent' AND json_extract(e.payload_json, '$.event.payload.messageId') = m.message_id)
+                  )
+              )
+          `;
+          if ((unloggedMessages[0]?.count ?? 0) > 0) {
+            return yield* fail(
+              `Cannot move Project because live thread ${threadId} has retention-compacted event history.`,
+            );
+          }
+        }
+      }
       const shell = Option.getOrNull(yield* snapshots.getThreadShellById(threadId));
       if (shell?.backgroundLiveness || shell?.hasPendingUserInput || shell?.hasPendingApprovals)
         return yield* fail(
@@ -572,13 +615,19 @@ export const makeProjectMoveData = Effect.gen(function* () {
           : yield* projectionDigest(sql, threadId, canonicalJson),
       });
     }
-    report({step:"Finding Project receipts"});
-    yield* visitMoveReceipts(sql, id, (receipts) => writer.page({
-      receipts: receipts.map((r) =>
-        r.aggregateKind === "project" ? { ...r, aggregateId: portableId } : r,
-      ),
-    }), (done,total) => report({step:"Verifying receipts", completed:done,total}));
-    report({step:"Verifying Project files"});
+    report({ step: "Finding Project receipts" });
+    yield* visitMoveReceipts(
+      sql,
+      id,
+      (receipts) =>
+        writer.page({
+          receipts: receipts.map((r) =>
+            r.aggregateKind === "project" ? { ...r, aggregateId: portableId } : r,
+          ),
+        }),
+      (done, total) => report({ step: "Verifying receipts", completed: done, total }),
+    );
+    report({ step: "Verifying Project files" });
     const changed = yield* sql`SELECT 1 FROM orchestration_events WHERE sequence>${head} AND
       ((aggregate_kind='project' AND stream_id=${id}) OR (aggregate_kind='thread' AND
       stream_id IN (SELECT thread_id FROM projection_threads WHERE project_id=${id}))) LIMIT 1`;
@@ -1112,7 +1161,8 @@ export const makeProjectMoveData = Effect.gen(function* () {
             AND NOT EXISTS(SELECT 1 FROM project_move_history_claims WHERE kind='retained-receipt'
               AND identity=${r.commandId} AND project_id=${id} AND move_id=${moveId})`;
           }),
-        ));
+        ),
+      );
     }
     for (const thread of bundle.threads) {
       // Never resume a native provider cursor from a prior owner.

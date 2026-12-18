@@ -192,6 +192,7 @@ import { listLinkedPullRequestThreads } from "./pullRequest/linkedThreads.ts";
 import { pullRequestSyncKey } from "./pullRequest/pullRequestSyncKey.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { getTask, getTaskIntent } from "./persistence/ProjectionTasks.ts";
+import { readPrunedThroughSequence } from "./persistence/DatabaseRetentionState.ts";
 import * as PullRequestSyncReactor from "./orchestration/PullRequestSyncReactor.ts";
 import * as SourceControlDiscovery from "./sourceControl/SourceControlDiscovery.ts";
 import * as SourceControlRepositoryService from "./sourceControl/SourceControlRepositoryService.ts";
@@ -613,6 +614,10 @@ const makeWsRpcLayer = (
         headSequence: number,
         maxGap: number,
       ) {
+        const prunedThroughSequence = yield* readPrunedThroughSequence(sql);
+        if (afterSequence < prunedThroughSequence) {
+          return false;
+        }
         const replayGap = headSequence - afterSequence;
         if (replayGap < 0 || replayGap > maxGap) {
           return false;
@@ -2364,13 +2369,14 @@ const makeWsRpcLayer = (
               if (input.afterSequence !== undefined) {
                 const afterSequence = input.afterSequence;
                 const headSequence = yield* orchestrationEngine.latestSequence;
+                const prunedThroughSequence = yield* readPrunedThroughSequence(sql);
                 const range = {
                   threadId: input.threadId,
                   fromSequenceExclusive: afterSequence,
                   toSequenceInclusive: headSequence,
                 };
                 const replayStats =
-                  afterSequence > headSequence
+                  afterSequence < prunedThroughSequence || afterSequence > headSequence
                     ? null
                     : yield* orchestrationEngine
                         .getThreadReplayStats({

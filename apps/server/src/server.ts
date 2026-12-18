@@ -114,6 +114,7 @@ import * as ScheduleService from "./schedules/ScheduleService.ts";
 import * as TaskSync from "./taskSync/TaskSyncService.ts";
 import { scheduleFireRouteLayer } from "./schedules/fireRoute.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
+import { DatabaseRetentionLive } from "./persistence/DatabaseRetention.ts";
 import * as PullRequestSyncReactor from "./orchestration/PullRequestSyncReactor.ts";
 import * as ThreadPullRequestReactor from "./orchestration/ThreadPullRequestReactor.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
@@ -322,6 +323,7 @@ const BaseReactorLayerLive = Layer.empty.pipe(
 // rollover sits above it so it can read Task Sync's week start.
 const ReactorLayerLive = BaseReactorLayerLive.pipe(
   Layer.provideMerge(PushNotifier.layer.pipe(Layer.provide(ServerSecretStore.layer))),
+  Layer.provideMerge(DatabaseRetentionLive),
   Layer.provideMerge(TaskCommitmentRollover.layer),
   Layer.provideMerge(TaskSync.layer),
 );

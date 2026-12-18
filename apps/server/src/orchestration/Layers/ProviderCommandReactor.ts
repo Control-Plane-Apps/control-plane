@@ -1,4 +1,5 @@
 import { managerPhases } from "../managerPhases.ts";
+import { readPrunedThroughSequence } from "../../persistence/DatabaseRetentionState.ts";
 import { claudePlanThreadRole } from "../../claudePlans/threadRole.ts";
 import { claudeCursorAccount } from "../../claudePlans/cursor.ts";
 import {
@@ -1504,12 +1505,51 @@ const make = Effect.gen(function* () {
       GROUP BY id ORDER BY MIN(sequence)
     `;
     const byId = new Map(messages.map((message) => [message.id, message]));
-    const previous = ordered.flatMap(({ messageId }) => {
+    const orderedIds = new Set(ordered.map(({ messageId }) => messageId));
+    const prunedThroughSequence = yield* readPrunedThroughSequence(sql);
+    const fallbackRows =
+      prunedThroughSequence > 0 &&
+      orderedIds.size < messages.filter((message) => message.id !== input.messageId).length
+        ? yield* sql<{ messageId: MessageId }>`
+            SELECT message_id AS messageId
+            FROM projection_thread_messages
+            WHERE thread_id = ${input.threadId}
+              AND message_id != ${input.messageId}
+              AND NOT EXISTS (
+                SELECT 1
+                FROM orchestration_events
+                WHERE aggregate_kind = 'thread'
+                  AND stream_id = ${input.threadId}
+                  AND sequence >= ${input.turnSequence}
+                  AND (
+                    (
+                      event_type = 'thread.message-sent'
+                      AND json_extract(payload_json, '$.messageId') = projection_thread_messages.message_id
+                    )
+                    OR (
+                      event_type = 'thread.history-restored'
+                      AND json_extract(payload_json, '$.event.type') = 'thread.message-sent'
+                      AND json_extract(payload_json, '$.event.payload.messageId') = projection_thread_messages.message_id
+                    )
+                  )
+              )
+            ORDER BY created_at ASC, rowid ASC
+          `
+        : [];
+    const fallbackPrevious = fallbackRows.flatMap(({ messageId }) => {
+      if (orderedIds.has(messageId)) return [];
       const message = byId.get(messageId);
       return message
         ? [{ ...message, text: resultWithoutQuestions(message.text, message.source) }]
         : [];
     });
+    const orderedPrevious = ordered.flatMap(({ messageId }) => {
+      const message = byId.get(messageId);
+      return message
+        ? [{ ...message, text: resultWithoutQuestions(message.text, message.source) }]
+        : [];
+    });
+    const previous = [...fallbackPrevious, ...orderedPrevious];
     const handoff = formatProviderHandoff({
       messages: previous,
       fromLabel: pending.fromLabel,

@@ -20,6 +20,7 @@ import {
 import * as NetService from "@t3tools/shared/Net";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { deriveServerPaths } from "../config.ts";
+import { resolveDatabaseRetentionPolicy } from "../persistence/DatabaseRetentionPolicy.ts";
 import { resolveServerConfig } from "./config.ts";
 
 // The home resolver probes `<home>/.t3` and `<home>/.cplane`, and an implicit
@@ -918,5 +919,115 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
 
       expect(resolved.otlpProtocol).toBe("http/protobuf");
     }),
+  );
+
+  it.effect(
+    "parses T3CODE_DB_RETENTION_* env overrides with retention on by default and an env opt-out",
+    () =>
+      Effect.gen(function* () {
+        const { join } = yield* Path.Path;
+        const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-db-retention-base");
+
+        const defaultResolved = yield* resolveServerConfig(
+          {
+            mode: Option.some("web"),
+            port: Option.some(3773),
+            host: Option.none(),
+            baseDir: Option.some(baseDir),
+            cwd: Option.none(),
+            devUrl: Option.none(),
+            noBrowser: Option.none(),
+            bootstrapFd: Option.none(),
+            autoBootstrapProjectFromCwd: Option.none(),
+            logWebSocketEvents: Option.none(),
+            tailscaleServeEnabled: Option.none(),
+            tailscaleServePort: Option.none(),
+          },
+          Option.none(),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              NetService.layer,
+            ),
+          ),
+        );
+
+        expect(defaultResolved.dbRetention).toBeUndefined();
+        expect(resolveDatabaseRetentionPolicy(defaultResolved.dbRetention).enabled).toBe(true);
+        expect(resolveDatabaseRetentionPolicy(defaultResolved.dbRetention).retentionDays).toBe(5);
+
+        const configured = yield* resolveServerConfig(
+          {
+            mode: Option.some("web"),
+            port: Option.some(3773),
+            host: Option.none(),
+            baseDir: Option.some(baseDir),
+            cwd: Option.none(),
+            devUrl: Option.none(),
+            noBrowser: Option.none(),
+            bootstrapFd: Option.none(),
+            autoBootstrapProjectFromCwd: Option.none(),
+            logWebSocketEvents: Option.none(),
+            tailscaleServeEnabled: Option.none(),
+            tailscaleServePort: Option.none(),
+          },
+          Option.none(),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({
+                  env: {
+                    T3CODE_DB_RETENTION_ENABLED: "true",
+                    T3CODE_DB_RETENTION_DAYS: "7",
+                    T3CODE_DB_RETENTION_BATCH_ROWS: "250",
+                    T3CODE_DB_RETENTION_THREAD_BATCH_SIZE: "15",
+                    T3CODE_DB_RETENTION_INCREMENTAL_VACUUM_PAGES: "500",
+                    T3CODE_DB_RETENTION_BACKLOG_SWEEP_INTERVAL_MS: "2000",
+                  },
+                }),
+              ),
+              NetService.layer,
+            ),
+          ),
+        );
+
+        expect(configured.dbRetention?.enabled).toBe(true);
+        expect(configured.dbRetention?.retentionDays).toBe(7);
+        expect(configured.dbRetention?.batchRows).toBe(250);
+        expect(configured.dbRetention?.threadBatchSize).toBe(15);
+        expect(configured.dbRetention?.incrementalVacuumPages).toBe(500);
+        expect(configured.dbRetention?.backlogSweepIntervalMs).toBe(2000);
+
+        const optedOut = yield* resolveServerConfig(
+          {
+            mode: Option.some("web"),
+            port: Option.some(3773),
+            host: Option.none(),
+            baseDir: Option.some(baseDir),
+            cwd: Option.none(),
+            devUrl: Option.none(),
+            noBrowser: Option.none(),
+            bootstrapFd: Option.none(),
+            autoBootstrapProjectFromCwd: Option.none(),
+            logWebSocketEvents: Option.none(),
+            tailscaleServeEnabled: Option.none(),
+            tailscaleServePort: Option.none(),
+          },
+          Option.none(),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({ env: { T3CODE_DB_RETENTION_ENABLED: "false" } }),
+              ),
+              NetService.layer,
+            ),
+          ),
+        );
+        expect(optedOut.dbRetention?.enabled).toBe(false);
+        expect(resolveDatabaseRetentionPolicy(optedOut.dbRetention).enabled).toBe(false);
+      }),
   );
 });
