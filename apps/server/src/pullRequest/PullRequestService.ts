@@ -149,6 +149,20 @@ const isPullRequestProviderError = Schema.is(PullRequestProviderError);
 const LIST_CACHE_CAPACITY = 64;
 const LIST_STATS_CACHE_CAPACITY = 32;
 const DETAIL_CACHE_CAPACITY = 128;
+// Settlement and discovery re-read every linked PR each minute. A PR the host reports
+// missing (deleted, transferred, no access) would spawn the CLI on every pass.
+const MISSING_SUMMARY_TTL_MS = 10 * 60_000;
+
+/** Whether a provider failure says the PR itself does not exist on the host. */
+function isPullRequestNotFound(error: unknown): boolean {
+  for (let current = error, depth = 0; current != null && depth < 8; depth += 1) {
+    const tag = (current as { readonly _tag?: unknown })._tag;
+    if (typeof tag === "string" && /(PullRequest|MergeRequest)NotFoundError$/.test(tag))
+      return true;
+    current = (current as { readonly cause?: unknown }).cause;
+  }
+  return false;
+}
 const DIFF_CACHE_CAPACITY = 128;
 // Each diff cache can retain at most 64 MiB of patch text, counting UTF-16 storage.
 const MAX_CACHED_DIFF_PATCH_BYTES = 512 * 1024;
@@ -2705,19 +2719,41 @@ export const make = Effect.gen(function* () {
   const summaryCodec = Schema.fromJsonString(PullRequestSummary);
   const stackCodec = Schema.fromJsonString(Schema.NullOr(PullRequestStack));
 
+  const missingSummaries = new Map<
+    string,
+    { readonly until: number; readonly error: PullRequestError }
+  >();
   const summary: PullRequestService["Service"]["summary"] = (input, options) => {
     const key = refCacheKey(input);
     const cached = persistedRead(input, "summary", summaryCodec, summaryUncached(input));
     const held = lastGoodSummary.peek(key);
-    return held !== undefined &&
+    if (
+      held !== undefined &&
       input.allowStale !== false &&
       (options?.recoverTransientFailure !== false || held.state === "merged")
-      ? Effect.succeed(held)
-      : cached.pipe(
-          Effect.tap((value) =>
-            shouldReplaceHeldSummary(key, value) ? lastGoodSummary.record(key, value) : Effect.void,
-          ),
-        );
+    ) {
+      return Effect.succeed(held);
+    }
+    return Effect.flatMap(Clock.currentTimeMillis, (now) => {
+      const missing = missingSummaries.get(key);
+      if (missing !== undefined && missing.until > now) return Effect.fail(missing.error);
+      missingSummaries.delete(key);
+      return cached.pipe(
+        Effect.tap((value) =>
+          shouldReplaceHeldSummary(key, value) ? lastGoodSummary.record(key, value) : Effect.void,
+        ),
+        Effect.tapError((error) =>
+          Effect.sync(() => {
+            if (!isPullRequestNotFound(error)) return;
+            if (missingSummaries.size >= DETAIL_CACHE_CAPACITY) {
+              const oldest = missingSummaries.keys().next().value;
+              if (oldest !== undefined) missingSummaries.delete(oldest);
+            }
+            missingSummaries.set(key, { until: now + MISSING_SUMMARY_TTL_MS, error });
+          }),
+        ),
+      );
+    });
   };
 
   const stack: PullRequestService["Service"]["stack"] = (input, options) =>

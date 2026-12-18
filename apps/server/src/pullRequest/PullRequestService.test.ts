@@ -6609,3 +6609,67 @@ it.effect("keeps Azure continuation cursors separate for repositories with the s
     assert.deepStrictEqual(seen, ["/org-b"]);
   }),
 );
+
+it.effect("stops asking the host about a missing pull request for a while", () =>
+  Effect.gen(function* () {
+    let reads = 0;
+    const reference = { projectId: "p1" as ProjectId, repository: "acme/web", number: 404 };
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
+      providers: [
+        fakeProvider("github", {
+          getChangeRequestSummary: () =>
+            Effect.suspend(() => {
+              reads += 1;
+              return Effect.fail(
+                new PullRequestProviderError({
+                  provider: "github",
+                  operation: "getChangeRequestSummary",
+                  reason: "failed",
+                  detail: "Pull request not found.",
+                  cause: { _tag: "GitHubPullRequestNotFoundError" },
+                }),
+              );
+            }),
+        }),
+      ],
+    });
+    const read = service.summary(reference, { recoverTransientFailure: false }).pipe(Effect.flip);
+    yield* read;
+    yield* read;
+    assert.strictEqual(reads, 1);
+    yield* TestClock.adjust("11 minutes");
+    yield* read;
+    assert.strictEqual(reads, 2);
+  }),
+);
+
+it.effect("keeps asking the host after an ordinary failure", () =>
+  Effect.gen(function* () {
+    let reads = 0;
+    const reference = { projectId: "p1" as ProjectId, repository: "acme/web", number: 504 };
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
+      providers: [
+        fakeProvider("github", {
+          getChangeRequestSummary: () =>
+            Effect.suspend(() => {
+              reads += 1;
+              return Effect.fail(
+                new PullRequestProviderError({
+                  provider: "github",
+                  operation: "getChangeRequestSummary",
+                  reason: "failed",
+                  detail: "HTTP 504",
+                }),
+              );
+            }),
+        }),
+      ],
+    });
+    const read = service.summary(reference, { recoverTransientFailure: false }).pipe(Effect.flip);
+    yield* read;
+    yield* read;
+    assert.strictEqual(reads, 2);
+  }),
+);
