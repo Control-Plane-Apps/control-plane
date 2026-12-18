@@ -200,6 +200,7 @@ import {
   deriveUnsettledTurnId,
   type MessagesTimelineRowsProjection,
   liveWorkEntryLabel,
+  shouldHighlightCommand,
   workEntryIsActiveTurnActivity,
   resolveAssistantMessageCopyState,
   resolveTimelineIsAtEnd,
@@ -3062,7 +3063,9 @@ function ActivityGroupTimelineRow({
           iconName={iconWork ? workEntryIconName(iconWork) : "brain"}
           toolIcon={iconWork?.toolIcon ?? iconWork?.toolSource?.icon}
           failed={failed}
-          active={row.active}
+          active={
+            thinking || (liveWork !== undefined && shouldHighlightCommand(liveWork, row.active))
+          }
           shimmer={thinking}
         />
       </button>
@@ -3614,7 +3617,7 @@ function LiveWorkEntryTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
         iconName={workEntryIconName(row.entry)}
         toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon}
         failed={failed}
-        active={row.active}
+        active={shouldHighlightCommand(row.entry, row.active)}
       />
     </button>
   );
@@ -5350,6 +5353,11 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
       : (workEntry.toolIcon ?? workEntry.toolSource?.icon);
   const previewText = displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot);
   const actionLabel = toolActionLabel(workEntry, previewText, showFailedIndicator);
+  const { isWorking, unsettledTurnId } = use(TimelineRowActivityCtx);
+  const highlightCommand = shouldHighlightCommand(
+    workEntry,
+    isWorking && unsettledTurnId !== null && workEntry.turnId === unsettledTurnId,
+  );
   const answerPreview = workEntry.questionAnswer
     ? getQuestionAnswerPreview(workEntry.questionAnswer)
     : null;
@@ -5483,6 +5491,10 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
                   >
                     {previewText}
                   </button>
+                ) : highlightCommand ? (
+                  <span ref={observeVisibleAnimation} className="live-tool-shine">
+                    {previewText}
+                  </span>
                 ) : (
                   previewText
                 )}

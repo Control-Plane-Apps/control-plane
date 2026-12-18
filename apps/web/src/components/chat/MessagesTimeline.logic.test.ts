@@ -29,6 +29,7 @@ import {
   resolveAssistantMessageCopyState,
   resolveWorkGroupScrollIndex,
   shouldFollowWorkGroupAppend,
+  shouldHighlightCommand,
   shouldPreserveAssistantLineBreaks,
   type MessagesTimelineRow,
   type MessagesTimelineRowsProjection,
@@ -740,6 +741,20 @@ describe("work entry labels", () => {
     expect(workEntryDisplayLabel({ ...unknownEntry, detail: "Found 3 issues" }, undefined)).toBe(
       "Found 3 issues",
     );
+  });
+
+  it("highlights only running commands in a live group as entries settle", () => {
+    const command = { ...entry, command: "vp test", toolLifecycleStatus: "inProgress" } as const;
+    const group = [
+      { ...command, toolLifecycleStatus: "completed" },
+      command,
+      { ...entry, itemType: "file_change", toolLifecycleStatus: "inProgress" },
+    ] as const;
+    expect(group.map((item) => shouldHighlightCommand(item, true))).toEqual([false, true, false]);
+    expect(shouldHighlightCommand(command, false)).toBe(false);
+    for (const toolLifecycleStatus of ["completed", "failed", "declined", "stopped"] as const) {
+      expect(shouldHighlightCommand({ ...command, toolLifecycleStatus }, true)).toBe(false);
+    }
   });
 
   it("keeps command summaries compact without replacing the full command in expanded rows", () => {
