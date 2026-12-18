@@ -12,7 +12,7 @@ import {
 } from "@t3tools/contracts";
 
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
-import { remoteProjectAgentRow } from "./remoteProjectAgent.ts";
+import { remoteAgentCreator, remoteProjectAgentRow } from "./remoteProjectAgent.ts";
 export {
   describeRemoteAgent,
   isRemoteAgentOffline,
@@ -203,7 +203,7 @@ export function partitionAssistants(
     if (!draft || worker?.archivedAt != null) continue;
     if (agent.state === "lost") {
       if (!worker) continue;
-      const row = { ...worker, remoteAgent: agent };
+      const row = { ...worker, remoteAgent: agent, ...remoteAgentCreator(agent, worker) };
       if (worker.settledOverride === "settled") {
         draft.agents.push({ ...row, snoozedUntil: null });
       } else {

@@ -215,6 +215,23 @@ describe("remote Project membership", () => {
     expect(countRunningAgents(agents)).toBe(1);
   });
 
+  it("keeps the placing manager on remote rows, preferring the home's placement", () => {
+    const manager = ThreadId.make("manager");
+    const placed = { ...placement, createdByThreadId: manager };
+    const worker = thread("agent", "worker-project", { environmentId: remote });
+    const agentsFor = (agent: StatusRemoteAgent, shells: EnvironmentThreadShell[]) =>
+      partitionAssistants([home(agent)], shells, primary).assistants[0]!.agents;
+    // Without a worker shell, with one, and with a newer one than the placement.
+    expect(agentsFor(placed, [])[0]?.createdByThreadId).toBe(manager);
+    expect(agentsFor(placed, [worker])[0]?.createdByThreadId).toBe(manager);
+    const fresh = { ...placed, lastActivityAt: "2025-01-01T00:00:00.000Z" };
+    expect(agentsFor(fresh, [worker])[0]?.createdByThreadId).toBe(manager);
+    // An older home sends no creator: fall back to the worker's own record, else none.
+    const own = { ...worker, createdByThreadId: manager };
+    expect(agentsFor(placement, [own])[0]?.createdByThreadId).toBe(manager);
+    expect(agentsFor(placement, [worker])[0]).not.toHaveProperty("createdByThreadId");
+  });
+
   it("preserves known snooze and unread data without carrying a stale completion into a new run", () => {
     const when = "2026-09-29T12:00:00.000Z";
     const worker = thread("agent", "worker-project", {
