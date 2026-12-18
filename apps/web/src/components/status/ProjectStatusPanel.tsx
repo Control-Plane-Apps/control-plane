@@ -243,7 +243,7 @@ export function ProjectStatusPanelContent(
           <button
             type="button"
             onClick={() => setView("summary")}
-            className="-ms-1 flex h-8 cursor-pointer items-center gap-1 rounded-full ps-1.5 pe-3 text-[13px] font-medium text-(--text-2) hover:bg-(--hover) hover:text-(--text)"
+            className="-ms-1 flex h-8 cursor-pointer items-center gap-1 rounded-pill ps-1.5 pe-3 text-[13px] font-medium text-(--text-2) hover:bg-(--hover) hover:text-(--text)"
           >
             <ChevronLeftIcon aria-hidden className="size-4" />
             Summary
@@ -406,8 +406,7 @@ function StatusRow(props: {
     <li
       className={cn(
         "group/row rounded-(--r-row)",
-        asking &&
-          "my-1 rounded-[20px] border border-black/9 bg-(--surface) px-4 py-3.5 shadow-[0_6px_24px_rgba(0,0,0,0.06)] dark:border-white/10 dark:shadow-[0_6px_24px_rgba(0,0,0,0.4)]",
+        asking && "surface-card my-1 rounded-card px-4 py-3.5",
       )}
     >
       <div className="flex min-w-0 items-start">
@@ -446,6 +445,11 @@ function StatusRow(props: {
               </span>
             ) : null}
             {stale ? <span className="text-xs text-(--text-3)">Stale</span> : null}
+            {group === "in-progress" &&
+            stall === null &&
+            props.liveAgents.some((agent) => agent.tone === "working") ? (
+              <span role="img" aria-label="Working" className="dot-working mx-px shrink-0" />
+            ) : null}
             <ChevronRightIcon
               aria-hidden
               className={cn(
@@ -560,7 +564,7 @@ function StatusRow(props: {
             <Button
               type="button"
               size="xs"
-              className="h-8 max-w-full rounded-full border-0 bg-(--text) px-3.5 text-[13px] text-(--surface) [:hover,[data-pressed]]:bg-(--text)/90"
+              className="h-8 max-w-full rounded-pill px-3.5 text-[13px]"
               disabled={props.sending}
               aria-label={`${recommendationButtonLabel(decision)}, the recommended answer to ${status.title}`}
               onClick={() => actions.onGoWithRecommendation(status)}
@@ -573,7 +577,7 @@ function StatusRow(props: {
               type="button"
               size="xs"
               variant="ghost"
-              className="h-8 rounded-full px-2.5 text-[13px] text-(--text-2)"
+              className="h-8 rounded-pill px-2.5 text-[13px] text-(--text-2)"
               aria-label={`Other answer to ${status.title}`}
               onClick={() => actions.onReply(status)}
             >

@@ -18,6 +18,7 @@ import { type ReactNode, useMemo, useState } from "react";
 
 import { cn } from "../../lib/utils";
 import { readLocalApi } from "../../localApi";
+import { PullRequestIcon } from "~/icons";
 import { ProjectMark } from "../ProjectMark";
 
 // The Summary: what a Project's coordinator is doing, at a glance. Sections
@@ -69,10 +70,10 @@ export function ProjectSummary(props: ProjectSummaryProps) {
             aria-expanded={props.decisionsOpen}
             onClick={props.onToggleDecisions}
             className={cn(
-              "flex h-8 cursor-pointer items-center gap-2 rounded-full ps-3.5 pe-3 font-medium whitespace-nowrap focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+              "flex h-8 cursor-pointer items-center gap-2 rounded-pill ps-3.5 pe-3 font-medium whitespace-nowrap focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
               props.decisionsOpen
-                ? "bg-black/8 text-(--text) hover:bg-black/10 dark:bg-white/10 dark:hover:bg-white/14"
-                : "bg-(--text) text-(--surface) hover:opacity-90",
+                ? "bg-(--selected) text-(--text)"
+                : "bg-(--primary) text-(--on-primary) hover:opacity-90",
             )}
           >
             Make decisions
@@ -100,7 +101,9 @@ export function ProjectSummary(props: ProjectSummaryProps) {
               <SummarySection key={section} title="Working" count={working.length}>
                 {working.slice(0, SUMMARY_SECTION_LIMIT).map((status) => (
                   <SummaryRow key={status.id} onClick={() => props.onOpenBoard(status.id)}>
-                    <span className="min-w-0 flex-1 truncate text-(--text-3)">{status.title}</span>
+                    <span className="min-w-0 flex-1 truncate">
+                      <span className="text-shimmer">{status.title}</span>
+                    </span>
                   </SummaryRow>
                 ))}
                 {working.length > SUMMARY_SECTION_LIMIT ? (
@@ -183,7 +186,7 @@ function SummarySection(props: {
 }
 
 const rowClassName =
-  "-mx-2 flex min-h-8 w-[calc(100%+1rem)] cursor-pointer items-center gap-2.5 rounded-(--r-row) px-2 text-start text-(--text) hover:bg-(--hover) focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
+  "-mx-2 flex min-h-8 w-[calc(100%+1rem)] cursor-pointer items-center gap-2.5 rounded-row px-2 text-start text-(--text) hover:bg-(--hover) focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
 
 function SummaryRow(props: { readonly onClick: () => void; readonly children: ReactNode }) {
   return (
@@ -197,7 +200,7 @@ function ViewAllRow(props: { readonly onClick: () => void; readonly label?: stri
   return (
     <button
       type="button"
-      className={cn(rowClassName, "text-(--text-3) opacity-80 hover:opacity-100")}
+      className={cn(rowClassName, "text-(--text-faint) hover:text-(--text-3)")}
       onClick={props.onClick}
     >
       <span className="min-w-0 flex-1 truncate">{props.label ?? "View all"}</span>
@@ -218,7 +221,7 @@ function PullRequestRow({ pullRequest }: { readonly pullRequest: SummaryPullRequ
       onClick={open}
       aria-label={`${pullRequest.title}, #${pullRequest.number}, ${pullRequest.label}`}
     >
-      <PullRequestGlyph />
+      <PullRequestIcon aria-hidden className="size-4 shrink-0 text-(--text-2)" />
       <span className={cn("min-w-0 flex-1 truncate", !pullRequest.active && "text-(--text-3)")}>
         {pullRequest.title}
       </span>
@@ -226,26 +229,6 @@ function PullRequestRow({ pullRequest }: { readonly pullRequest: SummaryPullRequ
         {pullRequest.label}
       </span>
     </button>
-  );
-}
-
-/** The design's pull request glyph (Icons board). Swap for the shared icon once it exists. */
-function PullRequestGlyph() {
-  return (
-    <svg
-      aria-hidden
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.69"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className="block shrink-0 text-(--text-2)"
-    >
-      <path d="M6 7V17M8 5a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM8 19a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM20 19a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM18 17V9Q18 5 14 5H11" />
-    </svg>
   );
 }
 

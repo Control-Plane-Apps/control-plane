@@ -1,5 +1,5 @@
 import type { ProjectStatus } from "@t3tools/contracts";
-import { XIcon } from "~/icons";
+import { CloseIcon } from "~/icons";
 import { useCallback, useState } from "react";
 import { createPortal } from "react-dom";
 import { create } from "zustand";
@@ -54,7 +54,7 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
   return (
     <section
       aria-label="Needs you"
-      className="flex w-full flex-col gap-3.5 rounded-3xl border border-black/9 bg-(--surface) py-2.5 ps-[18px] pe-2.5 pt-[15px] shadow-[0_6px_24px_rgba(0,0,0,0.06)] dark:border-white/10 dark:shadow-[0_6px_24px_rgba(0,0,0,0.4)]"
+      className="surface-card flex w-full flex-col gap-3.5 rounded-composer pt-[15px] pe-2.5 pb-2.5 ps-[18px]"
     >
       <div className="flex gap-2 pe-2">
         <h2 className="m-0 min-w-0 flex-1 text-sm leading-[21px] font-semibold text-(--text)">
@@ -69,7 +69,7 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
           onClick={props.onClose}
           className="flex h-[21px] w-5 shrink-0 cursor-pointer items-center justify-end text-(--text-3) hover:text-(--text)"
         >
-          <XIcon aria-hidden className="size-4" />
+          <CloseIcon aria-hidden className="size-4" />
         </button>
       </div>
       {why ? (
@@ -81,7 +81,7 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
           disabled={props.sending}
           aria-label={`${label}, the recommended answer to ${status.title}`}
           onClick={() => props.onAnswer(status)}
-          className="h-8 max-w-full cursor-pointer truncate rounded-full bg-(--text) px-3.5 text-[13px] leading-[18px] font-medium whitespace-nowrap text-(--surface) hover:opacity-90 disabled:cursor-default disabled:opacity-60"
+          className="h-8 max-w-full cursor-pointer truncate rounded-pill bg-(--primary) px-3.5 text-[13px] leading-[18px] font-medium whitespace-nowrap text-(--on-primary) hover:opacity-90 disabled:cursor-default disabled:opacity-60"
         >
           {props.sending ? "Sending..." : label}
         </button>
@@ -108,4 +108,4 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
 }
 
 const ghostPill =
-  "h-8 cursor-pointer rounded-full px-2.5 text-[13px] leading-[18px] font-medium whitespace-nowrap text-(--text-2) hover:bg-(--hover) hover:text-(--text)";
+  "h-8 cursor-pointer rounded-pill px-2.5 text-[13px] leading-[18px] font-medium whitespace-nowrap text-(--text-2) hover:bg-(--hover) hover:text-(--text)";
