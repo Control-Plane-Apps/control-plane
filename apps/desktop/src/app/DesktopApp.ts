@@ -181,6 +181,14 @@ const bootstrap = Effect.gen(function* () {
     ...(serveFromVite
       ? { targetOrigin: Option.getOrThrow(environment.devServerUrl) }
       : { assetDirectory: environment.clientAssetsDir }),
+    ...(environment.isPackaged && !environment.isDevelopment && environment.platform === "darwin"
+      ? {
+          ui: {
+            root: environment.path.join(environment.stateDir, "desktop-ui"),
+            version: environment.appVersion,
+          },
+        }
+      : {}),
     clerkFrontendApiHostname: DesktopClerk.desktopClerkFrontendApiHostname,
   });
   yield* installDesktopIpcHandlers();
