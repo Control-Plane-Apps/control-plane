@@ -257,10 +257,18 @@ function StatusRow(props: {
           accessibilityHint={expanded ? "Collapses the details" : "Shows the details"}
           accessibilityState={{ expanded }}
           onPress={props.onToggle}
-          className={cn("min-h-11 flex-1 justify-center", group === "needs-you" && !asking && "py-2")}
+          className={cn(
+            "min-h-11 flex-1 justify-center",
+            group === "needs-you" && !asking && "py-2",
+          )}
           style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
         >
-          <View className={cn("flex-row gap-2.5", group === "your-move" ? "items-start" : "items-center")}>
+          <View
+            className={cn(
+              "flex-row gap-2.5",
+              group === "your-move" ? "items-start" : "items-center",
+            )}
+          >
             <View className="min-w-0 flex-1">
               <Text
                 className={cn(
@@ -380,7 +388,9 @@ function StatusRow(props: {
         </View>
       ) : answered !== undefined ? (
         <View className="gap-2 pb-3 pt-1">
-          <Text className="text-[16px] leading-[23px] text-foreground-muted">{answered.question}</Text>
+          <Text className="text-[16px] leading-[23px] text-foreground-muted">
+            {answered.question}
+          </Text>
           <View className="flex-row flex-wrap items-center gap-2">
             <Text className={cn("flex-1 text-[14px] text-foreground-muted")}>
               <Text className="font-t3-semibold text-foreground">{answeredLabel(answered)}</Text>{" "}
