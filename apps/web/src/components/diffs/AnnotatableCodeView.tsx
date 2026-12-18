@@ -88,9 +88,14 @@ interface AnnotatableCodeViewProps {
   className?: string;
   renderCodeViewFooter?: () => ReactNode;
   unsafeCSSExtra?: string;
-  renderHeaderMetadata?: (fileDiff: FileDiffMetadata) => ReactNode;
+  rowMetrics?: { readonly lineHeight: number; readonly diffHeaderHeight: number };
+  renderHeaderMetadata?: (
+    fileDiff: FileDiffMetadata,
+    fileKey: string,
+    collapsed: boolean,
+  ) => ReactNode;
   renderHeaderFilenameSuffix: (fileDiff: FileDiffMetadata) => ReactNode;
-  renderHeaderPrefix: (
+  renderHeaderPrefix?: (
     fileDiff: FileDiffMetadata,
     fileKey: string,
     collapsed: boolean,
@@ -112,6 +117,7 @@ export function AnnotatableCodeView({
   className,
   renderCodeViewFooter,
   unsafeCSSExtra,
+  rowMetrics,
   renderHeaderMetadata,
   renderHeaderFilenameSuffix,
   renderHeaderPrefix,
@@ -252,10 +258,13 @@ export function AnnotatableCodeView({
       {...(viewerRef ? { viewerRef } : {})}
       {...(className ? { className } : {})}
       {...(unsafeCSSExtra ? { unsafeCSSExtra } : {})}
+      {...(rowMetrics ? { rowMetrics } : {})}
       {...(renderHeaderMetadata
         ? {
             renderHeaderMetadata: (item: CodeViewItem<DiffCommentAnnotationGroup>) =>
-              item.type === "diff" ? renderHeaderMetadata(item.fileDiff) : null,
+              item.type === "diff"
+                ? renderHeaderMetadata(item.fileDiff, item.id, item.collapsed === true)
+                : null,
           }
         : {})}
       {...(renderCodeViewFooter ? { renderCodeViewFooter } : {})}
@@ -271,11 +280,14 @@ export function AnnotatableCodeView({
       renderHeaderFilenameSuffix={(item) =>
         item.type === "diff" ? renderHeaderFilenameSuffix(item.fileDiff) : null
       }
-      renderHeaderPrefix={(item) =>
-        item.type === "diff"
-          ? renderHeaderPrefix(item.fileDiff, item.id, item.collapsed === true)
-          : null
-      }
+      {...(renderHeaderPrefix
+        ? {
+            renderHeaderPrefix: (item: CodeViewItem<DiffCommentAnnotationGroup>) =>
+              item.type === "diff"
+                ? renderHeaderPrefix(item.fileDiff, item.id, item.collapsed === true)
+                : null,
+          }
+        : {})}
       renderAnnotation={(annotation) => {
         const hasDraft = annotation.metadata.entries.some((entry) => entry.kind === "draft");
         return (
