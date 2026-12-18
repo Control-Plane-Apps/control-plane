@@ -11,6 +11,7 @@ import {
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
   HostProcessEnvironment,
+  HostProcessHostname,
   HostProcessHomeDirectory,
   HostProcessPlatform,
 } from "@t3tools/shared/hostProcess";
@@ -37,6 +38,8 @@ import { managerPhases, recordPhaseEvent } from "../orchestration/managerPhases.
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import migrate from "../persistence/Migrations/067_ManagerPhases.ts";
+import phaseDemand from "../persistence/Migrations/074_AgentPhaseDemand.ts";
+import linkedBacklog from "../persistence/Migrations/075_LinkedBacklog.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { AGENT_MACHINE_PROTOCOL_VERSION } from "./AgentMachineClient.ts";
@@ -134,6 +137,7 @@ const machinesLayer = (reader: typeof TurnoverReader.Service) =>
 const approved = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* migrate;
+  yield* linkedBacklog;
   yield* sql`CREATE TABLE orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,status,result_sequence)`;
   yield* sql`CREATE TABLE project_move_fences(project_id TEXT PRIMARY KEY NOT NULL, move_id TEXT NOT NULL)`;
   yield* sql`CREATE TABLE projection_projects(project_id,deleted_at,assistant_json)`;
@@ -400,6 +404,7 @@ it.effect(
     Effect.gen(function* () {
       const { sql, verify, phases } = yield* triggered;
       yield* createAdmission;
+      yield* phaseDemand;
       yield* createManagerPhaseClaims;
       const now = Date.parse(started);
       yield* TestClock.setTime(now);
@@ -482,6 +487,8 @@ it.effect(
       Effect.provide(
         Layer.mergeAll(
           NodeSqliteClient.layerMemory(),
+          Layer.succeed(HostProcessHostname, "fixture.invalid"),
+          Layer.succeed(HostProcessEnvironment, {}),
           ServerConfig.layerTest(".", { prefix: "activity-admission-" }),
           Layer.mock(ServerEnvironment.ServerEnvironment)({
             getEnvironmentId: Effect.succeed(EnvironmentId.make("env-mini")),
