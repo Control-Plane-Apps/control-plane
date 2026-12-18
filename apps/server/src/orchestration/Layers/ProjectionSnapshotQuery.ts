@@ -1,5 +1,4 @@
 import { makeStatusOwnership, type StatusRecord } from "../statusOwnership.ts";
-import { readPrunedThroughSequence } from "../../persistence/DatabaseRetentionState.ts";
 import { projectRemoteAgent, withStatusPlacements } from "../../agentMachines/statusPlacements.ts";
 import {
   AgentSessionImportSource,
@@ -1651,8 +1650,15 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   // per thread and only events after the last one read are scanned.
   const threadStreamHeadRow = SqlSchema.findOneOption({
     Request: ThreadId,
-    Result: Schema.Struct({ sequence: Schema.Number, eventId: Schema.String }),
-    execute: (threadId) => sql`SELECT sequence, event_id AS "eventId"
+    Result: Schema.Struct({
+      sequence: Schema.Number,
+      eventId: Schema.String,
+      prunedThrough: Schema.Number,
+    }),
+    execute: (threadId) => sql`SELECT
+      sequence,
+      event_id AS "eventId",
+      COALESCE((SELECT pruned_through_sequence FROM orchestration_retention_state WHERE id = 1), 0) AS "prunedThrough"
       FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
       ORDER BY sequence DESC LIMIT 1`,
   });
@@ -1698,15 +1704,14 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   >();
   const getHandoffActivities: ProjectionSnapshotQueryShape["getHandoffActivities"] = (id) =>
     Effect.gen(function* () {
-      const prunedThrough = yield* readPrunedThroughSequence(sql);
-      if (prunedThrough > handoffMarkerCachePrunedThrough) {
-        handoffMarkerCache.clear();
-        handoffMarkerCachePrunedThrough = prunedThrough;
-      }
       const head = yield* threadStreamHeadRow(id);
       if (Option.isNone(head)) {
         handoffMarkerCache.delete(id);
         return [];
+      }
+      if (head.value.prunedThrough > handoffMarkerCachePrunedThrough) {
+        handoffMarkerCache.clear();
+        handoffMarkerCachePrunedThrough = head.value.prunedThrough;
       }
       const cached = handoffMarkerCache.get(id);
       // A rolled-back transaction can take back the events a read inside it

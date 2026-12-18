@@ -13,7 +13,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { describe, expect } from "vite-plus/test";
 
 import { ServerConfig } from "../config.ts";
-import { ThreadId } from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import {
   ORCHESTRATION_PROJECTOR_NAMES,
@@ -27,7 +27,9 @@ import * as ThreadPlanProgress from "../orchestration/ThreadPlanProgress.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { OrchestrationEventStoreLive } from "./Layers/OrchestrationEventStore.ts";
 import { ProjectionStateRepositoryLive } from "./Layers/ProjectionState.ts";
+import { makeAgentPushQueries } from "../orchestration/agentPushes.ts";
 import {
+  checkServiceUpdateHold,
   DatabaseRetention,
   DatabaseRetentionLive,
   type DatabaseRetentionSweepResult,
@@ -170,6 +172,7 @@ const seedEvent = (
     readonly streamVersion: number;
     readonly eventType: string;
     readonly occurredAt: string;
+    readonly commandId?: string | null;
     readonly payloadJson?: string;
   },
 ) =>
@@ -195,7 +198,7 @@ const seedEvent = (
       ${params.streamVersion},
       ${params.eventType},
       ${params.occurredAt},
-      NULL,
+      ${params.commandId ?? null},
       NULL,
       NULL,
       'client',
@@ -1076,6 +1079,693 @@ describe("DatabaseRetention", () => {
         }
       }).pipe(
         Effect.provide(snapshotAndPipelineLayer),
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+      );
+    },
+  );
+
+  it.effect(
+    "preserves agentPushes.ts receipt-to-event joins, delivery ledgers, suppression activities, and held deliveries across sweeps",
+    () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-agent-pushes-"));
+      return Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const retention = yield* DatabaseRetention;
+        const pushQueries = makeAgentPushQueries(sql);
+        const projectId = ProjectId.make("proj-ap");
+
+        yield* seedProject(sql, projectId, oldIso);
+
+        // Live recipient + settled non-archived worker + held delivery recipient
+        const liveRecipient = "t-live-recipient";
+        const settledWorker = "t-settled-worker";
+        const heldRecipient = "t-held-recipient";
+
+        yield* seedThread(sql, {
+          threadId: liveRecipient,
+          projectId,
+          createdAt: oldIso,
+          updatedAt: oldIso,
+        });
+        yield* seedThread(sql, {
+          threadId: settledWorker,
+          projectId,
+          createdAt: oldIso,
+          updatedAt: oldIso,
+          settledAt: oldIso,
+        });
+        yield* seedThread(sql, {
+          threadId: heldRecipient,
+          projectId,
+          createdAt: oldIso,
+          updatedAt: oldIso,
+        });
+
+        // Helper to insert a command receipt tied to a specific event sequence
+        const seedReceipt = (commandId: string, threadId: string, resultSequence: number) =>
+          sql`
+            INSERT INTO orchestration_command_receipts (
+              command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error
+            )
+            VALUES (${commandId}, 'thread', ${threadId}, ${oldIso}, ${resultSequence}, 'accepted', NULL)
+          `.pipe(Effect.asVoid);
+
+        const getSeq = (eventId: string) =>
+          sql<{ readonly sequence: number }>`
+            SELECT sequence FROM orchestration_events WHERE event_id = ${eventId}
+          `.pipe(Effect.map((rows) => rows[0]!.sequence));
+
+        // 1. Completed cp-push result delivered >5 days ago on settledWorker -> liveRecipient
+        const workerReqId = "req-completed-1";
+        const pushMsgId = `cp-push:${settledWorker}:${workerReqId}`;
+        yield* sql`
+          INSERT INTO projection_thread_messages (
+            message_id, thread_id, turn_id, role, text, attachments_json, source_json,
+            is_streaming, created_at, updated_at
+          )
+          VALUES (
+            ${workerReqId}, ${settledWorker}, 'turn-w-1', 'user', 'do work', NULL,
+            ${encodeJson({ kind: "agent", replyTo: liveRecipient })},
+            0, ${oldIso}, ${oldIso}
+          ),
+          (
+            ${pushMsgId}, ${liveRecipient}, NULL, 'user', 'work done', NULL,
+            ${encodeJson({ kind: "agent", threadId: settledWorker })},
+            0, ${oldIso}, ${oldIso}
+          )
+        `;
+        yield* sql`
+          INSERT INTO projection_turns (
+            thread_id, turn_id, pending_message_id, assistant_message_id, state,
+            checkpoint_files_json, requested_at, started_at, completed_at
+          )
+          VALUES (
+            ${settledWorker}, 'turn-w-1', ${workerReqId}, NULL, 'completed',
+            '[]', ${oldIso}, ${oldIso}, ${oldIso}
+          ),
+          (
+            ${liveRecipient}, 'turn-r-1', ${pushMsgId}, NULL, 'completed',
+            '[]', ${oldIso}, ${oldIso}, ${oldIso}
+          )
+        `;
+        yield* seedEvent(sql, {
+          eventId: "ev-push-append",
+          streamId: liveRecipient,
+          streamVersion: 1,
+          eventType: "thread.message-sent",
+          commandId: pushMsgId,
+          occurredAt: oldIso,
+          payloadJson: encodeJson({ threadId: liveRecipient, messageId: pushMsgId, role: "user" }),
+        });
+        const pushAppendSeq = yield* getSeq("ev-push-append");
+        yield* seedReceipt(pushMsgId, liveRecipient, pushAppendSeq);
+        yield* seedEvent(sql, {
+          eventId: "ev-push-start",
+          streamId: liveRecipient,
+          streamVersion: 2,
+          eventType: "thread.turn-start-requested",
+          commandId: `cp-start:${pushMsgId}`,
+          occurredAt: oldIso,
+          payloadJson: encodeJson({ threadId: liveRecipient, messageId: pushMsgId }),
+        });
+        yield* seedReceipt(`cp-start:${pushMsgId}`, liveRecipient, yield* getSeq("ev-push-start"));
+
+        // 2. Completed managed-v2 delivery (cp-send:<t>:managed-v2:cp-managed-send:done)
+        const managedDoneCmd = "cp-managed-send:done";
+        const managedDoneMsgId = `cp-send:${liveRecipient}:managed-v2:${managedDoneCmd}`;
+        yield* sql`
+          INSERT INTO projection_thread_messages (
+            message_id, thread_id, turn_id, role, text, attachments_json, source_json,
+            is_streaming, created_at, updated_at
+          )
+          VALUES (
+            ${managedDoneMsgId}, ${liveRecipient}, NULL, 'user', 'managed done', NULL, NULL,
+            0, ${oldIso}, ${oldIso}
+          )
+        `;
+        yield* seedEvent(sql, {
+          eventId: "ev-managed-done",
+          streamId: liveRecipient,
+          streamVersion: 3,
+          eventType: "thread.message-sent",
+          commandId: managedDoneCmd,
+          occurredAt: oldIso,
+          payloadJson: encodeJson({
+            threadId: liveRecipient,
+            messageId: managedDoneMsgId,
+            role: "user",
+          }),
+        });
+        yield* seedReceipt(managedDoneCmd, liveRecipient, yield* getSeq("ev-managed-done"));
+        yield* seedEvent(sql, {
+          eventId: "ev-managed-done-start",
+          streamId: liveRecipient,
+          streamVersion: 4,
+          eventType: "thread.turn-start-requested",
+          commandId: `cp-start:${managedDoneMsgId}`,
+          occurredAt: oldIso,
+          payloadJson: encodeJson({ threadId: liveRecipient, messageId: managedDoneMsgId }),
+        });
+        yield* seedReceipt(
+          `cp-start:${managedDoneMsgId}`,
+          liveRecipient,
+          yield* getSeq("ev-managed-done-start"),
+        );
+
+        // 3. Cancelled/stopped managed-v2 delivery (suppressed ONLY by thread.session-stop-requested boundary!)
+        const managedStoppedCmd = "cp-managed-send:stopped";
+        const managedStoppedMsgId = `cp-send:${liveRecipient}:managed-v2:${managedStoppedCmd}`;
+        yield* sql`
+          INSERT INTO projection_thread_messages (
+            message_id, thread_id, turn_id, role, text, attachments_json, source_json,
+            is_streaming, created_at, updated_at
+          )
+          VALUES (
+            ${managedStoppedMsgId}, ${liveRecipient}, NULL, 'user', 'managed stopped', NULL, NULL,
+            0, ${oldIso}, ${oldIso}
+          )
+        `;
+        yield* seedEvent(sql, {
+          eventId: "ev-managed-stopped",
+          streamId: liveRecipient,
+          streamVersion: 5,
+          eventType: "thread.message-sent",
+          commandId: managedStoppedCmd,
+          occurredAt: oldIso,
+          payloadJson: encodeJson({
+            threadId: liveRecipient,
+            messageId: managedStoppedMsgId,
+            role: "user",
+          }),
+        });
+        yield* seedReceipt(managedStoppedCmd, liveRecipient, yield* getSeq("ev-managed-stopped"));
+        yield* seedEvent(sql, {
+          eventId: "ev-managed-stop-boundary",
+          streamId: liveRecipient,
+          streamVersion: 6,
+          eventType: "thread.session-stop-requested",
+          commandId: "mcp-agent-session-stop:1",
+          occurredAt: oldIso,
+          payloadJson: encodeJson({ threadId: liveRecipient }),
+        });
+
+        // 4. Dropped request on settledWorker suppressed ONLY by agent-send.dropped activity
+        const droppedReqId = "req-dropped-1";
+        yield* sql`
+          INSERT INTO projection_thread_messages (
+            message_id, thread_id, turn_id, role, text, attachments_json, source_json,
+            is_streaming, created_at, updated_at
+          )
+          VALUES (
+            ${droppedReqId}, ${settledWorker}, 'turn-w-dropped', 'user', 'dropped req', NULL,
+            ${encodeJson({ kind: "agent", replyTo: liveRecipient })},
+            0, ${oldIso}, ${oldIso}
+          )
+        `;
+        yield* sql`
+          INSERT INTO projection_turns (
+            thread_id, turn_id, pending_message_id, assistant_message_id, state,
+            checkpoint_files_json, requested_at, started_at, completed_at
+          )
+          VALUES (
+            ${settledWorker}, 'turn-w-dropped', ${droppedReqId}, NULL, 'interrupted',
+            '[]', ${oldIso}, ${oldIso}, ${oldIso}
+          )
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_activities (
+            activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at
+          )
+          VALUES (
+            'act-dropped-1', ${settledWorker}, NULL, 'info', 'agent-send.dropped',
+            'dropped', ${encodeJson({ messageId: droppedReqId })}, ${oldIso}
+          ),
+          (
+            'act-noise-worker', ${settledWorker}, NULL, 'info', 'tool.completed',
+            'old noise', '{}', ${oldIso}
+          )
+        `;
+
+        // 5. Uncertain provider.turn.start.failed on liveRecipient (suppresses retry delivery)
+        const uncertainPushId = `cp-push:${settledWorker}:req-uncertain`;
+        yield* sql`
+          INSERT INTO projection_thread_messages (
+            message_id, thread_id, turn_id, role, text, attachments_json, source_json,
+            is_streaming, created_at, updated_at
+          )
+          VALUES (
+            ${uncertainPushId}, ${liveRecipient}, NULL, 'user', 'uncertain push', NULL,
+            ${encodeJson({ kind: "agent", threadId: settledWorker })},
+            0, ${oldIso}, ${oldIso}
+          )
+        `;
+        yield* seedEvent(sql, {
+          eventId: "ev-uncertain-append",
+          streamId: liveRecipient,
+          streamVersion: 7,
+          eventType: "thread.message-sent",
+          commandId: uncertainPushId,
+          occurredAt: oldIso,
+          payloadJson: encodeJson({
+            threadId: liveRecipient,
+            messageId: uncertainPushId,
+            role: "user",
+          }),
+        });
+        yield* seedReceipt(uncertainPushId, liveRecipient, yield* getSeq("ev-uncertain-append"));
+        yield* seedEvent(sql, {
+          eventId: "ev-uncertain-start",
+          streamId: liveRecipient,
+          streamVersion: 8,
+          eventType: "thread.turn-start-requested",
+          commandId: `cp-start:${uncertainPushId}`,
+          occurredAt: oldIso,
+          payloadJson: encodeJson({ threadId: liveRecipient, messageId: uncertainPushId }),
+        });
+        yield* seedReceipt(
+          `cp-start:${uncertainPushId}`,
+          liveRecipient,
+          yield* getSeq("ev-uncertain-start"),
+        );
+        yield* seedEvent(sql, {
+          eventId: "ev-uncertain-fail",
+          streamId: liveRecipient,
+          streamVersion: 9,
+          eventType: "thread.activity-appended",
+          occurredAt: oldIso,
+          payloadJson: encodeJson({
+            activity: {
+              kind: "provider.turn.start.failed",
+              payload: { requestId: uncertainPushId, resultDelivery: "uncertain" },
+            },
+          }),
+        });
+        yield* sql`
+          INSERT INTO projection_thread_activities (
+            activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at
+          )
+          VALUES (
+            'act-uncertain-fail', ${liveRecipient}, NULL, 'error', 'provider.turn.start.failed',
+            'uncertain', ${encodeJson({ requestId: uncertainPushId, resultDelivery: "uncertain" })}, ${oldIso}
+          ),
+          (
+            'act-noise-live', ${liveRecipient}, NULL, 'info', 'tool.completed',
+            'old noise', '{}', ${oldIso}
+          )
+        `;
+
+        // Noisy old events on liveRecipient and settledWorker that SHOULD be pruned
+        yield* seedEvent(sql, {
+          eventId: "ev-noise-live",
+          streamId: liveRecipient,
+          streamVersion: 10,
+          eventType: "thread.turn-diff-completed",
+          occurredAt: oldIso,
+        });
+        yield* seedEvent(sql, {
+          eventId: "ev-noise-worker",
+          streamId: settledWorker,
+          streamVersion: 1,
+          eventType: "thread.turn-diff-completed",
+          occurredAt: oldIso,
+        });
+
+        // 6. Held/pending delivery on heldRecipient (MUST pin heldRecipient and survive untouched!)
+        const heldMsgId = `cp-send:${heldRecipient}:held-1`;
+        yield* sql`
+          INSERT INTO projection_thread_messages (
+            message_id, thread_id, turn_id, role, text, attachments_json, source_json,
+            is_streaming, created_at, updated_at
+          )
+          VALUES (
+            ${heldMsgId}, ${heldRecipient}, NULL, 'user', 'held delivery', NULL, NULL,
+            0, ${oldIso}, ${oldIso}
+          )
+        `;
+        yield* seedEvent(sql, {
+          eventId: "ev-held-append",
+          streamId: heldRecipient,
+          streamVersion: 1,
+          eventType: "thread.message-sent",
+          commandId: heldMsgId,
+          occurredAt: oldIso,
+          payloadJson: encodeJson({ threadId: heldRecipient, messageId: heldMsgId, role: "user" }),
+        });
+        yield* seedReceipt(heldMsgId, heldRecipient, yield* getSeq("ev-held-append"));
+        yield* seedEvent(sql, {
+          eventId: "ev-held-noise",
+          streamId: heldRecipient,
+          streamVersion: 2,
+          eventType: "thread.turn-diff-completed",
+          occurredAt: oldIso,
+        });
+
+        // Extra protected receipt prefixes (must survive Step 7!)
+        const extraProtectedCmds = [
+          "cp-retry:msg-1",
+          "cp-registry-retry:42",
+          "cp-schedule:sched-1",
+          "cp-schedule-run:run-1",
+          "cp-status:status-1",
+          "cp-handoff-1",
+          "cp-peer-fyi:peer-1",
+          "cp-result-capacity:cap-1",
+        ] as const;
+        for (const cmdId of extraProtectedCmds) {
+          yield* seedReceipt(cmdId, liveRecipient, pushAppendSeq);
+        }
+        yield* seedReceipt("unprotected-old-cmd-1", liveRecipient, pushAppendSeq);
+
+        yield* seedProjectorStates(sql, 500, nowIso);
+
+        const owedBefore = yield* pushQueries.listOwedResults(projectId);
+        const deliveriesBefore = yield* pushQueries.listDeliveries(projectId);
+        expect(owedBefore).toEqual([]);
+        expect(deliveriesBefore.map((d) => d.messageId)).toEqual([heldMsgId]);
+
+        const sweep = yield* retention.runSweep({
+          now,
+          drainAll: true,
+          skipReclamation: true,
+        });
+
+        // Confirm real pruning happened on non-pinned threads while heldRecipient was pinned
+        expect(sweep.deletedRows.orchestrationEvents).toBe(2); // ev-noise-live + ev-noise-worker
+        expect(sweep.deletedRows.projectionThreadActivities).toBe(2); // act-noise-live + act-noise-worker
+        expect(sweep.deletedRows.orchestrationCommandReceipts).toBe(1); // unprotected-old-cmd-1 only
+
+        // Confirm ZERO resurrected owed results or duplicate deliveries, and held delivery preserved!
+        const owedAfter = yield* pushQueries.listOwedResults(projectId);
+        const deliveriesAfter = yield* pushQueries.listDeliveries(projectId);
+        expect(owedAfter).toEqual(owedBefore);
+        expect(deliveriesAfter).toEqual(deliveriesBefore);
+
+        // Held thread was pinned so even its old noisy event survived untouched
+        const heldNoiseCount = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM orchestration_events WHERE event_id = 'ev-held-noise'
+        `;
+        expect(heldNoiseCount[0]?.count).toBe(1);
+
+        // Suppression activities survived
+        const keptActivities = yield* sql<{ readonly activityId: string }>`
+          SELECT activity_id AS "activityId" FROM projection_thread_activities ORDER BY activity_id
+        `;
+        expect(keptActivities.map((r) => r.activityId)).toEqual([
+          "act-dropped-1",
+          "act-uncertain-fail",
+        ]);
+      }).pipe(
+        Effect.provide(makeTestLayer(tmpDir, undefined, true)),
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+      );
+    },
+  );
+
+  it.effect(
+    "preserves OrchestrationEngine first-agent-turn guard (cp-agent-create thread.created + later thread.turn-start-requested)",
+    () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-first-turn-"));
+      return Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const retention = yield* DatabaseRetention;
+
+        yield* seedProject(sql, "proj-ft", oldIso);
+        yield* seedThread(sql, {
+          threadId: "t-agent-ft",
+          projectId: "proj-ft",
+          createdAt: oldIso,
+          updatedAt: oldIso,
+        });
+        yield* sql`
+          INSERT INTO projection_thread_messages (
+            message_id, thread_id, turn_id, role, text, attachments_json, source_json,
+            is_streaming, created_at, updated_at
+          )
+          VALUES (
+            'msg-ft-1', 't-agent-ft', NULL, 'user', 'hello agent', NULL, NULL,
+            0, ${oldIso}, ${oldIso}
+          )
+        `;
+        yield* seedEvent(sql, {
+          eventId: "ev-ft-create",
+          streamId: "t-agent-ft",
+          streamVersion: 1,
+          eventType: "thread.created",
+          commandId: "cp-agent-create:req-1",
+          occurredAt: oldIso,
+        });
+        yield* seedEvent(sql, {
+          eventId: "ev-ft-start",
+          streamId: "t-agent-ft",
+          streamVersion: 2,
+          eventType: "thread.turn-start-requested",
+          occurredAt: oldIso,
+          payloadJson: encodeJson({ threadId: "t-agent-ft", messageId: "msg-ft-1" }),
+        });
+        yield* seedEvent(sql, {
+          eventId: "ev-ft-noise",
+          streamId: "t-agent-ft",
+          streamVersion: 3,
+          eventType: "thread.turn-diff-completed",
+          occurredAt: oldIso,
+        });
+        yield* seedProjectorStates(sql, 100, nowIso);
+
+        const sweep = yield* retention.runSweep({
+          now,
+          drainAll: true,
+          skipReclamation: true,
+        });
+        expect(sweep.deletedRows.orchestrationEvents).toBe(1); // only ev-ft-noise
+
+        // Exact OrchestrationEngine.ts:826 first-agent-turn guard check:
+        // must return 0 (NOT a first agent turn, because turn-start-requested after created survived)
+        const guardRows = yield* sql<{ readonly isFirstTurn: number }>`
+          SELECT EXISTS (
+            SELECT 1
+            FROM orchestration_events AS created
+            WHERE created.aggregate_kind = 'thread'
+              AND created.stream_id = 't-agent-ft'
+              AND created.event_type = 'thread.created'
+              AND created.command_id LIKE 'cp-agent-create:%'
+              AND NOT EXISTS (
+                SELECT 1
+                FROM orchestration_events AS started
+                WHERE started.aggregate_kind = 'thread'
+                  AND started.stream_id = created.stream_id
+                  AND started.event_type = 'thread.turn-start-requested'
+                  AND started.sequence > created.sequence
+              )
+          ) AS "isFirstTurn"
+        `;
+        expect(guardRows[0]?.isFirstTurn).toBe(0);
+      }).pipe(
+        Effect.provide(makeTestLayer(tmpDir, undefined, true)),
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+      );
+    },
+  );
+
+  it.effect(
+    "allows committed project_move_receipts (active / rolled-back) and blocks in-flight phases",
+    () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-move-phases-"));
+      return Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const retention = yield* DatabaseRetention;
+
+        yield* seedProject(sql, "proj-mv", oldIso);
+        yield* seedThread(sql, {
+          threadId: "t-mv-1",
+          projectId: "proj-mv",
+          createdAt: oldIso,
+          updatedAt: oldIso,
+          deletedAt: oldIso,
+        });
+        yield* seedProjectorStates(sql, 100, nowIso);
+
+        // Steady-state committed ("active") and rolled-back receipts must NOT block retention
+        yield* sql`
+          INSERT INTO project_move_receipts (move_id, project_id, peer_id, peer_project_id, role, phase)
+          VALUES
+            ('move-active', 'proj-mv', 'peer-1', 'peer-proj-1', 'source', 'active'),
+            ('move-rb', 'proj-mv', 'peer-1', 'peer-proj-1', 'source', 'rolled-back')
+        `;
+        const allowedSweep = yield* retention.runSweep({
+          now,
+          drainAll: true,
+          skipReclamation: true,
+        });
+        expect(allowedSweep.blockedReasons).toEqual([]);
+        expect(allowedSweep.softDeletedThreadsPurged).toBe(1);
+
+        // In-flight phases MUST block retention
+        for (const phase of ["preparing", "fenced", "staging", "rolling-back", "returning"]) {
+          yield* sql`DELETE FROM project_move_receipts`;
+          yield* sql`
+            INSERT INTO project_move_receipts (move_id, project_id, peer_id, peer_project_id, role, phase)
+            VALUES ('move-inflight', 'proj-mv', 'peer-1', 'peer-proj-1', 'source', ${phase})
+          `;
+          const blockedSweep = yield* retention.runSweep({
+            now,
+            drainAll: true,
+            skipReclamation: true,
+          });
+          expect(blockedSweep.blockedReasons).toContain("in_flight_project_move_receipt");
+        }
+      }).pipe(
+        Effect.provide(makeTestLayer(tmpDir, undefined, true)),
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+      );
+    },
+  );
+
+  it.effect(
+    "populates thread_provider_history_index.pull_requests_json from real projection_thread_pull_requests columns",
+    () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-prs-"));
+      return Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const retention = yield* DatabaseRetention;
+
+        yield* seedProject(sql, "proj-pr", oldIso);
+        yield* seedThread(sql, {
+          threadId: "t-pr-1",
+          projectId: "proj-pr",
+          createdAt: oldIso,
+          updatedAt: oldIso,
+          deletedAt: oldIso,
+        });
+        yield* sql`
+          INSERT INTO projection_thread_pull_requests (
+            thread_id, host, repository, number, url, source, linked_at, snapshot_json, stack_json
+          )
+          VALUES (
+            't-pr-1',
+            'github.com',
+            'Control-Plane-Apps/control-plane',
+            1234,
+            'https://github.com/Control-Plane-Apps/control-plane/pull/1234',
+            'manual',
+            ${oldIso},
+            ${encodeJson({ title: "Database retention compaction", state: "open" })},
+            NULL
+          )
+        `;
+        yield* seedProjectorStates(sql, 100, nowIso);
+
+        const sweep = yield* retention.runSweep({
+          now,
+          drainAll: true,
+          skipReclamation: true,
+        });
+        expect(sweep.softDeletedThreadsPurged).toBe(1);
+
+        const rows = yield* sql<{ readonly pullRequestsJson: string | null }>`
+          SELECT pull_requests_json AS "pullRequestsJson"
+          FROM thread_provider_history_index
+          WHERE thread_id = 't-pr-1'
+        `;
+        expect(rows.length).toBe(1);
+        expect(rows[0]?.pullRequestsJson).not.toBeNull();
+        const parsed = decodeJson(rows[0]!.pullRequestsJson!) as ReadonlyArray<
+          Record<string, unknown>
+        >;
+        expect(parsed).toEqual([
+          {
+            host: "github.com",
+            repository: "Control-Plane-Apps/control-plane",
+            number: 1234,
+            url: "https://github.com/Control-Plane-Apps/control-plane/pull/1234",
+            source: "manual",
+            linkedAt: oldIso,
+            title: "Database retention compaction",
+            state: "open",
+          },
+        ]);
+      }).pipe(
+        Effect.provide(makeTestLayer(tmpDir, undefined, true)),
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+      );
+    },
+  );
+
+  it.effect(
+    "detects nested runtime/db-backup/<updateId>/.restore-pending marker in checkServiceUpdateHold",
+    () =>
+      Effect.sync(() => {
+        const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-nested-rp-"));
+        try {
+          const updateBackupDir = NodePath.join(tmpDir, "runtime", "db-backup", "upd-2026-04-15");
+          NodeFS.mkdirSync(updateBackupDir, { recursive: true });
+          expect(checkServiceUpdateHold(tmpDir)).toEqual({ blocked: false, reasons: [] });
+
+          NodeFS.writeFileSync(NodePath.join(updateBackupDir, ".restore-pending"), "pending");
+          const hold = checkServiceUpdateHold(tmpDir);
+          expect(hold.blocked).toBe(true);
+          expect(hold.reasons).toContain("service_update_restore_pending");
+        } finally {
+          NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "gates null-timestamp stopped manager_phases on referenced thread updated_at age",
+    () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-mp-nullts-"));
+      return Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const retention = yield* DatabaseRetention;
+
+        yield* seedProject(sql, "proj-mp", oldIso);
+        yield* seedThread(sql, {
+          threadId: "t-mp-recent",
+          projectId: "proj-mp",
+          createdAt: oldIso,
+          updatedAt: recentIso,
+          archivedAt: recentIso,
+        });
+        yield* seedThread(sql, {
+          threadId: "t-mp-old",
+          projectId: "proj-mp",
+          createdAt: oldIso,
+          updatedAt: oldIso,
+          archivedAt: oldIso,
+        });
+
+        yield* sql`
+          INSERT INTO manager_phases (
+            request_id, project_id, manager_id, coordinator_id, assignment_id, phase_id,
+            decision_id, destination_id, action, results_json, approved_sequence,
+            trigger_completed_at, adopted_at, stopped, accepted
+          )
+          VALUES (
+            'mp-nullts-recent', 'proj-mp', 't-mp-recent', 't-mp-recent', 'a1', 'p1',
+            'd1', 't-mp-recent', 'dispatch', '[]', 1,
+            NULL, NULL, 'cancelled', 0
+          ),
+          (
+            'mp-nullts-old', 'proj-mp', 't-mp-old', 't-mp-old', 'a2', 'p2',
+            'd2', 't-mp-old', 'dispatch', '[]', 1,
+            NULL, NULL, 'cancelled', 0
+          )
+        `;
+        yield* seedProjectorStates(sql, 100, nowIso);
+
+        const sweep = yield* retention.runSweep({
+          now,
+          drainAll: true,
+          skipReclamation: true,
+        });
+        expect(sweep.deletedRows.managerPhases).toBe(1);
+
+        const remaining = yield* sql<{ readonly requestId: string }>`
+          SELECT request_id AS "requestId" FROM manager_phases
+        `;
+        expect(remaining.map((r) => r.requestId)).toEqual(["mp-nullts-recent"]);
+      }).pipe(
+        Effect.provide(makeTestLayer(tmpDir, undefined, true)),
         Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
       );
     },

@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - statfs and read-only service-seal checks require node:fs helpers.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import { type ChatAttachment } from "@t3tools/contracts";
+import { type ChatAttachment, type ProjectId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -22,6 +22,7 @@ import {
   toSafeThreadAttachmentSegment,
 } from "../attachmentStore.ts";
 import { ServerConfig } from "../config.ts";
+import { makeAgentPushQueries } from "../orchestration/agentPushes.ts";
 import {
   ORCHESTRATION_PROJECTOR_NAMES,
   runAttachmentSideEffects,
@@ -51,9 +52,20 @@ export const HANDOFF_ACTIVITY_KINDS = [
 
 export const PROTECTED_RECEIPT_PREFIXES = [
   "cp-agent-",
+  "cp-handoff-",
   "cp-managed-",
   "cp-manager-phase:",
+  "cp-peer-fyi:",
+  "cp-push:",
+  "cp-registry-retry:",
   "cp-remote-",
+  "cp-result-capacity:",
+  "cp-retry:",
+  "cp-schedule-run:",
+  "cp-schedule:",
+  "cp-send:",
+  "cp-start:",
+  "cp-status:",
 ] as const;
 
 export interface ServiceUpdateHoldCheck {
@@ -86,11 +98,17 @@ export function checkServiceUpdateHold(baseDir: string | undefined): ServiceUpda
   const backupDir = NodePath.join(baseDir, "runtime", "db-backup");
   try {
     if (NodeFS.existsSync(backupDir)) {
-      const entries = NodeFS.readdirSync(backupDir);
-      if (entries.some((entry) => entry.endsWith(".seal"))) {
+      const entries = NodeFS.readdirSync(backupDir, { withFileTypes: true });
+      if (entries.some((entry) => entry.name.endsWith(".seal"))) {
         reasons.push("service_update_seal_present");
       }
-      if (entries.some((entry) => entry.endsWith(".restore-pending"))) {
+      const hasRestorePending = entries.some(
+        (entry) =>
+          entry.name.endsWith(".restore-pending") ||
+          (entry.isDirectory() &&
+            NodeFS.existsSync(NodePath.join(backupDir, entry.name, ".restore-pending"))),
+      );
+      if (hasRestorePending) {
         reasons.push("service_update_restore_pending");
       }
     }
@@ -443,13 +461,13 @@ const make = Effect.gen(function* () {
         reasons.push("active_project_move_fence");
       }
 
-      const activeMoveReceipts = yield* sql<{ readonly count: number }>`
+      const inFlightMoveReceipts = yield* sql<{ readonly count: number }>`
         SELECT COUNT(*) AS count
         FROM project_move_receipts
-        WHERE phase IN ('staging', 'active')
+        WHERE phase NOT IN ('active', 'rolled-back')
       `.pipe(Effect.catch(() => Effect.succeed([{ count: 0 }])));
-      if ((activeMoveReceipts[0]?.count ?? 0) > 0) {
-        reasons.push("active_project_move_receipt");
+      if ((inFlightMoveReceipts[0]?.count ?? 0) > 0) {
+        reasons.push("in_flight_project_move_receipt");
       }
 
       return reasons;
@@ -588,6 +606,42 @@ const make = Effect.gen(function* () {
         WHERE assistant_json IS NOT NULL
       `.pipe(Effect.catch(() => Effect.succeed([])));
       for (const row of coordinators) addPin(row.threadId, "active_coordinator");
+
+      const pushQueries = makeAgentPushQueries(sql);
+      const nonArchivedProjects = yield* sql<{ readonly projectId: ProjectId }>`
+        SELECT DISTINCT project_id AS "projectId"
+        FROM projection_threads
+        WHERE deleted_at IS NULL
+          AND archived_at IS NULL
+      `.pipe(Effect.catch(() => Effect.succeed([])));
+      for (const { projectId } of nonArchivedProjects) {
+        const owed = yield* pushQueries
+          .listOwedResults(projectId)
+          .pipe(Effect.catch(() => Effect.succeed([])));
+        for (const row of owed) {
+          addPin(row.agentThreadId, "owed_agent_result");
+          addPin(row.replyTo, "owed_agent_result");
+          if (row.replyPath) {
+            for (const hop of row.replyPath) addPin(hop, "owed_agent_result");
+          }
+        }
+        const continuations = yield* pushQueries
+          .listOwedContinuations(projectId)
+          .pipe(Effect.catch(() => Effect.succeed([])));
+        for (const row of continuations) {
+          addPin(row.agentThreadId, "owed_agent_result");
+          addPin(row.replyTo, "owed_agent_result");
+          if (row.replyPath) {
+            for (const hop of row.replyPath) addPin(hop, "owed_agent_result");
+          }
+        }
+        const deliveries = yield* pushQueries
+          .listDeliveries(projectId)
+          .pipe(Effect.catch(() => Effect.succeed([])));
+        for (const row of deliveries) {
+          addPin(row.threadId, "pending_agent_delivery");
+        }
+      }
 
       return pins;
     });
@@ -786,21 +840,45 @@ const make = Effect.gen(function* () {
 
   const loadPullRequestsJson = (threadId: string): Effect.Effect<string | null> =>
     sql<{
-      readonly prKey: string;
-      readonly url: string | null;
-      readonly title: string | null;
-      readonly state: string | null;
+      readonly host: string;
+      readonly repository: string;
+      readonly number: number;
+      readonly url: string;
+      readonly source: string;
+      readonly linkedAt: string;
+      readonly snapshotJson: string | null;
     }>`
       SELECT
-        pr_key AS "prKey",
+        host,
+        repository,
+        number,
         url,
-        title,
-        state
+        source,
+        linked_at AS "linkedAt",
+        snapshot_json AS "snapshotJson"
       FROM projection_thread_pull_requests
       WHERE thread_id = ${threadId}
-      ORDER BY pr_key ASC
+      ORDER BY linked_at ASC, number ASC
     `.pipe(
-      Effect.map((rows) => (rows.length > 0 ? JSON.stringify(rows) : null)),
+      Effect.map((rows) => {
+        if (rows.length === 0) return null;
+        const summaries = rows.map((row) => {
+          const snapshot = parseJsonObject(row.snapshotJson);
+          const title = typeof snapshot?.title === "string" ? snapshot.title : null;
+          const state = typeof snapshot?.state === "string" ? snapshot.state : null;
+          return {
+            host: row.host,
+            repository: row.repository,
+            number: row.number,
+            url: row.url,
+            source: row.source,
+            linkedAt: row.linkedAt,
+            ...(title !== null ? { title } : {}),
+            ...(state !== null ? { state } : {}),
+          };
+        });
+        return JSON.stringify(summaries);
+      }),
       Effect.catch(() => Effect.succeed(null)),
     );
 
@@ -899,6 +977,7 @@ const make = Effect.gen(function* () {
 
   const collectPinnedLiveThreadEventSequences = (
     threadId: string,
+    cutoffIso: string,
     managerPhaseSequences: ReadonlySet<number>,
   ): Effect.Effect<Set<number>> =>
     Effect.gen(function* () {
@@ -915,6 +994,16 @@ const make = Effect.gen(function* () {
       if (typeof latestCreatedSeq === "number") {
         pinned.add(latestCreatedSeq);
       }
+
+      const agentCreated = yield* sql<{ readonly sequence: number }>`
+        SELECT sequence
+        FROM orchestration_events
+        WHERE aggregate_kind = 'thread'
+          AND stream_id = ${threadId}
+          AND event_type = 'thread.created'
+          AND command_id GLOB 'cp-agent-create:*'
+      `.pipe(Effect.catch(() => Effect.succeed([])));
+      for (const row of agentCreated) pinned.add(row.sequence);
 
       const latestRestored = yield* sql<{ readonly sequence: number }>`
         SELECT MAX(sequence) AS sequence
@@ -937,7 +1026,7 @@ const make = Effect.gen(function* () {
       `.pipe(Effect.catch(() => Effect.succeed([])));
       for (const row of unpinnedAfterCreate) pinned.add(row.sequence);
 
-      const handoffEvents = yield* sql<{ readonly sequence: number }>`
+      const pinnedActivityEvents = yield* sql<{ readonly sequence: number }>`
         SELECT sequence
         FROM orchestration_events
         WHERE aggregate_kind = 'thread'
@@ -946,11 +1035,52 @@ const make = Effect.gen(function* () {
           AND json_extract(payload_json, '$.activity.kind') IN (
             'agent.handoff.fenced',
             'agent.handoff.held',
-            'agent.handoff.released'
+            'agent.handoff.released',
+            'provider.turn.start.failed'
           )
       `.pipe(Effect.catch(() => Effect.succeed([])));
-      for (const row of handoffEvents) pinned.add(row.sequence);
+      for (const row of pinnedActivityEvents) pinned.add(row.sequence);
 
+      // Delivery and stop/settlement boundary events read by agentPushes.ts and
+      // agentResultReconciliation.ts (isDelivery, pendingDelivery, resultMayWake).
+      const boundaryEvents = yield* sql<{ readonly sequence: number }>`
+        SELECT sequence
+        FROM orchestration_events
+        WHERE aggregate_kind = 'thread'
+          AND stream_id = ${threadId}
+          AND event_type IN (
+            'thread.settled',
+            'thread.session-stop-requested',
+            'thread.turn-interrupt-requested'
+          )
+      `.pipe(Effect.catch(() => Effect.succeed([])));
+      for (const row of boundaryEvents) pinned.add(row.sequence);
+
+      // Pin every orchestration_events.sequence referenced by a retained command receipt
+      // for this thread (e.g. cp-managed-send:* result_sequence join in isDelivery).
+      const receiptReferencedEvents = yield* sql<{
+        readonly sequence: number;
+        readonly commandId: string;
+        readonly acceptedAt: string;
+      }>`
+        SELECT
+          e.sequence AS sequence,
+          r.command_id AS "commandId",
+          r.accepted_at AS "acceptedAt"
+        FROM orchestration_command_receipts AS r
+        JOIN orchestration_events AS e
+          ON e.sequence = r.result_sequence
+        WHERE e.aggregate_kind = 'thread'
+          AND e.stream_id = ${threadId}
+      `.pipe(Effect.catch(() => Effect.succeed([])));
+      for (const row of receiptReferencedEvents) {
+        if (row.acceptedAt >= cutoffIso || isProtectedCommandReceiptId(row.commandId)) {
+          pinned.add(row.sequence);
+        }
+      }
+
+      // Pin latest turn start (and first-agent-turn guard for OrchestrationEngine.ts)
+      // plus every turn-start-requested referencing an existing message (followsDeliveryStart).
       const latestTurnStart = yield* sql<{ readonly sequence: number }>`
         SELECT MAX(sequence) AS sequence
         FROM orchestration_events
@@ -961,6 +1091,21 @@ const make = Effect.gen(function* () {
       if (typeof latestTurnStart[0]?.sequence === "number") {
         pinned.add(latestTurnStart[0].sequence);
       }
+
+      const messageTurnStarts = yield* sql<{ readonly sequence: number }>`
+        SELECT e.sequence AS sequence
+        FROM orchestration_events AS e
+        WHERE e.aggregate_kind = 'thread'
+          AND e.stream_id = ${threadId}
+          AND e.event_type = 'thread.turn-start-requested'
+          AND EXISTS (
+            SELECT 1
+            FROM projection_thread_messages AS m
+            WHERE m.thread_id = e.stream_id
+              AND m.message_id = json_extract(e.payload_json, '$.messageId')
+          )
+      `.pipe(Effect.catch(() => Effect.succeed([])));
+      for (const row of messageTurnStarts) pinned.add(row.sequence);
 
       const latestUserMessage = yield* sql<{ readonly sequence: number }>`
         SELECT MAX(sequence) AS sequence
@@ -1200,6 +1345,8 @@ const make = Effect.gen(function* () {
                   readonly destinationId: string;
                   readonly triggerWorkerId: string | null;
                   readonly nextWorkerId: string | null;
+                  readonly adoptedAt: string | null;
+                  readonly triggerCompletedAt: string | null;
                 }>`
                   SELECT
                     mp.request_id AS "requestId",
@@ -1207,13 +1354,25 @@ const make = Effect.gen(function* () {
                     mp.coordinator_id AS "coordinatorId",
                     mp.destination_id AS "destinationId",
                     mp.trigger_worker_id AS "triggerWorkerId",
-                    mp.next_worker_id AS "nextWorkerId"
+                    mp.next_worker_id AS "nextWorkerId",
+                    mp.adopted_at AS "adoptedAt",
+                    mp.trigger_completed_at AS "triggerCompletedAt"
                   FROM manager_phases AS mp
                   WHERE (
                     mp.stopped IS NOT NULL
                     OR (mp.accepted = 1 AND mp.adopted_at IS NOT NULL)
                   )
-                    AND COALESCE(mp.adopted_at, mp.trigger_completed_at, '1970-01-01T00:00:00.000Z') < ${cutoffIso}
+                    AND (
+                      (
+                        COALESCE(mp.adopted_at, mp.trigger_completed_at) IS NOT NULL
+                        AND COALESCE(mp.adopted_at, mp.trigger_completed_at) < ${cutoffIso}
+                      )
+                      OR (
+                        mp.stopped IS NOT NULL
+                        AND mp.adopted_at IS NULL
+                        AND mp.trigger_completed_at IS NULL
+                      )
+                    )
                     AND NOT EXISTS (
                       SELECT 1
                       FROM manager_phase_claims AS c
@@ -1235,17 +1394,42 @@ const make = Effect.gen(function* () {
                   if (refThreadIds.some((id) => pinnedThreads.has(id))) {
                     continue;
                   }
-                  const activeRefs = yield* sql<{ readonly count: number }>`
-                    SELECT COUNT(*) AS count
+                  const refRows = yield* sql<{
+                    readonly deletedAt: string | null;
+                    readonly archivedAt: string | null;
+                    readonly settledAt: string | null;
+                    readonly updatedAt: string;
+                  }>`
+                    SELECT
+                      deleted_at AS "deletedAt",
+                      archived_at AS "archivedAt",
+                      settled_at AS "settledAt",
+                      updated_at AS "updatedAt"
                     FROM projection_threads
                     WHERE thread_id IN ${sql.in(refThreadIds)}
-                      AND deleted_at IS NULL
-                      AND archived_at IS NULL
-                      AND settled_at IS NULL
-                  `.pipe(Effect.catch(() => Effect.succeed([{ count: 1 }])));
-                  if ((activeRefs[0]?.count ?? 0) === 0) {
-                    eligiblePhaseIds.push(phase.requestId);
+                  `.pipe(
+                    Effect.catch(() =>
+                      Effect.succeed([
+                        { deletedAt: null, archivedAt: null, settledAt: null, updatedAt: nowIso },
+                      ]),
+                    ),
+                  );
+                  const hasActiveRef = refRows.some(
+                    (row) =>
+                      row.deletedAt === null && row.archivedAt === null && row.settledAt === null,
+                  );
+                  if (hasActiveRef) {
+                    continue;
                   }
+                  const hasNullTerminalTimestamp =
+                    phase.adoptedAt === null && phase.triggerCompletedAt === null;
+                  if (
+                    hasNullTerminalTimestamp &&
+                    refRows.some((row) => row.updatedAt >= cutoffIso)
+                  ) {
+                    continue;
+                  }
+                  eligiblePhaseIds.push(phase.requestId);
                 }
 
                 if (eligiblePhaseIds.length > 0) {
@@ -1450,7 +1634,9 @@ const make = Effect.gen(function* () {
                 }
               }
 
-              // 5. Sweep A2: Archived or settled threads (older than cutoffIso)
+              // 5. Sweep A2: Archived threads (older than cutoffIso).
+              // Settled non-archived threads stay in Sweep B because agentPushes.ts
+              // scans all rows with deleted_at IS NULL AND archived_at IS NULL.
               if (!(yield* budgetExceeded())) {
                 const excludedArchived = Array.from(skippedArchivedThreads);
                 const archivedCandidates =
@@ -1459,23 +1645,19 @@ const make = Effect.gen(function* () {
                         SELECT thread_id AS "threadId"
                         FROM projection_threads
                         WHERE deleted_at IS NULL
-                          AND (
-                            (archived_at IS NOT NULL AND archived_at < ${cutoffIso})
-                            OR (settled_at IS NOT NULL AND settled_at < ${cutoffIso})
-                          )
+                          AND archived_at IS NOT NULL
+                          AND archived_at < ${cutoffIso}
                           AND thread_id NOT IN ${sql.in(excludedArchived)}
-                        ORDER BY COALESCE(archived_at, settled_at) ASC
+                        ORDER BY archived_at ASC
                         LIMIT ${policy.threadBatchSize}
                       `.pipe(Effect.catch(() => Effect.succeed([])))
                     : yield* sql<{ readonly threadId: string }>`
                         SELECT thread_id AS "threadId"
                         FROM projection_threads
                         WHERE deleted_at IS NULL
-                          AND (
-                            (archived_at IS NOT NULL AND archived_at < ${cutoffIso})
-                            OR (settled_at IS NOT NULL AND settled_at < ${cutoffIso})
-                          )
-                        ORDER BY COALESCE(archived_at, settled_at) ASC
+                          AND archived_at IS NOT NULL
+                          AND archived_at < ${cutoffIso}
+                        ORDER BY archived_at ASC
                         LIMIT ${policy.threadBatchSize}
                       `.pipe(Effect.catch(() => Effect.succeed([])));
 
@@ -1693,7 +1875,7 @@ const make = Effect.gen(function* () {
                 }
               }
 
-              // 6. Sweep B: Live thread compaction (events & activities older than cutoffIso)
+              // 6. Sweep B: Live & non-archived settled thread compaction
               if (!(yield* budgetExceeded()) && safeMaxSequence > 0) {
                 const excludedLive = Array.from(skippedLiveThreads);
                 const liveThreadCandidates =
@@ -1703,7 +1885,6 @@ const make = Effect.gen(function* () {
                         FROM projection_threads AS t
                         WHERE t.deleted_at IS NULL
                           AND t.archived_at IS NULL
-                          AND t.settled_at IS NULL
                           AND t.thread_id NOT IN ${sql.in(excludedLive)}
                           AND (
                             EXISTS (
@@ -1724,6 +1905,24 @@ const make = Effect.gen(function* () {
                                   'agent.handoff.held',
                                   'agent.handoff.released'
                                 )
+                                AND NOT (
+                                  a.kind = 'agent-send.dropped'
+                                  AND EXISTS (
+                                    SELECT 1
+                                    FROM projection_thread_messages AS m
+                                    WHERE m.thread_id = a.thread_id
+                                      AND m.message_id = json_extract(a.payload_json, '$.messageId')
+                                  )
+                                )
+                                AND NOT (
+                                  a.kind = 'provider.turn.start.failed'
+                                  AND EXISTS (
+                                    SELECT 1
+                                    FROM projection_thread_messages AS m
+                                    WHERE m.thread_id = a.thread_id
+                                      AND m.message_id = json_extract(a.payload_json, '$.requestId')
+                                  )
+                                )
                             )
                             OR EXISTS (
                               SELECT 1
@@ -1742,7 +1941,6 @@ const make = Effect.gen(function* () {
                         FROM projection_threads AS t
                         WHERE t.deleted_at IS NULL
                           AND t.archived_at IS NULL
-                          AND t.settled_at IS NULL
                           AND (
                             EXISTS (
                               SELECT 1
@@ -1761,6 +1959,24 @@ const make = Effect.gen(function* () {
                                   'agent.handoff.fenced',
                                   'agent.handoff.held',
                                   'agent.handoff.released'
+                                )
+                                AND NOT (
+                                  a.kind = 'agent-send.dropped'
+                                  AND EXISTS (
+                                    SELECT 1
+                                    FROM projection_thread_messages AS m
+                                    WHERE m.thread_id = a.thread_id
+                                      AND m.message_id = json_extract(a.payload_json, '$.messageId')
+                                  )
+                                )
+                                AND NOT (
+                                  a.kind = 'provider.turn.start.failed'
+                                  AND EXISTS (
+                                    SELECT 1
+                                    FROM projection_thread_messages AS m
+                                    WHERE m.thread_id = a.thread_id
+                                      AND m.message_id = json_extract(a.payload_json, '$.requestId')
+                                  )
                                 )
                             )
                             OR EXISTS (
@@ -1788,19 +2004,34 @@ const make = Effect.gen(function* () {
 
                   const pinnedSeqs = yield* collectPinnedLiveThreadEventSequences(
                     candidate.threadId,
+                    cutoffIso,
                     managerPhaseSequences,
                   );
 
-                  const candidateEventRows = yield* sql<{ readonly sequence: number }>`
-                    SELECT sequence
-                    FROM orchestration_events
-                    WHERE aggregate_kind = 'thread'
-                      AND stream_id = ${candidate.threadId}
-                      AND sequence <= ${safeMaxSequence}
-                      AND occurred_at < ${cutoffIso}
-                    ORDER BY sequence ASC
-                    LIMIT ${policy.batchRows}
-                  `.pipe(Effect.catch(() => Effect.succeed([])));
+                  const pinnedSeqList = Array.from(pinnedSeqs);
+                  const candidateEventRows =
+                    pinnedSeqList.length > 0 && pinnedSeqList.length <= 10_000
+                      ? yield* sql<{ readonly sequence: number }>`
+                          SELECT sequence
+                          FROM orchestration_events
+                          WHERE aggregate_kind = 'thread'
+                            AND stream_id = ${candidate.threadId}
+                            AND sequence <= ${safeMaxSequence}
+                            AND occurred_at < ${cutoffIso}
+                            AND sequence NOT IN ${sql.in(pinnedSeqList)}
+                          ORDER BY sequence ASC
+                          LIMIT ${policy.batchRows}
+                        `.pipe(Effect.catch(() => Effect.succeed([])))
+                      : yield* sql<{ readonly sequence: number }>`
+                          SELECT sequence
+                          FROM orchestration_events
+                          WHERE aggregate_kind = 'thread'
+                            AND stream_id = ${candidate.threadId}
+                            AND sequence <= ${safeMaxSequence}
+                            AND occurred_at < ${cutoffIso}
+                          ORDER BY sequence ASC
+                          LIMIT ${policy.batchRows}
+                        `.pipe(Effect.catch(() => Effect.succeed([])));
                   const deletableSeqs = candidateEventRows
                     .map((r) => r.sequence)
                     .filter((seq) => !pinnedSeqs.has(seq));
@@ -1812,7 +2043,7 @@ const make = Effect.gen(function* () {
                     didWork = true;
                   }
 
-                  // Prune old non-handoff, non-unresolved-user-input activities on live thread.
+                  // Prune old non-handoff, non-unresolved-user-input, non-suppression activities.
                   const oldActivities = yield* sql<{ readonly activityId: string }>`
                     SELECT a.activity_id AS "activityId"
                     FROM projection_thread_activities AS a
@@ -1832,6 +2063,24 @@ const make = Effect.gen(function* () {
                             AND res.kind = 'user-input.resolved'
                             AND json_extract(res.payload_json, '$.requestId') =
                                 json_extract(a.payload_json, '$.requestId')
+                        )
+                      )
+                      AND NOT (
+                        a.kind = 'agent-send.dropped'
+                        AND EXISTS (
+                          SELECT 1
+                          FROM projection_thread_messages AS m
+                          WHERE m.thread_id = a.thread_id
+                            AND m.message_id = json_extract(a.payload_json, '$.messageId')
+                        )
+                      )
+                      AND NOT (
+                        a.kind = 'provider.turn.start.failed'
+                        AND EXISTS (
+                          SELECT 1
+                          FROM projection_thread_messages AS m
+                          WHERE m.thread_id = a.thread_id
+                            AND m.message_id = json_extract(a.payload_json, '$.requestId')
                         )
                       )
                     ORDER BY a.created_at ASC
@@ -1894,10 +2143,21 @@ const make = Effect.gen(function* () {
                         WHERE accepted_at < ${cutoffIso}
                           AND aggregate_kind = 'thread'
                           AND aggregate_id NOT IN ${sql.in(pinnedIds)}
-                          AND command_id NOT LIKE 'cp-agent-%'
-                          AND command_id NOT LIKE 'cp-managed-%'
-                          AND command_id NOT LIKE 'cp-manager-phase:%'
-                          AND command_id NOT LIKE 'cp-remote-%'
+                          AND command_id NOT GLOB 'cp-agent-*'
+                          AND command_id NOT GLOB 'cp-handoff-*'
+                          AND command_id NOT GLOB 'cp-managed-*'
+                          AND command_id NOT GLOB 'cp-manager-phase:*'
+                          AND command_id NOT GLOB 'cp-peer-fyi:*'
+                          AND command_id NOT GLOB 'cp-push:*'
+                          AND command_id NOT GLOB 'cp-registry-retry:*'
+                          AND command_id NOT GLOB 'cp-remote-*'
+                          AND command_id NOT GLOB 'cp-result-capacity:*'
+                          AND command_id NOT GLOB 'cp-retry:*'
+                          AND command_id NOT GLOB 'cp-schedule-run:*'
+                          AND command_id NOT GLOB 'cp-schedule:*'
+                          AND command_id NOT GLOB 'cp-send:*'
+                          AND command_id NOT GLOB 'cp-start:*'
+                          AND command_id NOT GLOB 'cp-status:*'
                         ORDER BY accepted_at ASC
                         LIMIT ${policy.batchRows}
                       `.pipe(Effect.catch(() => Effect.succeed([])))
@@ -1913,10 +2173,21 @@ const make = Effect.gen(function* () {
                         FROM orchestration_command_receipts
                         WHERE accepted_at < ${cutoffIso}
                           AND aggregate_kind = 'thread'
-                          AND command_id NOT LIKE 'cp-agent-%'
-                          AND command_id NOT LIKE 'cp-managed-%'
-                          AND command_id NOT LIKE 'cp-manager-phase:%'
-                          AND command_id NOT LIKE 'cp-remote-%'
+                          AND command_id NOT GLOB 'cp-agent-*'
+                          AND command_id NOT GLOB 'cp-handoff-*'
+                          AND command_id NOT GLOB 'cp-managed-*'
+                          AND command_id NOT GLOB 'cp-manager-phase:*'
+                          AND command_id NOT GLOB 'cp-peer-fyi:*'
+                          AND command_id NOT GLOB 'cp-push:*'
+                          AND command_id NOT GLOB 'cp-registry-retry:*'
+                          AND command_id NOT GLOB 'cp-remote-*'
+                          AND command_id NOT GLOB 'cp-result-capacity:*'
+                          AND command_id NOT GLOB 'cp-retry:*'
+                          AND command_id NOT GLOB 'cp-schedule-run:*'
+                          AND command_id NOT GLOB 'cp-schedule:*'
+                          AND command_id NOT GLOB 'cp-send:*'
+                          AND command_id NOT GLOB 'cp-start:*'
+                          AND command_id NOT GLOB 'cp-status:*'
                         ORDER BY accepted_at ASC
                         LIMIT ${policy.batchRows}
                       `.pipe(Effect.catch(() => Effect.succeed([])));

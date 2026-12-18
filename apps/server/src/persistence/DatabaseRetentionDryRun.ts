@@ -2,6 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
 import * as DateTime from "effect/DateTime";
 
 import { ORCHESTRATION_PROJECTOR_NAMES } from "../orchestration/Layers/ProjectionPipeline.ts";
@@ -52,6 +53,8 @@ export interface DatabaseRetentionDryRunReport {
   readonly preflight: {
     readonly dbPath: string;
     readonly baseDir: string | null;
+    readonly walPresent: boolean;
+    readonly inspectionMode: "immutable-uri" | "live-wal-readonly";
     readonly schemaHasMigration077: boolean;
     readonly blocked: boolean;
     readonly blockedReasons: ReadonlyArray<string>;
@@ -158,10 +161,18 @@ export function analyzeDatabaseRetentionDryRun(
   const cutoffIso = computeRetentionCutoffIso(policy.retentionDays, now);
 
   const dbFileBytes = fileSizeOrZero(dbPath);
-  const walFileBytes = fileSizeOrZero(`${dbPath}-wal`);
+  const walPath = `${dbPath}-wal`;
+  const walPresent = NodeFS.existsSync(walPath);
+  const walFileBytes = fileSizeOrZero(walPath);
   const shmFileBytes = fileSizeOrZero(`${dbPath}-shm`);
+  const inspectionMode: "immutable-uri" | "live-wal-readonly" = walPresent
+    ? "live-wal-readonly"
+    : "immutable-uri";
+  const dbOpenTarget = walPresent
+    ? dbPath
+    : `${NodeURL.pathToFileURL(dbPath).href}?mode=ro&immutable=1`;
 
-  const db = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+  const db = new NodeSqlite.DatabaseSync(dbOpenTarget, { readOnly: true });
   try {
     const existingTables = new Set<string>(
       (
@@ -224,12 +235,12 @@ export function analyzeDatabaseRetentionDryRun(
         (
           db
             .prepare(
-              "SELECT COUNT(*) AS count FROM project_move_receipts WHERE phase IN ('staging', 'active')",
+              "SELECT COUNT(*) AS count FROM project_move_receipts WHERE phase NOT IN ('active', 'rolled-back')",
             )
             .get() as Record<string, unknown> | undefined
         )?.count,
       );
-      if (count > 0) blockedReasons.push("active_project_move_receipt");
+      if (count > 0) blockedReasons.push("in_flight_project_move_receipt");
     }
 
     // Projector floor
@@ -443,6 +454,370 @@ export function analyzeDatabaseRetentionDryRun(
     const hasArchivedAt = threadColumns.has("archived_at");
     const hasSettledAt = threadColumns.has("settled_at");
     const hasLatestTurnId = threadColumns.has("latest_turn_id");
+    const hasUpdatedAt = threadColumns.has("updated_at");
+
+    // Pin threads with owed agent results, owed continuations, or held/pending deliveries
+    // (mirrors makeAgentPushQueries in DatabaseRetention.ts).
+    if (
+      hasTable("projection_threads") &&
+      hasArchivedAt &&
+      hasTable("projection_thread_messages") &&
+      hasTable("projection_turns") &&
+      hasTable("projection_thread_activities") &&
+      hasTable("projection_thread_sessions") &&
+      hasTable("orchestration_command_receipts") &&
+      hasTable("orchestration_events")
+    ) {
+      const msgCols = new Set(
+        (
+          db.prepare("PRAGMA table_info(projection_thread_messages)").all() as Array<
+            Record<string, unknown>
+          >
+        )
+          .map((c) => asStringOrNull(c.name))
+          .filter((n): n is string => n !== null),
+      );
+      if (msgCols.has("source_json")) {
+        const foldedSinceIso = DateTime.formatIso(
+          DateTime.makeUnsafe(now.getTime() - 6 * 60 * 60 * 1000),
+        );
+        const followsDeliveryStartSql = `NOT EXISTS (
+          SELECT 1 FROM orchestration_command_receipts started
+          WHERE started.command_id = 'cp-start:' || m.message_id
+            AND started.status = 'accepted'
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_events replacement
+              WHERE replacement.aggregate_kind = 'thread' AND replacement.stream_id = lm.thread_id
+                AND replacement.sequence > started.result_sequence
+                AND replacement.event_type = 'thread.turn-start-requested'
+                AND json_extract(replacement.payload_json, '$.messageId') = lm.message_id
+            )
+        )`;
+        const isDeliverySql = `(
+          m.role = 'user'
+          AND (
+            m.message_id GLOB 'cp-push:*'
+            OR m.message_id GLOB 'cp-send:*'
+            OR m.message_id GLOB 'cp-schedule:*'
+            OR m.message_id GLOB 'cp-status:*'
+          )
+          AND (EXISTS (
+            SELECT 1 FROM orchestration_command_receipts own
+            WHERE own.command_id = m.message_id AND own.status = 'accepted'
+          ) OR (
+            m.message_id GLOB 'cp-send:*:managed-v2:cp-managed-send:*'
+            AND EXISTS (
+              SELECT 1 FROM orchestration_command_receipts own
+              JOIN orchestration_events e ON e.sequence = own.result_sequence
+              WHERE own.command_id = substr(m.message_id, length('cp-send:' || m.thread_id || ':managed-v2:') + 1)
+                AND m.message_id = 'cp-send:' || m.thread_id || ':managed-v2:' || own.command_id
+                AND own.command_id GLOB 'cp-managed-send:*' AND own.status = 'accepted'
+                AND own.aggregate_kind = 'thread' AND own.aggregate_id = m.thread_id AND e.aggregate_kind = 'thread'
+                AND e.command_id = own.command_id AND e.stream_id = m.thread_id
+                AND e.event_type = 'thread.message-sent'
+                AND json_extract(e.payload_json, '$.messageId') = m.message_id
+                AND json_extract(e.payload_json, '$.threadId') = m.thread_id
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_events boundary
+                  WHERE boundary.aggregate_kind = 'thread' AND boundary.stream_id = m.thread_id
+                    AND boundary.sequence > own.result_sequence
+                    AND boundary.event_type IN ('thread.settled','thread.session-stop-requested','thread.turn-interrupt-requested')
+                )
+            )
+          ))
+        )`;
+        const notStartedSql = `NOT EXISTS (
+          SELECT 1 FROM orchestration_command_receipts c
+          WHERE c.command_id = 'cp-start:' || m.message_id
+        )`;
+        const deferredSequenceSql = `(
+          SELECT f.sequence FROM orchestration_events f
+          JOIN orchestration_command_receipts retry
+            ON retry.command_id = 'cp-retry:' || m.message_id
+            AND retry.status = 'accepted' AND retry.result_sequence < f.sequence
+          WHERE f.aggregate_kind = 'thread' AND f.stream_id = m.thread_id AND f.event_type = 'thread.activity-appended'
+            AND json_extract(f.payload_json, '$.activity.kind') = 'provider.turn.start.failed'
+            AND json_extract(f.payload_json, '$.activity.payload.requestId') = m.message_id
+            AND json_extract(f.payload_json, '$.activity.payload.resultDelivery') = 'registry-deferred'
+            AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts used
+              WHERE used.command_id = 'cp-registry-retry:' || f.sequence)
+          ORDER BY f.sequence DESC LIMIT 1
+        )`;
+        const resultMayWakeSql = `(
+          m.message_id NOT GLOB 'cp-push:*'
+          OR (
+            NOT EXISTS (
+              SELECT 1 FROM orchestration_events boundary
+              WHERE boundary.aggregate_kind = 'thread' AND boundary.stream_id = m.thread_id
+                AND boundary.sequence > (
+                  SELECT result_sequence FROM orchestration_command_receipts
+                  WHERE command_id = m.message_id
+                )
+                AND (
+                  boundary.event_type = 'thread.settled'
+                  OR (boundary.event_type = 'thread.session-stop-requested' AND (
+                    boundary.command_id GLOB 'mcp-agent-session-stop:*'
+                    OR boundary.command_id GLOB 'cp-remote-session-stop:*'
+                  ))
+                  OR (boundary.event_type = 'thread.turn-interrupt-requested' AND (
+                    boundary.command_id GLOB 'mcp-agent-stop:*'
+                    OR boundary.command_id GLOB 'cp-remote-stop:*'
+                  ))
+                )
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_command_receipts stop
+              WHERE stop.status = 'accepted'
+                AND stop.command_id = 'cp-agent-stop:' || COALESCE((
+                  SELECT json_extract(request.source_json, '$.replyTo')
+                  FROM projection_thread_messages request
+                  WHERE request.message_id = substr(m.message_id, 10 + length(json_extract(m.source_json, '$.threadId')))
+                    AND request.thread_id = json_extract(m.source_json, '$.threadId')
+                    AND m.message_id = 'cp-push:' || request.thread_id || ':' || request.message_id
+                ), m.thread_id) || ':' || substr(m.message_id, 9)
+            )
+          )
+        )`;
+        const pinReplyPath = (replyPathRaw: string | null) => {
+          if (!replyPathRaw) return;
+          try {
+            const parsed: unknown = JSON.parse(replyPathRaw);
+            if (Array.isArray(parsed)) {
+              for (const hop of parsed) {
+                if (typeof hop === "string") addPin(hop, "owed_agent_result");
+              }
+            }
+          } catch {
+            // Ignore malformed replyPath
+          }
+        };
+        try {
+          const owedRows = db
+            .prepare(
+              `SELECT m.thread_id AS agent_thread_id,
+                      json_extract(m.source_json, '$.replyTo') AS reply_to,
+                      json_extract(m.source_json, '$.replyPath') AS reply_path
+               FROM projection_thread_messages m
+               JOIN projection_threads a ON a.thread_id = m.thread_id
+               LEFT JOIN projection_thread_sessions s ON s.thread_id = a.thread_id
+               WHERE a.deleted_at IS NULL AND a.archived_at IS NULL
+                 AND m.role = 'user'
+                 AND json_extract(m.source_json, '$.replyTo') IS NOT NULL
+                 AND m.message_id NOT GLOB 'cp-push:*'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM projection_thread_activities dropped
+                   WHERE dropped.thread_id = m.thread_id AND dropped.kind = 'agent-send.dropped'
+                     AND json_extract(dropped.payload_json, '$.messageId') = m.message_id
+                 )
+                 AND (s.status IS NULL OR s.status NOT IN ('starting', 'running'))
+                 AND NOT EXISTS (
+                   SELECT 1 FROM orchestration_command_receipts c
+                   WHERE c.command_id = 'cp-push:' || m.thread_id || ':' || m.message_id
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM orchestration_command_receipts c
+                   WHERE c.status = 'accepted'
+                     AND c.command_id = 'cp-agent-stop:' || json_extract(m.source_json, '$.replyTo')
+                                        || ':' || m.thread_id || ':' || m.message_id
+                 )
+                 AND (
+                   EXISTS (
+                     SELECT 1 FROM projection_turns t
+                     WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id
+                       AND t.turn_id IS NOT NULL AND t.state IN ('completed', 'error', 'interrupted')
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM projection_thread_activities f
+                     WHERE f.thread_id = m.thread_id AND f.kind = 'provider.turn.start.failed'
+                       AND json_extract(f.payload_json, '$.requestId') = m.message_id
+                   )
+                   OR (
+                     m.created_at >= ?
+                     AND EXISTS (
+                       SELECT 1 FROM orchestration_command_receipts c
+                       WHERE c.command_id = 'cp-start:' || m.message_id AND c.status = 'accepted'
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM projection_turns t
+                       WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id
+                     )
+                     AND EXISTS (
+                       SELECT 1 FROM projection_turns later
+                       JOIN projection_thread_messages lm ON lm.message_id = later.pending_message_id
+                       WHERE later.thread_id = m.thread_id AND lm.rowid > m.rowid
+                         AND ${followsDeliveryStartSql}
+                         AND later.turn_id IS NOT NULL
+                         AND later.state IN ('completed', 'error', 'interrupted')
+                     )
+                   )
+                   OR (
+                     s.status IN ('error', 'stopped', 'interrupted')
+                     AND NOT EXISTS (
+                       SELECT 1 FROM projection_turns t
+                       WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM projection_turns later
+                       JOIN projection_thread_messages lm ON lm.message_id = later.pending_message_id
+                       WHERE later.thread_id = m.thread_id AND lm.rowid > m.rowid
+                         AND ${followsDeliveryStartSql}
+                     )
+                     AND (
+                       (
+                         m.message_id NOT GLOB 'cp-send:*'
+                         AND m.message_id NOT GLOB 'cp-schedule:*'
+                         AND m.message_id NOT GLOB 'cp-status:*'
+                       )
+                       OR EXISTS (
+                         SELECT 1 FROM orchestration_command_receipts c
+                         WHERE c.command_id = 'cp-start:' || m.message_id AND c.status = 'accepted'
+                       )
+                     )
+                   )
+                 )`,
+            )
+            .all(foldedSinceIso) as Array<Record<string, unknown>>;
+          for (const row of owedRows) {
+            addPin(asStringOrNull(row.agent_thread_id), "owed_agent_result");
+            addPin(asStringOrNull(row.reply_to), "owed_agent_result");
+            pinReplyPath(asStringOrNull(row.reply_path));
+          }
+        } catch {
+          // Ignore on pre-agentPushes schemas.
+        }
+        try {
+          const contRows = db
+            .prepare(
+              `SELECT c.thread_id AS agent_thread_id,
+                      json_extract(rm.source_json, '$.replyTo') AS reply_to,
+                      json_extract(rm.source_json, '$.replyPath') AS reply_path
+               FROM projection_threads a
+               LEFT JOIN projection_thread_sessions s ON s.thread_id = a.thread_id
+               JOIN projection_turns c ON c.thread_id = a.thread_id
+               JOIN projection_turns r ON r.row_id = (
+                 SELECT p.row_id FROM projection_turns p
+                 WHERE p.thread_id = c.thread_id AND p.row_id < c.row_id
+                   AND p.turn_id IS NOT NULL AND p.pending_message_id IS NOT NULL
+                 ORDER BY p.row_id DESC
+                 LIMIT 1
+               )
+               JOIN projection_thread_messages rm
+                 ON rm.message_id = r.pending_message_id AND rm.thread_id = c.thread_id
+               WHERE a.deleted_at IS NULL AND a.archived_at IS NULL
+                 AND c.turn_id IS NOT NULL AND c.pending_message_id IS NULL AND c.state = 'completed'
+                 AND (s.status IS NULL OR s.status NOT IN ('starting', 'running'))
+                 AND rm.role = 'user' AND json_extract(rm.source_json, '$.replyTo') IS NOT NULL
+                 AND rm.message_id NOT GLOB 'cp-push:*'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM projection_thread_messages e
+                   WHERE e.thread_id = c.thread_id AND e.role = 'assistant' AND e.turn_id = r.turn_id
+                     AND e.is_streaming = 0 AND length(trim(e.text)) > 0
+                 )
+                 AND EXISTS (
+                   SELECT 1 FROM projection_thread_messages pm
+                   WHERE pm.message_id = 'cp-push:' || c.thread_id || ':' || rm.message_id
+                     AND EXISTS (
+                       SELECT 1 FROM projection_thread_messages e
+                       WHERE e.thread_id = c.thread_id AND e.turn_id = c.turn_id AND e.rowid > pm.rowid
+                         AND e.role = 'assistant' AND e.is_streaming = 0 AND length(trim(e.text)) > 0
+                     )
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM orchestration_command_receipts x
+                   WHERE x.command_id = 'cp-push:' || c.thread_id || ':cp-turn:' || c.turn_id
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM projection_turns c0
+                   JOIN orchestration_command_receipts x
+                     ON x.command_id = 'cp-push:' || c0.thread_id || ':cp-turn:' || c0.turn_id
+                   WHERE c0.thread_id = c.thread_id AND c0.row_id > r.row_id AND c0.row_id < c.row_id
+                 )`,
+            )
+            .all() as Array<Record<string, unknown>>;
+          for (const row of contRows) {
+            addPin(asStringOrNull(row.agent_thread_id), "owed_agent_result");
+            addPin(asStringOrNull(row.reply_to), "owed_agent_result");
+            pinReplyPath(asStringOrNull(row.reply_path));
+          }
+        } catch {
+          // Ignore on pre-agentPushes schemas.
+        }
+        try {
+          const deliveryRows = db
+            .prepare(
+              `SELECT DISTINCT m.thread_id AS thread_id
+               FROM projection_thread_messages m
+               JOIN projection_threads r ON r.thread_id = m.thread_id
+               WHERE r.deleted_at IS NULL AND r.archived_at IS NULL
+                 AND ${isDeliverySql}
+                 AND (
+                   ${notStartedSql}
+                   OR (
+                     m.message_id GLOB 'cp-push:*'
+                     AND (m.thread_id, m.message_id) IN (
+                       SELECT f.thread_id, json_extract(f.payload_json, '$.requestId')
+                       FROM projection_thread_activities f
+                       WHERE f.kind = 'provider.turn.start.failed'
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM projection_turns t
+                       WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id
+                     )
+                     AND EXISTS (
+                       SELECT 1 FROM orchestration_command_receipts c
+                       WHERE c.command_id = 'cp-start:' || m.message_id AND c.status = 'accepted'
+                     )
+                     AND (NOT EXISTS (
+                       SELECT 1 FROM orchestration_command_receipts c
+                       WHERE c.command_id = 'cp-retry:' || m.message_id
+                     ) OR ${deferredSequenceSql} IS NOT NULL)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM projection_thread_activities f
+                       WHERE f.thread_id = m.thread_id AND f.kind = 'provider.turn.start.failed'
+                         AND json_extract(f.payload_json, '$.requestId') = m.message_id
+                         AND json_extract(f.payload_json, '$.resultDelivery') = 'uncertain'
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM orchestration_events stop
+                       WHERE stop.aggregate_kind = 'thread' AND stop.stream_id = m.thread_id
+                         AND (stop.event_type = 'thread.session-stop-requested' OR
+                           (stop.event_type = 'thread.turn-interrupt-requested' AND json_extract(stop.payload_json, '$.turnId') IS NULL))
+                         AND stop.sequence > (SELECT MIN(f.sequence) FROM orchestration_events f
+                           WHERE f.aggregate_kind = 'thread' AND f.stream_id = m.thread_id AND f.event_type = 'thread.activity-appended'
+                             AND json_extract(f.payload_json, '$.activity.kind') = 'provider.turn.start.failed'
+                             AND json_extract(f.payload_json, '$.activity.payload.requestId') = m.message_id
+                             AND json_extract(f.payload_json, '$.activity.payload.resultDelivery') = 'registry-deferred')
+                     )
+                     AND (
+                       SELECT e.event_type FROM orchestration_events e
+                       WHERE e.aggregate_kind = 'thread' AND e.stream_id = m.thread_id
+                         AND e.sequence > (
+                           SELECT c.result_sequence FROM orchestration_command_receipts c
+                           WHERE c.command_id = 'cp-start:' || m.message_id
+                         )
+                         AND (
+                           e.event_type = 'thread.session-stop-requested'
+                           OR (e.event_type = 'thread.turn-interrupt-requested'
+                               AND json_extract(e.payload_json, '$.turnId') IS NULL)
+                           OR (e.event_type = 'thread.activity-appended'
+                               AND json_extract(e.payload_json, '$.activity.kind') = 'provider.turn.start.failed'
+                               AND json_extract(e.payload_json, '$.activity.payload.requestId') = m.message_id)
+                         )
+                       ORDER BY e.sequence LIMIT 1
+                     ) = 'thread.activity-appended'
+                   )
+                 )
+                 AND ${resultMayWakeSql}`,
+            )
+            .all() as Array<Record<string, unknown>>;
+          for (const row of deliveryRows) {
+            addPin(asStringOrNull(row.thread_id), "pending_agent_delivery");
+          }
+        } catch {
+          // Ignore on pre-agentPushes schemas.
+        }
+      }
+    }
 
     interface ThreadMeta {
       readonly threadId: string;
@@ -451,6 +826,7 @@ export function analyzeDatabaseRetentionDryRun(
       readonly archivedAt: string | null;
       readonly settledAt: string | null;
       readonly latestTurnId: string | null;
+      readonly updatedAt: string | null;
     }
 
     const threadsById = new Map<string, ThreadMeta>();
@@ -463,7 +839,8 @@ export function analyzeDatabaseRetentionDryRun(
              deleted_at,
              ${hasArchivedAt ? "archived_at" : "NULL AS archived_at"},
              ${hasSettledAt ? "settled_at" : "NULL AS settled_at"},
-             ${hasLatestTurnId ? "latest_turn_id" : "NULL AS latest_turn_id"}
+             ${hasLatestTurnId ? "latest_turn_id" : "NULL AS latest_turn_id"},
+             ${hasUpdatedAt ? "updated_at" : "NULL AS updated_at"}
            FROM projection_threads`,
         )
         .all() as Array<Record<string, unknown>>;
@@ -477,6 +854,7 @@ export function analyzeDatabaseRetentionDryRun(
           archivedAt: asStringOrNull(row.archived_at),
           settledAt: asStringOrNull(row.settled_at),
           latestTurnId: asStringOrNull(row.latest_turn_id),
+          updatedAt: asStringOrNull(row.updated_at),
         };
         threadsById.set(threadId, meta);
         if (meta.deletedAt !== null && meta.deletedAt < cutoffIso && meta.worktreePath) {
@@ -498,12 +876,9 @@ export function analyzeDatabaseRetentionDryRun(
         if (meta.deletedAt < cutoffIso) {
           softDeletedEligible.add(threadId);
         }
-      } else if (
-        (meta.archivedAt !== null && meta.archivedAt < cutoffIso) ||
-        (meta.settledAt !== null && meta.settledAt < cutoffIso)
-      ) {
+      } else if (meta.archivedAt !== null && meta.archivedAt < cutoffIso) {
         archivedOrSettledEligible.add(threadId);
-      } else if (meta.archivedAt === null && meta.settledAt === null) {
+      } else if (meta.archivedAt === null) {
         liveCandidates.add(threadId);
       }
     }
@@ -556,23 +931,42 @@ export function analyzeDatabaseRetentionDryRun(
         }
       }
 
-      const unpinnedAndHandoffStmt = db.prepare(
+      const eventCols = new Set(
+        (
+          db.prepare("PRAGMA table_info(orchestration_events)").all() as Array<
+            Record<string, unknown>
+          >
+        )
+          .map((c) => asStringOrNull(c.name))
+          .filter((n): n is string => n !== null),
+      );
+      const agentCreateCreatedClause = eventCols.has("command_id")
+        ? "OR (event_type = 'thread.created' AND command_id GLOB 'cp-agent-create:*')"
+        : "";
+      const pinnedExtraEventsStmt = db.prepare(
         `SELECT sequence, stream_id, event_type
          FROM orchestration_events
          WHERE aggregate_kind = 'thread'
            AND (
              event_type = 'thread.unpinned'
+             ${agentCreateCreatedClause}
+             OR event_type IN (
+               'thread.settled',
+               'thread.session-stop-requested',
+               'thread.turn-interrupt-requested'
+             )
              OR (
                event_type = 'thread.activity-appended'
                AND json_extract(payload_json, '$.activity.kind') IN (
                  'agent.handoff.fenced',
                  'agent.handoff.held',
-                 'agent.handoff.released'
+                 'agent.handoff.released',
+                 'provider.turn.start.failed'
                )
              )
            )`,
       );
-      for (const row of unpinnedAndHandoffStmt.all() as Array<Record<string, unknown>>) {
+      for (const row of pinnedExtraEventsStmt.all() as Array<Record<string, unknown>>) {
         const seq = asNumber(row.sequence);
         const streamId = asStringOrNull(row.stream_id);
         const eventType = asStringOrNull(row.event_type);
@@ -582,6 +976,45 @@ export function analyzeDatabaseRetentionDryRun(
           if (seq >= createdSeq) pinnedLiveSeqs.add(seq);
         } else {
           pinnedLiveSeqs.add(seq);
+        }
+      }
+
+      if (hasTable("orchestration_command_receipts")) {
+        const receiptSeqStmt = db.prepare(
+          `SELECT e.sequence, e.stream_id, r.command_id, r.accepted_at
+           FROM orchestration_command_receipts AS r
+           JOIN orchestration_events AS e
+             ON e.sequence = r.result_sequence
+           WHERE e.aggregate_kind = 'thread'`,
+        );
+        for (const row of receiptSeqStmt.all() as Array<Record<string, unknown>>) {
+          const streamId = asStringOrNull(row.stream_id);
+          const commandId = asStringOrNull(row.command_id) ?? "";
+          const acceptedAt = asStringOrNull(row.accepted_at) ?? "";
+          if (!streamId || !liveCandidates.has(streamId)) continue;
+          if (acceptedAt >= cutoffIso || isProtectedCommandReceiptId(commandId)) {
+            pinnedLiveSeqs.add(asNumber(row.sequence));
+          }
+        }
+      }
+
+      if (hasTable("projection_thread_messages")) {
+        const messageTurnStartsStmt = db.prepare(
+          `SELECT e.sequence, e.stream_id
+           FROM orchestration_events AS e
+           WHERE e.aggregate_kind = 'thread'
+             AND e.event_type = 'thread.turn-start-requested'
+             AND EXISTS (
+               SELECT 1
+               FROM projection_thread_messages AS m
+               WHERE m.thread_id = e.stream_id
+                 AND m.message_id = json_extract(e.payload_json, '$.messageId')
+             )`,
+        );
+        for (const row of messageTurnStartsStmt.all() as Array<Record<string, unknown>>) {
+          const streamId = asStringOrNull(row.stream_id);
+          if (!streamId || !liveCandidates.has(streamId)) continue;
+          pinnedLiveSeqs.add(asNumber(row.sequence));
         }
       }
 
@@ -843,6 +1276,18 @@ export function analyzeDatabaseRetentionDryRun(
         if (tid && rid) resolvedInputKeys.add(`${tid}\0${rid}`);
       }
 
+      const existingMessageKeys = new Set<string>();
+      if (hasTable("projection_thread_messages")) {
+        const msgRows = db
+          .prepare("SELECT thread_id, message_id FROM projection_thread_messages")
+          .all() as Array<Record<string, unknown>>;
+        for (const row of msgRows) {
+          const tid = asStringOrNull(row.thread_id);
+          const mid = asStringOrNull(row.message_id);
+          if (tid && mid) existingMessageKeys.add(`${tid}\0${mid}`);
+        }
+      }
+
       const rows = db
         .prepare(
           `SELECT
@@ -850,6 +1295,7 @@ export function analyzeDatabaseRetentionDryRun(
              kind,
              created_at,
              json_extract(payload_json, '$.requestId') AS request_id,
+             json_extract(payload_json, '$.messageId') AS message_id,
              COALESCE(LENGTH(summary), 0) + COALESCE(LENGTH(payload_json), 0) AS payload_bytes
            FROM projection_thread_activities`,
         )
@@ -859,6 +1305,7 @@ export function analyzeDatabaseRetentionDryRun(
         const kind = asStringOrNull(row.kind) ?? "";
         const createdAt = asStringOrNull(row.created_at) ?? "";
         const reqId = asStringOrNull(row.request_id);
+        const msgId = asStringOrNull(row.message_id);
         const bytes = asNumber(row.payload_bytes);
 
         if (softDeletedEligible.has(threadId)) {
@@ -875,8 +1322,21 @@ export function analyzeDatabaseRetentionDryRun(
         const isUnresolvedInput =
           kind === "user-input.requested" &&
           (!reqId || !resolvedInputKeys.has(`${threadId}\0${reqId}`));
+        const isLiveSuppressionActivity =
+          liveCandidates.has(threadId) &&
+          ((kind === "agent-send.dropped" &&
+            msgId !== null &&
+            existingMessageKeys.has(`${threadId}\0${msgId}`)) ||
+            (kind === "provider.turn.start.failed" &&
+              reqId !== null &&
+              existingMessageKeys.has(`${threadId}\0${reqId}`)));
 
-        if (pinsByThread.has(threadId) || isHandoff || isUnresolvedInput) {
+        if (
+          pinsByThread.has(threadId) ||
+          isHandoff ||
+          isUnresolvedInput ||
+          isLiveSuppressionActivity
+        ) {
           pinnedRows += 1;
         } else if (archivedOrSettledEligible.has(threadId)) {
           eligibleRows += 1;
@@ -1358,15 +1818,14 @@ export function analyzeDatabaseRetentionDryRun(
         const reqId = asStringOrNull(row.request_id) ?? "";
         const isTerminal =
           row.stopped !== null || (asNumber(row.accepted) === 1 && row.adopted_at !== null);
-        const terminalTs =
-          asStringOrNull(row.adopted_at) ??
-          asStringOrNull(row.trigger_completed_at) ??
-          "1970-01-01T00:00:00.000Z";
+        const adoptedAt = asStringOrNull(row.adopted_at);
+        const triggerCompletedAt = asStringOrNull(row.trigger_completed_at);
+        const terminalTs = adoptedAt ?? triggerCompletedAt;
         if (!isTerminal || openClaimRequestIds.has(reqId)) {
           pinnedPhases += 1;
           continue;
         }
-        if (terminalTs >= cutoffIso) continue;
+        if (terminalTs !== null && terminalTs >= cutoffIso) continue;
         const refThreads = [
           asStringOrNull(row.manager_id),
           asStringOrNull(row.coordinator_id),
@@ -1386,6 +1845,15 @@ export function analyzeDatabaseRetentionDryRun(
         });
         if (hasActiveOrPinnedRef) {
           pinnedPhases += 1;
+        } else if (
+          terminalTs === null &&
+          refThreads.some((tid) => {
+            const meta = threadsById.get(tid);
+            return meta !== undefined && meta.updatedAt !== null && meta.updatedAt >= cutoffIso;
+          })
+        ) {
+          // Null-timestamp stopped phase waits out retentionDays based on referenced thread updated_at.
+          continue;
         } else {
           eligiblePhaseIds.add(reqId);
           phaseBytesFreed += asNumber(row.payload_bytes);
@@ -1593,6 +2061,8 @@ export function analyzeDatabaseRetentionDryRun(
       preflight: {
         dbPath,
         baseDir,
+        walPresent,
+        inspectionMode,
         schemaHasMigration077,
         blocked: blockedReasons.length > 0,
         blockedReasons,
@@ -1671,6 +2141,7 @@ export function formatDatabaseRetentionDryRunReport(report: DatabaseRetentionDry
   const lines: Array<string> = [
     "Database Retention Dry-Run Report (read-only)",
     `Database: ${report.preflight.dbPath}`,
+    `Inspection mode: ${report.preflight.inspectionMode} (wal_present=${report.preflight.walPresent ? "yes" : "no"})`,
     `Retention window: ${report.policy.retentionDays} days (cutoff: ${report.policy.cutoffIso})`,
     `Schema migration 077 present: ${report.preflight.schemaHasMigration077 ? "yes" : "no"}`,
     `Preflight status: ${report.preflight.blocked ? `BLOCKED (${report.preflight.blockedReasons.join(", ")})` : "OK"}`,

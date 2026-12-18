@@ -19,6 +19,7 @@ import { describe, expect } from "vite-plus/test";
 import { ServerConfig } from "../config.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "../orchestration/Layers/ProjectionPipeline.ts";
 import { DatabaseRetention, DatabaseRetentionLive } from "./DatabaseRetention.ts";
+import { resolveDatabaseRetentionPolicy } from "./DatabaseRetentionPolicy.ts";
 import {
   analyzeDatabaseRetentionDryRun,
   formatDatabaseRetentionDryRunReport,
@@ -306,6 +307,273 @@ describe("DatabaseRetentionDryRun", () => {
         expect(parsed.preflight.dbPath).toBe(dbPath);
         expect(parsed.policy.retentionDays).toBe(5);
         expect(parsed.preflight.schemaHasMigration077).toBe(false);
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+      );
+    },
+  );
+
+  it.effect(
+    "opens cold WAL-mode SQLite databases via immutable URI without creating -wal or -shm sidecars, and reads live WAL when -wal exists",
+    () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-dryrun-wal #1?%20-"));
+      const dbPath = NodePath.join(tmpDir, "wal mode #1.sqlite");
+      return Effect.sync(() => {
+        // 1. Create a real WAL-mode database, checkpoint, and close cleanly (no -wal / -shm on disk)
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        db.exec(`
+          PRAGMA journal_mode = WAL;
+          CREATE TABLE projection_state (
+            projector TEXT PRIMARY KEY,
+            last_applied_sequence INTEGER NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+          CREATE TABLE projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            worktree_path TEXT,
+            latest_turn_id TEXT,
+            updated_at TEXT,
+            deleted_at TEXT,
+            archived_at TEXT,
+            settled_at TEXT
+          );
+          INSERT INTO projection_threads (
+            thread_id, project_id, worktree_path, latest_turn_id, updated_at, deleted_at, archived_at, settled_at
+          ) VALUES (
+            't-wal-1', 'proj-1', NULL, NULL, '2026-04-01T12:00:00.000Z',
+            '2026-04-01T12:00:00.000Z', NULL, NULL
+          );
+          PRAGMA wal_checkpoint(TRUNCATE);
+        `);
+        db.close();
+
+        expect(NodeFS.existsSync(`${dbPath}-wal`)).toBe(false);
+        expect(NodeFS.existsSync(`${dbPath}-shm`)).toBe(false);
+
+        const hashBefore = sha256File(dbPath);
+        const mtimeBefore = NodeFS.statSync(dbPath).mtimeMs;
+
+        const coldReport = analyzeDatabaseRetentionDryRun({
+          dbPath,
+          retentionDays: 5,
+          now,
+        });
+
+        // Must NOT create -wal or -shm sidecars and must NOT alter file hash or mtime
+        expect(NodeFS.existsSync(`${dbPath}-wal`)).toBe(false);
+        expect(NodeFS.existsSync(`${dbPath}-shm`)).toBe(false);
+        expect(sha256File(dbPath)).toBe(hashBefore);
+        expect(NodeFS.statSync(dbPath).mtimeMs).toBe(mtimeBefore);
+        expect(coldReport.preflight.walPresent).toBe(false);
+        expect(coldReport.preflight.inspectionMode).toBe("immutable-uri");
+        expect(coldReport.threadSummary.totalThreads).toBe(1);
+        expect(coldReport.threadSummary.softDeletedEligibleThreads).toBe(1);
+
+        // 2. Open a live WAL writer leaving an uncheckpointed write in -wal
+        const liveWriter = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          liveWriter.exec(`
+            PRAGMA wal_autocheckpoint = 0;
+            INSERT INTO projection_threads (
+              thread_id, project_id, worktree_path, latest_turn_id, updated_at, deleted_at, archived_at, settled_at
+            ) VALUES (
+              't-wal-2', 'proj-1', NULL, NULL, '2026-04-01T12:00:00.000Z',
+              '2026-04-01T12:00:00.000Z', NULL, NULL
+            );
+          `);
+          expect(NodeFS.existsSync(`${dbPath}-wal`)).toBe(true);
+
+          const liveReport = analyzeDatabaseRetentionDryRun({
+            dbPath,
+            retentionDays: 5,
+            now,
+          });
+          expect(liveReport.preflight.walPresent).toBe(true);
+          expect(liveReport.preflight.inspectionMode).toBe("live-wal-readonly");
+          expect(liveReport.threadSummary.totalThreads).toBe(2);
+          expect(liveReport.threadSummary.softDeletedEligibleThreads).toBe(2);
+        } finally {
+          liveWriter.close();
+        }
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+      );
+    },
+  );
+
+  it.effect(
+    "maintains exact parity with DatabaseRetention for project_move_receipts phases, nested .restore-pending, held deliveries, and null-timestamp stopped manager_phases",
+    () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-dryrun-r2parity-"));
+      const dbPath = NodePath.join(tmpDir, "source.sqlite");
+      const dbCopyPath = NodePath.join(tmpDir, "copy.sqlite");
+
+      const buildLayer = (targetPath: string) => {
+        const baseCfg = ServerConfig.layerTest(tmpDir, tmpDir);
+        const cfg = Layer.effect(
+          ServerConfig,
+          Effect.map(ServerConfig, (c) => ({
+            ...c,
+            dbPath: targetPath,
+            dbRetention: resolveDatabaseRetentionPolicy({
+              ...c.dbRetention,
+              enabled: true,
+              retentionDays: 5,
+              batchPauseMs: 0,
+            }),
+          })),
+        ).pipe(Layer.provide(baseCfg));
+        return DatabaseRetentionLive.pipe(
+          Layer.provideMerge(makeSqlitePersistenceLive(targetPath)),
+          Layer.provideMerge(cfg),
+          Layer.provideMerge(NodeServices.layer),
+        );
+      };
+
+      const oldIso = "2026-04-01T12:00:00.000Z";
+      const recentIso = "2026-04-14T12:00:00.000Z";
+
+      return Effect.gen(function* () {
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            INSERT INTO projection_projects (
+              project_id, title, workspace_root, scripts_json, created_at, updated_at
+            )
+            VALUES ('proj-p', 'P', '/tmp/p', '[]', ${oldIso}, ${oldIso})
+          `;
+          yield* sql`
+            INSERT INTO projection_threads (
+              thread_id, project_id, title, model_selection_json, runtime_mode, interaction_mode,
+              created_at, updated_at, deleted_at, archived_at, settled_at
+            )
+            VALUES
+              ('t-settled', 'proj-p', 'Settled', '{}', 'full-access', 'default', ${oldIso}, ${oldIso}, NULL, NULL, ${oldIso}),
+              ('t-held', 'proj-p', 'Held', '{}', 'full-access', 'default', ${oldIso}, ${oldIso}, NULL, NULL, NULL),
+              ('t-arch-recent', 'proj-p', 'ArchRecent', '{}', 'full-access', 'default', ${oldIso}, ${recentIso}, NULL, ${recentIso}, NULL),
+              ('t-arch-old', 'proj-p', 'ArchOld', '{}', 'full-access', 'default', ${oldIso}, ${oldIso}, NULL, ${oldIso}, NULL)
+          `;
+
+          // Committed active project_move_receipt must NOT block
+          yield* sql`
+            INSERT INTO project_move_receipts (move_id, project_id, peer_id, peer_project_id, role, phase)
+            VALUES ('mv-1', 'proj-p', 'peer-1', 'peer-p', 'source', 'active')
+          `;
+
+          // Held delivery on t-held
+          const heldMsg = "cp-send:t-held:1";
+          yield* sql`
+            INSERT INTO projection_thread_messages (
+              message_id, thread_id, turn_id, role, text, attachments_json, source_json,
+              is_streaming, created_at, updated_at
+            )
+            VALUES (
+              ${heldMsg}, 't-held', NULL, 'user', 'held', NULL, NULL, 0, ${oldIso}, ${oldIso}
+            ), (
+              'msg-dropped', 't-settled', NULL, 'user', 'dropped', NULL,
+              '{"kind":"agent","replyTo":"t-held"}', 0, ${oldIso}, ${oldIso}
+            )
+          `;
+          yield* sql`
+            INSERT INTO orchestration_events (
+              event_id, aggregate_kind, stream_id, stream_version, event_type,
+              occurred_at, command_id, actor_kind, payload_json, metadata_json
+            )
+            VALUES
+              ('ev-held', 'thread', 't-held', 1, 'thread.message-sent', ${oldIso}, ${heldMsg}, 'client', '{}', '{}'),
+              ('ev-settled-stop', 'thread', 't-settled', 1, 'thread.settled', ${oldIso}, NULL, 'client', '{}', '{}'),
+              ('ev-settled-noise', 'thread', 't-settled', 2, 'thread.turn-diff-completed', ${oldIso}, NULL, 'client', '{}', '{}'),
+              ('ev-arch-old-1', 'thread', 't-arch-old', 1, 'thread.turn-diff-completed', ${oldIso}, NULL, 'client', '{}', '{}')
+          `;
+          yield* sql`
+            INSERT INTO orchestration_command_receipts (
+              command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error
+            )
+            VALUES (${heldMsg}, 'thread', 't-held', ${oldIso}, 1, 'accepted', NULL)
+          `;
+          yield* sql`
+            INSERT INTO projection_thread_activities (
+              activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at
+            )
+            VALUES
+              ('act-dropped', 't-settled', NULL, 'info', 'agent-send.dropped', 'dropped', '{"messageId":"msg-dropped"}', ${oldIso}),
+              ('act-noise', 't-settled', NULL, 'info', 'tool.completed', 'noise', '{}', ${oldIso})
+          `;
+          yield* sql`
+            INSERT INTO manager_phases (
+              request_id, project_id, manager_id, coordinator_id, assignment_id, phase_id,
+              decision_id, destination_id, action, results_json, approved_sequence,
+              trigger_completed_at, adopted_at, stopped, accepted
+            )
+            VALUES
+              ('mp-recent', 'proj-p', 't-arch-recent', 't-arch-recent', 'a1', 'p1', 'd1', 't-arch-recent', 'dispatch', '[]', 1, NULL, NULL, 'cancelled', 0),
+              ('mp-old', 'proj-p', 't-arch-old', 't-arch-old', 'a2', 'p2', 'd2', 't-arch-old', 'dispatch', '[]', 1, NULL, NULL, 'cancelled', 0)
+          `;
+          for (const projector of [
+            ...Object.values(ORCHESTRATION_PROJECTOR_NAMES),
+            ATTACHMENT_CLEANUP_PROJECTOR_NAME,
+          ]) {
+            yield* sql`
+              INSERT INTO projection_state (projector, last_applied_sequence, updated_at)
+              VALUES (${projector}, 100, ${now.toISOString()})
+              ON CONFLICT(projector) DO UPDATE SET
+                last_applied_sequence = excluded.last_applied_sequence,
+                updated_at = excluded.updated_at
+            `;
+          }
+          yield* sql.unsafe("PRAGMA wal_checkpoint(TRUNCATE)").pipe(Effect.asVoid);
+        }).pipe(Effect.provide(buildLayer(dbPath)));
+
+        NodeFS.copyFileSync(dbPath, dbCopyPath);
+
+        // Dry-run check on baseDir with nested .restore-pending -> blocked!
+        const nestedRestoreDir = NodePath.join(tmpDir, "runtime", "db-backup", "upd-1");
+        NodeFS.mkdirSync(nestedRestoreDir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(nestedRestoreDir, ".restore-pending"), "1");
+        const blockedReport = analyzeDatabaseRetentionDryRun({
+          dbPath,
+          baseDir: tmpDir,
+          retentionDays: 5,
+          now,
+        });
+        expect(blockedReport.preflight.blocked).toBe(true);
+        expect(blockedReport.preflight.blockedReasons).toContain("service_update_restore_pending");
+
+        // Remove restore-pending marker -> clean dry-run must match actual sweep 100%!
+        NodeFS.rmSync(nestedRestoreDir, { recursive: true, force: true });
+        const report = analyzeDatabaseRetentionDryRun({
+          dbPath,
+          baseDir: tmpDir,
+          retentionDays: 5,
+          now,
+        });
+        expect(report.preflight.blocked).toBe(false);
+        expect(report.pinReasons.pending_agent_delivery).toBe(1);
+        expect(report.threadSummary.archivedOrSettledEligibleThreads).toBe(1); // ONLY t-arch-old, NOT t-settled!
+        expect(report.tables.find((t) => t.table === "orchestration_events")?.eligibleRows).toBe(2);
+        expect(
+          report.tables.find((t) => t.table === "projection_thread_activities")?.eligibleRows,
+        ).toBe(1);
+        expect(report.tables.find((t) => t.table === "manager_phases")?.eligibleRows).toBe(1);
+
+        const sweep = yield* Effect.gen(function* () {
+          const retention = yield* DatabaseRetention;
+          return yield* retention.runSweep({ now, drainAll: true, skipReclamation: true });
+        }).pipe(Effect.provide(buildLayer(dbCopyPath)));
+
+        expect(sweep.archivedOrSettledThreadsCompacted).toBe(
+          report.threadSummary.archivedOrSettledEligibleThreads,
+        );
+        expect(sweep.deletedRows.orchestrationEvents).toBe(
+          report.tables.find((t) => t.table === "orchestration_events")?.eligibleRows,
+        );
+        expect(sweep.deletedRows.projectionThreadActivities).toBe(
+          report.tables.find((t) => t.table === "projection_thread_activities")?.eligibleRows,
+        );
+        expect(sweep.deletedRows.managerPhases).toBe(
+          report.tables.find((t) => t.table === "manager_phases")?.eligibleRows,
+        );
       }).pipe(
         Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
       );
