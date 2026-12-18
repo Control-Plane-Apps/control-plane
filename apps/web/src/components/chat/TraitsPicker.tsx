@@ -24,7 +24,7 @@ import {
 } from "@t3tools/shared/model";
 import { memo, useCallback } from "react";
 import type { VariantProps } from "class-variance-authority";
-import { ZapIcon } from "~/icons";
+import { FastModeIcon, ZapIcon } from "~/icons";
 import { buttonVariants } from "../ui/button";
 import {
   Menu,
@@ -369,7 +369,7 @@ function ComposerTraitsSections(props: {
                   )
                 }
               >
-                <ZapIcon
+                <FastModeIcon
                   aria-hidden="true"
                   className={cn("size-[18px]", fastMode.enabled && "fill-current")}
                 />
