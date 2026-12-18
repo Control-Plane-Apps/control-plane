@@ -1,3 +1,4 @@
+import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
 import {
   completedAssignment,
   recoveredDelivery,
@@ -146,6 +147,7 @@ const make = Effect.gen(function* () {
   const reach = yield* Reach;
   const workerSql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const phaseDb = Option.getOrNull(workerSql);
+  const completion = yield* Effect.serviceOption(AgentCompletionReactor);
 
   const randomUuid = crypto.randomUUIDv4.pipe(Effect.orDie);
   const mintId = (tag: string, threadId: ThreadId) =>
@@ -1480,11 +1482,13 @@ const make = Effect.gen(function* () {
               return yield* denied();
             return { approvedPhaseId, status: "queued" as const };
           });
-        return {
-          assignments: yield* toSendFailure(
-            phaseDb.withTransaction(Effect.forEach(assignments, bind)),
-          ),
-        };
+        const receipts = yield* toSendFailure(
+          phaseDb.withTransaction(Effect.forEach(assignments, bind)),
+        );
+        // Notify only after commit. Startup and periodic discovery recover a missed wake.
+        if (Option.isSome(completion) && receipts.some((item) => item.status === "queued"))
+          yield* completion.value.enqueueProject(sender.projectId);
+        return { assignments: receipts };
       }),
 
     cp_thread_send: (input) =>
