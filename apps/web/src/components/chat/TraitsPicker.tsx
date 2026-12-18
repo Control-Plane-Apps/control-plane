@@ -1,4 +1,10 @@
-import { ComposerSettingSegments } from "./ComposerSettings";
+import {
+  ComposerEffortHeader,
+  ComposerEffortSlider,
+  ComposerHeaderToggle,
+  ComposerSettingSegments,
+  useComposerSettingsView,
+} from "./ComposerSettings";
 import {
   type ProviderDriverKind,
   type ProviderInstanceId,
@@ -270,6 +276,154 @@ export function shouldRenderTraitsControls(input: {
   return getTraitsSectionVisibility(input).hasAnyControls;
 }
 
+type SelectDescriptor = Extract<ProviderOptionDescriptor, { type: "select" }>;
+type BooleanDescriptor = Extract<ProviderOptionDescriptor, { type: "boolean" }>;
+
+const NON_EFFORT_SELECT_IDS: ReadonlySet<string> = new Set(["contextWindow", "agent", "serviceTier"]);
+
+/**
+ * Fast mode is a boolean on Claude and Cursor and a Standard/Fast service tier
+ * on Codex. Returns how to read and flip it, or null when the model has none.
+ */
+export function resolveFastModeToggle(input: {
+  provider: ProviderDriverKind;
+  descriptors: ReadonlyArray<ProviderOptionDescriptor>;
+}): { descriptorId: string; enabled: boolean; next: string | boolean } | null {
+  for (const descriptor of input.descriptors) {
+    if (descriptor.id === "fastMode" && descriptor.type === "boolean") {
+      const enabled = descriptor.currentValue === true;
+      return { descriptorId: descriptor.id, enabled, next: !enabled };
+    }
+    if (input.provider === "codex" && descriptor.id === "serviceTier" && descriptor.type === "select") {
+      const currentValue = getProviderOptionCurrentValue(descriptor);
+      const fastTier = descriptor.options.find(({ label }) => label === "Fast");
+      if (!fastTier || (currentValue !== "default" && currentValue !== fastTier.id)) continue;
+      const enabled = currentValue === fastTier.id;
+      return { descriptorId: descriptor.id, enabled, next: enabled ? "default" : fastTier.id };
+    }
+  }
+  return null;
+}
+
+/**
+ * Trait controls inside the composer settings popover. The effort page shows
+ * the fast mode toggle and an effort slider; the settings page shows the rest.
+ */
+function ComposerTraitsSections(props: {
+  descriptors: ReadonlyArray<ProviderOptionDescriptor>;
+  selectDescriptors: ReadonlyArray<SelectDescriptor>;
+  booleanDescriptors: ReadonlyArray<BooleanDescriptor>;
+  primarySelectDescriptor: SelectDescriptor | null;
+  provider: ProviderDriverKind;
+  ultrathinkPromptControlled: boolean;
+  ultrathinkInBodyText: boolean;
+  modelIsUnavailable: boolean;
+  onSelectChange: (descriptor: SelectDescriptor, value: string) => void;
+  onDescriptorsChange: (descriptors: ReadonlyArray<ProviderOptionDescriptor>) => void;
+}) {
+  const view = useComposerSettingsView() ?? "settings";
+  const effortDescriptor =
+    props.primarySelectDescriptor && !NON_EFFORT_SELECT_IDS.has(props.primarySelectDescriptor.id)
+      ? props.primarySelectDescriptor
+      : null;
+  const fastMode = resolveFastModeToggle({
+    provider: props.provider,
+    descriptors: props.descriptors,
+  });
+  const effortValue = effortDescriptor
+    ? props.ultrathinkPromptControlled && effortDescriptor === props.primarySelectDescriptor
+      ? "ultrathink"
+      : (getDescriptorStringValue(effortDescriptor) ?? "")
+    : null;
+  const effortLabel = effortDescriptor
+    ? (effortDescriptor.options.find((option) => option.id === effortValue)?.label ??
+      (effortValue === "ultrathink" ? "Ultrathink" : null))
+    : null;
+
+  if (view === "effort") {
+    return (
+      <>
+        <ComposerEffortHeader
+          effortLabel={effortLabel}
+          leading={
+            fastMode ? (
+              <ComposerHeaderToggle
+                label="Fast mode"
+                pressed={fastMode.enabled}
+                disabled={props.modelIsUnavailable}
+                onToggle={() =>
+                  props.onDescriptorsChange(
+                    replaceDescriptorCurrentValue(
+                      props.descriptors,
+                      fastMode.descriptorId,
+                      fastMode.next,
+                    ),
+                  )
+                }
+              >
+                <ZapIcon
+                  aria-hidden="true"
+                  className={cn("size-[18px]", fastMode.enabled && "fill-current")}
+                />
+              </ComposerHeaderToggle>
+            ) : undefined
+          }
+        />
+        {effortDescriptor && effortValue !== null ? (
+          <ComposerEffortSlider
+            label={effortDescriptor.label}
+            value={effortValue}
+            options={effortDescriptor.options}
+            disabled={props.modelIsUnavailable || props.ultrathinkInBodyText}
+            onChange={(value) => props.onSelectChange(effortDescriptor, value)}
+          />
+        ) : null}
+        {props.ultrathinkInBodyText && (
+          <p className="px-2.5 pb-1 text-xs text-(--text-3)">
+            Remove “ultrathink” from the prompt to change effort.
+          </p>
+        )}
+      </>
+    );
+  }
+
+  return (
+    <>
+      {props.selectDescriptors.map((descriptor) =>
+        descriptor === effortDescriptor || descriptor.id === fastMode?.descriptorId ? null : (
+          <ComposerSettingSegments
+            key={descriptor.id}
+            label={descriptor.label}
+            value={getDescriptorStringValue(descriptor) ?? ""}
+            options={descriptor.options}
+            disabled={props.modelIsUnavailable}
+            onChange={(value) => props.onSelectChange(descriptor, value)}
+          />
+        ),
+      )}
+      {props.booleanDescriptors.map((descriptor) =>
+        descriptor.id === fastMode?.descriptorId ? null : (
+          <ComposerSettingSegments
+            key={descriptor.id}
+            label={descriptor.label}
+            value={descriptor.currentValue ? "on" : "off"}
+            options={[
+              { id: "off", label: "Off" },
+              { id: "on", label: "On" },
+            ]}
+            disabled={props.modelIsUnavailable}
+            onChange={(value) =>
+              props.onDescriptorsChange(
+                replaceDescriptorCurrentValue(props.descriptors, descriptor.id, value === "on"),
+              )
+            }
+          />
+        ),
+      )}
+    </>
+  );
+}
+
 export interface TraitsMenuContentProps {
   segmented?: boolean;
   provider: ProviderDriverKind;
@@ -367,47 +521,18 @@ export const TraitsMenuContent = memo(function TraitsMenuContentImpl({
 
   if (segmented) {
     return (
-      <>
-        {selectDescriptors.map((descriptor) => (
-          <ComposerSettingSegments
-            key={descriptor.id}
-            label={descriptor.label}
-            value={
-              ultrathinkPromptControlled && descriptor.id === primarySelectDescriptor?.id
-                ? "ultrathink"
-                : (getDescriptorStringValue(descriptor) ?? "")
-            }
-            options={descriptor.options}
-            disabled={
-              modelIsUnavailable ||
-              (ultrathinkInBodyText && descriptor.id === primarySelectDescriptor?.id)
-            }
-            onChange={(value) => handleSelectChange(descriptor, value)}
-          />
-        ))}
-        {booleanDescriptors.map((descriptor) => (
-          <ComposerSettingSegments
-            key={descriptor.id}
-            label={descriptor.label}
-            value={descriptor.currentValue ? "on" : "off"}
-            options={[
-              { id: "off", label: "Off" },
-              { id: "on", label: "On" },
-            ]}
-            disabled={modelIsUnavailable}
-            onChange={(value) =>
-              updateDescriptors(
-                replaceDescriptorCurrentValue(descriptors, descriptor.id, value === "on"),
-              )
-            }
-          />
-        ))}
-        {ultrathinkInBodyText && (
-          <p className="px-2.5 text-xs text-(--text-3)">
-            Remove “ultrathink” from the prompt to change effort.
-          </p>
-        )}
-      </>
+      <ComposerTraitsSections
+        descriptors={descriptors}
+        selectDescriptors={selectDescriptors}
+        booleanDescriptors={booleanDescriptors}
+        primarySelectDescriptor={primarySelectDescriptor}
+        provider={provider}
+        ultrathinkPromptControlled={ultrathinkPromptControlled}
+        ultrathinkInBodyText={ultrathinkInBodyText}
+        modelIsUnavailable={modelIsUnavailable}
+        onSelectChange={handleSelectChange}
+        onDescriptorsChange={updateDescriptors}
+      />
     );
   }
 
