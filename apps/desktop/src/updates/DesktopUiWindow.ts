@@ -1,6 +1,6 @@
 import * as NodeCrypto from "node:crypto";
 import type { IpcMainEvent, IpcMainInvokeEvent, WebContents } from "electron";
-import { UI_ACTIVATE, UI_CHECK, UI_HEALTH } from "../ipc/channels.ts";
+import { UI_ACTIVATE, UI_CHECK, UI_HEALTH, UI_PROBE } from "../ipc/channels.ts";
 import type { openUiLoader, VerifiedUi } from "./DesktopUiLoader.ts";
 
 type Loader = Awaited<ReturnType<typeof openUiLoader>>;
@@ -15,6 +15,8 @@ export function createUiWindows(loader: Loader) {
     let recoveryLocation: string | undefined;
     let rendered = false;
     let connected = false;
+    let waiting = false;
+    let probe: string | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     function trusted(event: IpcMainEvent | IpcMainInvokeEvent) {
@@ -25,8 +27,28 @@ export function createUiWindows(loader: Loader) {
       timer = setTimeout(() => void fail(), 30_000);
     }
 
-    function clear() {
+    // The renderer main thread must still service IPC during a backend outage.
+    // Probe from the shell so a frozen renderer cannot suspend recovery.
+    function monitorAuthWait() {
+      timer = setTimeout(() => {
+        probe = NodeCrypto.randomUUID();
+        timer = setTimeout(() => void fail(), 10_000);
+        try {
+          if (!contents.isDestroyed()) contents.send(UI_PROBE, probe);
+        } catch {
+          // Renderer teardown can race send. Leave the deadline armed.
+        }
+      }, 30_000);
+    }
+
+    function endWait() {
       clearTimeout(timer);
+      waiting = false;
+      probe = undefined;
+    }
+
+    function clear() {
+      endWait();
       tickets.delete(ticket);
       ticket = "";
       active = null;
@@ -81,20 +103,28 @@ export function createUiWindows(loader: Loader) {
       navigate(offered, contents.getURL());
       return true;
     });
-    contents.ipc.on(UI_HEALTH, (event, receipt: unknown, phase: unknown) => {
+    contents.ipc.on(UI_HEALTH, (event, receipt: unknown, phase: unknown, nonce: unknown) => {
       if (!trusted(event) || !active || receipt !== ticket || (rendered && connected)) return;
-      if (!rendered && phase === "auth-wait") {
+      if (!rendered && !waiting && phase === "auth-wait") {
         clearTimeout(timer);
-        timer = undefined;
+        waiting = true;
+        monitorAuthWait();
         return;
       }
-      if (!rendered && phase === "auth-settled" && timer === undefined) {
+      if (phase === "responsive" && probe && nonce === probe) {
+        clearTimeout(timer);
+        probe = undefined;
+        monitorAuthWait();
+        return;
+      }
+      if (!rendered && phase === "auth-settled" && waiting) {
+        endWait();
         armRenderDeadline();
         return;
       }
       // A rendered offline window is usable. Only render failure has a deadline.
       if (phase === "rendered") {
-        clearTimeout(timer);
+        endWait();
         rendered = true;
       }
       if (phase === "connected") connected = true;

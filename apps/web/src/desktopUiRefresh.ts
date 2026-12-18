@@ -51,11 +51,27 @@ export function takeCheckpoint(storage: Storage, url: URL) {
   };
   const ticket = url.searchParams.get("__uiTicket");
   if (!ticket || ticket === data.ticket || data.route !== route(url)) return null;
-  let claimed = JSON.stringify({ ...data, ticket });
+  const metadata = { route: data.route, positions: data.positions, ticket };
+  let claimed = JSON.stringify({ ...metadata, drafts: data.drafts });
   storage.setItem(checkpointKey, claimed);
   return {
     drafts: data.drafts,
     positions: data.positions,
+    // Keep this window's snapshot current until welcome. An older document
+    // must never overwrite a fallback that has already claimed the ticket.
+    persistedDrafts(drafts: string | null) {
+      if (!claimed || storage.getItem(checkpointKey) !== claimed) return;
+      let next = JSON.stringify({ ...metadata, drafts });
+      try {
+        storage.setItem(checkpointKey, next);
+      } catch {
+        // Local persistence already succeeded. If the larger snapshot exceeds
+        // session quota, defer to it instead of reviving the old draft.
+        next = JSON.stringify({ ...metadata, drafts: null });
+        storage.setItem(checkpointKey, next);
+      }
+      claimed = next;
+    },
     complete() {
       if (storage.getItem(checkpointKey) === claimed) storage.removeItem(checkpointKey);
       claimed = "";

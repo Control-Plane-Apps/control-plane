@@ -201,6 +201,63 @@ function draftByKey(key: string) {
 describe("desktop refresh drafts", () => {
   beforeEach(resetComposerDraftStore);
   afterEach(resetComposerDraftStore);
+  it("restores persisted offline edits, uploaded files and clears after a failed trial", async () => {
+    const ref = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("offline"));
+    const cleared = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("cleared"));
+    const initial = useComposerDraftStore.getState();
+    initial.setPrompt(ref, "original");
+    initial.setPrompt(cleared, "remove this");
+    initial.addFiles(cleared, [makeFile("old")]);
+    initial.setFileUpload(cleared, "old", TEST_ENVIRONMENT_ID, "old-upload");
+    const drafts = captureRefreshDrafts();
+    const items = new Map<string, string>();
+    const sessionStorage = {
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => items.set(key, value),
+      removeItem: (key: string) => items.delete(key),
+    };
+    const route = "t3code://app/#/thread";
+    items.set(
+      "control-plane:ui-refresh:v1",
+      JSON.stringify({ route, drafts, positions: "[]", ticket: "original" }),
+    );
+    async function navigate(ticket: string) {
+      vi.resetModules();
+      vi.stubGlobal("window", {
+        sessionStorage,
+        desktopUiUpdates: {},
+        location: { href: "t3code://app/?__uiTicket=" + ticket + "#/thread" },
+      });
+      return import("./composerDraftStore");
+    }
+    try {
+      const candidate = await navigate("trial");
+      const editing = candidate.useComposerDraftStore.getState();
+      expect(editing.draftsByThreadKey[scopedThreadKey(ref)]?.prompt).toBe("original");
+      editing.setPrompt(ref, "edited offline");
+      editing.addFiles(ref, [makeFile("new")]);
+      editing.setFileUpload(ref, "new", TEST_ENVIRONMENT_ID, "new-upload");
+      editing.clearComposerContent(cleared);
+      candidate.captureRefreshDrafts();
+      const fallback = await navigate("rollback");
+      const restored = fallback.useComposerDraftStore.getState().draftsByThreadKey;
+      expect(restored[scopedThreadKey(ref)]).toMatchObject({
+        prompt: "edited offline [report.pdf](t3-context://v1/file/file_new) ",
+        files: [
+          {
+            id: "new",
+            uploadedAttachmentId: "new-upload",
+            uploadEnvironmentId: TEST_ENVIRONMENT_ID,
+          },
+        ],
+      });
+      expect(restored[scopedThreadKey(cleared)]?.prompt ?? "").toBe("");
+      expect(restored[scopedThreadKey(cleared)]?.files ?? []).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
   it("captures the latest text before debounce and waits for a background submission", () => {
     const threadRef = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("refresh"));
     useComposerDraftStore.getState().setPrompt(threadRef, "still editing");

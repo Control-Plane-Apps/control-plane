@@ -434,6 +434,11 @@ if (
   window.location.protocol === "t3code:"
 ) {
   const uiTicket = new URL(window.location.href).searchParams.get("__uiTicket");
+  if (uiTicket) {
+    ipcRenderer.on(IpcChannels.UI_PROBE, (_event, nonce: string) => {
+      ipcRenderer.send(IpcChannels.UI_HEALTH, uiTicket, "responsive", nonce);
+    });
+  }
   contextBridge.exposeInMainWorld("desktopUiUpdates", {
     check: () => ipcRenderer.invoke(IpcChannels.UI_CHECK).catch(() => null),
     activate: (revision: string) =>

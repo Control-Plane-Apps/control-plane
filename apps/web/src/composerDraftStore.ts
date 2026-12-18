@@ -97,8 +97,28 @@ type ComposerPersistState =
   | { capturedState: ComposerDraftStoreState }
   | PersistedComposerDraftStoreState;
 
+const draftStorage = typeof localStorage !== "undefined" ? localStorage : createMemoryStorage();
+
+function updateRefreshDrafts(raw: string | null) {
+  try {
+    restoredUi?.persistedDrafts(raw);
+  } catch {
+    // Session storage availability must not change the local write result.
+  }
+}
+
 const composerDebouncedStorage = createDeferredStorage<StorageValue<ComposerPersistState>>(
-  typeof localStorage !== "undefined" ? localStorage : createMemoryStorage(),
+  {
+    getItem: (name) => draftStorage.getItem(name),
+    setItem(name, raw) {
+      draftStorage.setItem(name, raw);
+      updateRefreshDrafts(raw);
+    },
+    removeItem(name) {
+      draftStorage.removeItem(name);
+      updateRefreshDrafts(null);
+    },
+  },
   (value) =>
     JSON.stringify({
       state:

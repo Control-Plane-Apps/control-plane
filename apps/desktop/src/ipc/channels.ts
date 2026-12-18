@@ -126,4 +126,5 @@ export const CREATOR_MICRO_OPEN_PERMISSION_SETTINGS_CHANNEL =
 export const CREATOR_MICRO_KEY_PRESS_CHANNEL = "desktop:creator-micro-key-press";
 export const UI_CHECK = "desktop:ui-check";
 export const UI_ACTIVATE = "desktop:ui-activate";
+export const UI_PROBE = "desktop:ui-probe";
 export const UI_HEALTH = "desktop:ui-health";

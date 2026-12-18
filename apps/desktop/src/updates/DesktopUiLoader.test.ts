@@ -6,7 +6,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import type { WebContents } from "electron";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { UI_ACTIVATE, UI_CHECK, UI_HEALTH } from "../ipc/channels.ts";
+import { UI_ACTIVATE, UI_CHECK, UI_HEALTH, UI_PROBE } from "../ipc/channels.ts";
 import { openUiLoader, type VerifiedUi } from "./DesktopUiLoader.ts";
 import { createUiWindows } from "./DesktopUiWindow.ts";
 
@@ -54,8 +54,13 @@ function createWindow(windows: ReturnType<typeof createUiWindows>) {
   const home = "t3code://app/";
   let url = home;
   const navigations = new NodeEvents.EventEmitter();
+  const send = vi.fn((channel: string, nonce: string) => {
+    if (channel === UI_PROBE)
+      ipc.emit(UI_HEALTH, event, new URL(url).searchParams.get("__uiTicket"), "responsive", nonce);
+  });
   const contents = Object.assign(new NodeEvents.EventEmitter(), {
     ipc,
+    send,
     mainFrame,
     getURL: () => url,
     isDestroyed: () => false,
@@ -68,6 +73,7 @@ function createWindow(windows: ReturnType<typeof createUiWindows>) {
   const invoke = (key: string, ...args: unknown[]) =>
     ipc.handle.mock.calls.find(([channel]) => channel === key)![1](event, ...args);
   return {
+    send,
     url: () => new URL(url),
     nextLoad: () => new Promise<void>((resolve) => navigations.once("loaded", resolve)),
     check: () => invoke(UI_CHECK),
@@ -145,6 +151,7 @@ describe("signed UI selection", () => {
     const trial = window.url();
     window.receipt("auth-wait");
     await vi.advanceTimersByTimeAsync(90_000);
+    expect(window.send).toHaveBeenCalledTimes(3);
     expect(window.url()).toEqual(trial);
     expect((await loader.candidate())?.revision).toBe("build2");
     window.receipt("auth-settled");
@@ -157,6 +164,27 @@ describe("signed UI selection", () => {
       trial.searchParams.get("__uiTicket"),
     );
     expect((await windows.serve(window.url()))?.bytes?.toString()).toContain("build1");
+    expect(await (await open()).candidate()).toBeNull();
+    window.close();
+  });
+  it("rolls back a frozen auth wait even after duplicate wait and invalid probe receipts", async () => {
+    const { open, stage } = await fixture();
+    const loader = await open();
+    vi.useFakeTimers();
+    const windows = createUiWindows(loader);
+    const window = createWindow(windows);
+    await stage(1);
+    window.activate(await window.check());
+    window.send.mockImplementation(() => {});
+    window.receipt("auth-wait");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(window.send).toHaveBeenCalledOnce();
+    window.receipt("auth-wait");
+    window.receipt("responsive");
+    const reopened = window.nextLoad();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await reopened;
+    expect(await windows.serve(window.url())).toBeNull();
     expect(await (await open()).candidate()).toBeNull();
     window.close();
   });
