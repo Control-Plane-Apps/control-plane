@@ -1,3 +1,4 @@
+import { restoredUi } from "./desktopUiRefresh";
 import { elementContextToPreviewAnnotation } from "./lib/elementContext";
 import {
   ElementContextDetails,
@@ -112,7 +113,8 @@ const composerDebouncedStorage = createDeferredStorage<StorageValue<ComposerPers
 const composerPersistStorage: PersistStorage<ComposerPersistState> = {
   getItem: (name) => {
     // The base storage is localStorage (or in-memory), which is synchronous.
-    const raw = composerDebouncedStorage.getItem(name);
+    const raw = restoredUi?.drafts ?? composerDebouncedStorage.getItem(name);
+    if (restoredUi) restoredUi.drafts = null;
     if (typeof raw !== "string") {
       return null;
     }
@@ -4084,6 +4086,30 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 );
 
 export const useComposerDraftStore = composerDraftStore;
+
+export function draftsReadyForRefresh() {
+  const state = composerDraftStore.getState();
+  return (
+    composerDraftStore.persist.hasHydrated() &&
+    !Object.keys(state.backgroundSubmissionThreadKeys).length &&
+    !state.rewindingThreadKeys.size &&
+    !Object.values(state.draftThreadsByThreadKey).some(isDraftThreadPromoting) &&
+    Object.values(state.draftsByThreadKey).every(
+      (draft) =>
+        draft.images.every((image) =>
+          draft.persistedAttachments.some((item) => item.id === image.id),
+        ) && draft.files.every((file) => file.uploadedAttachmentId && file.uploadEnvironmentId),
+    )
+  );
+}
+
+export function captureRefreshDrafts() {
+  composerDebouncedStorage.flush();
+  return JSON.stringify({
+    state: partializeComposerDraftStoreState(composerDraftStore.getState()),
+    version: COMPOSER_DRAFT_STORAGE_VERSION,
+  });
+}
 
 export function beginBackgroundDraftSubmissionByRef(threadRef: ScopedThreadRef): void {
   const threadKey = scopedThreadKey(threadRef);

@@ -1,3 +1,4 @@
+import { createSendGuard, uncertainSubmissions } from "../desktopUiRefresh";
 import { sidebarThreadReadAt } from "@t3tools/client-runtime/state/thread-status";
 import { prepareImageForAttachment } from "../lib/imageCompression";
 import { useAssistantChatChrome } from "./assistant/useAssistantChatChrome";
@@ -777,8 +778,8 @@ function pasteTextToFocusComposer(event: ClipboardEvent): string | null {
 const draftFanoutStateAtom = Atom.family((_routeKey: string) =>
   Atom.make({
     selections: null as ReadonlyArray<ModelSelection> | null,
-    sendInFlight: { current: false },
-    uncertainSubmissions: { current: new Map<string, ThreadId>() },
+    sendInFlight: createSendGuard(),
+    uncertainSubmissions: { current: uncertainSubmissions },
   }).pipe(Atom.keepAlive),
 );
 
