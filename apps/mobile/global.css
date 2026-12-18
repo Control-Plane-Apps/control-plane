@@ -145,6 +145,10 @@
       --color-dot-done: #1f6feb;
       --color-shimmer-band: #dededf;
       --color-row-selected: #ebebeb;
+      --color-skeleton: #ebebeb;
+      --color-skeleton-highlight: #f7f7f7;
+      --color-new-messages-dot: #1f6feb;
+      --color-shimmer-base: #8e8e8e;
     }
 
     @variant dark {
@@ -287,6 +291,10 @@
       --color-dot-done: #5b9bff;
       --color-shimmer-band: #c6c6c7;
       --color-row-selected: #2a2a2a;
+      --color-skeleton: #262626;
+      --color-skeleton-highlight: #333333;
+      --color-new-messages-dot: #5b9bff;
+      --color-shimmer-base: #8a8a8a;
     }
   }
 }
