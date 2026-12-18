@@ -1,3 +1,4 @@
+import { watchDesktopUi } from "../desktopUiOffer";
 import { type ServerLifecycleWelcomePayload } from "@t3tools/contracts";
 import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
@@ -129,6 +130,9 @@ function RootRouteNotFoundView() {
 }
 
 function RootRouteView() {
+  useEffect(() => {
+    window.desktopUiUpdates?.rendered();
+  }, []);
   useEffect(() => installDesktopPasteAsText(window.desktopBridge, window), []);
   const pathname = useLocation({ select: (location) => location.pathname });
   const { authGateState } = Route.useRouteContext();
@@ -403,6 +407,7 @@ function AuthenticatedTracingBootstrap() {
 }
 
 function EventRouter() {
+  useEffect(watchDesktopUi, []);
   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
   const primaryEnvironment = usePrimaryEnvironment();
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, {
@@ -507,6 +512,7 @@ function EventRouter() {
   }, [serverConfig]);
 
   useEffect(() => {
+    if (serverWelcome) window.desktopUiUpdates?.connected();
     handleWelcome(serverWelcome);
   }, [serverWelcome]);
 

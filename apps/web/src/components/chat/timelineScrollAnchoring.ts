@@ -1,3 +1,4 @@
+import { restoredUi } from "../../desktopUiRefresh";
 import type { TurnId } from "@t3tools/contracts";
 
 // Match the titlebar fade inset so draft promotion preserves the first row's position.
@@ -126,6 +127,35 @@ export interface RememberedTimelinePosition {
 
 // Scoped thread keys keep separate environments independent. Bound the session cache.
 const rememberedTimelinePositions = new Map<string, RememberedTimelinePosition>();
+
+export function captureTimelinePositions() {
+  return JSON.stringify([...rememberedTimelinePositions], (_key, value) =>
+    value instanceof Set
+      ? { setValues: [...value] }
+      : value instanceof Map
+        ? { mapEntries: [...value] }
+        : value,
+  );
+}
+
+export function restoreTimelinePositions(raw: string) {
+  const entries = JSON.parse(raw, (_key, value) =>
+    Array.isArray(value?.setValues)
+      ? new Set(value.setValues)
+      : Array.isArray(value?.mapEntries)
+        ? new Map(value.mapEntries)
+        : value,
+  ) as [string, RememberedTimelinePosition][];
+  for (const [key, position] of entries) rememberTimelinePosition(key, position);
+}
+
+if (restoredUi) {
+  try {
+    restoreTimelinePositions(restoredUi.positions);
+  } catch {
+    rememberedTimelinePositions.clear();
+  }
+}
 
 export function readTimelinePosition(threadKey: string) {
   return rememberedTimelinePositions.get(threadKey);

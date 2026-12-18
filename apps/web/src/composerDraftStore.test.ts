@@ -66,6 +66,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import {
   COMPOSER_DRAFT_STORAGE_KEY,
+  captureRefreshDrafts,
+  draftsReadyForRefresh,
   beginBackgroundDraftSubmissionByRef,
   clearComposerDraftsEnvironment,
   composerDraftHasUserContent,
@@ -195,6 +197,25 @@ function draftFor(threadId: ThreadId, environmentId: EnvironmentId = LEGACY_TEST
 function draftByKey(key: string) {
   return useComposerDraftStore.getState().draftsByThreadKey[key] ?? undefined;
 }
+
+describe("desktop refresh drafts", () => {
+  beforeEach(resetComposerDraftStore);
+  afterEach(resetComposerDraftStore);
+  it("captures the latest text before debounce and waits for a background submission", () => {
+    const threadRef = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("refresh"));
+    useComposerDraftStore.getState().setPrompt(threadRef, "still editing");
+    expect(draftsReadyForRefresh()).toBe(true);
+    expect(
+      JSON.parse(captureRefreshDrafts()).state.draftsByThreadKey[scopedThreadKey(threadRef)].prompt,
+    ).toBe("still editing");
+    useComposerDraftStore.setState({ backgroundSubmissionThreadKeys: { pending: true } });
+    try {
+      expect(draftsReadyForRefresh()).toBe(false);
+    } finally {
+      useComposerDraftStore.setState({ backgroundSubmissionThreadKeys: {} });
+    }
+  });
+});
 
 describe("composerDraftStore assistant citations", () => {
   beforeEach(resetComposerDraftStore);
