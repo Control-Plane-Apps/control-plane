@@ -25,6 +25,9 @@ import { serviceLauncherCommand } from "./cli/serviceLauncher.ts";
 import { servicePreflightCommand } from "./cli/servicePreflight.ts";
 import { sshHelperCommand } from "./cli/sshHelper.ts";
 import { triageCommand } from "./cli/triage.ts";
+import { releaseLauncherThreadPoolSize } from "./threadPoolEnv.ts";
+
+releaseLauncherThreadPoolSize();
 
 const CliRuntimeLayer = Layer.mergeAll(NodeServices.layer, NetService.layer);
 

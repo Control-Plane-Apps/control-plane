@@ -108,6 +108,8 @@ interface PeerState {
   onShell: (() => void) | null;
   /** The agent workspace route answers with this status. */
   workspaceStatus: number;
+  /** The shell route is missing, as on an older build. */
+  shellMissing: boolean;
 }
 
 /** One linked machine answering the routes the service uses; every request is recorded. */
@@ -124,6 +126,7 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
     boundHomeEnvironmentId: "env-home",
     scopeDenied: false,
     shellDenied: false,
+    shellMissing: false,
     tokenStatus: 200,
     renewStatus: 200,
     renewRefusal: null,
@@ -276,6 +279,7 @@ const makePeer = (overrides: Partial<PeerState> = {}) => {
         });
       }
       if (url.pathname === "/api/orchestration/shell") {
+        if (state.shellMissing) return answer(404, { error: "Not Found" });
         if (state.shellDenied) {
           return answer(403, {
             _tag: "EnvironmentScopeRequiredError",
@@ -637,7 +641,8 @@ describe("AgentMachines.manage unlink and check", () => {
             const slow = yield* Effect.forkChild(check);
             yield* Deferred.await(reading);
             peer.state.reachable = false;
-            expect((yield* check)?.status).toBe("offline");
+            // One failed check is not an outage.
+            expect((yield* check)?.status).toBe("connected");
             yield* TestClock.adjust("200 millis");
             const recoveredAt = iso(DAY_MS + 200);
             peer.state.reachable = true;
@@ -667,6 +672,14 @@ describe("AgentMachines.manage unlink and check", () => {
               "new-worker",
             ]);
             peer.state.reachable = false;
+            // One failed check is not an outage.
+            expect(yield* check).toMatchObject({
+              status: "connected",
+              lastReportedAt: recoveredAt,
+            });
+            yield* TestClock.adjust("3 seconds");
+            yield* check;
+            yield* TestClock.adjust("3 seconds");
             expect(yield* check).toMatchObject({ status: "offline", lastReportedAt: recoveredAt });
           }),
         );
@@ -711,6 +724,10 @@ describe("AgentMachines.manage unlink and check", () => {
         yield* TestClock.adjust("1 day");
         yield* service.shell("env-mini", { fresh: true });
         h.peer.state.reachable = false;
+        for (let miss = 0; miss < 2; miss++) {
+          yield* check;
+          yield* TestClock.adjust("3 seconds");
+        }
         const offline = (yield* check).machines.find((machine) => machine.id === "env-mini");
         expect(offline).toMatchObject({ status: "offline", lastReportedAt: iso(2 * DAY_MS) });
         expect(offline?.activity).toBeUndefined();
@@ -1021,7 +1038,12 @@ describe("AgentMachines.manage unlink and check", () => {
   );
 
   it.effect("refresh clears verified holds and lists only agents that can still resume", () => {
-    const peer = makePeer({ threads: [makePeerThread("remote-1")] });
+    const peer = makePeer({
+      threads: [
+        makePeerThread("remote-1"),
+        makePeerThread("settled-1", { settledAt: TEST_NOW, settledOverride: "settled" }),
+      ],
+    });
     const h = harness({ placement: linkedMini, peer });
     return h.run(
       Effect.gen(function* () {
@@ -1034,20 +1056,25 @@ describe("AgentMachines.manage unlink and check", () => {
         // A removed machine and a finished thread have nothing left to resume.
         const removed = makeRecord({ threadId: "gone-1", machineId: "env-nickpc", waitId: "w" });
         const finished = makeRecord({ threadId: "done-1", machineId: "env-mini", waitId: "w" });
+        // A settled thread wakes on a follow-up, so its manual hold stays listed.
+        const settled = makeRecord({ threadId: "settled-1", machineId: "env-mini", waitId: "w" });
         yield* store.put(removed);
         yield* store.put(finished);
+        yield* store.put(settled);
 
         // A failed check names the failure instead of asking to wake the machine.
         yield* store.put(held);
         peer.state.workspaceStatus = 404;
         const failed = (yield* machines.manage({ action: "check" })).waitingAgents;
-        expect(failed?.map((agent) => agent.threadId)).toEqual(["remote-1"]);
-        expect(failed?.[0]?.detail).toContain("Could not check Mac Mini");
+        expect(failed?.map((agent) => agent.threadId).sort()).toEqual(["remote-1", "settled-1"]);
+        expect(failed?.find((agent) => agent.threadId === "remote-1")?.detail).toContain(
+          "Could not check Mac Mini",
+        );
         expect(Option.getOrThrow(yield* store.get("remote-1")).waitId).toBe(waitId);
 
         peer.state.workspaceStatus = 200;
         const refreshed = yield* machines.manage({ action: "check" });
-        expect(refreshed.waitingAgents).toEqual([]);
+        expect(refreshed.waitingAgents?.map((agent) => agent.threadId)).toEqual(["settled-1"]);
         expect(Option.getOrThrow(yield* store.get("remote-1"))).toMatchObject({
           waitId: null,
           lastResumedWaitId: waitId,
@@ -1082,9 +1109,16 @@ describe("AgentMachines.manage unlink and check", () => {
           baselineTurnId: null,
           suppressed: false,
         };
+        const queuedResult = {
+          messageId: "cp-remote-send:remote-1:result:push-1",
+          text: "Result for the manager.",
+          replyTo: "coordinator",
+          queuedAt: TEST_NOW,
+        };
         for (const blocked of [
           { ...held, stoppingAt: TEST_NOW },
           { ...held, inFlight: outstanding },
+          { ...held, queuedSends: [...held.queuedSends, queuedResult] },
         ]) {
           yield* store.put(blocked);
           expect((yield* Effect.result(dismiss))._tag).toBe("Failure");
@@ -1098,10 +1132,11 @@ describe("AgentMachines.manage unlink and check", () => {
         ).toBe("Failure");
         const after = yield* dismiss;
         expect(after.waitingAgents).toEqual([]);
+        // The bridge tells the queued sender before dropping the message.
         expect(Option.getOrThrow(yield* store.get("remote-1"))).toMatchObject({
           state: "lost",
           waitId: null,
-          queuedSends: [],
+          queuedSends: held.queuedSends,
         });
       }),
     );
@@ -1563,14 +1598,21 @@ describe("AgentMachines.manage unlink and check", () => {
       );
     });
 
-  it.effect("check reports an unreachable machine as offline", () => {
+  it.effect("check reports an unreachable machine as offline once the link is judged down", () => {
     const h = harness({ placement: linkedMini, peer: makePeer({ reachable: false }) });
     return h.run(
       Effect.gen(function* () {
         const machines = yield* AgentMachines;
         yield* storeToken();
-        const { machines: statuses } = yield* machines.manage({ action: "check" });
-        expect(statuses[0]).toMatchObject({ id: "env-mini", status: "offline" });
+        const status = machines
+          .manage({ action: "check" })
+          .pipe(Effect.map(({ machines: statuses }) => statuses[0]));
+        // After a home restart nothing is recorded: one timeout is not an outage.
+        expect(yield* status).toMatchObject({ id: "env-mini", status: "connected" });
+        yield* TestClock.adjust("3 seconds");
+        yield* status;
+        yield* TestClock.adjust("3 seconds");
+        expect(yield* status).toMatchObject({ id: "env-mini", status: "offline" });
       }),
     );
   });
@@ -1745,6 +1787,21 @@ describe("AgentMachines link liveness", () => {
         peer.state.reachable = true;
         expect(yield* pollShell(peer)).toBe("answered");
         expect((yield* linkState).reachable).toBe(false);
+        expect(yield* pollShell(peer)).toBe("answered");
+        expect(yield* linkState).toEqual({ reachable: true, status: "connected" });
+      }),
+    );
+  });
+
+  it.effect("shows a peer that refuses the shell route and stops treating it as reachable", () => {
+    const peer = makePeer({ shellMissing: true });
+    const h = harness({ placement: linkedMini, peer, stallMeter: () => 0 });
+    return h.run(
+      Effect.gen(function* () {
+        yield* storeToken();
+        expect(yield* pollShell(peer)).toBe("rejected");
+        expect(yield* linkState).toEqual({ reachable: false, status: "incompatible" });
+        peer.state.shellMissing = false;
         expect(yield* pollShell(peer)).toBe("answered");
         expect(yield* linkState).toEqual({ reachable: true, status: "connected" });
       }),

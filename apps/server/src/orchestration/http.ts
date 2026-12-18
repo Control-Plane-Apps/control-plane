@@ -231,8 +231,9 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             !thread ||
             thread.projectId !== projectId ||
             project.assistant?.archivedAt != null ||
-            thread.archivedAt !== null ||
-            thread.settledAt !== null
+            // A settled thread stays answerable: a follow-up wakes it, and its
+            // home may still hold it until this workspace is verified.
+            thread.archivedAt !== null
           ) {
             return yield* failEnvironmentNotFound("thread_not_found");
           }

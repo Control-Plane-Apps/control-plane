@@ -12,6 +12,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import { runtimeIdentity, runtimePaths, verifiedServiceReader } from "./serviceReader.ts";
 import { pairSeal, registryPath, retainedEvidence, verifyRollback } from "./serviceRollback.ts";
+import { LAUNCHER_THREAD_POOL_ENV } from "./threadPoolEnv.ts";
 
 import type {
   PendingServiceUpdate,
@@ -477,7 +478,9 @@ export class Launcher {
         // The server awaits file reads, DNS and crypto on libuv's pool (4 threads by
         // default). Peer polls and registry writes queue there, so size it up front:
         // the pool is created while modules load, before the server could set it.
-        UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE ?? "16",
+        ...(process.env.UV_THREADPOOL_SIZE === undefined
+          ? { UV_THREADPOOL_SIZE: "16", [LAUNCHER_THREAD_POOL_ENV]: "1" }
+          : {}),
         [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify(context),
       },
       stdio: ["inherit", "inherit", "inherit", "ipc"],

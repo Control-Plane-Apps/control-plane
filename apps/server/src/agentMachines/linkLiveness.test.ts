@@ -7,14 +7,19 @@ import {
   LOCAL_STALL_INCONCLUSIVE_MS,
   LINK_UP,
   MISSES_TO_DOWN,
+  MISS_SPACING_MS,
   classifyMiss,
   localStallMs,
   observeLink,
   type LinkObservation,
 } from "./linkLiveness.ts";
 
+/** One observation per poll interval. */
 const run = (observations: ReadonlyArray<LinkObservation>) =>
-  observations.reduce(observeLink, LINK_UP);
+  observations.reduce(
+    (state, observation, i) => observeLink(state, observation, i * MISS_SPACING_MS),
+    LINK_UP,
+  );
 
 describe("observeLink", () => {
   it("goes down only after consecutive misses", () => {
@@ -24,15 +29,24 @@ describe("observeLink", () => {
     expect(run(["missed", "missed", "answered", "missed", "missed"]).down).toBe(false);
   });
 
+  it("counts concurrent failures of one network blip as one miss", () => {
+    let state = LINK_UP;
+    for (let i = 0; i < 5; i++) state = observeLink(state, "missed", 10_000 + i * 10);
+    expect(state).toMatchObject({ down: false, misses: 1 });
+    state = observeLink(state, "missed", 10_000 + MISS_SPACING_MS);
+    state = observeLink(state, "missed", 10_000 + 2 * MISS_SPACING_MS);
+    expect(state.down).toBe(true);
+  });
+
   it("ignores inconclusive calls in both directions", () => {
     expect(run(["missed", "missed", "inconclusive", "inconclusive"]).misses).toBe(2);
     const down = run(Array(MISSES_TO_DOWN).fill("missed"));
-    expect(observeLink(down, "inconclusive")).toBe(down);
+    expect(observeLink(down, "inconclusive", 60_000)).toBe(down);
   });
 
   it("needs consecutive answers to come back up", () => {
     const down = run(Array(MISSES_TO_DOWN).fill("missed"));
-    expect(observeLink(down, "answered").down).toBe(ANSWERS_TO_UP > 1);
+    expect(observeLink(down, "answered", 60_000).down).toBe(ANSWERS_TO_UP > 1);
     expect(
       run([...Array(MISSES_TO_DOWN).fill("missed"), "answered", "missed", "answered"]).down,
     ).toBe(true);

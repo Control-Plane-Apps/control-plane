@@ -1748,7 +1748,7 @@ const make = Effect.gen(function* () {
           state: "settled",
           ...(options.archive ? { archiveConfirmed: true as const } : {}),
           endedAt: createdAt,
-          waitId: null,
+          ...(current.waitId ? { waitId: null } : {}),
         }))
         .pipe(Effect.mapError(storeFailed));
       return { archived: options.archive };

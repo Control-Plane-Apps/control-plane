@@ -20,11 +20,18 @@ export const MISSES_TO_DOWN = 3;
 export const ANSWERS_TO_UP = 2;
 /** Local stall during a timed-out call that makes the timeout inconclusive. */
 export const LOCAL_STALL_INCONCLUSIVE_MS = 1_000;
+/**
+ * Concurrent calls fail together in one network blip. Misses closer than this
+ * to the last counted miss are the same event, so three misses span real time.
+ */
+export const MISS_SPACING_MS = 2_000;
 
 export interface LinkLiveness {
   readonly down: boolean;
   readonly misses: number;
   readonly answers: number;
+  /** When the last counted miss happened, in epoch milliseconds. */
+  readonly lastMissAtMs?: number;
 }
 
 export const LINK_UP: LinkLiveness = { down: false, misses: 0, answers: 0 };
@@ -35,7 +42,11 @@ export const LINK_UP: LinkLiveness = { down: false, misses: 0, answers: 0 };
  */
 export type LinkObservation = "answered" | "missed" | "inconclusive";
 
-export function observeLink(state: LinkLiveness, observation: LinkObservation): LinkLiveness {
+export function observeLink(
+  state: LinkLiveness,
+  observation: LinkObservation,
+  nowMs: number,
+): LinkLiveness {
   switch (observation) {
     case "inconclusive":
       return state;
@@ -45,8 +56,15 @@ export function observeLink(state: LinkLiveness, observation: LinkObservation): 
       return answers >= ANSWERS_TO_UP ? LINK_UP : { down: true, misses: 0, answers };
     }
     case "missed": {
+      if (state.lastMissAtMs !== undefined && nowMs - state.lastMissAtMs < MISS_SPACING_MS)
+        return state;
       const misses = state.misses + 1;
-      return { down: state.down || misses >= MISSES_TO_DOWN, misses, answers: 0 };
+      return {
+        down: state.down || misses >= MISSES_TO_DOWN,
+        misses,
+        answers: 0,
+        lastMissAtMs: nowMs,
+      };
     }
   }
 }

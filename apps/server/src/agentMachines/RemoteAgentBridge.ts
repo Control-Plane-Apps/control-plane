@@ -83,6 +83,12 @@ export class RemoteAgentBridge extends Context.Service<
   }
 >()("t3/agentMachines/RemoteAgentBridge") {}
 
+/**
+ * How long a finished request whose reply stays unverifiable may hold the
+ * queue, counted from the first failed read. The notice goes out at one minute.
+ */
+export const UNVERIFIED_RELEASE_MS = 5 * 60_000;
+
 const isBusyRecord = (record: RemoteAgentRecord) =>
   record.state === "pending" || record.state === "open";
 
@@ -445,6 +451,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     );
     if (!request.suppressed && !request.noResult) {
       let outcome = verdict.outcome;
+      let idSuffix = "";
       const key = agentPushId(record.threadId, request.messageId);
       const wait = detailWaits.get(key);
       // Resume one bounded older page per poll. Keep only the opaque cursor,
@@ -555,7 +562,19 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         if (nextCursor) pending.cursor = nextCursor;
         else if (thread) delete pending.cursor;
         if (!wait) return;
-        if (wait.notified || now - wait.since < REMOTE_AGENT_OUTAGE_GRACE_MS) return;
+        if (now - wait.since < REMOTE_AGENT_OUTAGE_GRACE_MS) return;
+      }
+      if (text === undefined && wait?.notified) {
+        // The peer keeps answering but never proves this reply. Report it once
+        // as unverified, under its own push ID, so queued sends can go on.
+        if (!thread || (yield* nowMs) - wait.since < UNVERIFIED_RELEASE_MS) return;
+        outcome = {
+          kind: "failed",
+          lastError: `The reply could not be verified on ${record.machineLabel}.`,
+        };
+        text = null;
+        idSuffix = ":unverified";
+      } else if (text === undefined && wait) {
         const id = `cp-detail-wait:${key}`;
         const createdAt = yield* nowIso;
         yield* engine.dispatch({
@@ -570,7 +589,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             payload: {
               agentThreadId: record.threadId,
               detail:
-                "The reply could not be verified. Control Plane will retry automatically. Queued messages will wait. If the linked machine is on an older version, update it to verify earlier replies.",
+                "The reply could not be verified. Control Plane will retry for a few minutes, then report it as unverified and continue with queued messages. If the linked machine is on an older version, update it to verify earlier replies.",
             },
             turnId: null,
             createdAt,
@@ -580,6 +599,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         wait.notified = true;
         return;
       }
+      if (text === undefined) return;
       // Holds block starting queued work. Manual resume needs the current result collected.
       // A replacement may retain both request and turn ids while detail is in flight.
       const latest = Option.getOrNull(yield* store.get(record.threadId));
@@ -602,7 +622,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         recipient,
         outcome,
         text,
-        "",
+        idSuffix,
         resultTurnId,
         Option.getOrUndefined(detail),
       );
@@ -649,6 +669,56 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       lastPhase: "failed",
     }));
   });
+
+  // Dismiss marks an agent lost but leaves its queue so each sender hears
+  // that its message was dropped. One notice per message, then dequeue.
+  const dropDismissedQueue = (record: RemoteAgentRecord) =>
+    withRemoteAgentLock(
+      record.threadId,
+      Effect.gen(function* () {
+        const current = Option.getOrNull(yield* store.get(record.threadId));
+        if (!current || current.state !== "lost") return;
+        for (const send of current.queuedSends) {
+          const sender = Option.getOrNull(
+            yield* snapshots.getThreadShellById(ThreadId.make(send.replyTo)),
+          );
+          if (sender && sender.archivedAt === null) {
+            const id = `cp-remote-dismissed:${send.messageId}`;
+            const createdAt = yield* nowIso;
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make(id),
+              threadId: sender.id,
+              activity: {
+                id: EventId.make(id),
+                tone: "error",
+                kind: "agent-send.dropped",
+                summary: `Queued message dropped: ${current.title} was dismissed`,
+                payload: { agentThreadId: current.threadId, messageId: send.messageId },
+                turnId: null,
+                createdAt,
+              },
+              createdAt,
+            });
+          }
+          yield* update(current, (latest) =>
+            latest.state === "lost"
+              ? {
+                  ...latest,
+                  queuedSends: latest.queuedSends.filter((s) => s.messageId !== send.messageId),
+                }
+              : latest,
+          );
+        }
+      }),
+    ).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("dismissed agent queue not cleared", {
+          agentThreadId: record.threadId,
+          cause: String(cause),
+        }),
+      ),
+    );
 
   const resultPrefix = (record: RemoteAgentRecord) => `cp-remote-send:${record.threadId}:result:`;
 
@@ -866,7 +936,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           continue;
         }
       }
-      if (record.waitId && thread && thread.settledAt === null) {
+      // A settled thread is idle and wakes on a follow-up, so it can clear a hold too.
+      if (record.waitId && thread) {
         const recovered = yield* withRemoteAgentLock(
           record.threadId,
           recoverOutageHold(machines, store, record),
@@ -1123,6 +1194,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       records.filter((r) => r.manager === true && r.stoppingAt).map((r) => r.threadId),
     );
     yield* refreshProjectShells(records);
+    for (const record of records)
+      if (record.state === "lost" && record.queuedSends.length > 0)
+        yield* dropDismissedQueue(record);
     const open = records.filter(isBusyRecord);
     if (detailWaits.size > 0) {
       const pending = new Set(

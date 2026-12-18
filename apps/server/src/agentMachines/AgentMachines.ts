@@ -109,6 +109,8 @@ import { forkParked } from "../serverActivation.ts";
 const SNAPSHOT_TTL_MS = 5_000;
 /** A machine that failed a probe is not retried this soon. */
 const OFFLINE_TTL_MS = 30_000;
+/** Marks a PeerError caused by this machine's own settings read. */
+const LOCAL_SETTINGS_FAILURE = "local-settings";
 const IDENTITY_TTL_MS = 60_000;
 
 const textEncoder = new TextEncoder();
@@ -338,7 +340,12 @@ const make = Effect.gen(function* () {
     settingsService.getSettings.pipe(
       Effect.map((settings) => settings.agentPlacement.machines[machineId]),
       Effect.mapError(
-        () => new PeerError({ kind: "unreachable", detail: "Could not read settings." }),
+        () =>
+          new PeerError({
+            kind: "unreachable",
+            detail: "Could not read settings.",
+            code: LOCAL_SETTINGS_FAILURE,
+          }),
       ),
       Effect.flatMap((config) =>
         config === undefined
@@ -403,7 +410,7 @@ const make = Effect.gen(function* () {
         // A plan receipt only confirms the plan endpoint. It cannot clear a
         // shell refusal or establish placement readiness.
         if (operation === "machine") {
-          const next = observeLink(liveness.get(machineId) ?? LINK_UP, "answered");
+          const next = observeLink(liveness.get(machineId) ?? LINK_UP, "answered", now);
           liveness.set(machineId, next);
           if (!next.down) yield* record(machineId, { status: "connected" });
           lastSeen.set(machineId, yield* nowMs);
@@ -411,51 +418,55 @@ const make = Effect.gen(function* () {
         return result;
       }).pipe(
         withHttp,
-        Effect.tapError((error) => {
-          // The peer answered: a refusal or deferral says nothing against its liveness.
-          if (
-            error.kind === "plan-forbidden" ||
-            error.kind === "deferred" ||
-            error.kind === "rejected" ||
-            error.kind === "turn-refused"
-          )
-            return Effect.void;
-          if (error.kind === "timeout" || error.kind === "unreachable") {
-            const observation = classifyMiss(error.kind, stallMeter() - stallAtStart);
-            if (observation === "inconclusive") {
-              return Effect.logInfo("linked machine call timed out while this machine stalled", {
-                machineId,
-                localStallMs: Math.round(stallMeter() - stallAtStart),
-              });
+        Effect.tapError((error) =>
+          Effect.flatMap(nowMs, (failedAt) => {
+            // A local settings fault says nothing about the peer.
+            if (error.code === LOCAL_SETTINGS_FAILURE) return Effect.void;
+            // The peer answered: a refusal or deferral says nothing against its liveness.
+            if (
+              error.kind === "plan-forbidden" ||
+              error.kind === "deferred" ||
+              error.kind === "rejected" ||
+              error.kind === "turn-refused"
+            )
+              return Effect.void;
+            if (error.kind === "timeout" || error.kind === "unreachable") {
+              const observation = classifyMiss(error.kind, stallMeter() - stallAtStart);
+              if (observation === "inconclusive") {
+                return Effect.logInfo("linked machine call timed out while this machine stalled", {
+                  machineId,
+                  localStallMs: Math.round(stallMeter() - stallAtStart),
+                });
+              }
+              const next = observeLink(liveness.get(machineId) ?? LINK_UP, observation, failedAt);
+              liveness.set(machineId, next);
+              identities.delete(machineId);
+              shells.delete(machineId);
+              // Below the miss threshold the machine stays up; the caller still gets the error.
+              if (!next.down) return Effect.void;
             }
-            const next = observeLink(liveness.get(machineId) ?? LINK_UP, observation);
-            liveness.set(machineId, next);
-            identities.delete(machineId);
-            shells.delete(machineId);
-            // Below the miss threshold the machine stays up; the caller still gets the error.
-            if (!next.down) return Effect.void;
-          }
-          return record(machineId, {
-            status:
-              error.kind === "unauthorized"
-                ? "needs-relink"
-                : error.kind === "incompatible"
-                  ? "incompatible"
-                  : error.kind === "wrong-environment"
-                    ? "wrong-environment"
-                    : "offline",
-            detail: error.detail,
-            ...(error.kind === "timeout" ? { timedOut: true } : {}),
-          }).pipe(
-            Effect.tap(() =>
-              Effect.sync(() => {
-                identities.delete(machineId);
-                shells.delete(machineId);
-              }),
-            ),
-            Effect.asVoid,
-          );
-        }),
+            return record(machineId, {
+              status:
+                error.kind === "unauthorized"
+                  ? "needs-relink"
+                  : error.kind === "incompatible"
+                    ? "incompatible"
+                    : error.kind === "wrong-environment"
+                      ? "wrong-environment"
+                      : "offline",
+              detail: error.detail,
+              ...(error.kind === "timeout" ? { timedOut: true } : {}),
+            }).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  identities.delete(machineId);
+                  shells.delete(machineId);
+                }),
+              ),
+              Effect.asVoid,
+            );
+          }),
+        ),
       );
     });
 
@@ -480,6 +491,14 @@ const make = Effect.gen(function* () {
       }
       const snapshot = yield* withPeer(machineId, ({ baseUrl, token }) =>
         fetchPeerShell(baseUrl, token),
+      ).pipe(
+        // A peer that answers but refuses the shell (such as a missing route on an
+        // older build) cannot be polled: show it and let pollers back off.
+        Effect.tapError((error) =>
+          error.kind === "rejected"
+            ? record(machineId, { status: "incompatible", detail: error.detail })
+            : Effect.void,
+        ),
       );
       shells.set(machineId, { snapshot, atMs: now });
       return snapshot;
@@ -734,7 +753,8 @@ const make = Effect.gen(function* () {
         return {
           id: machineId,
           ...(lastReportedAt === undefined ? {} : { lastReportedAt }),
-          status: known?.status ?? "offline",
+          // One failed check is not an outage: offline only once the link is judged down.
+          status: known?.status ?? (liveness.get(machineId)?.down ? "offline" : "connected"),
           detail: outcome.failure.detail,
           ...token,
           matchedProjectCount: 0,
@@ -1278,7 +1298,8 @@ const make = Effect.gen(function* () {
         snapshot._tag === "Success"
           ? new Set(
               snapshot.success.threads
-                .filter((thread) => thread.archivedAt === null && thread.settledAt === null)
+                // A settled thread can be woken by a follow-up, so its hold still matters.
+                .filter((thread) => thread.archivedAt === null)
                 .map((thread) => thread.id),
             )
           : null,
@@ -1350,13 +1371,20 @@ const make = Effect.gen(function* () {
         yield* store.get(threadId).pipe(Effect.mapError(storeFailure)),
       );
       if (!agent || agent.state !== "open" || agent.waitId !== waitId) return yield* changed;
+      // A queued result belongs to this agent's manager and must still be delivered.
+      const queuedResult = (record: RemoteAgentRecord) =>
+        record.queuedSends.some((send) =>
+          send.messageId.startsWith(`cp-remote-send:${record.threadId}:result:`),
+        );
       const blocker = agent.handoff
         ? "Retry or recover the handoff first."
         : agent.stoppingAt
           ? "Stop is pending on this machine."
           : agent.inFlight !== null
             ? "Wait for the outstanding result to be collected."
-            : null;
+            : queuedResult(agent)
+              ? "Wait for its queued result to reach its manager."
+              : null;
       if (blocker) return yield* new AgentMachinesError({ detail: blocker });
       const endedAt = DateTime.formatIso(yield* DateTime.now);
       const updated = Option.getOrNull(
@@ -1366,13 +1394,14 @@ const make = Effect.gen(function* () {
             current.waitId === waitId &&
             !current.handoff &&
             !current.stoppingAt &&
-            current.inFlight === null
+            current.inFlight === null &&
+            !queuedResult(current)
               ? {
+                  // The bridge tells each queued sender and then clears the queue.
                   ...current,
                   state: "lost",
                   endedAt,
                   waitId: null,
-                  queuedSends: [],
                   lastPhase: "failed",
                 }
               : current,
