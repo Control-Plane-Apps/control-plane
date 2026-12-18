@@ -1038,6 +1038,38 @@ describe("cp_thread_send to an agent on a linked machine", () => {
     }),
   );
 
+  it.effect("names the linked manager, or reassignment, when a handoff is blocked", () =>
+    Effect.gen(function* () {
+      const lead = makeRecord({
+        threadId: "lead",
+        title: "Lead",
+        manager: true,
+        homeProjectId: PROJECT_ID,
+        creatorThreadId: COORDINATOR,
+        lastPhase: "running",
+      });
+      const worker = { ...remoteRecord, creatorThreadId: "lead" };
+      const input = { message: "Review", threadId: ThreadId.make(worker.threadId) };
+      for (const [manager, expected] of [
+        [lead, "runs on a linked machine: message lead instead"],
+        [{ ...lead, lastPhase: "stale" as const }, "cp_agent_reassign"],
+      ] as const) {
+        const harness = yield* projectHarness({
+          remote: {
+            ...found([worker]),
+            get: (id) => Effect.succeed(id === "lead" ? Option.some(manager) : Option.none()),
+            send: () => Effect.die(new Error("must not dispatch directly to the linked worker")),
+          },
+        });
+        expect(yield* harness.send(input, COORDINATOR).pipe(Effect.flip)).toMatchObject({
+          _tag: "ThreadSendFailedError",
+          detail: expect.stringContaining(expected),
+        });
+        expect(yield* Ref.get(harness.commands)).toEqual([]);
+      }
+    }),
+  );
+
   it.effect("finds the remote agent by title when no local thread has it", () =>
     Effect.gen(function* () {
       const harness = yield* projectHarness({

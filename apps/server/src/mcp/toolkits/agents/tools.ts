@@ -380,6 +380,12 @@ export const AgentSettleInput = Schema.Struct({
   archive: Schema.optional(
     Schema.Boolean.annotate({ description: "Also archive the agent's thread." }),
   ),
+  dismiss: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "Coordinator only, linked agents only: mark a stuck idle agent lost, like Dismiss in Settings, when its machine is gone or never reports it idle (a stale hold, Stop or phase). Refused while a request or result is outstanding or its machine reports it working.",
+    }),
+  ),
 });
 export type AgentSettleInput = typeof AgentSettleInput.Type;
 
@@ -387,6 +393,7 @@ export const AgentSettleResult = Schema.Struct({
   threadId: ThreadId,
   settled: Schema.Literal(true),
   archived: Schema.Boolean,
+  dismissed: Schema.optional(Schema.Literal(true)),
   statusReminder: Schema.optional(
     Schema.String.annotate({
       description:
@@ -395,6 +402,21 @@ export const AgentSettleResult = Schema.Struct({
   ),
 });
 export type AgentSettleResult = typeof AgentSettleResult.Type;
+
+export const AgentReassignInput = Schema.Struct({
+  agent: AgentRef,
+  manager: TrimmedNonEmptyString.annotate({
+    description:
+      "The new manager: a standing agent in this Project, or an active manager on a linked machine (thread ID or exact title).",
+  }),
+});
+export type AgentReassignInput = typeof AgentReassignInput.Type;
+
+export const AgentReassignResult = Schema.Struct({
+  threadId: ThreadId,
+  manager: ThreadId,
+});
+export type AgentReassignResult = typeof AgentReassignResult.Type;
 
 const ScheduleRef = TrimmedNonEmptyString.annotate({
   description: "The schedule's id, from cp_schedule_list.",
@@ -1116,6 +1138,20 @@ const AgentSettleTool = Tool.make("cp_agent_settle", {
   .annotate(Tool.Idempotent, true)
   .annotate(Tool.OpenWorld, false);
 
+const AgentReassignTool = Tool.make("cp_agent_reassign", {
+  description:
+    "Coordinator only. Give a linked worker whose manager is stopped, settled or stuck to another manager. The new manager can then message, stop and settle it. Requests already sent keep their original reply route.",
+  parameters: AgentReassignInput,
+  success: AgentReassignResult,
+  failure: AgentToolError,
+  dependencies,
+})
+  .annotate(Tool.Title, "Reassign an agent")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false);
+
 const ScheduleListTool = Tool.make("cp_schedule_list", {
   description:
     "List this Project's schedules with their prompts, cadence, state, next and last run. The Assistant can pass projectId for any Project in its reach.",
@@ -1345,6 +1381,7 @@ export const AgentsToolkit = Toolkit.make(
   AgentReadTool,
   AgentStopTool,
   AgentSettleTool,
+  AgentReassignTool,
   ScheduleListTool,
   ScheduleCreateTool,
   ScheduleUpdateTool,
