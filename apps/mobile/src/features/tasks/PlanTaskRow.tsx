@@ -136,7 +136,7 @@ export const PlanTaskRow = memo(function PlanTaskRow(props: {
             >
               <Text
                 className={cn(
-                  "shrink text-[16px] leading-[23px] text-foreground",
+                  "shrink text-[17px] leading-[24px] text-foreground",
                   completed && "font-t3 text-foreground-muted line-through",
                 )}
               >
@@ -161,7 +161,7 @@ export const PlanTaskRow = memo(function PlanTaskRow(props: {
               ) : null}
               {trailingMeta && meta !== null ? (
                 <Text
-                  className="ml-auto pl-2 text-[14px] text-foreground-muted"
+                  className="ml-auto pl-2 text-[15px] leading-[20px] text-foreground-muted"
                   style={overdue ? { color: palette.overdue } : undefined}
                   numberOfLines={1}
                 >
@@ -170,13 +170,27 @@ export const PlanTaskRow = memo(function PlanTaskRow(props: {
               ) : null}
             </Pressable>
           )}
-          {!trailingMeta && meta !== null && !expanded ? (
-            <Text
-              className="pt-0.5 text-[14px] text-foreground-muted"
-              style={overdue ? { color: palette.overdue } : undefined}
-            >
-              {meta}
-            </Text>
+          {!trailingMeta && (meta !== null || (project !== null && !overdue)) && !expanded ? (
+            <View className="flex-row items-center gap-1.5 pt-0.5">
+              {project !== null && !overdue ? (
+                <ProjectMark
+                  projectId={project.id}
+                  projectTitle={project.title}
+                  assistant={project.assistant}
+                  mark={project.mark}
+                  size={14}
+                />
+              ) : null}
+              <Text
+                className="shrink text-[15px] leading-[20px] text-foreground-muted"
+                style={overdue ? { color: palette.overdue } : undefined}
+                numberOfLines={1}
+              >
+                {[project !== null && !overdue ? projectSourceLabel(project) : null, meta]
+                  .filter((part) => part !== null)
+                  .join(" · ")}
+              </Text>
+            </View>
           ) : null}
           {/* Open, a needs-you task shows the full Status card instead of this line. */}
           {!selecting &&
@@ -316,7 +330,7 @@ function TitleInput(props: { readonly task: Task; readonly actions: TaskActions 
         onPress={() => setEditing(true)}
         className="min-h-[23px] justify-center"
       >
-        <Text className="text-[16px] leading-[23px] text-foreground">{value}</Text>
+        <Text className="text-[17px] leading-[24px] text-foreground">{value}</Text>
       </Pressable>
     );
   }
@@ -325,7 +339,7 @@ function TitleInput(props: { readonly task: Task; readonly actions: TaskActions 
       accessibilityLabel="Task title"
       autoFocus
       style={BARE_INPUT_STYLE}
-      className="min-h-[23px] rounded-none border-0 bg-transparent p-0 text-[16px] leading-[23px] text-foreground"
+      className="min-h-[24px] rounded-none border-0 bg-transparent p-0 text-[17px] leading-[24px] text-foreground"
       value={value}
       maxLength={TASK_TITLE_MAX}
       multiline

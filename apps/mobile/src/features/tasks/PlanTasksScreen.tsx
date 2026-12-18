@@ -85,6 +85,7 @@ import {
 import { defaultQuickAddHome } from "./quickAddHome";
 import { cloudTaskStore } from "./cloudTasks";
 import { useMobileTaskStore, useTaskToday } from "./useMobileTasks";
+import { HeaderCircleButton } from "../status/statusUi";
 
 // Fork-owned. Personal tasks on phone and iPad: Today, Week, Month, Year,
 // Upcoming and All tasks in one view switched by a chip row (the same model as
@@ -794,27 +795,17 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       </Text>
     </View>
   ) : (
-    <View className="min-h-[44px] flex-row items-center px-[14px]">
+    <View className="min-h-[44px] flex-row items-center px-4">
       {!usesSplitView ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Back to Home"
+        <HeaderCircleButton
+          label="Back to Home"
+          icon="chevron.left"
           onPress={() =>
             navigation.canGoBack()
               ? navigation.goBack()
               : navigation.dispatch(StackActions.replace("Home"))
           }
-          className="size-9 items-center justify-center rounded-full border border-border bg-card"
-          hitSlop={4}
-        >
-          <SymbolView
-            name={symbol("chevron.left", "keyboard_arrow_down")}
-            size={17}
-            tintColorClassName="accent-foreground"
-            type="monochrome"
-            weight="semibold"
-          />
-        </Pressable>
+        />
       ) : (
         <Pressable
           accessibilityRole="button"
@@ -832,6 +823,15 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
           />
         </Pressable>
       )}
+      {!wide ? (
+        <Text
+          accessibilityRole="header"
+          className="flex-1 px-3 text-center text-[17px] leading-[22px] font-t3-semibold text-foreground"
+          numberOfLines={1}
+        >
+          Tasks
+        </Text>
+      ) : null}
       <View className="ml-auto flex-row items-center">
         <ControlPillMenu
           title={filterLabel}
@@ -861,21 +861,20 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
           <View
             accessible
             accessibilityRole="button"
-            accessibilityLabel={`Filter by project, ${filterLabel}`}
-            className="h-9 max-w-60 flex-row items-center justify-center gap-1.5 rounded-full border border-border bg-card px-3.5"
+            accessibilityLabel={`Filter tasks, ${filterLabel}`}
           >
-            <Text
-              className="shrink text-[14px] font-t3-medium text-foreground-secondary"
-              numberOfLines={1}
-            >
-              {filterLabel}
-            </Text>
-            <SymbolView
-              name={symbol("chevron.down", "keyboard_arrow_down")}
-              size={12}
-              tintColorClassName="accent-foreground-secondary"
-              type="monochrome"
-            />
+            <HeaderCircleButton label={`Filter tasks, ${filterLabel}`}>
+              <SymbolView
+                name={
+                  projectFilter === null
+                    ? "line.3.horizontal.decrease"
+                    : "line.3.horizontal.decrease.circle.fill"
+                }
+                size={19}
+                tintColorClassName="accent-foreground"
+                type="monochrome"
+              />
+            </HeaderCircleButton>
           </View>
         </ControlPillMenu>
       </View>
@@ -972,7 +971,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       onLayout={(event) => setPaneWidth(event.nativeEvent.layout.width)}
     >
       {header}
-      {!wide ? heading : null}
       {!wide && !selecting ? (
         <RangeChips
           view={view}
@@ -985,6 +983,11 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
             if (next !== "all") setBacklogFilter("all");
           }}
         />
+      ) : null}
+      {!wide && !selecting && subtitle !== null ? (
+        <Text className="-mt-2 px-[22px] pb-1 text-[15px] leading-[20px] text-foreground-muted">
+          {subtitle}
+        </Text>
       ) : null}
       {wide ? (
         <View className="flex-1 flex-row">
@@ -1261,8 +1264,11 @@ function RangeChips(props: {
       });
     }
   };
-  // Only Today carries a count; the periods stay quiet.
-  const countFor = (view: PlanTasksView) => (view === "today" ? props.counts.today : 0);
+  // Today through Year carry their open counts; Upcoming stays quiet.
+  const countFor = (view: PlanTasksView) =>
+    view === "today" || view === "week" || view === "month" || view === "year"
+      ? props.counts[view]
+      : 0;
   const hoverLabel =
     props.dropHover === null ? null : props.dropLabelFor(props.dropHover as PlanTasksView);
   const hoverFrame = props.dropHover === null ? undefined : props.frames.get(props.dropHover);
@@ -1275,7 +1281,7 @@ function RangeChips(props: {
         onScroll={measure}
         scrollEventThrottle={64}
         onLayout={measure}
-        contentContainerStyle={{ gap: 2, paddingHorizontal: 14, paddingTop: 8, paddingBottom: 14 }}
+        contentContainerStyle={{ paddingHorizontal: 14, paddingTop: 8, paddingBottom: 14 }}
       >
         {RANGES.map((range) => {
           const active = props.view === range.view;
@@ -1296,11 +1302,12 @@ function RangeChips(props: {
               onPress={() => props.onSelect(range.view)}
               style={({ pressed }) => ({
                 opacity: pressed ? 0.7 : 1,
-                minHeight: 34,
-                paddingHorizontal: 14,
-                borderRadius: 17,
+                minHeight: 44,
+                paddingHorizontal: active ? 16 : 11,
+                borderRadius: 22,
                 flexDirection: "row",
                 alignItems: "center",
+                gap: 6,
                 borderWidth: hovering ? 1 : 0,
                 borderStyle: hovering ? "dashed" : "solid",
                 borderColor: hovering ? palette.accent : "transparent",
@@ -1308,12 +1315,22 @@ function RangeChips(props: {
             >
               <Text
                 className={cn(
-                  "text-[14.5px] font-t3-medium",
+                  "text-[16px]",
                   active ? "text-foreground" : "text-foreground-secondary",
                 )}
               >
                 {range.label}
               </Text>
+              {count > 0 ? (
+                <Text
+                  className={cn(
+                    "text-[16px] tabular-nums",
+                    active ? "text-foreground-secondary" : "text-foreground-muted",
+                  )}
+                >
+                  {count}
+                </Text>
+              ) : null}
             </Pressable>
           );
         })}
@@ -1323,7 +1340,7 @@ function RangeChips(props: {
           pointerEvents="none"
           className="absolute rounded-lg px-2.5 py-1.5"
           style={{
-            top: 52,
+            top: 60,
             left: Math.max(8, hoverFrame.x - 24),
             backgroundColor: palette.selectedChip,
           }}
