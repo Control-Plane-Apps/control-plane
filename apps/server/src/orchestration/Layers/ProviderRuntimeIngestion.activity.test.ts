@@ -1,12 +1,14 @@
 import {
   EventId,
   ProviderDriverKind,
+  RuntimeItemId,
   RuntimeTaskId,
   ThreadId,
   type ProviderRuntimeEvent,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
+import { hasCheckpointedEdit, projectActivityPayload } from "../ActivityPayloadProjection.ts";
 import { runtimeEventToActivities } from "./ProviderRuntimeIngestion.ts";
 
 const base = {
@@ -122,7 +124,7 @@ describe("runtimeEventToActivities tool streaming persistence", () => {
     expect(JSON.stringify(data).length).toBeLessThan(1_000);
   });
 
-  it("persists the full terminal payload on tool.completed", () => {
+  it("persists tool.completed with the slimmed projection of data, not raw output", () => {
     const event = {
       ...base,
       type: "item.completed",
@@ -131,6 +133,7 @@ describe("runtimeEventToActivities tool streaming persistence", () => {
         itemType: "command_execution",
         status: "completed",
         title: "Render",
+        detail: accumulatedStdout,
         data: streamingData,
       },
     } satisfies ProviderRuntimeEvent;
@@ -138,7 +141,145 @@ describe("runtimeEventToActivities tool streaming persistence", () => {
     const activities = runtimeEventToActivities(event);
 
     expect(activities).toHaveLength(1);
-    const payload = activities[0]?.payload as Record<string, unknown>;
-    expect(payload.data).toEqual(streamingData);
+    const activity = activities[0]!;
+    const payload = activity.payload as Record<string, unknown>;
+    const data = payload.data as Record<string, unknown>;
+    expect(activity.kind).toBe("tool.completed");
+    expect(payload.status).toBe("completed");
+    expect(data.toolCallId).toBe("tool-call-1");
+    expect(data.kind).toBe("execute");
+    expect(data.command).toBe("blender --render");
+    expect(data.rawOutput).toEqual({ content: "first line of output" });
+    expect(data.content).toBeUndefined();
+    expect(JSON.stringify(payload).length).toBeLessThan(1_000);
+    expect(projectActivityPayload(activity)).toEqual(activity);
+  });
+
+  it("persists tool.started with the slimmed projection of data, dropping large raw inputs", () => {
+    const largeFileContent = "export const line = 1;\n".repeat(3_000);
+    const event = {
+      ...base,
+      type: "item.started",
+      eventId: EventId.make("evt-tool-write-started"),
+      itemId: RuntimeItemId.make("toolu_write_1"),
+      payload: {
+        itemType: "file_change",
+        status: "inProgress",
+        title: "Write file",
+        detail: "Write: src/large.ts",
+        data: {
+          toolName: "Write",
+          input: {
+            file_path: "/repo/src/large.ts",
+            content: largeFileContent,
+          },
+        },
+      },
+    } satisfies ProviderRuntimeEvent;
+
+    const activities = runtimeEventToActivities(event);
+
+    expect(activities).toHaveLength(1);
+    const activity = activities[0]!;
+    const payload = activity.payload as Record<string, unknown>;
+    const data = payload.data as Record<string, unknown>;
+    expect(activity.kind).toBe("tool.started");
+    expect(payload.toolCallId).toBe("toolu_write_1");
+    expect(payload.title).toBe("Write file");
+    expect(payload.detail).toBe("Write: src/large.ts");
+    expect(data.toolName).toBe("Write");
+    expect(data.input).toBeUndefined();
+    expect(JSON.stringify(payload).length).toBeLessThan(1_000);
+    expect(projectActivityPayload(activity)).toEqual(activity);
+  });
+
+  it("slims completed file_change payloads while preserving hasCheckpointedEdit corroboration", () => {
+    const hugeBody = "x".repeat(64_000);
+    const checkpointFiles = [
+      { path: "src/app.ts", kind: "modified" as const, additions: 3, deletions: 1 },
+    ];
+
+    const claudeEdit = runtimeEventToActivities({
+      ...base,
+      provider: ProviderDriverKind.make("claudeAgent"),
+      type: "item.completed",
+      eventId: EventId.make("evt-claude-edit"),
+      itemId: RuntimeItemId.make("toolu_edit_1"),
+      payload: {
+        itemType: "file_change",
+        status: "completed",
+        title: "Edit",
+        detail: "Edit: src/app.ts",
+        data: {
+          toolName: "Edit",
+          input: {
+            file_path: "/repo/src/app.ts",
+            old_string: hugeBody,
+            new_string: hugeBody,
+          },
+          result: {
+            type: "tool_result",
+            tool_use_id: "toolu_edit_1",
+            is_error: false,
+            content: hugeBody,
+          },
+        },
+      },
+    } satisfies ProviderRuntimeEvent)[0]!;
+
+    expect(JSON.stringify(claudeEdit.payload).length).toBeLessThan(1_000);
+    expect(hasCheckpointedEdit(checkpointFiles, [claudeEdit.payload], "/repo")).toBe(true);
+    expect(projectActivityPayload(claudeEdit)).toEqual(claudeEdit);
+
+    const claudeFailedEdit = runtimeEventToActivities({
+      ...base,
+      provider: ProviderDriverKind.make("claudeAgent"),
+      type: "item.completed",
+      eventId: EventId.make("evt-claude-edit-failed"),
+      itemId: RuntimeItemId.make("toolu_edit_err"),
+      payload: {
+        itemType: "file_change",
+        status: "completed",
+        title: "Edit",
+        data: {
+          toolName: "Edit",
+          input: { file_path: "/repo/src/app.ts", old_string: hugeBody, new_string: hugeBody },
+          result: {
+            type: "tool_result",
+            tool_use_id: "toolu_edit_err",
+            is_error: true,
+            content: hugeBody,
+          },
+        },
+      },
+    } satisfies ProviderRuntimeEvent)[0]!;
+
+    expect(JSON.stringify(claudeFailedEdit.payload).length).toBeLessThan(1_000);
+    expect(hasCheckpointedEdit(checkpointFiles, [claudeFailedEdit.payload], "/repo")).toBe(false);
+
+    const codexFileChange = runtimeEventToActivities({
+      ...base,
+      type: "item.completed",
+      eventId: EventId.make("evt-codex-file-change"),
+      itemId: RuntimeItemId.make("fc-1"),
+      payload: {
+        itemType: "file_change",
+        status: "completed",
+        title: "File change",
+        detail: "src/app.ts",
+        data: {
+          item: {
+            type: "fileChange",
+            id: "fc-1",
+            status: "completed",
+            changes: [{ path: "src/app.ts", kind: "update", diff: hugeBody }],
+          },
+        },
+      },
+    } satisfies ProviderRuntimeEvent)[0]!;
+
+    expect(JSON.stringify(codexFileChange.payload).length).toBeLessThan(1_000);
+    expect(hasCheckpointedEdit(checkpointFiles, [codexFileChange.payload], "/repo")).toBe(true);
+    expect(projectActivityPayload(codexFileChange)).toEqual(codexFileChange);
   });
 });

@@ -74,6 +74,75 @@ export function hasCheckpointedEdit(
   });
 }
 
+/**
+ * Retains only the minimal edit-corroboration fields read by
+ * `hasCheckpointedEdit` on completed `file_change` activities, while stripping
+ * file contents, diffs, and tool result bodies.
+ */
+function projectFileChangeEvidence(
+  payload: Record<string, unknown>,
+  data: Record<string, unknown>,
+): {
+  readonly input?: Record<string, unknown>;
+  readonly result?: Record<string, unknown>;
+  readonly item?: Record<string, unknown>;
+} {
+  if (payload.itemType !== "file_change" || payload.status !== "completed") {
+    return {};
+  }
+  if (data.toolName !== undefined) {
+    if (
+      (data.toolName !== "Edit" && data.toolName !== "Write") ||
+      typeof payload.toolCallId !== "string" ||
+      payload.toolCallId.length === 0
+    ) {
+      return {};
+    }
+    const result = asRecord(data.result);
+    const filePath = asRecord(data.input)?.file_path;
+    if (
+      result?.type !== "tool_result" ||
+      result.tool_use_id !== payload.toolCallId ||
+      (result.is_error !== false && result.is_error !== undefined) ||
+      typeof filePath !== "string" ||
+      filePath.length === 0
+    ) {
+      return {};
+    }
+    return {
+      input: { file_path: filePath },
+      result: {
+        type: "tool_result",
+        tool_use_id: result.tool_use_id,
+        ...(result.is_error === false ? { is_error: false } : {}),
+      },
+    };
+  }
+  const item = asRecord(data.item);
+  if (item?.type !== "fileChange" || item.status !== "completed" || !Array.isArray(item.changes)) {
+    return {};
+  }
+  const changes: Array<{ path: string }> = [];
+  const seen = new Set<string>();
+  for (const entry of item.changes) {
+    const path = asRecord(entry)?.path;
+    if (typeof path === "string" && path.length > 0 && !seen.has(path)) {
+      seen.add(path);
+      changes.push({ path });
+    }
+  }
+  if (changes.length === 0) {
+    return {};
+  }
+  return {
+    item: {
+      type: "fileChange",
+      status: "completed",
+      changes,
+    },
+  };
+}
+
 function collectChangedFiles(
   value: unknown,
   target: string[],
@@ -233,9 +302,9 @@ function summarizeToolTextOutput(value: string): string | null {
 
 /**
  * Fields of an MCP tool-call item both clients render in the expanded
- * work-log row. Everything else — notably `result`, which carries the full
- * tool output and dominates wire size on MCP-heavy threads — is summarized
- * or dropped. Full payloads remain in persistence.
+ * work-log row. Everything else (notably `result`, which carries the full
+ * tool output and dominates storage and wire size on MCP-heavy threads) is
+ * summarized or dropped.
  */
 const MCP_ITEM_KEPT_FIELDS = [
   "type",
@@ -467,8 +536,8 @@ function projectAcpContent(value: unknown): Record<string, unknown> | undefined 
 }
 
 /**
- * Removes activity payload fields that no current client reads while retaining
- * the full payload in persistence and the event store.
+ * Removes activity payload fields that no current client or server reader needs,
+ * keeping display summaries and minimal file-change edit-corroboration evidence.
  */
 export function projectActivityPayload(
   activity: OrchestrationThreadActivity,
@@ -501,9 +570,12 @@ export function projectActivityPayload(
   }
 
   const projectedData: Record<string, unknown> = { ...questionInput };
+  const fileChangeEvidence = projectFileChangeEvidence(statusPayload, data);
   const item = projectCommandData(data);
-  if (item) {
-    projectedData.item = item;
+  const mergedItem =
+    item || fileChangeEvidence.item ? { ...item, ...fileChangeEvidence.item } : undefined;
+  if (mergedItem) {
+    projectedData.item = mergedItem;
   }
   const command = projectCommandValue(data);
   if (command !== undefined) {
@@ -512,6 +584,12 @@ export function projectActivityPayload(
   const imagePath = projectViewedImagePath(data);
   if (imagePath) {
     projectedData.imagePath = imagePath;
+  }
+  if (fileChangeEvidence.input && !("input" in projectedData)) {
+    projectedData.input = fileChangeEvidence.input;
+  }
+  if (fileChangeEvidence.result) {
+    projectedData.result = fileChangeEvidence.result;
   }
 
   const changedFiles: string[] = [];

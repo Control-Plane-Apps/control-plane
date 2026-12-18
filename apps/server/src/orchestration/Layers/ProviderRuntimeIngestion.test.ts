@@ -41,6 +41,7 @@ import { it as effectIt } from "@effect/vitest";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
+import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
@@ -57,6 +58,10 @@ import { OrchestrationEngineLive } from "./OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./ProjectionSnapshotQuery.ts";
 import * as ThreadBackgroundLiveness from "../ThreadBackgroundLiveness.ts";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { hasCheckpointedEdit, projectActivityPayload } from "../ActivityPayloadProjection.ts";
+import { projectEvent } from "../projector.ts";
+import { createEmptyReadModel } from "../projector.ts";
 import * as ThreadPlanProgress from "../ThreadPlanProgress.ts";
 import {
   ProviderRuntimeIngestionLive,
@@ -437,6 +442,14 @@ describe("ProviderRuntimeIngestion", () => {
       sqlCount: sqlCounter.count,
       setProviderSession: provider.setSession,
       drain,
+      querySql: <A, E>(query: (sql: SqlClient.SqlClient) => Effect.Effect<A, E>) =>
+        testRuntime.runPromise(Effect.flatMap(SqlClient.SqlClient, query)),
+      readAllEvents: () =>
+        testRuntime.runPromise(
+          Effect.flatMap(OrchestrationEventStore, (store) =>
+            Stream.runCollect(store.readAll()),
+          ).pipe(Effect.provide(OrchestrationEventStoreLive)),
+        ),
     };
   }
 
@@ -1850,7 +1863,226 @@ describe("ProviderRuntimeIngestion", () => {
     expect(payload?.detail).toBeUndefined();
     expect(data?.toolCallId).toBe("tool-read-1");
     expect(data?.kind).toBe("read");
-    expect(rawOutput?.content).toBe('import * as Effect from "effect/Effect"\n');
+    expect(rawOutput?.content).toBe('import * as Effect from "effect/Effect"');
+  });
+
+  it("slims large tool.started and tool.completed payloads in both orchestration_events and projection_thread_activities while preserving replay and checkpoint edit corroboration", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const largeBlob = "A".repeat(64_000);
+    const largeStdout = [
+      "first command output line",
+      ...Array.from({ length: 1_500 }, (_, i) => `line-${i}-${"b".repeat(40)}`),
+    ].join("\n");
+    const largeMcpResult = JSON.stringify({
+      task: { id: "task-uuid-123" },
+      blob: largeBlob,
+    });
+
+    await harness.emitAndDrain([
+      {
+        type: "item.started",
+        eventId: asEventId("evt-slim-start"),
+        provider: ProviderDriverKind.make("claudeAgent"),
+        createdAt: now,
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-slim"),
+        itemId: asItemId("toolu_write_big"),
+        payload: {
+          itemType: "file_change",
+          status: "inProgress",
+          title: "Write file",
+          detail: "Write: src/edited.ts",
+          data: {
+            toolName: "Write",
+            input: {
+              file_path: "src/edited.ts",
+              content: largeBlob,
+            },
+          },
+        },
+      },
+      {
+        type: "item.completed",
+        eventId: asEventId("evt-slim-claude-edit"),
+        provider: ProviderDriverKind.make("claudeAgent"),
+        createdAt: now,
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-slim"),
+        itemId: asItemId("toolu_edit_big"),
+        payload: {
+          itemType: "file_change",
+          status: "completed",
+          title: "Edit",
+          detail: "Edit: src/edited.ts",
+          data: {
+            toolName: "Edit",
+            input: {
+              file_path: "src/edited.ts",
+              old_string: largeBlob,
+              new_string: largeBlob,
+            },
+            result: {
+              type: "tool_result",
+              tool_use_id: "toolu_edit_big",
+              is_error: false,
+              content: largeBlob,
+            },
+          },
+        },
+      },
+      {
+        type: "item.completed",
+        eventId: asEventId("evt-slim-codex-edit"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: now,
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-slim"),
+        itemId: asItemId("codex_fc_big"),
+        payload: {
+          itemType: "file_change",
+          status: "completed",
+          title: "File change",
+          detail: "src/codex.ts",
+          data: {
+            item: {
+              type: "fileChange",
+              id: "codex_fc_big",
+              status: "completed",
+              changes: [{ path: "src/codex.ts", kind: "update", diff: largeBlob }],
+            },
+          },
+        },
+      },
+      {
+        type: "item.completed",
+        eventId: asEventId("evt-slim-command"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: now,
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-slim"),
+        itemId: asItemId("cmd_big"),
+        payload: {
+          itemType: "command_execution",
+          status: "completed",
+          title: "Command run",
+          detail: "pnpm test",
+          data: {
+            item: {
+              command: "pnpm test",
+              aggregatedOutput: largeStdout,
+              status: "completed",
+            },
+          },
+        },
+      },
+      {
+        type: "item.completed",
+        eventId: asEventId("evt-slim-mcp"),
+        provider: ProviderDriverKind.make("claudeAgent"),
+        createdAt: now,
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-slim"),
+        itemId: asItemId("mcp_big"),
+        payload: {
+          itemType: "mcp_tool_call",
+          status: "completed",
+          title: "Propose task",
+          data: {
+            toolName: "mcp__cplane__cp_task_propose",
+            input: { title: "Ship slim tool payloads" },
+            result: {
+              type: "tool_result",
+              tool_use_id: "mcp_big",
+              content: largeMcpResult,
+            },
+          },
+        },
+      },
+    ]);
+
+    const eventRows = await harness.querySql(
+      (sql) =>
+        sql<{
+          readonly event_type: string;
+          readonly payload_json: string;
+          readonly sequence: number;
+        }>`
+        SELECT event_type, payload_json, sequence
+        FROM orchestration_events
+        WHERE event_type = 'thread.activity-appended'
+        ORDER BY sequence ASC
+      `,
+    );
+    const projectionRows = await harness.querySql(
+      (sql) =>
+        sql<{
+          readonly activity_id: string;
+          readonly kind: string;
+          readonly payload_json: string;
+        }>`
+        SELECT activity_id, kind, payload_json
+        FROM projection_thread_activities
+        WHERE activity_id IN (
+          'evt-slim-start',
+          'evt-slim-claude-edit',
+          'evt-slim-codex-edit',
+          'evt-slim-command',
+          'evt-slim-mcp'
+        )
+        ORDER BY rowid ASC
+      `,
+    );
+
+    expect(eventRows).toHaveLength(5);
+    expect(projectionRows).toHaveLength(5);
+
+    for (const row of eventRows) {
+      expect(row.payload_json.length).toBeLessThan(2_000);
+      expect(row.payload_json).not.toContain(largeBlob.slice(0, 256));
+    }
+    for (const row of projectionRows) {
+      expect(row.payload_json.length).toBeLessThan(1_500);
+      expect(row.payload_json).not.toContain(largeBlob.slice(0, 256));
+    }
+
+    const claudePayload = JSON.parse(
+      projectionRows.find((r) => r.activity_id === "evt-slim-claude-edit")!.payload_json,
+    );
+    const codexPayload = JSON.parse(
+      projectionRows.find((r) => r.activity_id === "evt-slim-codex-edit")!.payload_json,
+    );
+    expect(
+      hasCheckpointedEdit(
+        [{ path: "src/edited.ts", kind: "modified", additions: 5, deletions: 2 }],
+        [claudePayload],
+        undefined,
+      ),
+    ).toBe(true);
+    expect(
+      hasCheckpointedEdit(
+        [{ path: "src/codex.ts", kind: "modified", additions: 1, deletions: 0 }],
+        [codexPayload],
+        undefined,
+      ),
+    ).toBe(true);
+
+    // Replay all persisted events through the pure projector and confirm every
+    // slimmed activity round-trips and remains idempotent under re-projection.
+    const allEvents = await harness.readAllEvents();
+    let replayed = createEmptyReadModel(now);
+    for (const event of allEvents) {
+      replayed = await Effect.runPromise(projectEvent(replayed, event));
+    }
+    const replayedThread = replayed.threads.find((t) => t.id === asThreadId("thread-1"));
+    expect(replayedThread?.activities).toHaveLength(5);
+    for (const act of replayedThread?.activities ?? []) {
+      expect(projectActivityPayload(act)).toEqual(act);
+    }
+    const mcpAct = replayedThread?.activities.find((a) => a.id === "evt-slim-mcp");
+    expect(
+      (mcpAct?.payload as { data?: { result?: { content?: string } } })?.data?.result?.content,
+    ).toContain('"id":"task-uuid-123"');
   });
 
   it("normalizes command execution activities to ran-command summaries", async () => {
@@ -4171,7 +4403,7 @@ describe("ProviderRuntimeIngestion", () => {
       detail: "Bash: vp test run",
       data: {
         toolName: "Bash",
-        input: { command: "vp test run" },
+        command: "vp test run",
       },
     });
   });

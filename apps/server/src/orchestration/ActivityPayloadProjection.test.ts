@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { OrchestrationThreadActivity } from "@t3tools/contracts";
-import { projectActivityPayload } from "./ActivityPayloadProjection.ts";
+import { hasCheckpointedEdit, projectActivityPayload } from "./ActivityPayloadProjection.ts";
 
 function activity(payload: Record<string, unknown>): OrchestrationThreadActivity {
   return {
@@ -358,5 +358,151 @@ describe("projectActivityPayload", () => {
     });
     const projected = projectActivityPayload(source);
     expect(projected.payload).toEqual(source.payload);
+  });
+
+  it("preserves minimal Claude Edit/Write corroboration for hasCheckpointedEdit while stripping file contents", () => {
+    const huge = "z".repeat(40_000);
+    const checkpoint = [
+      { path: "src/a.ts", kind: "modified" as const, additions: 2, deletions: 1 },
+    ];
+
+    for (const toolName of ["Edit", "Write"] as const) {
+      const source = activity({
+        itemType: "file_change",
+        status: "completed",
+        toolCallId: "tool-1",
+        data: {
+          toolName,
+          input: {
+            file_path: "/repo/src/a.ts",
+            old_string: huge,
+            new_string: huge,
+            content: huge,
+          },
+          result: {
+            type: "tool_result",
+            tool_use_id: "tool-1",
+            is_error: false,
+            content: huge,
+          },
+        },
+      });
+      const projected = projectActivityPayload(source);
+      expect(projected.payload).toEqual({
+        itemType: "file_change",
+        status: "completed",
+        toolCallId: "tool-1",
+        data: {
+          toolName,
+          input: { file_path: "/repo/src/a.ts" },
+          result: { type: "tool_result", tool_use_id: "tool-1", is_error: false },
+        },
+      });
+      expect(hasCheckpointedEdit(checkpoint, [projected.payload], "/repo")).toBe(true);
+      expect(projectActivityPayload(projected)).toEqual(projected);
+    }
+  });
+
+  it("rejects non-corroborated Claude file_change payloads after projection", () => {
+    const checkpoint = [
+      { path: "src/a.ts", kind: "modified" as const, additions: 2, deletions: 0 },
+    ];
+    const cases: Array<Record<string, unknown>> = [
+      {
+        itemType: "file_change",
+        status: "completed",
+        toolCallId: "tool-1",
+        data: { toolName: "Edit", input: { file_path: "src/a.ts" } },
+      },
+      {
+        itemType: "file_change",
+        status: "completed",
+        toolCallId: "tool-1",
+        data: {
+          toolName: "Edit",
+          input: { file_path: "src/a.ts" },
+          result: { type: "tool_result", tool_use_id: "tool-1", is_error: true, content: "err" },
+        },
+      },
+      {
+        itemType: "file_change",
+        status: "completed",
+        toolCallId: "tool-1",
+        data: {
+          toolName: "Edit",
+          input: { file_path: "src/a.ts" },
+          result: { type: "tool_result", tool_use_id: "tool-other", is_error: false },
+        },
+      },
+      {
+        itemType: "file_change",
+        status: "completed",
+        toolCallId: "tool-1",
+        data: {
+          toolName: "Read",
+          input: { file_path: "src/a.ts" },
+          result: { type: "tool_result", tool_use_id: "tool-1", is_error: false },
+        },
+      },
+      {
+        itemType: "file_change",
+        status: "completed",
+        data: { files: [{ path: "src/a.ts" }] },
+      },
+    ];
+
+    for (const payload of cases) {
+      const projected = projectActivityPayload(activity(payload));
+      expect(hasCheckpointedEdit(checkpoint, [projected.payload], undefined)).toBe(false);
+    }
+  });
+
+  it("preserves minimal Codex fileChange corroboration while stripping diffs", () => {
+    const checkpoint = [
+      { path: "src/a.ts", kind: "modified" as const, additions: 4, deletions: 0 },
+    ];
+    const source = activity({
+      itemType: "file_change",
+      status: "completed",
+      data: {
+        item: {
+          type: "fileChange",
+          id: "fc-1",
+          status: "completed",
+          changes: [{ path: "src/a.ts", kind: "update", diff: "d".repeat(50_000) }],
+        },
+      },
+    });
+    const projected = projectActivityPayload(source);
+    expect(projected.payload).toEqual({
+      itemType: "file_change",
+      status: "completed",
+      data: {
+        item: {
+          type: "fileChange",
+          status: "completed",
+          changes: [{ path: "src/a.ts" }],
+        },
+        files: [{ path: "src/a.ts" }],
+      },
+    });
+    expect(hasCheckpointedEdit(checkpoint, [projected.payload], undefined)).toBe(true);
+    expect(projectActivityPayload(projected)).toEqual(projected);
+
+    const failedCodex = projectActivityPayload(
+      activity({
+        itemType: "file_change",
+        status: "completed",
+        data: {
+          item: {
+            type: "fileChange",
+            status: "failed",
+            changes: [{ path: "src/a.ts", diff: "d".repeat(10_000) }],
+          },
+        },
+      }),
+    );
+    expect(failedCodex.payload).toMatchObject({ status: "failed" });
+    expect(hasCheckpointedEdit(checkpoint, [failedCodex.payload], undefined)).toBe(false);
   });
 });
