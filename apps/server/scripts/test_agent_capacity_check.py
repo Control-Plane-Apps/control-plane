@@ -46,6 +46,37 @@ class DirectCheck(unittest.TestCase):
 
 
 class Stock121(unittest.TestCase):
+    def test_only_read_only_publication_changes_resample(self):
+        with patch.object(office_allocator, "inspect") as inspect, patch.object(check.time, "sleep"):
+            inspect.side_effect = [check.PublicationChanged(), "fresh"]
+            self.assertEqual(check.inspect_room({}), "fresh")
+            self.assertEqual(inspect.call_count, 2)
+            for failure in (ValueError("hold"), OSError("helper unavailable")):
+                inspect.reset_mock()
+                inspect.side_effect = failure
+                with self.assertRaises(type(failure)):
+                    check.inspect_room({})
+                inspect.assert_called_once()
+            inspect.side_effect = check.PublicationChanged()
+            with patch.object(check.time, "monotonic", side_effect=[1, 4]):
+                with self.assertRaises(check.PublicationChanged):
+                    check.inspect_room({})
+
+    def test_pin_authority_across_samples(self):
+        def read(request, observe):
+            return observe(records={})
+
+        def sample(records, pin):
+            pin(next(ids))
+            raise check.PublicationChanged()
+
+        ids = iter(["original", "changed"])
+        with patch.object(office_allocator, "inspect", side_effect=read), patch.object(
+                check, "linux_room", side_effect=sample), patch.object(check.time, "sleep"):
+            with self.assertRaisesRegex(ValueError, "authority changed"):
+                check.inspect_room({})
+
+
     def test_actual_stock_schema_and_live_gates(self):
         for machine, key, volume, total in (("Office-1","office1","C",55), ("Office-2","nickpc","D",32)):
             with self.subTest(machine=machine), ExitStack() as stack:
@@ -92,6 +123,21 @@ class Stock121(unittest.TestCase):
                 mock(office,"counters",side_effect=sample)
                 self.assertEqual(check.linux_room()[:4], (machine,boot,5*G,750))
                 helper.assert_called_once()
+                def advance():
+                    report.update(generation="b"*32, mono=time.monotonic())
+                helper.side_effect = advance
+                with self.assertRaises(check.PublicationChanged):
+                    check.linux_room()
+                helper.side_effect = None
+                old = host.copy()
+                report["host"] = old
+                host["ts"] = time.time()
+                with self.assertRaises(check.PublicationChanged):
+                    check.linux_room()
+                old["game"] = 1
+                with self.assertRaisesRegex(ValueError, "unsafe host transition"):
+                    check.linux_room()
+                report["host"] = host
                 for obj, field, bad in ((host,"game",1), (report,"busy",True), (report,"pending",True),
                                         (report,"hold",True), (report,"mono",time.monotonic()-7),
                                         (inv,"unknown",True), (host,"ts",time.time()-19),
