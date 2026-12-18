@@ -90,6 +90,7 @@ const fixture = Effect.gen(function* () {
   yield* Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* createAdmission;
+    yield* sql`CREATE TABLE projection_threads(thread_id,project_id)`;
     yield* predecessor;
     yield* sql`CREATE TABLE manager_phases(request_id TEXT PRIMARY KEY)`;
     yield* sql`INSERT INTO manager_phases VALUES ('verify')`;
@@ -378,7 +379,6 @@ it.effect(
       );
       yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        yield* sql`CREATE TABLE projection_threads(thread_id,project_id)`;
         yield* sql`INSERT INTO projection_threads VALUES ('first','project')`;
         yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY, aggregate_kind,stream_id,event_type,metadata_json,payload_json)`;
         const admission = yield* AgentAdmission;
@@ -423,19 +423,22 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("charges an estimated start once alongside a larger Project provider", () =>
+it.effect("keeps measured compile peaks through launch without inflating a separate review", () =>
   Effect.gen(function* () {
     const { open } = yield* fixture;
-    const measured = { bytes: 3256 * 1024 ** 2, millicores: 3000 };
+    const measured = { bytes: 4 * 1024 ** 3, millicores: 4000 };
     const review = { workload: "review", ...initialDemand };
+    const compile = { ...review, workload: "compile" };
+    let available = initialDemand;
+    let observation = measured;
     const requests: Array<typeof initialDemand> = [];
     const direct = Effect.provideService(DestinationController, (request) =>
       Effect.sync(() => {
         requests.push(request.demand);
         return JSON.stringify({
           ...JSON.parse(publication),
-          available: initialDemand,
-          projects: { project: measured },
+          available,
+          projects: request.providerPids ? { project: observation } : {},
           accounted: { first: { requestId: "compile", ...measured } },
         });
       }),
@@ -443,8 +446,14 @@ it.effect("charges an estimated start once alongside a larger Project provider",
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY, aggregate_kind,stream_id,event_type,metadata_json,payload_json)`;
+      yield* sql`INSERT INTO projection_threads VALUES ('first','project')`;
+      const metadata = JSON.stringify({ agentEstimate: { ...compile, ...measured } });
+      yield* sql`INSERT INTO orchestration_events VALUES(1,'thread','first','thread.created',${metadata},'{}')`;
       yield* sql`UPDATE agent_admission SET peak_bytes=${measured.bytes}, peak_millicores=${measured.millicores}`;
       const admission = yield* AgentAdmission;
+      expect(yield* admission.reserve("project", "second", "request", compile)).toBe(MEMORY_SHORTAGE);
+      expect(yield* admission.inspect("project")).toHaveProperty("reason", MEMORY_SHORTAGE);
+      yield* trackProviderRoot("first", { pid: 44, isRunning: Effect.succeed(true) });
       expect(yield* admission.inspect("project")).toHaveProperty("reason");
       expect(yield* admission.inspect("project", review)).toMatchObject({ peak: initialDemand });
       expect(yield* admission.inspect("project", { ...review, bytes: measured.bytes })).toHaveProperty(
@@ -459,7 +468,26 @@ it.effect("charges an estimated start once alongside a larger Project provider",
       );
       expect(requests.slice(-2)).toEqual([initialDemand, initialDemand]);
       expect(yield* admission.inspect("project", review)).toHaveProperty("reason");
-    }).pipe(open(), direct);
+      available = {
+        bytes: measured.bytes + initialDemand.bytes + 1,
+        millicores: measured.millicores + initialDemand.millicores,
+      };
+      const refusal = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const check = yield* admission.reserve("project", "third", "next", compile);
+          if (typeof check === "string") return yield* Effect.die(check);
+          observation = { ...measured, bytes: measured.bytes + 1 };
+          const reason = yield* check(() => {});
+          if (reason) return yield* Effect.fail(reason);
+        }),
+      ).pipe(Effect.flip);
+      expect(refusal).toBe("destination demand changed during admission");
+      expect(yield* sql`SELECT thread_id FROM agent_admission WHERE thread_id='third'`).toEqual([]);
+      observation = measured;
+      expect(yield* admission.inspect("project", compile)).toMatchObject({
+        peak: { bytes: measured.bytes + 1, millicores: measured.millicores },
+      });
+    }).pipe(Effect.scoped, open(), direct);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
