@@ -4,7 +4,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { statusActionFailureMessage } from "@t3tools/client-runtime/state/statusActionSupport";
 import type { AssistantStatusBoard, ProjectStatus, EnvironmentId } from "@t3tools/contracts";
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { Alert } from "react-native";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { uuidv4 } from "../../lib/uuid";
@@ -25,7 +25,12 @@ type QuestionSource = Pick<
   readonly direct: boolean;
 };
 
-export function OverviewQuestionAction(source: QuestionSource) {
+export function OverviewQuestionAction(
+  source: QuestionSource & {
+    /** Draws the control that asks; the reply arrow when absent. */
+    readonly renderTrigger?: (ask: () => void) => ReactNode;
+  },
+) {
   const openThread = useOpenThread();
   const sendRemote = useAtomCommand(serverEnvironment.assistantNeedsYouReply, {
     reportFailure: false,
@@ -49,7 +54,7 @@ export function OverviewQuestionAction(source: QuestionSource) {
 
   return (
     <>
-      <StatusReplyAction onPress={ask} />
+      {source.renderTrigger ? source.renderTrigger(ask) : <StatusReplyAction onPress={ask} />}
       {composing ? (
         <LinkedStatusComposer
           title={status.title}

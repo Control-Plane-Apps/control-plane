@@ -61,7 +61,7 @@ function AssistantInputs({
   );
 }
 
-function MoveCard({
+export function MoveCard({
   move,
   now,
   onDone,
