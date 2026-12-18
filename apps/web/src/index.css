@@ -819,6 +819,12 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --selection-background: var(--selected);
 }
 
+:root:not(.dark) {
+  --sidebar: #fcfbfc;
+  --sidebar-row-active: #efefef;
+  --sidebar-row-selected: var(--sidebar-row-active);
+}
+
 [data-app-sidebar] {
   font-size: 1rem;
 }

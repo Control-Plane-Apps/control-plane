@@ -2468,7 +2468,7 @@ function UserTimelineRow({
         <div
           data-quote-reply-flash-target
           data-user-message-bubble
-          className="relative max-w-[82%] rounded-(--r-bubble) bg-message px-[15px] py-[9px] text-message-foreground"
+          className="relative w-fit min-w-0 max-w-[clamp(70%,24rem,90%)] rounded-(--r-bubble) bg-message px-4 py-2.5 text-message-foreground"
         >
           {unchippedFiles.length > 0 || unknownAttachments.length > 0 ? (
             <div className="mb-2 flex flex-col gap-1">

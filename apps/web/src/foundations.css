@@ -6,7 +6,7 @@
   --r-panel: 12px;
   --r-composer: 22px;
   --r-btn: 999px;
-  --r-bubble: 18px;
+  --r-bubble: 20px;
   --r-card: 16px;
   --r-chip: 6px;
   --gap: 8px;
@@ -64,7 +64,7 @@
   --surface: #ffffff;
   --surface-2: #f7f7f5;
   --surface-3: #ecece9;
-  --bubble: #efefec;
+  --bubble: #f3f3f3;
   --composer: #ffffff;
   --hover: rgba(27, 27, 25, 0.045);
   --selected: rgba(27, 27, 25, 0.07);
