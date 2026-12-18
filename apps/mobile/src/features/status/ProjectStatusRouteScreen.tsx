@@ -118,13 +118,7 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
       {linked && (project === null || !overview.directIds?.has(linked.environmentId)) ? (
         <ScrollView>
           <FloatingHeader
-            left={
-              <HeaderCircleButton
-                label="Close Status"
-                glyph="close"
-                onPress={close}
-              />
-            }
+            left={<HeaderCircleButton label="Close Status" glyph="close" onPress={close} />}
             title="Status"
           />
           <LinkedBoard board={linked} actions={actions} overview={overview} />
@@ -134,13 +128,7 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
           <GestureDetector gesture={swipeToClose}>
             <View>
               <FloatingHeader
-                left={
-                  <HeaderCircleButton
-                    label="Close Status"
-                    glyph="close"
-                    onPress={close}
-                  />
-                }
+                left={<HeaderCircleButton label="Close Status" glyph="close" onPress={close} />}
                 title={
                   <Text
                     accessibilityRole="header"
