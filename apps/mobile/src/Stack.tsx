@@ -685,7 +685,11 @@ export const RootStack = createNativeStackNavigator({
     AssistantNeedsYou: createNativeStackScreen({
       screen: AssistantNeedsYouRouteScreen,
       linking: "assistant/needs-you/:environmentId",
-      options: { ...GLASS_HEADER_OPTIONS, title: "Overview" },
+      // Summary draws its own round Close button over a page sheet.
+      options: {
+        headerShown: false,
+        presentation: Platform.OS === "android" ? ("card" as const) : ("modal" as const),
+      },
     }),
     ThreadTerminal: createNativeStackScreen({
       screen: ThreadTerminalRouteScreen,
