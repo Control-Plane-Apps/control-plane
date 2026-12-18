@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId, OrchestrationEvent } from "@t3tools/contracts";
+import { HostProcessEnvironment, HostProcessHostname } from "@t3tools/shared/hostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as NodeSqlite from "node:sqlite";
 import * as Clock from "effect/Clock";
@@ -90,6 +91,12 @@ const fixture = Effect.gen(function* () {
           }),
         ),
         Layer.provide(config),
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(HostProcessHostname, "fixture.invalid"),
+            Layer.succeed(HostProcessEnvironment, {}),
+          ),
+        ),
       ),
     );
   yield* Effect.gen(function* () {
@@ -215,36 +222,40 @@ it.effect("cannot revive a wait after an unavailable inspection or renew it at e
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+const sessionEvent = (threadId: string, status: "running" | "idle") => {
+  const occurredAt = "1970-01-01T00:00:01.000Z";
+  return decodeEvent({
+    sequence: 7,
+    eventId: "idle",
+    aggregateKind: "thread",
+    aggregateId: threadId,
+    type: "thread.session-set",
+    occurredAt,
+    commandId: null,
+    causationEventId: null,
+    correlationId: null,
+    metadata: {},
+    payload: {
+      threadId,
+      session: {
+        threadId,
+        status,
+        providerName: null,
+        lastError: null,
+        activeTurnId: status === "running" ? "turn" : null,
+        updatedAt: occurredAt,
+      },
+    },
+  });
+};
+
 it.effect("predecessor recovery supplies no release and a successful check retires the wait", () =>
   Effect.gen(function* () {
     const { open } = yield* fixture;
     yield* refuse.pipe(open());
     yield* Effect.gen(function* () {
       const admission = yield* AgentAdmission;
-      const occurredAt = "1970-01-01T00:00:01.000Z";
-      const idle = yield* decodeEvent({
-        sequence: 7,
-        eventId: "idle",
-        aggregateKind: "thread",
-        aggregateId: "first",
-        type: "thread.session-set",
-        occurredAt,
-        commandId: null,
-        causationEventId: null,
-        correlationId: null,
-        metadata: {},
-        payload: {
-          threadId: "first",
-          session: {
-            threadId: "first",
-            status: "idle",
-            providerName: null,
-            lastError: null,
-            activeTurnId: null,
-            updatedAt: occurredAt,
-          },
-        },
-      });
+      const idle = yield* sessionEvent("first", "idle");
       expect(yield* admission.reconcile(idle)).toBe(true);
       yield* admission.refill.notify;
       expect(yield* observe).toBeUndefined();
@@ -461,9 +472,9 @@ it.effect("keeps measured compile peaks through launch without inflating a separ
           .withTransaction(refusalFor(admission, "project", "second", "request", compile))
           .pipe(Effect.flip),
       ).toBe(MEMORY_SHORTAGE);
-      expect(yield* admission.inspect("project")).toHaveProperty("reason", MEMORY_SHORTAGE);
+      expect(yield* admission.inspect("project")).toMatchObject({ peak: initialDemand });
       yield* trackProviderRoot("first", { pid: 44, isRunning: Effect.succeed(true) });
-      expect(yield* admission.inspect("project")).toHaveProperty("reason");
+      expect(yield* admission.inspect("project")).toMatchObject({ peak: initialDemand });
       expect(yield* admission.inspect("project", review)).toMatchObject({ peak: initialDemand });
       expect(
         yield* admission.inspect("project", { ...review, bytes: measured.bytes }),
@@ -499,6 +510,56 @@ it.effect("keeps measured compile peaks through launch without inflating a separ
       expect(yield* admission.inspect("project", compile)).toMatchObject({
         peak: { bytes: measured.bytes + 1, millicores: measured.millicores },
       });
+    }).pipe(Effect.scoped, open(), direct);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("drains a 3.26 GiB build before a 256 MiB manager and a 1 GiB upload", () =>
+  Effect.gen(function* () {
+    const { open } = yield* fixture;
+    const build = {
+      workload: "release:build",
+      bytes: Math.ceil(3.26 * 1024 ** 3),
+      millicores: 2000,
+    };
+    const manager = { bytes: 256 * 1024 ** 2, millicores: 200 };
+    const upload = { workload: "release:upload", bytes: 1024 ** 3, millicores: 500 };
+    const direct = Effect.provideService(DestinationController, (request) =>
+      Effect.succeed(
+        JSON.stringify({
+          ...JSON.parse(publication),
+          available: { bytes: upload.bytes, millicores: upload.millicores },
+          projects: request.providerPids ? { project: build } : { project: manager },
+        }),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY, aggregate_kind,stream_id,event_type,metadata_json,payload_json)`;
+      yield* sql`INSERT INTO projection_threads VALUES ('first','project')`;
+      const metadata = JSON.stringify({ agentEstimate: build });
+      yield* sql`INSERT INTO orchestration_events VALUES(1,'thread','first','thread.created',${metadata},'{}'),(2,'thread','manager','thread.created','{"agentExecutionRole":"manager"}','{}')`;
+      yield* sql`UPDATE agent_admission SET peak_bytes=${build.bytes},peak_millicores=${build.millicores}`;
+      yield* trackProviderRoot("first", { pid: 44, isRunning: Effect.succeed(true) });
+      const admission = yield* AgentAdmission;
+      expect(yield* admission.inspect("project", build)).toHaveProperty("reason", MEMORY_SHORTAGE);
+      expect(yield* admission.inspect("project", upload)).toHaveProperty("reason", MEMORY_SHORTAGE);
+      expect(yield* admission.reconcile(yield* sessionEvent("first", "idle"))).toBe(true);
+      expect(yield* admission.inspect("project")).toMatchObject({ peak: initialDemand });
+      expect(yield* admission.inspect("project", upload)).toMatchObject({
+        peak: { bytes: upload.bytes },
+      });
+      yield* sql.withTransaction(refusalFor(admission, "project", "manager", "next"));
+      expect(yield* admission.inspect("project", upload)).toHaveProperty("reason", MEMORY_SHORTAGE);
+      expect(yield* sql`SELECT peak_bytes FROM agent_admission`).toEqual([
+        { peak_bytes: initialDemand.bytes },
+      ]);
+      yield* admission.reconcile(yield* sessionEvent("manager", "running"));
+      expect(yield* admission.reconcile(yield* sessionEvent("manager", "idle"))).toBe(true);
+      yield* sql.withTransaction(refusalFor(admission, "project", "publisher", "publish", upload));
+      expect(yield* sql`SELECT thread_id,peak_bytes FROM agent_admission`).toEqual([
+        { thread_id: "publisher", peak_bytes: upload.bytes },
+      ]);
     }).pipe(Effect.scoped, open(), direct);
   }).pipe(Effect.provide(NodeServices.layer)),
 );

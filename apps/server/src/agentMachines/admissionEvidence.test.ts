@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId } from "@t3tools/contracts";
+import { HostProcessEnvironment, HostProcessHostname } from "@t3tools/shared/hostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as NodeSqlite from "node:sqlite";
 import * as Effect from "effect/Effect";
@@ -88,6 +89,10 @@ it.effect(
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
+          Layer.mergeAll(
+            Layer.succeed(HostProcessHostname, "fixture.invalid"),
+            Layer.succeed(HostProcessEnvironment, {}),
+          ),
           NodeSqliteClient.layerMemory(),
           layerTest(".", { prefix: "admission-proof-" }),
           Layer.mock(ServerEnvironment)({

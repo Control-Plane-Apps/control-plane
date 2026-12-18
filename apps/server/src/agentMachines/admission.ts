@@ -20,6 +20,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import type { Fragment } from "effect/unstable/sql/Statement";
 import type {
   PhaseCapacityScope,
   PhaseCapacitySource,
@@ -194,6 +195,29 @@ export const makeAdmission = Effect.gen(function* () {
       yield* HostProcessHostname,
       (yield* HostProcessEnvironment).T3CODE_AGENT_CAPACITY_CONTROLLER,
     );
+  // Read the original creation, including its metadata, never the import envelope.
+  // Execution role is for accounting and replay only. Roles verifies authority separately.
+  const originalCreation = (threadId: string | Fragment) => sql<{ original: string }>`
+      SELECT CASE WHEN event_type = 'thread.history-restored'
+                  THEN coalesce(json_extract(payload_json, '$.event.metadata'), '{}')
+                  ELSE metadata_json
+             END AS original
+      FROM orchestration_events
+      WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
+        AND (event_type = 'thread.created' OR (event_type = 'thread.history-restored'
+          AND json_extract(payload_json, '$.event.type') = 'thread.created'))
+      ORDER BY sequence DESC LIMIT 1
+    `;
+  const readCreation = Effect.fnUntraced(function* (original: string | null) {
+    if (original === null) return { role: undefined, estimate: undefined };
+    const metadata = yield* decodeCreationMetadata(original);
+    const accounting = metadata.agentExecutionRole;
+    if (metadata.remoteManager && accounting !== undefined && accounting !== "manager")
+      return yield* new ConflictingAgentRoles({ message: "Conflicting agent creation roles." });
+    const role: ExecutionRole | undefined = metadata.remoteManager ? "manager" : accounting;
+    return { role, estimate: metadata.agentEstimate };
+  });
+
   const observed = new Map<string, Demand>();
   const checkCapacity = (
     projectId: string,
@@ -221,26 +245,24 @@ export const makeAdmission = Effect.gen(function* () {
       if (reserved && otherClaims.length !== claims.length - 1)
         return { reason: "missing destination reservation" } as const;
       if (controller) {
-        // Only compare named starts with providers doing the same work. Unknown
-        // starts retain the highest observation across the entire Project.
+        // Unnamed work is its own profile. A drained build must not raise
+        // the next manager's forecast. All outstanding claims still count.
         const workload = estimate?.workload;
-        const projectKey = JSON.stringify([projectId]);
-        const key = workload ? JSON.stringify([projectId, workload]) : projectKey;
+        const key = JSON.stringify([projectId, workload]);
         const demand = peakDemand(observed.get(key), reserved?.peak ?? estimate);
         const running =
           otherClaims.length > 0
             ? yield* sql<{
                 thread_id: string;
                 request_id: string;
-              }>`SELECT a.thread_id,a.request_id FROM agent_admission a
+                original: string | null;
+              }>`SELECT a.thread_id,a.request_id, (${originalCreation(sql`a.thread_id`)}) AS original FROM agent_admission a
               JOIN projection_threads t ON t.thread_id = a.thread_id
               WHERE a.running=1 AND t.project_id=${projectId}`
             : [];
-        const matching = workload
-          ? yield* Effect.filter(running, ({ thread_id }) =>
-              Effect.map(creationEstimate(thread_id), (prior) => prior?.workload === workload),
-            )
-          : running;
+        const matching = yield* Effect.filter(running, ({ original }) =>
+          Effect.map(readCreation(original), (prior) => prior.estimate?.workload === workload),
+        );
         const providers = matching.flatMap(({ thread_id }) => {
           const root = providerRoot(thread_id);
           return root ? [{ threadId: thread_id, root }] : [];
@@ -300,7 +322,6 @@ export const makeAdmission = Effect.gen(function* () {
           ("offer" in result || result.reason === MEMORY_SHORTAGE || result.reason === CPU_SHORTAGE)
         ) {
           observed.set(key, peak);
-          if (workload) observed.set(projectKey, peakDemand(observed.get(projectKey), peak));
         }
         capture?.(identity, { sample, claims: otherClaims, inspectedAt });
         return result;
@@ -430,27 +451,9 @@ export const makeAdmission = Effect.gen(function* () {
       return inspection ? { inspection, current: snapshot.sample } : {};
     }).pipe(Effect.orElseSucceed(() => ({})));
 
-  // Read the original creation, including its metadata, never the import envelope.
-  // Execution role is for accounting and replay only. Roles verifies authority separately.
   const creation = Effect.fnUntraced(function* (threadId: string) {
-    const [row] = yield* sql<{ original: string }>`
-      SELECT CASE WHEN event_type = 'thread.history-restored'
-                  THEN coalesce(json_extract(payload_json, '$.event.metadata'), '{}')
-                  ELSE metadata_json
-             END AS original
-      FROM orchestration_events
-      WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
-        AND (event_type = 'thread.created' OR (event_type = 'thread.history-restored'
-          AND json_extract(payload_json, '$.event.type') = 'thread.created'))
-      ORDER BY sequence DESC LIMIT 1
-    `;
-    if (!row) return { role: undefined, estimate: undefined };
-    const metadata = yield* decodeCreationMetadata(row.original);
-    const accounting = metadata.agentExecutionRole;
-    if (metadata.remoteManager && accounting !== undefined && accounting !== "manager")
-      return yield* new ConflictingAgentRoles({ message: "Conflicting agent creation roles." });
-    const role: ExecutionRole | undefined = metadata.remoteManager ? "manager" : accounting;
-    return { role, estimate: metadata.agentEstimate };
+    const [row] = yield* originalCreation(threadId);
+    return yield* readCreation(row?.original ?? null);
   });
   const creationRole = (threadId: string) =>
     creation(threadId).pipe(Effect.map((record) => record.role));

@@ -169,7 +169,7 @@ The server sends a JSON object on stdin with `environmentId`, `projectId`, `role
 fresh JSON decision on stdout within four seconds. The decision uses the publication
 schema below with mandatory boot and generation. In direct mode both maps are optional.
 Without measurements a single start reserves 640 MiB and 500 millicores. A larger
-manager estimate or observed Project peak raises either dimension. No credit applies
+manager estimate or observed peak for the same workload in that Project raises either dimension. No credit applies
 without matching request attribution. The controller must account for competing host
 work outside this server's ledger. The server checks again under the destination
 database writer lock immediately before committing a work-starting turn and receipt.
@@ -178,7 +178,9 @@ An active clarification, Stop or receipt replay does not start a second reservat
 For running Codex claims in the requested Project, the server can also send
 `providerPids` from live child handles. The adapter checks ancestry and process
 birth and samples each tree twice. The highest observed tree RSS and CPU usage
-can raise the server's in-memory Project estimate. These observations grant no
+can raise the server's in-memory estimate for that workload. Unnamed starts share
+their own profile. Use distinct workload names for build, upload, download verification
+and installation. All live claims still count across profiles. These observations grant no
 credit. If the last check exceeds the reservation, the transaction rolls back.
 Other providers and cold starts retain the configured estimate and minimum.
 Linked readiness allows eight seconds and turn dispatch allows thirteen seconds
@@ -206,7 +208,7 @@ provide a forecast. The readiness response contains only the offer or a reason.
 **Manager estimates.** A manager can include `estimate` on `cp_agent_create`. Supply a
 workload name and positive integral `bytes` and `millicores` for the additional peak of the
 entire job, including nested workers. The destination takes the larger value in each
-dimension from the manager and the measured Project profile. Neither an estimate nor
+dimension from the manager and the applicable destination profile. Neither an estimate nor
 a successful readiness check grants permission. Use the same estimate on retries.
 The estimate travels with the local creation event or linked record. A peer that cannot
 echo it or lacks the estimated-start route cannot run that request.
