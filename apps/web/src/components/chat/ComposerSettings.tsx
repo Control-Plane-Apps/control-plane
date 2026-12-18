@@ -214,7 +214,7 @@ export function ComposerEffortSlider(props: {
       >
         <span
           aria-hidden="true"
-          className="absolute inset-y-0 left-0 rounded-l-full bg-(--agent)"
+          className="absolute inset-y-0 left-0 rounded-l-full bg-[var(--slider-fill,#3f86f7)]"
           style={{ width: `calc(${stopLeft(selectedIndex)} + 2px)` }}
         />
         {props.options.map((option, index) =>
