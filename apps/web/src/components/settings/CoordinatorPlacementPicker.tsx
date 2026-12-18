@@ -161,12 +161,14 @@ export function CoordinatorPlacementPicker({
           response = await run(track(request));
           if (sequence !== requestId.current) return;
         }
-        while (response.progress && tracking) {
-          setProgress(response.progress);
-          response = await run({operation:"status",progressId:tracking.progressId});
-          if (sequence !== requestId.current) return;
+        if (tracking) {
+          while (response.progress) {
+            setProgress(response.progress);
+            response = await run({ operation: "status", progressId: tracking.progressId });
+            if (sequence !== requestId.current) return;
+          }
+          checks.delete(receiptKey);
         }
-        if (tracking) checks.delete(receiptKey);
         if (response.phase === "rolled-back" && response.destinationId) {
           const key = receiptKey + ":" + response.destinationId;
           if (response.moveId && localStorage.getItem(key)?.endsWith("\n" + response.moveId)) {
