@@ -89,7 +89,7 @@ import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
 // admission layer reads it and records claims in each test's own database.
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const environmentId = EnvironmentId.make("reactor-test");
-const publishFixtureCapacity = (sampledAt: number, state: "admit" | "hold" = "admit") =>
+const publishFixtureCapacity = (sampledAt: number, state: "admit" | "hold" | "unsafe" = "admit") =>
   Effect.gen(function* () {
     const path = yield* Path.Path;
     const { stateDir } = yield* ServerConfig;
@@ -3630,8 +3630,17 @@ describe("Causal agent replies", () => {
             createdBy: COORDINATOR,
           });
           yield* f.human(COORDINATOR);
+          if (resumed) {
+            yield* f.startTurn(manager, M("prior"));
+            yield* f.beginTurn(manager, T("prior"));
+          }
           yield* f.send(COORDINATOR, manager, "Verify the release");
           if (resumed) {
+            yield* f.endTurn(manager, T("prior"), "Ready");
+            yield* publishFixtureCapacity(Date.parse(NOW), "unsafe");
+            yield* f.withReactor(() => Effect.void);
+            yield* publishFixtureCapacity(Date.parse(NOW));
+            yield* f.withReactor(() => Effect.void);
             yield* f.finishTurn(manager, T("before"), "Awaiting capacity");
             yield* f.withReactor(() => Effect.void);
             yield* f.beginTurn(COORDINATOR, T("result"));
@@ -3650,7 +3659,7 @@ describe("Causal agent replies", () => {
           yield* f.send(COORDINATOR, manager, "In the source folder");
           yield* f.send(COORDINATOR, manager, "Again").pipe(Effect.flip);
           assert.lengthOf(yield* f.receipts("cp-clarification:"), 2);
-          assert.lengthOf(yield* f.userMessages(manager), resumed ? 4 : 3);
+          assert.lengthOf(yield* f.userMessages(manager), resumed ? 5 : 3);
         }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
     );
 
@@ -4220,6 +4229,13 @@ describe("Causal agent replies", () => {
           yield* ask("question1", "Capacity reading?");
           yield* f.withReactor(() => Effect.void);
           yield* f.beginTurn(COORDINATOR, T("question"));
+          if (mode === "manager-initial") {
+            // Recovery may record a later send timestamp than the exact question.
+            yield* store.update(linked, (r) => ({
+              ...r,
+              inFlight: { ...r.inFlight!, sentAt: "2099-01-01T00:00:00.000Z" },
+            }));
+          }
           if (manager) {
             if (mode === "manager-unpinned" || mode === "manager-replaced") {
               const original = peer.threads.get(linked)!;

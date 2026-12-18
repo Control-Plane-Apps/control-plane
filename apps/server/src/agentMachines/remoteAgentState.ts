@@ -12,6 +12,7 @@ import {
   type RemoteAgentRecord,
 } from "@t3tools/contracts";
 
+import { agentPushId } from "../orchestration/agentProtocol.ts";
 import type { AgentResultOutcome } from "../orchestration/agentPushes.ts";
 import type { AgentPhase } from "./agentPhase.ts";
 
@@ -28,6 +29,26 @@ export const isActivePlacement = (record: RemoteAgentRecord) =>
 
 export const isActiveManager = (record: RemoteAgentRecord, coordinator: string) =>
   record.manager === true && record.creatorThreadId === coordinator && isActivePlacement(record);
+
+// A result delivered to a placed manager retains the child as its sender.
+// Its home, not a predecessor guessed from the path, owns the return route.
+export function managerReport(record: RemoteAgentRecord, requestId: string) {
+  if (!record.manager || !record.firstMessageAccepted || !record.firstMessageId) return;
+  const prefix = `cp-remote-send:${record.threadId}:result:`;
+  if (!requestId.startsWith(prefix)) return;
+  const push = record.resultReceipts?.find((id) => prefix + encodeURIComponent(id) === requestId);
+  const binding = push && record.resultAssignments?.[push];
+  if (
+    !push ||
+    !binding ||
+    binding.assignment !== record.firstMessageId ||
+    !push.startsWith(agentPushId(binding.child, "")) ||
+    binding.child === record.creatorThreadId ||
+    binding.child === record.threadId
+  )
+    return;
+  return binding.child;
+}
 
 /** The slice of a peer thread's shell the bridge reads. */
 export type PeerThreadView = Pick<

@@ -30,8 +30,13 @@ import {
 } from "../mcp/toolkits/agents/tools.ts";
 import { AgentLineage } from "../orchestration/agentLineage.ts";
 import { stricterRuntimeMode } from "../mcp/toolkits/agents/agentScope.ts";
-import { completedAssignment } from "../orchestration/managedContinuation.ts";
-import { agentPushId, agentSendId, resumeAssignment } from "../orchestration/agentProtocol.ts";
+import { completedAssignment, recoveredDelivery } from "../orchestration/managedContinuation.ts";
+import {
+  agentPushId,
+  agentSendId,
+  isContinuation,
+  isFollowUp,
+} from "../orchestration/agentProtocol.ts";
 import { isDeliveryIdle } from "../orchestration/agentPushes.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -196,6 +201,8 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const repeated = target.replyPath.some(
         (id, i) => id === caller.id && target.replyPath[i + 1] === target.threadId,
       );
+      const observed = isFollowUp(target.message);
+      if (observed && !repeated) return yield* denied;
       const manager = repeated ? Option.getOrNull(yield* remote.get(caller.id)) : null;
       const prefix = agentPushId(target.threadId, "");
       const result = manager?.resultReceipts?.find(
@@ -205,17 +212,26 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
             `cp-remote-send:${caller.id}:result:${encodeURIComponent(id)}`,
       );
       const assignment = result?.slice(prefix.length);
+      const managerRecovered =
+        manager?.inFlight != null && manager.recoveredRequestId === manager.inFlight.messageId;
+      const adopted = manager?.inFlight?.replyPath;
       if (
         repeated &&
-        (target.message !== resumeAssignment ||
+        (!adopted ||
+          adopted.length !== target.replyPath.length - 1 ||
+          !adopted.every((id, index) => id === target.replyPath[index]))
+      )
+        return yield* denied;
+      if (
+        repeated &&
+        (!isContinuation(target.message) ||
           !assignment ||
           !manager ||
           !isActivePlacement(manager) ||
           manager.queuedSends.length ||
           manager.inFlight?.replyTo !== input.creatorThreadId ||
           target.replyPath.at(-2) !== target.threadId ||
-          target.replyPath.at(-3) !== caller.id ||
-          target.replyPath.slice(0, -2).includes(target.threadId))
+          target.replyPath.at(-3) !== caller.id)
       )
         return yield* denied;
       const record = Option.getOrNull(yield* remote.get(target.threadId));
@@ -246,6 +262,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         if (result && assignment) {
           const prior = manager?.resultPlacements?.[result];
           if (
+            (!managerRecovered && record.recoveredRequestId !== assignment) ||
             !prior ||
             prior.threadId !== record.threadId ||
             prior.machineId !== record.machineId ||
@@ -296,7 +313,11 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const idle = isDeliveryIdle(thread.session, pending, createdAt);
       if (
         assignment &&
-        (pending || !idle || !(yield* completedAssignment(sql, caller.id, thread, assignment)))
+        (pending ||
+          !idle ||
+          (result && manager?.resultPlacements?.[result]) ||
+          (!managerRecovered && !(yield* recoveredDelivery(sql, thread.id, assignment))) ||
+          !(yield* completedAssignment(sql, caller.id, thread, assignment)))
       )
         return yield* denied;
       const queued = !!assignment || !idle;

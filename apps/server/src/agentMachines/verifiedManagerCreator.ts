@@ -29,7 +29,7 @@ const matches = (record: RemoteAgentRecord, expected: RemoteAgentRecord) =>
   record.peerProjectId === expected.peerProjectId &&
   (record.peerCreatedAt ?? record.createdAt) === (expected.peerCreatedAt ?? expected.createdAt);
 
-function bound(child: RemoteAgentRecord, manager: RemoteAgentRecord) {
+export function boundManagerPlacement(child: RemoteAgentRecord, manager: RemoteAgentRecord) {
   const placement = child.creatorPlacement;
   return (
     !child.manager &&
@@ -76,7 +76,7 @@ export const currentManagerCreator = Effect.fnUntraced(function* (
     records.some((r) => r.threadId === creatorThreadId) ||
     !matches(worker, child) ||
     !matches(creator, manager) ||
-    !bound(worker, creator)
+    !boundManagerPlacement(worker, creator)
   )
     return false;
   const rows = yield* sql`SELECT 1 FROM projection_projects p
@@ -110,7 +110,7 @@ export const makeVerifiedManagerCreator = Effect.gen(function* () {
         !secrets ||
         !http ||
         !environment ||
-        !bound(child, manager) ||
+        !boundManagerPlacement(child, manager) ||
         Option.isSome(yield* Effect.serviceOption(sql.transactionService))
       )
         return false;

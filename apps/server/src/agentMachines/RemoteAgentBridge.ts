@@ -252,6 +252,13 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       return yield* queueManagerResult(store, engine, resolved.manager, {
         pushId,
         linkedChild: record,
+        completed:
+          outcome.kind === "finished" &&
+          !!resultTurnId &&
+          !idSuffix &&
+          request.replyTo === resolved.manager.threadId &&
+          !request.answeredPeerMessageId &&
+          !isRemotePeerRequestId(request.messageId),
         replyPath: [
           ...(request.replyPath ??
             (resolved.manager.threadId === request.replyTo && !idSuffix

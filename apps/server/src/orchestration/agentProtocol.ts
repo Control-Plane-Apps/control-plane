@@ -16,6 +16,20 @@ export { AGENT_PUSH_MESSAGE_PREFIX, isAgentPushMessageId } from "@t3tools/contra
 // No agent-supplied additions to the assignment or its authority.
 export const resumeAssignment = "Continue the existing assignment within its original scope.";
 
+// Only a verified completed request can authorize a follow-up. The observation
+// selects a bounded payload, never an agent-written instruction or a new scope.
+export const followUpPattern =
+  /^(?:capacity-ready|review-ready|verification-ready|missing-field:[a-zA-Z_][a-zA-Z0-9_]{0,63})$/;
+const observationPrefix = resumeAssignment + "\nReported observation (verify independently): ";
+export const followUpMessage = (observation: string) => observationPrefix + observation;
+export const isFollowUp = (message: string) =>
+  message.startsWith(observationPrefix) &&
+  followUpPattern.test(message.slice(observationPrefix.length));
+export const isContinuation = (message: string) =>
+  message === resumeAssignment || isFollowUp(message);
+
+export const capacityWaitId = (messageId: string) => "cp-result-capacity:" + messageId;
+
 /** Peer messages a thread takes between instructions from the user or a manager. */
 export const AGENT_PEER_MESSAGE_BUDGET = DEFAULT_PEER_MESSAGE_LIMITS.total;
 /** Of those, how many may come from one sender. Stops two agents ping-ponging. */
