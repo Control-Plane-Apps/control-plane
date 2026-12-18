@@ -4,7 +4,6 @@ import Animated, {
   cancelAnimation,
   Easing,
   ReduceMotion,
-  type SharedValue,
   useAnimatedStyle,
   useSharedValue,
   withDelay,
@@ -19,11 +18,12 @@ import type { ChatLoadingLinesVariant } from "./chatLoadingPresentation";
 // 18pt apart; user turns are 45pt pills on the right.
 const LINE_HEIGHT = 14;
 const PILL_HEIGHT = 45;
-const BAND_WIDTH = 120;
-const SWEEP_MS = 1_200;
-// The sweep rests between passes so the placeholder is not a continuously
-// repainting animation.
+// One stepped opacity pulse for the whole block, matching desktop's
+// animate-skeleton. It rests between pulses so the placeholder is not a
+// continuously repainting animation.
+const PULSE_MS = 700;
 const PAUSE_MS = 600;
+const PULSE_OPACITY = 0.5;
 
 type Block =
   | { readonly id: string; readonly kind: "user"; readonly width: number }
@@ -50,7 +50,7 @@ const FILL_BLOCKS: readonly Block[] = [
 ];
 const TAIL_BLOCKS: readonly Block[] = [agentBlock("tail", ["92%", "96%", "54%"])];
 
-function useSweepAllowed(): boolean {
+function usePulseAllowed(): boolean {
   const [active, setActive] = useState(AppState.currentState === "active");
   const [reducedMotion, setReducedMotion] = useState(true);
   useEffect(() => {
@@ -65,28 +65,12 @@ function useSweepAllowed(): boolean {
   return active && !reducedMotion;
 }
 
-function Line(props: {
-  readonly width: DimensionValue;
-  readonly height: number;
-  readonly progress: SharedValue<number>;
-  readonly travel: number;
-  readonly sweep: boolean;
-}) {
-  const bandStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: -BAND_WIDTH + props.progress.value * props.travel }],
-  }));
+function Line(props: { readonly width: DimensionValue; readonly height: number }) {
   return (
     <View
-      className="overflow-hidden bg-subtle-strong"
+      className="bg-subtle-strong"
       style={{ width: props.width, height: props.height, borderRadius: props.height / 2 }}
-    >
-      {props.sweep ? (
-        <Animated.View
-          className="absolute inset-y-0 left-0 bg-thread-canvas opacity-70"
-          style={[{ width: BAND_WIDTH }, bandStyle]}
-        />
-      ) : null}
-    </View>
+    />
   );
 }
 
@@ -96,67 +80,55 @@ function Line(props: {
  * `tail` sits below the last cached message while newer ones load.
  */
 export function ChatLoadingLines(props: { readonly variant: ChatLoadingLinesVariant }) {
-  const sweep = useSweepAllowed();
-  const [width, setWidth] = useState(0);
-  const progress = useSharedValue(0);
-  const travel = width + BAND_WIDTH;
+  const pulse = usePulseAllowed();
+  const opacity = useSharedValue(1);
 
   useEffect(() => {
-    cancelAnimation(progress);
-    progress.value = 0;
-    if (!sweep || width === 0) return;
-    progress.value = withRepeat(
+    cancelAnimation(opacity);
+    opacity.value = 1;
+    if (!pulse) return;
+    const timing = {
+      duration: PULSE_MS,
+      easing: Easing.inOut(Easing.quad),
+      reduceMotion: ReduceMotion.Never,
+    };
+    opacity.value = withRepeat(
       withSequence(
-        withTiming(1, {
-          duration: SWEEP_MS,
-          easing: Easing.linear,
-          reduceMotion: ReduceMotion.Never,
-        }),
-        withDelay(PAUSE_MS, withTiming(0, { duration: 0, reduceMotion: ReduceMotion.Never })),
+        withTiming(PULSE_OPACITY, timing),
+        withTiming(1, timing),
+        withDelay(PAUSE_MS, withTiming(1, { duration: 0, reduceMotion: ReduceMotion.Never })),
       ),
       -1,
       false,
       undefined,
       ReduceMotion.Never,
     );
-    return () => cancelAnimation(progress);
-  }, [progress, sweep, width]);
+    return () => cancelAnimation(opacity);
+  }, [opacity, pulse]);
 
+  const pulseStyle = useAnimatedStyle(() => ({ opacity: opacity.value }));
   const blocks = props.variant === "fill" ? FILL_BLOCKS : TAIL_BLOCKS;
   return (
-    <View
+    <Animated.View
       accessible
       accessibilityRole="progressbar"
       accessibilityLabel="Loading messages"
       className="gap-[18px]"
-      onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
+      style={pulseStyle}
     >
       {blocks.map((block) =>
         block.kind === "user" ? (
           <View key={block.id} className="items-end">
-            <Line
-              width={block.width}
-              height={PILL_HEIGHT}
-              progress={progress}
-              travel={travel}
-              sweep={sweep}
-            />
+            <Line width={block.width} height={PILL_HEIGHT} />
           </View>
         ) : (
           <View key={block.id} className="gap-[11px] py-[5px]">
             {block.lines.map((line) => (
-              <Line
-                key={line.id}
-                width={line.width}
-                height={LINE_HEIGHT}
-                progress={progress}
-                travel={travel}
-                sweep={sweep}
-              />
+              <Line key={line.id} width={line.width} height={LINE_HEIGHT} />
             ))}
           </View>
         ),
       )}
-    </View>
+    </Animated.View>
   );
 }
