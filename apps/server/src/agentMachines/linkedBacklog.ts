@@ -167,6 +167,7 @@ interface Pending {
   linked_route: string | null;
   source_json: string;
   action: string;
+  stopped: string | null;
   accepted: number;
   linked_sent: number;
 }
@@ -193,6 +194,33 @@ export function linkedBacklog(
       } = q;
       machines.linkedWaits?.record(id, []);
       const ids = agentCreateIds(managerId, id);
+      const reconcile = (
+        pin: { machineId: string; peerProjectId: string },
+        peerCreatedAt: string,
+      ) =>
+        Effect.gen(function* () {
+          const push = agentPushId(threadId, ids.messageId);
+          yield* sql`UPDATE manager_phases SET linked_completed=${push},blocker=stopped WHERE request_id=${id}
+       AND linked_route=${q.linked_route} AND linked_completed IS NULL
+       AND manager_id=${managerId} AND next_worker_id=${threadId} AND project_id=${projectId}
+       AND (accepted=1 OR (stopped IS NOT NULL AND linked_sent=1)) AND EXISTS(
+        SELECT 1 FROM projection_thread_messages m JOIN orchestration_command_receipts r ON r.command_id=m.message_id AND r.status='accepted'
+        WHERE r.aggregate_kind='thread' AND r.aggregate_id=${managerId} AND r.result_sequence>manager_phases.approved_sequence
+        AND json_extract(m.source_json,'$.kind')='agent' AND m.message_id=${push} AND m.thread_id=${managerId} AND json_extract(m.source_json,'$.threadId')=${threadId}
+        AND json_extract(m.source_json,'$.linkedResult.requestId')=${ids.messageId}
+        AND json_extract(m.source_json,'$.linkedResult.recipient')=${managerId}
+        AND json_extract(m.source_json,'$.linkedResult.machineId')=${pin.machineId}
+        AND json_extract(m.source_json,'$.linkedResult.projectId')=${pin.peerProjectId}
+        AND json_extract(m.source_json,'$.linkedResult.peerCreatedAt')=${peerCreatedAt}
+        AND length(trim(json_extract(m.source_json,'$.linkedResult.turnId')))>0)`;
+        });
+      // A stopped claim is receipt-only. Its immutable creation timestamp binds the
+      // peer even after the local worker registry has been cleaned up.
+      if (q.stopped !== null) {
+        if (!q.linked_route) return;
+        const route = yield* decodePin(q.linked_route);
+        return yield* reconcile(route, route.createdAt);
+      }
       const grant = yield* decodeGrant(q.linked_grant);
       const requirements = (yield* decodeRoute(q.source_json)).backlog;
       if (!requirements) return;
@@ -220,23 +248,12 @@ export function linkedBacklog(
         return yield* phases.block(id, "Linked identity changed or held");
       if (q.accepted) {
         if (!prior || !pin) return;
-        const push = agentPushId(threadId, ids.messageId);
-        yield* sql`UPDATE manager_phases SET linked_completed=${push},blocker=NULL WHERE request_id=${id}
-       AND linked_route=${q.linked_route} AND EXISTS(
-        SELECT 1 FROM projection_thread_messages m JOIN orchestration_command_receipts r ON r.command_id=m.message_id AND r.status='accepted'
-        WHERE m.message_id=${push} AND m.thread_id=${managerId} AND json_extract(m.source_json,'$.threadId')=${threadId}
-        AND json_extract(m.source_json,'$.linkedResult.requestId')=${ids.messageId}
-        AND json_extract(m.source_json,'$.linkedResult.recipient')=${managerId}
-        AND json_extract(m.source_json,'$.linkedResult.machineId')=${pin.machineId}
-        AND json_extract(m.source_json,'$.linkedResult.projectId')=${pin.peerProjectId}
-        AND json_extract(m.source_json,'$.linkedResult.peerCreatedAt')=${prior.peerCreatedAt ?? prior.createdAt}
-        AND json_extract(m.source_json,'$.linkedResult.turnId') IS NOT NULL)`;
-        return;
+        return yield* reconcile(pin, prior.peerCreatedAt ?? prior.createdAt);
       }
       const reason = yield* phases.reason(id);
       if (reason === "Stopped after approval") return yield* phases.stop(id, reason);
       if (reason) return yield* phases.block(id, reason);
-      const confirm = sql`UPDATE manager_phases SET accepted=1,blocker='Linked start confirmed' WHERE request_id=${id} AND linked_route IS NOT NULL`;
+      const confirm = sql`UPDATE manager_phases SET accepted=1,blocker=COALESCE(stopped,'Linked start confirmed') WHERE request_id=${id} AND linked_route IS NOT NULL AND linked_completed IS NULL`;
       if (!prior && q.linked_sent)
         return yield* phases.block(id, "Missing linked receipt. Reconcile before retry");
       if (prior?.firstMessageAccepted) return yield* confirm;
@@ -441,7 +458,8 @@ export function linkedBacklog(
   return Effect.gen(function* () {
     const rows =
       yield* sql<Pending>`SELECT * FROM manager_phases WHERE linked_grant IS NOT NULL AND source_json IS NOT NULL
-     AND stopped IS NULL AND hold IS NULL AND linked_completed IS NULL ORDER BY rowid`;
+     AND linked_completed IS NULL AND ((stopped IS NULL AND hold IS NULL)
+      OR (stopped IS NOT NULL AND linked_route IS NOT NULL AND (accepted=1 OR linked_sent=1))) ORDER BY rowid`;
     machines.linkedWaits?.retain(new Set(rows.map((q) => q.request_id)));
     const batch = yield* makeLinkedBatch(rows.length);
     yield* Effect.forEach(
