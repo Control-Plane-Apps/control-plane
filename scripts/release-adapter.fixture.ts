@@ -1,0 +1,110 @@
+// @effect-diagnostics nodeBuiltinImport:off - Temporary synthetic profiles.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeCrypto from "node:crypto";
+import { releaseCapacity } from "./release-adapter-capacity.ts";
+import type { Transport } from "./release-adapter.ts";
+import type { Request } from "./release-job.ts";
+export default function fixture({ directory: root, scope }: Request): Transport {
+  const at = (file: string) => NodePath.join(root, file);
+  const exists = (file: string) => NodeFS.existsSync(at(file));
+  if (scope.approval !== "synthetic" || !exists("fixture")) throw Error("Synthetic profiles only");
+  return {
+    capacity: releaseCapacity(at("claims.sqlite"), async ({ workload }) => ({
+      sampledAt: Date.now(),
+      expiresAt: Date.now() + 5000,
+      state: exists("pressure") ? "hold" : "admit",
+      available: { bytes: workload === "release.upload" ? 2 ** 30 : 6 * 2 ** 30, millicores: 2000 },
+      reason: "pressure",
+    })),
+    async prepare({ action, phase }, groups) {
+      if (action === "inspect") return { status: "missing" };
+      const done = { status: "done", evidence: phase } as const;
+      if (phase === "checks")
+        return {
+          ...done,
+          checks: {
+            testedTree: scope.testedTree,
+            base: scope.base,
+            accepted: true,
+            tests: "ok",
+            lint: "ok",
+            comparison: "ok",
+            typecheck: "ok",
+          },
+        };
+      if (phase === "build")
+        return {
+          ...done,
+          build: { signed: true, packaged: true, notarized: true, commit: scope.commit },
+        };
+      NodeFS.mkdirSync(at("linux"));
+      return {
+        ...done,
+        linuxAssets: groups.map(({ hosts }, i) => {
+          const name = "package" + i;
+          NodeFS.writeFileSync(at("linux/" + name), name);
+          return {
+            name,
+            commit: scope.commit,
+            hosts,
+            size: name.length,
+            sha512: NodeCrypto.createHash("sha512").update(name).digest("base64"),
+          };
+        }),
+      };
+    },
+    async notify() {},
+    async connect({ host, installed: old }) {
+      if (exists(host + ".offline")) return undefined;
+      const directory = at(host);
+      const file = at(host + "/version");
+      let installed = NodeFS.existsSync(file) ? NodeFS.readFileSync(file, "utf8") : old;
+      let running: string | null = installed;
+      const queue = { queued: ["a", "b", "c"], delivered: [] };
+      return {
+        directory,
+        reversible: true,
+        held: () => false,
+        acquire: async () => async () => {},
+        status: async () => ({
+          host,
+          installed,
+          running,
+          physicalHealthy: true,
+          recoveryReachable: true,
+          nativeUpdate: false,
+        }),
+        drain: async () => ({
+          ...queue,
+          complete: true,
+          active: Number(exists(host + ".busy")),
+          pendingSends: 0,
+          approvals: 0,
+          inFlight: 0,
+        }),
+        stop: async () => {
+          running = null;
+        },
+        snapshot: async () => ({ profile: at("fixture"), previous: at("fixture") }),
+        verifyBackup: async () => true,
+        replace: async (_, next) => {
+          installed = next;
+          NodeFS.writeFileSync(file, next);
+          NodeFS.appendFileSync(at("switches"), host + " " + next + "\n");
+        },
+        launch: async (version) => {
+          running = version;
+        },
+        session: async () => ({
+          ...queue,
+          signedIn: true,
+          workspaceUsable: installed === old || !exists(host + ".fail"),
+          reconnected: true,
+          agentRoundTrip: true,
+          manualReloads: 0,
+        }),
+      };
+    },
+  };
+}

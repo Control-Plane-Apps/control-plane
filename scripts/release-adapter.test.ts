@@ -1,0 +1,198 @@
+// @effect-diagnostics nodeBuiltinImport:off - Disposable release fixtures.
+import { it, expect } from "@effect/vitest";
+import * as NodeCrypto from "node:crypto";
+import * as NodePath from "node:path";
+import * as NodeOS from "node:os";
+import * as NodeFS from "node:fs";
+import { runJob } from "./release-job.ts";
+import { forkDesktopReleaseAssetNames } from "./fork-desktop-version.ts";
+import { type github } from "./lib/fork-publication.ts";
+import { releaseCapacity } from "./release-adapter-capacity.ts";
+import type { Request, Scope } from "./release-job.ts";
+
+const version = "0.0.126";
+const commit = "a".repeat(40);
+const names = forkDesktopReleaseAssetNames(version);
+function fixture() {
+  const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "release-test-"));
+  const output = NodePath.join(directory, "artifacts");
+  NodeFS.mkdirSync(output);
+  const peaks = Object.fromEntries(
+    ["checks", "build", "prepareLinux", "upload", "verify", "distribute", "install"].map((key) => [
+      key,
+      { bytes: 2 ** 30, millicores: 500 },
+    ]),
+  );
+  peaks.build!.bytes = Math.ceil(3.26 * 2 ** 30);
+  const hosts = (["mini", "office", "office", "macbook"] as const).map((role, i) => ({
+    host: "host" + i,
+    installed: "0.0.125",
+    role,
+    platform: role === "office" ? ("linux" as const) : ("darwin" as const),
+    arch: "arm64",
+    runtime: "24",
+    nativeModules: "abi",
+    systemLibraries: "v1",
+  }));
+  const scope: Scope = {
+    approval: "synthetic",
+    notes: "test",
+    commit,
+    version,
+    base: commit,
+    testedTree: commit,
+    linux: true,
+    adapter: NodePath.join(import.meta.dirname, "release-adapter.ts"),
+    transport: NodePath.join(import.meta.dirname, "release-adapter.fixture.ts"),
+    hosts,
+    destinations: hosts.map((h) => h.host),
+    recovery: "restore",
+    peaks: peaks as Scope["peaks"],
+  };
+  const file = NodePath.join(directory, "scope.json");
+  NodeFS.writeFileSync(file, JSON.stringify(scope));
+  const entries = names
+    .slice(0, 2)
+    .map(
+      (name) =>
+        "  - url: " +
+        name +
+        "\n    size: " +
+        name.length +
+        "\n    sha512: " +
+        NodeCrypto.createHash("sha512").update(name).digest("base64"),
+    );
+  for (const name of names) NodeFS.writeFileSync(NodePath.join(output, name), name);
+  NodeFS.writeFileSync(
+    NodePath.join(output, "latest-mac.yml"),
+    ["version: " + version, "releaseDate: today", "files:", ...entries].join("\n"),
+  );
+  const at = (name: string) => NodePath.join(directory, name);
+  const mark = (name: string) => NodeFS.writeFileSync(at(name), "synthetic");
+  const clear = (name: string) => NodeFS.unlinkSync(at(name));
+  mark("fixture");
+  const assets: { name: string; size: number }[] = [];
+  let created = false;
+  let promotions = 0;
+  const remote: ReturnType<typeof github> = {
+    inspect: () =>
+      created
+        ? {
+            id: "R",
+            isDraft: !promotions,
+            isPrerelease: false,
+            targetCommitish: commit,
+            tagName: version,
+            assets,
+          }
+        : undefined,
+    create: () => {
+      created = true;
+    },
+    tag: () => (promotions ? commit : ""),
+    upload: (p, name) => {
+      assets.push({ name, size: p.assets.find((a) => a.name === name)!.size });
+    },
+    promote: () => {
+      promotions++;
+      throw Error("lost response");
+    },
+    download: (_, dest) => {
+      for (const name of names)
+        NodeFS.copyFileSync(NodePath.join(output, name), NodePath.join(dest, name));
+    },
+  };
+  return {
+    directory,
+    scope,
+    at,
+    mark,
+    clear,
+    run: () => runJob(directory, undefined, remote, () => {}),
+    promotions: () => promotions,
+    switches: () => NodeFS.readFileSync(at("switches"), "utf8").trim().split("\n"),
+    [Symbol.dispose]() {
+      NodeFS.rmSync(directory, { recursive: true, force: true });
+    },
+  };
+}
+it("runs the executable across a hold, lost publication response, offline and busy hosts", async () => {
+  using f = fixture();
+  f.mark("pressure");
+  await expect(f.run()).rejects.toThrow("pressure");
+  f.clear("pressure");
+  await expect(f.run()).rejects.toThrow("lost response");
+  f.mark("host1.offline");
+  await expect(f.run()).rejects.toThrow("unavailable");
+  expect(f.switches()).toEqual(["host0 " + version, "host2 " + version]);
+  f.clear("host1.offline");
+  f.mark("host1.busy");
+  await expect(f.run()).rejects.toThrow("Drain blocked");
+  f.clear("host1.busy");
+  await f.run();
+  await f.run();
+  expect(f.promotions()).toBe(1);
+  expect(f.switches()).toEqual([0, 2, 1, 3].map((i) => "host" + i + " " + version));
+}, 30000);
+it("halts dependent activation after rollback", async () => {
+  using f = fixture();
+  await expect(f.run()).rejects.toThrow("lost response");
+  f.mark("host0.fail");
+  await expect(f.run()).rejects.toThrow("health");
+  await expect(f.run()).rejects.toThrow("health");
+  expect(f.switches()).toEqual(["host0 " + version, "host0 0.0.125"]);
+}, 30000);
+it("fences delayed releases and retired acquisitions", async () => {
+  using f = fixture();
+  const capacity = releaseCapacity(f.at("ledger"), async () => ({
+    state: "admit",
+    sampledAt: Date.now(),
+    expiresAt: Date.now() + 5000,
+    available: { bytes: 100, millicores: 100 },
+  }));
+  const call = (acquisition: string, action: Request["action"]) =>
+    capacity(
+      {
+        directory: f.directory,
+        scope: f.scope,
+        phase: "upload",
+        acquisition,
+        action,
+        residentBytes: 0,
+        incrementalBytes: 100,
+      },
+      { workload: "release.upload", bytes: 100, millicores: 100 },
+    );
+  await call("old", "acquire");
+  await call("old", "release");
+  await call("new", "acquire");
+  await call("old", "release");
+  expect((await call("other", "acquire")).status).toBe("waiting");
+  await expect(call("old", "acquire")).rejects.toThrow("retired");
+  await call("new", "release");
+  expect((await call("other", "acquire")).status).toBe("done");
+});
+it("reconciles a lost release with the saved token even after Stop", async () => {
+  using f = fixture();
+  const seen: string[] = [];
+  const attempt = () =>
+    runJob(
+      f.directory,
+      async ({ action, acquisition }) => {
+        seen.push(acquisition);
+        if (action === "acquire") return { status: "waiting", reason: "busy" };
+        if (seen.length === 2) throw Error("lost release");
+        return { status: "done" };
+      },
+      undefined,
+      () => {},
+    );
+  await expect(attempt()).rejects.toThrow("lost release");
+  f.mark("STOP");
+  await expect(attempt()).rejects.toThrow("stopped");
+  expect(seen).toHaveLength(3);
+  expect(new Set(seen).size).toBe(1);
+  f.clear("STOP");
+  await expect(attempt()).rejects.toThrow("stopped");
+  expect(seen).toHaveLength(3);
+});

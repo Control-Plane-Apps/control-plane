@@ -8,6 +8,7 @@
 // Never return secrets in receipts. The journal persists them outside Electron.
 // @effect-diagnostics nodeBuiltinImport:off - External job runner, independent of Electron.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeUtil from "node:util";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
@@ -42,6 +43,8 @@ export interface Scope {
   recovery: string;
   notes: string;
   adapter: string;
+  transport?: string;
+  hosts?: import("./release-adapter.ts").Host[];
   linux: boolean;
   peaks: Record<Phase, { bytes: number; millicores: number }>;
 }
@@ -57,13 +60,14 @@ export interface Reply {
   };
   build?: { commit: string; signed: boolean; notarized: boolean; packaged: boolean };
   healthy?: string[];
+  linuxAssets?: import("./release-adapter.ts").LinuxAsset[];
   status: "done" | "missing" | "waiting" | "uncertain";
   reason?: string;
   pendingBytes?: number;
   availableBytes?: number;
   evidence?: string;
 }
-// Adapter stdin and stdout are one Request and Reply. Use (directory, phase)
+// Adapter stdin and stdout are one Request and Reply. Use (directory, phase, acquisition)
 // as the idempotency key, including for release after a lost acquire reply.
 // Inspect must reconcile previous intents and return missing only on proven
 // absence. Host actions must check STOP and HOLD between individual switches.
@@ -73,6 +77,9 @@ export interface Request {
   phase: Phase;
   action: "acquire" | "release" | "inspect" | "run";
   verifiedPublic?: string | undefined;
+  acquisition: string;
+  assets?: string | undefined;
+  linuxReceipt?: string | undefined;
   residentBytes: number;
   incrementalBytes: number;
 }
@@ -158,8 +165,14 @@ export async function runJob(
     raw,
     async (j) => {
       const request = (phase: Phase, action: Request["action"]) => {
-        const residentBytes = process.memoryUsage().rss;
+        // The parallel Linux build cannot claim the desktop runner's resident memory.
+        const residentBytes = phase === "prepareLinux" ? 0 : process.memoryUsage().rss;
+        const acquisition = j.get("acquisition:" + phase);
+        if (!acquisition) throw Error("Cannot reconcile unscoped capacity claim");
         return adapter({
+          acquisition,
+          assets: j.get("assets"),
+          linuxReceipt: j.get("receipt:prepareLinux"),
           phase,
           action,
           directory,
@@ -182,6 +195,7 @@ export async function runJob(
       const phaseRun = async (phase: Phase, action?: () => Promise<void>) => {
         if (j.get(phase) === "done") return;
         j.guard();
+        j.save("acquisition:" + phase, NodeCrypto.randomUUID());
         j.save("lease:" + phase, "acquiring");
         try {
           const reply = await request(phase, "acquire");
