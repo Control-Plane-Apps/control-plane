@@ -86,7 +86,8 @@ import { ProviderCommandReactorLive } from "./orchestration/Layers/ProviderComma
 import { CheckpointReactorLive } from "./orchestration/Layers/CheckpointReactor.ts";
 import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletionReactor.ts";
 import * as ThreadSettlementReactor from "./orchestration/ThreadSettlementReactor.ts";
-import { admissionLayer } from "./agentMachines/admission.ts";
+import { admissionLayer, BackgroundCapacity } from "./agentMachines/admission.ts";
+import { makeBackgroundCapacity } from "./agentMachines/backgroundCapacity.ts";
 import { ManagerPhaseTurnoverLive } from "./orchestration/managerPhaseTurnover.ts";
 import { AgentMachineLinkRenewalLive, AgentMachinesLive } from "./agentMachines/AgentMachines.ts";
 import { RemoteAgentBridgeLive } from "./agentMachines/RemoteAgentBridge.ts";
@@ -570,7 +571,9 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   Layer.provideMerge(ProviderRuntimeLayerLive),
   // The snapshot query and command engine capture link settings at construction.
   Layer.provideMerge(ServerSettingsLayerLive),
-  Layer.provideMerge(admissionLayer),
+  Layer.provideMerge(
+    admissionLayer.pipe(Layer.provide(Layer.effect(BackgroundCapacity, makeBackgroundCapacity))),
+  ),
   Layer.provideMerge(Layer.mergeAll(TerminalLayerLive, PreviewLayerLive, DeviceLayerLive)),
   Layer.provideMerge(PersistenceLayerLive),
   // Both read a user-owned file out of the state directory and stream changes

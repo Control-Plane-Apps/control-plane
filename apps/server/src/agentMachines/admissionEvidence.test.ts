@@ -82,6 +82,19 @@ it.effect(
         observedAt: 120,
         receipt: { attempt: 1, validUntil: "1970-01-01T00:00:00.500Z" },
       });
+      yield* TestClock.setTime(500);
+      expect(yield* restarted.phaseCapacitySource(pending)).toEqual({});
+      yield* TestClock.setTime(160);
+      const newer = raw.replace('"g1"', '"g2"');
+      yield* fs.writeFileString(file, newer);
+      const replacement = new NodeSqlite.DatabaseSync(file + ".sqlite");
+      try {
+        replacement.prepare("UPDATE authority SET decision=? WHERE id=1").run(newer);
+        expect(yield* restarted.phaseCapacitySource(pending)).toEqual({});
+        replacement.prepare("UPDATE authority SET decision=? WHERE id=1").run(raw);
+      } finally {
+        replacement.close();
+      }
       yield* fs.remove(file);
       yield* restarted.inspectPhase(scope);
       yield* fs.writeFileString(file, raw);
