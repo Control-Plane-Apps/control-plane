@@ -100,6 +100,8 @@ export interface OrchestrationEngineShape {
       readonly remoteManager?: RemoteManagerIdentity;
       readonly agentExecutionRole?: "standing" | "manager" | "worker";
       readonly agentEstimate?: AgentWorkloadEstimate;
+      /** Authenticated link holder for a first turn, never supplied by command payloads. */
+      readonly linkedStartHomeId?: string;
       readonly origin?: OrchestrationClientOrigin;
       /** Server-only. Commit these result deliveries in the head command's transaction. */
       readonly additionalAgentResults?: readonly MessageId[];

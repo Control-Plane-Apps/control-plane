@@ -77,7 +77,7 @@ const fixture = Effect.gen(function* () {
       }),
     ),
   );
-  const start = (id: string, project = id, count = 1, request = id) =>
+  const start = (id: string, project = id, count = 1, request = id, homeId?: string) =>
     sql.withTransaction(
       Effect.gen(function* () {
         const check = yield* admission.reserve(
@@ -85,6 +85,8 @@ const fixture = Effect.gen(function* () {
           id,
           request,
           count === 1 ? undefined : { ...units(count), workload: "suite" },
+          undefined,
+          homeId,
         );
         if (typeof check === "string") return yield* Effect.fail(check);
         const refusal = yield* check(() => {});
@@ -445,8 +447,15 @@ check(
       yield* session("two", "idle");
       expect(yield* inspect).toHaveProperty("offer");
       expect(yield* start("racing").pipe(Effect.flip)).toBe(MEMORY_SHORTAGE);
-      yield* start("worker", "linked", 3, requestId);
-      yield* start("worker", "linked", 3, requestId);
+      expect(yield* start("legacy", "linked", 3, requestId).pipe(Effect.flip)).toBe(
+        MEMORY_SHORTAGE,
+      );
+      expect(yield* start("wrong", "linked", 3, requestId, "another").pipe(Effect.flip)).toBe(
+        MEMORY_SHORTAGE,
+      );
+      yield* start("worker", "linked", 3, requestId, "home");
+      admission.refill.drain?.committed({ homeId: "home", projectId: "linked", requestId });
+      yield* start("worker", "linked", 3, requestId, "home");
       expect(yield* claims).toHaveLength(1);
       yield* session("worker", "running");
       yield* session("worker", "idle");

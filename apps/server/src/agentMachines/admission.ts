@@ -270,6 +270,7 @@ export const makeAdmission = Effect.gen(function* () {
       requestId: string;
       hold: HoldGate;
       replay: boolean;
+      homeId: string | undefined;
     },
     expansion = false,
   ) =>
@@ -284,7 +285,7 @@ export const makeAdmission = Effect.gen(function* () {
         : claims;
       if (reserved && otherClaims.length !== claims.length - 1)
         return { reason: "missing destination reservation" } as const;
-      refill.drain?.expire(yield* Clock.currentTimeMillis, otherClaims);
+      refill.drain?.expire(yield* Clock.currentTimeMillis);
       const ticket = yield* RefillTicket;
       const measurement = yield* CapacityMeasurement;
       const evaluate = (...args: Parameters<typeof evaluateCapacity>): Decision => {
@@ -317,6 +318,7 @@ export const makeAdmission = Effect.gen(function* () {
           otherClaims,
           "reason" in decision ? decision.reason : undefined,
           projectId,
+          reserved?.homeId,
         );
         if (refusal && measurement && "offer" in decision)
           measurement.value = "Waiting for an older capacity request to drain";
@@ -634,6 +636,7 @@ export const makeAdmission = Effect.gen(function* () {
     requestId: string,
     estimate?: AgentWorkloadEstimate,
     approvedPhase?: AgentWorkloadEstimate,
+    homeId?: string,
   ) =>
     Effect.gen(function* () {
       const stored = yield* creation(threadId).pipe(Effect.result);
@@ -676,6 +679,7 @@ export const makeAdmission = Effect.gen(function* () {
           threadId,
           requestId,
           replay: !!existing,
+          homeId,
           hold,
         }).pipe(
           Effect.flatMap((latest) =>
@@ -707,10 +711,7 @@ export const makeAdmission = Effect.gen(function* () {
       if (event.type === "thread.session-set") {
         const status = event.payload.session.status;
         if (status === "running") {
-          const started = yield* sql<{
-            request_id: string;
-          }>`UPDATE agent_admission SET running = 1 WHERE thread_id = ${event.aggregateId} RETURNING request_id`;
-          refill.drain?.expire(yield* Clock.currentTimeMillis, started);
+          yield* sql`UPDATE agent_admission SET running = 1 WHERE thread_id = ${event.aggregateId}`;
           const root = providerRoot(event.aggregateId);
           if (controller && platform === "linux" && root) {
             // Only credit a live provider of this request. Without a stable

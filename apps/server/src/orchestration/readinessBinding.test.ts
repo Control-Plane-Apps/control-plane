@@ -181,7 +181,10 @@ it.effect(
       expect(commands[0]).toMatchObject({ command: { createdAt } });
       expect(yield* post("agent-start", turn)).toBe(200);
       expect(yield* post("estimated-agent-start", { command: turn, estimate })).toBe(200);
-      expect(commands[2]).toMatchObject({ options: { agentEstimate: estimate } });
+      expect(commands[1]).toMatchObject({ options: { linkedStartHomeId: "home-a" } });
+      expect(commands[2]).toMatchObject({
+        options: { agentEstimate: estimate, linkedStartHomeId: "home-a" },
+      });
       expect(yield* post("remote-manager-create", { command: create, manager })).toBe(200);
       expect(commands[3]).toMatchObject({
         command: { createdAt },
@@ -202,6 +205,14 @@ it.effect(
         setPrincipal({ ...linked, subject });
         expect(yield* post("dispatch", create)).toBe(200);
         expect(commands.at(-1)).not.toMatchObject({ command: { createdAt } });
+        expect(
+          yield* post("estimated-agent-start", {
+            command: turn,
+            estimate,
+            linkedStartHomeId: "home-a",
+          }),
+        ).toBe(200);
+        expect(commands.at(-1)).not.toHaveProperty("options.linkedStartHomeId");
       }
     }).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -118,6 +118,7 @@ interface CommandEnvelope {
   remoteManager: RemoteManagerIdentity | undefined;
   agentExecutionRole: "standing" | "manager" | "worker" | undefined;
   agentEstimate: AgentWorkloadEstimate | undefined;
+  linkedStartHomeId: string | undefined;
   command: OrchestrationCommand;
   additionalAgentResults: readonly MessageId[];
   canceledPushSequence: number | undefined;
@@ -886,6 +887,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     detail: "An earlier agent delivery is pending.",
                   });
               }
+              let linkedClaim: { homeId: string; projectId: string; requestId: string } | undefined;
               let finalCheck: Effect.Effect<string | null> | undefined;
               let verifyGate: Effect.Effect<string | null> = Effect.succeed(null);
               if (envelope.managerPhaseApproval) {
@@ -1055,10 +1057,18 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                         start.payload.messageId,
                         envelope.agentEstimate,
                         phaseEstimate,
+                        firstAgentTurn ? envelope.linkedStartHomeId : undefined,
                       )
                     : "capacity controller unavailable";
                 if (typeof reservation === "string")
                   return yield* new AgentCapacityDeferred({ detail: reservation });
+                if (firstAgentTurn && envelope.linkedStartHomeId) {
+                  linkedClaim = {
+                    homeId: envelope.linkedStartHomeId,
+                    projectId: destination.project_id,
+                    requestId: start.payload.messageId,
+                  };
+                }
                 finalCheck = reservation((db, verify) => {
                   verifyGate = verify;
                   closeGate = () => db.close();
@@ -1197,6 +1207,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               }
               return {
                 committedEvents,
+                linkedClaim,
                 attachmentCleanups,
                 lastSequence: lastSavedEvent.sequence,
                 nextCommandReadModel,
@@ -1213,6 +1224,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           );
 
         commandReadModel = committedCommand.nextCommandReadModel;
+        if (committedCommand.linkedClaim)
+          admission?.refill.drain?.committed(committedCommand.linkedClaim);
         if (admission && releasedCapacity) yield* admission.refill.notify;
         for (const cleanup of committedCommand.attachmentCleanups) {
           yield* cleanup;
@@ -1386,6 +1399,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         remoteManager: options?.remoteManager,
         agentExecutionRole: options?.agentExecutionRole,
         agentEstimate: options?.agentEstimate,
+        linkedStartHomeId: options?.linkedStartHomeId,
         origin: options?.origin,
         additionalAgentResults: options?.additionalAgentResults ?? [],
         canceledPushSequence: options?.canceledPushSequence,

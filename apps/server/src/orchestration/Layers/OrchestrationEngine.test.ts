@@ -539,7 +539,25 @@ describe("OrchestrationEngine", () => {
           BEGIN SELECT RAISE(ABORT,'synthetic rollback'); END`;
           }),
         );
-        await expect(dispatch(start(other))).rejects.toThrow();
+        const queue = system.admission.refill.drain;
+        if (!queue) throw new Error("Missing drain queue");
+        const requestId = "cp-agent-message:" + other;
+        const tickets = ["home-a", "home-b"].map((home) => {
+          const ticket = queue.linked(home, other, requestId, wallTime());
+          queue.check(
+            ticket,
+            undefined,
+            demand,
+            { available: demand, accounted: {} },
+            [],
+            "insufficient memory after pending demand",
+          );
+          return ticket;
+        });
+        const linkedStart = () =>
+          system.run(system.engine.dispatch(start(other), { linkedStartHomeId: "home-a" }));
+        await expect(linkedStart()).rejects.toThrow();
+        expect(tickets.map(queue.has)).toEqual([true, true]);
         await system.run(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
@@ -559,7 +577,11 @@ describe("OrchestrationEngine", () => {
         ).toThrow();
         await expect(dispatch(start(other))).rejects.toThrow(/unsafe/);
         publishHost();
-        await dispatch(start(other));
+        await linkedStart();
+        expect(tickets.map(queue.has)).toEqual([false, true]);
+        await system.run(system.engine.dispatch(start(other), { linkedStartHomeId: "home-b" }));
+        expect(tickets.map(queue.has)).toEqual([false, true]);
+        tickets.forEach(queue.forget);
         await dispatch({
           type: "thread.activity.append",
           commandId: CommandId.make("failed"),

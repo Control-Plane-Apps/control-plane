@@ -135,11 +135,20 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         normalized.type === "thread.create" && createdAt !== undefined
           ? { ...normalized, createdAt }
           : normalized;
-      const options = remoteManager
-        ? { remoteManager }
-        : estimate
-          ? { agentEstimate: estimate }
-          : undefined;
+      const holder =
+        (endpoint === "agentStart" || endpoint === "estimatedAgentStart") &&
+        principal.method === "bearer-access-token" &&
+        isLinkTokenScopes([...principal.scopes])
+          ? linkSubjectHolder(principal.subject)
+          : null;
+      const options =
+        holder && LINK_HOLDER_ID_PATTERN.test(holder)
+          ? { linkedStartHomeId: holder, ...(estimate ? { agentEstimate: estimate } : {}) }
+          : remoteManager
+            ? { remoteManager }
+            : estimate
+              ? { agentEstimate: estimate }
+              : undefined;
       const result = yield* orchestrationEngine.dispatch(normalizedCommand, options).pipe(
         Effect.tapError(() => cleanupFailedUploadedAttachments(payload, normalizedCommand)),
         Effect.catch((cause) =>

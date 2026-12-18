@@ -77,9 +77,16 @@ export const isReportedWait = (reason: string) =>
     "capacity controller: drain",
     "capacity controller unavailable",
   ].includes(reason);
+export type LinkedClaim = {
+  readonly homeId: string;
+  readonly projectId: string;
+  readonly requestId: string;
+};
+const linkedKey = ({ homeId, projectId, requestId }: LinkedClaim) =>
+  JSON.stringify([homeId, projectId, requestId]);
 type Ticket = {
   readonly requestId?: string;
-  readonly linked?: { key: string; projectId: string; expiresAt: number };
+  readonly linked?: { key: string; expiresAt: number };
 };
 export const RefillTicket = Context.Reference<Ticket | undefined>("t3/agentMachines/RefillTicket", {
   defaultValue: () => undefined,
@@ -97,7 +104,7 @@ function makeDrainQueue() {
   // A linked home polls every 15 seconds when idle with up to 20% jitter.
   // Missed renewals must not leave a drain behind after Stop or disconnection.
   const linked = (homeId: string, projectId: string, requestId: string, now: number): Ticket => {
-    const key = JSON.stringify([homeId, projectId, requestId]);
+    const key = linkedKey({ homeId, projectId, requestId });
     const ticket = peers.get(key);
     const expiresAt = now + 2 * 18_000;
     if (ticket?.linked && ticket.linked.expiresAt > now) {
@@ -105,7 +112,7 @@ function makeDrainQueue() {
       return ticket;
     }
     if (ticket) waiting.delete(ticket);
-    const fresh = { requestId, linked: { key, projectId, expiresAt } };
+    const fresh = { requestId, linked: { key, expiresAt } };
     peers.set(key, fresh);
     return fresh;
   };
@@ -124,17 +131,28 @@ function makeDrainQueue() {
     for (const [id, ticket] of phases) if (!pending.has(id)) forget(ticket);
   };
 
-  const expire = (now: number, claims: readonly Pick<Claim, "request_id">[]) => {
+  // Legacy rows contain only a request ID. It cannot identify which home
+  // started work, so only an authenticated committed start retires a live wait.
+  const expire = (
+    now: number,
+    claims: readonly { request_id: string; home_id?: string; project_id?: string }[] = [],
+  ) => {
     if (!peers.size) return;
-    const live = new Set(claims.map((claim) => claim.request_id));
     for (const ticket of peers.values()) {
-      if (
-        ticket.linked &&
-        (ticket.linked.expiresAt <= now ||
-          (ticket.requestId !== undefined && live.has(ticket.requestId)))
-      )
-        forget(ticket);
+      if (ticket.linked && ticket.linked.expiresAt <= now) forget(ticket);
     }
+    for (const claim of claims) {
+      if (claim.home_id && claim.project_id)
+        committed({
+          homeId: claim.home_id,
+          projectId: claim.project_id,
+          requestId: claim.request_id,
+        });
+    }
+  };
+  const committed = (identity: LinkedClaim) => {
+    const ticket = peers.get(linkedKey(identity));
+    if (ticket) forget(ticket);
   };
 
   const check = (
@@ -148,6 +166,7 @@ function makeDrainQueue() {
     claims: readonly Claim[],
     reason: string | undefined,
     projectId?: string,
+    homeId?: string,
   ) => {
     if (reason !== undefined && !isCapacityShortage(reason)) return reason;
     let refusal = reason;
@@ -164,10 +183,13 @@ function makeDrainQueue() {
       }
       for (const [owner, head] of waiting) {
         if (
-          ticket === owner ||
+          (ticket === owner && (!owner.linked || !requestId)) ||
           (requestId &&
             requestId === owner.requestId &&
-            (!owner.linked || owner.linked.projectId === projectId))
+            (!owner.linked ||
+              (homeId &&
+                projectId &&
+                owner.linked.key === linkedKey({ homeId, projectId, requestId }))))
         )
           break;
         if (head.demand.bytes > bytes || head.demand.millicores > millicores) continue;
@@ -192,6 +214,7 @@ function makeDrainQueue() {
     phase,
     linked,
     expire,
+    committed,
     forget,
     retain,
     hasPhases: () => phases.size > 0,

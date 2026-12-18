@@ -87,3 +87,43 @@ it.effect("only a publication wakes stale discovery, then a drain ends the retry
     expect(calls).toBe(2);
   }),
 );
+
+it.effect(
+  "matches linked priority, cancellation and expiry on home, project and request together",
+  () =>
+    Effect.gen(function* () {
+      const queue = (yield* makeAdmissionRefill).drain;
+      if (!queue) return yield* Effect.die("Missing drain queue");
+      const demand = { bytes: 3, millicores: 3 };
+      const sample = { available: demand, accounted: {} };
+      const a = queue.linked("a", "project", "same", 0);
+      const b = queue.linked("b", "project", "same", 0);
+      const other = queue.linked("a", "other", "same", 0);
+      for (const ticket of [a, b, other])
+        queue.check(
+          ticket,
+          undefined,
+          demand,
+          sample,
+          [],
+          "insufficient memory after pending demand",
+        );
+      const admission = (home?: string, project = "project") =>
+        queue.check(undefined, "same", demand, sample, [], undefined, project, home);
+      expect(admission()).toBeDefined();
+      expect(admission("b")).toBeDefined();
+      expect(admission("a", "other")).toBeDefined();
+      expect(admission("a")).toBeUndefined();
+      queue.expire(1, [{ request_id: "same" }, { request_id: "same", project_id: "project" }]);
+      expect([a, b, other].map(queue.has)).toEqual([true, true, true]);
+      queue.expire(2, [{ request_id: "same", home_id: "a", project_id: "project" }]);
+      expect([a, b, other].map(queue.has)).toEqual([false, true, true]);
+      expect(admission("a")).toBeDefined();
+      expect(admission("b")).toBeUndefined();
+      queue.forget(b);
+      expect(queue.has(other)).toBe(true);
+      expect(admission("a", "other")).toBeUndefined();
+      queue.expire(36000);
+      expect(queue.has(other)).toBe(false);
+    }),
+);
