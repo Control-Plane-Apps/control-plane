@@ -361,6 +361,68 @@ def io_transient(io):
     return transient
 
 
+def validate_io_recovery(state):
+    require(isinstance(state, dict) and state.get("mode") in ("clear", "defer", "dispatch")
+            and all(type(state.get(k)) in (int, float) and math.isfinite(state[k])
+                    for k in ("at", "since", "short", "long"))
+            and 0 < state["since"] <= state["at"]
+            and 0 <= state["short"] < 25 and 0 <= state["long"] < 8,
+            "invalid I/O recovery evidence")
+    if state["mode"] == "dispatch":
+        require(state["short"] < 3 and state["at"] - state["since"] >= 2,
+                "uncorroborated I/O recovery")
+    if state["mode"] == "clear":
+        require(state["long"] < 5, "inconsistent I/O clearance")
+
+
+def io_recovery(io, at, previous=None):
+    """Controller-side I/O classification only. Reset history on writer or boot change.
+
+    Publish as ioRecovery with the ordinary safety verdict. Never replace a
+    controller refusal with this classification. A PSI average updates about
+    every two seconds, so rapid polls cannot corroborate a quiet interval.
+    """
+    io_transient(io)
+    require(type(at) in (int, float) and math.isfinite(at) and at > 0, "invalid PSI time")
+    short = max(io["hostAvg10"], io["serviceAvg10"])
+    long = max(io["hostAvg60"], io["serviceAvg60"])
+    if previous is not None:
+        validate_io_recovery(previous)
+    # Enter recovery below 1% short PSI, revoke at 3%. Keep disk-heavy
+    # activity parked until the long window falls below 4% after crossing 5%.
+    mode = "defer"
+    since = at
+    if long < 4 or (long < 5 and (not previous or previous["mode"] == "clear")):
+        mode = "clear"
+    elif previous and 0 < at - previous["at"] < 6 and long <= previous["long"]:
+        if previous["mode"] == "dispatch" and short < 3:
+            mode = "dispatch"
+            since = previous["since"]
+        elif max(short, previous["short"]) < 1:
+            since = previous["since"]
+            if at - since >= 2 and long < previous["long"]:
+                mode = "dispatch"
+    return dict(mode=mode, at=at, since=since, short=short, long=long)
+
+
+def check_windowed_io(report, io, dispatch):
+    io_transient(io)
+    long = max(io["hostAvg60"], io["serviceAvg60"])
+    if "ioRecovery" not in report:
+        require(long < 5, "sustained I/O pressure")
+        return
+    state = report["ioRecovery"]
+    validate_io_recovery(state)
+    require(0 <= report["mono"] - state["at"] < 6 and
+            0 <= time.monotonic() - state["at"] < 6, "expired I/O evidence")
+    if state["mode"] == "clear":
+        require(long < 5, "sustained I/O pressure")
+        return
+    require(dispatch and state["mode"] == "dispatch"
+            and max(io["hostAvg10"], io["serviceAvg10"]) < 3
+            and long <= state["long"], "I/O recovery restricted to light dispatch")
+
+
 def live_io():
     result = {}
     for stream, path in (("host", Path("/proc/pressure/io")), ("service", DEV / "io.pressure")):
