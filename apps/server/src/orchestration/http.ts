@@ -3,6 +3,7 @@ import {
   linkSubjectHolder,
   LINK_HOLDER_ID_PATTERN,
 } from "../agentMachines/linkToken.ts";
+import { linkedCreationTime } from "./linkedCreation.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
 import { inspectAdmission } from "../agentMachines/admission.ts";
 import {
@@ -120,11 +121,16 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
       yield* ProjectCloneTracker.rejectCommandsDuringClone(projectCloneTracker, payload).pipe(
         Effect.catch((cause) => failEnvironmentInternal("orchestration_dispatch_failed", cause)),
       );
-      const normalizedCommand = withHttpAgentMessageSource(
+      const normalized = withHttpAgentMessageSource(
         yield* normalizeDispatchCommand(payload).pipe(
           Effect.catch(() => failEnvironmentInvalidRequest("invalid_command")),
         ),
       );
+      const createdAt = linkedCreationTime(endpoint, principal, payload);
+      const normalizedCommand =
+        normalized.type === "thread.create" && createdAt !== undefined
+          ? { ...normalized, createdAt }
+          : normalized;
       const options = remoteManager
         ? { remoteManager }
         : estimate

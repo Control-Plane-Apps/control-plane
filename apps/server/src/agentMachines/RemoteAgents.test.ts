@@ -1,4 +1,7 @@
 import {
+  AuthOrchestrationReadScope,
+  AuthOrchestrationOperateScope,
+  CommandId,
   OrchestrationAgentMessageSource,
   RemoteAgentRecord,
   ProjectId,
@@ -18,6 +21,9 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { agentCreateIds, agentPeerMessageId } from "../orchestration/agentProtocol.ts";
+import { linkedCreationTime } from "../orchestration/linkedCreation.ts";
+import { canonicalizeClientCommandTimestamps } from "../orchestration/Normalizer.ts";
+import { linkTokenSubject } from "./linkToken.ts";
 import { PeerError } from "./AgentMachineClient.ts";
 import { AgentMachines } from "./AgentMachines.ts";
 import {
@@ -417,6 +423,77 @@ describe("remote revision delivery", () => {
 });
 
 describe("RemoteAgents.reserve and start", () => {
+  for (const replaced of [false, true]) {
+    it.effect(
+      `linked create uses home identity across clock skew (replacement: ${replaced})`,
+      () => {
+        const received = "2026-12-18T03:25:22.857Z";
+        const input = createInput({ createdAt: "2026-12-18T03:25:22.209Z" });
+        const principal = {
+          method: "bearer-access-token",
+          subject: linkTokenSubject("home"),
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        };
+        const { peer, run } = harness({
+          bare: true,
+          afterDispatch: () =>
+            Effect.sync(() => {
+              const command = peer.commands.at(-1);
+              if (command?.type !== "thread.create") return;
+              const normalized = canonicalizeClientCommandTimestamps(command, received);
+              if (normalized.type !== "thread.create") throw new Error("Expected create");
+              expect(normalized.createdAt).toBe(received);
+              const createdAt = linkedCreationTime("dispatch", principal, command);
+              expect(createdAt).toBe(input.createdAt);
+              expect(linkedCreationTime("remoteManagerCreate", principal, command)).toBe(
+                input.createdAt,
+              );
+              for (const other of [
+                { ...principal, subject: "desktop" },
+                { ...principal, method: "cookie" },
+                { ...principal, scopes: [AuthOrchestrationOperateScope] },
+              ]) {
+                expect(linkedCreationTime("dispatch", other, command)).toBeUndefined();
+              }
+              expect(
+                linkedCreationTime("dispatch", principal, {
+                  ...command,
+                  commandId: CommandId.make("other"),
+                }),
+              ).toBeUndefined();
+              expect(
+                linkedCreationTime("dispatch", principal, { ...command, historyImport: true }),
+              ).toBeUndefined();
+              expect(linkedCreationTime("handoffDispatch", principal, command)).toBeUndefined();
+              peer.threads.set(
+                command.threadId,
+                makePeerThread(command.threadId, {
+                  createdAt: replaced ? received : (createdAt ?? normalized.createdAt),
+                }),
+              );
+            }),
+        });
+        return run(
+          Effect.gen(function* () {
+            const remote = yield* RemoteAgents;
+            const { record } = yield* remote.reserve(input);
+            const start = remote.start(input, record, Effect.void);
+            if (replaced) {
+              expect((yield* Effect.flip(start)).detail).toContain("original agent placement");
+              expect(peer.commands).toHaveLength(1);
+            } else {
+              expect((yield* start).state).toBe("open");
+              expect(peer.commands.map((c) => c.type)).toEqual([
+                "thread.create",
+                "thread.turn.start",
+              ]);
+            }
+          }),
+        );
+      },
+    );
+  }
+
   it.effect("pins the pending placement when authority is revoked after marking dispatch", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();
