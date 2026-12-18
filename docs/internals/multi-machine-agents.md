@@ -164,6 +164,13 @@ writes. This setting is exclusive. A missing, slow, malformed or refusing comman
 closes admission even when a previous publication is healthy. Without this setting,
 the existing atomic `agent-capacity.json` and SQLite authority remain in effect.
 
+For ordinary starts the server can reuse a fresh host sample while its authority
+and hold checks remain valid. Every Project shares the same destination ledger.
+Discovery reserves nothing. The transaction that commits the turn and receipt
+deducts outstanding growth again from the current sample. When another ordinary
+start would no longer fit, the server takes a detailed measurement. Release phases
+and estimates above the ordinary minimum always use detailed measurement.
+
 The server sends a JSON object on stdin with `environmentId`, `projectId`, `role`,
 `demand` and a `launch` boolean. The controller must exit zero and return a single
 fresh JSON decision on stdout within four seconds. The decision uses the publication

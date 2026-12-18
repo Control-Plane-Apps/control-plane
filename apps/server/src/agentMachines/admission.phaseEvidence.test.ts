@@ -17,7 +17,7 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { readPhaseObservation } from "../orchestration/managerPhaseCapacity.ts";
 import { createManagerPhaseClaims } from "../orchestration/managerPhaseClaimSchema.ts";
 import createAdmission from "../persistence/Migrations/066_AgentAdmission.ts";
-import { admissionLayer, AgentAdmission } from "./admission.ts";
+import { admissionLayer, AgentAdmission, BackgroundCapacity } from "./admission.ts";
 import { MEMORY_SHORTAGE } from "./admissionRefill.ts";
 import {
   configuredController,
@@ -528,6 +528,7 @@ it.effect("drains a 3.26 GiB build before a 256 MiB manager and a 1 GiB upload",
       Effect.succeed(
         JSON.stringify({
           ...JSON.parse(publication),
+          machine: "Mac16,1",
           available: { bytes: upload.bytes, millicores: upload.millicores },
           projects: request.providerPids ? { project: build } : { project: manager },
         }),
@@ -561,6 +562,105 @@ it.effect("drains a 3.26 GiB build before a 256 MiB manager and a 1 GiB upload",
         { thread_id: "publisher", peak_bytes: upload.bytes },
       ]);
     }).pipe(Effect.scoped, open(), direct);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("simultaneous managers spend a host sample only once across Projects", () =>
+  Effect.gen(function* () {
+    const { open } = yield* fixture;
+    const available = { bytes: 2 * initialDemand.bytes, millicores: 2 * initialDemand.millicores };
+    const sample = Effect.succeed(JSON.stringify({ ...JSON.parse(publication), available }));
+    const detailed: string[] = [];
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DELETE FROM agent_admission`;
+      yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY, aggregate_kind,stream_id,event_type,metadata_json,payload_json)`;
+      const agents = ["one", "two", "three"];
+      for (const id of agents)
+        yield* sql`INSERT INTO orchestration_events(aggregate_kind,stream_id,event_type,metadata_json) VALUES('thread',${id},'thread.created','{"agentExecutionRole":"manager"}')`;
+      const admission = yield* AgentAdmission;
+      const start = (id: string) =>
+        sql.withTransaction(refusalFor(admission, id, id, "start-" + id));
+      const offers = yield* Effect.all(
+        agents.map((id) => admission.inspect(id)),
+        { concurrency: "unbounded" },
+      );
+      expect(offers.every((result) => "offer" in result)).toBe(true);
+      expect(detailed).toEqual([]);
+      const results = yield* Effect.all(
+        agents.map((id) => Effect.result(start(id))),
+        { concurrency: "unbounded" },
+      );
+      expect(results.filter((r) => r._tag === "Success")).toHaveLength(2);
+      expect(results.find((r) => r._tag === "Failure")?.failure).toBe(MEMORY_SHORTAGE);
+      expect(detailed).toEqual(["manager", "manager"]);
+      const claims = yield* sql<{ thread_id: string }>`SELECT thread_id FROM agent_admission`;
+      expect(claims).toHaveLength(2);
+      const winner = claims[0]?.thread_id;
+      if (!winner) return yield* Effect.die("No committed manager");
+      yield* start(winner);
+      expect(yield* sql`SELECT thread_id FROM agent_admission`).toEqual(claims);
+      expect(yield* admission.reserve(winner, winner, "different")).toContain("drained");
+    }).pipe(
+      open(),
+      Effect.provideService(BackgroundCapacity, sample),
+      Effect.provideService(DestinationController, (request) => {
+        detailed.push(request.role);
+        return sample;
+      }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("rechecks holds at commit and uses detailed checks for costly and stale starts", () =>
+  Effect.gen(function* () {
+    const { open } = yield* fixture;
+    let state = "admit";
+    let stale = false;
+    let checks = 0;
+    const raw = () =>
+      JSON.stringify({
+        ...JSON.parse(publication),
+        state,
+        available: { bytes: 10 * initialDemand.bytes, millicores: 5000 },
+        projects: {},
+      });
+    const sample = Effect.sync(() =>
+      stale ? JSON.stringify({ ...JSON.parse(raw()), expiresAt: now }) : raw(),
+    );
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DELETE FROM agent_admission`;
+      yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY, aggregate_kind,stream_id,event_type,metadata_json,payload_json)`;
+      const admission = yield* AgentAdmission;
+      expect(yield* admission.inspect("project")).toHaveProperty("offer");
+      state = "hold";
+      expect(
+        yield* sql.withTransaction(refusalFor(admission, "project", "id", "req")).pipe(Effect.flip),
+      ).toContain("hold");
+      expect(yield* sql`SELECT * FROM agent_admission`).toEqual([]);
+      expect(checks).toBe(0);
+      state = "admit";
+      stale = true;
+      expect(yield* admission.inspect("project")).toHaveProperty("offer");
+      stale = false;
+      for (const estimate of [
+        { ...initialDemand, workload: "release:upload" },
+        { ...initialDemand, workload: "suite", millicores: 2000 },
+        { ...initialDemand, workload: "compile", bytes: 3 * initialDemand.bytes },
+      ])
+        expect(yield* admission.inspect("project", estimate)).toHaveProperty("offer");
+      expect(checks).toBe(4);
+    }).pipe(
+      open(),
+      Effect.provideService(BackgroundCapacity, sample),
+      Effect.provideService(DestinationController, () =>
+        Effect.sync(() => {
+          checks++;
+          return raw();
+        }),
+      ),
+    );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

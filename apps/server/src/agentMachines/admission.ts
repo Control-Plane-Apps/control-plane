@@ -178,6 +178,14 @@ function peakDemand(previous?: Demand, next?: Demand): Demand {
   };
 }
 
+// The sampler validates current host identity and holds on every read. Its
+// available room excludes resident use, but not this server's pending ledger.
+// Missing coverage asks for a detailed check, never an unconditional launch.
+export const BackgroundCapacity = Context.Reference<Effect.Effect<string | undefined, unknown>>(
+  "t3/agentMachines/BackgroundCapacity",
+  { defaultValue: () => Effect.succeed(undefined) },
+);
+
 export const makeAdmission = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const refill = yield* makeAdmissionRefill;
@@ -187,6 +195,7 @@ export const makeAdmission = Effect.gen(function* () {
   const file = path.join(stateDir, "agent-capacity.json");
   const environmentId = yield* (yield* ServerEnvironment).getEnvironmentId;
 
+  const background = yield* BackgroundCapacity;
   const platform = yield* HostProcessPlatform;
   const controller =
     (yield* DestinationController) ??
@@ -250,6 +259,44 @@ export const makeAdmission = Effect.gen(function* () {
         const workload = estimate?.workload;
         const key = JSON.stringify([projectId, workload]);
         const demand = peakDemand(observed.get(key), reserved?.peak ?? estimate);
+        // Discovery is advisory. At launch this read and the all-Project
+        // ledger above are inside the writer transaction that commits the
+        // turn receipt. A competing manager cannot spend the same room.
+        if (
+          demand.bytes === initialDemand.bytes &&
+          demand.millicores === initialDemand.millicores &&
+          !workload?.startsWith("release:")
+        ) {
+          const cached = yield* background;
+          if (cached !== undefined) {
+            const answer = yield* decodeDirect(cached);
+            const inspectedAt = yield* Clock.currentTimeMillis;
+            const sample = {
+              ...answer,
+              projects: { [projectId]: peakDemand(observed.get(key), demand) },
+              accounted: answer.accounted ?? {},
+            };
+            const decision = evaluateCapacity(
+              sample,
+              environmentId,
+              projectId,
+              inspectedAt,
+              otherClaims,
+              demand,
+              role,
+            );
+            // Re-measure when another ordinary start would no longer fit.
+            // Never turn a hold or an ineligible destination into a retry.
+            if ("offer" in decision) {
+              if (decision.offer.headroom >= 2) return decision;
+            } else if (
+              decision.reason !== MEMORY_SHORTAGE &&
+              decision.reason !== CPU_SHORTAGE &&
+              decision.reason !== "stale capacity decision"
+            )
+              return decision;
+          }
+        }
         const running =
           otherClaims.length > 0
             ? yield* sql<{
