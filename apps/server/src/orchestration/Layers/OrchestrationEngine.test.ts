@@ -246,8 +246,12 @@ describe("OrchestrationEngine", () => {
       yield* Effect.flip(asManager(settle("other", "unrelated")));
       yield* asManager(settle("child", "owned"));
       yield* store.put({ ...parent, manager: false });
-      yield* Effect.flip(asManager({ ...create("after-revocation"), createdByThreadId: caller.id }));
-    }).pipe(Effect.provide(makeOrchestrationLayer().pipe(Layer.provideMerge(MemoryRemoteAgentStore)))),
+      yield* Effect.flip(
+        asManager({ ...create("after-revocation"), createdByThreadId: caller.id }),
+      );
+    }).pipe(
+      Effect.provide(makeOrchestrationLayer().pipe(Layer.provideMerge(MemoryRemoteAgentStore))),
+    ),
   );
 
   it("persists only a verified linked manager, preserves settlement and revokes on unpin", async () => {
@@ -277,9 +281,9 @@ describe("OrchestrationEngine", () => {
     const grant = (id: string) =>
       system.run(system.engine.dispatch(create(id), { remoteManager: manager }));
     const verify = (id: string) =>
-      system.run(Effect.flatMap(SqlClient.SqlClient, (sql) =>
-        verifiedRemoteManager(sql, ThreadId.make(id)),
-      ));
+      system.run(
+        Effect.flatMap(SqlClient.SqlClient, (sql) => verifiedRemoteManager(sql, ThreadId.make(id))),
+      );
     const assign = (id: string, machineId = manager.machineId) =>
       dispatch({
         type: "thread.message.user.append",
@@ -327,12 +331,14 @@ describe("OrchestrationEngine", () => {
       expect(await verify("linked")).toBeNull();
       await assign("linked");
       expect(await verify("linked")).toEqual(manager);
-      await expect(dispatch({
-        type: "project.meta.update",
-        commandId: CommandId.make("promote"),
-        projectId,
-        assistant: { coordinatorThreadId: threadId, scope: "global" },
-      })).rejects.toThrow(/Unpin linked managers/);
+      await expect(
+        dispatch({
+          type: "project.meta.update",
+          commandId: CommandId.make("promote"),
+          projectId,
+          assistant: { coordinatorThreadId: threadId, scope: "global" },
+        }),
+      ).rejects.toThrow(/Unpin linked managers/);
       await dispatch({ type: "thread.settle", threadId, commandId: CommandId.make("settle") });
       await system.dispose();
       system = await createOrchestrationSystem(db);
@@ -1204,8 +1210,12 @@ describe("OrchestrationEngine", () => {
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           expect(yield* sql`SELECT thread_id FROM agent_admission`).toEqual([{ thread_id: "b" }]);
-          expect(yield* sql`SELECT * FROM orchestration_command_receipts WHERE command_id='resume-a'`).toEqual([]);
-          expect(yield* sql`SELECT * FROM projection_thread_messages WHERE message_id='follow-up-a'`).toEqual([]);
+          expect(
+            yield* sql`SELECT * FROM orchestration_command_receipts WHERE command_id='resume-a'`,
+          ).toEqual([]);
+          expect(
+            yield* sql`SELECT * FROM projection_thread_messages WHERE message_id='follow-up-a'`,
+          ).toEqual([]);
         }),
       );
       await dispatch({
@@ -1216,12 +1226,14 @@ describe("OrchestrationEngine", () => {
       });
       const accepted = await dispatch(resume);
       expect(await dispatch(resume)).toEqual(accepted);
-      await system.run(Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        expect(yield* sql`SELECT thread_id, request_id FROM agent_admission`).toEqual([
-          { thread_id: "a", request_id: "follow-up-a" },
-        ]);
-      }));
+      await system.run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          expect(yield* sql`SELECT thread_id, request_id FROM agent_admission`).toEqual([
+            { thread_id: "a", request_id: "follow-up-a" },
+          ]);
+        }),
+      );
     } finally {
       await system.dispose();
       await NodeFSP.rm(dir, { recursive: true, force: true });
@@ -1881,6 +1893,107 @@ describe("OrchestrationEngine", () => {
           }),
         );
         expect(yield* engine.latestSequence).toBe(accepted.sequence);
+      }).pipe(Effect.provide(makeOrchestrationLayer())),
+  );
+
+  effectIt.effect(
+    "lets the coordinator stop a worker after its manager settled, and refuses only a gone target",
+    () =>
+      Effect.gen(function* () {
+        const engine = yield* OrchestrationEngineService;
+        const projectId = ProjectId.make("project-orphan-stop");
+        const createdAt = now();
+        const create = (id: string, createdByThreadId?: ThreadId) =>
+          engine.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-" + id),
+            threadId: ThreadId.make(id),
+            projectId,
+            title: id,
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "full-access",
+            branch: null,
+            worktreePath: null,
+            createdAt,
+            ...(createdByThreadId ? { createdByThreadId } : {}),
+          });
+        yield* engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("orphan-project"),
+          projectId,
+          title: "Project",
+          workspaceRoot: "/tmp/project-orphan-stop",
+          createdAt,
+        });
+        yield* create("coordinator");
+        yield* engine.dispatch({
+          type: "project.meta.update",
+          projectId,
+          commandId: CommandId.make("orphan-coordinator"),
+          assistant: { coordinatorThreadId: ThreadId.make("coordinator") },
+        });
+        yield* create("manager");
+        yield* engine.dispatch({
+          type: "thread.pin",
+          commandId: CommandId.make("orphan-pin"),
+          threadId: ThreadId.make("manager"),
+        });
+        yield* create("worker", ThreadId.make("manager"));
+        yield* create("archived-worker", ThreadId.make("manager"));
+        yield* engine.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("orphan-archive-worker"),
+          threadId: ThreadId.make("archived-worker"),
+        });
+        for (const type of ["thread.session.stop", "thread.archive"] as const)
+          yield* engine.dispatch({
+            type,
+            commandId: CommandId.make("orphan-manager-" + type),
+            threadId: ThreadId.make("manager"),
+            createdAt,
+          });
+        const coordinator = {
+          projectId,
+          createdAt,
+          oneOffOnly: false,
+          localCaller: { id: ThreadId.make("coordinator"), createdAt },
+        };
+        yield* engine.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make("coordinator-stops-orphan"),
+          threadId: ThreadId.make("worker"),
+          createdAt,
+          agentLifecycle: coordinator,
+        });
+        // A linked home sends no local caller. Only the target itself can refuse it:
+        // archived there, or a different incarnation of the same thread id.
+        const { localCaller: _caller, ...linked } = coordinator;
+        yield* engine.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make("cp-remote-session-stop:worker"),
+          threadId: ThreadId.make("worker"),
+          createdAt,
+          agentLifecycle: linked,
+        });
+        for (const [id, guard] of [
+          ["archived-worker", linked],
+          ["worker", { ...linked, createdAt: "2000-01-01T00:00:00.000Z" }],
+        ] as const)
+          expect(
+            yield* engine
+              .dispatch({
+                type: "thread.session.stop",
+                commandId: CommandId.make("cp-remote-session-stop:" + id + guard.createdAt),
+                threadId: ThreadId.make(id),
+                createdAt,
+                agentLifecycle: guard,
+              })
+              .pipe(Effect.flip),
+          ).toMatchObject({
+            _tag: "OrchestrationCommandInvariantError",
+            detail: "The agent or its management authority changed before dispatch.",
+          });
       }).pipe(Effect.provide(makeOrchestrationLayer())),
   );
 

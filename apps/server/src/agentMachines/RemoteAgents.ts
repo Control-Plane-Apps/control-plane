@@ -44,6 +44,7 @@ import { capacityWake } from "./admissionRefill.ts";
 import { findRequested, placeAgent, type PlacementDecision } from "./placement.ts";
 import {
   managerReport,
+  isActiveManager,
   isActivePlacement,
   isThreadBusy,
   remotePhase,
@@ -354,6 +355,21 @@ export interface RemoteAgentsShape {
     record: RemoteAgentRecord,
     options: LifecycleOptions,
   ) => Effect.Effect<{ readonly archived: boolean }, RemoteAgentError>;
+  /**
+   * The coordinator's Dismiss: marks an idle linked agent `lost` at home
+   * without its machine's consent. Refused while a request or result is
+   * outstanding, or while a reachable machine reports the thread working.
+   */
+  readonly dismiss: (
+    record: RemoteAgentRecord,
+    options: LifecycleOptions,
+  ) => Effect.Effect<void, RemoteAgentError>;
+  /** Moves a linked worker to another manager: a local standing agent, or an active linked manager. */
+  readonly reassign: (
+    record: RemoteAgentRecord,
+    managerId: string,
+    options: LifecycleOptions & { readonly coordinatorId: string; readonly linked: boolean },
+  ) => Effect.Effect<RemoteAgentRecord, RemoteAgentError>;
   /** Starts the message when the agent is idle, else queues it for the bridge. */
   readonly send: (
     record: RemoteAgentRecord,
@@ -1715,6 +1731,183 @@ const make = Effect.gen(function* () {
       return { archived: options.archive };
     });
 
+  /**
+   * True when the machine reports the thread gone, archived, or present with
+   * nothing running or waiting on a decision. False when it is working, and
+   * null when the machine cannot be read.
+   */
+  const peerIdleOrGone = (record: RemoteAgentRecord) =>
+    machines.shell(record.machineId, { fresh: true }).pipe(
+      Effect.map((shell) => {
+        const thread = shell.threads.find(
+          (t) => t.id === record.threadId && t.projectId === record.peerProjectId,
+        );
+        return (
+          !thread ||
+          thread.archivedAt != null ||
+          !(
+            isThreadBusy(thread) ||
+            thread.latestTurn?.state === "running" ||
+            thread.backgroundLiveness != null ||
+            thread.hasPendingApprovals ||
+            thread.hasPendingUserInput
+          )
+        );
+      }),
+      Effect.orElseSucceed(() => null),
+    );
+
+  const retireLost = (threadId: string) =>
+    Effect.gen(function* () {
+      const endedAt = yield* nowIso;
+      yield* store
+        .update(threadId, (current) => ({
+          ...current,
+          state: "lost",
+          endedAt,
+          stoppingAt: null,
+          waitId: null,
+          inFlight: null,
+          queuedSends: [],
+        }))
+        .pipe(Effect.mapError(storeFailed));
+    });
+
+  /**
+   * The machine refused a Stop or Settle for a thread it no longer runs (gone,
+   * archived, replaced or idle). Its refusal repeats on every retry, so record
+   * the agent as lost instead of leaving it stuck. Never with a request,
+   * queued message or queued result outstanding: the bridge owns those.
+   */
+  const retireRefused = (record: RemoteAgentRecord, error: RemoteAgentError) =>
+    Effect.gen(function* () {
+      const current = error.turnRefused
+        ? Option.getOrNull(yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)))
+        : null;
+      if (
+        !current ||
+        current.inFlight ||
+        current.queuedSends.length > 0 ||
+        current.handoff ||
+        (yield* peerIdleOrGone(current)) !== true
+      )
+        return yield* error;
+      yield* retireLost(current.threadId);
+    });
+
+  /**
+   * A Stop marker the machine never confirmed clears once it reports the
+   * thread idle or gone. Only the marker the caller saw: a Stop recorded
+   * after its read still blocks.
+   */
+  const clearSettledStop = (record: RemoteAgentRecord) =>
+    Effect.gen(function* () {
+      const current = Option.getOrNull(
+        yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
+      );
+      if (
+        !current?.stoppingAt ||
+        current.stoppingAt !== record.stoppingAt ||
+        current.inFlight ||
+        current.handoff
+      )
+        return;
+      if ((yield* peerIdleOrGone(current)) !== true) return;
+      yield* store
+        .update(record.threadId, (latest) =>
+          latest.stoppingAt === current.stoppingAt ? { ...latest, stoppingAt: null } : latest,
+        )
+        .pipe(Effect.mapError(storeFailed));
+    });
+
+  const dismiss: RemoteAgentsShape["dismiss"] = (record, options) =>
+    Effect.gen(function* () {
+      if (options.oneOffOnly)
+        return yield* new RemoteAgentError({
+          detail: "Only the Project coordinator can dismiss a linked agent.",
+        });
+      if (options.authorize) yield* options.authorize;
+      const current = Option.getOrNull(
+        yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
+      );
+      if (
+        !current ||
+        current.homeProjectId !== record.homeProjectId ||
+        current.machineId !== record.machineId ||
+        current.createdAt !== record.createdAt
+      )
+        return yield* lostError(record);
+      if (current.state === "settled" || current.state === "lost") return;
+      if (current.handoff)
+        return yield* new RemoteAgentError({
+          detail: "The linked agent is moving between machines. Wait for the move to finish.",
+        });
+      if (current.inFlight || current.queuedSends.length > 0)
+        return yield* new RemoteAgentError({
+          detail:
+            "The linked agent still has a request or result outstanding. Wait for it, or stop the agent first.",
+        });
+      if ((yield* peerIdleOrGone(current)) === false)
+        return yield* new RemoteAgentError({
+          detail: `${current.machineLabel} reports this agent still working. Stop it first.`,
+        });
+      yield* retireLost(current.threadId);
+    });
+
+  const reassign: RemoteAgentsShape["reassign"] = (record, managerId, options) =>
+    Effect.gen(function* () {
+      if (options.oneOffOnly)
+        return yield* new RemoteAgentError({
+          detail: "Only the Project coordinator can reassign a linked agent.",
+        });
+      if (options.authorize) yield* options.authorize;
+      const current = Option.getOrNull(
+        yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
+      );
+      if (!current || !samePlacement(current, record)) return yield* placementChanged();
+      if (current.manager || managerId === current.threadId)
+        return yield* new RemoteAgentError({ detail: "Only a linked worker can be reassigned." });
+      if (current.state !== "open" && current.state !== "settled")
+        return yield* new RemoteAgentError({
+          detail: "This linked agent is not running. Settle or dismiss it instead.",
+        });
+      if (current.handoff || current.stoppingAt)
+        return yield* new RemoteAgentError({
+          detail: "The linked agent is moving or stopping. Retry once that finishes.",
+        });
+      let creatorPlacement: RemoteAgentRecord["creatorPlacement"];
+      if (options.linked) {
+        const next = Option.getOrNull(
+          yield* store.get(managerId).pipe(Effect.mapError(storeFailed)),
+        );
+        if (
+          !next ||
+          next.homeProjectId !== current.homeProjectId ||
+          !isActiveManager(next, options.coordinatorId)
+        )
+          return yield* new RemoteAgentError({
+            detail: "The new manager is not an active manager in this Project.",
+          });
+        creatorPlacement = placementIdentity(next);
+      }
+      yield* store
+        .update(current.threadId, (latest) => {
+          if (!samePlacement(latest, current)) return latest;
+          const { creatorPlacement: _previous, ...rest } = latest;
+          return {
+            ...rest,
+            creatorThreadId: managerId,
+            ...(creatorPlacement ? { creatorPlacement } : {}),
+          };
+        })
+        .pipe(Effect.mapError(storeFailed));
+      const saved = Option.getOrNull(
+        yield* store.get(current.threadId).pipe(Effect.mapError(storeFailed)),
+      );
+      if (saved?.creatorThreadId !== managerId) return yield* placementChanged();
+      return saved;
+    });
+
   const sendMessage = (
     record: RemoteAgentRecord,
     input: Parameters<RemoteAgentsShape["send"]>[1],
@@ -2310,7 +2503,11 @@ const make = Effect.gen(function* () {
                     .pipe(Effect.mapError(storeFailed));
                   return { stopped: true, archived: true };
                 });
-              return stop(current, options);
+              return stop(current, options).pipe(
+                Effect.catch((error) =>
+                  retireRefused(current, error).pipe(Effect.as({ stopped: true, archived: false })),
+                ),
+              );
             }),
           ),
         ),
@@ -2320,10 +2517,24 @@ const make = Effect.gen(function* () {
         record.homeProjectId,
         withRemoteAgentLock(
           record.threadId,
-          lifecycleTarget(record, options, true).pipe(
-            Effect.flatMap(({ current }) => settle(current, options)),
+          clearSettledStop(record).pipe(
+            Effect.andThen(lifecycleTarget(record, options, true)),
+            Effect.flatMap(({ current }) =>
+              settle(current, options).pipe(
+                Effect.catch((error) =>
+                  retireRefused(current, error).pipe(Effect.as({ archived: false })),
+                ),
+              ),
+            ),
           ),
         ),
+      ),
+    dismiss: (record, options) =>
+      write(record.homeProjectId, withRemoteAgentLock(record.threadId, dismiss(record, options))),
+    reassign: (record, managerId, options) =>
+      write(
+        record.homeProjectId,
+        withRemoteAgentLock(record.threadId, reassign(record, managerId, options)),
       ),
     send: (record, input) =>
       write(

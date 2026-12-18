@@ -680,7 +680,15 @@ const make = Effect.gen(function* () {
       owner.settledAt !== null ||
       agentManagerRole(project, owner) !== "standing"
     ) {
-      const detail = `Handoff blocked for ${workerId}. Recover manager ${creator} or escalate. No message sent.`;
+      const linked = owner
+        ? Option.none()
+        : yield* remote.get(creator).pipe(Effect.orElseSucceed(() => Option.none()));
+      const detail =
+        Option.isSome(linked) && isActiveManager(linked.value, sender.id)
+          ? `Handoff blocked for ${workerId}. Its manager ${creator} runs on a linked machine: message ${creator} instead. No message sent.`
+          : remoteCreator
+            ? `Handoff blocked for ${workerId}. Recover manager ${creator}, move the worker to another manager with cp_agent_reassign, or escalate. No message sent.`
+            : `Handoff blocked for ${workerId}. Recover manager ${creator} or escalate. No message sent.`;
       return yield* new ThreadSendFailedError({ cause: new Error(detail), detail });
     }
     return { thread: owner, workerId };

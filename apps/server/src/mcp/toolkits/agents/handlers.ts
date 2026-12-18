@@ -30,7 +30,11 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { verifiedRemoteManager } from "../../../agentMachines/remoteManager.ts";
 import { wrapPlacedManagerHandlers } from "./placedManagerClient.ts";
-import { AgentCreateLock, PlacedManagerAuthority, type ValidatedPlacedManager } from "./placedManagerAuthority.ts";
+import {
+  AgentCreateLock,
+  PlacedManagerAuthority,
+  type ValidatedPlacedManager,
+} from "./placedManagerAuthority.ts";
 import { McpServer } from "effect/unstable/ai";
 
 import { AgentAdmission } from "../../../agentMachines/admission.ts";
@@ -102,13 +106,15 @@ import {
 const isRemoteManager = (record: RemoteAgentRecord) =>
   "manager" in record && record.manager === true;
 
-type Manager = ValidatedPlacedManager | {
-  readonly invocation: McpInvocationContext.McpInvocationScope;
-  readonly environmentId: McpInvocationContext.McpInvocationScope["environmentId"];
-  readonly caller: OrchestrationThreadShell;
-  readonly project: OrchestrationProjectShell;
-  readonly role: AgentManagerRole;
-};
+type Manager =
+  | ValidatedPlacedManager
+  | {
+      readonly invocation: McpInvocationContext.McpInvocationScope;
+      readonly environmentId: McpInvocationContext.McpInvocationScope["environmentId"];
+      readonly caller: OrchestrationThreadShell;
+      readonly project: OrchestrationProjectShell;
+      readonly role: AgentManagerRole;
+    };
 
 const readFailed = (cause: unknown) =>
   new AgentToolFailedError({ detail: "Could not read this Project's threads.", cause });
@@ -192,24 +198,28 @@ export const makeAgentHandlers = Effect.gen(function* () {
     estimate?: AgentWorkloadEstimate,
     role?: "manager" | "standing" | "worker",
   ) =>
-    engine.dispatch(command, {
-      ...(estimate ? { agentEstimate: estimate } : {}),
-      ...(role ? { agentExecutionRole: role } : {}),
-    }).pipe(
-      Effect.catchCause((cause) => {
-        const error = Cause.findErrorOption(cause);
-        if (Option.isSome(error) && error.value._tag === "AgentCapacityDeferred")
-          return Effect.fail(capacityFailure(error.value.detail, capacityWake(error.value.detail)));
-        return Option.isSome(error) && isPreviouslyRejected(error.value)
-          ? Effect.fail(
-              new AgentToolFailedError({
-                detail: `${START_FAILED} An earlier call with this clientRequestId was rejected (${error.value.detail}). Use a new clientRequestId.`,
-                cause: error.value,
-              }),
-            )
-          : dispatchFailed(START_FAILED)(cause);
-      }),
-    );
+    engine
+      .dispatch(command, {
+        ...(estimate ? { agentEstimate: estimate } : {}),
+        ...(role ? { agentExecutionRole: role } : {}),
+      })
+      .pipe(
+        Effect.catchCause((cause) => {
+          const error = Cause.findErrorOption(cause);
+          if (Option.isSome(error) && error.value._tag === "AgentCapacityDeferred")
+            return Effect.fail(
+              capacityFailure(error.value.detail, capacityWake(error.value.detail)),
+            );
+          return Option.isSome(error) && isPreviouslyRejected(error.value)
+            ? Effect.fail(
+                new AgentToolFailedError({
+                  detail: `${START_FAILED} An earlier call with this clientRequestId was rejected (${error.value.detail}). Use a new clientRequestId.`,
+                  cause: error.value,
+                }),
+              )
+            : dispatchFailed(START_FAILED)(cause);
+        }),
+      );
 
   const localManager = Effect.fnUntraced(function* (threadId: ThreadId) {
     const caller = yield* snapshots.getThreadShellById(threadId).pipe(Effect.mapError(readFailed));
@@ -224,8 +234,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
       if (Option.isNone(sql) || project.value.assistant != null || caller.value.pinnedAt == null)
         return yield* new AgentsUnavailableError();
       const identity = yield* verifiedRemoteManager(sql.value, threadId);
-      if (!identity)
-        return yield* new AgentsUnavailableError();
+      if (!identity) return yield* new AgentsUnavailableError();
       role = "standing";
     }
     return { caller: caller.value, project: project.value, role };
@@ -268,7 +277,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
       ? manager.revalidate
       : requireCurrentManager(manager).pipe(
           Effect.provideService(McpInvocationContext.McpInvocationContext, manager.invocation),
-        )).pipe(
+        )
+    ).pipe(
       Effect.asVoid,
       Effect.mapError(
         () => new RemoteAgentError({ detail: "Agent management authority changed." }),
@@ -500,15 +510,19 @@ export const makeAgentHandlers = Effect.gen(function* () {
 
         const role = input.manager ? "manager" : input.standing ? "standing" : "worker";
         const pin = role !== "worker";
-        const roleConflict = () => new AgentToolFailedError({
-          detail: "Retry with the original agent role and clientRequestId.",
-        });
+        const roleConflict = () =>
+          new AgentToolFailedError({
+            detail: "Retry with the original agent role and clientRequestId.",
+          });
         let estimate = input.estimate;
         let retrying = false;
         let createdHere = false;
         let dispatchedTo: string | undefined;
         let namedWait: { machineId: string; peerProjectId: string | null } | undefined;
-        const planFor = Effect.fnUntraced(function* (manager: Manager, requested: string | undefined) {
+        const planFor = Effect.fnUntraced(function* (
+          manager: Manager,
+          requested: string | undefined,
+        ) {
           const { project } = manager;
           const baseModel =
             project.defaultModelSelection ?? (yield* resolveCoordinator(manager)).modelSelection;
@@ -813,7 +827,10 @@ export const makeAgentHandlers = Effect.gen(function* () {
               return yield* capacityFailure(plan.decision.detail, plan.decision.capacityDeferred);
             }
             if (named !== undefined)
-              namedWait ??= { machineId: plan.decision.machineId, peerProjectId: plan.peerProjectId };
+              namedWait ??= {
+                machineId: plan.decision.machineId,
+                peerProjectId: plan.peerProjectId,
+              };
             if (
               namedWait &&
               (plan.decision.machineId !== namedWait.machineId ||
@@ -1014,7 +1031,10 @@ export const makeAgentHandlers = Effect.gen(function* () {
           Effect.mapError((error) =>
             dispatchedTo && dispatchedTo !== LOCAL_AGENT_MACHINE && isCapacityWait(error)
               ? capacityFailure(
-                  error.detail + ". Linked thread " + threadId + " is still pending. Retry with the original clientRequestId if supplied.",
+                  error.detail +
+                    ". Linked thread " +
+                    threadId +
+                    " is still pending. Retry with the original clientRequestId if supplied.",
                   error.wake,
                 )
               : error,
@@ -1042,9 +1062,10 @@ export const makeAgentHandlers = Effect.gen(function* () {
           // The accepted start may itself have consumed the last headroom.
           if (plan.decision.kind === "rejected" && plan.decision.capacityDeferred !== true)
             return yield* new AgentToolFailedError({ detail: plan.decision.detail });
-          const target = plan.decision.kind === "placed"
-            ? { machineId: plan.decision.machineId, peerProjectId: plan.peerProjectId }
-            : plan.namedWait;
+          const target =
+            plan.decision.kind === "placed"
+              ? { machineId: plan.decision.machineId, peerProjectId: plan.peerProjectId }
+              : plan.namedWait;
           if (target?.machineId !== destination) return yield* stopped();
           if (record) {
             const latest = Option.getOrNull(yield* remote.get(threadId));
@@ -1063,7 +1084,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
               latest.handoff ||
               latest.inFlight?.messageId !== ids.messageId ||
               latest.inFlight.suppressed
-            ) return yield* stopped();
+            )
+              return yield* stopped();
           } else {
             // A committed Stop precedes the provider's session projection.
             if (Option.isSome(sql)) {
@@ -1084,7 +1106,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
               child.archivedAt != null ||
               child.settledAt != null ||
               child.session?.status === "stopped"
-            ) return yield* stopped();
+            )
+              return yield* stopped();
           }
           yield* requireCurrentManager(initial);
           return { ...accepted, created: false };
@@ -1108,9 +1131,13 @@ export const makeAgentHandlers = Effect.gen(function* () {
               return yield* awaitCreate(current).pipe(
                 Effect.timeoutOrElse({
                   duration: "6 seconds",
-                  orElse: () => Effect.fail(new AgentToolFailedError({
-                    detail: "Waiting for the original create timed out. Retry with the same clientRequestId.",
-                  })),
+                  orElse: () =>
+                    Effect.fail(
+                      new AgentToolFailedError({
+                        detail:
+                          "Waiting for the original create timed out. Retry with the same clientRequestId.",
+                      }),
+                    ),
                 }),
               );
             }),
@@ -1164,9 +1191,10 @@ export const makeAgentHandlers = Effect.gen(function* () {
             machine: record.machineLabel,
             ...(record.waitId || phase === "stale"
               ? {
-                  notice: record.waitId && !record.unreachableSince
-                    ? `Verify the original workspace on ${record.machineLabel} under Settings > Connections > Agent machines before resuming.`
-                    : `Waiting for ${record.machineLabel}. Wake or reconnect it, then open Settings > Connections > Agent machines to verify the original workspace and resume.`,
+                  notice:
+                    record.waitId && !record.unreachableSince
+                      ? `Verify the original workspace on ${record.machineLabel} under Settings > Connections > Agent machines before resuming.`
+                      : `Waiting for ${record.machineLabel}. Wake or reconnect it, then open Settings > Connections > Agent machines to verify the original workspace and resume.`,
                 }
               : {}),
           }));
@@ -1354,9 +1382,37 @@ export const makeAgentHandlers = Effect.gen(function* () {
       Effect.gen(function* () {
         const manager = yield* requireManager();
         const target = yield* requireTarget(manager, input.agent);
+        if (input.dismiss === true) {
+          if (manager.role !== "coordinator")
+            return yield* new AgentToolFailedError({
+              detail: "Only the Project coordinator can dismiss an agent.",
+            });
+          if (target.kind !== "remote")
+            return yield* new AgentToolFailedError({
+              detail: "Dismiss applies only to agents on linked machines. Stop or settle this one.",
+            });
+          yield* remote
+            .dismiss(target.record, lifecycleOptions(manager, false))
+            .pipe(Effect.mapError(toolFailed));
+          return {
+            threadId: ThreadId.make(target.record.threadId),
+            settled: true as const,
+            archived: false,
+            dismissed: true as const,
+            ...statusReminderFor(manager, target.record.threadId, "settled"),
+          };
+        }
         if (target.kind === "remote") {
           const { record } = target;
-          if (remoteSettlementBlocked(record))
+          // Already settled, by an earlier call or a Stop before it started.
+          if (record.state === "settled" || record.state === "lost")
+            return {
+              threadId: ThreadId.make(record.threadId),
+              settled: true as const,
+              archived: record.archiveConfirmed === true,
+            };
+          // An unconfirmed Stop is rechecked on the machine under the agent's lock.
+          if (remoteSettlementBlocked({ ...record, stoppingAt: null }))
             return yield* new AgentBusyError({ agent: input.agent, phase: "busy or on hold" });
           const settled = yield* remote
             .settle(record, lifecycleOptions(manager, input.archive === true))
@@ -1436,6 +1492,56 @@ export const makeAgentHandlers = Effect.gen(function* () {
           settled: true as const,
           archived: input.archive === true,
           ...statusReminderFor(manager, agent.id, "settled"),
+        };
+      }),
+
+    cp_agent_reassign: (input) =>
+      Effect.gen(function* () {
+        const manager = yield* requireManager();
+        if (manager.role !== "coordinator")
+          return yield* new AgentToolFailedError({
+            detail: "Only the Project coordinator can reassign an agent.",
+          });
+        const target = yield* requireTarget(manager, input.agent);
+        if (target.kind !== "remote")
+          return yield* new AgentToolFailedError({
+            detail:
+              "Only workers on linked machines can be reassigned. Message this worker with cp_agent_message, or stop it.",
+          });
+        const ref = input.manager.trim();
+        const sameRef = (id: string, title: string) =>
+          id === ref || title.localeCompare(ref, undefined, { sensitivity: "accent" }) === 0;
+        const linked = (yield* remote.find({ projectId: manager.project.id, ref })).filter(
+          (record) =>
+            record.manager === true &&
+            record.homeProjectId === manager.project.id &&
+            sameRef(record.threadId, record.title),
+        );
+        const snapshot = yield* snapshots.getShellSnapshot().pipe(Effect.mapError(readFailed));
+        const local = snapshot.threads.filter(
+          (thread) =>
+            thread.projectId === manager.project.id &&
+            thread.archivedAt == null &&
+            sameRef(thread.id, thread.title) &&
+            agentManagerRole(manager.project, thread) === "standing",
+        );
+        const candidates = [
+          ...local.map((thread) => ({ id: thread.id as string, linked: false })),
+          ...linked.map((record) => ({ id: record.threadId, linked: true })),
+        ];
+        if (candidates.length === 0) return yield* new AgentNotFoundError({ agent: ref });
+        if (candidates.length > 1) return yield* new AgentAmbiguousError({ agent: ref });
+        const next = candidates[0]!;
+        const updated = yield* remote
+          .reassign(target.record, next.id, {
+            ...lifecycleOptions(manager, false),
+            coordinatorId: manager.caller.id,
+            linked: next.linked,
+          })
+          .pipe(Effect.mapError(toolFailed));
+        return {
+          threadId: ThreadId.make(updated.threadId),
+          manager: ThreadId.make(updated.creatorThreadId),
         };
       }),
   });

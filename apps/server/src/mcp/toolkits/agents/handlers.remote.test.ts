@@ -61,6 +61,7 @@ import {
   AgentCreateResult,
   AgentListResult,
   AgentReadResult,
+  AgentReassignResult,
   AgentSettleResult,
   AgentStopResult,
   AgentsToolkit,
@@ -150,7 +151,12 @@ interface HarnessInput {
   readonly refusal?: string;
   readonly firstShortage?: "local" | "peer";
   readonly failPeerOn?: ReadonlyArray<"thread.create" | "thread.turn.start">;
+  /** Applies the destination's lifecycle guard: no thread, archived, or another incarnation. */
+  readonly peerLifecycleGuard?: boolean;
 }
+
+const LIFECYCLE_REFUSAL =
+  "Orchestration command invariant failed (thread.session.stop): The agent or its management authority changed before dispatch.";
 
 const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: HarnessInput) {
   const project = input.project ?? defaultProject;
@@ -220,6 +226,15 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
               ),
             ),
           );
+      }
+      if (input.peerLifecycleGuard && "agentLifecycle" in command && command.agentLifecycle) {
+        const thread = peer.threads.get(command.threadId);
+        if (
+          !thread ||
+          thread.archivedAt !== null ||
+          thread.createdAt !== command.agentLifecycle.createdAt
+        )
+          return Effect.fail(new PeerError({ kind: "turn-refused", detail: LIFECYCLE_REFUSAL }));
       }
       return peer.service.dispatch(machine, command);
     },
@@ -303,7 +318,8 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
         return Effect.sync(() => {
           commands.push(command);
           if (command.type === "thread.create") {
-            if (options?.agentExecutionRole) roles.set(command.threadId, options.agentExecutionRole);
+            if (options?.agentExecutionRole)
+              roles.set(command.threadId, options.agentExecutionRole);
             threads.set(
               command.threadId,
               homeThread(command.threadId, {
@@ -388,6 +404,8 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
       run(toolkit.handle("cp_agent_stop", params), AgentStopResult),
     settle: (params: Parameters<typeof toolkit.handle<"cp_agent_settle">>[1]) =>
       run(toolkit.handle("cp_agent_settle", params), AgentSettleResult),
+    reassign: (params: Parameters<typeof toolkit.handle<"cp_agent_reassign">>[1]) =>
+      run(toolkit.handle("cp_agent_reassign", params), AgentReassignResult),
   };
 });
 
@@ -462,13 +480,21 @@ describe("cp_agent_create placement", () => {
         refusal: unsafe,
         placement: placement({ mode: "balanced", machines: { mini } }, candidates),
       });
-      const waiting = yield* h.create({ ...pressureRequest, machine: "Mac Mini" }).pipe(Effect.forkChild);
+      const waiting = yield* h
+        .create({ ...pressureRequest, machine: "Mac Mini" })
+        .pipe(Effect.forkChild);
       yield* h.blocked;
       candidates[1] = { ...miniCandidate(), label: "Original destination" };
-      candidates.push({ ...miniCandidate(), id: "other", capacity: { ...miniCandidate().capacity, environmentId: "other" } });
+      candidates.push({
+        ...miniCandidate(),
+        id: "other",
+        capacity: { ...miniCandidate().capacity, environmentId: "other" },
+      });
       yield* TestClock.adjust("1 second");
       expect((yield* Fiber.join(waiting)).machineLabel).toBe("Original destination");
-      expect(yield* h.records).toMatchObject([{ machineId: "mini", peerProjectId: "peer-project" }]);
+      expect(yield* h.records).toMatchObject([
+        { machineId: "mini", peerProjectId: "peer-project" },
+      ]);
     }),
   );
 
@@ -479,7 +505,10 @@ describe("cp_agent_create placement", () => {
       const h = yield* makeHarness({
         caller: COORDINATOR_ID,
         refusal: unsafe,
-        placement: { ...placement({ mode: "balanced", machines: { mini } }, candidates), peerProjectIds },
+        placement: {
+          ...placement({ mode: "balanced", machines: { mini } }, candidates),
+          peerProjectIds,
+        },
       });
       const waiting = yield* h.create(pressureRequest).pipe(Effect.flip, Effect.forkChild);
       yield* h.blocked;
@@ -502,20 +531,35 @@ describe("cp_agent_create placement", () => {
       });
       const waiting = yield* h.create(pressureRequest).pipe(Effect.forkChild);
       yield* h.blocked;
-      for (const change of [{ machine: "local" }, { message: "different work" }, { manager: true }]) {
+      for (const change of [
+        { machine: "local" },
+        { message: "different work" },
+        { manager: true },
+      ]) {
         const duplicate = yield* Effect.flip(h.create({ ...pressureRequest, ...change }));
         expect(duplicate.message).toContain("in progress");
       }
       candidates[1] = miniCandidate();
       yield* TestClock.adjust("1 second");
       const first = yield* Fiber.join(waiting);
-      expect(yield* h.create(pressureRequest)).toMatchObject({ threadId: first.threadId, created: false });
+      expect(yield* h.create(pressureRequest)).toMatchObject({
+        threadId: first.threadId,
+        created: false,
+      });
       expect(h.attempts).toHaveLength(1);
       expect(h.commands).toEqual([]);
     }),
   );
 
-  for (const scenario of ["Stop", "approval", "manager", "expiry", "cancel", "shortage", "success"] as const) {
+  for (const scenario of [
+    "Stop",
+    "approval",
+    "manager",
+    "expiry",
+    "cancel",
+    "shortage",
+    "success",
+  ] as const) {
     it.effect("checks duplicate waiter after delayed successful dispatch: " + scenario, () =>
       Effect.gen(function* () {
         const started = yield* Deferred.make<void>();
@@ -530,14 +574,17 @@ describe("cp_agent_create placement", () => {
         });
         const owner = yield* h.create(pressureRequest).pipe(Effect.forkChild);
         yield* Deferred.await(started);
-        const waiter = yield* h.create({ ...pressureRequest }).pipe(Effect.result, Effect.forkChild);
+        const waiter = yield* h
+          .create({ ...pressureRequest })
+          .pipe(Effect.result, Effect.forkChild);
         const finishedBeforeReceipt = yield* Effect.gen(function* () {
           yield* TestClock.adjust("1 millis");
           expect(waiter.pollUnsafe()).toBeUndefined();
           const [record] = yield* h.records;
           if (!record) return yield* Effect.die("Missing successful placement");
           if (scenario === "Stop") yield* h.stop({ agent: record.threadId });
-          if (scenario === "approval") candidates[1] = miniCandidate(0, "no approved Project demand");
+          if (scenario === "approval")
+            candidates[1] = miniCandidate(0, "no approved Project demand");
           if (scenario === "shortage") candidates[1] = miniCandidate(0, MEMORY_SHORTAGE);
           if (scenario === "manager") h.threads.delete(COORDINATOR_ID);
           if (scenario === "cancel") yield* Fiber.interrupt(waiter);
@@ -555,15 +602,24 @@ describe("cp_agent_create placement", () => {
           else {
             expect(second._tag).toBe("Failure");
             if (second._tag === "Failure") {
-              if (scenario === "manager") expect(second.failure._tag).toBe("AgentsUnavailableError");
-              else expect(second.failure.message).toContain(
-                scenario === "expiry" ? "timed out" : scenario === "Stop" ? "stopped" : "no approved Project demand",
-              );
+              if (scenario === "manager")
+                expect(second.failure._tag).toBe("AgentsUnavailableError");
+              else
+                expect(second.failure.message).toContain(
+                  scenario === "expiry"
+                    ? "timed out"
+                    : scenario === "Stop"
+                      ? "stopped"
+                      : "no approved Project demand",
+                );
             }
           }
         }
         if (scenario === "expiry" || scenario === "cancel" || scenario === "success")
-          expect(yield* h.create(pressureRequest)).toMatchObject({ threadId: first.threadId, created: false });
+          expect(yield* h.create(pressureRequest)).toMatchObject({
+            threadId: first.threadId,
+            created: false,
+          });
         expect(h.attempts).toHaveLength(1);
         expect(h.commands).toEqual([]);
       }),
@@ -1148,8 +1204,13 @@ describe("cp_agent_create placement", () => {
 
   it.effect("rejects explicit standing false for a manager before planning", () =>
     Effect.gen(function* () {
-      const h = yield* makeHarness({ caller: COORDINATOR_ID, placement: placement({}, [localCandidate()]) });
-      const error = yield* Effect.flip(h.create({ title: "Audit", message: "go", manager: true, standing: false }));
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: placement({}, [localCandidate()]),
+      });
+      const error = yield* Effect.flip(
+        h.create({ title: "Audit", message: "go", manager: true, standing: false }),
+      );
       expect(error.message).toContain("must be pinned");
       expect(h.plans()).toBe(0);
       expect(h.commands).toEqual([]);
@@ -1283,7 +1344,10 @@ describe("cp_agent_create placement", () => {
       const h = yield* makeHarness({
         caller: STANDING_ID,
         threads: [homeThread("coordinator"), homeThread("standing", { pinnedAt: LONG_AGO })],
-        placement: placement({ mode: "balanced", machines: { mini } }, [localCandidate(), miniCandidate()]),
+        placement: placement({ mode: "balanced", machines: { mini } }, [
+          localCandidate(),
+          miniCandidate(),
+        ]),
       });
       yield* Effect.flip(
         h.create({ title: "Review", message: "go", manager: true, standing: true }),
@@ -2024,6 +2088,237 @@ describe("linked settlement authority", () => {
       expect(stopped).toMatchObject({ stopped: true, archived: false });
       expect(types(h.peer.commands)).toEqual(["thread.session.stop"]);
       expect((yield* h.records)[0]?.queuedSends).toEqual([]);
+    }),
+  );
+});
+
+describe("stuck linked agents", () => {
+  const sales = homeThread("sales", { title: "Sales", pinnedAt: LONG_AGO });
+  const formerManager = homeThread("former", {
+    title: "Former",
+    pinnedAt: LONG_AGO,
+    settledAt: LONG_AGO,
+  });
+  const setup = (caller: ThreadId = COORDINATOR_ID) =>
+    makeHarness({
+      caller,
+      peerLifecycleGuard: true,
+      threads: [homeThread("coordinator", { title: "Acme" }), sales, formerManager],
+      placement: placement({ mode: "local" }, [localCandidate()]),
+    });
+  const runningPeer = (id: string, overrides: Partial<OrchestrationThreadShell> = {}) =>
+    makePeerThread(id, {
+      session: {
+        threadId: ThreadId.make(id),
+        status: "running",
+        providerName: "codex",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        lastError: null,
+        updatedAt: LONG_AGO,
+      },
+      ...overrides,
+    });
+  const held = { lastPhase: "stale" as const, waitId: "remote-1:1", creatorThreadId: "former" };
+
+  it.effect("stops an agent whose machine no longer has its thread, and records it lost", () =>
+    Effect.gen(function* () {
+      const h = yield* setup();
+      yield* h.seedRecord(held);
+      expect(yield* h.stop({ agent: "remote-1" })).toEqual({
+        threadId: "remote-1",
+        stopped: true,
+        archived: false,
+      });
+      expect((yield* h.records)[0]).toMatchObject({
+        state: "lost",
+        endedAt: TEST_NOW,
+        stoppingAt: null,
+        waitId: null,
+      });
+      expect(yield* h.settle({ agent: "remote-1" })).toMatchObject({ settled: true });
+      expect(h.peer.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("keeps the refusal while the machine still runs the thread", () =>
+    Effect.gen(function* () {
+      const h = yield* setup();
+      yield* h.seedRecord({ ...held, state: "pending", createAttempted: true });
+      h.peer.threads.set("remote-1", runningPeer("remote-1", { createdAt: LONG_AGO }));
+      const error = yield* Effect.flip(h.stop({ agent: "remote-1" }));
+      expect(error).toMatchObject({ detail: LIFECYCLE_REFUSAL });
+      expect((yield* h.records)[0]).toMatchObject({ state: "pending", stoppingAt: null });
+    }),
+  );
+
+  it.effect("treats an agent that a Stop already settled as settled", () =>
+    Effect.gen(function* () {
+      const h = yield* setup();
+      yield* h.seedRecord({ state: "settled", endedAt: TEST_NOW, lastPhase: "starting" });
+      expect(yield* h.settle({ agent: "remote-1" })).toEqual({
+        threadId: "remote-1",
+        settled: true,
+        archived: false,
+      });
+      expect(h.peer.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("clears an unconfirmed Stop once the machine reports the thread idle", () =>
+    Effect.gen(function* () {
+      const h = yield* setup();
+      yield* h.seedRecord({ stoppingAt: TEST_NOW, lastPhase: "completed" });
+      h.peer.threads.set("remote-1", runningPeer("remote-1"));
+      yield* Effect.flip(h.settle({ agent: "remote-1" }));
+      expect((yield* h.records)[0]?.stoppingAt).toBe(TEST_NOW);
+      h.peer.state.reachable = false;
+      yield* Effect.flip(h.settle({ agent: "remote-1" }));
+      expect((yield* h.records)[0]?.stoppingAt).toBe(TEST_NOW);
+      h.peer.state.reachable = true;
+      h.peer.threads.set("remote-1", makePeerThread("remote-1"));
+      expect(yield* h.settle({ agent: "remote-1" })).toMatchObject({ settled: true });
+      expect(types(h.peer.commands)).toEqual(["thread.settle"]);
+      expect((yield* h.records)[0]).toMatchObject({ state: "settled", stoppingAt: null });
+    }),
+  );
+
+  it.effect("lets the coordinator dismiss a stale held agent without its machine", () =>
+    Effect.gen(function* () {
+      const h = yield* setup();
+      yield* h.seedRecord(held);
+      expect((yield* Effect.flip(h.settle({ agent: "remote-1" })))._tag).toBe("AgentBusyError");
+      h.peer.state.reachable = false;
+      expect(yield* h.settle({ agent: "remote-1", dismiss: true })).toEqual({
+        threadId: "remote-1",
+        settled: true,
+        archived: false,
+        dismissed: true,
+      });
+      expect((yield* h.records)[0]).toMatchObject({
+        state: "lost",
+        endedAt: TEST_NOW,
+        waitId: null,
+        stoppingAt: null,
+      });
+      expect(h.peer.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("never dismisses an agent with a queued result, a request in flight or live work", () =>
+    Effect.gen(function* () {
+      const queuedSends = [
+        {
+          messageId: "cp-remote-send:remote-1:result:r",
+          text: "Result",
+          replyTo: "coordinator",
+          queuedAt: TEST_NOW,
+        },
+      ];
+      const inFlight = {
+        messageId: "m",
+        replyTo: "former",
+        sentAt: TEST_NOW,
+        baselineTurnId: null,
+        suppressed: false,
+      };
+      for (const overrides of [{ queuedSends }, { inFlight }]) {
+        const h = yield* setup();
+        yield* h.seedRecord({ ...held, ...overrides });
+        const before = yield* h.records;
+        const error = yield* Effect.flip(h.settle({ agent: "remote-1", dismiss: true }));
+        expect(error).toMatchObject({ detail: expect.stringContaining("outstanding") });
+        expect(yield* h.records).toEqual(before);
+      }
+      const h = yield* setup();
+      yield* h.seedRecord(held);
+      h.peer.threads.set("remote-1", runningPeer("remote-1"));
+      const working = yield* Effect.flip(h.settle({ agent: "remote-1", dismiss: true }));
+      expect(working).toMatchObject({ detail: expect.stringContaining("still working") });
+      expect((yield* h.records)[0]?.state).toBe("open");
+    }),
+  );
+
+  it.effect("refuses Dismiss to a standing manager", () =>
+    Effect.gen(function* () {
+      const h = yield* setup(ThreadId.make("sales"));
+      yield* h.seedRecord({ ...held, creatorThreadId: "sales" });
+      const error = yield* Effect.flip(h.settle({ agent: "remote-1", dismiss: true }));
+      expect(error).toMatchObject({ detail: expect.stringContaining("coordinator") });
+      expect((yield* h.records)[0]?.state).toBe("open");
+    }),
+  );
+
+  it.effect("reassigns an orphaned linked worker so its new manager can settle it", () =>
+    Effect.gen(function* () {
+      const h = yield* setup();
+      yield* h.seedRecord({ creatorThreadId: "former", lastPhase: "completed" });
+      const asSales = yield* setup(ThreadId.make("sales"));
+      yield* asSales.seedRecord({ creatorThreadId: "former", lastPhase: "completed" });
+      expect((yield* Effect.flip(asSales.settle({ agent: "remote-1" })))._tag).toBe(
+        "NotYourAgentError",
+      );
+      expect(yield* h.reassign({ agent: "remote-1", manager: "Sales" })).toEqual({
+        threadId: "remote-1",
+        manager: "sales",
+      });
+      const [moved] = yield* h.records;
+      expect(moved).toMatchObject({ creatorThreadId: "sales" });
+      expect(moved && "creatorPlacement" in moved).toBe(false);
+      yield* asSales.seedRecord(moved!);
+      asSales.peer.threads.set("remote-1", makePeerThread("remote-1"));
+      expect(yield* asSales.settle({ agent: "remote-1" })).toMatchObject({ settled: true });
+    }),
+  );
+
+  it.effect("reassigns to an active linked manager and binds its placement", () =>
+    Effect.gen(function* () {
+      const h = yield* setup();
+      const lead = makeRecord({
+        threadId: "lead",
+        title: "Lead",
+        manager: true,
+        lastPhase: "running",
+        peerCreatedAt: TEST_NOW,
+      });
+      yield* h.seedRecord(lead);
+      yield* h.seedRecord({ creatorThreadId: "gone-manager" });
+      expect(yield* h.reassign({ agent: "remote-1", manager: "lead" })).toEqual({
+        threadId: "remote-1",
+        manager: "lead",
+      });
+      expect((yield* h.records).find((r) => r.threadId === "remote-1")).toMatchObject({
+        creatorThreadId: "lead",
+        creatorPlacement: {
+          createdAt: TEST_NOW,
+          peerCreatedAt: TEST_NOW,
+          machineId: "mini",
+          peerProjectId: "peer-project",
+        },
+      });
+      yield* h.seedRecord({ ...lead, lastPhase: "stale" });
+      expect(yield* Effect.flip(h.reassign({ agent: "remote-1", manager: "lead" }))).toMatchObject({
+        detail: expect.stringContaining("not an active manager"),
+      });
+    }),
+  );
+
+  it.effect("limits reassignment to the coordinator and to linked workers", () =>
+    Effect.gen(function* () {
+      const asSales = yield* setup(ThreadId.make("sales"));
+      yield* asSales.seedRecord({ creatorThreadId: "sales" });
+      expect(
+        yield* Effect.flip(asSales.reassign({ agent: "remote-1", manager: "Former" })),
+      ).toMatchObject({ detail: expect.stringContaining("coordinator") });
+      const h = yield* setup();
+      yield* h.seedRecord({ creatorThreadId: "former" });
+      expect((yield* Effect.flip(h.reassign({ agent: "remote-1", manager: "nobody" })))._tag).toBe(
+        "AgentNotFoundError",
+      );
+      expect(yield* Effect.flip(h.reassign({ agent: "sales", manager: "Former" }))).toMatchObject({
+        detail: expect.stringContaining("linked machines"),
+      });
+      expect((yield* h.records)[0]?.creatorThreadId).toBe("former");
     }),
   );
 });
