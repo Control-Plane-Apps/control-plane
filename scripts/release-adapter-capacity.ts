@@ -7,6 +7,9 @@ interface Snapshot {
   sampledAt: number;
   expiresAt: number;
   available: { bytes: number; millicores: number };
+  // Usage already excluded from available, attributed by the trusted host
+  // sampler to an exact acquisition. Never infer this from runner RSS.
+  accounted?: Readonly<Record<string, { bytes: number; millicores: number }>>;
   reason?: string;
 }
 
@@ -35,13 +38,23 @@ export function releaseCapacity(
       }
       if (action !== "acquire" || prior?.released) throw Error("Invalid or retired acquisition");
       if (prior) return { status: "done", acquisition };
-      const pending = db
-        .prepare("SELECT total(bytes) AS bytes,total(cpu) AS cpu FROM claims WHERE released=0")
-        .get()!;
+      const claims = db.prepare("SELECT token,bytes,cpu FROM claims WHERE released=0").all();
       const start = Date.now();
       const s = await sample(estimate);
       const now = Date.now();
-      const pendingBytes = Number(pending.bytes);
+      let pendingBytes = 0;
+      let pendingCpu = 0;
+      for (const claim of claims) {
+        const token = String(claim.token);
+        const usage =
+          s.accounted && Object.hasOwn(s.accounted, token) ? s.accounted[token] : undefined;
+        const matched =
+          usage && [usage.bytes, usage.millicores].every((n) => Number.isSafeInteger(n) && n >= 0)
+            ? usage
+            : undefined;
+        pendingBytes += Math.max(0, Number(claim.bytes) - (matched?.bytes ?? 0));
+        pendingCpu += Math.max(0, Number(claim.cpu) - (matched?.millicores ?? 0));
+      }
       const availableBytes = s.available.bytes;
       const evidence = { acquisition, pendingBytes, availableBytes };
       if (
@@ -66,7 +79,7 @@ export function releaseCapacity(
         };
       if (
         pendingBytes + estimate.bytes > availableBytes ||
-        Number(pending.cpu) + estimate.millicores > s.available.millicores
+        pendingCpu + estimate.millicores > s.available.millicores
       )
         return {
           ...evidence,

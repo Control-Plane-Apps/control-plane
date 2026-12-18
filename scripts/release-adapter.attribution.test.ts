@@ -11,7 +11,7 @@ const small = { bytes: GiB, millicores: 500 };
 const build = { bytes: 2 * GiB, millicores: 1000 };
 
 for (const dimension of ["bytes", "millicores"] as const) {
-  it("keeps unverified " + dimension + " charged until the phase releases", async () => {
+  it("credits only verified " + dimension + " for the matching live acquisition", async () => {
     const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "phase-attribution-"));
     try {
       const scope: Scope = {
@@ -36,11 +36,13 @@ for (const dimension of ["bytes", "millicores"] as const) {
         },
       };
       const available = { bytes: 3 * GiB, millicores: 1500 };
+      const accounted: Record<string, typeof small> = {};
       const reserve = releaseCapacity(NodePath.join(directory, "claims.sqlite"), async () => ({
         state: "admit",
         sampledAt: Date.now(),
         expiresAt: Date.now() + 5000,
         available,
+        accounted,
       }));
       const call = (
         phase: "build" | "prepareLinux",
@@ -58,7 +60,7 @@ for (const dimension of ["bytes", "millicores"] as const) {
             residentBytes: 0,
             incrementalBytes: peak.bytes,
           },
-          { ...peak, workload: "release." + phase },
+          { ...peak, workload: "release:" + phase },
         );
       };
       expect((await call("build", "first")).status).toBe("done");
@@ -70,8 +72,27 @@ for (const dimension of ["bytes", "millicores"] as const) {
         pendingBytes: build.bytes,
         reason: dimension === "bytes" ? "Insufficient memory" : "Insufficient CPU",
       });
+      accounted.unrelated = build;
+      accounted.first = { ...small, [dimension]: NaN };
+      expect((await call("prepareLinux", "second")).status).toBe("waiting");
+      accounted.first = { bytes: 0, millicores: 0, [dimension]: small[dimension] };
+      expect(await call("prepareLinux", "second")).toMatchObject({
+        status: "done",
+        pendingBytes: dimension === "bytes" ? GiB : build.bytes,
+      });
+      // Excess usage cannot offset another live claim, even by one unit.
+      accounted.first = { bytes: 4 * GiB, millicores: 2000 };
+      available[dimension] -= 1;
+      expect((await call("prepareLinux", "third")).status).toBe("waiting");
+      available[dimension] += 1;
       await call("build", "first", "release");
       expect(await call("prepareLinux", "third")).toMatchObject({
+        status: "done",
+        pendingBytes: small.bytes,
+      });
+      await call("prepareLinux", "second", "release");
+      await call("prepareLinux", "third", "release");
+      expect(await call("prepareLinux", "fourth")).toMatchObject({
         status: "done",
         pendingBytes: 0,
       });
