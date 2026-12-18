@@ -50,6 +50,7 @@ import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
 import {
   HostProcessEnvironment,
+  HostProcessHostname,
   HostProcessHomeDirectory,
   HostProcessPlatform,
 } from "@t3tools/shared/hostProcess";
@@ -460,6 +461,8 @@ const EngineLayer = withEngineDependencies(
   OrchestrationEngineLive.pipe(
     Layer.provideMerge(
       admissionLayer.pipe(
+        Layer.provide(Layer.succeed(HostProcessHostname, "fixture.invalid")),
+        Layer.provide(Layer.succeed(HostProcessEnvironment, {})),
         Layer.provide(
           Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(environmentId) }),
         ),

@@ -1,3 +1,4 @@
+import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { SqlitePersistenceMemory } from "../../../persistence/Layers/Sqlite.ts";
 import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
@@ -219,7 +220,11 @@ const makeHarness = Effect.fn("makeThreadsToolkitHarness")(function* (
         }),
       ]),
     );
+  const wakes = yield* Ref.make<readonly ProjectId[]>([]);
   const dependencies = Layer.mergeAll(
+    Layer.mock(AgentCompletionReactor)({
+      enqueueProject: (id) => Ref.update(wakes, (ids) => [...ids, id]),
+    }),
     options.reach?.layer ?? Layer.empty,
     Layer.mock(ProjectionSnapshotQuery)({
       getHandoffActivities: (id) =>
@@ -341,6 +346,7 @@ const makeHarness = Effect.fn("makeThreadsToolkitHarness")(function* (
   );
   return {
     commands,
+    wakes,
     backlog: (
       params: Parameters<typeof toolkit.handle<"cp_agent_submit_backlog">>[1],
       from: ThreadId,
@@ -585,6 +591,7 @@ describe("threads toolkit handlers", () => {
       yield* h.backlog({ assignments: [item(a), item("missing")] }, STANDING).pipe(Effect.flip);
       yield* h.backlog({ assignments: [item(a, [b]), item(b, [a])] }, STANDING).pipe(Effect.flip);
       expect(yield* phases.waiting(PROJECT_ID)).toHaveLength(0);
+      expect(yield* Ref.get(h.wakes)).toEqual([]);
       expect(yield* h.backlog(batch, STANDING)).toEqual({
         assignments: [
           { approvedPhaseId: b, status: "queued" },
@@ -602,6 +609,7 @@ describe("threads toolkit handlers", () => {
       yield* phases.stop(a, "Stopped");
       yield* h.backlog(batch, STANDING);
       expect(yield* phases.reason(a)).toBe("Stopped");
+      expect(yield* Ref.get(h.wakes)).toEqual([PROJECT_ID]);
       expect(yield* Ref.get(h.commands)).toHaveLength(0);
     }).pipe(Effect.provide(SqlitePersistenceMemory)),
   );

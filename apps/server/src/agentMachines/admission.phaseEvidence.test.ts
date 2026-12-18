@@ -548,6 +548,19 @@ it.effect("drains a 3.26 GiB build before a 256 MiB manager and a 1 GiB upload",
       expect(yield* admission.inspect("project", build)).toHaveProperty("reason", MEMORY_SHORTAGE);
       expect(yield* admission.inspect("project", upload)).toHaveProperty("reason", MEMORY_SHORTAGE);
       expect(yield* admission.reconcile(yield* sessionEvent("first", "idle"))).toBe(true);
+      // The approved next turn of the build worker can publish. A retry
+      // of its original create still cannot substitute another estimate.
+      expect(yield* admission.reserve("project", "first", "retry", upload)).toContain(
+        "original workload",
+      );
+      yield* sql.withTransaction(
+        refusalFor(admission, "project", "first", "approved-upload", undefined, upload),
+      );
+      expect(yield* sql`SELECT peak_bytes FROM agent_admission`).toEqual([
+        { peak_bytes: upload.bytes },
+      ]);
+      yield* admission.reconcile(yield* sessionEvent("first", "running"));
+      yield* admission.reconcile(yield* sessionEvent("first", "idle"));
       expect(yield* admission.inspect("project")).toMatchObject({ peak: initialDemand });
       expect(yield* admission.inspect("project", upload)).toMatchObject({
         peak: { bytes: upload.bytes },
