@@ -564,6 +564,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
             isRemoteManager(record) === (role === "manager");
           let replayLocal = false;
           let replayRemote = false;
+          let recoveredStart: RemoteAgentRecord | null = null;
 
           const createLocal = (note: string | undefined) =>
             createLock
@@ -761,6 +762,12 @@ export const makeAgentHandlers = Effect.gen(function* () {
                   return yield* new AgentToolFailedError({
                     detail: "The linked request is no longer pending.",
                   });
+                if (record.createAttempted !== false) {
+                  recoveredStart = yield* remote
+                    .recoverStart(record, ids.messageId)
+                    .pipe(Effect.mapError(toolFailed));
+                  if (recoveredStart) return { kind: "remote-retry" } as const;
+                }
                 recorded = record.machineId;
                 recordedProject = record.peerProjectId;
               } else {
@@ -949,7 +956,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
               const record = yield* Effect.uninterruptible(
                 remote.start(
                   request,
-                  reserved.record,
+                  recoveredStart ?? reserved.record,
                   manager.invocation === null ? undefined : recheckAuthority(manager),
                 ),
               ).pipe(

@@ -146,6 +146,7 @@ interface HarnessInput {
   readonly threads?: ReadonlyArray<OrchestrationThreadShell>;
   readonly placement: PlacementInputs;
   readonly peerHold?: boolean;
+  readonly loseStartReply?: boolean;
   readonly refusal?: string;
   readonly firstShortage?: "local" | "peer";
   readonly failPeerOn?: ReadonlyArray<"thread.create" | "thread.turn.start">;
@@ -191,6 +192,21 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
       if (command.type === "thread.turn.start") {
         started.push(estimate);
         attempts.push(command.commandId);
+        if (input.loseStartReply) {
+          peer.details.set(command.threadId, {
+            messages: [
+              {
+                ...command.message,
+                id: command.message.messageId,
+                createdAt: command.createdAt,
+                updatedAt: command.createdAt,
+                streaming: false,
+                turnId: null,
+              },
+            ],
+          });
+          return Effect.fail(new PeerError({ kind: "unreachable", detail: "reply lost" }));
+        }
         if (input.peerHold)
           return Effect.fail(
             new PeerError({ kind: "deferred", detail: "capacity controller: hold" }),
@@ -1548,6 +1564,28 @@ describe("cp_agent_create placement", () => {
       expect((yield* h.create(pressureRequest)).threadId).toBe(record.threadId);
       expect(new Set(h.attempts).size).toBe(1);
       expect(types(h.peer.commands)).toEqual(["thread.create", "thread.turn.start"]);
+    }),
+  );
+
+  it.effect("recovers a lost first turn reply before planning on a now full destination", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(3), miniCandidate()];
+      const request = { title: "Review", message: "go", clientRequestId: "lost", machine: "mini" };
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        loseStartReply: true,
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      yield* Effect.flip(h.create(request));
+      const pending = (yield* h.records)[0]!;
+      expect(pending.state).toBe("pending");
+      expect(pending.firstMessageId).toBe(h.attempts[0]);
+      candidates[1] = miniCandidate(0, "capacity controller: hold");
+      const result = yield* h.create(request);
+      expect(result.threadId).toBe(pending.threadId);
+      expect(h.plans()).toBe(1);
+      expect(h.attempts).toHaveLength(1);
+      expect((yield* h.records)[0]?.inFlight?.messageId).toBe(pending.firstMessageId);
     }),
   );
 

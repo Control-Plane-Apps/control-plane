@@ -853,7 +853,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         record = recovered;
         if (record.waitId) yield* notifyWait(record, record.waitId);
       }
-      if (record.createAttempted !== false && record.state === "pending") continue;
+      if (record.createAttempted !== false && record.state === "pending") {
+        if (!thread || thread.latestUserMessageAt === null || !record.firstMessageId) continue;
+        const recovered = yield* remote
+          .recoverStart(record, record.firstMessageId, snapshot.success)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (!recovered) continue;
+        record = recovered;
+      }
       const age = now - toMs(record.createdAt);
       if (thread === undefined) {
         if (record.state === "pending" && age < PENDING_LIMIT_MS) continue;

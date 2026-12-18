@@ -308,6 +308,46 @@ const finishedMessages = [
 ];
 
 describe("RemoteAgentBridge delivery", () => {
+  for (const scenario of ["accepted", "wrong message", "wrong sender", "Stop", "replacement"]) {
+    it.effect(`reconciles a pending first turn after a lost reply: ${scenario}`, () =>
+      Effect.gen(function* () {
+        const h = harness();
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const store = yield* RemoteAgentStore;
+            const pending = makeRecord({
+              state: "pending",
+              createAttempted: true,
+              firstMessageId: request().messageId,
+            });
+            const first = {
+              ...finishedMessages[0]!,
+              id: scenario === "wrong message" ? "different" : request().messageId,
+              source: {
+                kind: "agent",
+                threadId: scenario === "wrong sender" ? "other" : COORDINATOR,
+              },
+              createdAt: TEST_NOW,
+            };
+            yield* seed(h, pending, { latestTurn: completedTurn() }, [first, finishedMessages[1]!]);
+            if (scenario === "Stop")
+              h.detail.afterRead = store.put({ ...pending, stoppingAt: TEST_NOW });
+            if (scenario === "replacement")
+              h.detail.afterRead = store.put({ ...pending, createdAt: "other" });
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            const saved = Option.getOrThrow(yield* store.get("remote-1"));
+            expect(saved.inFlight).toBeNull();
+            expect(saved.state).toBe(scenario === "accepted" ? "open" : "pending");
+            expect(h.pushes()).toHaveLength(scenario === "accepted" ? 1 : 0);
+            expect(h.peer.commands).toEqual([]);
+          }),
+        );
+      }),
+    );
+  }
+
   for (const revokeBefore of ["thread.session.stop", "thread.archive"] as const) {
     it.effect(`holds the queue after partial Stop revocation before ${revokeBefore}`, () =>
       Effect.gen(function* () {
