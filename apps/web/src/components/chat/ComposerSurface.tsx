@@ -32,7 +32,7 @@ function Main({ className, ...props }: ComponentProps<"div">) {
     <div
       data-chat-composer-main-surface="true"
       className={cn(
-        "group relative z-10 rounded-(--r-composer) border border-(--chat-composer-outline) bg-(--composer) has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-ring group-has-data-[composer-banner-surface=attached]/composer-surface:rounded-t-none",
+        "group relative z-10 rounded-(--r-composer) border border-(--chat-composer-outline) bg-(--composer) group-has-data-[composer-banner-surface=attached]/composer-surface:rounded-t-none",
         className,
       )}
       {...props}
