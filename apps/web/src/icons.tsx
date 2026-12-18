@@ -781,3 +781,58 @@ export const WrenchIcon = /* @__PURE__ */ outline(
 export const XIcon = /* @__PURE__ */ outline("x", "M5.8 5.8 18.2 18.2M18.2 5.8 5.8 18.2");
 export { XIcon as X };
 export const ZapIcon = /* @__PURE__ */ outline("zap", "M14 2 4 14H11L10 22 20 10H13Z");
+
+// ChatGPT look icon set (design Icons.dc.html, 2026-12-18). New glyphs first,
+// then design names for glyphs that already exist under their Lucide names.
+export const AgentMessagesIcon = /* @__PURE__ */ outline(
+  "agent-messages",
+  "M15.25 9.75a5.5 5.5 0 1 1-2.45 10.43l-2.95.67.7-2.75a5.5 5.5 0 0 1 4.7-8.35ZM7.2 14.85l-3.7.9 1-3.5a6 6 0 1 1 10.9-5",
+);
+export const BrowserIcon = /* @__PURE__ */ outline(
+  "browser",
+  "M8.5 19H7.2C4.4 19 3 17.5 3 14.6V7.4C3 4.5 4.5 3 7.4 3h8.2C18.5 3 20 4.5 20 7.4v2.4M11.2 7.2h4.3M12.4 11.4l7.5 2.6-3.4 1.6-1.5 3.6z",
+);
+export const ToolsIcon = /* @__PURE__ */ outline(
+  "tools",
+  "M9 3.5v4M15 3.5v4M6.5 7.5h11v3a5.5 5.5 0 0 1-11 0ZM12 16v4.5",
+);
+export { ToolsIcon as PlugIcon };
+export const PullRequestIcon = /* @__PURE__ */ outline(
+  "pull-request",
+  pullPath,
+  "M18 17V9Q18 5 14 5H11",
+);
+export { PullRequestIcon as GitPullRequestIcon };
+export const MemoryIcon = /* @__PURE__ */ outline(
+  "memory",
+  "M12 3.75l8.5 4.5L12 12.75l-8.5-4.5ZM3.5 12.25l8.5 4.5 8.5-4.5M3.5 16.25l8.5 4.5 8.5-4.5",
+);
+export const RefreshIcon = /* @__PURE__ */ outline(
+  "refresh",
+  "M20 5V10H15M4 19V14H9M19.5 10A8 8 0 0 0 5.5 7.5M4.5 14A8 8 0 0 0 18.5 16.5",
+);
+export {
+  MessageCircleIcon as QuestionsIcon,
+  EyeIcon as ReadIcon,
+  SquarePenIcon as EditIcon,
+  TerminalIcon as CommandsIcon,
+  GlobeIcon as WebIcon,
+  ZapIcon as FastModeIcon,
+  SmartphoneIcon as PhoneIcon,
+  MonitorIcon as ComputerIcon,
+  MousePointerClickIcon as PickedElementIcon,
+  PaintbrushIcon as AnnotationIcon,
+  CircleAlertIcon as ProblemIcon,
+  ClockIcon as ScheduleIcon,
+  Undo2Icon as UndoIcon,
+  ArrowLeftRightIcon as ProviderSwitchedIcon,
+  Minimize2Icon as CompactedIcon,
+  FileDiffIcon as DiffIcon,
+  ListChecksIcon as StatusIcon,
+  ListTodoIcon as TasksIcon,
+  PlusIcon as AddIcon,
+  CheckIcon as DoneIcon,
+  XIcon as CloseIcon,
+  PanelRightIcon as SidePanelIcon,
+  SlidersHorizontalIcon as ComposerOptionsIcon,
+};
