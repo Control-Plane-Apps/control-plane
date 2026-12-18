@@ -1493,7 +1493,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         {...(fileDropHandlers ?? {})}
         className={cn(
           // Matches the thread row so unrendered rows never shift the list when they paint.
-          "list-none [content-visibility:auto] [contain-intrinsic-size:auto_1.875rem]",
+          "list-none [content-visibility:auto] [contain-intrinsic-size:auto_var(--thread-row-h)]",
           sortable?.isDragging && "relative z-20",
         )}
       >
@@ -1502,21 +1502,25 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           role="button"
           tabIndex={0}
           data-testid="sidebar-row-slim"
+          data-selected={props.isActive || isSelected || undefined}
           aria-description={SIDEBAR_TITLE_LABEL[titleState]}
           aria-busy={isRegeneratingTitle || undefined}
           aria-keyshortcuts={onMove ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
           className={cn(
             rowSurfaceClassName,
-            "flex items-center gap-2 pl-10 pr-2 workbench-sidebar-thread-type",
+            "flex items-center gap-2 pl-2.5 pr-2 workbench-sidebar-thread-type focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
           )}
           onClick={handleClick}
           onDoubleClick={handleDoubleClick}
           onKeyDown={handleKeyDown}
           onContextMenu={handleContextMenu}
         >
-          {titleState === "working" && <SidebarWorkingDot className="absolute left-5" />}
           {title}
           {thread.remoteAgent && <RemoteAgentBadge agent={thread.remoteAgent} />}
+          {titleState === "working" && <SidebarWorkingDot />}
+          {titleState === "finished" && (
+            <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-primary" />
+          )}
           {isRegeneratingTitle ? (
             <span role="status" className="sr-only">
               Regenerating title
@@ -1525,7 +1529,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           {sortable?.isDragging ? (
             dragDestination
           ) : (
-            <span className="relative ml-auto flex h-6 shrink-0 items-center justify-end">
+            <span className="relative ml-auto flex h-6 w-6 shrink-0 items-center justify-end">
               {variantAction === "unsnooze" ? (
                 !props.snoozeSupported ? null : (
                   <button
@@ -1950,11 +1954,14 @@ const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
           {props.project ? (
             <ProjectMark project={props.project} className="size-5 shrink-0" />
           ) : null}
-          {titleState === "working" && <SidebarWorkingDot />}
           <span className="workbench-sidebar-title min-w-0 flex-1 truncate" data-state={titleState}>
             {thread.title}
           </span>
           {thread.remoteAgent && <RemoteAgentBadge agent={thread.remoteAgent} />}
+          {titleState === "working" && <SidebarWorkingDot />}
+          {titleState === "finished" && (
+            <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-primary" />
+          )}
         </TooltipTrigger>
         <SidebarThreadTooltip
           thread={thread}

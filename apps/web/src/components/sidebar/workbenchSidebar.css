@@ -29,14 +29,13 @@
   font-weight: 500;
 }
 
-.workbench-sidebar-title[data-state="working"] {
+.workbench-sidebar-thread-type:is([data-selected], [aria-selected="true"], [aria-current="page"])
+  .workbench-sidebar-title {
   color: var(--text);
 }
 
-:is(.workbench-sidebar-title, .workbench-sidebar-project-title):is(
-  [data-state="needs-you"],
-  [data-state="finished"]
-) {
+.workbench-sidebar-title[data-state="needs-you"],
+.workbench-sidebar-project-title:is([data-state="needs-you"], [data-state="finished"]) {
   color: var(--text);
   font-weight: 700;
 }
