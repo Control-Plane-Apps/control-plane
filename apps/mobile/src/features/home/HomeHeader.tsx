@@ -7,7 +7,9 @@ import { NativeStackScreenOptions } from "../../native/StackHeader";
 import { useCallback, useMemo } from "react";
 import { Platform } from "react-native";
 
+import { isIPhone } from "../../lib/isIPhone";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
+import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
 import { useHardwareKeyboardCommand } from "../keyboard/hardwareKeyboardCommands";
 import {
   createClearFilterHeaderItem,
@@ -34,6 +36,8 @@ export function HomeHeader(props: {
   readonly onProjectChange: (projectKey: string | null) => void;
   readonly onOpenEnvironments: () => void;
   readonly onOpenSettings: () => void;
+  /** iPhone Main screen: the leading Usage button. */
+  readonly onOpenUsage?: () => void;
   /** Adds View Settled to the overflow menu. */
   readonly onOpenSettled?: () => void;
   readonly onStartNewTask: () => void;
@@ -220,8 +224,20 @@ function IosHomeHeader(props: HomeHeaderProps) {
         unstable_headerLeftItems: () =>
           showBack && props.onClearFilter
             ? [createClearFilterHeaderItem({ onPress: props.onClearFilter })]
-            : [],
+            : isIPhone && props.onOpenUsage
+              ? [
+                  withNativeGlassHeaderItem({
+                    type: "button",
+                    label: "",
+                    accessibilityLabel: "Usage",
+                    icon: { type: "sfSymbol", name: "gauge.with.dots.needle.33percent" },
+                    identifier: "home-usage",
+                    onPress: props.onOpenUsage,
+                  }),
+                ]
+              : [],
         unstable_headerRightItems: () =>
+          // The iPhone Main screen searches from its bottom pill, so its header keeps More only.
           createHomeListHeaderItems({
             projectPlans,
             filterIcon: hasCustomListOptions
@@ -231,7 +247,7 @@ function IosHomeHeader(props: HomeHeaderProps) {
             onFocusSearch: props.onStartSearch,
             onOpenSettings: props.onOpenSettings,
             ...(props.onOpenSettled ? { onOpenSettled: props.onOpenSettled } : {}),
-          }),
+          }).slice(0, isIPhone ? 1 : undefined),
       }}
     />
   );

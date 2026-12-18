@@ -204,6 +204,12 @@ export function HomeRouteScreen() {
               params: { screen: "Settings" },
             })
           }
+          onOpenUsage={() =>
+            navigation.navigate("SettingsSheet", {
+              screen: "SettingsContent",
+              params: { screen: "SettingsUsage" },
+            })
+          }
           // Android also keeps the Tasks Settled shelf on Home; Project agents list only on the Settled screen.
           onOpenSettled={() => navigation.navigate("Settled")}
           onSearchQueryChange={setSearchQuery}
@@ -222,6 +228,7 @@ export function HomeRouteScreen() {
             })
           }
           searchOpen={searchOpen}
+          onStartSearch={() => setSearchOpen(true)}
           onCloseSearch={() => {
             setSearchOpen(false);
             setSearchQuery("");

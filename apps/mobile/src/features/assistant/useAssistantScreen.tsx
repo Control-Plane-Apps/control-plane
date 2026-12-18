@@ -11,24 +11,38 @@ import type {
   NativeStackHeaderItemMenu,
 } from "@react-navigation/native-stack";
 import type { OrchestrationThread, ThreadId } from "@t3tools/contracts";
-import { useCallback, useMemo, type ReactNode } from "react";
+import { statusKindSince } from "@t3tools/contracts";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
 import type { AndroidHeaderAction } from "../../components/AndroidScreenHeader";
 import { isIPhone } from "../../lib/isIPhone";
 import { useEnvironmentServerConfig, useProjects } from "../../state/entities";
+import { PhoneSideMenu } from "../layout/PhoneSideMenu";
+import { ProjectMark } from "../../components/ProjectMark";
+import { formatElapsed } from "../status/projectStatus.logic";
+import { AssistantMark } from "./AssistantMark";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
 import { AssistantBoardSections } from "./AssistantBoardSections";
-import { AssistantAskCards, AssistantOverview } from "./AssistantScreenParts";
+import {
+  AssistantAskCards,
+  AssistantOverview,
+  AssistantToday,
+  ShowEarlierChatsButton,
+  type AssistantTodayRow,
+} from "./AssistantScreenParts";
 import {
   anchorAskCards,
+  assistantGreeting,
   assistantOverviewVisible,
+  splitEarlierEntries,
+  startOfLocalDay,
   withoutAskActivities,
   latestAssistantBrief,
   withoutAnsweredMessages,
 } from "./assistantScreen.logic";
 import { useMobileStatusOverview } from "./useMobileNeedsYou";
-import { useNeedsYouActions } from "./useNeedsYouActions";
+import { useNeedsYouActions, useOpenThread } from "./useNeedsYouActions";
 
 // Fork-owned. Turns the thread screen into the iPhone Assistant when the open
 // thread is the cross-Project Assistant's coordinator: its compact header,
@@ -44,6 +58,12 @@ export interface AssistantScreen<E> {
   ) => ReactNode;
   readonly composerPlaceholder: string;
   readonly iosRightItems: ReadonlyArray<NativeStackHeaderItem>;
+  /** iPhone: the leading menu button that opens `menu`. */
+  readonly iosLeftItems: ReadonlyArray<NativeStackHeaderItem>;
+  /** iPhone: the Assistant menu drawer, mounted once by the thread screen. */
+  readonly menu: ReactNode;
+  /** iPhone: the screen shows the Assistant / Main screen tab bar under the composer. */
+  readonly showTabBar: boolean;
   readonly androidActions: ReadonlyArray<AndroidHeaderAction>;
 }
 
@@ -90,7 +110,7 @@ export function useAssistantScreen<
     () => (active && detail !== null ? collectAskCards(detail.activities, detail.messages) : []),
     [active, detail],
   );
-  const feed = useMemo(
+  const fullFeed = useMemo(
     () =>
       active
         ? withoutAskActivities(
@@ -100,7 +120,21 @@ export function useAssistantScreen<
         : input.feed,
     [active, askCards, input.feed],
   );
+  // The iPhone Assistant opens on today; earlier days wait behind "Show earlier chats".
+  const now = useMinuteNowWhile(active);
+  const todayStart = startOfLocalDay(now);
+  const [showEarlier, setShowEarlier] = useState(false);
+  const split = useMemo(
+    () =>
+      active && isIPhone && !showEarlier
+        ? splitEarlierEntries(fullFeed, todayStart)
+        : { today: fullFeed, earlierCount: 0 },
+    [active, fullFeed, showEarlier, todayStart],
+  );
+  const feed = split.today;
   const anchoredCards = useMemo(() => anchorAskCards(feed, askCards), [askCards, feed]);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const openThread = useOpenThread();
 
   const seeAllNeedsYou = useCallback(() => {
     if (environmentId === null) return;
@@ -210,8 +244,105 @@ export function useAssistantScreen<
         : []),
       { accessibilityLabel: "Assistant settings", icon: "gearshape", onPress: openSettings },
     ];
-    return { iosRightItems, androidActions };
+    if (isIPhone) {
+      // Boards Main and Phone-Assistant-Chat: the menu on the left, the count of
+      // what needs the user on the right.
+      iosRightItems.splice(
+        0,
+        iosRightItems.length,
+        withNativeGlassHeaderItem<NativeStackHeaderItemButton>({
+          type: "button",
+          label: inputCount > 0 ? String(inputCount) : "",
+          accessibilityLabel: inputCount > 0 ? `Overview, ${inputCount} need you` : "Overview",
+          ...(inputCount > 0 ? {} : { icon: { type: "sfSymbol" as const, name: "tray" } }),
+          identifier: "assistant-needs-you",
+          width: 44,
+          onPress: seeAllNeedsYou,
+        }),
+      );
+    }
+    const iosLeftItems: NativeStackHeaderItem[] = isIPhone
+      ? [
+          withNativeGlassHeaderItem<NativeStackHeaderItemButton>({
+            type: "button",
+            label: "",
+            accessibilityLabel: "Assistant menu",
+            icon: { type: "sfSymbol", name: "line.3.horizontal" },
+            identifier: "assistant-menu",
+            onPress: () => setMenuOpen(true),
+          }),
+        ]
+      : [];
+    return { iosRightItems, iosLeftItems, androidActions };
   }, [canSchedule, inputCount, openSchedules, openSettings, seeAllNeedsYou]);
+
+  const menu = useMemo(
+    () =>
+      !active || !isIPhone ? null : (
+        <PhoneSideMenu
+          open={menuOpen}
+          onClose={() => setMenuOpen(false)}
+          title="Assistant"
+          mark={<AssistantMark size={26} />}
+          actions={[
+            { key: "summary", label: "Summary", icon: "status", onPress: seeAllNeedsYou },
+            ...(canSchedule
+              ? [
+                  {
+                    key: "schedules",
+                    label: "Schedules",
+                    icon: "schedule" as const,
+                    onPress: openSchedules,
+                  },
+                ]
+              : []),
+            {
+              key: "settings",
+              label: "Assistant settings",
+              icon: "settings",
+              onPress: openSettings,
+            },
+          ]}
+        />
+      ),
+    [active, canSchedule, menuOpen, openSchedules, openSettings, seeAllNeedsYou],
+  );
+
+  const todayRows = useMemo<AssistantTodayRow[]>(() => {
+    if (!active || !isIPhone) return [];
+    const rows: AssistantTodayRow[] = overview.moves.map((move) => {
+      const { board, status } = move;
+      const direct = move.via === board.environmentId && !board.stale;
+      return {
+        key: JSON.stringify([board.environmentId, board.projectId, status.id]),
+        title: status.title,
+        detail: status.action && status.action !== status.title ? status.action : status.summary,
+        age: formatElapsed(statusKindSince(status), now),
+        icon: (
+          <ProjectMark
+            projectId={board.projectId}
+            projectTitle={board.projectTitle}
+            mark={board.mark}
+            size={26}
+          />
+        ),
+        onPress: () =>
+          direct ? openThread(board.environmentId, board.coordinatorThreadId) : seeAllNeedsYou(),
+      };
+    });
+    const questions = overview.decisions.length;
+    if (questions > 0) {
+      rows.push({
+        key: "questions",
+        title: questions === 1 ? "1 question" : `${questions} questions`,
+        detail: "Waiting on you",
+        age: "",
+        icon: <AssistantMark size={26} />,
+        onPress: seeAllNeedsYou,
+      });
+    }
+    return rows;
+  }, [active, now, openThread, overview.decisions.length, overview.moves, seeAllNeedsYou]);
 
   const hasConversation = feed.some(
     (entry) => entry.type === "message" && entry.message?.role === "assistant",
@@ -224,15 +355,36 @@ export function useAssistantScreen<
     hasEnvironment: environmentId !== null,
     detailLoaded: detail !== null,
   });
-  const listHeader = useMemo(
-    () =>
-      !showOverview ? null : (
-        <AssistantOverview brief={hasConversation ? null : brief} workingOn={workingOn}>
-          <AssistantBoardSections overview={overview} actions={actions} />
-        </AssistantOverview>
-      ),
-    [actions, showOverview, brief, hasConversation, overview, workingOn],
-  );
+  const earlierCount = split.earlierCount;
+  const listHeader = useMemo(() => {
+    if (!showOverview) return null;
+    if (isIPhone) {
+      const earlier =
+        earlierCount > 0 ? <ShowEarlierChatsButton onPress={() => setShowEarlier(true)} /> : null;
+      if (hasConversation) return earlier;
+      return (
+        <>
+          {earlier}
+          <AssistantToday greeting={assistantGreeting(new Date(now).getHours())} rows={todayRows} />
+        </>
+      );
+    }
+    return (
+      <AssistantOverview brief={hasConversation ? null : brief} workingOn={workingOn}>
+        <AssistantBoardSections overview={overview} actions={actions} />
+      </AssistantOverview>
+    );
+  }, [
+    actions,
+    showOverview,
+    brief,
+    earlierCount,
+    hasConversation,
+    now,
+    overview,
+    todayRows,
+    workingOn,
+  ]);
   if (!active) return null;
   return {
     feed,
@@ -240,6 +392,20 @@ export function useAssistantScreen<
     renderEntryAccessory,
     composerPlaceholder: "Ask anything",
     iosRightItems: header.iosRightItems,
+    iosLeftItems: header.iosLeftItems,
+    menu,
+    showTabBar: isIPhone,
     androidActions: header.androidActions,
   };
+}
+
+/** A minute clock that only ticks while `enabled`, so other threads never re-render on it. */
+function useMinuteNowWhile(enabled: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!enabled) return;
+    const interval = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(interval);
+  }, [enabled]);
+  return now;
 }
