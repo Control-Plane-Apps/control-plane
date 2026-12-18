@@ -1,4 +1,6 @@
 import { AssistantLinkedBrief } from "../assistant/AssistantLinkedBrief";
+import { ChatLoadingLines } from "../connection/ChatLoadingLines";
+import type { ChatLoadingLinesVariant } from "../connection/chatLoadingPresentation";
 import { useScaledTextRole } from "../settings/appearance/useScaledTextRole";
 import {
   WorktreeWorkingHeader,
@@ -331,6 +333,8 @@ export interface ThreadFeedProps {
   ) => ReactNode;
   /** Rendered after the last row, inside the scroll content. */
   readonly footer?: ReactElement | null;
+  /** Loading lines: "fill" stands in for a chat with nothing cached, "tail" follows the last message. */
+  readonly loadingLines?: ChatLoadingLinesVariant | null;
 }
 
 type ThreadMessageForQuote = Extract<ThreadFeedEntry, { type: "message" }>["message"];
@@ -3557,6 +3561,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                   <>
                     {renderResults(null)}
                     {props.footer}
+                    {props.loadingLines === "tail" ? <ChatLoadingLines variant="tail" /> : null}
                   </>
                 }
                 contentContainerStyle={{
@@ -3579,6 +3584,21 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                   bottomInset={bottomContentInset}
                   horizontalPadding={horizontalPadding}
                 />
+              </View>
+            ) : null}
+            {props.loadingLines === "fill" ? (
+              <View
+                pointerEvents="none"
+                className="bg-thread-canvas"
+                style={[
+                  StyleSheet.absoluteFill,
+                  {
+                    paddingTop: anchorTopInset + 12,
+                    paddingHorizontal: contentHorizontalPadding,
+                  },
+                ]}
+              >
+                <ChatLoadingLines variant="fill" />
               </View>
             ) : null}
             <VideoPreviewModal

@@ -446,7 +446,7 @@ function NewMessagesDot() {
   return (
     <View
       pointerEvents="none"
-      className="absolute top-[5px] right-[5px] size-[13px] rounded-full border-2 border-card bg-info-accent"
+      className="absolute top-[5px] right-[5px] size-[13px] rounded-full border-2 border-thread-canvas bg-new-messages-dot"
     />
   );
 }
