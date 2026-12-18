@@ -19,7 +19,7 @@ describe("appearancePreferences", () => {
       terminalFontSize: null,
       codeFontSize: null,
       codeWordBreak: false,
-      uiFont: "inter",
+      uiFont: "system",
     });
   });
 
@@ -67,7 +67,7 @@ describe("appearancePreferences", () => {
   });
 
   it("defaults to Inter and preserves explicitly selected fonts", () => {
-    expect(resolveAppearancePreferences({}).uiFont).toBe("inter");
+    expect(resolveAppearancePreferences({}).uiFont).toBe("system");
     expect(resolveAppearancePreferences({ uiFont: "dm-sans" }).uiFont).toBe("dm-sans");
     expect(resolveAppearance(resolveAppearancePreferences({ uiFont: "system" })).uiFont).toBe(
       "system",

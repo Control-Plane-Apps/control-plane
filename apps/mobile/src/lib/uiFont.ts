@@ -15,8 +15,10 @@ const DM_SANS_FAMILIES = {
   bold: "DMSans-Medium",
 } as const;
 
+// The ChatGPT look uses the platform font (SF on iOS) by default. A stored
+// Inter or DM Sans choice is kept.
 export function normalizeUiFont(value: unknown): UiFont {
-  return value === "dm-sans" || value === "system" ? value : "inter";
+  return value === "dm-sans" || value === "inter" ? value : "system";
 }
 
 export function resolveUiFontFamilies(

@@ -7,8 +7,8 @@ import { SettingsSection } from "../../components/SettingsSection";
 import { useAppearancePreferences } from "../AppearancePreferencesProvider";
 
 const FONT_OPTIONS: ReadonlyArray<{ readonly value: UiFont; readonly label: string }> = [
-  { value: "inter", label: "Inter" },
   { value: "system", label: "System" },
+  { value: "inter", label: "Inter" },
   { value: "dm-sans", label: "DM Sans" },
 ];
 
