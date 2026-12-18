@@ -7,6 +7,7 @@ import {
   type ReactNode,
   useContext,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -80,7 +81,7 @@ export function ComposerEffortHeader(props: {
       >
         {hasEffort ? (
           <>
-            <span className="text-base leading-[22px] font-medium text-(--agent-text)">
+            <span className="text-base leading-[22px] font-medium text-(--link)">
               {props.effortLabel}
             </span>
             <span className="flex min-w-0 max-w-full items-center gap-[3px] text-sm leading-5 text-(--text-2)">
@@ -122,7 +123,7 @@ export function ComposerHeaderToggle(props: {
       aria-pressed={props.pressed}
       disabled={props.disabled}
       onClick={props.onToggle}
-      className={cn(iconButton, props.pressed && "text-(--agent-text) hover:text-(--agent-text)")}
+      className={cn(iconButton, props.pressed && "text-(--link) hover:text-(--link)")}
     >
       {props.children}
     </button>
@@ -209,7 +210,7 @@ export function ComposerEffortSlider(props: {
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onKeyDown={onKeyDown}
-        className="relative h-[26px] w-full touch-none rounded-full bg-(--surface-3) outline-none focus-visible:ring-2 focus-visible:ring-ring aria-disabled:opacity-55"
+        className="relative h-[26px] w-full touch-none rounded-full bg-(--selected) outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--link)/50 aria-disabled:opacity-55"
       >
         <span
           aria-hidden="true"
@@ -223,7 +224,7 @@ export function ComposerEffortSlider(props: {
               aria-hidden="true"
               className={cn(
                 "absolute top-[11px] size-1 -translate-x-1/2 rounded-full",
-                index < selectedIndex ? "bg-white/55" : "bg-(--text-3)/45",
+                index < selectedIndex ? "bg-white/55" : "bg-(--ink-25)",
               )}
               style={{ left: stopLeft(index) }}
             />
@@ -281,7 +282,7 @@ export function ComposerSettingSegments(props: {
             value={props.value}
             disabled={props.disabled}
             onChange={(event) => props.onChange(event.target.value)}
-            className="h-7 max-w-full rounded-[14px] bg-(--bubble) px-2.5 text-[13px] text-(--text)"
+            className="h-7 max-w-full rounded-(--r-segment) bg-(--surface-3) px-2.5 text-[13px] text-(--text)"
           >
             {props.options.map((option) => (
               <option
@@ -300,7 +301,7 @@ export function ComposerSettingSegments(props: {
           role="group"
           aria-label={props.label}
           className={cn(
-            "flex w-max shrink-0 rounded-[14px] bg-(--bubble) p-0.5",
+            "flex w-max shrink-0 rounded-(--r-segment) bg-(--surface-3) p-0.5",
             useSelect && "invisible absolute inset-y-0 right-0",
           )}
         >
@@ -309,7 +310,7 @@ export function ComposerSettingSegments(props: {
               key={option.id}
               type="button"
               aria-pressed={props.value === option.id}
-              className="h-6 whitespace-nowrap rounded-xl px-3 text-[13px] leading-6 text-(--text-2) hover:text-(--text) aria-pressed:bg-(--surface) aria-pressed:text-(--text) aria-pressed:shadow-[0_1px_3px_rgba(0,0,0,0.12)] disabled:opacity-55"
+              className="h-6 whitespace-nowrap rounded-(--r-segment-item) px-3 text-[13px] leading-6 text-(--text-2) hover:text-(--text) aria-pressed:bg-(--composer) aria-pressed:text-(--text) aria-pressed:shadow-(--shadow-toggle) disabled:opacity-55"
               disabled={props.disabled || props.disabledOptions?.includes(option.id)}
               aria-label={option.label}
               aria-description={option.description}
@@ -328,7 +329,9 @@ const row =
   "relative flex h-9 w-full min-w-0 items-center gap-1.5 rounded-[10px] px-2.5 text-left text-sm text-(--text) hover:bg-(--hover) focus-within:outline-2 focus-within:outline-ring disabled:hover:bg-transparent";
 const labelClass = "flex-1 shrink-0";
 const valueClass = "min-w-0 truncate text-(--text-2)";
-const chevron = <ChevronRightIcon aria-hidden="true" className="size-[13px] shrink-0 text-(--text-3)" />;
+const chevron = (
+  <ChevronRightIcon aria-hidden="true" className="size-[13px] shrink-0 text-(--text-3)" />
+);
 const selectClass =
   "absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default";
 
@@ -353,19 +356,24 @@ export function ComposerSettings(props: {
   const currentCheckoutLabel = checkout?.currentWorktree
     ? "Current worktree"
     : resolveEnvModeLabel("local");
-  const nav: ComposerSettingsNav = {
-    view: props.view,
-    modelLabel: props.modelLabel,
-    modelDisabled: Boolean(props.modelDisabled) && !props.onSetupProvider,
-    setupLabel: props.onSetupProvider ? "Open provider settings" : null,
-    onOpenModel: props.onSetupProvider
-      ? () => {
-          props.onClose();
-          props.onSetupProvider?.();
-        }
-      : props.onOpenModel,
-    onOpenSettings: props.onOpenSettings,
-  };
+  const { view, modelLabel, modelDisabled, onSetupProvider, onClose, onOpenModel, onOpenSettings } =
+    props;
+  const nav = useMemo<ComposerSettingsNav>(
+    () => ({
+      view,
+      modelLabel,
+      modelDisabled: Boolean(modelDisabled) && !onSetupProvider,
+      setupLabel: onSetupProvider ? "Open provider settings" : null,
+      onOpenModel: onSetupProvider
+        ? () => {
+            onClose();
+            onSetupProvider();
+          }
+        : onOpenModel,
+      onOpenSettings,
+    }),
+    [view, modelLabel, modelDisabled, onSetupProvider, onClose, onOpenModel, onOpenSettings],
+  );
 
   if (props.view === "effort") {
     return (

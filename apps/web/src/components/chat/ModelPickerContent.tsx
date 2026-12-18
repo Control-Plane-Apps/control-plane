@@ -839,7 +839,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         >
           <div
             className={cn(
-              "flex min-h-0 flex-1 flex-col overflow-hidden bg-(--surface)",
+              "flex min-h-0 flex-1 flex-col overflow-hidden bg-(--composer)",
               showSidebar && "border-l border-(--border)",
             )}
           >
@@ -852,9 +852,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                   inputClassName="rounded-none bg-transparent text-sm placeholder:text-(--text-3)"
                   placeholder="Search models"
                   showTrigger={false}
-                  startAddon={
-                    <SearchIcon className="me-1 size-[18px] shrink-0 text-(--text-3)" />
-                  }
+                  startAddon={<SearchIcon className="me-1 size-[18px] shrink-0 text-(--text-3)" />}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   onKeyDown={(e) => {

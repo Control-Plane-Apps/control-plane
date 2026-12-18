@@ -279,7 +279,11 @@ export function shouldRenderTraitsControls(input: {
 type SelectDescriptor = Extract<ProviderOptionDescriptor, { type: "select" }>;
 type BooleanDescriptor = Extract<ProviderOptionDescriptor, { type: "boolean" }>;
 
-const NON_EFFORT_SELECT_IDS: ReadonlySet<string> = new Set(["contextWindow", "agent", "serviceTier"]);
+const NON_EFFORT_SELECT_IDS: ReadonlySet<string> = new Set([
+  "contextWindow",
+  "agent",
+  "serviceTier",
+]);
 
 /**
  * Fast mode is a boolean on Claude and Cursor and a Standard/Fast service tier
@@ -294,7 +298,11 @@ export function resolveFastModeToggle(input: {
       const enabled = descriptor.currentValue === true;
       return { descriptorId: descriptor.id, enabled, next: !enabled };
     }
-    if (input.provider === "codex" && descriptor.id === "serviceTier" && descriptor.type === "select") {
+    if (
+      input.provider === "codex" &&
+      descriptor.id === "serviceTier" &&
+      descriptor.type === "select"
+    ) {
       const currentValue = getProviderOptionCurrentValue(descriptor);
       const fastTier = descriptor.options.find(({ label }) => label === "Fast");
       if (!fastTier || (currentValue !== "default" && currentValue !== fastTier.id)) continue;
