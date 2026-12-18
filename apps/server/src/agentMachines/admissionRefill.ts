@@ -65,7 +65,6 @@ type Claim = {
   readonly peak_bytes: number;
   readonly peak_millicores: number;
 };
-type Ticket = { readonly requestId?: string };
 export const CapacityMeasurement = Context.Reference<{ value?: string } | undefined>(
   "t3/agentMachines/CapacityMeasurement",
   { defaultValue: () => undefined },
@@ -78,6 +77,10 @@ export const isReportedWait = (reason: string) =>
     "capacity controller: drain",
     "capacity controller unavailable",
   ].includes(reason);
+type Ticket = {
+  readonly requestId?: string;
+  readonly linked?: { key: string; projectId: string; expiresAt: number };
+};
 export const RefillTicket = Context.Reference<Ticket | undefined>("t3/agentMachines/RefillTicket", {
   defaultValue: () => undefined,
 });
@@ -90,17 +93,48 @@ const claimId = (claim: Claim) => JSON.stringify([claim.thread_id, claim.request
 function makeDrainQueue() {
   const waiting = new Map<Ticket, { demand: Demand; incumbents: Set<string> }>();
   const phases = new Map<string, Ticket>();
+  const peers = new Map<string, Ticket>();
+  // A linked home polls every 15 seconds when idle with up to 20% jitter.
+  // Missed renewals must not leave a drain behind after Stop or disconnection.
+  const linked = (homeId: string, projectId: string, requestId: string, now: number): Ticket => {
+    const key = JSON.stringify([homeId, projectId, requestId]);
+    const ticket = peers.get(key);
+    const expiresAt = now + 2 * 18_000;
+    if (ticket?.linked && ticket.linked.expiresAt > now) {
+      ticket.linked.expiresAt = expiresAt;
+      return ticket;
+    }
+    if (ticket) waiting.delete(ticket);
+    const fresh = { requestId, linked: { key, projectId, expiresAt } };
+    peers.set(key, fresh);
+    return fresh;
+  };
   const phase = (requestId: string): Ticket => {
     const ticket = phases.get(requestId) ?? { requestId };
     phases.set(requestId, ticket);
     return ticket;
   };
   const forget = (ticket: Ticket) => {
-    if (ticket.requestId) phases.delete(ticket.requestId);
+    if (ticket.linked) {
+      if (peers.get(ticket.linked.key) === ticket) peers.delete(ticket.linked.key);
+    } else if (ticket.requestId) phases.delete(ticket.requestId);
     waiting.delete(ticket);
   };
   const retain = (pending: ReadonlySet<string>) => {
     for (const [id, ticket] of phases) if (!pending.has(id)) forget(ticket);
+  };
+
+  const expire = (now: number, claims: readonly Pick<Claim, "request_id">[]) => {
+    if (!peers.size) return;
+    const live = new Set(claims.map((claim) => claim.request_id));
+    for (const ticket of peers.values()) {
+      if (
+        ticket.linked &&
+        (ticket.linked.expiresAt <= now ||
+          (ticket.requestId !== undefined && live.has(ticket.requestId)))
+      )
+        forget(ticket);
+    }
   };
 
   const check = (
@@ -113,6 +147,7 @@ function makeDrainQueue() {
     },
     claims: readonly Claim[],
     reason: string | undefined,
+    projectId?: string,
   ) => {
     if (reason !== undefined && !isCapacityShortage(reason)) return reason;
     let refusal = reason;
@@ -128,7 +163,13 @@ function makeDrainQueue() {
         millicores += Math.min(credit.millicores, claim.peak_millicores);
       }
       for (const [owner, head] of waiting) {
-        if (ticket === owner || (requestId && requestId === owner.requestId)) break;
+        if (
+          ticket === owner ||
+          (requestId &&
+            requestId === owner.requestId &&
+            (!owner.linked || owner.linked.projectId === projectId))
+        )
+          break;
         if (head.demand.bytes > bytes || head.demand.millicores > millicores) continue;
         for (const claim of claims) {
           if (head.incumbents.has(claimId(claim))) continue;
@@ -140,7 +181,7 @@ function makeDrainQueue() {
         break;
       }
     }
-    if (refusal && ticket) {
+    if (refusal && ticket && (!ticket.linked || peers.get(ticket.linked.key) === ticket)) {
       const entry = waiting.get(ticket);
       if (entry) entry.demand = demand;
       else waiting.set(ticket, { demand, incumbents: new Set(claims.map(claimId)) });
@@ -149,6 +190,8 @@ function makeDrainQueue() {
   };
   return {
     phase,
+    linked,
+    expire,
     forget,
     retain,
     hasPhases: () => phases.size > 0,

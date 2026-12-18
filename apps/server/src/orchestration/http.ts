@@ -387,9 +387,18 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           // Model resolution follows placement. The turn still reserves capacity at dispatch.
           if (args.payload.purpose === "model") return result;
           const observed: { value?: string } = {};
-          const capacity = yield* inspect(project.value.id, estimate).pipe(
-            Effect.provideService(CapacityMeasurement, observed),
-          );
+          const capacity = yield* inspect(
+            project.value.id,
+            estimate,
+            holder &&
+              LINK_HOLDER_ID_PATTERN.test(holder) &&
+              args.payload.linkedRequestId &&
+              readiness.checkout &&
+              readiness.provider &&
+              selection
+              ? { homeId: holder, requestId: args.payload.linkedRequestId }
+              : undefined,
+          ).pipe(Effect.provideService(CapacityMeasurement, observed));
           return "offer" in capacity
             ? {
                 ...result,
