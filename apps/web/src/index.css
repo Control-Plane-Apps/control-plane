@@ -235,6 +235,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --color-link-hover: var(--link-hover);
   --color-dot-working: var(--dot-working);
   --color-dot-done: var(--dot-done);
+  --color-skeleton: var(--skeleton);
+  --color-skeleton-highlight: var(--skeleton-highlight);
   --color-bubble: var(--bubble);
   --color-composer: var(--composer);
   --color-surface: var(--surface);
@@ -413,6 +415,28 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 
   @media (prefers-reduced-motion: reduce) {
     animation: none;
+  }
+}
+
+/* Loading line: 14px tall, radius 7, band sweep (Loading-Flow). Still under
+   reduced motion. */
+@utility skeleton-line {
+  height: 14px;
+  border-radius: 7px;
+  background-color: var(--skeleton);
+  background-image: linear-gradient(
+    90deg,
+    var(--skeleton) 30%,
+    var(--skeleton-highlight) 50%,
+    var(--skeleton) 70%
+  );
+  background-size: 300% 100%;
+  background-position: 100% 0;
+  animation: text-shimmer 2.2s linear infinite;
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+    background-image: none;
   }
 }
 

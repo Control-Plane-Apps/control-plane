@@ -116,6 +116,10 @@
   --dot-working: #5d5d5d;
   --dot-done: #1f6feb;
   --shimmer-band: #dededf;
+  --skeleton: #ebebeb;
+  --skeleton-highlight: #f7f7f7;
+  --bubble-max-w: 500px;
+  --bubble-pad: 9px 16px;
   --you: #1b1c1f;
   --you-text: #1b1c1f;
   --you-surface: #f2f2f2;
@@ -185,6 +189,8 @@
   --dot-working: #b4b4b4;
   --dot-done: #5b9bff;
   --shimmer-band: #c6c6c7;
+  --skeleton: #262626;
+  --skeleton-highlight: #333333;
   --you: #ececed;
   --you-text: #ececed;
   --you-surface: #262626;
