@@ -521,6 +521,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       ON retry.command_id = ${AGENT_DELIVERY_RETRY_PREFIX} || m.message_id
       AND retry.status = 'accepted' AND retry.result_sequence < f.sequence
     WHERE f.aggregate_kind = 'thread' AND f.stream_id = m.thread_id AND f.event_type = 'thread.activity-appended'
+      AND json_valid(f.payload_json)
       AND json_extract(f.payload_json, '$.activity.kind') = 'provider.turn.start.failed'
       AND json_extract(f.payload_json, '$.activity.payload.requestId') = m.message_id
       AND json_extract(f.payload_json, '$.activity.payload.resultDelivery') = 'registry-deferred'
@@ -575,6 +576,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
             (stop.event_type = 'thread.turn-interrupt-requested' AND json_extract(stop.payload_json, '$.turnId') IS NULL))
           AND stop.sequence > (SELECT MIN(f.sequence) FROM orchestration_events f
             WHERE f.aggregate_kind = 'thread' AND f.stream_id = m.thread_id AND f.event_type = 'thread.activity-appended'
+              AND json_valid(f.payload_json)
               AND json_extract(f.payload_json, '$.activity.kind') = 'provider.turn.start.failed'
               AND json_extract(f.payload_json, '$.activity.payload.requestId') = m.message_id
               AND json_extract(f.payload_json, '$.activity.payload.resultDelivery') = 'registry-deferred')

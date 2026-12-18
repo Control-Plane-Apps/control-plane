@@ -59,12 +59,34 @@ layer("076_QueryIndexes", (it) => {
           SELECT f.sequence FROM orchestration_events f
           WHERE f.aggregate_kind = 'thread' AND f.stream_id = 't'
             AND f.event_type = 'thread.activity-appended'
+            AND json_valid(f.payload_json)
             AND json_extract(f.payload_json, '$.activity.kind') = 'provider.turn.start.failed'
             AND json_extract(f.payload_json, '$.activity.payload.requestId') = 'cp-push:m'
           ORDER BY f.sequence DESC LIMIT 1`)
         .map((row) => row.detail)
         .join("\n");
       assert.include(failed, "idx_orch_events_turn_start_failed");
+    }),
+  );
+
+  it.effect("builds and keeps accepting events beside a malformed activity payload", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 75 });
+      const insert = (eventId: string, version: number) => sql`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
+          actor_kind, payload_json, metadata_json
+        ) VALUES (
+          ${eventId}, 'thread', 'malformed', ${version}, 'thread.activity-appended',
+          '2026-01-01T00:00:00.000Z', 'server', '{', '{'
+        )`;
+      yield* insert("before-index", 0);
+      yield* runMigrations({ toMigrationInclusive: 76 });
+      yield* insert("after-index", 1);
+      const rows = yield* sql<{ readonly count: number }>`
+        SELECT COUNT(*) AS count FROM orchestration_events WHERE stream_id = 'malformed'`;
+      assert.strictEqual(rows[0]?.count, 2);
     }),
   );
 
