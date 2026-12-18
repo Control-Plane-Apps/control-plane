@@ -741,6 +741,23 @@ it.effect("compares linked capacity with claim eligibility across thread message
         });
         yield* publish(peak - 1, 500);
         yield* session(false);
+        const waits = (yield* AgentAdmission).refill.waits;
+        assert.ok(waits);
+        const projects = new Map([[PROJECT, PROJECT]]);
+        const activity = waits.read(sql, environmentId, projects);
+        expect(yield* activity).toEqual([
+          {
+            projectId: PROJECT,
+            assignmentId: "build",
+            measurement: `Memory after pending demand: ${peak - 1} bytes available, ${peak} needed`,
+            nextCheckAt: new Date(Date.parse(NOW) + 5000).toISOString(),
+          },
+        ]);
+        expect(yield* waits.read(sql, "wrong", projects)).toEqual([]);
+        expect(yield* waits.read(sql, environmentId, new Map())).toEqual([]);
+        yield* sql`UPDATE manager_phases SET hold='Stop' WHERE request_id=${verify}`;
+        expect(yield* activity).toEqual([]);
+        yield* sql`UPDATE manager_phases SET hold=NULL WHERE request_id=${verify}`;
       }),
     );
     expect(

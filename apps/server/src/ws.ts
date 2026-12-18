@@ -1400,7 +1400,10 @@ const makeWsRpcLayer = (
               if (yield* officeHost) {
                 const project = yield* projectionSnapshotQuery
                   .getActiveProjectByWorkspaceRoot(prepareWorktree.projectCwd)
-                  .pipe(Effect.map(Option.getOrUndefined), Effect.orElseSucceed(() => undefined));
+                  .pipe(
+                    Effect.map(Option.getOrUndefined),
+                    Effect.orElseSucceed(() => undefined),
+                  );
                 if (!project || (targetProjectId && project.id !== targetProjectId)) {
                   return yield* new OrchestrationDispatchCommandError({
                     message: "Cannot verify the Office checkout project for this workspace.",
@@ -2833,10 +2836,19 @@ const makeWsRpcLayer = (
           observeRpcEffect(WS_METHODS.serverGetProcessDiagnostics, processDiagnostics.read, {
             "rpc.aggregate": "server",
           }),
-        [WS_METHODS.serverGetHostResources]: (_input) =>
-          observeRpcEffect(WS_METHODS.serverGetHostResources, hostResources.read, {
-            "rpc.aggregate": "server",
-          }),
+        [WS_METHODS.serverGetHostResources]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverGetHostResources,
+            Effect.gen(function* () {
+              const sample = yield* hostResources.read;
+              if (!input.waitProjects?.length || !agentMachines.localWaits) return sample;
+              const capacityWaits = yield* agentMachines.localWaits(input.waitProjects);
+              return capacityWaits.length ? { ...sample, capacityWaits } : sample;
+            }),
+            {
+              "rpc.aggregate": "server",
+            },
+          ),
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverGetProcessResourceHistory,

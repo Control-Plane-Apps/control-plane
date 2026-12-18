@@ -1091,6 +1091,7 @@ export const make = Effect.gen(function* () {
     }
   });
 
+  const waits = admission?.refill.waits;
   const drainQueue = admission?.refill.drain;
   const processProject = Effect.fn("AgentCompletionReactor.processProject")(function* (
     projectId: ProjectId,
@@ -1146,7 +1147,35 @@ export const make = Effect.gen(function* () {
     }
     for (const phase of yield* phases.waiting(projectId)) {
       const id = phase.request_id;
+      waits?.record(id, []);
       const ticket = drainQueue?.phase(id);
+      const block = (reason: string, measurement = reason) =>
+        phases.block(id, reason).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              if (
+                isCapacityShortage(reason) ||
+                [
+                  "capacity controller: unsafe",
+                  "capacity controller: drain",
+                  "capacity controller: hold",
+                  "stale capacity decision",
+                  "capacity controller unavailable",
+                ].includes(reason)
+              )
+                waits?.record(id, [
+                  {
+                    decision: phase.decision_id,
+                    project: projectId,
+                    destination: phase.destination_id,
+                    blocker: reason,
+                    measurement,
+                  },
+                ]);
+            }),
+          ),
+        );
+
       let parked = false;
       yield* Effect.gen(function* () {
         const reason = yield* phases.reason(id);
@@ -1194,7 +1223,7 @@ export const make = Effect.gen(function* () {
         );
         if ("reason" in decision) {
           parked = isCapacityShortage(decision.reason);
-          return yield* phases.block(id, decision.reason);
+          return yield* block(decision.reason, parked ? ticket?.measurement : undefined);
         }
         if (decision.offer.environmentId !== phase.destination_id)
           return yield* phases.block(id, "Approved destination unavailable");
@@ -1214,7 +1243,7 @@ export const make = Effect.gen(function* () {
         Effect.catch((error) => {
           const detail = error._tag === "AgentCapacityDeferred" ? error.detail : error._tag;
           parked = isCapacityShortage(detail);
-          return phases.block(id, detail);
+          return block(detail);
         }),
         Effect.ensuring(
           Effect.sync(() => {
@@ -1237,14 +1266,16 @@ export const make = Effect.gen(function* () {
       if (projectId === null) {
         refreshQueued = false;
         return Effect.gen(function* () {
-          if (drainQueue?.hasPhases()) {
+          if (drainQueue?.hasPhases() || waits?.active()) {
             const pending = yield* sql<{
               request_id: string;
             }>`SELECT q.request_id FROM manager_phases q
               JOIN projection_projects p ON p.project_id=q.project_id
               WHERE q.accepted=0 AND q.stopped IS NULL AND q.hold IS NULL AND q.source_json IS NOT NULL
               AND p.deleted_at IS NULL AND json_extract(p.assistant_json,'$.archivedAt') IS NULL`;
-            drainQueue.retain(new Set(pending.map((row) => row.request_id)));
+            const ids = new Set(pending.map((row) => row.request_id));
+            drainQueue?.retain(ids);
+            waits?.retain(ids);
           }
           return yield* phases.projects;
         }).pipe(
@@ -1339,7 +1370,12 @@ export const make = Effect.gen(function* () {
   )(function* () {
     const events = yield* engine.subscribeDomainEvents;
     // External controller publications do not produce domain events.
-    yield* forkParked(Effect.sleep("5 seconds").pipe(Effect.andThen(refresh), Effect.forever));
+    yield* forkParked(
+      (waits?.sleep(5000) ?? Effect.sleep("5 seconds")).pipe(
+        Effect.andThen(refresh),
+        Effect.forever,
+      ),
+    );
     // After activation, so startup has settled orphaned sessions before the
     // first pass. Events that arrive meanwhile wait in the subscription.
     yield* forkParked(

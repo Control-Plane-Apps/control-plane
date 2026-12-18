@@ -1,3 +1,4 @@
+import { makeCapacityWaits } from "./capacityWaits.ts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -64,7 +65,7 @@ type Claim = {
   readonly peak_bytes: number;
   readonly peak_millicores: number;
 };
-type Ticket = { readonly requestId?: string };
+type Ticket = { readonly requestId?: string; measurement?: string };
 export const RefillTicket = Context.Reference<Ticket | undefined>("t3/agentMachines/RefillTicket", {
   defaultValue: () => undefined,
 });
@@ -77,7 +78,7 @@ const claimId = (claim: Claim) => JSON.stringify([claim.thread_id, claim.request
 function makeDrainQueue() {
   const waiting = new Map<Ticket, { demand: Demand; incumbents: Set<string> }>();
   const phases = new Map<string, Ticket>();
-  const phase = (requestId: string) => {
+  const phase = (requestId: string): Ticket => {
     const ticket = phases.get(requestId) ?? { requestId };
     phases.set(requestId, ticket);
     return ticket;
@@ -184,6 +185,10 @@ export const makeAdmissionRefill = Effect.gen(function* () {
         }
       }).pipe(Effect.ensuring(Effect.sync(() => drain.forget(ticket))));
     });
-  const signals: { subscribe?: typeof subscribe; drain?: typeof drain } = { subscribe, drain };
+  const signals: {
+    subscribe?: typeof subscribe;
+    drain?: typeof drain;
+    waits?: ReturnType<typeof makeCapacityWaits>;
+  } = { subscribe, drain, waits: makeCapacityWaits() };
   return { notify, retry, ...signals };
 });

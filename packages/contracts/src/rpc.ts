@@ -685,7 +685,7 @@ const WsServerGetProcessDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetProcessDia
 });
 
 const WsServerGetHostResourcesRpc = Rpc.make(WS_METHODS.serverGetHostResources, {
-  payload: Schema.Struct({}),
+  payload: Schema.Struct({ waitProjects: Schema.optionalKey(Schema.Array(Schema.String)) }),
   success: HostResourcesSnapshot,
   error: EnvironmentAuthorizationError,
 });

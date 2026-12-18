@@ -113,6 +113,7 @@ export function evaluateCapacity(
   estimate?: AgentWorkloadEstimate | typeof resources.Type,
   role: ExecutionRole | "discovery" = "worker",
   margin?: Demand,
+  observe?: (available: Demand, peak: Demand) => void,
 ): Decision {
   if (sample.environmentId !== environmentId) return { reason: "wrong capacity controller" };
   if (
@@ -149,6 +150,7 @@ export function evaluateCapacity(
     (bytes - peak.bytes < margin.bytes || millicores - peak.millicores < margin.millicores)
   )
     return { reason: "thin capacity margin" };
+  observe?.({ bytes, millicores }, peak);
   if (bytes < peak.bytes) return { reason: MEMORY_SHORTAGE };
   if (millicores < peak.millicores) return { reason: CPU_SHORTAGE };
   return {
@@ -271,6 +273,15 @@ export const makeAdmission = Effect.gen(function* () {
         return { reason: "missing destination reservation" } as const;
       const ticket = yield* RefillTicket;
       const evaluate = (...args: Parameters<typeof evaluateCapacity>): Decision => {
+        if (ticket?.requestId) {
+          delete ticket.measurement;
+          args[8] = (room, peak) => {
+            if (room.bytes < peak.bytes)
+              ticket.measurement = `Memory after pending demand: ${room.bytes} bytes available, ${peak.bytes} needed`;
+            else if (room.millicores < peak.millicores)
+              ticket.measurement = `CPU after pending demand: ${room.millicores} millicores available, ${peak.millicores} needed`;
+          };
+        }
         const decision = evaluateCapacity(...args);
         if (!refill.drain || reserved?.replay || (!reserved && !ticket && !expansion))
           return decision;
@@ -289,6 +300,8 @@ export const makeAdmission = Effect.gen(function* () {
           otherClaims,
           "reason" in decision ? decision.reason : undefined,
         );
+        if (refusal && ticket?.requestId && "offer" in decision)
+          ticket.measurement = "Waiting for an older capacity request to drain";
         return refusal ? { reason: refusal } : decision;
       };
       if (controller) {
