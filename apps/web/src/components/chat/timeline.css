@@ -103,3 +103,36 @@
   color: var(--text-2);
   font-size: 0.71875rem;
 }
+
+/* Loading-Flow: lines that stand in for messages while a thread loads. */
+.chat-loading-line {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+/* Scroll caret above the composer. */
+.chat-scroll-caret {
+  border: 1px solid color-mix(in srgb, var(--text) 9%, transparent);
+  background: var(--composer);
+  box-shadow: var(--shadow-composer);
+}
+
+.chat-scroll-caret:hover {
+  background: color-mix(in srgb, var(--composer) 94%, var(--text));
+}
+
+.chat-scroll-caret:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.chat-scroll-caret-dot {
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 12px;
+  height: 12px;
+  box-sizing: border-box;
+  border: 2px solid var(--composer);
+  border-radius: 999px;
+  background: var(--agent);
+}

@@ -1,3 +1,4 @@
+import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   type AssetCreateUrlInput,
@@ -61,7 +62,8 @@ import {
 export const LAST_INVOKED_SCRIPT_BY_PROJECT_KEY = "t3code:last-invoked-script-by-project";
 export const MAX_HIDDEN_MOUNTED_TERMINAL_THREADS = 10;
 export const MAX_HIDDEN_MOUNTED_PREVIEW_THREADS = 3;
-export const ENVIRONMENT_RECONNECT_WARNING_GRACE_MS = 2_000;
+// Loading-Flow: a connection back within 5 seconds shows nothing.
+export const ENVIRONMENT_RECONNECT_WARNING_GRACE_MS = 5_000;
 
 export const LastInvokedScriptByProjectSchema = Schema.Record(ProjectId, Schema.String);
 
@@ -431,6 +433,36 @@ export function resolveDraftPromotionNavigationTarget(input: {
   const messagePersisted =
     input.serverThread?.messages.some((message) => message.role === "user") ?? false;
   return turnStarted || startupStopped || messagePersisted ? input.serverThreadRef : null;
+}
+
+export type ChatConnectionNotice =
+  | { readonly kind: "reconnecting"; readonly text: string }
+  | { readonly kind: "offline"; readonly text: string };
+
+/**
+ * The line beside the thread title when the thread's machine is unreachable.
+ * Reconnects stay silent through the grace period; a failed connection names
+ * the machine, and a lost network says so plainly.
+ */
+export function resolveChatConnectionNotice(input: {
+  readonly phase: EnvironmentConnectionPhase;
+  readonly machineLabel: string | null;
+  readonly reconnectGraceElapsed: boolean;
+}): ChatConnectionNotice | null {
+  const machine = input.machineLabel ?? "this machine";
+  switch (input.phase) {
+    case "offline":
+      return { kind: "offline", text: "You are offline" };
+    case "connecting":
+    case "reconnecting":
+      return input.reconnectGraceElapsed
+        ? { kind: "reconnecting", text: `Reconnecting to ${machine}…` }
+        : null;
+    case "error":
+      return { kind: "offline", text: `${machine} is offline` };
+    default:
+      return null;
+  }
 }
 
 export function scheduleEnvironmentReconnectWarning(showWarning: () => void): () => void {

@@ -1844,7 +1844,8 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("Working for");
+    expect(markup).toContain("Working");
+    expect(markup).not.toContain("Working for");
     expect(markup).toContain("Running pnpm");
   });
 

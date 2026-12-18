@@ -80,7 +80,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     <button
       type="button"
       className={cn(
-        "flex cursor-pointer items-center justify-center rounded-full bg-(--surface-3) text-(--text-2) transition-colors hover:bg-(--border-strong) hover:text-(--text)",
+        "flex cursor-pointer items-center justify-center rounded-full bg-(--primary) text-(--on-primary) transition-opacity hover:opacity-85",
         insidePendingAction
           ? "size-8 sm:size-7"
           : hasSendableContent
@@ -91,8 +91,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       onClick={onInterrupt}
       aria-label="Stop generation"
     >
-      <svg className="size-3" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-        <rect x="2" y="2" width="8" height="8" rx="1.5" />
+      <svg className="size-2.5" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true">
+        <rect width="10" height="10" rx="2.5" />
       </svg>
     </button>
   );

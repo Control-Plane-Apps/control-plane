@@ -181,6 +181,25 @@ export function resolveTimelineIsAtEnd(state: TimelineEndState | undefined): boo
   return contentLength - scroll - scrollLength <= TIMELINE_FOLLOW_REARM_THRESHOLD_PX;
 }
 
+/**
+ * Any upward scroll counts for the scroll-to-end caret, unlike the 40px
+ * follow re-arm band: the caret appears as soon as the user leaves the end.
+ */
+const TIMELINE_SCROLLED_UP_THRESHOLD_PX = 2;
+
+export function resolveTimelineScrolledUp(
+  state: TimelineEndState | undefined,
+): boolean | undefined {
+  if (!state) {
+    return undefined;
+  }
+  const { contentLength, scroll, scrollLength } = state;
+  if (contentLength === undefined || scroll === undefined || scrollLength === undefined) {
+    return state.isAtEnd === undefined ? undefined : !state.isAtEnd;
+  }
+  return contentLength - scroll - scrollLength > TIMELINE_SCROLLED_UP_THRESHOLD_PX;
+}
+
 export function shouldPreserveAssistantLineBreaks(text: string): boolean {
   return /^★ Insight(?:\s|─)/mu.test(text);
 }
