@@ -356,6 +356,140 @@ describe("projectActivityPayload", () => {
     ).toEqual(projectActivityPayload(activity));
     expect(event.payload.activity).toBe(activity);
   });
+
+  it("renders slimmed tool.started and tool.completed lifecycles cleanly on both web and mobile", () => {
+    const huge = "m".repeat(50_000);
+    const rawLifecycle: OrchestrationThreadActivity[] = [
+      {
+        ...makeActivity("start-cmd", "command_execution", {}),
+        turnId: TurnId.make("turn-lifecycle"),
+        kind: "tool.started",
+        summary: "Command run started",
+        payload: {
+          itemType: "command_execution",
+          toolCallId: "call-cmd",
+          title: "Command run",
+          detail: "Bash: pnpm test",
+          status: "inProgress",
+          data: {
+            toolName: "Bash",
+            input: { command: "pnpm test", extraBulk: huge },
+          },
+        },
+      },
+      {
+        ...makeActivity("done-cmd", "command_execution", {}),
+        turnId: TurnId.make("turn-lifecycle"),
+        kind: "tool.completed",
+        summary: "Command run",
+        payload: {
+          itemType: "command_execution",
+          toolCallId: "call-cmd",
+          title: "Command run",
+          detail: "Bash: pnpm test",
+          status: "completed",
+          data: {
+            toolName: "Bash",
+            input: { command: "pnpm test" },
+            result: {
+              type: "tool_result",
+              tool_use_id: "call-cmd",
+              content: `PASS 12 tests\n${huge}`,
+            },
+          },
+        },
+      },
+      {
+        ...makeActivity("done-codex-edit", "file_change", {}),
+        turnId: TurnId.make("turn-lifecycle"),
+        kind: "tool.completed",
+        summary: "File change",
+        payload: {
+          itemType: "file_change",
+          toolCallId: "call-edit",
+          title: "File change",
+          detail: "src/index.ts",
+          status: "completed",
+          data: {
+            item: {
+              type: "fileChange",
+              status: "completed",
+              changes: [{ path: "src/index.ts", kind: "update", diff: huge }],
+            },
+          },
+        },
+      },
+      {
+        ...makeActivity("done-failed", "command_execution", {}),
+        turnId: TurnId.make("turn-lifecycle"),
+        kind: "tool.completed",
+        summary: "Command run",
+        payload: {
+          itemType: "command_execution",
+          toolCallId: "call-fail",
+          title: "Command run",
+          detail: "exit 1: typecheck failed",
+          status: "failed",
+          data: {
+            item: {
+              command: "pnpm typecheck",
+              status: "failed",
+              aggregatedOutput: `error TS2322: mismatch\n${huge}`,
+            },
+          },
+        },
+      },
+    ];
+
+    const slimmedLifecycle = rawLifecycle.map(projectActivityPayload);
+    for (const item of slimmedLifecycle) {
+      expect(JSON.stringify(item.payload).length).toBeLessThan(1_000);
+    }
+
+    const webEntries = deriveWorkLogEntries(slimmedLifecycle);
+    expect(webEntries).toHaveLength(3);
+    expect(webEntries).toMatchObject([
+      {
+        label: "Command run",
+        command: "pnpm test",
+        detail: "PASS 12 tests",
+        toolLifecycleStatus: "completed",
+      },
+      {
+        label: "File change",
+        changedFiles: ["src/index.ts"],
+        toolLifecycleStatus: "completed",
+      },
+      {
+        label: "Command run",
+        command: "pnpm typecheck",
+        detail: "error TS2322: mismatch",
+        toolLifecycleStatus: "failed",
+      },
+    ]);
+
+    expect(comparableThreadFeed(slimmedLifecycle)).toMatchObject([
+      {
+        type: "activity-group",
+        activities: [
+          {
+            detail: "pnpm test",
+            fullDetail: "pnpm test\n\nPASS 12 tests",
+            status: "success",
+          },
+          {
+            detail: "src/index.ts",
+            status: "success",
+          },
+          {
+            detail: "pnpm typecheck",
+            fullDetail: "pnpm typecheck\n\nerror TS2322: mismatch",
+            status: "failure",
+          },
+        ],
+      },
+    ]);
+  });
 });
 
 describe("superseded tool.updated snapshot dedup", () => {
