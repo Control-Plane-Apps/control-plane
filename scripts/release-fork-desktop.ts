@@ -2,6 +2,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Fork ship script spawns vp/gh with inherited stdio.
 
 import * as NodeChildProcess from "node:child_process";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
@@ -21,6 +22,8 @@ import {
   resolveNextForkDesktopVersion,
 } from "./fork-desktop-version.ts";
 import { FORK_APP_BASE_NAME } from "./lib/fork-identity.ts";
+import { desktopAssets, github, publish } from "./lib/fork-publication.ts";
+import { withJournal } from "./lib/release-journal.ts";
 import { updateReleasePackageVersions } from "./update-release-package-versions.ts";
 
 const REPO_ROOT = NodePath.dirname(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)));
@@ -186,22 +189,6 @@ const readPublishedReleaseTags = (repo: string, repoRoot: string) =>
     Effect.map((releases) => releases.map((release) => release.tagName)),
   );
 
-const releaseExists = (repo: string, tag: string, repoRoot: string) =>
-  Effect.tryPromise({
-    try: () =>
-      new Promise<boolean>((resolve, reject) => {
-        const child = NodeChildProcess.spawn("gh", ["release", "view", tag, "--repo", repo], {
-          cwd: repoRoot,
-          stdio: "ignore",
-        });
-        child.on("error", reject);
-        child.on("exit", (exitCode) => {
-          resolve(exitCode === 0);
-        });
-      }),
-    catch: () => false,
-  });
-
 const signedBuildEnv = (version: string): NodeJS.ProcessEnv => {
   const env = { ...process.env };
   env.T3CODE_DESKTOP_SIGNED = "true";
@@ -290,38 +277,24 @@ export const releaseForkDesktopCommand = Command.make(
         return;
       }
 
-      const exists = yield* releaseExists(repo, nextVersion, repoRoot);
       const releaseNotes =
         Option.getOrUndefined(notes)?.trim() || `${FORK_APP_BASE_NAME} ${nextVersion}`;
       const targetSha = (yield* readCommandStdout("git", ["rev-parse", "HEAD"], repoRoot)).trim();
-      if (exists) {
-        yield* runInheritedCommand(
-          "gh",
-          ["release", "upload", nextVersion, "--repo", repo, "--clobber", ...artifacts],
-          process.env,
-          repoRoot,
-        );
-      } else {
-        yield* runInheritedCommand(
-          "gh",
-          [
-            "release",
-            "create",
-            nextVersion,
-            "--repo",
-            repo,
-            "--target",
-            targetSha,
-            "--title",
-            `${FORK_APP_BASE_NAME} ${nextVersion}`,
-            "--notes",
-            releaseNotes,
-            ...artifacts,
-          ],
-          process.env,
-          repoRoot,
-        );
-      }
+      yield* Effect.tryPromise(async () => {
+        const remote = github(repo);
+        const directory = path.join(NodeOS.homedir(), ".control-plane-releases", repo, nextVersion);
+        const assets = await desktopAssets(outputDir, nextVersion);
+        const scope = { version: nextVersion, commit: targetSha, notes: releaseNotes, assets };
+        await withJournal(directory, JSON.stringify(scope), async (journal) => {
+          const publication = {
+            ...scope,
+            directory: outputDir,
+            downloads: path.join(directory, "downloads"),
+          };
+          await publish(publication, journal, remote);
+          await publish(publication, journal, remote, true);
+        });
+      });
 
       yield* Console.log(`https://github.com/${repo}/releases/tag/${nextVersion}`);
     }),
