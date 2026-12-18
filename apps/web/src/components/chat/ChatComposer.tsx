@@ -5946,7 +5946,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 "relative px-[1.125rem] pb-2.5 pt-3.5",
                 !isComposerResting &&
                   !isComposerApprovalState &&
-                  "@md/composer-surface:p-(--composer-pad)",
+                  // Desk-Coordinator / Desk-Assistant composer padding.
+                  "@md/composer-surface:p-[15px_10px_10px_18px]",
                 isComposerApprovalState && "pb-3 sm:pb-4",
                 isComposerCollapsedMobile && "hidden",
                 isComposerResting && "py-2 sm:py-2",
