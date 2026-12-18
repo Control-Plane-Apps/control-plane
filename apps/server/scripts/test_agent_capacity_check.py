@@ -94,6 +94,53 @@ class Stock121(unittest.TestCase):
                 check.inspect_room({})
 
 
+    def check_office1_fading_stall(self, report, host, io):
+        # Office-1 demand.py (6d973a3e0311) exposes contention() without a
+        # phase argument. With idle CPU its full-I/O predicate is sufficient
+        # to park all starts, even given ample MemAvailable and no active CI.
+        def stock_contention():
+            return (max(io["hostAvg10"], io["serviceAvg10"]) >= 25 or
+                    max(io["hostAvg60"], io["serviceAvg60"]) >= 5)
+
+        available = 101 * check.G // 2
+        dispatch = {"phase": "dispatch"}
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(io, hostAvg10=0.00, serviceAvg10=0.00,
+                                          hostAvg60=5.55, serviceAvg60=5.55, reason="clear"))
+            stack.enter_context(patch.dict(report, available=available, active=[], ci_growth=0))
+            stack.enter_context(patch.object(check, "memory_available", return_value=available))
+            demand = SimpleNamespace(contention=stock_contention)
+            stack.enter_context(patch.dict(sys.modules, demand=demand))
+            self.assertTrue(demand.contention())
+            with patch.dict(report, mode="unsafe", cap=0, pressure=True, contentionOnly=True):
+                self.assertEqual(check.inspect_room(dispatch)[2:4], (0, 0))
+
+            at = report["mono"]
+            prior = office.io_recovery(dict(io, hostAvg60=5.74, serviceAvg60=5.74), at - 2)
+            recovered = office.io_recovery(io, at, prior)
+            self.assertEqual(recovered["mode"], "dispatch")
+            report["ioRecovery"] = recovered
+            with self.assertRaisesRegex(ValueError, "live CPU or I/O pressure"):
+                check.inspect_room(dispatch)
+
+            # A coordinated controller update must publish positive room AND
+            # corroborate recovery at the live gate. A receipt alone never wins.
+            demand.contention = lambda: recovered["mode"] == "defer"
+            self.assertEqual(check.inspect_room(dispatch)[:4], ("Office-1", "synthetic", 5*check.G, 750))
+            for phase in ("checkout", "setup", "build", "test", "install"):
+                with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, "restricted"):
+                    check.inspect_room({"phase": phase})
+            for obj, changes in ((report, dict(hold=True)), (report, dict(pending=True)),
+                                 (report, dict(active=["ci"])), (report, dict(ci_growth=check.G)),
+                                 (report, dict(mono=at-7)), (host, dict(game=1)),
+                                 (host, dict(ts=time.time()-19)), (io, dict(serviceAvg60=8)),
+                                 (io, dict(hostAvg10=3)), (io, dict(hostAvg60=5.6))):
+                with self.subTest(changes=changes), patch.dict(obj, changes), self.assertRaises(ValueError):
+                    check.inspect_room(dispatch)
+            flat = office.io_recovery(io, at, office.io_recovery(io, at - 2))
+            with patch.dict(report, ioRecovery=flat), self.assertRaisesRegex(ValueError, "restricted"):
+                check.inspect_room(dispatch)
+
     def test_actual_stock_schema_and_live_gates(self):
         for machine, key, volume, total in (("Office-1","office1","C",55), ("Office-2","nickpc","D",32)):
             with self.subTest(machine=machine), ExitStack() as stack:
@@ -133,7 +180,7 @@ class Stock121(unittest.TestCase):
                 io = dict(hostAvg10=0, serviceAvg10=0, hostAvg60=0, serviceAvg60=0,
                           severe=False, sustained=False, reason="clear")
                 mock(office,"live_io",return_value=io)
-                ticks = iter(range(100))
+                ticks = iter(range(200))
                 def sample(_server):
                     tick = next(ticks)
                     return (tick/4, {0:(100*tick,75*tick)}, {0}, [], (0,0))
@@ -173,6 +220,9 @@ class Stock121(unittest.TestCase):
                 with patch.dict(io, recent), patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: False)), \
                         patch.object(office, "trusted"), patch.object(check.Path, "stat"), \
                         patch.object(office_allocator, "inspect", side_effect=inspect):
+                    if machine == "Office-1":
+                        with self.subTest(avg10=0.00, avg60=5.55, availableGiB=50.5):
+                            self.check_office1_fading_stall(report, host, io)
                     dispatch = {"phase":"dispatch"}
                     with self.assertRaisesRegex(ValueError, "sustained I/O"):
                         check.inspect_room(dispatch)
