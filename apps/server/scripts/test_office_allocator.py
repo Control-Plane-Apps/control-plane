@@ -238,6 +238,14 @@ class Ledger(unittest.TestCase):
             peer.recv.side_effect = lambda size: b"ok:" + peer.send.call_args.args[0]
             self.assertFalse(ns["accept"](51, 1001, G))
             peer.recv.side_effect = reply
+            # The original writer can expire during the final inventory scan.
+            d.require_writer.side_effect = [None, None, ValueError("stale controller")]
+            with self.assertRaisesRegex(ValueError, "stale controller"):
+                ns["accept"](51, 1001, G)
+            d.require_writer.side_effect = None
+            ns["place"].assert_not_called()
+            self.db.execute("DELETE FROM office_admission")
+            self.db.commit()
             before = d.sample.return_value
             # Leave one byte after the competing agent's forecast.
             self.db.execute("INSERT INTO agent_admission VALUES ('peer','other',?,1,0)", (6*G-1,))

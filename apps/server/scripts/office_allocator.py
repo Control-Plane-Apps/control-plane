@@ -65,6 +65,7 @@ HOOK = '''
             current = c.collect((pid,peak))
             latest = d.sample(other=current)
             next_mode,next_cap = d.decide(latest)
+            d.require_writer(status)
             # The ledger has already subtracted pending agent growth. Spend
             # only the remaining slack, once per independent constraint.
             growth = latest['protected'] - s['protected']

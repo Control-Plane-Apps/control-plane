@@ -213,6 +213,7 @@ def linux_room(watchdog=None, records=None, pin=None):
         import demand
         office.require(not demand.contention(), "live CPU or I/O pressure")
         office.io_transient(io)
+        office.require(max(io["hostAvg60"], io["serviceAvg60"]) < 5, "sustained I/O pressure")
     else:
         office.require(0 <= pressure["cpu.some"] < 35, "unsafe CPU pressure")
         office.require(not office.io_transient(io), "stock I/O pressure")
@@ -231,7 +232,10 @@ def linux_room(watchdog=None, records=None, pin=None):
                            "service limits changed")
         room = min(room, limits[0] - used, limits[1] - used - 2 * G)
     room -= office.uint(report["protected"]) + office.uint(report["swap_charge"])
-    cpu = office.idle_cpu(start, counters())
+    # Only read-only inspections may report exhaustion. Launches and the
+    # broker still require positive room before any booking.
+    inspecting = pin is not None and watchdog is None
+    cpu = office.idle_cpu(start, counters(), allow_zero=inspecting)
     office.require(stock_access(local) == access, "reservation authority changed")
     office.require(not os.path.lexists(hold) and writer_birth(pid) == birth, "stock authority changed")
     latest = json.loads(office.read(local.status))
@@ -239,7 +243,8 @@ def linux_room(watchdog=None, records=None, pin=None):
     inventory_now = json.loads(office.read(inventory))
     ttl = min(6 - (time.monotonic() - report["mono"]), 18 - (time.time() - host["ts"]),
               6 - (time.time() - inv["ts"]))
-    office.require(min(room, cpu, int(ttl * 1000)) > 0, "expired or exhausted capacity")
+    office.require(int(ttl * 1000) > 0, "expired observation")
+    office.require(inspecting or min(room, cpu) > 0, "exhausted capacity")
     if (report, host, inv) != (latest, windows_now, inventory_now):
         validate_stock(local, latest, windows_now, inventory_now)
         office.require(all(report[k] == latest[k] for k in ("boot", "writer", "limits", "total"))
@@ -303,13 +308,15 @@ def decide(request):
         machine, boot, memory, cpu, ttl, accounted, issuer = inspect_room(request)
     expires = min(at + 6000, time.time_ns() // 1000000 + ttl)
     projects = {request["projectId"]: observe()} if observe else {}
-    if min(memory, cpu) <= 0 or expires <= time.time_ns() // 1000000:
+    exhausted = min(memory, cpu) <= 0
+    if expires <= time.time_ns() // 1000000 or (exhausted and sys.platform == "darwin"):
         raise ValueError("no fresh room")
     dev = machine != "Mac14,3"
     return dict(environmentId=request["environmentId"], machine=machine, boot=boot, issuer=issuer,
                 execution=dict(worker=dev, manager=dev, standing=True),
-                generation=uuid.uuid4().hex, sampledAt=at, expiresAt=expires, state="admit",
-                available=dict(bytes=memory, millicores=cpu), accounted=accounted, **({"projects": projects} if projects else {}))
+                generation=uuid.uuid4().hex, sampledAt=at, expiresAt=expires,
+                state="unsafe" if exhausted else "admit",
+                available=dict(bytes=max(0, memory), millicores=max(0, cpu)), accounted=accounted, **({"projects": projects} if projects else {}))
 
 
 

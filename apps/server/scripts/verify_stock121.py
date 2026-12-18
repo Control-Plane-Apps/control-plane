@@ -298,7 +298,13 @@ def verify(number, originals, coherence, kit, adapter):
         publish()
         with patch.object(sys, "platform", "linux"), patch.object(
                 os, "sysconf", side_effect={"SC_CLK_TCK": 100, "SC_PAGE_SIZE": 4096}.__getitem__):
-            return run(change, dict(environmentId="fixture", projectId="p", ledger=str(ledger), providerPids=[44], launch=launch))
+            started = time.monotonic()
+            result = run(change, dict(environmentId="fixture", projectId="p", ledger=str(ledger),
+                                      providerPids=[44], launch=launch))
+            elapsed = time.monotonic() - started
+            assert elapsed < 5, elapsed
+            print(machine, result["state"], "decision seconds", round(elapsed, 3), flush=True)
+            return result
 
     process(43, 1, 100, 80)
     process(44, 43, 110, 530, children="45")
@@ -312,7 +318,14 @@ def verify(number, originals, coherence, kit, adapter):
         else:
             raise AssertionError("legacy controller passed allocator policy")
     else:
+        charge = d.DEV / "memory.current"
+        try:
+            exhausted = measured(lambda: write(charge, int((d.DEV / "memory.high").read_text())))
+            assert exhausted["state"] == "unsafe" and exhausted["available"]["bytes"] == 0
+        finally:
+            write(charge, 2*G)
         answer = measured(lambda: process(45, 44, 120, 370, ticks=40))
+        assert answer["state"] == "admit"
         import agent_capacity_processes as processes
         assert Path(processes.__file__).resolve().parent == adapter
         peak = answer["projects"]["p"]

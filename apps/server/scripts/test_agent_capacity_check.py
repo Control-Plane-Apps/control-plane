@@ -24,11 +24,26 @@ class DirectCheck(unittest.TestCase):
                 self.assertNotIn("projects", result)
 
     def test_no_positive_offer_on_failure(self):
-        for patch_values in ((0, 500, 50), (1, 0, 50), (1, 500, -1)):
+        for memory, cpu in ((0, 500), (1, 0), (1, -500), (-1, 500)):
+            with patch.object(check.sys, "platform", "linux"), patch.object(
+                    office_allocator, "inspect", return_value=("Office-1", "boot", memory, cpu, 500, {}, "issuer")):
+                result = check.decide({"environmentId": "local"})
+                self.assertEqual(result["state"], "unsafe")
+                self.assertEqual(min(result["available"].values()), 0)
+        for patch_values in ((1, 500, -1), (0, 0, -1)):
             with patch.object(check.sys, "platform", "linux"), patch.object(
                     office_allocator, "inspect", return_value=("Office-1", "boot", *patch_values, {}, "issuer")):
                 with self.assertRaises(ValueError):
                     check.decide({"environmentId": "local"})
+
+    def test_only_inspections_can_observe_zero_idle_cpu(self):
+        start = (0, {0: (0, 0)}, {0}, [], (0, 0))
+        end = (.2, {0: (100, 0)}, {0}, [], (0, 0))
+        with self.assertRaisesRegex(ValueError, "no idle CPU"):
+            office.idle_cpu(start, end)
+        self.assertEqual(office.idle_cpu(start, end, allow_zero=True), 0)
+        with self.assertRaisesRegex(ValueError, "unstable CPU or swap"):
+            office.idle_cpu(start, (*end[:4], (1, 0)), allow_zero=True)
 
     def test_stock_launch_rechecks_and_never_skips_wrapper(self):
         args = ["setup", "Office-1", str(1 << 30), "500", "--", "/bin/tool", "two words"]
@@ -134,6 +149,10 @@ class Stock121(unittest.TestCase):
                         self.assertEqual(check.linux_room()[:4], (machine,boot,5*G,750))
                     with patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: True)), self.assertRaises(ValueError):
                         check.linux_room()
+                    io["serviceAvg60"] = 5
+                    with patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: False)), self.assertRaises(ValueError):
+                        check.linux_room()
+                    io["serviceAvg60"] = 0
                     del report["pressureWindows"]
                     io.update(hostAvg10=0, reason="clear")
                 def advance():
