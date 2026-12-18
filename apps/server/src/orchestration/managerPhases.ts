@@ -1,6 +1,7 @@
 import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import {
   MessageId,
+  type ManagerPhaseApproval,
   OrchestrationAgentMessageSource,
   type ProjectId,
   type OrchestrationEvent,
@@ -95,6 +96,7 @@ export const recordPhaseEvent = (
 
 export const phasePrefix = MANAGER_PHASE_PREFIX;
 type Grant = {
+  linkedWorker?: ManagerPhaseApproval["linkedWorker"];
   projectId: ProjectId;
   assignmentId: string;
   phaseId: string;
@@ -174,16 +176,26 @@ export function managerPhases(sql: SqlClient.SqlClient) {
           stop: agentStopId(managerId, r.workerId, r.requestId),
         })),
       );
+      if (
+        grant.linkedWorker &&
+        (!grant.nextWorkerId ||
+          destinationId === "local" ||
+          grant.linkedWorker.alternateDestinationIds.some(
+            (host) => host === "local" || host === destinationId,
+          ))
+      )
+        return null;
+      const linked = grant.linkedWorker ? yield* encodePhaseValue(grant.linkedWorker) : null;
       if (mode === "approve")
-        yield* sql`INSERT INTO manager_phases(request_id,project_id,assignment_id,phase_id,decision_id,manager_id,coordinator_id,destination_id,action,results_json,next_worker_id,approved_sequence,blocker)
+        yield* sql`INSERT INTO manager_phases(request_id,project_id,assignment_id,phase_id,decision_id,manager_id,coordinator_id,destination_id,action,results_json,next_worker_id,approved_sequence,blocker,linked_grant)
    VALUES(${id},${projectId},${assignmentId},${phaseId},${decisionId},${managerId},${coordinatorId},${destinationId},${action},${encoded},${grant.nextWorkerId ?? null},
-    (SELECT COALESCE(MAX(sequence),0) FROM orchestration_events),${grant.nextWorkerId ? "Waiting for guarded manager assignment" : "Waiting for guarded coordinator request"})
+    (SELECT COALESCE(MAX(sequence),0) FROM orchestration_events),${grant.nextWorkerId ? "Waiting for guarded manager assignment" : "Waiting for guarded coordinator request"},${linked})
    ON CONFLICT DO NOTHING`;
       const [match] =
         yield* sql`SELECT 1 FROM manager_phases WHERE request_id=${id} AND decision_id=${decisionId}
     AND project_id=${projectId} AND assignment_id=${assignmentId} AND phase_id=${phaseId}
     AND manager_id=${managerId} AND coordinator_id=${coordinatorId} AND destination_id=${destinationId}
-    AND next_worker_id IS ${grant.nextWorkerId ?? null} AND action=${action} AND results_json=${encoded} AND (${mode} = 'replay' OR (stopped IS NULL AND accepted=0))`;
+    AND linked_grant IS ${linked} AND next_worker_id IS ${grant.nextWorkerId ?? null} AND action=${action} AND results_json=${encoded} AND (${mode} = 'replay' OR (stopped IS NULL AND accepted=0))`;
       return match ? id : null;
     });
   const approve = (grant: Grant) =>
@@ -230,20 +242,21 @@ export function managerPhases(sql: SqlClient.SqlClient) {
   }>`
    SELECT q.request_id AS requestId,q.manager_id AS managerId,COALESCE(q.next_worker_id,q.manager_id) AS targetId,q.action,q.source_json IS NOT NULL AS bound,
      CASE WHEN q.accepted=0 THEN COALESCE(q.blocker,'Waiting for recheck')
+       WHEN q.linked_grant IS NOT NULL THEN 'Linked start confirmed. Waiting for verified result.'
        WHEN EXISTS(SELECT 1 FROM projection_thread_activities a WHERE a.thread_id=COALESCE(q.next_worker_id,q.manager_id) AND a.kind='provider.turn.start.failed'
         AND json_extract(a.payload_json,'$.requestId')=q.request_id) THEN 'Manager start failed. Reconcile before assigning again.'
        WHEN EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=COALESCE(q.next_worker_id,q.manager_id) AND v.pending_message_id=q.request_id AND v.turn_id IS NOT NULL)
         THEN CASE WHEN q.next_worker_id IS NULL THEN 'Manager adopted request' ELSE 'Worker adopted request' END
        ELSE 'Start accepted. Awaiting proof of adoption.' END AS blocker
    FROM manager_phases q JOIN projection_projects p ON p.project_id=q.project_id
-   WHERE q.project_id=${project} AND q.coordinator_id=json_extract(p.assistant_json,'$.coordinatorThreadId')
+   WHERE q.linked_completed IS NULL AND q.project_id=${project} AND q.coordinator_id=json_extract(p.assistant_json,'$.coordinatorThreadId')
     AND ${viewer} IN(q.manager_id,q.coordinator_id)
     AND NOT EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=COALESCE(q.next_worker_id,q.manager_id) AND v.pending_message_id=q.request_id AND v.turn_id IS NOT NULL AND v.state='completed')
    ORDER BY q.rowid`;
   const waiting = (
     project: ProjectId,
   ) => sql<Phase>`SELECT * FROM manager_phases WHERE project_id=${project}
-    AND accepted=0 AND stopped IS NULL AND source_json IS NOT NULL ORDER BY rowid`;
+    AND linked_grant IS NULL AND accepted=0 AND stopped IS NULL AND source_json IS NOT NULL ORDER BY rowid`;
   const projects = sql<{
     project_id: ProjectId;
   }>`SELECT DISTINCT project_id FROM manager_phases WHERE accepted=0 AND stopped IS NULL AND source_json IS NOT NULL`;
@@ -266,7 +279,7 @@ export function managerPhases(sql: SqlClient.SqlClient) {
    WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id IN (q.manager_id,q.coordinator_id,q.next_worker_id)
      AND e.sequence>q.approved_sequence AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested')) THEN 'Stopped after approval'`;
   const workerAuthority = sql`
-   WHEN q.next_worker_id IS NOT NULL AND NOT EXISTS(
+   WHEN q.linked_grant IS NULL AND q.next_worker_id IS NOT NULL AND NOT EXISTS(
       SELECT 1 FROM projection_threads child WHERE child.thread_id=q.next_worker_id AND child.project_id=q.project_id
        AND child.pinned_at IS NULL AND child.deleted_at IS NULL AND child.archived_at IS NULL
        AND child.settled_at IS NULL AND child.settled_override IS NOT 'settled'
@@ -300,16 +313,17 @@ export function managerPhases(sql: SqlClient.SqlClient) {
      OR EXISTS(SELECT 1 FROM orchestration_command_receipts c WHERE c.command_id=q.request_id)
      THEN 'Phase identity already in use. Reconcile before continuing.'
    WHEN q.hold IS NOT NULL THEN q.hold
-   WHEN EXISTS (SELECT 1 FROM json_each(q.source_json,'$.backlog.capabilities') capability
+   WHEN q.linked_grant IS NOT NULL AND EXISTS(SELECT 1 FROM projection_threads WHERE thread_id=q.next_worker_id) THEN 'Linked worker identity already in use'
+   WHEN q.linked_grant IS NULL AND EXISTS (SELECT 1 FROM json_each(q.source_json,'$.backlog.capabilities') capability
       WHERE capability.value NOT IN (${yield* HostProcessPlatform},${yield* HostProcessArchitecture})) THEN 'Required host capability unavailable'
    WHEN EXISTS (SELECT 1 FROM json_each(q.source_json,'$.backlog.dependsOn') dependency WHERE NOT EXISTS (
-      SELECT 1 FROM manager_phases d JOIN projection_turns v ON v.thread_id=d.next_worker_id
+      SELECT 1 FROM manager_phases d LEFT JOIN projection_turns v ON v.thread_id=d.next_worker_id
        AND v.pending_message_id=d.request_id AND v.turn_id=d.adopted_turn_id AND v.state='completed'
       WHERE d.project_id=q.project_id AND d.manager_id=q.manager_id AND d.request_id=dependency.value
-        AND d.accepted=1 AND d.stopped IS NULL AND d.hold IS NULL
+        AND (d.linked_completed IS NOT NULL OR (d.linked_grant IS NULL AND v.turn_id IS NOT NULL)) AND d.accepted=1 AND d.stopped IS NULL AND d.hold IS NULL
    )) THEN 'Waiting for approved dependencies'
    WHEN json_extract(q.source_json,'$.backlog.exclusiveWriter') IS NOT NULL AND EXISTS (
-      SELECT 1 FROM manager_phases w WHERE w.project_id=q.project_id AND w.accepted=1
+      SELECT 1 FROM manager_phases w WHERE w.project_id=q.project_id AND w.request_id<>q.request_id AND (w.accepted=1 OR w.linked_route IS NOT NULL) AND w.linked_completed IS NULL
        AND json_extract(w.source_json,'$.backlog.exclusiveWriter')=json_extract(q.source_json,'$.backlog.exclusiveWriter')
        AND NOT EXISTS (SELECT 1 FROM projection_turns v WHERE v.thread_id=w.next_worker_id
         AND v.pending_message_id=w.request_id AND v.turn_id=w.adopted_turn_id AND v.state='completed')

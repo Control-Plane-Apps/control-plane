@@ -1,0 +1,290 @@
+import {
+  LinkedWorkerGrant,
+  LOCAL_AGENT_MACHINE,
+  type ProjectId,
+  type ThreadId,
+  type OrchestrationAgentMessageSource,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import type { AgentMachinesShape, PlacementInputs } from "./AgentMachines.ts";
+import { RemoteAgentError, type RemoteAgentsShape } from "./RemoteAgents.ts";
+import { placeAgent } from "./placement.ts";
+import { managerPhases, decodeRoute, encodePhaseValue } from "../orchestration/managerPhases.ts";
+import { agentCreateIds, agentPushId } from "../orchestration/agentProtocol.ts";
+import { projectMoveFenceOwner } from "../reach/projectMoveFence.ts";
+import { stricterRuntimeMode } from "../mcp/toolkits/agents/agentScope.ts";
+import type { ProjectionSnapshotQueryShape } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import type { PlacedAgentContextInput } from "../provider/placedAgentContext.ts";
+
+type Requirements = NonNullable<OrchestrationAgentMessageSource["backlog"]>;
+export function selectLinkedHost(
+  inputs: PlacementInputs,
+  allowed: readonly string[],
+  requirements: Requirements,
+  now: number,
+  named = allowed.length === 1,
+) {
+  const candidates = inputs.candidates.map((candidate) => {
+    const { id, capacity } = candidate;
+    if (
+      id === LOCAL_AGENT_MACHINE ||
+      !allowed.includes(id) ||
+      (!named && inputs.settings.machines[id]?.preference === 0) ||
+      !inputs.peerProjectIds.get(id) ||
+      requirements.capabilities.some(
+        (c) => c !== capacity?.platform && c !== capacity?.architecture,
+      )
+    )
+      return { ...candidate, ineligibleReason: "outside approved linked scope" };
+    return candidate;
+  });
+  const choice = placeAgent({
+    settings: inputs.settings,
+    now,
+    candidates,
+    requested: allowed.length === 1 ? allowed[0] : undefined,
+  });
+  if (
+    choice.kind !== "placed" ||
+    !allowed.includes(choice.machineId) ||
+    choice.machineId === LOCAL_AGENT_MACHINE
+  )
+    return null;
+  const peerProjectId = inputs.peerProjectIds.get(choice.machineId);
+  return peerProjectId
+    ? { machineId: choice.machineId, machineLabel: choice.label, peerProjectId }
+    : null;
+}
+
+const decodeGrant = Schema.decodeUnknownEffect(Schema.fromJsonString(LinkedWorkerGrant));
+const decodePin = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      machineId: Schema.String,
+      machineLabel: Schema.String,
+      peerProjectId: Schema.String,
+      createdAt: Schema.String,
+    }),
+  ),
+);
+interface Pending {
+  request_id: string;
+  manager_id: ThreadId;
+  next_worker_id: ThreadId;
+  coordinator_id: ThreadId;
+  project_id: ProjectId;
+  destination_id: string;
+  linked_grant: string;
+  linked_route: string | null;
+  source_json: string;
+  action: string;
+  accepted: number;
+  linked_sent: number;
+}
+export function linkedBacklog(
+  sql: SqlClient.SqlClient,
+  machines: Pick<AgentMachinesShape, "placementInputs">,
+  remote: Pick<RemoteAgentsShape, "get" | "reserve" | "start" | "recoverStart" | "homeLabel">,
+  snapshots: Pick<ProjectionSnapshotQueryShape, "getProjectShellById" | "getThreadShellById">,
+  homeId: string,
+  context: (input: PlacedAgentContextInput) => Effect.Effect<string | undefined>,
+) {
+  const phases = managerPhases(sql);
+  const run = (q: Pending) =>
+    Effect.gen(function* () {
+      const {
+        request_id: id,
+        manager_id: managerId,
+        next_worker_id: threadId,
+        project_id: projectId,
+      } = q;
+      const ids = agentCreateIds(managerId, id);
+      const grant = yield* decodeGrant(q.linked_grant);
+      const requirements = (yield* decodeRoute(q.source_json)).backlog;
+      if (!requirements) return;
+      const prior = Option.getOrNull(yield* remote.get(threadId));
+      // A crash before reservation leaves no worker or dispatch marker. Recheck all approved offers.
+      const pin =
+        q.linked_route && (prior || q.linked_sent) ? yield* decodePin(q.linked_route) : null;
+      if (
+        prior &&
+        (!pin ||
+          prior.machineId !== pin.machineId ||
+          prior.peerProjectId !== pin.peerProjectId ||
+          prior.createdAt !== pin.createdAt ||
+          prior.creatorThreadId !== managerId ||
+          prior.homeProjectId !== projectId ||
+          prior.manager ||
+          prior.firstMessageId !== ids.messageId ||
+          prior.stoppingAt ||
+          prior.preservedMoveWaitId ||
+          prior.unreachableSince ||
+          prior.handoff ||
+          prior.waitId ||
+          prior.inFlight?.suppressed)
+      )
+        return yield* phases.block(id, "Linked identity changed or held");
+      if (q.accepted) {
+        if (!prior || !pin) return;
+        const push = agentPushId(threadId, ids.messageId);
+        yield* sql`UPDATE manager_phases SET linked_completed=${push},blocker=NULL WHERE request_id=${id}
+       AND linked_route=${q.linked_route} AND EXISTS(
+        SELECT 1 FROM projection_thread_messages m JOIN orchestration_command_receipts r ON r.command_id=m.message_id AND r.status='accepted'
+        WHERE m.message_id=${push} AND m.thread_id=${managerId} AND json_extract(m.source_json,'$.threadId')=${threadId}
+        AND json_extract(m.source_json,'$.linkedResult.requestId')=${ids.messageId}
+        AND json_extract(m.source_json,'$.linkedResult.recipient')=${managerId}
+        AND json_extract(m.source_json,'$.linkedResult.machineId')=${pin.machineId}
+        AND json_extract(m.source_json,'$.linkedResult.projectId')=${pin.peerProjectId}
+        AND json_extract(m.source_json,'$.linkedResult.peerCreatedAt')=${prior.peerCreatedAt ?? prior.createdAt}
+        AND json_extract(m.source_json,'$.linkedResult.turnId') IS NOT NULL)`;
+        return;
+      }
+      const reason = yield* phases.reason(id);
+      if (reason) return yield* phases.block(id, reason);
+      const confirm = sql`UPDATE manager_phases SET accepted=1,blocker='Linked start confirmed' WHERE request_id=${id} AND linked_route IS NOT NULL`;
+      if (!prior && q.linked_sent)
+        return yield* phases.block(id, "Missing linked receipt. Reconcile before retry");
+      if (prior?.firstMessageAccepted) return yield* confirm;
+      if (prior && prior.createAttempted !== false) {
+        const found = yield* remote.recoverStart(prior, ids.messageId);
+        if (found?.firstMessageAccepted) return yield* confirm;
+        // A missing receipt alone never authorizes another send. Only a confirmed capacity refusal does.
+        if (prior.state !== "pending" || q.linked_sent !== 2 || prior.inFlight)
+          return yield* phases.block(id, "Linked start needs reconciliation");
+      }
+      const project = Option.getOrNull(yield* snapshots.getProjectShellById(projectId));
+      const manager = Option.getOrNull(yield* snapshots.getThreadShellById(managerId));
+      const coordinator = Option.getOrNull(yield* snapshots.getThreadShellById(q.coordinator_id));
+      if (!project || !manager || !coordinator) return;
+      const baseModel = project.defaultModelSelection ?? coordinator.modelSelection;
+      const home = {
+        id: project.id,
+        title: project.title,
+        workspaceRoot: project.workspaceRoot,
+        repositoryIdentity: project.repositoryIdentity,
+        baseModel,
+        estimate: requirements.nextPhase,
+      };
+      const eligible = [q.destination_id, ...grant.alternateDestinationIds];
+      const inputs = yield* machines.placementInputs(home, {
+        requested: eligible.length === 1 ? q.destination_id : undefined,
+      });
+      const now = yield* DateTime.now;
+      const selected = selectLinkedHost(
+        inputs,
+        pin ? [pin.machineId] : eligible,
+        requirements,
+        DateTime.toEpochMillis(now),
+        eligible.length === 1,
+      );
+      if (
+        !selected ||
+        (pin && (pin.peerProjectId !== selected.peerProjectId || !eligible.includes(pin.machineId)))
+      )
+        return yield* phases.block(id, "Waiting for fresh eligible linked capacity");
+      const route = pin ?? { ...selected, createdAt: DateTime.formatIso(now) };
+      const encoded = pin && q.linked_route ? q.linked_route : yield* encodePhaseValue(route);
+      // The first committed route owns the writer even if the peer response is lost.
+      const authorize = Effect.gen(function* () {
+        if (
+          (yield* projectMoveFenceOwner(sql, projectId)) !== null ||
+          (yield* phases.reason(id)) !== null
+        )
+          return false;
+        const [ok] =
+          yield* sql`SELECT 1 FROM manager_phases WHERE request_id=${id} AND linked_route=${encoded}
+       AND linked_grant=${q.linked_grant} AND source_json=${q.source_json} AND action=${q.action}`;
+        return !!ok;
+      });
+      const claimed = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`UPDATE manager_phases SET linked_route=linked_route WHERE 0`;
+          if (
+            (yield* phases.reason(id)) !== null ||
+            (yield* projectMoveFenceOwner(sql, projectId)) !== null
+          )
+            return false;
+          const changed =
+            yield* sql`UPDATE manager_phases SET linked_route=${encoded} WHERE request_id=${id} AND linked_route IS ${q.linked_route} AND linked_sent=${q.linked_sent}
+       AND linked_grant=${q.linked_grant} AND source_json=${q.source_json} AND action=${q.action} RETURNING request_id`;
+          return changed.length === 1;
+        }),
+      );
+      if (!claimed) return;
+      const label = yield* remote.homeLabel;
+      const input = {
+        ...route,
+        home: { machineId: homeId, project: home, label },
+        creator: { id: managerId, title: manager.title },
+        ids,
+        threadId,
+        title: grant.title,
+        message: q.action,
+        baseModel,
+        requestedModel: undefined,
+        estimate: requirements.nextPhase,
+        runtimeMode: stricterRuntimeMode(coordinator.runtimeMode, manager.runtimeMode),
+        projectContext: yield* context({
+          project,
+          threadId,
+          title: grant.title,
+          message: q.action,
+          homeLabel: label,
+        }),
+      };
+      const guard = authorize.pipe(
+        Effect.orElseSucceed(() => false),
+        Effect.flatMap((ok) =>
+          ok
+            ? Effect.void
+            : Effect.fail(new RemoteAgentError({ detail: "Linked phase held or stopped" })),
+        ),
+      );
+      yield* guard;
+      const { record } = yield* remote.reserve(input);
+      if (
+        record.creatorThreadId !== managerId ||
+        record.homeProjectId !== projectId ||
+        record.manager ||
+        record.createdAt !== route.createdAt ||
+        record.firstMessageId !== ids.messageId ||
+        record.machineId !== route.machineId ||
+        record.peerProjectId !== route.peerProjectId
+      )
+        return;
+      const sending =
+        yield* sql`UPDATE manager_phases SET linked_sent=1 WHERE request_id=${id} AND linked_route=${encoded} AND linked_sent=${q.linked_sent} AND stopped IS NULL AND hold IS NULL AND accepted=0 RETURNING request_id`;
+      if (!sending.length) return;
+      const started = yield* remote.start(input, record, guard).pipe(
+        Effect.tapError((error) =>
+          Effect.gen(function* () {
+            if (error.capacityDeferred)
+              yield* sql`UPDATE manager_phases SET linked_sent=2 WHERE request_id=${id} AND linked_route=${encoded} AND accepted=0`;
+            // Only the transport can prove that no create was sent.
+            if (error.stage === "create" && Option.isNone(yield* remote.get(threadId)))
+              yield* sql`UPDATE manager_phases SET linked_route=NULL,linked_sent=0 WHERE request_id=${id} AND linked_route=${encoded} AND accepted=0`;
+          }),
+        ),
+      );
+      if (started.firstMessageAccepted) yield* confirm;
+    });
+  return Effect.gen(function* () {
+    const rows =
+      yield* sql<Pending>`SELECT * FROM manager_phases WHERE linked_grant IS NOT NULL AND source_json IS NOT NULL
+     AND stopped IS NULL AND hold IS NULL AND linked_completed IS NULL ORDER BY rowid`;
+    yield* Effect.forEach(
+      rows,
+      (row) =>
+        run(row).pipe(
+          Effect.catch(() =>
+            phases.block(row.request_id, "Reconcile linked placement before retry"),
+          ),
+        ),
+      { concurrency: "unbounded", discard: true },
+    );
+  });
+}

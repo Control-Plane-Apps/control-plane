@@ -1,3 +1,4 @@
+import { RemoteAgentBridge } from "../../../agentMachines/RemoteAgentBridge.ts";
 import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
 import {
   completedAssignment,
@@ -150,6 +151,7 @@ const make = Effect.gen(function* () {
   const workerSql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const phaseDb = Option.getOrNull(workerSql);
   const completion = yield* Effect.serviceOption(AgentCompletionReactor);
+  const bridge = Option.getOrNull(yield* Effect.serviceOption(RemoteAgentBridge));
 
   const randomUuid = crypto.randomUUIDv4.pipe(Effect.orDie);
   const mintId = (tag: string, threadId: ThreadId) =>
@@ -1389,10 +1391,10 @@ const make = Effect.gen(function* () {
 
   const denied = () =>
     new ThreadSendFailedError({
-      detail: "No matching approved local manager phase",
+      detail: "No matching approved manager phase",
       cause: new Error("Phase unavailable"),
     });
-  const approvedRoute = (sender: OrchestrationThreadShell, input: ThreadSendInput) =>
+  const approvedRoute = (sender: OrchestrationThreadShell, input: ThreadSendInput, batch = false) =>
     Effect.gen(function* () {
       if (!phaseDb || !input.threadId || input.threadTitle || (yield* placementHomeOf(sender)))
         return yield* denied();
@@ -1402,6 +1404,30 @@ const make = Effect.gen(function* () {
       const project = Option.getOrUndefined(
         yield* toSendFailure(snapshots.getProjectShellById(sender.projectId)),
       );
+      if (
+        batch &&
+        !target &&
+        project?.assistant &&
+        !project.assistant.archivedAt &&
+        agentManagerRole(project, sender) === "standing"
+      ) {
+        const [grant] =
+          yield* toSendFailure(phaseDb`SELECT 1 FROM manager_phases WHERE request_id=${input.approvedPhaseId ?? ""} AND linked_grant IS NOT NULL
+          AND project_id=${project.id} AND manager_id=${sender.id} AND next_worker_id=${input.threadId} AND action=${input.message}`);
+        if (!grant) return yield* denied();
+        const source: OrchestrationAgentMessageSource = {
+          kind: "agent",
+          threadId: sender.id,
+          threadTitle: sender.title,
+          replyPath: [sender.id],
+          replyTo: sender.id,
+        };
+        return {
+          target: { id: input.threadId, pinnedAt: null, title: input.threadId },
+          project,
+          source,
+        };
+      }
       if (
         !target ||
         target.id === sender.id ||
@@ -1467,7 +1493,7 @@ const make = Effect.gen(function* () {
         }
         const bind = (item: typeof BacklogItem.Type) =>
           Effect.gen(function* () {
-            const { target, project, source } = yield* approvedRoute(sender, item);
+            const { target, project, source } = yield* approvedRoute(sender, item, true);
             if (target.pinnedAt || agentManagerRole(project, sender) !== "standing")
               return yield* denied();
             const { approvedPhaseId, requirements } = item;
@@ -1504,6 +1530,8 @@ const make = Effect.gen(function* () {
         // Notify only after commit. Startup and periodic discovery recover a missed wake.
         if (Option.isSome(completion) && receipts.some((item) => item.status === "queued"))
           yield* completion.value.enqueueProject(sender.projectId);
+        if (bridge?.wakeBacklog && receipts.some((item) => item.status === "queued"))
+          yield* bridge.wakeBacklog;
         return { assignments: receipts };
       }),
 
