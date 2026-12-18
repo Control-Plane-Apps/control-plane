@@ -1,0 +1,137 @@
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+const { test } = process.env.VITEST ? await import("vite-plus/test") : await import("node:test");
+
+function fixture(run) {
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "ui-test-"));
+  try {
+    const cwd = NodePath.join(root, "repo");
+    NodeFS.mkdirSync(cwd);
+    const git = (...args) =>
+      NodeChildProcess.execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+    git("init", "-q");
+    const commit = () =>
+      git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--no-gpg-sign",
+        "--allow-empty",
+        "-qm",
+        "fixture",
+      );
+    commit();
+    const base = git("rev-parse", "HEAD");
+    NodeFS.mkdirSync(NodePath.join(cwd, "apps/web/src"), { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(cwd, "apps/web/src/Sidebar.tsx"), "export default 1;");
+    git("add", ".");
+    commit();
+    const revision = git("rev-parse", "HEAD");
+    const dist = NodePath.join(root, "dist");
+    NodeFS.mkdirSync(NodePath.join(dist, "assets"), { recursive: true });
+    const asset = NodePath.join(dist, "assets/main.js");
+    NodeFS.writeFileSync(asset, "console.log(1)");
+    NodeFS.writeFileSync(
+      NodePath.join(dist, "index.html"),
+      '<script src="/__ui/' + revision + '/assets/main.js"></script>',
+    );
+    const { privateKey, publicKey } = NodeCrypto.generateKeyPairSync("ed25519");
+    const pin = NodePath.join(root, "pin.pem");
+    NodeFS.writeFileSync(pin, publicKey.export({ type: "spki", format: "pem" }));
+    const cli = (...args) =>
+      NodeChildProcess.execFileSync(
+        process.execPath,
+        [NodePath.join(import.meta.dirname, "build-desktop-ui.mjs"), ...args],
+        {
+          cwd,
+          stdio: "pipe",
+          input: privateKey.export({ type: "pkcs8", format: "pem" }),
+          encoding: "utf8",
+        },
+      );
+    const inspect = () => JSON.parse(cli("inspect", base, dist));
+    const receipt = { ...inspect(), passed: true, shell: "0.0.126", server: "0.0.126", bridge: 1 };
+    const output = NodePath.join(root, "bundle");
+    const sign = (changes = {}, sequence = "2") => {
+      const input = NodePath.join(root, "receipt.json");
+      NodeFS.writeFileSync(input, JSON.stringify({ ...receipt, ...changes }));
+      cli("sign", input, dist, output, sequence, pin);
+    };
+    run({ sign, inspect, revision, output, publicKey, pin, asset, git, cwd, commit, dist });
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("signs exact manifest and all staged files for the tested combination", () =>
+  fixture(({ sign, revision, output, publicKey }) => {
+    sign();
+    const bytes = NodeFS.readFileSync(NodePath.join(output, "manifest.json"));
+    const signature = NodeFS.readFileSync(NodePath.join(output, "manifest.sig"), "utf8");
+    NodeAssert.ok(NodeCrypto.verify(null, bytes, publicKey, Buffer.from(signature, "base64")));
+    const manifest = JSON.parse(bytes);
+    NodeAssert.deepEqual(manifest, {
+      channel: "stable",
+      revision,
+      sequence: 2,
+      compatibility: [{ shell: "0.0.126", server: "0.0.126", bridge: 1 }],
+      files: ["assets/main.js", "index.html"].map((path) => {
+        const content = NodeFS.readFileSync(NodePath.join(output, "client", path));
+        return {
+          path,
+          size: content.length,
+          sha256: NodeCrypto.createHash("sha256").update(content).digest("hex"),
+        };
+      }),
+    });
+    NodeAssert.throws(() => sign({}, "3"));
+    NodeAssert.deepEqual(NodeFS.readFileSync(NodePath.join(output, "manifest.json")), bytes);
+  }));
+
+test("rejects unknown compatibility, stale evidence, wrong keys and changed bytes", () =>
+  fixture(({ sign, output, pin, asset }) => {
+    for (const change of [
+      { passed: false },
+      { server: "0.0.125" },
+      { bridge: 2 },
+      { revision: "a".repeat(40) },
+    ]) {
+      NodeAssert.throws(() => sign(change), /Unknown UI compatibility|Untested UI/);
+    }
+    NodeAssert.throws(() => sign({}, "0"), /Invalid sequence/);
+    NodeFS.writeFileSync(
+      pin,
+      NodeCrypto.generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }),
+    );
+    NodeAssert.throws(() => sign(), /does not match/);
+    NodeFS.writeFileSync(asset, "changed");
+    NodeAssert.throws(() => sign(), /Untested UI/);
+    NodeAssert.ok(!NodeFS.existsSync(output));
+  }));
+
+test("rejects missing assets, links and unpinned builds", () =>
+  fixture(({ inspect, asset, dist }) => {
+    NodeFS.rmSync(asset);
+    NodeAssert.throws(inspect, /Missing or unpinned/);
+    NodeFS.symlinkSync("../index.html", asset);
+    NodeAssert.throws(inspect, /regular UI asset/);
+    NodeFS.rmSync(asset);
+    NodeFS.writeFileSync(NodePath.join(dist, "index.html"), '<script src="/wrong.js"></script>');
+    NodeAssert.throws(inspect, /Missing or unpinned/);
+  }));
+
+test("mixed changes and uncommitted inputs cannot use the UI feed", () =>
+  fixture(({ inspect, cwd, git, commit }) => {
+    NodeFS.writeFileSync(NodePath.join(cwd, "pnpm-lock.yaml"), "changed");
+    NodeAssert.throws(inspect, /Dirty checkout/);
+    git("add", ".");
+    commit();
+    NodeAssert.throws(inspect, /Ineligible UI change/);
+  }));
