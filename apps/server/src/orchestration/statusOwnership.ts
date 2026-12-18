@@ -51,10 +51,21 @@ export const makeStatusOwnership = Effect.gen(function* () {
           ] as const,
       ),
     );
+    // Records share ancestors (the coordinator, its managers), so look each
+    // thread up once per call. Every lookup queues on the one SQL connection.
+    const seenLocal = new Map<
+      string,
+      { project_id: string; deleted_at: string | null } | undefined
+    >();
     const local = (id: string) =>
-      sql<{ project_id: string; deleted_at: string | null }>`
+      seenLocal.has(id)
+        ? Effect.succeed(seenLocal.get(id))
+        : sql<{ project_id: string; deleted_at: string | null }>`
       SELECT project_id, deleted_at FROM projection_threads WHERE thread_id = ${id}
-    `.pipe(Effect.map((rows) => rows[0]));
+    `.pipe(
+            Effect.map((rows) => rows[0]),
+            Effect.tap((row) => Effect.sync(() => seenLocal.set(id, row))),
+          );
     const result: StatusRecord[] = [];
     for (const record of records) {
       const board = boards.get(record.homeProjectId);

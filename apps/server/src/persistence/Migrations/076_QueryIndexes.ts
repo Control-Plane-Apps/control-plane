@@ -22,6 +22,20 @@ export default Effect.gen(function* () {
     CREATE INDEX IF NOT EXISTS idx_orch_events_stream_type
     ON orchestration_events(aggregate_kind, stream_id, event_type, sequence)
   `;
+  // Push delivery looks up one request's start failure in an agent's stream
+  // (agentPushes.ts). Failures are rare, so the partial index stays small; its
+  // WHERE must match those literal predicates for the planner to use it.
+  yield* sql`
+    CREATE INDEX IF NOT EXISTS idx_orch_events_turn_start_failed
+    ON orchestration_events(
+      aggregate_kind,
+      stream_id,
+      json_extract(payload_json, '$.activity.payload.requestId'),
+      sequence
+    )
+    WHERE event_type = 'thread.activity-appended'
+      AND json_extract(payload_json, '$.activity.kind') = 'provider.turn.start.failed'
+  `;
   // Served by idx_projection_thread_activities_thread_sequence_created_id.
   yield* sql`DROP INDEX IF EXISTS idx_projection_thread_activities_thread_sequence`;
   // Served by idx_projection_turns_thread_keyset.

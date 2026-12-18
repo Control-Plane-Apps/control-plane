@@ -50,6 +50,24 @@ layer("076_QueryIndexes", (it) => {
     }),
   );
 
+  it.effect("finds one request's start failure without scanning the agent's activity", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 76 });
+      // Shape of agentPushes' deferred-retry and first-failure lookups.
+      const failed = (yield* sql<{ readonly detail: string }>`EXPLAIN QUERY PLAN
+          SELECT f.sequence FROM orchestration_events f
+          WHERE f.aggregate_kind = 'thread' AND f.stream_id = 't'
+            AND f.event_type = 'thread.activity-appended'
+            AND json_extract(f.payload_json, '$.activity.kind') = 'provider.turn.start.failed'
+            AND json_extract(f.payload_json, '$.activity.payload.requestId') = 'cp-push:m'
+          ORDER BY f.sequence DESC LIMIT 1`)
+        .map((row) => row.detail)
+        .join("\n");
+      assert.include(failed, "idx_orch_events_turn_start_failed");
+    }),
+  );
+
   it.effect("serves lookups of the dropped prefix indexes from their longer indexes", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
