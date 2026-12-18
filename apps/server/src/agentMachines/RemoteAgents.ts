@@ -1228,7 +1228,10 @@ const make = Effect.gen(function* () {
         Effect.mapError(
           (error) =>
             new RemoteAgentError({
-              detail: error.detail,
+              detail:
+                error.detail === "capacity controller unavailable"
+                  ? `${error.detail}. Thread ${record.threadId} was created but its first turn was deferred. Check that thread before retrying. Reuse the original clientRequestId if supplied.`
+                  : error.detail,
               stage: "start",
               ...(error.capacityDeferred ? { capacityDeferred: error.capacityDeferred } : {}),
             }),

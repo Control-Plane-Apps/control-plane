@@ -1527,6 +1527,30 @@ describe("cp_agent_create placement", () => {
       }),
   );
 
+  it.effect("identifies the idle linked thread and retries its first turn only once", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        firstShortage: "peer",
+        refusal: "capacity controller unavailable",
+        placement: placement({ mode: "balanced", machines: { mini } }, [
+          localCandidate(),
+          miniCandidate(),
+        ]),
+      });
+      const failure = yield* Effect.flip(h.create(pressureRequest));
+      const [record] = yield* h.records;
+      if (!record) return yield* Effect.die("Missing placement");
+      expect(failure).toMatchObject({ detail: expect.stringContaining(record.threadId) });
+      expect(types(h.peer.commands)).toEqual(["thread.create"]);
+      expect(h.attempts).toHaveLength(1);
+      expect((yield* h.create(pressureRequest)).threadId).toBe(record.threadId);
+      expect((yield* h.create(pressureRequest)).threadId).toBe(record.threadId);
+      expect(new Set(h.attempts).size).toBe(1);
+      expect(types(h.peer.commands)).toEqual(["thread.create", "thread.turn.start"]);
+    }),
+  );
+
   it.effect("rechecks a deferred request on resubmission without changing its target", () =>
     Effect.gen(function* () {
       const candidates = [localCandidate(3), miniCandidate()];

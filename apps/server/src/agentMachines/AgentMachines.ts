@@ -1820,6 +1820,7 @@ const make = Effect.gen(function* () {
           base.instanceId,
           requested ?? base.model,
           estimate,
+          "model",
         ).pipe(
           Effect.flatMap(({ modelSelection }) =>
             modelSelection

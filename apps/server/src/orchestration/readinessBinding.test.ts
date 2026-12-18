@@ -193,7 +193,22 @@ it.effect(
         peerProject.id,
         "synthetic",
       ).pipe(Effect.provideService(HttpClient.HttpClient, client));
-      expect((yield* probe).boundHomeEnvironmentId).toBe("home-a");
+      expect(yield* probe).toMatchObject({
+        boundHomeEnvironmentId: "home-a",
+        capacityReason: "capacity controller unavailable",
+      });
+      const modelOnly = yield* fetchPeerReadiness(
+        "http://localhost",
+        "fixture",
+        peerProject.id,
+        "synthetic",
+        "fixture-model",
+        undefined,
+        "model",
+      ).pipe(Effect.provideService(HttpClient.HttpClient, client));
+      expect(modelOnly.boundHomeEnvironmentId).toBe("home-a");
+      expect(modelOnly).not.toHaveProperty("capacityReason");
+      expect(modelOnly).not.toHaveProperty("capacity");
       const insufficient: Partial<AuthenticatedSession>[] = [
         { subject: UNTAGGED_LINK_SUBJECT },
         { subject: "ordinary" },
