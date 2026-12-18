@@ -36,50 +36,149 @@ import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 
 class PeerApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.orchestration) {}
 
+const makePeer = () =>
+  Effect.gen(function* () {
+    const root = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const linked: AuthenticatedSession = {
+      sessionId: AuthSessionId.make("fixture"),
+      method: "bearer-access-token",
+      scopes: ["orchestration:read", "orchestration:operate"],
+      subject: linkTokenSubject("home-a"),
+    };
+    let principal: AuthenticatedSession | null = linked;
+    const commands: unknown[] = [];
+    const routes = HttpApiBuilder.layer(PeerApi).pipe(
+      Layer.provide(orchestrationHttpApiLayer),
+      Layer.provide(environmentAuthenticatedAuthLayer),
+      Layer.provide(
+        Layer.mock(EnvironmentAuth)({
+          authenticateHttpRequest: () =>
+            principal
+              ? Effect.succeed(principal)
+              : Effect.fail(new ServerAuthInvalidCredentialError({})),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(OrchestrationEngineService)({
+          dispatch: (command, options) =>
+            Effect.sync(() => {
+              commands.push({ command, options });
+              return { sequence: commands.length };
+            }),
+        }),
+      ),
+      Layer.provide(Layer.mock(ProjectCloneTracker)({ get: () => Effect.succeed(null) })),
+      Layer.provide(Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([]) })),
+      Layer.provide(Layer.mock(GitVcsDriver)({})),
+      Layer.provide(
+        Layer.mock(ProjectionSnapshotQuery)({
+          getProjectShellById: () =>
+            Effect.succeed(Option.some({ ...peerProject, workspaceRoot: root })),
+        }),
+      ),
+      Layer.provide(SqlitePersistenceMemory),
+      Layer.provideMerge(WorkspacePaths.layer),
+      Layer.provideMerge(ServerConfig.layerTest(root, root)),
+      Layer.provide(HttpPlatform.layer),
+      Layer.provide(Etag.layerWeak),
+      Layer.provideMerge(NodeServices.layer),
+      Layer.provide(Layer.succeed(HostProcessEnvironment, {})),
+      Layer.provide(Layer.succeed(HostProcessHomeDirectory, root)),
+    );
+    const web = HttpRouter.toWebHandler(routes, { disableLogger: true });
+    yield* Effect.addFinalizer(() => Effect.promise(() => web.dispose()));
+    return {
+      web,
+      linked,
+      commands,
+      setPrincipal: (next: AuthenticatedSession | null) => {
+        principal = next;
+      },
+    };
+  });
+
+it.effect(
+  "preserves linked creation identity and guards first turns on the actual HTTP routes",
+  () =>
+    Effect.gen(function* () {
+      const { web, linked, commands, setPrincipal } = yield* makePeer();
+      const post = (route: string, payload: unknown) =>
+        Effect.promise(
+          async () =>
+            (
+              await web.handler(
+                new Request("http://localhost/api/orchestration/" + route, {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(payload),
+                }),
+              )
+            ).status,
+        );
+      const createdAt = "2026-12-18T03:40:46.423Z";
+      const create = {
+        type: "thread.create",
+        commandId: "cp-agent-create:caller:request",
+        threadId: "synthetic",
+        projectId: peerProject.id,
+        title: "test",
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+      };
+      const turn = {
+        type: "thread.turn.start",
+        commandId: "cp-agent-start:caller:request",
+        threadId: create.threadId,
+        message: {
+          messageId: "cp-agent-message:caller:request",
+          role: "user",
+          text: "test",
+          attachments: [],
+        },
+        runtimeMode: create.runtimeMode,
+        interactionMode: create.interactionMode,
+        createdAt,
+      };
+      const estimate = { workload: "test", bytes: 4096, millicores: 100 };
+      const manager = { machineId: "home-a", projectId: "home-project", creatorThreadId: "caller" };
+      expect(yield* post("dispatch", create)).toBe(200);
+      expect(commands[0]).toMatchObject({ command: { createdAt } });
+      expect(yield* post("agent-start", turn)).toBe(200);
+      expect(yield* post("estimated-agent-start", { command: turn, estimate })).toBe(200);
+      expect(commands[2]).toMatchObject({ options: { agentEstimate: estimate } });
+      expect(yield* post("remote-manager-create", { command: create, manager })).toBe(200);
+      expect(commands[3]).toMatchObject({
+        command: { createdAt },
+        options: { remoteManager: manager },
+      });
+      const invalid = { ...turn, message: { ...turn.message, messageId: "ordinary" } };
+      for (const [route, payload] of [
+        ["agent-start", invalid],
+        ["estimated-agent-start", { command: invalid, estimate }],
+        ["handoff-dispatch", create],
+        ["agent-lifecycle", create],
+        ["remote-manager-create", { command: create, manager: { ...manager, machineId: "other" } }],
+      ] as const) {
+        expect(yield* post(route, payload)).toBe(400);
+      }
+      expect(commands).toHaveLength(4);
+      for (const subject of [UNTAGGED_LINK_SUBJECT, "ordinary"]) {
+        setPrincipal({ ...linked, subject });
+        expect(yield* post("dispatch", create)).toBe(200);
+        expect(commands.at(-1)).not.toMatchObject({ command: { createdAt } });
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect(
   "returns only the current authenticated machine binding through the readiness client",
   () =>
     Effect.gen(function* () {
-      const root = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
-      const linked: AuthenticatedSession = {
-        sessionId: AuthSessionId.make("fixture"),
-        method: "bearer-access-token",
-        scopes: ["orchestration:read", "orchestration:operate"],
-        subject: linkTokenSubject("home-a"),
-      };
-      let principal: AuthenticatedSession | null = linked;
-      const routes = HttpApiBuilder.layer(PeerApi).pipe(
-        Layer.provide(orchestrationHttpApiLayer),
-        Layer.provide(environmentAuthenticatedAuthLayer),
-        Layer.provide(
-          Layer.mock(EnvironmentAuth)({
-            authenticateHttpRequest: () =>
-              principal
-                ? Effect.succeed(principal)
-                : Effect.fail(new ServerAuthInvalidCredentialError({})),
-          }),
-        ),
-        Layer.provide(Layer.mock(OrchestrationEngineService)({})),
-        Layer.provide(Layer.mock(ProjectCloneTracker)({})),
-        Layer.provide(Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([]) })),
-        Layer.provide(Layer.mock(GitVcsDriver)({})),
-        Layer.provide(
-          Layer.mock(ProjectionSnapshotQuery)({
-            getProjectShellById: () =>
-              Effect.succeed(Option.some({ ...peerProject, workspaceRoot: root })),
-          }),
-        ),
-        Layer.provide(SqlitePersistenceMemory),
-        Layer.provideMerge(WorkspacePaths.layer),
-        Layer.provideMerge(ServerConfig.layerTest(root, root)),
-        Layer.provide(HttpPlatform.layer),
-        Layer.provide(Etag.layerWeak),
-        Layer.provideMerge(NodeServices.layer),
-        Layer.provide(Layer.succeed(HostProcessEnvironment, {})),
-        Layer.provide(Layer.succeed(HostProcessHomeDirectory, root)),
-      );
-      const web = HttpRouter.toWebHandler(routes, { disableLogger: true });
-      yield* Effect.addFinalizer(() => Effect.promise(() => web.dispose()));
+      const { web, linked, setPrincipal } = yield* makePeer();
       const client = HttpClient.make((request, url) =>
         Effect.promise(async () => {
           url.searchParams.set("boundHomeEnvironmentId", "untrusted");
@@ -105,14 +204,14 @@ it.effect(
         { scopes: [...linked.scopes, "access:write"] },
       ];
       for (const change of insufficient) {
-        principal = { ...linked, ...change };
+        setPrincipal({ ...linked, ...change });
         expect(yield* probe).not.toHaveProperty("boundHomeEnvironmentId");
       }
-      principal = { ...linked, scopes: ["orchestration:read"] };
+      setPrincipal({ ...linked, scopes: ["orchestration:read"] });
       expect((yield* Effect.flip(probe)).kind).toBe("unauthorized");
-      principal = null;
+      setPrincipal(null);
       expect((yield* Effect.flip(probe)).kind).toBe("unauthorized");
-      principal = { ...linked, subject: linkTokenSubject("home-b") };
+      setPrincipal({ ...linked, subject: linkTokenSubject("home-b") });
       expect((yield* probe).boundHomeEnvironmentId).toBe("home-b");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
