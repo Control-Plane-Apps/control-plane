@@ -49,3 +49,23 @@ export function quotaLabel(
   }
   return windows.map((window) => window.label + " " + window.remaining + "% left").join(" · ");
 }
+
+/** "Session" for the rolling five-hour window, otherwise the provider's own label. */
+export function shortWindowLabel(label: string, duration?: number) {
+  return /^5 hours?$/i.test(label) || (label === "Session" && duration === 300) ? "Session" : label;
+}
+
+/** Time until a reset in the usage popover's compact form: 12d, 3d 4h, 2h 10m, 45m. */
+export function formatResetIn(reset: string | undefined, now: number) {
+  if (reset === undefined) return "";
+  const at = Date.parse(reset);
+  if (Number.isNaN(at)) return "";
+  const minutes = Math.max(0, Math.round((at - now) / 60_000));
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  const mins = minutes % 60;
+  if (days >= 7 || (days > 0 && hours === 0)) return days + "d";
+  if (days > 0) return days + "d " + hours + "h";
+  if (hours > 0) return mins > 0 ? hours + "h " + mins + "m" : hours + "h";
+  return Math.max(1, mins) + "m";
+}

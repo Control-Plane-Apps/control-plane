@@ -13,7 +13,7 @@ import { ProviderInstanceCard } from "../src/components/settings/ProviderInstanc
 import { getDriverOption } from "../src/components/settings/providerDriverMeta";
 import {
   ProviderUsageButton,
-  UsageReading,
+  ReadingView,
   providerReadings,
 } from "../src/components/sidebar/ProviderUsageShortcut";
 import { SidebarMenu, SidebarProvider } from "../src/components/ui/sidebar";
@@ -139,10 +139,14 @@ function Fixture() {
         })}
       </main>
       <SidebarMenu className="fixed bottom-1 left-[46px] w-8">
-        <ProviderUsageButton empty={!readings.length}>
-          {(compact) =>
-            readings.map((group) => (
-              <UsageReading key={group[0]?.key} compact={compact} readings={group} />
+        <ProviderUsageButton empty={!readings.length} label="Usage">
+          {(view) =>
+            readings.map((group, index) => (
+              <ReadingView
+                key={group[0]?.key}
+                readings={group}
+                view={view.kind === "ring" ? { kind: "ring", index } : view}
+              />
             ))
           }
         </ProviderUsageButton>
