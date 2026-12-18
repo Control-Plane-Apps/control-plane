@@ -29,11 +29,18 @@ import { OrchestrationEventStoreLive } from "./Layers/OrchestrationEventStore.ts
 import { ProjectionStateRepositoryLive } from "./Layers/ProjectionState.ts";
 import { makeAgentPushQueries } from "../orchestration/agentPushes.ts";
 import {
+  checkFullVacuumDiskSpace,
   checkServiceUpdateHold,
   DatabaseRetention,
   DatabaseRetentionLive,
   type DatabaseRetentionSweepResult,
+  nextSweepDelayMs,
+  resolveSqliteTempDir,
 } from "./DatabaseRetention.ts";
+import {
+  DEFAULT_DATABASE_RETENTION_POLICY,
+  resolveDatabaseRetentionPolicy,
+} from "./DatabaseRetentionPolicy.ts";
 import {
   ATTACHMENT_CLEANUP_PROJECTOR_NAME,
   hasCompactedLiveThreadHistory,
@@ -58,10 +65,12 @@ const makeTestLayer = (baseDir: string, dbPath?: string, enabled = true) => {
         batchPauseMs: 0,
         tickBudgetMs: 5_000,
         sweepIntervalMs: 300_000,
+        backlogSweepIntervalMs: 5_000,
         vacuumFreelistRatioThreshold: 0.5,
         vacuumFreelistMinBytes: 512 * 1024 * 1024,
         incrementalVacuumPages: 100,
         minFreeDiskMultiplier: 3,
+        fullVacuumMaxLiveBytes: 2 * 1024 * 1024 * 1024,
       },
     })),
   ).pipe(Layer.provide(baseConfigLayer));
@@ -251,46 +260,49 @@ describe("DatabaseRetention", () => {
     },
   );
 
-  it.effect("default disabled policy performs zero writes and leaves all rows untouched", () => {
-    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-disabled-"));
-    return Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const retention = yield* DatabaseRetention;
+  it.effect(
+    "opted-out policy (enabled: false) performs zero writes and leaves all rows untouched",
+    () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-disabled-"));
+      return Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const retention = yield* DatabaseRetention;
 
-      yield* seedProject(sql, "proj-1", oldIso);
-      yield* seedThread(sql, {
-        threadId: "thread-del",
-        projectId: "proj-1",
-        createdAt: oldIso,
-        updatedAt: oldIso,
-        deletedAt: oldIso,
-      });
-      yield* seedEvent(sql, {
-        eventId: "ev-1",
-        streamId: "thread-del",
-        streamVersion: 1,
-        eventType: "thread.created",
-        occurredAt: oldIso,
-      });
-      yield* seedProjectorStates(sql, 100, nowIso);
+        yield* seedProject(sql, "proj-1", oldIso);
+        yield* seedThread(sql, {
+          threadId: "thread-del",
+          projectId: "proj-1",
+          createdAt: oldIso,
+          updatedAt: oldIso,
+          deletedAt: oldIso,
+        });
+        yield* seedEvent(sql, {
+          eventId: "ev-1",
+          streamId: "thread-del",
+          streamVersion: 1,
+          eventType: "thread.created",
+          occurredAt: oldIso,
+        });
+        yield* seedProjectorStates(sql, 100, nowIso);
 
-      const result = yield* retention.runSweep({ now, drainAll: true });
-      expect(result.enabled).toBe(false);
-      expect(result.skippedReason).toBe("disabled");
-      expect(result.deletedRows.orchestrationEvents).toBe(0);
-      expect(result.deletedRows.projectionThreads).toBe(0);
-      expect(result.reclamation.ranFullVacuum).toBe(false);
-      expect(result.reclamation.ranIncrementalVacuum).toBe(false);
+        const result = yield* retention.runSweep({ now, drainAll: true });
+        expect(result.enabled).toBe(false);
+        expect(result.skippedReason).toBe("disabled");
+        expect(result.deletedRows.orchestrationEvents).toBe(0);
+        expect(result.deletedRows.projectionThreads).toBe(0);
+        expect(result.reclamation.ranFullVacuum).toBe(false);
+        expect(result.reclamation.ranIncrementalVacuum).toBe(false);
 
-      const remaining = yield* sql<{ readonly count: number }>`
+        const remaining = yield* sql<{ readonly count: number }>`
         SELECT COUNT(*) AS count FROM projection_threads
       `;
-      expect(remaining[0]?.count).toBe(1);
-    }).pipe(
-      Effect.provide(makeTestLayer(tmpDir, undefined, false)),
-      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
-    );
-  });
+        expect(remaining[0]?.count).toBe(1);
+      }).pipe(
+        Effect.provide(makeTestLayer(tmpDir, undefined, false)),
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+      );
+    },
+  );
 
   it.effect("blocks sweep when project move fences or service update seals exist", () => {
     const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-fences-"));
@@ -1788,10 +1800,12 @@ describe("DatabaseRetention", () => {
             batchPauseMs: 0,
             tickBudgetMs: 5_000,
             sweepIntervalMs: 300_000,
+            backlogSweepIntervalMs: 5_000,
             vacuumFreelistRatioThreshold: 0.5,
             vacuumFreelistMinBytes: 512 * 1024 * 1024,
             incrementalVacuumPages: 100,
             minFreeDiskMultiplier: 3,
+            fullVacuumMaxLiveBytes: 2 * 1024 * 1024 * 1024,
           },
         })),
       ).pipe(Layer.provide(baseConfigLayer), Layer.provide(NodeServices.layer));
@@ -1973,4 +1987,346 @@ describe("DatabaseRetention", () => {
       );
     },
   );
+
+  it("ships retention switched on with a 5-day window and incremental vacuum", () => {
+    expect(DEFAULT_DATABASE_RETENTION_POLICY.enabled).toBe(true);
+    expect(DEFAULT_DATABASE_RETENTION_POLICY.retentionDays).toBe(5);
+    expect(DEFAULT_DATABASE_RETENTION_POLICY.incrementalVacuumPages).toBeGreaterThan(0);
+    expect(DEFAULT_DATABASE_RETENTION_POLICY.backlogSweepIntervalMs).toBe(5_000);
+    expect(resolveDatabaseRetentionPolicy(undefined).enabled).toBe(true);
+    expect(resolveDatabaseRetentionPolicy({ enabled: false }).enabled).toBe(false);
+  });
+
+  it("uses the backlog interval only while a sweep is draining", () => {
+    const policy = { sweepIntervalMs: 300_000, backlogSweepIntervalMs: 5_000 };
+    const base = {
+      enabled: true,
+      skippedReason: null,
+      ticksExecuted: 1,
+      exhausted: false,
+    } as DatabaseRetentionSweepResult;
+    expect(nextSweepDelayMs(policy, base)).toBe(5_000);
+    expect(nextSweepDelayMs(policy, { ...base, exhausted: true })).toBe(300_000);
+    expect(nextSweepDelayMs(policy, { ...base, skippedReason: "blocked_by_safety_fence" })).toBe(
+      300_000,
+    );
+    expect(nextSweepDelayMs(policy, { ...base, enabled: false, skippedReason: "disabled" })).toBe(
+      300_000,
+    );
+    expect(nextSweepDelayMs(policy, null)).toBe(300_000);
+  });
+
+  it("checks SQLite's temp dir as well as the database filesystem before a full VACUUM", () => {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-tmpdir-"));
+    try {
+      expect(resolveSqliteTempDir({ SQLITE_TMPDIR: tmpDir, TMPDIR: "/nonexistent" })).toBe(tmpDir);
+      expect(resolveSqliteTempDir({ SQLITE_TMPDIR: "/nonexistent-cp", TMPDIR: tmpDir })).toBe(
+        tmpDir,
+      );
+      const check = checkFullVacuumDiskSpace({
+        dbPath: NodePath.join(tmpDir, "state.sqlite"),
+        liveBytes: 1_000,
+        walBytes: 500,
+        multiplier: 3,
+        freeDiskBytesOverride: 4_000,
+        tempDir: tmpDir,
+      });
+      expect(check.requiredFreeBytes).toBe(4_500);
+      expect(check.skippedReason).toBe("insufficient_free_disk_space");
+      const real = checkFullVacuumDiskSpace({
+        dbPath: NodePath.join(tmpDir, "state.sqlite"),
+        liveBytes: 1,
+        walBytes: 0,
+        multiplier: 1,
+        tempDir: tmpDir,
+      });
+      expect(real.tempDir).toBe(tmpDir);
+      expect(real.tempFreeBytes).not.toBeNull();
+      expect(real.skippedReason).toBeNull();
+    } finally {
+      NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it.effect(
+    "full VACUUM waits for a drained backlog, idle sessions, and the live-size limit",
+    () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-vacgate-"));
+      const dbPath = NodePath.join(tmpDir, "state.sqlite");
+      const plenty = 10 * 1024 * 1024 * 1024;
+
+      return Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const retention = yield* DatabaseRetention;
+
+        yield* seedProject(sql, "proj-1", oldIso);
+        yield* seedThread(sql, {
+          threadId: "thread-gate-del",
+          projectId: "proj-1",
+          createdAt: oldIso,
+          updatedAt: oldIso,
+          deletedAt: oldIso,
+        });
+        for (let i = 1; i <= 120; i += 1) {
+          yield* seedEvent(sql, {
+            eventId: `ev-gate-${i}`,
+            streamId: "thread-gate-del",
+            streamVersion: i,
+            eventType: "thread.activity-appended",
+            occurredAt: oldIso,
+          });
+        }
+        yield* seedThread(sql, {
+          threadId: "thread-gate-live",
+          projectId: "proj-1",
+          createdAt: recentIso,
+          updatedAt: recentIso,
+        });
+        yield* sql`
+          INSERT INTO projection_thread_sessions (thread_id, status, active_turn_id, updated_at)
+          VALUES ('thread-gate-live', 'running', 'turn-live', ${nowIso})
+        `;
+        yield* seedProjectorStates(sql, 1000, nowIso);
+
+        // (a) A tick that still has backlog never runs the full VACUUM.
+        const first = yield* retention.runSweep({ now, freeDiskBytesOverride: plenty });
+        expect(first.exhausted).toBe(false);
+        expect(first.deletedRows.orchestrationEvents).toBeGreaterThan(0);
+        expect(first.reclamation.ranFullVacuum).toBe(false);
+        expect(first.reclamation.fullVacuumSkippedReason).toBe("backlog_not_drained");
+        expect(first.reclamation.autoVacuumModeAfter).toBe(0);
+
+        // (b) Drained, but a provider session is running.
+        const busy = yield* retention.runSweep({
+          now,
+          drainAll: true,
+          freeDiskBytesOverride: plenty,
+        });
+        expect(busy.exhausted).toBe(true);
+        expect(busy.reclamation.ranFullVacuum).toBe(false);
+        expect(busy.reclamation.fullVacuumSkippedReason).toBe("active_sessions_in_progress");
+
+        yield* sql`
+          UPDATE projection_thread_sessions
+          SET status = 'stopped', active_turn_id = NULL
+          WHERE thread_id = 'thread-gate-live'
+        `;
+
+        // Live data above the limit: freed pages are reused, no full rewrite.
+        const tooBig = yield* retention.runSweep({
+          now,
+          drainAll: true,
+          freeDiskBytesOverride: plenty,
+          policyOverride: { fullVacuumMaxLiveBytes: 1 },
+        });
+        expect(tooBig.reclamation.ranFullVacuum).toBe(false);
+        expect(tooBig.reclamation.fullVacuumSkippedReason).toBe(
+          "live_bytes_exceed_full_vacuum_limit",
+        );
+
+        // Idle, drained, small: the one-time migration runs after a TRUNCATE checkpoint.
+        const ready = yield* retention.runSweep({
+          now,
+          drainAll: true,
+          freeDiskBytesOverride: plenty,
+        });
+        expect(ready.reclamation.ranFullVacuum).toBe(true);
+        expect(ready.reclamation.autoVacuumModeAfter).toBe(2);
+        expect(ready.reclamation.ranWalCheckpoint).toBe(true);
+      }).pipe(
+        Effect.provide(makeTestLayer(tmpDir, dbPath, true)),
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+      );
+    },
+  );
+
+  it.effect("single-tick sweeps advance past live threads whose old events are all pinned", () => {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-cursor-"));
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const retention = yield* DatabaseRetention;
+
+      yield* seedProject(sql, "proj-1", oldIso);
+      // 25 threads (more than threadBatchSize = 10) whose only old event is the pinned
+      // latest thread.created. They sort before the thread with real work.
+      for (let i = 0; i < 25; i += 1) {
+        const threadId = `thread-a-${String(i).padStart(2, "0")}`;
+        yield* seedThread(sql, {
+          threadId,
+          projectId: "proj-1",
+          createdAt: oldIso,
+          updatedAt: oldIso,
+        });
+        yield* seedEvent(sql, {
+          eventId: `ev-${threadId}-created`,
+          streamId: threadId,
+          streamVersion: 1,
+          eventType: "thread.created",
+          occurredAt: oldIso,
+        });
+      }
+      yield* seedThread(sql, {
+        threadId: "thread-z-work",
+        projectId: "proj-1",
+        createdAt: oldIso,
+        updatedAt: oldIso,
+      });
+      yield* seedEvent(sql, {
+        eventId: "ev-z-created",
+        streamId: "thread-z-work",
+        streamVersion: 1,
+        eventType: "thread.created",
+        occurredAt: oldIso,
+      });
+      for (let i = 2; i <= 130; i += 1) {
+        yield* seedEvent(sql, {
+          eventId: `ev-z-${i}`,
+          streamId: "thread-z-work",
+          streamVersion: i,
+          eventType: "thread.activity-appended",
+          occurredAt: oldIso,
+          payloadJson: encodeJson({ activity: { kind: "tool.completed" } }),
+        });
+      }
+      yield* seedProjectorStates(sql, 1000, nowIso);
+
+      let exhausted = false;
+      let sweeps = 0;
+      while (!exhausted && sweeps < 20) {
+        const result = yield* retention.runSweep({ now, skipReclamation: true });
+        exhausted = result.exhausted;
+        sweeps += 1;
+      }
+      expect(exhausted).toBe(true);
+
+      const remaining = yield* sql<{ readonly eventId: string }>`
+          SELECT event_id AS "eventId"
+          FROM orchestration_events
+          WHERE stream_id = 'thread-z-work'
+          ORDER BY sequence
+        `;
+      expect(remaining.map((row) => row.eventId)).toEqual(["ev-z-created"]);
+      const pinnedCreates = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM orchestration_events WHERE stream_id GLOB 'thread-a-*'
+        `;
+      expect(pinnedCreates[0]?.count).toBe(25);
+    }).pipe(
+      Effect.provide(makeTestLayer(tmpDir, undefined, true)),
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+    );
+  });
+
+  it.effect(
+    "purges a soft-deleted thread larger than batchRows in bounded batches with exact history counts",
+    () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-a1batch-"));
+      return Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const retention = yield* DatabaseRetention;
+
+        yield* seedProject(sql, "proj-1", oldIso);
+        yield* seedThread(sql, {
+          threadId: "thread-big-del",
+          projectId: "proj-1",
+          createdAt: oldIso,
+          updatedAt: oldIso,
+          deletedAt: oldIso,
+        });
+        for (let i = 0; i < 130; i += 1) {
+          yield* sql`
+            INSERT INTO projection_thread_messages (
+              message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at
+            )
+            VALUES (${`msg-big-${i}`}, 'thread-big-del', NULL, 'user', 'hi', 0, ${oldIso}, ${oldIso})
+          `;
+          yield* sql`
+            INSERT INTO projection_thread_activities (
+              activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at
+            )
+            VALUES (${`act-big-${i}`}, 'thread-big-del', NULL, 'info', 'tool.completed', 's', '{}', ${oldIso})
+          `;
+          yield* sql`
+            INSERT INTO orchestration_command_receipts (
+              command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error
+            )
+            VALUES (${`cmd-big-${i}`}, 'thread', 'thread-big-del', ${oldIso}, ${i + 1}, 'accepted', NULL)
+          `;
+        }
+        yield* sql`
+          INSERT INTO orchestration_command_receipts (
+            command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error
+          )
+          VALUES ('cp-push:keep', 'thread', 'thread-big-del', ${oldIso}, 999, 'accepted', NULL)
+        `;
+        yield* seedProjectorStates(sql, 1000, nowIso);
+
+        const result = yield* retention.runSweep({ now, drainAll: true, skipReclamation: true });
+        expect(result.exhausted).toBe(true);
+        expect(result.softDeletedThreadsPurged).toBe(1);
+        expect(result.deletedRows.projectionThreadMessages).toBe(130);
+        expect(result.deletedRows.projectionThreadActivities).toBe(130);
+
+        const history = yield* sql<{
+          readonly prunedMessageCount: number;
+          readonly prunedActivityCount: number;
+        }>`
+          SELECT
+            pruned_message_count AS "prunedMessageCount",
+            pruned_activity_count AS "prunedActivityCount"
+          FROM thread_provider_history_index
+          WHERE thread_id = 'thread-big-del'
+        `;
+        expect(history[0]?.prunedMessageCount).toBe(130);
+        expect(history[0]?.prunedActivityCount).toBe(130);
+
+        const receipts = yield* sql<{ readonly commandId: string }>`
+          SELECT command_id AS "commandId" FROM orchestration_command_receipts
+          WHERE aggregate_id = 'thread-big-del'
+        `;
+        expect(receipts.map((row) => row.commandId)).toEqual(["cp-push:keep"]);
+      }).pipe(
+        Effect.provide(makeTestLayer(tmpDir, undefined, true)),
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+      );
+    },
+  );
+
+  it.effect("keeps a terminal manager phase whose linked writer has not completed", () => {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-linked-"));
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const retention = yield* DatabaseRetention;
+
+      yield* seedProject(sql, "proj-mp", oldIso);
+      yield* seedThread(sql, {
+        threadId: "t-linked",
+        projectId: "proj-mp",
+        createdAt: oldIso,
+        updatedAt: oldIso,
+        archivedAt: oldIso,
+      });
+      yield* sql`
+        INSERT INTO manager_phases (
+          request_id, project_id, manager_id, coordinator_id, assignment_id, phase_id,
+          decision_id, destination_id, action, results_json, approved_sequence,
+          adopted_at, accepted, next_worker_id, linked_grant, linked_route, linked_completed
+        )
+        VALUES
+          ('mp-linked-open', 'proj-mp', 't-linked', 't-linked', 'a1', 'p1',
+           'd1', 't-linked', 'dispatch', '[]', 1, ${oldIso}, 1, 'w-open', 'grant', 'route', NULL),
+          ('mp-linked-done', 'proj-mp', 't-linked', 't-linked', 'a2', 'p2',
+           'd2', 't-linked', 'dispatch', '[]', 1, ${oldIso}, 1, 'w-done', 'grant', 'route', 'cp-push:x')
+      `;
+      yield* seedProjectorStates(sql, 1000, nowIso);
+
+      yield* retention.runSweep({ now, drainAll: true, skipReclamation: true });
+      const phases = yield* sql<{ readonly requestId: string }>`
+        SELECT request_id AS "requestId" FROM manager_phases ORDER BY request_id
+      `;
+      expect(phases.map((row) => row.requestId)).toEqual(["mp-linked-open"]);
+    }).pipe(
+      Effect.provide(makeTestLayer(tmpDir, undefined, true)),
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+    );
+  });
 });
