@@ -551,21 +551,11 @@ const make = Effect.gen(function* () {
     const shell = yield* machines
       .shell(record.machineId, { fresh: true })
       .pipe(Effect.mapError((error) => unavailable(record.machineLabel, error)));
-    const view = shell.threads.find(
-      (t) => t.id === record.threadId && t.projectId === record.peerProjectId,
-    );
+    const view = livePlacement(shell, record);
     const latest = Option.getOrNull(
       yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
     );
-    if (
-      !view ||
-      view.archivedAt !== null ||
-      view.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
-      !latest ||
-      view.settledAt !== null ||
-      !currentRevision(latest, record) ||
-      (record.manager && !livePlacement(shell, record))
-    )
+    if (!view || !latest || view.settledAt !== null || !currentRevision(latest, record))
       return yield* placementChanged();
     return view;
   });

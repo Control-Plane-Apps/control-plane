@@ -30,7 +30,7 @@ import {
 } from "../mcp/toolkits/agents/tools.ts";
 import { AgentLineage } from "../orchestration/agentLineage.ts";
 import { stricterRuntimeMode } from "../mcp/toolkits/agents/agentScope.ts";
-import { completedAssignment } from "../orchestration/managedContinuation.ts";
+import { completedAssignment, recoveredDelivery } from "../orchestration/managedContinuation.ts";
 import {
   agentPushId,
   agentSendId,
@@ -212,6 +212,8 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
             `cp-remote-send:${caller.id}:result:${encodeURIComponent(id)}`,
       );
       const assignment = result?.slice(prefix.length);
+      const managerRecovered =
+        manager?.inFlight != null && manager.recoveredRequestId === manager.inFlight.messageId;
       const adopted = manager?.inFlight?.replyPath;
       if (
         repeated &&
@@ -228,7 +230,6 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           !isActivePlacement(manager) ||
           manager.queuedSends.length ||
           manager.inFlight?.replyTo !== input.creatorThreadId ||
-          manager.recoveredRequestId !== manager.inFlight.messageId ||
           target.replyPath.at(-2) !== target.threadId ||
           target.replyPath.at(-3) !== caller.id)
       )
@@ -261,6 +262,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         if (result && assignment) {
           const prior = manager?.resultPlacements?.[result];
           if (
+            (!managerRecovered && record.recoveredRequestId !== assignment) ||
             !prior ||
             prior.threadId !== record.threadId ||
             prior.machineId !== record.machineId ||
@@ -311,7 +313,11 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const idle = isDeliveryIdle(thread.session, pending, createdAt);
       if (
         assignment &&
-        (pending || !idle || !(yield* completedAssignment(sql, caller.id, thread, assignment)))
+        (pending ||
+          !idle ||
+          (result && manager?.resultPlacements?.[result]) ||
+          (!managerRecovered && !(yield* recoveredDelivery(sql, thread.id, assignment))) ||
+          !(yield* completedAssignment(sql, caller.id, thread, assignment)))
       )
         return yield* denied;
       const queued = !!assignment || !idle;

@@ -1,7 +1,24 @@
 import type { OrchestrationThreadShell, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import { agentDeliveryStartId, capacityWaitId } from "./agentProtocol.ts";
 import { makeAgentPushQueries } from "./agentPushes.ts";
+
+export const recoveredDelivery = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  threadId: ThreadId,
+  messageId: string,
+) {
+  const [match] = yield* sql`
+    SELECT 1 FROM orchestration_command_receipts waited
+    JOIN orchestration_command_receipts admitted ON admitted.aggregate_id=waited.aggregate_id
+    WHERE waited.command_id=${capacityWaitId(messageId)} AND waited.aggregate_id=${threadId}
+      AND admitted.command_id=${agentDeliveryStartId(messageId)}
+      AND waited.aggregate_kind='thread' AND admitted.aggregate_kind='thread'
+      AND waited.status='accepted' AND admitted.status='accepted'
+      AND admitted.result_sequence>waited.result_sequence`;
+  return !!match;
+});
 
 export const completedAssignment = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,

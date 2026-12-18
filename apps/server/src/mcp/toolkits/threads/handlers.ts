@@ -1,4 +1,7 @@
-import { completedAssignment } from "../../../orchestration/managedContinuation.ts";
+import {
+  completedAssignment,
+  recoveredDelivery,
+} from "../../../orchestration/managedContinuation.ts";
 import { answerClaim } from "../../../orchestration/managedClarification.ts";
 import { managerPhases } from "../../../orchestration/managerPhases.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -62,7 +65,6 @@ import {
   agentPeerFyiId,
   agentPeerMessageId,
   agentSendId,
-  capacityWaitId,
   followUpMessage,
   isContinuation,
   resumeAssignment,
@@ -493,17 +495,11 @@ const make = Effect.gen(function* () {
         !report &&
         (managedRequest === "local" || managedRequest.recoveredRequestId !== requestId)
       ) {
-        const [recovery] = sql
-          ? yield* toSendFailure(sql`
-          SELECT 1 FROM orchestration_command_receipts waited
-          JOIN orchestration_command_receipts admitted ON admitted.aggregate_id=waited.aggregate_id
-          WHERE ((waited.command_id=${capacityWaitId(messageId)} AND waited.aggregate_id=${sender.id}
-                    AND admitted.command_id=${agentDeliveryStartId(messageId)})
-              OR (${managedRequest === "local" ? 1 : 0} AND waited.command_id=${capacityWaitId(requestId)}
-                    AND waited.aggregate_id=${target} AND admitted.command_id=${agentDeliveryStartId(requestId)}))
-            AND waited.status='accepted' AND admitted.status='accepted'
-            AND admitted.result_sequence>waited.result_sequence`)
-          : [];
+        const recovery =
+          sql &&
+          ((yield* toSendFailure(recoveredDelivery(sql, sender.id, messageId))) ||
+            (managedRequest === "local" &&
+              (yield* toSendFailure(recoveredDelivery(sql, target, requestId)))));
         if (!recovery) return yield* followUpDenied();
       }
       let editTurn: TurnId | undefined;
