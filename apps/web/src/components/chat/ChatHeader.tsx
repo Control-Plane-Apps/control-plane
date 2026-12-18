@@ -432,8 +432,8 @@ export function ProjectStatusButton(props: {
   onToggle: () => void;
 }) {
   const { needsCount, stale, open, onToggle } = props;
-  const needsLabel = `${needsCount} ${needsCount === 1 ? "workstream needs" : "workstreams need"} you`;
-  const detail = stale ? `Last known: ${needsLabel}` : needsLabel;
+  const waiting = `${needsCount} ${needsCount === 1 ? "decision" : "decisions"} waiting`;
+  const detail = stale ? `last known ${waiting}` : waiting;
   return (
     <Tooltip>
       <TooltipTrigger
@@ -442,9 +442,9 @@ export function ProjectStatusButton(props: {
             variant="ghost"
             size="icon-sm"
             type="button"
-            aria-label={needsCount > 0 ? `Status, ${detail}` : "Status"}
+            aria-label={needsCount > 0 ? `Summary, ${detail}` : "Summary"}
             aria-pressed={open}
-            className="workbench-header-icon"
+            className="workbench-header-icon relative size-8 rounded-full text-(--text) [&_svg]:size-[18px]"
             onClick={onToggle}
           />
         }
@@ -454,17 +454,17 @@ export function ProjectStatusButton(props: {
           <span
             aria-hidden
             className={cn(
-              "pointer-events-none absolute -right-0.5 -top-0.5 rounded-full bg-primary text-primary-foreground",
+              "pointer-events-none absolute rounded-full border-[1.5px] border-(--surface) bg-(--text) text-(--surface)",
               stale
-                ? "size-2"
-                : "inline-flex h-4 min-w-4 items-center justify-center px-1 text-[10px] font-semibold leading-none tabular-nums",
+                ? "-top-px -right-px size-2.5"
+                : "-top-px -right-[5px] inline-flex h-4 min-w-4 items-center justify-center px-[3px] text-[10px] font-semibold leading-[10px] tabular-nums",
             )}
           >
             {stale ? null : needsCount}
           </span>
         )}
       </TooltipTrigger>
-      <TooltipPopup>{needsCount > 0 ? detail : "Workstream status"}</TooltipPopup>
+      <TooltipPopup>{needsCount > 0 ? `Summary, ${detail}` : "Summary"}</TooltipPopup>
     </Tooltip>
   );
 }

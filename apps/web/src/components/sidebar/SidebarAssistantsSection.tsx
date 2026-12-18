@@ -13,16 +13,17 @@ import {
 } from "@t3tools/client-runtime/state/assistants";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import {
-  countStatusesNeedingUser,
-  type EnvironmentId,
-  type ScopedProjectRef,
-  type ServerConfig,
+import type {
+  EnvironmentId,
+  ScopedProjectRef,
+  ScopedThreadRef,
+  ServerConfig,
 } from "@t3tools/contracts";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { ChevronRightIcon, PlusIcon } from "~/icons";
 import {
+  Fragment,
   useCallback,
   useEffect,
   useMemo,
@@ -50,13 +51,45 @@ import { ProjectMark } from "../ProjectMark";
 import { animateSidebarLayoutChanges, type SidebarSection } from "../Sidebar.logic";
 import {
   assistantExpansionKey,
+  groupAgentRowsByManager,
   isAssistantExpanded,
+  MANAGER_WORKER_PREVIEW_COUNT,
   orderAssistantModels,
   visibleAssistantAgentRows,
+  visibleManagerWorkers,
 } from "./sidebarAssistants.logic";
 
 // Fork-owned. The sidebar's Projects section: one row per Project, which is
 // its coordinator, with the agents nested under it.
+
+/** How the Projects section asks the sidebar to render one agent row. */
+export interface SidebarAgentRowOptions {
+  /** A manager row: its worker count and whether its workers show below it. */
+  readonly manager?: {
+    readonly workerCount: number;
+    readonly expanded: boolean;
+    readonly onSetExpanded: (threadRef: ScopedThreadRef, expanded: boolean) => void;
+  };
+  /** A worker inside a manager's card: rendered still, never dragged. */
+  readonly nested?: boolean;
+}
+
+type RenderAgentRow = (
+  thread: EnvironmentThreadShell,
+  section: SidebarSection,
+  options?: SidebarAgentRowOptions,
+) => ReactNode;
+
+const threadKeyOf = (thread: EnvironmentThreadShell) =>
+  scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+
+function withKey(set: ReadonlySet<string>, key: string, present: boolean): ReadonlySet<string> {
+  if (set.has(key) === present) return set;
+  const next = new Set(set);
+  if (present) next.add(key);
+  else next.delete(key);
+  return next;
+}
 
 export interface SidebarAssistantModel {
   readonly entry: AssistantEntry<EnvironmentProject, EnvironmentThreadShell>;
@@ -183,7 +216,7 @@ export function SidebarAssistantsSection(props: {
   readonly onRenameProject: (projectRef: ScopedProjectRef, title: string) => unknown;
   readonly renderJumpHint: (coordinatorKey: string) => ReactNode;
   readonly renderDrafts: (snapshot: SidebarProjectSnapshot) => ReactNode;
-  readonly renderThreadRow: (thread: EnvironmentThreadShell, section: SidebarSection) => ReactNode;
+  readonly renderThreadRow: RenderAgentRow;
   /** Rows are draggable (the sidebar's DndContext owns the drag). */
   readonly sortable: boolean;
   /** True once after a drag, so the click that ends it does not open the Project. */
@@ -279,7 +312,7 @@ function SidebarAssistantRow(props: {
   readonly onRename: (project: EnvironmentProject, title: string) => void;
   readonly onCancelRename: () => void;
   readonly renderDrafts: (snapshot: SidebarProjectSnapshot) => ReactNode;
-  readonly renderThreadRow: (thread: EnvironmentThreadShell, section: SidebarSection) => ReactNode;
+  readonly renderThreadRow: RenderAgentRow;
   readonly sortable: boolean;
   readonly consumeDragSuppression: () => boolean;
   readonly onMove: (key: string, direction: -1 | 1) => void;
@@ -291,7 +324,6 @@ function SidebarAssistantRow(props: {
     animateLayoutChanges: animateSidebarLayoutChanges,
   });
   const { project } = model.entry;
-  const needsYouCount = countStatusesNeedingUser(project.assistant?.statuses);
   const { titleState, hasWorking } = useUiStateStore(
     useShallow((state) => {
       if (expanded) return { titleState: undefined, hasWorking: false };
@@ -317,16 +349,77 @@ function SidebarAssistantRow(props: {
       };
     }),
   );
+  // Only an open one-off agent stays listed here after settlement.
+  const { rows: agentRows } = expanded
+    ? visibleAssistantAgentRows(model.sections, {
+        settledCount: 0,
+        routeThreadKey: props.routeThreadKey,
+      })
+    : { rows: [] };
+  const coordinatorId = project.assistant?.coordinatorThreadId ?? null;
+  const { rows, workersByManagerId } = groupAgentRowsByManager(agentRows, coordinatorId);
+  const workerStates = useUiStateStore(
+    useShallow((state) => {
+      const states: Record<string, string> = {};
+      for (const workers of workersByManagerId.values()) {
+        for (const { thread } of workers) {
+          const key = threadKeyOf(thread);
+          states[key] = resolveSidebarTitleState(
+            thread,
+            state.threadLastVisitedAtById[key],
+            key === props.routeThreadKey,
+            project,
+          );
+        }
+      }
+      return states;
+    }),
+  );
+
   // Each Project's agents sort in their own context, so a drag never shifts
   // another Project's rows. The sidebar's collision detection keeps the drop
-  // inside the dragged agent's block.
-  const agentSortableIds = useMemo(
-    () =>
-      [...model.sections.standing, ...model.sections.active]
-        .filter((agent) => !agent.remoteAgent)
-        .map((agent) => scopedThreadKey(scopeThreadRef(agent.environmentId, agent.id))),
-    [model.sections.active, model.sections.standing],
-  );
+  // inside the dragged agent's block. Workers in a manager's card stay put.
+  const workerKeysId = [...workersByManagerId.values()]
+    .flat()
+    .map(({ thread }) => threadKeyOf(thread))
+    .join(" ");
+  const agentSortableIds = useMemo(() => {
+    const workerKeys = new Set(workerKeysId.split(" "));
+    return [...model.sections.standing, ...model.sections.active]
+      .filter((agent) => !agent.remoteAgent)
+      .map(threadKeyOf)
+      .filter((key) => !workerKeys.has(key));
+  }, [model.sections.active, model.sections.standing, workerKeysId]);
+
+  // A manager opens to its workers when it or one of them is opened, and
+  // folds again from its row (click it while open, or ArrowLeft).
+  const [openManagers, setOpenManagers] = useState<ReadonlySet<string>>(() => new Set());
+  const [showAllManagers, setShowAllManagers] = useState<ReadonlySet<string>>(() => new Set());
+  const setManagerExpanded = useCallback((threadRef: ScopedThreadRef, open: boolean) => {
+    const key = scopedThreadKey(threadRef);
+    setOpenManagers((current) => withKey(current, key, open));
+    if (!open) setShowAllManagers((current) => withKey(current, key, false));
+  }, []);
+  let routeManagerKey: string | null = null;
+  for (const [managerId, workers] of workersByManagerId) {
+    const managerRow = rows.find((row) => row.thread.id === managerId);
+    if (managerRow === undefined) continue;
+    const managerKey = threadKeyOf(managerRow.thread);
+    if (
+      managerKey === props.routeThreadKey ||
+      workers.some(({ thread }) => threadKeyOf(thread) === props.routeThreadKey)
+    ) {
+      routeManagerKey = managerKey;
+    }
+  }
+  const revealedRouteRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!expanded || revealedRouteRef.current === props.routeThreadKey) return;
+    revealedRouteRef.current = props.routeThreadKey;
+    if (routeManagerKey !== null) {
+      setOpenManagers((current) => withKey(current, routeManagerKey, true));
+    }
+  }, [expanded, props.routeThreadKey, routeManagerKey]);
 
   // Opening an agent (or a draft in the Project) reveals it, like a Tasks
   // folder does; opening the coordinator leaves the agents as they are.
@@ -354,14 +447,6 @@ function SidebarAssistantRow(props: {
     event.preventDefault();
     props.onOpen(project);
   };
-
-  // Only an open one-off agent stays listed here after settlement.
-  const { rows } = expanded
-    ? visibleAssistantAgentRows(model.sections, {
-        settledCount: 0,
-        routeThreadKey: props.routeThreadKey,
-      })
-    : { rows: [] };
 
   const projectLabel = (
     <span
@@ -434,14 +519,6 @@ function SidebarAssistantRow(props: {
         ) : (
           projectLabel
         )}
-        {needsYouCount > 0 ? (
-          <span
-            aria-label={`${needsYouCount} need you`}
-            className="workbench-sidebar-row-count shrink-0 group-hover/assistant:invisible group-focus-within/assistant:invisible"
-          >
-            {needsYouCount}
-          </span>
-        ) : null}
         {hasWorking ? (
           <SidebarWorkingDot
             announce
@@ -468,7 +545,58 @@ function SidebarAssistantRow(props: {
         <SortableContext items={agentSortableIds} strategy={verticalListSortingStrategy}>
           <ul className="flex flex-col gap-px">
             {props.snapshot !== null ? props.renderDrafts(props.snapshot) : null}
-            {rows.map((row) => props.renderThreadRow(row.thread, row.section))}
+            {rows.map((row) => {
+              const workers = workersByManagerId.get(row.thread.id);
+              if (workers === undefined) return props.renderThreadRow(row.thread, row.section);
+              const managerKey = threadKeyOf(row.thread);
+              const open = openManagers.has(managerKey);
+              const showAll = showAllManagers.has(managerKey);
+              const { visible, hiddenCount } = visibleManagerWorkers(workers, {
+                stateOf: ({ thread }) => workerStates[threadKeyOf(thread)],
+                isRoute: ({ thread }) => threadKeyOf(thread) === props.routeThreadKey,
+                showAll,
+              });
+              return (
+                <Fragment key={managerKey}>
+                  {props.renderThreadRow(row.thread, row.section, {
+                    manager: {
+                      workerCount: workers.length,
+                      expanded: open,
+                      onSetExpanded: setManagerExpanded,
+                    },
+                  })}
+                  {open ? (
+                    <li className="workbench-sidebar-worker-card list-none">
+                      <ul
+                        aria-label={`Workers of ${row.thread.title}`}
+                        className="flex flex-col gap-px"
+                      >
+                        {visible.map((worker) =>
+                          props.renderThreadRow(worker.thread, worker.section, { nested: true }),
+                        )}
+                        {hiddenCount > 0 ||
+                        (showAll && workers.length > MANAGER_WORKER_PREVIEW_COUNT) ? (
+                          <li className="list-none">
+                            <button
+                              type="button"
+                              data-testid="sidebar-manager-more"
+                              className="workbench-sidebar-worker-more workbench-sidebar-thread-type flex w-full cursor-pointer items-center rounded-[var(--r-row)] px-1.5 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                              onClick={() =>
+                                setShowAllManagers((current) =>
+                                  withKey(current, managerKey, hiddenCount > 0),
+                                )
+                              }
+                            >
+                              {hiddenCount > 0 ? `${hiddenCount} more` : "Show fewer"}
+                            </button>
+                          </li>
+                        ) : null}
+                      </ul>
+                    </li>
+                  ) : null}
+                </Fragment>
+              );
+            })}
           </ul>
         </SortableContext>
       ) : null}

@@ -228,7 +228,11 @@ import {
   SidebarThreadHeader,
   sidebarActionTooltip,
 } from "./sidebar/SidebarThreadHeader";
-import { SidebarAssistantsSection, useSidebarAssistants } from "./sidebar/SidebarAssistantsSection";
+import {
+  SidebarAssistantsSection,
+  useSidebarAssistants,
+  type SidebarAgentRowOptions,
+} from "./sidebar/SidebarAssistantsSection";
 import { planEntryArrange, planEntrySeed, type ArrangeEntry } from "./sidebar/projectArrange";
 import {
   agentDropTargetFilter,
@@ -971,6 +975,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   onMove?: ((threadRef: ScopedThreadRef, direction: -1 | 1) => void) | undefined;
   /** Workspace runs: a finished run shows a check instead of a quiet dot. */
   finishedMark?: boolean | undefined;
+  /** A manager row: its worker count (shown on hover) and whether they show below it. */
+  workerCount?: number | undefined;
+  workersExpanded?: boolean | undefined;
+  onSetWorkersExpanded?: ((threadRef: ScopedThreadRef, expanded: boolean) => void) | undefined;
 }) {
   const {
     isRenaming,
@@ -1159,11 +1167,20 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     />
   );
 
+  const { onSetWorkersExpanded, workersExpanded = false } = props;
+  const isManager = (props.workerCount ?? 0) > 0 && onSetWorkersExpanded !== undefined;
   const handleClick = useCallback(
     (event: ReactMouseEvent) => {
+      // Opening a manager shows its workers (see the Project row); clicking
+      // the open manager again folds them back.
+      const plain = !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+      if (isManager && props.isActive && plain) {
+        onSetWorkersExpanded?.(threadRef, !workersExpanded);
+        return;
+      }
       onThreadClick(event, threadRef);
     },
-    [onThreadClick, threadRef],
+    [isManager, onSetWorkersExpanded, onThreadClick, props.isActive, threadRef, workersExpanded],
   );
   const handleAcknowledgeWokeClick = useCallback(
     (event: ReactMouseEvent) => {
@@ -1196,11 +1213,16 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         });
         return;
       }
+      if (isManager && !event.altKey && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
+        event.preventDefault();
+        onSetWorkersExpanded?.(threadRef, event.key === "ArrowRight");
+        return;
+      }
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
       onThreadActivate(threadRef);
     },
-    [onMove, onThreadActivate, threadRef],
+    [isManager, onMove, onSetWorkersExpanded, onThreadActivate, threadRef],
   );
   const handleDoubleClick = useCallback(
     (event: ReactMouseEvent) => {
@@ -1397,13 +1419,29 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     <span
       data-state={titleState}
       className={cn(
-        "workbench-sidebar-title min-w-0 flex-1 truncate leading-tight",
+        "workbench-sidebar-title min-w-0 truncate leading-tight",
+        !isManager && "flex-1",
         offline && "opacity-60",
       )}
     >
       {thread.title}
     </span>
   );
+  // A manager's worker count sits after its title and shows only on hover or focus.
+  const titleWithWorkers =
+    isManager && !isRenaming ? (
+      <span className="flex min-w-0 flex-1 items-baseline gap-[7px]">
+        {title}
+        <span
+          aria-label={`${props.workerCount} ${props.workerCount === 1 ? "worker" : "workers"}`}
+          className="workbench-sidebar-row-count shrink-0 opacity-0 group-hover/sidebar-row:opacity-100 group-focus-visible/sidebar-row:opacity-100"
+        >
+          {props.workerCount}
+        </span>
+      </span>
+    ) : (
+      title
+    );
 
   const terminalStatusIcon = terminalStatus ? (
     <span
@@ -1490,7 +1528,12 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           data-selected={props.isActive || isSelected || undefined}
           aria-description={SIDEBAR_TITLE_LABEL[titleState]}
           aria-busy={isRegeneratingTitle || undefined}
-          aria-keyshortcuts={onMove ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
+          aria-keyshortcuts={
+            [onMove ? "Alt+ArrowUp Alt+ArrowDown" : null, isManager ? "ArrowRight ArrowLeft" : null]
+              .filter(Boolean)
+              .join(" ") || undefined
+          }
+          aria-expanded={isManager ? workersExpanded : undefined}
           className={cn(
             rowSurfaceClassName,
             "flex items-center gap-2 pl-2.5 pr-[var(--sidebar-row-content-inset)] workbench-sidebar-thread-type focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
@@ -1500,7 +1543,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           onKeyDown={handleKeyDown}
           onContextMenu={handleContextMenu}
         >
-          {title}
+          {titleWithWorkers}
           {thread.remoteAgent && <RemoteAgentBadge agent={thread.remoteAgent} />}
           {isRegeneratingTitle ? (
             <span role="status" className="sr-only">
@@ -4380,6 +4423,7 @@ export default function Sidebar() {
                       sortable?: SortableThreadRowBag,
                       agentOrder?: { readonly onMove: typeof handleAgentMove },
                       finishedMark?: boolean,
+                      manager?: SidebarAgentRowOptions["manager"],
                     ) => {
                       const threadKey = scopedThreadKey(
                         scopeThreadRef(thread.environmentId, thread.id),
@@ -4476,6 +4520,9 @@ export default function Sidebar() {
                           onFileDropThreads={handleThreadFileDrop}
                           onMove={agentOrder?.onMove}
                           finishedMark={finishedMark}
+                          workerCount={manager?.workerCount}
+                          workersExpanded={manager?.expanded}
+                          onSetWorkersExpanded={manager?.onSetExpanded}
                         />
                       );
                     };
@@ -4546,13 +4593,21 @@ export default function Sidebar() {
                                 )}
                                 // Standing and active agents arrange within their
                                 // own Project; other agents render still.
-                                renderThreadRow={(thread, section) => {
+                                renderThreadRow={(thread, section, options) => {
                                   const threadKey = scopedThreadKey(
                                     scopeThreadRef(thread.environmentId, thread.id),
                                   );
                                   const slot = agentOrderSlots.get(threadKey);
-                                  if (slot === undefined) {
-                                    return renderThreadRowInner(thread, section);
+                                  // Workers inside a manager's card render still.
+                                  if (slot === undefined || options?.nested) {
+                                    return renderThreadRowInner(
+                                      thread,
+                                      section,
+                                      undefined,
+                                      undefined,
+                                      undefined,
+                                      options?.manager,
+                                    );
                                   }
                                   return (
                                     <SortableThreadRow
@@ -4570,6 +4625,8 @@ export default function Sidebar() {
                                           slot.reorderable
                                             ? { onMove: handleAgentMove }
                                             : undefined,
+                                          undefined,
+                                          options?.manager,
                                         )
                                       }
                                     </SortableThreadRow>
