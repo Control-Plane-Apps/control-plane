@@ -167,9 +167,10 @@ the existing atomic `agent-capacity.json` and SQLite authority remain in effect.
 For ordinary starts the server can reuse a fresh host sample while its authority
 and hold checks remain valid. Every Project shares the same destination ledger.
 Discovery reserves nothing. The transaction that commits the turn and receipt
-deducts outstanding growth again from the current sample. When another ordinary
-start would no longer fit, the server takes a detailed measurement. Release phases
-and estimates above the ordinary minimum always use detailed measurement.
+deducts outstanding growth again from the current sample. A drop in available CPU or memory over a sampling interval raises the margin
+for taking a detailed measurement. The margin decays over the sample lifetime.
+The fast path requires more room to resume than it needed to stay active.
+Release phases and estimates above the ordinary minimum always use detailed measurement.
 
 The server sends a JSON object on stdin with `environmentId`, `projectId`, `role`,
 `demand` and a `launch` boolean. The controller must exit zero and return a single
@@ -219,6 +220,15 @@ dimension from the manager and the applicable destination profile. Neither an es
 a successful readiness check grants permission. Use the same estimate on retries.
 The estimate travels with the local creation event or linked record. A peer that cannot
 echo it or lacks the estimated-start route cannot run that request.
+
+**Phase expansion.** On direct-controller hosts, a worker can use `cp_agent_phase`
+with `status` to get its current request ID and reservation. Use `reserve` with that ID,
+a fresh phase ID, and only the additional demand beyond the turn reservation.
+List nested work separately. Retry an uncertain request with identical inputs.
+Wait for `reserved: true` before starting, and continue to use the host launcher.
+After the work drains, use `release` with both IDs. The server retains released IDs
+until the turn drains so delayed messages cannot rebook work. Stop alone cannot
+reclaim a running reservation.
 
 **Owner publication.** The owner loop is `apps/server/scripts/agent_capacity_owner.py`.
 Pin `--machine`, `--environment-id`, `--boot` and `--owner` independently of the inputs.

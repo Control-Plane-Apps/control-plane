@@ -1,3 +1,4 @@
+import phaseTable from "../persistence/Migrations/074_AgentPhaseDemand.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId, OrchestrationEvent } from "@t3tools/contracts";
@@ -102,10 +103,11 @@ const fixture = Effect.gen(function* () {
   yield* Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* createAdmission;
+    yield* phaseTable;
     yield* sql`CREATE TABLE projection_threads(thread_id,project_id)`;
     yield* predecessor;
-    yield* sql`CREATE TABLE manager_phases(request_id TEXT PRIMARY KEY)`;
-    yield* sql`INSERT INTO manager_phases VALUES ('verify')`;
+    yield* sql`CREATE TABLE manager_phases(request_id TEXT PRIMARY KEY,next_worker_id TEXT,source_json TEXT)`;
+    yield* sql`INSERT INTO manager_phases(request_id) VALUES ('verify')`;
     yield* createManagerPhaseClaims;
     yield* sql`INSERT INTO manager_phase_claims VALUES ('verify',1,'project','build','verify','manager','approved','office','next','not sent')`;
   }).pipe(open());
@@ -683,4 +685,112 @@ it.effect("requires the installed controller on each Office host", () =>
     }
     expect(configuredController("linux", "test.invalid", undefined)).toBeUndefined();
   }),
+);
+
+it.effect(
+  "charges only incremental nested phase growth and fences retries, releases and turn changes",
+  () =>
+    Effect.gen(function* () {
+      const { open } = yield* fixture;
+      let calls = 0;
+      const direct = Effect.provideService(DestinationController, (request) =>
+        Effect.sync(() => {
+          calls++;
+          expect(request.launch).toBe(true);
+          return JSON.stringify({
+            ...JSON.parse(publication),
+            available: { bytes: 500, millicores: 500 },
+            accounted: { first: { requestId: "compile", bytes: 1024, millicores: 500 } },
+            projects: {},
+          });
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY, aggregate_kind,stream_id,event_type,metadata_json,payload_json)`;
+        yield* sql`INSERT INTO projection_threads VALUES ('first','project')`;
+        const admission = yield* AgentAdmission;
+        yield* sql`INSERT INTO orchestration_events VALUES(1,'thread','first','thread.turn-start-requested','{}','{"messageId":"compile"}')`;
+        const estimate = { workload: "build", bytes: 200, millicores: 200 };
+        const input = {
+          action: "reserve",
+          phaseId: "build-1",
+          requestId: "compile",
+          estimate,
+          nested: [estimate],
+        } as const;
+        const phase = (request: Parameters<typeof admission.phase>[1]) =>
+          admission.phase("first", request);
+        expect(yield* phase({ action: "status" })).toMatchObject({
+          requestId: "compile",
+          bytes: 1024,
+        });
+        expect(yield* phase({ ...input, nested: [estimate, estimate] })).toHaveProperty(
+          "reason",
+          MEMORY_SHORTAGE,
+        );
+        expect(yield* phase(input)).toMatchObject({ reserved: true, bytes: 400, millicores: 400 });
+        expect(yield* phase(input)).toHaveProperty("reserved", true);
+        expect(yield* phase({ ...input, nested: [] })).toHaveProperty("reason");
+        expect(calls).toBe(2);
+        expect(yield* phase({ action: "status" })).toMatchObject({ bytes: 1424, millicores: 900 });
+        const release = { ...input, action: "release" } as const;
+        expect(yield* phase({ ...release, requestId: "wrong" })).toHaveProperty("reason");
+        expect(yield* phase(release)).toHaveProperty("released", true);
+        expect(yield* phase(input)).toHaveProperty("reason");
+        expect(yield* phase({ ...input, phaseId: "test-2" })).toHaveProperty("reserved", true);
+        yield* phase(release);
+        expect(yield* phase({ action: "status" })).toMatchObject({ bytes: 1424 });
+        yield* sql`INSERT INTO orchestration_events VALUES(2,'thread','first','thread.turn-interrupt-requested','{}','{}')`;
+        expect(yield* phase({ ...input, phaseId: "after-stop" })).toHaveProperty(
+          "reason",
+          "Turn stopped or superseded",
+        );
+        expect(yield* admission.reconcile(yield* sessionEvent("first", "idle"))).toBe(true);
+        expect(yield* phase(input)).toHaveProperty("reason");
+        expect(yield* sql`SELECT * FROM agent_phase_demand`).toEqual([]);
+      }).pipe(open(), direct);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "switches to detailed checks under burst pressure and waits for a wider recovery margin",
+  () =>
+    Effect.gen(function* () {
+      const { open } = yield* fixture;
+      let cpu = 4000;
+      let probes = 0;
+      const raw = () =>
+        JSON.stringify({
+          ...JSON.parse(publication),
+          available: { bytes: 5 * initialDemand.bytes, millicores: cpu },
+          burst: { bytes: 0, millicores: 500 },
+          projects: {},
+        });
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`DELETE FROM agent_admission`;
+        const admission = yield* AgentAdmission;
+        for (const [room, count] of [
+          [4000, 0],
+          [1200, 1],
+          [1600, 2],
+          [2100, 2],
+          [1600, 2],
+        ] as const) {
+          cpu = room;
+          expect(yield* admission.inspect("project")).toHaveProperty("offer");
+          expect(probes).toBe(count);
+        }
+      }).pipe(
+        open(),
+        Effect.provideService(BackgroundCapacity, Effect.sync(raw)),
+        Effect.provideService(DestinationController, () =>
+          Effect.sync(() => {
+            probes++;
+            return raw();
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

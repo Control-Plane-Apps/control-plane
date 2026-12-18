@@ -41,6 +41,7 @@ import {
   providerRoot,
   type Demand,
 } from "./onDemandCapacity.ts";
+import { phaseReservations } from "./phaseDemand.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 
@@ -75,6 +76,7 @@ const decodeDirect = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
     Schema.Struct({
       ...decisionFields,
+      burst: Schema.optionalKey(resources),
       issuer: Schema.optionalKey(Schema.NonEmptyString),
       boot: Schema.NonEmptyString,
       generation: Schema.NonEmptyString,
@@ -105,6 +107,7 @@ export function evaluateCapacity(
   claims: readonly Claim[],
   estimate?: AgentWorkloadEstimate | typeof resources.Type,
   role: ExecutionRole | "discovery" = "worker",
+  margin?: Demand,
 ): Decision {
   if (sample.environmentId !== environmentId) return { reason: "wrong capacity controller" };
   if (
@@ -136,6 +139,11 @@ export function evaluateCapacity(
     bytes -= Math.max(0, claim.peak_bytes - (credit?.bytes ?? 0));
     millicores -= Math.max(0, claim.peak_millicores - (credit?.millicores ?? 0));
   }
+  if (
+    margin &&
+    (bytes - peak.bytes < margin.bytes || millicores - peak.millicores < margin.millicores)
+  )
+    return { reason: "thin capacity margin" };
   if (bytes < peak.bytes) return { reason: MEMORY_SHORTAGE };
   if (millicores < peak.millicores) return { reason: CPU_SHORTAGE };
   return {
@@ -189,6 +197,7 @@ export const BackgroundCapacity = Context.Reference<Effect.Effect<string | undef
 export const makeAdmission = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const refill = yield* makeAdmissionRefill;
+  let recovering = false;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const { stateDir, dbPath } = yield* ServerConfig;
@@ -241,6 +250,7 @@ export const makeAdmission = Effect.gen(function* () {
       requestId: string;
       hold: HoldGate;
     },
+    expansion = false,
   ) =>
     Effect.gen(function* () {
       const claims =
@@ -258,15 +268,19 @@ export const makeAdmission = Effect.gen(function* () {
         // the next manager's forecast. All outstanding claims still count.
         const workload = estimate?.workload;
         const key = JSON.stringify([projectId, workload]);
-        const demand = peakDemand(observed.get(key), reserved?.peak ?? estimate);
+        const demand =
+          expansion && estimate
+            ? { bytes: estimate.bytes, millicores: estimate.millicores }
+            : peakDemand(observed.get(key), reserved?.peak ?? estimate);
         // Discovery is advisory. At launch this read and the all-Project
         // ledger above are inside the writer transaction that commits the
         // turn receipt. A competing manager cannot spend the same room.
-        if (
+        const dispatch =
+          !expansion &&
           demand.bytes === initialDemand.bytes &&
           demand.millicores === initialDemand.millicores &&
-          !workload?.startsWith("release:")
-        ) {
+          !workload?.startsWith("release:");
+        if (dispatch) {
           const cached = yield* background;
           if (cached !== undefined) {
             const answer = yield* decodeDirect(cached);
@@ -276,6 +290,10 @@ export const makeAdmission = Effect.gen(function* () {
               projects: { [projectId]: peakDemand(observed.get(key), demand) },
               accounted: answer.accounted ?? {},
             };
+            const burst = answer.burst ?? { bytes: 0, millicores: 0 };
+            // Leave one ordinary start of slack, plus observed variability.
+            // Recovery needs a second interval of burst protection.
+            const intervals = recovering ? 2 : 1;
             const decision = evaluateCapacity(
               sample,
               environmentId,
@@ -284,31 +302,45 @@ export const makeAdmission = Effect.gen(function* () {
               otherClaims,
               demand,
               role,
+              {
+                bytes: initialDemand.bytes + intervals * burst.bytes,
+                millicores: initialDemand.millicores + intervals * burst.millicores,
+              },
             );
             // Re-measure when another ordinary start would no longer fit.
             // Never turn a hold or an ineligible destination into a retry.
             if ("offer" in decision) {
-              if (decision.offer.headroom >= 2) return decision;
+              recovering = false;
+              return decision;
             } else if (
-              decision.reason !== MEMORY_SHORTAGE &&
-              decision.reason !== CPU_SHORTAGE &&
+              decision.reason !== "thin capacity margin" &&
               decision.reason !== "stale capacity decision"
             )
               return decision;
+            recovering = true;
           }
         }
         const running =
-          otherClaims.length > 0
+          !expansion && otherClaims.length > 0
             ? yield* sql<{
                 thread_id: string;
                 request_id: string;
                 original: string | null;
-              }>`SELECT a.thread_id,a.request_id, (${originalCreation(sql`a.thread_id`)}) AS original FROM agent_admission a
+                phase_workload: string | null;
+              }>`SELECT a.thread_id,a.request_id,
+                (SELECT json_extract(m.source_json,'$.backlog.nextPhase.workload') FROM manager_phases m
+                 WHERE m.request_id=a.request_id AND m.next_worker_id=a.thread_id) AS phase_workload,
+                 (${originalCreation(sql`a.thread_id`)}) AS original FROM agent_admission a
               JOIN projection_threads t ON t.thread_id = a.thread_id
-              WHERE a.running=1 AND t.project_id=${projectId}`
+              WHERE a.running=1 AND t.project_id=${projectId}
+              AND NOT EXISTS (SELECT 1 FROM agent_phase_demand d WHERE d.thread_id=a.thread_id
+                AND d.request_id=a.request_id AND d.released=0)`
             : [];
-        const matching = yield* Effect.filter(running, ({ original }) =>
-          Effect.map(readCreation(original), (prior) => prior.estimate?.workload === workload),
+        const matching = yield* Effect.filter(running, ({ original, phase_workload }) =>
+          Effect.map(
+            readCreation(original),
+            (prior) => (phase_workload ?? prior.estimate?.workload) === workload,
+          ),
         );
         const providers = matching.flatMap(({ thread_id }) => {
           const root = providerRoot(thread_id);
@@ -324,7 +356,8 @@ export const makeAdmission = Effect.gen(function* () {
           projectId,
           role,
           demand,
-          launch: !!reserved,
+          launch: !!reserved || expansion,
+          phase: dispatch ? "dispatch" : "work",
           ledger: dbPath,
           ...(providers.length ? { providerPids: providers.map(({ root }) => root.pid) } : {}),
         });
@@ -348,7 +381,7 @@ export const makeAdmission = Effect.gen(function* () {
           if (entry?.requestId === claim.request_id) measured = peakDemand(measured, entry);
         }
         // Concurrent discovery may already have observed a higher peak.
-        const peak = peakDemand(observed.get(key), measured);
+        const peak = expansion ? demand : peakDemand(observed.get(key), measured);
         const sample = {
           ...answer,
           projects: { [projectId]: peak },
@@ -514,6 +547,7 @@ export const makeAdmission = Effect.gen(function* () {
     threadId: string,
     requestId: string,
     estimate?: AgentWorkloadEstimate,
+    approvedPhase?: AgentWorkloadEstimate,
   ) =>
     Effect.gen(function* () {
       const stored = yield* creation(threadId).pipe(Effect.result);
@@ -528,7 +562,9 @@ export const makeAdmission = Effect.gen(function* () {
         return "Previous agent turn has not drained.";
       let revision = "";
       let authority: string | undefined;
-      const forecast = original ?? estimate;
+      // An approved phase is a new turn. Its forecast is independent of
+      // the initial create estimate, which remains immutable on retries.
+      const forecast = approvedPhase ?? original ?? estimate;
       // Direct controllers measure once, at commit. The provisional row
       // is invisible outside this transaction and rolls back on refusal.
       const decision = existing
@@ -661,6 +697,16 @@ export const makeAdmission = Effect.gen(function* () {
       return released.length > 0;
     });
   return {
+    phase: phaseReservations(
+      sql,
+      (project, thread, estimate) =>
+        Effect.gen(function* () {
+          if (!controller) return { reason: "Phase expansion requires a direct host controller" };
+          const role = yield* creationRole(thread);
+          return yield* checkCapacity(project, estimate, role, undefined, undefined, true);
+        }),
+      refill.notify,
+    ),
     inspect,
     inspectPhase,
     phaseCapacitySource,

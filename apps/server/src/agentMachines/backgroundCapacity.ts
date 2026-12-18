@@ -1,3 +1,4 @@
+import { hostHeadroom } from "./hostHeadroom.ts";
 import {
   HostProcessEnvironment,
   HostProcessHostname,
@@ -33,6 +34,7 @@ const decodeTime = Schema.decodeUnknownEffect(
 export const sampleCapacity = Effect.fnUntraced(function* (
   probe: Effect.Effect<string, unknown>,
   inputs: Effect.Effect<string, unknown>,
+  annotate: (raw: string) => string = (raw) => raw,
 ) {
   const publications = yield* CapacityPublications;
   let latest: { raw: string; stamp: string; sampledAt: number; expiresAt: number } | undefined;
@@ -50,7 +52,7 @@ export const sampleCapacity = Effect.fnUntraced(function* (
       expiresAt <= (yield* Clock.currentTimeMillis)
     )
       return;
-    return { raw, stamp, sampledAt, expiresAt };
+    return { raw: yield* Effect.try(() => annotate(raw)), stamp, sampledAt, expiresAt };
   }).pipe(Effect.orElseSucceed(() => undefined));
   yield* Effect.gen(function* () {
     latest = yield* refresh;
@@ -166,8 +168,10 @@ export const makeBackgroundCapacity = Effect.gen(function* () {
       role: "discovery",
       demand: initialDemand,
       launch: false,
+      phase: "dispatch",
       ledger,
     }),
     inputs,
+    hostHeadroom(),
   );
 });

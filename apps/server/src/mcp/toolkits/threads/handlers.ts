@@ -77,6 +77,7 @@ import { ProjectionThreadMessageRepositoryLive } from "../../../persistence/Laye
 import { ProjectionTurnRepositoryLive } from "../../../persistence/Layers/ProjectionTurns.ts";
 import { ProjectionThreadMessageRepository } from "../../../persistence/Services/ProjectionThreadMessages.ts";
 import { ProjectionTurnRepository } from "../../../persistence/Services/ProjectionTurns.ts";
+import { AgentAdmission } from "../../../agentMachines/admission.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import {
   PeerAmbiguousError,
@@ -130,6 +131,7 @@ const isOpenRemote = (record: RemoteAgentRecord) =>
   record.state === "open" || record.state === "pending";
 
 const make = Effect.gen(function* () {
+  const admission = Option.getOrUndefined(yield* Effect.serviceOption(AgentAdmission));
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
   const turns = yield* ProjectionTurnRepository;
@@ -1379,6 +1381,20 @@ const make = Effect.gen(function* () {
     );
 
   return ThreadsToolkit.of({
+    cp_agent_phase: (input) =>
+      Effect.gen(function* () {
+        const invocation = yield* McpInvocationContext.McpInvocationContext;
+        if (!admission) return { reason: "No host allocator" };
+        return yield* admission.phase(invocation.threadId, input).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ThreadSendFailedError({
+                cause,
+                detail: "Phase outcome uncertain. Retry with identical IDs.",
+              }),
+          ),
+        );
+      }),
     cp_thread_send: (input) =>
       Effect.gen(function* () {
         const invocation = yield* McpInvocationContext.McpInvocationContext;

@@ -1,3 +1,4 @@
+import { hostHeadroom } from "./hostHeadroom.ts";
 import { expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -85,4 +86,23 @@ it("invalidates Mac samples for competing reservations, holds and legacy slots",
   } finally {
     await NodeFSP.rm(root, { recursive: true });
   }
+});
+
+it("tracks bursts by axis, decays over the sample lifetime and resets on a new boot", () => {
+  const observe = hostHeadroom();
+  const read = (sampledAt: number, bytes: number, millicores: number, boot = "boot") =>
+    JSON.parse(
+      observe(
+        JSON.stringify({
+          boot,
+          sampledAt,
+          expiresAt: sampledAt + 4000,
+          available: { bytes, millicores },
+        }),
+      ),
+    ).burst;
+  expect(read(0, 1000, 3000)).toEqual({ bytes: 0, millicores: 0 });
+  expect(read(1000, 900, 2000)).toEqual({ bytes: 100, millicores: 1000 });
+  expect(read(2000, 1000, 500)).toEqual({ bytes: 75, millicores: 1500 });
+  expect(read(3000, 200, 100, "other")).toEqual({ bytes: 0, millicores: 0 });
 });
