@@ -129,7 +129,8 @@ it("shares one pending switch across controls and sends the owner's exact Undo i
   expect(views[0]!.state).toEqual({ ...changed, assistant: split.assistant });
   expect(fixture.notice.mock.calls[0]?.[0]).toMatchObject({
     id: "claude-plan-selection",
-    title: "Assistant and Projects now use Second",
+    kind: "info",
+    title: "Now using Second",
   });
   fixture.write.mockResolvedValue(AsyncResult.success({ state: split, undo }));
   fixture.notice.mock.calls[0]?.[0].onOpen();

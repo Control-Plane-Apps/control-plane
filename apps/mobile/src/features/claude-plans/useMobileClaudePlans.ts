@@ -14,6 +14,7 @@ import { environmentServerConfigsAtom } from "../../state/server";
 import { Atom, AtomRegistry } from "effect/unstable/reactivity";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { Alert } from "react-native";
+import { showPillNotice } from "../../components/PillNotice";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { isIPhone } from "../../lib/isIPhone";
 import { useServerConfigs } from "../../state/entities";
@@ -78,17 +79,11 @@ export function useMobileClaudePlans(refreshWaitingMachines = false) {
       if (!result || undo) return;
       const current = result.state;
       const role = input.role;
-      const other = role === "projects" ? "assistant" : "projects";
       const label = (choice: ClaudePlanRole) =>
         current.accounts.find((a) => a.id === current[choice].accountId)?.label ?? "Default";
-      const machines = current.machines.filter((m) => m.role === role);
-      const switched = machines.filter((m) => m.status === "switched").length;
-      Alert.alert(
-        role === "projects"
-          ? `Projects now use ${label(role)}`
-          : `Assistant now uses ${label(role)}`,
-        `${other === "assistant" ? "Assistant stays" : "Projects stay"} on ${label(other)}. ${switched} of ${machines.length} ${machines.length === 1 ? "machine" : "machines"} switched.`,
-        [{ text: "Undo", onPress: () => void change(result.undo, true) }, { text: "Done" }],
+      showPillNotice(
+        role === "projects" ? `Now using ${label(role)}` : `Assistant now uses ${label(role)}`,
+        () => void change(result.undo, true),
       );
     } catch (failure) {
       Alert.alert(

@@ -13,6 +13,7 @@ import { createStaticNavigation } from "@react-navigation/native";
 import { RegistryContext } from "@effect/atom-react";
 import { ThreadArrangementHost } from "./features/threads/ThreadArrangementSheet";
 import { ConfirmDialogHost } from "./components/ConfirmDialogHost";
+import { PillNoticeHost } from "./components/PillNotice";
 import { CloudAuthProvider } from "./features/cloud/CloudAuthProvider";
 import { appNavigationRef, DemoModeFrame } from "./features/demo/DemoModeFrame";
 import { restoreDemoMode } from "./features/demo/demoMode";
@@ -206,6 +207,7 @@ function AppContent() {
                 </IncomingShareProvider>
               </DemoModeFrame>
               <ConfirmDialogHost />
+              <PillNoticeHost />
               <ThreadArrangementHost />
             </View>
             {/* Anchored-menu overlays render here — in-window, so the

@@ -177,7 +177,8 @@ describe("thread notifications", () => {
     expect(state.notice).toHaveBeenCalledWith(
       expect.objectContaining({
         title: "Fix the login form",
-        projectName: "Personal",
+        body: "Finished",
+        countable: true,
         kind: "success",
       }),
     );
@@ -215,14 +216,17 @@ describe("thread notifications", () => {
     await render();
     await render();
     const failed = event === "sessionError" || event === "turnError";
-    const alert = failed ? state.add : state.notice;
+    const alert = state.notice;
     expect(alert).toHaveBeenCalledTimes(1);
     expect(alert).toHaveBeenLastCalledWith(
       expect.objectContaining(
-        failed ? { title } : { title: "Fix the login form", kind: "needs-you" },
+        failed
+          ? { title: "Fix the login form", body: "Failed", kind: "failed" }
+          : { title: "Fix the login form", kind: "needs-you" },
       ),
     );
-    expect(failed ? state.notice : state.add).not.toHaveBeenCalled();
+    // Failures use the sidebar card too, never a separate toast.
+    expect(state.add).not.toHaveBeenCalled();
     expect(state.sound).toHaveBeenCalledTimes(failed ? 1 : 0);
     expect(state.notification).not.toHaveBeenCalled();
 
@@ -358,7 +362,7 @@ describe("thread notifications", () => {
       await render();
       expect(state.notice).toHaveBeenCalledTimes(1);
       expect(state.notice).toHaveBeenLastCalledWith(
-        expect.objectContaining({ title: "New reply", projectName: "Personal", kind: "success" }),
+        expect.objectContaining({ title: "Personal", body: "New reply", kind: "success" }),
       );
     });
   });
