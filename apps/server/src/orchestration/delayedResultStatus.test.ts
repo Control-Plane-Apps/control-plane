@@ -739,10 +739,18 @@ for (const variant of [
   "mixed",
   "before append",
   "before append ABA",
+  "before append recreated",
+  "after append edit",
+  "ambiguous linked",
+  "no metadata",
+  "mixed retry",
+  "single retry",
 ] as const) {
   it.effect(`linked manager Status after assignment: ${variant}`, () => {
     const child = variant === "child";
-    const delayed = variant !== "direct" && !child;
+    const retry = variant.endsWith("retry");
+    const mixed = variant.startsWith("mixed");
+    const delayed = variant !== "direct" && !child && variant !== "single retry";
     const peer = makeFakePeer({ agentTurns: true });
     let afterRead: Effect.Effect<void> = Effect.void;
     const machines = {
@@ -850,10 +858,31 @@ for (const variant of [
           },
           id,
         );
+      const remove = core.set(
+        { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
+        { id: "work", kind: "done", remove: true },
+        "remove",
+      );
+      const initial = Option.getOrThrow(yield* store.get(manager));
+      if (variant === "no metadata") yield* store.put({ ...initial, firstMessageAccepted: false });
       yield* write("initial");
+      if (variant === "no metadata") yield* store.put(initial);
+      if (variant === "ambiguous linked")
+        yield* core.set(
+          { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
+          {
+            id: "another",
+            kind: "in-progress",
+            title: "Other",
+            summary: "Other",
+            agents: [manager],
+          },
+          "other-row",
+        );
       if (variant.startsWith("before append")) {
-        yield* write("pre-edit", true);
-        if (variant === "before append ABA") yield* write("pre-restore");
+        if (variant === "before append recreated") yield* remove;
+        else yield* write("pre-edit", true);
+        if (variant !== "before append") yield* write("pre-restore");
       }
       if (delayed) {
         yield* f.startTurn(COORDINATOR, M("busy"));
@@ -896,40 +925,57 @@ for (const variant of [
         if (delayed) {
           yield* completion.drain;
           assert.strictEqual(yield* f.turnStartsOf(pushIdOf(manager, request)), 0);
-          if (variant === "mixed") {
+          if (mixed) {
             yield* f.request(writer, M("other"), COORDINATOR);
             yield* f.finishTurn(writer, T("other"), "Done");
             yield* completion.drain;
-          } else if (!variant.startsWith("before append")) {
-            if (variant === "recreated")
-              yield* core.set(
-                { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
-                { id: "work", kind: "done", remove: true },
-                "remove",
-              );
+          } else if (
+            variant === "ABA" ||
+            variant === "recreated" ||
+            variant === "after append edit"
+          ) {
+            if (variant === "recreated") yield* remove;
             else yield* write("newer", true);
-            yield* write("restore");
+            if (variant !== "after append edit") yield* write("restore");
           }
           yield* f.endTurn(COORDINATOR, T("busy"), "");
         }
         yield* completion.drain;
+        if (retry) {
+          yield* f.dispatch({
+            type: "thread.activity.append",
+            threadId: COORDINATOR,
+            commandId: CommandId.make("start-failure"),
+            createdAt: NOW,
+            activity: {
+              id: EventId.make("start-failure"),
+              kind: "provider.turn.start.failed",
+              tone: "error",
+              turnId: null,
+              createdAt: NOW,
+              summary: "Unavailable",
+              payload: { requestId: pushIdOf(manager, request), detail: "Unavailable" },
+            },
+          });
+          yield* completion.drain;
+        }
       }).pipe(Effect.provide(Layer.mergeAll(RemoteAgentsLive, f.reactorLayer)));
-      assert.strictEqual(yield* f.turnStartsOf(pushIdOf(manager, request)), 1);
+      assert.strictEqual(yield* f.turnStartsOf(pushIdOf(manager, request)), retry ? 2 : 1);
       yield* f.beginTurn(COORDINATOR, T("report"));
-      if (variant === "mixed")
+      if (mixed)
         assert.lengthOf(
           yield* resultBatch(yield* SqlClient.SqlClient)({ messageId: pushIdOf(manager, request) }),
           2,
         );
       const before = yield* core.list(PROJECT);
-      assert.deepStrictEqual(before.statuses[0]?.agents, [
+      assert.deepStrictEqual(before.statuses.find((r) => r.id === "work")?.agents, [
         manager,
-        variant === "before append" ? reviewer : writer,
+        variant === "before append" || variant === "after append edit" ? reviewer : writer,
       ]);
       if (delayed) {
         assert.include(
           String(yield* Effect.flip(write("stale", true))),
-          "Cannot verify this result",
+          mixed ? "multiple results" : "Cannot verify this result",
         );
         assert.deepStrictEqual(yield* core.list(PROJECT), before);
         return;
@@ -962,6 +1008,13 @@ for (const variant of [
       afterRead = Effect.void;
       assert.strictEqual(Option.getOrThrow(yield* store.get(manager)).stoppingAt, NOW);
       yield* store.put(original);
+      if (child) {
+        const prior = Option.getOrThrow(yield* store.get(reporter));
+        afterRead = store.put({ ...prior, machineId: "replacement" }).pipe(Effect.orDie);
+        yield* Effect.flip(write("replaced-child", true));
+        afterRead = Effect.void;
+        yield* store.put(prior);
+      }
       const shell = peer.threads.get(manager)!;
       for (const block of [
         { hasPendingApprovals: true },

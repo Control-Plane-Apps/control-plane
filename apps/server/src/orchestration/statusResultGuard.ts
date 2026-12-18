@@ -19,7 +19,7 @@ import { isActiveManager, remotePhase, managerReport } from "../agentMachines/re
 import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import type { AgentLineageShape } from "./agentLineage.ts";
 import { openStatusesForAgent } from "./statusFreshness.ts";
-import { agentPushId, agentDeliveryStartId } from "./agentProtocol.ts";
+import { agentPushId, agentDeliveryStartId, agentDeliveryRetryId } from "./agentProtocol.ts";
 
 const assignmentOf = (record: RemoteAgentRecord, coordinator: ThreadId, assignment: string) => ({
   coordinator,
@@ -136,6 +136,7 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
     return "The turn contains multiple results. Reconcile each assignment separately." as const;
   if (worker && batch[0]?.source?.kind === "agent" && batch[0].source.linkedResult) return false;
   if (!worker) {
+    if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) return false;
     if (!peer)
       return "The linked machine reader is unavailable. Verify the link before retrying." as const;
     if (board.archivedAt || board.retiredAt || board.scope === "global") return false;
@@ -247,6 +248,11 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
     // Recheck the local placement and active single delivery under the write
     // transaction. The exact stamped revision must still be current.
     return Effect.gen(function* () {
+      // A retry has its own command receipt. Its original start still owns
+      // the batch, including any followers omitted from the retry command.
+      const original = yield* resultBatch(sql)({ messageId: message.messageId });
+      if (original.length !== 1 || !NodeUtil.isDeepStrictEqual(original[0]?.source, source))
+        return false;
       const current = yield* placements;
       const [live, duplicate] = current.filter((r) => r.threadId === sender);
       if (
@@ -318,7 +324,21 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
           AND json_extract(delivery.payload_json,'$.messageId')=delivery.command_id
           AND start.stream_id=a.thread_id AND start.event_type='thread.turn-start-requested'
           AND receipt.aggregate_id=a.thread_id AND receipt.aggregate_kind='thread'
-          AND start.command_id=${agentDeliveryStartId(start.messageId)}
+          AND (start.command_id=${agentDeliveryStartId(start.messageId)}
+            OR (start.command_id=${agentDeliveryRetryId(start.messageId)}
+              AND EXISTS (SELECT 1 FROM orchestration_command_receipts initial
+                JOIN orchestration_events failure ON failure.stream_id=a.thread_id
+                  AND failure.event_type='thread.activity-appended'
+                  AND json_extract(failure.payload_json,'$.activity.kind')='provider.turn.start.failed'
+                  AND json_extract(failure.payload_json,'$.activity.payload.requestId')=delivery.command_id
+                WHERE initial.command_id=${agentDeliveryStartId(start.messageId)}
+                  AND initial.result_sequence<failure.sequence AND failure.sequence<start.sequence)))
+          AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts follower
+            WHERE follower.result_sequence=start.sequence AND follower.aggregate_id=a.thread_id
+              AND follower.status='accepted' AND follower.command_id<>start.command_id)
+          AND NOT EXISTS (SELECT 1 FROM orchestration_events stop WHERE stop.aggregate_kind='thread'
+            AND stop.stream_id=a.thread_id AND stop.sequence>delivery.sequence
+            AND stop.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested'))
           AND s.status='running'
           AND a.deleted_at IS NULL AND a.archived_at IS NULL AND a.settled_at IS NULL
           AND p.project_id=${projectId} AND p.deleted_at IS NULL
