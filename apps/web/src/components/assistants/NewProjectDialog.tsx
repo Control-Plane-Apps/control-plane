@@ -102,11 +102,11 @@ function describeFailure(result: Parameters<typeof squashAtomCommandFailure>[0])
 }
 
 /**
- * New Project and Convert (mock frames 4a to 4c). Every path is resolved to
+ * New Project (mock frames 4a to 4c). Every path is resolved to
  * an absolute host path before it is matched, dispatched or written to.
  */
 export default function NewProjectDialog(props: {
-  readonly request: Extract<AssistantDialogRequest, { kind: "new" | "convert" }>;
+  readonly request: Extract<AssistantDialogRequest, { kind: "new" }>;
   readonly onClose: () => void;
 }) {
   const { request } = props;
@@ -149,18 +149,6 @@ export default function NewProjectDialog(props: {
     reportFailure: false,
   });
 
-  // Convert keeps the workspace it was opened on, even if it is renamed meanwhile.
-  const [convertProject] = useState(() =>
-    request.kind === "convert"
-      ? (projects.find(
-          (project) =>
-            project.environmentId === request.projectRef.environmentId &&
-            project.id === request.projectRef.projectId,
-        ) ?? null)
-      : null,
-  );
-  const isConvert = convertProject !== null;
-
   const assistantEnvironments = useMemo(
     () =>
       environments
@@ -178,8 +166,7 @@ export default function NewProjectDialog(props: {
     [environments, primaryEnvironmentId],
   );
   const [chosenEnvironmentId, setChosenEnvironmentId] = useState<EnvironmentId | null>(
-    convertProject?.environmentId ??
-      (request.kind === "new" ? (request.environmentId ?? null) : null),
+    request.environmentId ?? null,
   );
   const environmentId = chosenEnvironmentId ?? assistantEnvironments[0]?.environmentId ?? null;
   const environment =
@@ -190,16 +177,16 @@ export default function NewProjectDialog(props: {
     serverConfig?.environment.capabilities.assistants === true;
 
   const [draftProjectId] = useState(newProjectId);
-  const [name, setName] = useState(convertProject?.title ?? "");
+  const [name, setName] = useState("");
   // Null until the user picks one, so an existing workspace keeps its icon.
   const [artwork, setArtwork] = useState<
     { mark: ProjectMarkId } | { icon: ProjectIconOverride } | null
   >(null);
   const [iconPickerOpen, setIconPickerOpen] = useState(false);
-  const [folderMode, setFolderMode] = useState<FolderMode>(isConvert ? "existing" : "new");
+  const [folderMode, setFolderMode] = useState<FolderMode>("new");
   // Null follows the default folder; a string is the user's own path.
   const [typedNewPath, setTypedNewPath] = useState<string | null>(null);
-  const [existingPath, setExistingPath] = useState(convertProject?.workspaceRoot ?? "");
+  const [existingPath, setExistingPath] = useState("");
   const [cloning, setCloning] = useState(false);
   const [cloneUrl, setCloneUrl] = useState<string | null>(null);
   const [coordinatorMode, setCoordinatorMode] = useState<"new" | "existing">("new");
@@ -314,10 +301,7 @@ export default function NewProjectDialog(props: {
         null)
       : null;
   const summary = convertSummary(workspaceThreads, existingCoordinator?.id ?? null);
-  // Submit converts exactly when the resolved folder is a live workspace. Until
-  // the folder resolves, keep the kind the dialog was opened as.
-  const convertsWorkspace = folder.kind === "ok" ? existingWorkspace !== null : isConvert;
-  const sourceWorkspace = existingWorkspace ?? (folder.kind === "pending" ? convertProject : null);
+  const sourceWorkspace = existingWorkspace;
   const icon = artwork
     ? "icon" in artwork
       ? artwork.icon
@@ -512,9 +496,7 @@ export default function NewProjectDialog(props: {
         >
           <DialogHeader className="flex-row items-center gap-3">
             {iconPreview}
-            <DialogTitle className="flex-1 text-[18px]">
-              {convertsWorkspace ? "Convert to project" : "New project"}
-            </DialogTitle>
+            <DialogTitle className="flex-1 text-[18px]">New project</DialogTitle>
             <DialogClose
               aria-label="Close"
               disabled={isSubmitting || cloning}
@@ -524,7 +506,7 @@ export default function NewProjectDialog(props: {
             </DialogClose>
           </DialogHeader>
           <DialogPanel className="flex flex-col gap-5 text-sm [&_label]:text-[12.5px] [&_label]:font-medium [&_label]:text-(--text-2)">
-            {assistantEnvironments.length > 1 && !isConvert ? (
+            {assistantEnvironments.length > 1 ? (
               <Field label="Environment" htmlFor={`${id}-environment`}>
                 <Select
                   disabled={cloning || isSubmitting}
@@ -623,21 +605,19 @@ export default function NewProjectDialog(props: {
                     Browse
                   </Button>
                 )}
-                {!isConvert && (
-                  <Button
-                    variant="outline"
-                    className="h-8 px-3 text-[13px]"
-                    aria-expanded={cloneUrl !== null}
-                    disabled={cloning || isSubmitting}
-                    onClick={() => {
-                      setFolderMode("new");
-                      setCloneUrl(cloneUrl === null ? "" : null);
-                    }}
-                  >
-                    <GitForkIcon />
-                    Clone a repo
-                  </Button>
-                )}
+                <Button
+                  variant="outline"
+                  className="h-8 px-3 text-[13px]"
+                  aria-expanded={cloneUrl !== null}
+                  disabled={cloning || isSubmitting}
+                  onClick={() => {
+                    setFolderMode("new");
+                    setCloneUrl(cloneUrl === null ? "" : null);
+                  }}
+                >
+                  <GitForkIcon />
+                  Clone a repo
+                </Button>
               </div>
               {cloneUrl !== null && (
                 <Field label="Repository URL" htmlFor={`${id}-clone`}>
@@ -807,7 +787,7 @@ export default function NewProjectDialog(props: {
               Cancel
             </Button>
             <Button type="submit" className="h-9 px-[18px]" disabled={!canSubmit}>
-              {convertsWorkspace ? "Convert" : "Create"}
+              Create
             </Button>
           </DialogFooter>
         </form>

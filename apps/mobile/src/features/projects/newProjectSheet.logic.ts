@@ -1,10 +1,9 @@
 import type { FolderResolution } from "@t3tools/client-runtime/state/assistant-flows";
 import type { EnvironmentId } from "@t3tools/contracts";
 
-// Fork-owned. The copy and gating of the New Project and Convert sheet
-// (design A1 and A2). Same rules as the desktop dialog.
+// Fork-owned. The copy and gating of the New Project sheet (design A1). Same
+// rules as the desktop dialog.
 
-export type NewProjectSheetMode = "new" | "convert";
 export type CoordinatorMode = "new" | "existing";
 
 /** Environments a Project can be created on: connected ones that advertise Projects, by label. */
@@ -29,14 +28,6 @@ export function selectProjectEnvironments<
         left.label.localeCompare(right.label) ||
         left.environmentId.localeCompare(right.environmentId),
     );
-}
-
-/** Convert from a Tasks folder starts on its most recent Local thread when one exists (A2). */
-export function defaultCoordinatorMode(input: {
-  readonly mode: NewProjectSheetMode;
-  readonly candidateCount: number;
-}): CoordinatorMode {
-  return input.mode === "convert" && input.candidateCount > 0 ? "existing" : "new";
 }
 
 /** "N threads in this folder become agents (M pinned stay standing)." */
