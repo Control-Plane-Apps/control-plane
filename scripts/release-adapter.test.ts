@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Disposable release fixtures.
 import { it, expect } from "@effect/vitest";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
@@ -13,7 +14,7 @@ import type { Request, Scope } from "./release-job.ts";
 const version = "0.0.126";
 const commit = "a".repeat(40);
 const names = forkDesktopReleaseAssetNames(version);
-function fixture() {
+function fixture(losePromotion = true) {
   const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "release-test-"));
   const output = NodePath.join(directory, "artifacts");
   NodeFS.mkdirSync(output);
@@ -95,7 +96,7 @@ function fixture() {
     },
     promote: () => {
       promotions++;
-      throw Error("lost response");
+      if (losePromotion) throw Error("lost response");
     },
     download: (_, dest) => {
       for (const name of names)
@@ -108,7 +109,8 @@ function fixture() {
     at,
     mark,
     clear,
-    run: () => runJob(directory, undefined, remote, () => {}),
+    run: (wait?: (reason: string) => Promise<void>) =>
+      runJob(directory, undefined, remote, () => {}, wait),
     promotions: () => promotions,
     switches: () => NodeFS.readFileSync(at("switches"), "utf8").trim().split("\n"),
     [Symbol.dispose]() {
@@ -228,3 +230,34 @@ it("reconciles a lost release with the saved token even after Stop", async () =>
   await expect(attempt()).rejects.toThrow("stopped");
   expect(seen).toHaveLength(3);
 });
+
+it("finishes in one invocation when an offline host reconnects and drains", async () => {
+  using f = fixture(false);
+  f.mark("host1.offline");
+  const waits: string[] = [];
+  await f.run(async (details) => {
+    const reply = JSON.parse(details);
+    expect(reply.disposition).toBe("deferred-host");
+    expect(reply.phase).toBe("install");
+    expect(f.switches()).toEqual(["host0 " + version, "host2 " + version]);
+    const db = new NodeSqlite.DatabaseSync(f.at("claims.sqlite"), { readOnly: true });
+    try {
+      expect(db.prepare("SELECT token FROM claims WHERE released=0").all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+    waits.push(reply.reason);
+    if (waits.length === 1) {
+      f.clear("host1.offline");
+      f.mark("host1.busy");
+    } else {
+      f.clear("host1.busy");
+    }
+  });
+  expect(waits).toEqual([
+    expect.stringContaining("unavailable"),
+    expect.stringContaining("Drain blocked"),
+  ]);
+  expect(f.promotions()).toBe(1);
+  expect(f.switches()).toEqual([0, 2, 1, 3].map((i) => "host" + i + " " + version));
+}, 30000);

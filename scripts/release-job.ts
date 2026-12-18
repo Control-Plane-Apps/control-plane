@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Put a Scope in scope.json under ~/.control-plane-releases/Control-Plane-Apps/control-plane/VERSION.
 // Run from the approved checkout with node scripts/release-job.ts run DIRECTORY.
-// Capacity waits resume automatically. Rerun after a restart. A supervisor can invoke pause or stop in
-// another process. Remove HOLD to resume a pause. Stop is terminal.
+// Capacity and deferred host waits resume automatically. Rerun after a restart.
+// Pause or stop from another process. Remove HOLD to resume a pause. Stop is terminal.
 // The trusted adapter runs checks and the signed build (with --skip-github),
 // places verified files in DIRECTORY/artifacts and owns host-specific actions.
 // Never return secrets in receipts. The journal persists them outside Electron.
@@ -63,6 +63,7 @@ export interface Reply {
   healthy?: string[];
   linuxAssets?: import("./release-adapter.ts").LinuxAsset[];
   status: "done" | "missing" | "waiting" | "uncertain";
+  disposition?: "deferred-host";
   reason?: string;
   pendingBytes?: number;
   availableBytes?: number;
@@ -133,10 +134,10 @@ export function verifySource(scope: Scope) {
   }
 }
 
-class CapacityWait extends Error {}
+class ReleaseWait extends Error {}
 
-async function waitForCapacity(reason: string) {
-  console.error("Release waiting for capacity", reason);
+async function waitForRelease(reason: string) {
+  console.error("Release waiting", reason);
   await NodeTimersPromises.setTimeout(5000);
 }
 
@@ -211,7 +212,7 @@ export async function runJob(
           j.save("capacity:" + phase, JSON.stringify({ estimate: scope.peaks[phase], ...reply }));
           if (reply.status !== "done") {
             const details = JSON.stringify({ phase, estimate: scope.peaks[phase], ...reply });
-            if (reply.status === "waiting") throw new CapacityWait(details);
+            if (reply.status === "waiting") throw new ReleaseWait(details);
             throw Error(details);
           }
           j.guard();
@@ -226,6 +227,12 @@ export async function runJob(
               receipt = await request(phase, "run");
             }
             j.save("receipt:" + phase, JSON.stringify(receipt));
+            if (
+              phase === "install" &&
+              receipt.status === "waiting" &&
+              receipt.disposition === "deferred-host"
+            )
+              throw new ReleaseWait(JSON.stringify({ phase, ...receipt }));
             if (receipt.status !== "done" || !receipt.evidence?.trim())
               throw Error(receipt.reason || "Unconfirmed " + phase);
             if (phase === "checks") {
@@ -271,14 +278,14 @@ export async function runJob(
       if (j.get("install") === "done") return;
       checkSource(scope);
       // Keep the writer lock while sleeping, but never a capacity lease. Only
-      // acquisition waits are retryable. An uncertain sibling takes precedence.
+      // capacity and explicit host deferrals are retryable. An uncertain sibling takes precedence.
       const advance = async (...batch: (() => Promise<void>)[]) => {
         for (;;) {
           const results = await Promise.allSettled(batch.map((run) => run()));
-          let pending: CapacityWait | undefined;
+          let pending: ReleaseWait | undefined;
           for (const result of results) {
             if (result.status === "fulfilled") continue;
-            if (!(result.reason instanceof CapacityWait)) throw result.reason;
+            if (!(result.reason instanceof ReleaseWait)) throw result.reason;
             pending = result.reason;
           }
           if (!pending) return;
@@ -341,7 +348,7 @@ if (import.meta.main) {
       throw Error(
         "Use the shared publication directory under ~/.control-plane-releases/Control-Plane-Apps/control-plane/VERSION",
       );
-    await runJob(directory, execute, github(FORK_GITHUB_REPOSITORY), verifySource, waitForCapacity);
+    await runJob(directory, execute, github(FORK_GITHUB_REPOSITORY), verifySource, waitForRelease);
   } else
     NodeFS.writeFileSync(NodePath.join(directory, command === "stop" ? "STOP" : "HOLD"), command!, {
       flush: true,

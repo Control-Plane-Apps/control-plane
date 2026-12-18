@@ -19,7 +19,8 @@ interface JobRequest {
 
 type JobReply =
   | { status: "done"; evidence: string; healthy: string[] }
-  | { status: "waiting" | "uncertain" | "missing"; reason: string };
+  | { status: "waiting"; disposition?: "deferred-host"; reason: string }
+  | { status: "uncertain" | "missing"; reason: string };
 
 type HostReceipt = {
   host: string;
@@ -201,11 +202,16 @@ export async function distributionJob(
   if (remainingBlocker) return { status: "waiting", reason: remainingBlocker };
   if (action === "inspect")
     return { status: "missing", reason: "Outstanding staged or deferred destinations" };
+  const outstanding = result.filter((row) => row.state !== "healthy");
+  // A staged dependent may be waiting on a deferred peer. Never infer a
+  // retry from free-text blockers or a partially completed switch.
+  const deferred =
+    phase === "install" &&
+    outstanding.some((row) => row.state === "offline" || row.state === "waiting") &&
+    outstanding.every((row) => ["offline", "waiting", "staged"].includes(row.state));
   return {
     status: "waiting",
-    reason: result
-      .filter((row) => row.state !== "healthy")
-      .map((row) => row.host + " " + (row.blocker || row.state))
-      .join(", "),
+    ...(deferred ? { disposition: "deferred-host" as const } : {}),
+    reason: outstanding.map((row) => row.host + " " + (row.blocker || row.state)).join(", "),
   };
 }
