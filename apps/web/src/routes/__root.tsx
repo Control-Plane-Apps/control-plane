@@ -54,7 +54,10 @@ import {
 import { useUiStateStore } from "../uiStateStore";
 import { syncBrowserChromeTheme } from "../hooks/useTheme";
 import { configureClientTracing } from "../observability/clientTracing";
-import { resolveInitialServerAuthGateState } from "../environments/primary";
+import {
+  PrimaryEnvironmentRequestError,
+  resolveInitialServerAuthGateState,
+} from "../environments/primary";
 import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { shellEnvironment } from "../state/shell";
@@ -302,6 +305,13 @@ function HostedStaticEnvironmentBootstrap() {
 }
 
 function RootRouteErrorView({ error }: ErrorComponentProps) {
+  useEffect(() => {
+    // A committed backend error page waits for retry. The next auth attempt
+    // rearms the mount deadline when it settles, even if React then fails.
+    if (error instanceof PrimaryEnvironmentRequestError) {
+      window.desktopUiUpdates?.waitingForAuth?.(true);
+    }
+  }, [error]);
   const router = useRouter();
   const message = errorMessage(error);
   // Router pathname rather than window.location: desktop uses hash history, where the window path is always "/".

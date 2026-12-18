@@ -21,18 +21,19 @@ function setup() {
     removeItem: (key: string) => items.delete(key),
   };
   const activate = vi.fn(async (_revision: string) => false);
+  const waitingForAuth = vi.fn();
   const rendered = vi.fn();
   const connected = vi.fn();
   vi.stubGlobal("window", {
     location: { href: "app://control/thread/123?__uiTicket=old#details" },
-    desktopUiUpdates: { activate, rendered, connected },
+    desktopUiUpdates: { activate, waitingForAuth, rendered, connected },
     sessionStorage,
   });
   vi.stubGlobal("document", {
     body: { inert: false },
     getElementById: (id: string) => (id === "boot-shell" ? {} : null),
   });
-  return { activate, items, rendered, connected };
+  return { activate, items, waitingForAuth, rendered, connected };
 }
 const snapshot = () => ({ drafts: "unsent", positions: "[]" });
 afterEach(() => vi.unstubAllGlobals());
@@ -57,19 +58,45 @@ describe("desktop refresh", () => {
     expect(activate).not.toHaveBeenCalled();
     expect(refreshIdle()).toBe(true);
   });
-  it("reports the boot shell even when initial authentication cannot reach the server", async () => {
-    const { rendered, connected } = setup();
+  it("ends the auth wait without claiming the splash rendered when the backend rejects", async () => {
+    const { waitingForAuth, rendered, connected } = setup();
     const receipts = createUiReceipts(null);
     let rejectAuth!: (error: Error) => void;
     const auth = new Promise<void>((_, reject) => {
       rejectAuth = reject;
     });
     const loading = receipts.loadAuth(() => auth);
-    expect(rendered).toHaveBeenCalledOnce();
+    expect(waitingForAuth.mock.calls).toEqual([[true]]);
+    expect(rendered).not.toHaveBeenCalled();
     expect(connected).not.toHaveBeenCalled();
     rejectAuth(new Error("offline"));
     await expect(loading).rejects.toThrow("offline");
+    expect(waitingForAuth.mock.calls).toEqual([[true], [false]]);
+    expect(rendered).not.toHaveBeenCalled();
     expect(connected).not.toHaveBeenCalled();
+  });
+
+  it("resumes after the final auth wait and retains the checkpoint on early welcome", async () => {
+    const { waitingForAuth, rendered, connected } = setup();
+    const complete = vi.fn();
+    const receipts = createUiReceipts({ complete });
+    let finishAuth!: () => void;
+    const auth = new Promise<void>((resolve) => {
+      finishAuth = resolve;
+    });
+    const first = receipts.loadAuth(() => auth);
+    await receipts.loadAuth(async () => true);
+    expect(waitingForAuth.mock.calls).toEqual([[true]]);
+    finishAuth();
+    await first;
+    expect(waitingForAuth.mock.calls).toEqual([[true], [false]]);
+    receipts.connected();
+    expect(connected).toHaveBeenCalledOnce();
+    expect(rendered).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
+    receipts.rendered();
+    receipts.rendered();
+    expect(complete).toHaveBeenCalledOnce();
   });
 
   it("unlocks and discards an unclaimed checkpoint when activation is rejected", async () => {

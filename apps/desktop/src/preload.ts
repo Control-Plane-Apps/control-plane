@@ -438,6 +438,10 @@ if (
     check: () => ipcRenderer.invoke(IpcChannels.UI_CHECK).catch(() => null),
     activate: (revision: string) =>
       ipcRenderer.invoke(IpcChannels.UI_ACTIVATE, revision).catch(() => false),
+    waitingForAuth: (waiting: boolean) => {
+      if (uiTicket)
+        ipcRenderer.send(IpcChannels.UI_HEALTH, uiTicket, waiting ? "auth-wait" : "auth-settled");
+    },
     rendered: () => {
       if (uiTicket) ipcRenderer.send(IpcChannels.UI_HEALTH, uiTicket, "rendered");
     },
