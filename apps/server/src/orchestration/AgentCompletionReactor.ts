@@ -967,6 +967,9 @@ export const make = Effect.gen(function* () {
 
   const scope = yield* Effect.scope;
   const cooling = new Set<MessageId>();
+  // A controller recovery does not necessarily produce a domain event.
+  // Remember only Projects, never stale delivery payloads or a prior permission.
+  const parkedDeliveries = new Set<ProjectId>();
   /** Starts at most one delivery, and only into an idle thread. */
   const startNextDelivery = Effect.fn("AgentCompletionReactor.startNextDelivery")(function* (
     projectId: ProjectId,
@@ -1051,7 +1054,10 @@ export const make = Effect.gen(function* () {
     terminals: readonly Terminal[],
   ) {
     const row = Option.getOrNull(yield* projects.getById({ projectId }));
-    if (row === null || row.deletedAt !== null) return;
+    if (row === null || row.deletedAt !== null) {
+      parkedDeliveries.delete(projectId);
+      return;
+    }
     const assistant = row.assistant;
     // Archive holds everything; Unarchive delivers.
     if (assistant?.archivedAt != null) return;
@@ -1079,13 +1085,21 @@ export const make = Effect.gen(function* () {
     // Without a marker (Move to Tasks) nothing new is owed, but what was
     // already held still starts, so a queued send is never stranded.
     const deliveries = yield* queries.listDeliveries(projectId);
+    parkedDeliveries.delete(projectId);
     for (const [recipientId, pending] of Map.groupBy(deliveries, (delivery) => delivery.threadId)) {
       yield* startNextDelivery(
         projectId,
         assistant ? { id: projectId, assistant } : null,
         recipientId,
         pending,
-      ).pipe(warnOnFailure("agent delivery not started", { threadId: recipientId }));
+      ).pipe(
+        Effect.catchTag("AgentCapacityDeferred", () =>
+          Effect.sync(() => {
+            parkedDeliveries.add(projectId);
+          }),
+        ),
+        warnOnFailure("agent delivery not started", { threadId: recipientId }),
+      );
     }
     for (const phase of yield* phases.waiting(projectId)) {
       const id = phase.request_id;
@@ -1236,7 +1250,11 @@ export const make = Effect.gen(function* () {
       Effect.sleep("5 seconds").pipe(
         Effect.andThen(phases.projects),
         Effect.flatMap((rows) =>
-          Effect.forEach(rows, (row) => enqueue(row.project_id), { discard: true }),
+          Effect.forEach(
+            new Set([...rows.map((row) => row.project_id), ...parkedDeliveries]),
+            (id) => enqueue(id),
+            { discard: true },
+          ),
         ),
         warnOnFailure("manager capacity refresh skipped", {}),
         Effect.forever,

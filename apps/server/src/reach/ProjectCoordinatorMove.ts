@@ -39,7 +39,7 @@ import { HostTimeZoneSource } from "../schedules/hostZone.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { Reach } from "./Reach.ts";
 import { reserveProjectReturn } from "./projectMoveReturnFence.ts";
-import { makeMoveProgress } from "./projectMoveProgress.ts";
+import { makeMoveProgress, makeSourceProgress, MoveReporter } from "./projectMoveProgress.ts";
 import { checkManagerForwarding, makeProjectMoveData } from "./projectMoveData.ts";
 import {
   acquireProjectMoveFence,
@@ -825,14 +825,15 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
             : "Coordinator runs on this machine.",
     ...(r ? { moveId: r.move_id, destinationId: r.peer_id, incoming: r.role === "target" } : {}),
   });
-  const manage: Service["manage"] = (input) =>
+  const run: Service["manage"] = (input) =>
     input.operation === "status"
       ? latest(input.projectId, true).pipe(
-          Effect.map((r) => ({ machines: [], coordinatorMove: status(r) })),
+          Effect.map((r) => ({ machines: [], coordinatorMove: { ...status(r), supportsProgress:true } })),
           Effect.mapError(safeError),
         )
       : serialize(
           Effect.gen(function* () {
+            const report = yield* MoveReporter;
             const id = input.projectId;
             let r = yield* latest(id);
             const result = (s: Status) => ({ machines: [], coordinatorMove: s });
@@ -953,6 +954,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                   ? undefined
                   : yield* captureArchive(id, archivePath(root, [id, moveId, "source"]));
               const backup = storedBackup ? portable(storedBackup) : yield* data.capture(id);
+              report({step:"Checking the destination"});
               const preflight = yield* call({
                 action: "preflight",
                 transferVersion: 2,
@@ -1269,6 +1271,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                 return yield* refusal("Destination transfer cursor is invalid.");
               const path = archivePath(root, [id, binding.moveId, "source"]);
               while (offset < bundle.archive.bytes) {
+                report({step:"Transferring archive bytes",completed:offset,total:bundle.archive.bytes});
                 const position: number = offset;
                 const chunk = yield* io(() => readMoveChunk(path, bundle.archive, position));
                 const ack = yield* call({
@@ -1284,6 +1287,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                   return yield* refusal("Destination did not acknowledge the transfer block.");
                 offset = ack.offset;
               }
+              report({step:"Verifying the destination archive"});
               const staged = yield* call({ ...request, action: "stage" });
               if (staged.phase !== "staging" || staged.digest !== r.digest)
                 return yield* refusal("Destination staging is unverified.");
@@ -1302,6 +1306,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
               target: binding.projectId,
               moveId: binding.moveId,
             });
+            report({step:"Confirming coordinator ownership"});
             const activated = yield* call({ ...binding, action: "activate", digest: r.digest });
             if (activated.phase !== "active" || activated.digest !== r.digest)
               return yield* refusal("Destination activation is unconfirmed.");
@@ -1311,6 +1316,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
             return result(status({ ...r, phase: "active" }));
           }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.mapError(safeError)),
         );
+  const manage = yield* makeSourceProgress(run);
   return { manage, step } satisfies Service;
 });
 export const ProjectCoordinatorMoveLive = Layer.effect(

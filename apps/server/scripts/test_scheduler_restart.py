@@ -33,7 +33,7 @@ class Restart(unittest.TestCase):
 
         self.enterContext(patch.object(office, "installed"))
         self.enterContext(patch.object(office, "evidence", evidence))
-        self.enterContext(patch.object(office, "inspect_live", return_value=office.G))
+        self.enterContext(patch.object(office, "inspect_live", return_value=(office.G, {}, {})))
         self.enterContext(patch.object(host.hooks, "measure", return_value=fixture.CPU))
         self.enterContext(patch.object(owner, "private", return_value=True))
         self.enterContext(patch.object(os, "fchown"))

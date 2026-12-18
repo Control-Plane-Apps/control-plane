@@ -223,7 +223,7 @@ def service_cpus(server):
     return cpus((DEV / "cpuset.cpus.effective").read_text()) & os.sched_getaffinity(pid)
 
 
-def counters(server):
+def counters(server, watchdog=None):
     ticks = {}
     for line in Path("/proc/stat").read_text().splitlines():
         name, *values = line.split()
@@ -232,11 +232,26 @@ def counters(server):
             ticks[int(name[3:])] = (sum(row), row[3])
     swap = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
     groups = []
-    for group in (DEV, DEV.parent):
+    paths = [DEV, DEV.parent]
+    if watchdog is None:
+        allowed = service_cpus(server)
+    else:
+        allowed = cpus((DEV / "cpuset.cpus.effective").read_text()) & os.sched_getaffinity(watchdog)
+        group = Path("/proc", str(watchdog), "cgroup").read_text().strip()
+        if group == "0::/non-systemd":
+            target = ROOT / ("office1work.slice" if local_machine() == "Office-1" else "nickwork.slice")
+            paths.append(ROOT / "non-systemd")
+            if target.exists():
+                paths.append(target)
+        else:
+            require(group == "0::/system.slice/control-plane-agent.service", "watchdog moved")
+    for group in paths:
+        if watchdog is not None:
+            allowed &= cpus((group / "cpuset.cpus.effective").read_text())
         quota, period = (group / "cpu.max").read_text().split()
         usage = dict(row.split() for row in (group / "cpu.stat").read_text().splitlines())
         groups.append((quota, int(period), int(usage["usage_usec"])))
-    return (time.monotonic(), ticks, service_cpus(server),
+    return (time.monotonic(), ticks, allowed,
             groups, (int(swap["pswpin"]), int(swap["pswpout"])))
 
 
@@ -249,6 +264,7 @@ def idle_cpu(start, end):
         total, free = (a - b for a, b in zip(end[1][cpu], start[1][cpu]))
         require(total > 0 and 0 <= free <= total, "invalid CPU counters")
         idle += free * 1000 // total
+    require(len(start[3]) == len(end[3]), "CPU groups changed")
     for old, new in zip(start[3], end[3]):
         quota, period, usage = new
         require(old[:2] == new[:2] and usage >= old[2] and period > 0, "CPU limits changed")

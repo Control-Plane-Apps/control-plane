@@ -118,11 +118,14 @@ export const projectionDigest = Effect.fnUntraced(function* (
             ? "AND sequence IS NULL"
             : "AND sequence IS NOT NULL"
           : "";
+      // Activity rows dominate big Projects. Keep messages (which can carry
+      // much larger content) on the smaller read budget.
+      const limit = table === "projection_thread_activities" ? 128 : 16;
       let cursor: (string | number)[] = [];
       for (;;) {
         const after = cursor.length ? `AND (${order}) > (${columns.map(() => "?").join(",")})` : "";
         const rows = yield* sql.unsafe<Record<string, string | number | null>>(
-          `SELECT * FROM ${table} WHERE thread_id=? ${filter} ${after} ORDER BY ${order} LIMIT 16`,
+          `SELECT * FROM ${table} WHERE thread_id=? ${filter} ${after} ORDER BY ${order} LIMIT ${limit}`,
           [threadId, ...cursor],
         );
         for (const row of rows) {
@@ -130,7 +133,8 @@ export const projectionDigest = Effect.fnUntraced(function* (
           add(portable);
         }
         const last = rows.at(-1);
-        if (!last || rows.length < 16) break;
+        if (!last || rows.length < limit) break;
+        yield* Effect.yieldNow;
         cursor = columns.map((key) => last[key]!);
       }
     }

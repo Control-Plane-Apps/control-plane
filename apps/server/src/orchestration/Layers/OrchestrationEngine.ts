@@ -1,3 +1,4 @@
+import { answerClaim, verifyManagedAnswer, type ManagedAnswer } from "../managedClarification.ts";
 import { issuePhaseClaim } from "../managerPhaseClaim.ts";
 import type { PhaseClaim } from "../managerPhaseProvenance.ts";
 import { permitsResultStatusWrite } from "../statusResultGuard.ts";
@@ -27,7 +28,12 @@ import type {
   TaskId,
   ThreadId,
 } from "@t3tools/contracts";
-import { agentManagerRole, OrchestrationCommand, taskIntentKey } from "@t3tools/contracts";
+import {
+  agentManagerRole,
+  canManageAgent,
+  OrchestrationCommand,
+  taskIntentKey,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
@@ -101,6 +107,8 @@ const isOrchestrationCommandIdConflictError = Schema.is(OrchestrationCommandIdCo
 const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 interface CommandEnvelope {
+  localAgentSender: ThreadId | undefined;
+  managedAnswer: ManagedAnswer | undefined;
   managerPhaseApproval: ManagerPhaseApproval | undefined;
   managerPhaseStart: boolean;
   metadata: OrchestrationDispatchMetadata | undefined;
@@ -317,7 +325,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           managerReplay = true;
           const expected = envelope.remoteManager;
           const grant =
-            probe.type === "thread.create" ? yield* remoteManagerCreation(sql, probe.threadId) : null;
+            probe.type === "thread.create"
+              ? yield* remoteManagerCreation(sql, probe.threadId)
+              : null;
           if (
             probe.type !== "thread.create" ||
             !grant ||
@@ -520,12 +530,18 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         // Stamp the dispatching client's origin onto every event the command
         // produced. The decider stays pure; attribution is an engine concern.
         const eventBases =
-          envelope.origin === undefined && !envelope.agentEstimate && !envelope.agentExecutionRole
+          !envelope.localAgentSender &&
+          envelope.origin === undefined &&
+          !envelope.agentEstimate &&
+          !envelope.agentExecutionRole
             ? plannedEvents
             : plannedEvents.map((planned) => ({
                 ...planned,
                 metadata: {
                   ...planned.metadata,
+                  ...(planned.type === "thread.message-sent" && envelope.localAgentSender
+                    ? { localAgentSender: envelope.localAgentSender }
+                    : {}),
                   ...(envelope.origin ? { origin: envelope.origin } : {}),
                   ...(planned.type === "thread.created" && envelope.agentExecutionRole
                     ? { agentExecutionRole: envelope.agentExecutionRole }
@@ -541,6 +557,29 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           .withTransaction(
             Effect.gen(function* () {
               const command = envelope.command;
+              const firstAgentTurn =
+                command.type === "thread.turn.start" &&
+                command.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX);
+              const phaseTurn =
+                command.type === "thread.turn.start" &&
+                command.message.messageId.startsWith(phasePrefix);
+              const starts = eventBases.filter(
+                (event) => event.type === "thread.turn-start-requested",
+              );
+              if (admission && starts.length) {
+                // Take SQLite's writer lock before establishing a read snapshot.
+                // The local command queue cannot serialize a second connection.
+                yield* sql`UPDATE agent_admission SET running = running WHERE 0`;
+                const concurrent = yield* replay;
+                if (concurrent) {
+                  return {
+                    committedEvents: [],
+                    attachmentCleanups: [],
+                    lastSequence: concurrent.sequence,
+                    nextCommandReadModel: commandReadModel,
+                  } as const;
+                }
+              }
               if (
                 command.type === "thread.turn.start" &&
                 isAgentPushMessageId(command.message.messageId)
@@ -564,6 +603,38 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     detail: "The queued agent results changed before delivery.",
                   });
                 }
+              }
+              if (
+                command.type === "thread.turn.start" &&
+                command.message.messageId.startsWith(
+                  "cp-send:" + command.threadId + ":managed-v2:",
+                ) &&
+                !(yield* deliveries.canStartManagedSend(
+                  command.threadId,
+                  command.message.messageId,
+                ))
+              ) {
+                staleResultBatch = true;
+                return yield* new OrchestrationCommandInvariantError({
+                  commandType: command.type,
+                  detail: "The queued managed send changed before delivery.",
+                });
+              }
+              const answer = envelope.managedAnswer;
+              if (
+                answer &&
+                (command.type !== "thread.turn.start" ||
+                  command.threadId !== answer.target ||
+                  envelope.localAgentSender !== answer.sender ||
+                  command.message.source?.kind !== "agent" ||
+                  command.message.source.threadId !== answer.sender ||
+                  command.message.source.replyTo !== undefined ||
+                  !(yield* verifyManagedAnswer(sql, answer)))
+              ) {
+                return yield* new OrchestrationCommandInvariantError({
+                  commandType: command.type,
+                  detail: "The clarification has expired or was already answered.",
+                });
               }
               if (envelope.manager) {
                 const manager = envelope.manager;
@@ -655,26 +726,6 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     threadId: command.threadId,
                   });
               }
-              const firstAgentTurn =
-                command.type === "thread.turn.start" &&
-                command.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX);
-              const phaseTurn =
-                command.type === "thread.turn.start" &&
-                command.message.messageId.startsWith(phasePrefix);
-              if (admission && (firstAgentTurn || phaseTurn)) {
-                // Take SQLite's writer lock before establishing a read snapshot.
-                // The local command queue cannot serialize a second connection.
-                yield* sql`UPDATE agent_admission SET running = running WHERE 0`;
-                const concurrent = yield* replay;
-                if (concurrent) {
-                  return {
-                    committedEvents: [],
-                    attachmentCleanups: [],
-                    lastSequence: concurrent.sequence,
-                    nextCommandReadModel: commandReadModel,
-                  } as const;
-                }
-              }
               if (
                 envelope.command.type === "project.coordinator.restore" &&
                 envelope.movePermit?.projectId !== envelope.command.projectId
@@ -755,8 +806,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               // start it before the original reserved first message.
               for (const event of eventBases) {
                 if (event.type !== "thread.turn-start-requested") continue;
-                const [shell] = yield* sql<{ command_id: string }>`
-                  SELECT created.command_id FROM orchestration_events created
+                const [shell] = yield* sql<{ command_id: string; creator: string | null }>`
+                  SELECT created.command_id, json_extract(created.payload_json,'$.createdByThreadId') AS creator
+                  FROM orchestration_events created
                   WHERE created.aggregate_kind = 'thread' AND created.stream_id = ${event.aggregateId}
                     AND created.event_type = 'thread.created'
                     AND created.command_id GLOB 'cp-agent-create:*'
@@ -779,8 +831,47 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     commandType: command.type,
                     detail: "The agent is awaiting its original admitted first turn.",
                   });
+                if (firstAgentTurn && envelope.localAgentSender) {
+                  const actor = commandReadModel.threads.find(
+                    (t) => t.id === envelope.localAgentSender,
+                  );
+                  const target = commandReadModel.threads.find((t) => t.id === event.aggregateId);
+                  const project = commandReadModel.projects.find((p) => p.id === target?.projectId);
+                  const prior = yield* sql`SELECT 1 WHERE
+                    EXISTS (SELECT 1 FROM agent_admission WHERE thread_id=${event.aggregateId})
+                    OR EXISTS (SELECT 1 FROM projection_turns WHERE thread_id=${event.aggregateId})
+                    OR EXISTS (SELECT 1 FROM projection_thread_messages WHERE thread_id=${event.aggregateId} AND role='user')
+                    OR EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id=${command.message.messageId})`;
+                  if (
+                    !shell ||
+                    !actor ||
+                    !target ||
+                    !project ||
+                    prior.length ||
+                    actor.deletedAt != null ||
+                    actor.archivedAt != null ||
+                    target.archivedAt != null ||
+                    target.deletedAt != null ||
+                    project.deletedAt != null ||
+                    shell.creator !== actor.id ||
+                    !canManageAgent(project, actor, { ...target, createdByThreadId: actor.id }) ||
+                    command.commandId !==
+                      "cp-agent-start:" + shell.command_id.slice("cp-agent-create:".length) ||
+                    command.message.source?.kind !== "agent" ||
+                    command.message.source.threadId !== actor.id ||
+                    command.message.source.replyTo !== actor.id
+                  )
+                    return yield* new AgentCapacityDeferred({
+                      detail: "The original first delivery is no longer available.",
+                    });
+                }
+                if (shell && (yield* deliveries.hasHeldDelivery(event.aggregateId)))
+                  return yield* new AgentCapacityDeferred({
+                    detail: "An earlier agent delivery is pending.",
+                  });
               }
               let finalCheck: Effect.Effect<string | null> | undefined;
+              let verifyGate: Effect.Effect<string | null> = Effect.succeed(null);
               if (envelope.managerPhaseApproval) {
                 const approval = envelope.managerPhaseApproval;
                 const owner =
@@ -856,38 +947,98 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   });
                 phaseClaim = issued.claim;
               }
-              if (firstAgentTurn || phaseTurn) {
-                const thread = commandReadModel.threads.find((t) => t.id === command.threadId);
-                // A deferred create can leave an empty shell visible to Stop.
-                // Receipt replay above still acknowledges an already accepted turn.
-                const stopped = yield* sql`
+              for (const start of starts) {
+                if (start.type !== "thread.turn-start-requested") continue;
+                const thread = commandReadModel.threads.find((t) => t.id === start.aggregateId);
+                if (
+                  !admission &&
+                  !firstAgentTurn &&
+                  !phaseTurn &&
+                  commandReadModel.projects.some(
+                    (p) => p.id === thread?.projectId && p.assistant == null,
+                  )
+                )
+                  continue;
+                const [destination] = yield* sql<{
+                  project_id: string;
+                  agent: number;
+                  active: number;
+                }>`
+                  SELECT t.project_id,
+                    CASE WHEN p.assistant_json IS NOT NULL
+                      AND coalesce(json_extract(p.assistant_json, '$.scope'), 'project') <> 'global'
+                      AND json_extract(p.assistant_json, '$.coordinatorThreadId') <> t.thread_id
+                      THEN 1 ELSE 0 END AS agent,
+                    CASE WHEN (s.status = 'running' AND s.active_turn_id IS NOT NULL)
+                      OR (s.status = 'starting' AND EXISTS (
+                        SELECT 1 FROM agent_admission a WHERE a.thread_id=t.thread_id
+                      ))
+                      THEN 1 ELSE 0 END AS active
+                  FROM projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
+                  LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
+                  WHERE t.thread_id=${start.aggregateId}`;
+                // Active steering and clarification answers share the running turn.
+                if (
+                  !firstAgentTurn &&
+                  !phaseTurn &&
+                  destination &&
+                  (!destination.agent || destination.active)
+                )
+                  continue;
+                if (finalCheck || !destination || destination.project_id !== thread?.projectId)
+                  return yield* new AgentCapacityDeferred({
+                    detail: "Unverified agent destination",
+                  });
+                if (firstAgentTurn) {
+                  // A deferred create can leave an empty shell visible to Stop.
+                  // Receipt replay above still acknowledges an already accepted turn.
+                  const stopped = yield* sql`
                   SELECT 1 FROM orchestration_events
-                  WHERE aggregate_kind = 'thread' AND stream_id = ${command.threadId}
+                  WHERE aggregate_kind = 'thread' AND stream_id = ${start.aggregateId}
                     AND event_type IN ('thread.session-stop-requested', 'thread.turn-interrupt-requested')
                     AND sequence > (
                       SELECT MAX(sequence) FROM orchestration_events
-                      WHERE aggregate_kind = 'thread' AND stream_id = ${command.threadId}
+                      WHERE aggregate_kind = 'thread' AND stream_id = ${start.aggregateId}
                         AND event_type = 'thread.created'
                     )
                   LIMIT 1
                 `;
-                if (firstAgentTurn && stopped.length)
-                  return yield* new OrchestrationCommandInvariantError({
-                    commandType: command.type,
-                    detail: "The agent was stopped before its first turn.",
-                  });
+                  if (stopped.length)
+                    return yield* new OrchestrationCommandInvariantError({
+                      commandType: command.type,
+                      detail: "The agent was stopped before its first turn.",
+                    });
+                }
+                // A human prompt can fold an accepted start into the same
+                // pending provider turn. Transfer only that unadopted slot.
+                // The final check still charges its full peak before commit.
+                if (
+                  !firstAgentTurn &&
+                  !phaseTurn &&
+                  command.type === "thread.turn.start" &&
+                  !command.message.source &&
+                  !command.commandId.startsWith(AGENT_DELIVERY_START_PREFIX)
+                ) {
+                  yield* sql`UPDATE agent_admission SET request_id=${start.payload.messageId}
+                    WHERE thread_id=${start.aggregateId} AND running=0
+                      AND EXISTS (SELECT 1 FROM projection_turns pending
+                        WHERE pending.thread_id=agent_admission.thread_id
+                          AND pending.pending_message_id=agent_admission.request_id
+                          AND pending.turn_id IS NULL AND pending.state='pending')`;
+                }
                 const reservation =
                   admission && thread
                     ? yield* admission.reserve(
                         thread.projectId,
                         thread.id,
-                        command.message.messageId,
+                        start.payload.messageId,
                         envelope.agentEstimate,
                       )
                     : "capacity controller unavailable";
                 if (typeof reservation === "string")
                   return yield* new AgentCapacityDeferred({ detail: reservation });
-                finalCheck = reservation((db) => {
+                finalCheck = reservation((db, verify) => {
+                  verifyGate = verify;
                   closeGate = () => db.close();
                 });
               }
@@ -944,7 +1095,12 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
-                yield* recordPhaseEvent(sql, savedEvent, phaseClaim, envelope.metadata?.phaseDelivery);
+                yield* recordPhaseEvent(
+                  sql,
+                  savedEvent,
+                  phaseClaim,
+                  envelope.metadata?.phaseDelivery,
+                );
                 if (admission && (yield* admission.reconcile(savedEvent))) releasedCapacity = true;
                 committedEvents.push(savedEvent);
               }
@@ -980,8 +1136,16 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 `;
               }
 
+              // Share the peer answer's durable key. A refused start or a
+              // competing claim rolls back the answer and its receipt together.
+              if (answer) {
+                yield* sql`INSERT INTO orchestration_command_receipts
+                  (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+                  VALUES (${answerClaim(answer.target, answer.question)},'thread',${answer.sender},
+                    ${lastSavedEvent.occurredAt},${lastSavedEvent.sequence},'accepted')`;
+              }
               if (finalCheck) {
-                const refusal = yield* finalCheck;
+                const refusal = (yield* finalCheck) ?? (yield* verifyGate);
                 if (refusal) return yield* new AgentCapacityDeferred({ detail: refusal });
               }
               return {
@@ -1165,6 +1329,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         : undefined;
       yield* Queue.offer(commandQueue, {
         command,
+        localAgentSender: options?.localAgentSender,
+        managedAnswer: options?.managedAnswer,
         managerPhaseApproval: options?.managerPhaseApproval,
         managerPhaseStart: options?.managerPhaseStart === true,
         metadata: options?.metadata,

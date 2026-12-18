@@ -10,6 +10,7 @@
  *
  * @module OrchestrationEngineService
  */
+import type { ManagedAnswer } from "../managedClarification.ts";
 import type {
   AgentWorkloadEstimate,
   ManagerPhaseApproval,
@@ -85,6 +86,8 @@ export interface OrchestrationEngineShape {
     options?: {
       /** Server-only authority from an authenticated administrative client. */
       readonly managerPhaseApproval?: ManagerPhaseApproval;
+      readonly localAgentSender?: ThreadId;
+      readonly managedAnswer?: ManagedAnswer;
       /** Only the completion reactor can consume a previously bound route. */
       readonly managerPhaseStart?: boolean;
       readonly metadata?: OrchestrationDispatchMetadata;

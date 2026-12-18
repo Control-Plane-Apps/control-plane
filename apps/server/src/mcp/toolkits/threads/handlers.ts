@@ -1,3 +1,4 @@
+import { answerClaim } from "../../../orchestration/managedClarification.ts";
 import { managerPhases } from "../../../orchestration/managerPhases.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import {
@@ -53,6 +54,7 @@ import {
 } from "../../../orchestration/agentPeers.ts";
 import {
   AGENT_CONTINUATION_PREFIX,
+  agentCreateIds,
   agentDeliveryStartId,
   agentPushId,
   agentPeerFyiId,
@@ -156,7 +158,7 @@ const make = Effect.gen(function* () {
             ? `cp-revision:${target}:${proof.editTurn}`
             : refusal
               ? `cp-clarification-retry:${refusal}`
-              : `cp-clarification:${target}:${proof.question}`,
+              : answerClaim(target, proof.question),
         ),
         activity: {
           id,
@@ -189,6 +191,7 @@ const make = Effect.gen(function* () {
     title: string,
     managedRequest?: "local" | RemoteAgentRecord,
     peer?: PeerTarget,
+    directTarget?: OrchestrationThreadShell,
   ) {
     // An accepted prompt is not an adoption. During the gap neither a
     // previous human turn nor a pending human prompt can reset ancestry.
@@ -289,6 +292,38 @@ const make = Effect.gen(function* () {
       return { route: { replyPath, clarificationOf: messageId } };
     }
     const assignment = agent?.clarificationOf;
+    if (
+      valid &&
+      managedRequest === "local" &&
+      directTarget?.id === target &&
+      active &&
+      messageId &&
+      assignment &&
+      !push &&
+      from === target &&
+      path.length === 2 &&
+      path[0] === sender.id &&
+      !agent?.replyTo &&
+      !agent?.handoffWorkerId &&
+      !agent?.linkedResult &&
+      !agent?.placementHome &&
+      !agent?.scheduleId &&
+      !agent?.revisionOf &&
+      messageId.startsWith(agentPeerMessageId(sender.id, target, ""))
+    ) {
+      const askingTurn = directTarget.session?.activeTurnId ?? null;
+      return {
+        answer: {
+          sender: sender.id,
+          target,
+          assignment,
+          question: messageId,
+          answeringTurn: active,
+          askingTurn,
+        },
+        route: { replyPath, ...(askingTurn ? { answerTurnId: askingTurn } : {}) },
+      };
+    }
     if (
       valid &&
       peer &&
@@ -1032,23 +1067,35 @@ const make = Effect.gen(function* () {
     };
     yield* toSendFailure(
       idle
-        ? engine.dispatch({
-            type: "thread.turn.start",
-            commandId: CommandId.make(agentDeliveryStartId(id)),
-            threadId: recipient.id,
-            message: { messageId: MessageId.make(id), role: "user", text, attachments: [], source },
-            runtimeMode: recipient.runtimeMode,
-            interactionMode: recipient.interactionMode,
-            createdAt,
-          })
+        ? engine.dispatch(
+            {
+              type: "thread.turn.start",
+              commandId: CommandId.make(agentDeliveryStartId(id)),
+              threadId: recipient.id,
+              message: {
+                messageId: MessageId.make(id),
+                role: "user",
+                text,
+                attachments: [],
+                source,
+              },
+              runtimeMode: recipient.runtimeMode,
+              interactionMode: recipient.interactionMode,
+              createdAt,
+            },
+            { localAgentSender: sender.id },
+          )
         : // Held: the AgentCompletionReactor starts it once the recipient is idle.
-          engine.dispatch({
-            type: "thread.message.user.append",
-            commandId: CommandId.make(id),
-            threadId: recipient.id,
-            message: { messageId: MessageId.make(id), text, attachments: [], source },
-            createdAt,
-          }),
+          engine.dispatch(
+            {
+              type: "thread.message.user.append",
+              commandId: CommandId.make(id),
+              threadId: recipient.id,
+              message: { messageId: MessageId.make(id), text, attachments: [], source },
+              createdAt,
+            },
+            { localAgentSender: sender.id },
+          ),
     );
     const coordinatorNotified = shouldNotify
       ? yield* notifyCoordinator(
@@ -1392,25 +1439,72 @@ const make = Effect.gen(function* () {
           target.id,
           target.title,
           route?.replyTo === sender.value.id ? "local" : undefined,
+          undefined,
+          workerId === null ? target : undefined,
         );
+        const answer = "answer" in reply ? reply.answer : undefined;
         const source: OrchestrationAgentMessageSource = {
           kind: "agent",
           threadId: sender.value.id,
           threadTitle: sender.value.title,
           ...reply.route,
           ...(workerId !== null ? { handoffWorkerId: workerId } : {}),
-          ...(route?.replyTo !== undefined ? { replyTo: route.replyTo } : {}),
+          ...(!answer && route?.replyTo !== undefined ? { replyTo: route.replyTo } : {}),
         };
         // A retry may see a busy worker because the first call started it. Use
         // one command receipt across both paths, scoped to the adopted request.
-        const queued = route !== null && !route.idle;
-        const id = queued
-          ? agentSendId(target.id, yield* randomUuid)
-          : yield* mintId("agent-message", target.id);
+        const queued = !answer && route !== null && !route.idle;
+        // An interrupted local create may have committed just the shell.
+        // Bind only the creator's explicit send to its original receipt pair.
+        let binding: ReturnType<typeof agentCreateIds> | undefined;
+        if (
+          sql &&
+          !answer &&
+          workerId === null &&
+          route?.replyTo === sender.value.id &&
+          target.latestUserMessageAt === null &&
+          target.latestTurn == null
+        ) {
+          const [shell] = yield* toSendFailure(sql<{ command_id: string; creator: string }>`
+            SELECT command_id,json_extract(payload_json,'$.createdByThreadId') AS creator
+            FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=${target.id}
+            AND event_type='thread.created' AND command_id GLOB 'cp-agent-create:*'
+            ORDER BY sequence DESC LIMIT 1`);
+          if (shell) {
+            const prefix = "cp-agent-create:" + sender.value.id + ":";
+            const ids = agentCreateIds(sender.value.id, shell.command_id.slice(prefix.length));
+            const [prior] = yield* toSendFailure(sql`SELECT 1 WHERE
+              EXISTS (SELECT 1 FROM orchestration_command_receipts
+                WHERE command_id=${ids.startCommandId} OR command_id=${ids.messageId})
+              OR EXISTS (SELECT 1 FROM projection_turns WHERE thread_id=${target.id})
+              OR EXISTS (SELECT 1 FROM agent_admission WHERE thread_id=${target.id})
+              OR EXISTS (SELECT 1 FROM projection_thread_messages WHERE thread_id=${target.id} AND role='user')`);
+            if (
+              prior ||
+              queued ||
+              target.archivedAt != null ||
+              input.threadId !== target.id ||
+              shell.creator !== sender.value.id ||
+              !shell.command_id.startsWith(prefix) ||
+              shell.command_id.length === prefix.length
+            ) {
+              const detail = "Could not verify an empty owned agent for first delivery.";
+              return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+            }
+            binding = ids;
+          }
+        }
+        const id = binding
+          ? binding.messageId
+          : queued
+            ? agentSendId(target.id, yield* randomUuid)
+            : yield* mintId("agent-message", target.id);
         const parent = "parent" in reply ? reply.parent : undefined;
         const commandId = CommandId.make(
-          parent
-            ? "cp-managed-send:" +
+          binding
+            ? binding.startCommandId
+            : parent
+              ? "cp-managed-send:" +
                 (yield* crypto
                   .digest(
                     "SHA-256",
@@ -1428,11 +1522,14 @@ const make = Effect.gen(function* () {
                     Effect.map((bytes) => Buffer.from(bytes).toString("hex")),
                     Effect.orDie,
                   ))
-            : queued
-              ? id
-              : yield* mintId("mcp-thread-send", target.id),
+              : queued
+                ? id
+                : yield* mintId("mcp-thread-send", target.id),
         );
-        const message = { messageId: MessageId.make(id), text, attachments: [], source };
+        // Keep the parent receipt stable across busy/idle retries. Only new
+        // queued sends opt in to the parent-scoped delivery lookup.
+        const messageId = queued && parent ? agentSendId(target.id, `managed-v2:${commandId}`) : id;
+        const message = { messageId: MessageId.make(messageId), text, attachments: [], source };
         const receipt = yield* toSendFailure(
           engine.dispatch(
             queued
@@ -1452,8 +1549,23 @@ const make = Effect.gen(function* () {
                   interactionMode: target.interactionMode,
                   createdAt,
                 },
+            { localAgentSender: sender.value.id, ...(answer ? { managedAnswer: answer } : {}) },
           ),
         );
+        if (binding) {
+          const delivered = yield* toSendFailure(
+            messageRows.getByMessageId({ messageId: message.messageId }),
+          );
+          if (
+            Option.isNone(delivered) ||
+            delivered.value.threadId !== target.id ||
+            delivered.value.text !== text
+          ) {
+            const detail = "A different first delivery already owns the agent.";
+            return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+          }
+          return { threadId: target.id, threadTitle: target.title, queued: false };
+        }
         if (!parent) return { threadId: target.id, threadTitle: target.title, queued };
         // Report the original outcome even if the worker has since changed state.
         const event = Option.getOrUndefined(

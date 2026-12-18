@@ -18,6 +18,7 @@ import {
   ThreadId,
   TurnId,
 } from "@t3tools/contracts";
+import { trackProviderRoot } from "../../agentMachines/onDemandCapacity.ts";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { normalizeModelSlug } from "@t3tools/shared/model";
 import * as Crypto from "effect/Crypto";
@@ -1362,6 +1363,11 @@ export const makeCodexSessionRuntime = (
             }),
         ),
       );
+
+    yield* trackProviderRoot(options.threadId, {
+      pid: Number(child.pid),
+      isRunning: child.isRunning,
+    });
 
     const clientContext = yield* CodexClient.layerChildProcess(child).pipe(
       Layer.build,

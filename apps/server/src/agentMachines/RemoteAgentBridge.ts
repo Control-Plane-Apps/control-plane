@@ -814,8 +814,18 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         candidate &&
         (candidate.projectId !== record.peerProjectId ||
           candidate.createdAt !== peerCreatedAt(record))
-      )
+      ) {
+        // The authenticated shell proves machine reachability only. A reused
+        // thread ID cannot clear the wait or authorize any work on that thread.
+        if (record.unreachableSince && record.waitId && record.lastPhase === "stale")
+          yield* update(record, (current) =>
+            current.waitId === record.waitId && current.unreachableSince === record.unreachableSince &&
+            current.lastPhase === "stale" && !current.stoppingAt
+              ? Struct.omit(current, ["unreachableSince"])
+              : current,
+          );
         continue;
+      }
       const thread = candidate?.archivedAt === null ? candidate : undefined;
       if (record.unreachableSince) {
         yield* update(record, (current) => Struct.omit(current, ["unreachableSince"]));
@@ -1025,6 +1035,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
                 record.state,
                 record.lastPhase,
                 record.unreachableSince,
+                !!record.waitId,
                 record.endedAt,
                 record.lastPhase === "idle" ? record.lastActivityAt : null,
               ]),

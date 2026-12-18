@@ -1,3 +1,4 @@
+import { HostProcessEnvironment, HostProcessHostname, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import {
   AgentExecutionCapabilities,
   AgentWorkloadEstimate,
@@ -28,6 +29,13 @@ import {
 } from "./admissionEvidence.ts";
 import { AGENT_STOP_PREFIX } from "../orchestration/agentProtocol.ts";
 import { CPU_SHORTAGE, MEMORY_SHORTAGE, makeAdmissionRefill } from "./admissionRefill.ts";
+import {
+  DestinationController,
+  configuredController,
+  initialDemand,
+  providerRoot,
+  type Demand,
+} from "./onDemandCapacity.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 
@@ -41,25 +49,37 @@ const resources = Schema.Struct({ bytes: amount, millicores: amount });
 // Published atomically by the host owner. Available resources already exclude
 // resident use and other schedulers' commitments. Credit only explicitly
 // attributed portions of this server's outstanding claims.
-const publication = Schema.fromJsonString(
-  Schema.Struct({
-    environmentId: Schema.String,
-    machine: Schema.optionalKey(Schema.NonEmptyString),
-    execution: Schema.optionalKey(AgentExecutionCapabilities),
-    boot: Schema.optionalKey(Schema.NonEmptyString),
-    generation: Schema.optionalKey(Schema.NonEmptyString),
-    sampledAt: amount,
-    expiresAt: amount,
-    state: Schema.Literals(["admit", "hold", "unsafe", "drain"]),
-    available: resources,
-    projects: Schema.Record(Schema.String, resources),
-    accounted: Schema.Record(
-      Schema.String,
-      Schema.Struct({ ...resources.fields, requestId: Schema.NonEmptyString }),
-    ),
-  }),
+const decisionFields = {
+  environmentId: Schema.String,
+  machine: Schema.optionalKey(Schema.NonEmptyString),
+  execution: Schema.optionalKey(AgentExecutionCapabilities),
+  boot: Schema.optionalKey(Schema.NonEmptyString),
+  generation: Schema.optionalKey(Schema.NonEmptyString),
+  sampledAt: amount,
+  expiresAt: amount,
+  state: Schema.Literals(["admit", "hold", "unsafe", "drain"]),
+  available: resources,
+  projects: Schema.Record(Schema.String, resources),
+  accounted: Schema.Record(
+    Schema.String,
+    Schema.Struct({ ...resources.fields, requestId: Schema.NonEmptyString }),
+  ),
+};
+const publication = Schema.fromJsonString(Schema.Struct(decisionFields));
+const decodeDirect = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      ...decisionFields,
+      issuer: Schema.optionalKey(Schema.NonEmptyString),
+      boot: Schema.NonEmptyString,
+      generation: Schema.NonEmptyString,
+      projects: Schema.optionalKey(decisionFields.projects),
+      accounted: Schema.optionalKey(decisionFields.accounted),
+    }),
+  ),
 );
 const decode = Schema.decodeUnknownEffect(publication);
+type HoldGate = (db: NodeSqlite.DatabaseSync, verify: Effect.Effect<string | null>) => void;
 type Claim = { thread_id: string; request_id: string; peak_bytes: number; peak_millicores: number };
 export type Offer = {
   environmentId: string;
@@ -147,19 +167,30 @@ export const makeAdmission = Effect.gen(function* () {
   const refill = yield* makeAdmissionRefill;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const file = path.join((yield* ServerConfig).stateDir, "agent-capacity.json");
+  const { stateDir, dbPath } = yield* ServerConfig;
+  const file = path.join(stateDir, "agent-capacity.json");
   const environmentId = yield* (yield* ServerEnvironment).getEnvironmentId;
 
+  const platform = yield* HostProcessPlatform;
+  const controller =
+    (yield* DestinationController) ??
+    configuredController(
+      platform,
+      yield* HostProcessHostname,
+      (yield* HostProcessEnvironment).T3CODE_AGENT_CAPACITY_CONTROLLER,
+    );
+  const observed = new Map<string, Demand>();
   const checkCapacity = (
     projectId: string,
     estimate?: AgentWorkloadEstimate | typeof resources.Type,
     role: ExecutionRole | "discovery" = "worker",
-    capture?: (raw: string, snapshot: CheckSnapshot) => void,
+    capture?: (raw: string, snapshot: CheckSnapshot, authority?: string) => void,
     reserved?: {
       original: string;
+      authority: string | undefined;
       threadId: string;
       requestId: string;
-      hold: (db: NodeSqlite.DatabaseSync) => void;
+      hold: HoldGate;
     },
   ) =>
     Effect.gen(function* () {
@@ -173,27 +204,123 @@ export const makeAdmission = Effect.gen(function* () {
         : claims;
       if (reserved && otherClaims.length !== claims.length - 1)
         return { reason: "missing destination reservation" } as const;
+      if (controller) {
+        const prior = observed.get(projectId);
+        const demand = {
+          bytes: Math.max(initialDemand.bytes, prior?.bytes ?? 0, estimate?.bytes ?? 0),
+          millicores: Math.max(
+            initialDemand.millicores,
+            prior?.millicores ?? 0,
+            estimate?.millicores ?? 0,
+          ),
+        };
+        const registered = otherClaims.some((claim) => providerRoot(claim.thread_id));
+        const running = registered
+          ? yield* sql<{ thread_id: string }>`SELECT a.thread_id FROM agent_admission a
+              JOIN projection_threads t ON t.thread_id = a.thread_id
+              WHERE a.running=1 AND t.project_id=${projectId}`
+          : [];
+        const providers = running.flatMap(({ thread_id }) => {
+          const root = providerRoot(thread_id);
+          return root ? [{ threadId: thread_id, root }] : [];
+        });
+        const stillRunning = Effect.forEach(providers, ({ threadId, root }) =>
+          Effect.map(root.isRunning, (live) => live && providerRoot(threadId) === root),
+        ).pipe(Effect.map((states) => states.every(Boolean)));
+        if (!(yield* stillRunning)) return { reason: "provider changed during admission" } as const;
+        const started = yield* Clock.currentTimeMillis;
+        const raw = yield* controller({
+          environmentId,
+          projectId,
+          role,
+          demand,
+          launch: !!reserved,
+          ledger: dbPath,
+          ...(providers.length ? { providerPids: providers.map(({ root }) => root.pid) } : {}),
+        });
+        if (!(yield* stillRunning)) return { reason: "provider changed during admission" } as const;
+        const answer = yield* decodeDirect(raw);
+        const inspectedAt = yield* Clock.currentTimeMillis;
+        if (answer.sampledAt < started) return { reason: "stale capacity decision" } as const;
+        const identity = JSON.stringify([
+          answer.machine,
+          answer.boot,
+          answer.issuer,
+          answer.execution,
+        ]);
+        if (reserved?.original && reserved.original !== identity)
+          return { reason: "destination authority changed during admission" } as const;
+        const measured = answer.projects?.[projectId];
+        // Concurrent discovery may already have observed a higher peak.
+        const latest = observed.get(projectId);
+        const peak = {
+          bytes: Math.max(initialDemand.bytes, latest?.bytes ?? 0, measured?.bytes ?? 0),
+          millicores: Math.max(
+            initialDemand.millicores,
+            latest?.millicores ?? 0,
+            measured?.millicores ?? 0,
+          ),
+        };
+        const sample = {
+          ...answer,
+          projects: { [projectId]: peak },
+          accounted: answer.accounted ?? {},
+        };
+        const result = evaluateCapacity(
+          sample,
+          environmentId,
+          projectId,
+          inspectedAt,
+          otherClaims,
+          demand,
+          role,
+        );
+        // A valid measurement still raises the floor when room is insufficient.
+        if (
+          measured &&
+          ("offer" in result || result.reason === MEMORY_SHORTAGE || result.reason === CPU_SHORTAGE)
+        )
+          observed.set(projectId, peak);
+        capture?.(identity, { sample, claims: otherClaims, inspectedAt });
+        return result;
+      }
       const info = yield* fs.stat(file);
       if (info.type !== "File" || info.size > 1048576n)
         return { reason: "invalid capacity publication" } as const;
       const raw = yield* fs.readFileString(file);
       const sample = yield* decode(raw);
 
+      const authorityFile = file + ".sqlite";
+      const authorityId = Effect.gen(function* () {
+        const stat = yield* fs.stat(authorityFile);
+        return JSON.stringify([stat.dev, Option.getOrThrow(stat.ino)]);
+      });
       if (reserved) {
+        const pinned = reserved.authority ?? (yield* authorityId);
+        // SQLite locks the opened inode. A rename can leave that lock intact
+        // while a different publication becomes authoritative at this path.
+        const verify = Effect.gen(function* () {
+          if ((yield* authorityId) !== pinned)
+            return "destination authority changed during admission";
+          const now = yield* Clock.currentTimeMillis;
+          return now < sample.sampledAt || now >= sample.expiresAt
+            ? "stale capacity decision"
+            : null;
+        }).pipe(Effect.orElseSucceed(() => "capacity controller unavailable"));
         const current = yield* Effect.try(() => {
           const gate = new NodeSqlite.DatabaseSync(file + ".sqlite", { readOnly: true });
-          reserved.hold(gate);
+          reserved.hold(gate, verify);
           gate.exec("BEGIN");
           return (
             gate.prepare("PRAGMA journal_mode").get()?.journal_mode === "delete" &&
             gate.prepare("SELECT decision FROM authority WHERE id=1").get()?.decision === raw
           );
         });
-        if (!current || !sample.boot || !sample.generation)
+        if (!current || !sample.boot || !sample.generation || pinned !== (yield* authorityId))
           return { reason: "destination authority changed during admission" } as const;
       }
       const inspectedAt = yield* Clock.currentTimeMillis;
-      capture?.(raw, { sample, claims: otherClaims, inspectedAt });
+      if (capture) capture(raw, { sample, claims: otherClaims, inspectedAt }, yield* authorityId);
       const result = evaluateCapacity(
         sample,
         environmentId,
@@ -203,11 +330,24 @@ export const makeAdmission = Effect.gen(function* () {
         estimate,
         role,
       );
-      if (reserved && !("reason" in result) && reserved.original !== raw)
-        return { reason: "destination authority changed during admission" } as const;
+      if (reserved?.original && !("reason" in result) && reserved.original !== raw) {
+        // A refresh replaces the JSON, but the publisher keeps its SQLite gate.
+        // Re-evaluate all demand against the pinned generation above.
+        const prior = yield* decode(reserved.original);
+        if (
+          !prior.generation ||
+          prior.generation === sample.generation ||
+          prior.boot !== sample.boot ||
+          prior.machine !== sample.machine ||
+          prior.environmentId !== sample.environmentId ||
+          prior.sampledAt > sample.sampledAt ||
+          JSON.stringify(prior.execution) !== JSON.stringify(sample.execution)
+        )
+          return { reason: "destination authority changed during admission" } as const;
+      }
       return result;
     }).pipe(
-      Effect.timeout("1 second"),
+      Effect.timeout(controller ? "5 seconds" : "1 second"),
       Effect.orElseSucceed((): Decision => ({ reason: "capacity controller unavailable" })),
     );
 
@@ -222,7 +362,7 @@ export const makeAdmission = Effect.gen(function* () {
     const decision = yield* checkCapacity(projectId, estimate, "discovery", (raw, snapshot) => {
       captured = { raw, snapshot };
     });
-    if (captured && "reason" in decision && refusal(decision.reason)) {
+    if (!controller && captured && "reason" in decision && refusal(decision.reason)) {
       const { sample, claims, inspectedAt } = captured.snapshot;
       // The reader can only reproduce a refusal supported by approved demand.
       const base = evaluateCapacity(
@@ -311,19 +451,29 @@ export const makeAdmission = Effect.gen(function* () {
       const { role, estimate: original } = stored.success;
       if (original && estimate && !matchesAgentEstimate(original, estimate))
         return "Retry with the original workload estimate.";
+      const [existing] = yield* sql<Claim>`SELECT thread_id, request_id, peak_bytes, peak_millicores
+        FROM agent_admission WHERE thread_id = ${threadId}`;
+      if (existing && existing.request_id !== requestId)
+        return "Previous agent turn has not drained.";
       let revision = "";
-      const decision = yield* checkCapacity(projectId, original ?? estimate, role, (raw) => {
-        revision = raw;
-      });
+      let authority: string | undefined;
+      const decision = existing
+        ? { peak: { bytes: existing.peak_bytes, millicores: existing.peak_millicores } }
+        : yield* checkCapacity(projectId, original ?? estimate, role, (raw, _snapshot, gate) => {
+            authority = gate;
+            revision = raw;
+          });
       if ("reason" in decision) return decision.reason;
-      yield* sql`INSERT INTO agent_admission (thread_id, request_id, peak_bytes, peak_millicores)
+      if (!existing)
+        yield* sql`INSERT INTO agent_admission (thread_id, request_id, peak_bytes, peak_millicores)
       VALUES (${threadId}, ${requestId}, ${decision.peak.bytes}, ${decision.peak.millicores})`;
       // Re-read the destination publication as the final operation under
       // SQLite's writer lock. Roll back the whole turn on a new hold, an
       // expired offer, or an increase beyond the amount actually reserved.
-      return (hold: (db: NodeSqlite.DatabaseSync) => void) =>
+      return (hold: HoldGate) =>
         checkCapacity(projectId, decision.peak, role, undefined, {
           original: revision,
+          authority,
           threadId,
           requestId,
           hold,
@@ -348,9 +498,42 @@ export const makeAdmission = Effect.gen(function* () {
         const status = event.payload.session.status;
         if (status === "running") {
           yield* sql`UPDATE agent_admission SET running = 1 WHERE thread_id = ${event.aggregateId}`;
+          const root = providerRoot(event.aggregateId);
+          if (controller && platform === "linux" && root) {
+            // Only credit a live provider of this request. Without a stable
+            // identity its full forecast remains outstanding.
+            const pin = yield* Effect.gen(function* () {
+              const boot = (yield* fs.readFileString("/proc/sys/kernel/random/boot_id")).trim();
+              const stat = yield* fs.readFileString("/proc/" + root.pid + "/stat");
+              const birth = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+              if (
+                Number.isSafeInteger(birth) &&
+                birth > 0 &&
+                boot &&
+                (yield* root.isRunning) &&
+                providerRoot(event.aggregateId) === root
+              )
+                return { boot, birth };
+              return undefined;
+            }).pipe(Effect.orElseSucceed(() => undefined));
+            if (pin)
+              yield* sql`INSERT OR REPLACE INTO office_provider
+                SELECT thread_id,request_id,${pin.boot},${root.pid},${pin.birth}
+                FROM agent_admission WHERE thread_id=${event.aggregateId}`;
+          }
           return false;
         }
-        if (status === "starting") return false;
+        if (status === "starting" || event.payload.session.activeTurnId !== null) return false;
+        if (status === "error" || status === "stopped" || status === "interrupted") {
+          // Session reconciliation (including cold-start orphan recovery) has
+          // closed the provider. A Stop request alone never enters this path.
+          const released = yield* sql`DELETE FROM agent_admission
+            WHERE thread_id = ${event.aggregateId} AND NOT EXISTS (
+              SELECT 1 FROM projection_turns WHERE thread_id = ${event.aggregateId}
+                AND state IN ('pending', 'running')
+            ) RETURNING thread_id`;
+          return released.length > 0;
+        }
         if (status === "ready" || status === "idle") {
           const released = yield* sql`DELETE FROM agent_admission
             WHERE thread_id = ${event.aggregateId} AND running = 1 RETURNING thread_id`;

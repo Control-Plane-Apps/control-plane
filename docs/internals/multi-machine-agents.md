@@ -157,12 +157,43 @@ select a Project to require GitHub CLI, Sentry, read replica, EAS, Vercel, PostH
 The destination checks local configuration presence and returns the results and resolved model
 selection through an authenticated endpoint. External service access needs separate verification.
 
-**Capacity authority.** This path requires the host controller to atomically publish
-`agent-capacity.json` under the destination server's state directory. The schema is in
-`agentMachines/admission.ts`. A deployment needs an owner integration that guarantees the
-reported resource budget is available to this server, including against competing non-agent
-schedulers. Raw telemetry or a successful child-job probe cannot grant admission. A missing
-publisher closes new agent starts. Existing sessions, peer messages and Stop remain independent.
+**Capacity authority.** Set the destination service's
+`T3CODE_AGENT_CAPACITY_CONTROLLER` to a canonical absolute executable owned by root
+or the service account. All parents must be trusted and closed to group and other
+writes. This setting is exclusive. A missing, slow, malformed or refusing command
+closes admission even when a previous publication is healthy. Without this setting,
+the existing atomic `agent-capacity.json` and SQLite authority remain in effect.
+
+The server sends a JSON object on stdin with `environmentId`, `projectId`, `role`,
+`demand` and a `launch` boolean. The controller must exit zero and return a single
+fresh JSON decision on stdout within four seconds. The decision uses the publication
+schema below with mandatory boot and generation. In direct mode both maps are optional.
+Without measurements a single start reserves 640 MiB and 500 millicores. A larger
+manager estimate or observed Project peak raises either dimension. No credit applies
+without matching request attribution. The controller must account for competing host
+work outside this server's ledger. The server checks again under the destination
+database writer lock immediately before committing a work-starting turn and receipt.
+An active clarification, Stop or receipt replay does not start a second reservation.
+
+For running Codex claims in the requested Project, the server can also send
+`providerPids` from live child handles. The adapter checks ancestry and process
+birth and samples each tree twice. The highest observed tree RSS and CPU usage
+can raise the server's in-memory Project estimate. These observations grant no
+credit. If the last check exceeds the reservation, the transaction rolls back.
+Other providers and cold starts retain the configured estimate and minimum.
+Linked readiness allows eight seconds and turn dispatch allows thirteen seconds
+for two independent decisions and transport. A timeout does not retry a send.
+
+The bundled stock adapter is `apps/server/scripts/agent_capacity_check.py`.
+Keep its local Python siblings together in a trusted installation directory. On
+Office set `T3CODE_AGENT_CAPACITY_CONTROLLER` on `control-plane-agent.service`
+to `/usr/local/lib/office1-memory/agent_capacity_check.py` on Office-1 or
+`/usr/local/lib/nickpc-memory/agent_capacity_check.py` on Office-2. The launcher
+checks live conditions again before handing off to the stock outer memcap wrapper.
+The stock broker rechecks memory under its own lock. It does not read the
+server's SQLite claims or atomically reserve CPU across independent launchers.
+Hosts with a separate publisher retain their existing guarded launcher. Neither
+sampling mode installs a service or modifies CI, gaming or host limits.
 
 The controller identifies the environment, states its decision and supplies sample and expiry
 times in epoch milliseconds, valid for at most 15 seconds. `available` contains bytes and

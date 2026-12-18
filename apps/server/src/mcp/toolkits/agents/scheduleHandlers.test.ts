@@ -24,6 +24,7 @@ import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
 import { ServerConfig } from "../../../config.ts";
+import { AgentAdmission } from "../../../agentMachines/admission.ts";
 import { OrchestrationEngineLive } from "../../../orchestration/Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "../../../orchestration/Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "../../../orchestration/Layers/ProjectionSnapshotQuery.ts";
@@ -67,6 +68,13 @@ const TestLayer = AgentsToolkitHandlersLive.pipe(
   Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provideMerge(
     OrchestrationEngineLive.pipe(
+      Layer.provide(
+        Layer.mock(AgentAdmission)({
+          refill: { notify: Effect.void, retry: (attempt) => attempt },
+          reserve: () => Effect.succeed(() => Effect.succeed(null)),
+          reconcile: () => Effect.succeed(false),
+        }),
+      ),
       Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
       Layer.provide(ThreadBackgroundLiveness.layer),
       Layer.provide(ThreadPlanProgress.layer),

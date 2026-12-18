@@ -27,6 +27,7 @@ export function remoteAgentConnectionHint(
 
 function remoteAgentState(agent: StatusRemoteAgent, nowMs: number) {
   if (isRemoteAgentOffline(agent, nowMs)) return "Offline";
+  if (agent.verificationRequired) return "needs verification";
   if (agent.state === "lost") return "failed";
   if (agent.state === "pending") return "working";
   if (agent.state !== "open") return "idle";

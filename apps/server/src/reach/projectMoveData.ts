@@ -16,6 +16,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { isMoveWaitCandidate, verifyMoveWaits } from "./projectMoveAgentRoutes.ts";
 import { exportAttachment, importAttachment } from "./projectMoveAttachments.ts";
+import { visitMoveReceipts } from "./projectMoveReceipts.ts";
+import { MoveReporter } from "./projectMoveProgress.ts";
 import { pageBytes, projectionDigest, readMovePage, retiredThrough } from "./projectMoveRead.ts";
 import {
   canonicalJson,
@@ -399,15 +401,6 @@ export const makeProjectMoveData = Effect.gen(function* () {
   const projects = yield* ProjectionProjectRepository;
   const config = yield* ServerConfig;
   const timeZone = yield* HostTimeZoneSource;
-  type Receipt = ProjectMoveBundle["receipts"][number];
-  const executionReceipts = (id: string, after: string) => sql<Receipt>`
-    SELECT command_id AS commandId, aggregate_kind AS aggregateKind, aggregate_id AS aggregateId,
-      accepted_at AS acceptedAt, status, error FROM orchestration_command_receipts INDEXED BY sqlite_autoindex_orchestration_command_receipts_1
-    WHERE command_id > ${after} AND ((aggregate_kind='project' AND aggregate_id=${id}
-        AND (command_id GLOB 'cp-schedule-run:*' OR command_id GLOB 'cp-status:*'))
-       OR (aggregate_kind='thread' AND aggregate_id IN (
-         SELECT thread_id FROM projection_threads WHERE project_id=${id})))
-    ORDER BY command_id LIMIT 128`;
   const remoteStore = yield* RemoteAgentStore;
   const reach = yield* Reach;
 
@@ -424,7 +417,17 @@ export const makeProjectMoveData = Effect.gen(function* () {
     emit?: EmitHistory,
     frozenMove?: string,
   ) {
+    const report = yield* MoveReporter;
+    report({step:"Checking active work"});
     yield* assertNoManagerPhases(sql, id);
+    // Reject a busy Project before exporting any history. Keep the per-thread
+    // digest checks below as a second guard against changes during capture.
+    const busy = yield* sql`SELECT 1 FROM projection_threads t
+      LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
+      WHERE t.project_id=${id} AND t.deleted_at IS NULL AND
+        (t.worktree_path IS NOT NULL OR s.active_turn_id IS NOT NULL OR s.status IN ('running','starting'))
+      LIMIT 1`;
+    if (busy.length) return yield* fail("A Project thread requires its original worktree or still has an active turn.");
     const project = yield* projectOf(id);
     const self = yield* reach.self;
     const agents = (yield* remoteStore.listForMove)
@@ -458,7 +461,10 @@ export const makeProjectMoveData = Effect.gen(function* () {
     `;
     const threads: ProjectMoveBundle["threads"][number][] = [];
     const writer = historyWriter(emit);
+    let completed = 0;
     for (const row of ids) {
+      report({step:"Reading thread history", completed:completed++, total:ids.length});
+      yield* Effect.yieldNow;
       const threadId = ThreadId.make(row.thread_id);
       const retired = yield* retiredThrough(sql, threadId);
       let cursor = retired;
@@ -534,17 +540,13 @@ export const makeProjectMoveData = Effect.gen(function* () {
           : yield* projectionDigest(sql, threadId, canonicalJson),
       });
     }
-    let after = "";
-    for (;;) {
-      const receipts = yield* executionReceipts(id, after);
-      if (!receipts.length) break;
-      yield* writer.page({
-        receipts: receipts.map((r) =>
-          r.aggregateKind === "project" ? { ...r, aggregateId: portableId } : r,
-        ),
-      });
-      after = receipts.at(-1)!.commandId;
-    }
+    report({step:"Finding Project receipts"});
+    yield* visitMoveReceipts(sql, id, (receipts) => writer.page({
+      receipts: receipts.map((r) =>
+        r.aggregateKind === "project" ? { ...r, aggregateId: portableId } : r,
+      ),
+    }), (done,total) => report({step:"Verifying receipts", completed:done,total}));
+    report({step:"Verifying Project files"});
     const changed = yield* sql`SELECT 1 FROM orchestration_events WHERE sequence>${head} AND
       ((aggregate_kind='project' AND stream_id=${id}) OR (aggregate_kind='thread' AND
       stream_id IN (SELECT thread_id FROM projection_threads WHERE project_id=${id}))) LIMIT 1`;
@@ -1068,11 +1070,8 @@ export const makeProjectMoveData = Effect.gen(function* () {
     if (cleanupDigest) {
       yield* sql`DELETE FROM project_move_provider_restarts WHERE move_id=${moveId}
         AND thread_id IN (SELECT thread_id FROM projection_threads WHERE project_id=${id})`;
-      let after = "";
-      for (;;) {
-        const rows = yield* executionReceipts(id, after);
-        if (!rows.length) break;
-        yield* sql.withTransaction(
+      yield* visitMoveReceipts(sql, id, (rows) =>
+        sql.withTransaction(
           Effect.gen(function* () {
             for (const r of rows)
               yield* sql`DELETE FROM orchestration_command_receipts
@@ -1080,9 +1079,7 @@ export const makeProjectMoveData = Effect.gen(function* () {
             AND NOT EXISTS(SELECT 1 FROM project_move_history_claims WHERE kind='retained-receipt'
               AND identity=${r.commandId} AND project_id=${id} AND move_id=${moveId})`;
           }),
-        );
-        after = rows.at(-1)!.commandId;
-      }
+        ));
     }
     for (const thread of bundle.threads) {
       // Never resume a native provider cursor from a prior owner.

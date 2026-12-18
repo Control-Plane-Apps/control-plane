@@ -23,10 +23,10 @@ layer("queued result reconciliation", (it) => {
       yield* sql`CREATE TABLE projection_thread_activities(thread_id,kind,payload_json)`;
       yield* sql`CREATE TABLE projection_turns(thread_id,turn_id,state,pending_message_id)`;
       yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY,aggregate_kind,stream_id,event_type,command_id,payload_json)`;
-      yield* sql`CREATE TABLE orchestration_command_receipts(command_id PRIMARY KEY,status,result_sequence,aggregate_id)`;
+      yield* sql`CREATE TABLE orchestration_command_receipts(command_id PRIMARY KEY,status,result_sequence,aggregate_id,aggregate_kind)`;
       yield* sql`INSERT INTO projection_threads VALUES ('manager','project','full-access','default',NULL,NULL,NULL,NULL)`;
       const receipt = (id: string, seq: number, target = "manager", status = "accepted") =>
-        sql`INSERT INTO orchestration_command_receipts VALUES (${id},${status},${seq},${target})`;
+        sql`INSERT INTO orchestration_command_receipts VALUES (${id},${status},${seq},${target},'thread')`;
       const append = Effect.fn("append")(function* (id: string, seq: number) {
         yield* sql`INSERT INTO projection_thread_messages VALUES (${id},'manager','user','original','{"kind":"agent","threadId":"worker"}')`;
         yield* receipt(id, seq);
@@ -43,6 +43,20 @@ layer("queued result reconciliation", (it) => {
           expected.length ? [project] : [],
         );
       });
+      const parent = "cp-managed-send:stable";
+      const managed = "cp-send:manager:managed-v2:" + parent;
+      yield* sql`INSERT INTO projection_thread_messages VALUES ('cp-send:manager:old','manager','user','old','{}')`;
+      yield* sql`INSERT INTO projection_thread_messages VALUES (${managed},'manager','user','queued','{"kind":"agent","threadId":"worker"}')`;
+      yield* receipt(parent, 20);
+      yield* check([]);
+      yield* sql`INSERT INTO orchestration_events VALUES (20,'thread','manager','thread.message-sent',${parent},${encodeJson({ messageId: managed, threadId: recipient })})`;
+      yield* check([managed]);
+      yield* sql`UPDATE orchestration_command_receipts SET aggregate_kind = 'project' WHERE command_id = ${parent}`;
+      yield* check([]);
+      yield* sql`UPDATE orchestration_command_receipts SET aggregate_kind = 'thread' WHERE command_id = ${parent}`;
+      yield* check([managed]);
+      yield* sql`INSERT INTO orchestration_events VALUES (21,'thread','manager','thread.session-stop-requested','stop-managed','{}')`;
+      yield* check([]);
       yield* append(a, 1);
       yield* append(b, 2);
       yield* sql`INSERT INTO orchestration_events VALUES (3,'thread','worker','thread.settled','settle-worker','{}')`;

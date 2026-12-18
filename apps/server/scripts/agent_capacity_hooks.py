@@ -163,7 +163,7 @@ def capacity(config, previous):
     c = office.installed(key, "commitments")
     cpu = measure(server, outstanding())
     report, host, inventory, _ = office.evidence(d, key)
-    room = office.inspect_live(d, c, report, host, inventory, previous)
+    room, _, _ = office.inspect_live(d, c, report, host, inventory, previous)
     require(0 <= time.monotonic() - report["mono"] < 6 and 0 <= time.time() - host["ts"] < 18
             and 0 <= time.time() - inventory["ts"] < 6 and office.uint(host["game"]) == 0
             and office.uint(host["disk"]) >= 10 * office.G + office.uint(config.get("diskBytes", 0)))

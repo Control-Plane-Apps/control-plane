@@ -24,7 +24,11 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { TestClock } from "effect/testing";
 
-import { admissionLayer } from "../agentMachines/admission.ts";
+import * as NodeFS from "node:fs";
+import * as NodeSqlite from "node:sqlite";
+import { vi } from "vite-plus/test";
+import { makeAgentPushQueries } from "./agentPushes.ts";
+import { AgentAdmission, admissionLayer } from "../agentMachines/admission.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { RemoteAgentsLocalOnly } from "../agentMachines/testFixtures.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
@@ -37,7 +41,7 @@ import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { AgentLineage } from "./agentLineage.ts";
-import { agentContinuationId, agentPushId } from "./agentProtocol.ts";
+import { agentContinuationId, agentCreateIds, agentPushId } from "./agentProtocol.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
@@ -92,7 +96,7 @@ const withEngineDependencies = <A, E, R>(layer: Layer.Layer<A, E, R>) =>
   );
 const EngineLayer = withEngineDependencies(
   OrchestrationEngineLive.pipe(
-    Layer.provide(
+    Layer.provideMerge(
       admissionLayer.pipe(
         Layer.provide(
           Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(environmentId) }),
@@ -138,12 +142,16 @@ const makeFixture = Effect.gen(function* () {
   const createThread = (
     threadId: ThreadId,
     title: string,
-    options: { readonly createdBy?: ThreadId; readonly pinned?: boolean } = {},
+    options: {
+      readonly createdBy?: ThreadId;
+      readonly pinned?: boolean;
+      readonly commandId?: string;
+    } = {},
   ) =>
     Effect.gen(function* () {
       yield* dispatch({
         type: "thread.create",
-        commandId: CommandId.make(nextId("create")),
+        commandId: CommandId.make(options.commandId ?? nextId("create")),
         threadId,
         projectId: PROJECT,
         title,
@@ -356,6 +364,7 @@ const makeFixture = Effect.gen(function* () {
   return {
     manager,
     worker,
+    createThread,
     parent,
     send,
     peer,
@@ -553,4 +562,198 @@ it.effect("deduplicates held managed sends only within the adopted parent", () =
     yield* post();
     assert.lengthOf(yield* f.userMessages(worker), 3);
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+const recoveryFixture = Effect.gen(function* () {
+  const f = yield* makeFixture;
+  const sql = yield* SqlClient.SqlClient;
+  const admission = yield* AgentAdmission;
+  const file = (yield* Path.Path).join((yield* ServerConfig).stateDir, "agent-capacity.json");
+  const gate = file + ".sqlite";
+  const shell = ThreadId.make("empty-worker");
+  yield* f.parent("cp-send:manager:recover");
+  yield* f.beginTurn(f.manager, TurnId.make("recover"));
+  const ids = agentCreateIds(f.manager, "recover");
+  yield* f.createThread(shell, "Awaiting first task", {
+    createdBy: f.manager,
+    commandId: ids.createCommandId,
+  });
+  const send = f.send(f.manager, shell, "First task");
+  const check = (status: "accepted" | "deferred" | "rejected") =>
+    Effect.gen(function* () {
+      const accepted = status === "accepted";
+      expect(
+        yield* sql`SELECT json_extract(payload_json,'$.createdByThreadId') AS owner
+        FROM orchestration_events WHERE stream_id=${shell} AND event_type='thread.created'`,
+      ).toEqual([{ owner: f.manager }]);
+      expect(
+        yield* sql`SELECT command_id,status FROM orchestration_command_receipts
+        WHERE command_id IN (${ids.createCommandId},${ids.startCommandId}) ORDER BY result_sequence`,
+      ).toEqual([
+        { command_id: ids.createCommandId, status: "accepted" },
+        ...(status === "deferred" ? [] : [{ command_id: ids.startCommandId, status }]),
+      ]);
+      expect(
+        yield* sql`SELECT request_id,peak_millicores FROM agent_admission WHERE thread_id=${shell}`,
+      ).toEqual(accepted ? [{ request_id: ids.messageId, peak_millicores: 500 }] : []);
+      expect(
+        yield* sql`SELECT command_id FROM orchestration_events WHERE stream_id=${shell}
+        AND event_type='thread.turn-start-requested'`,
+      ).toEqual(accepted ? [{ command_id: ids.startCommandId }] : []);
+      expect(
+        yield* sql`SELECT pending_message_id FROM projection_turns WHERE thread_id=${shell}`,
+      ).toEqual(accepted ? [{ pending_message_id: ids.messageId }] : []);
+      expect(
+        yield* sql`SELECT message_id FROM projection_thread_messages WHERE thread_id=${shell}
+        AND message_id=${ids.messageId}`,
+      ).toEqual(accepted ? [{ message_id: ids.messageId }] : []);
+    });
+
+  // Run the real reserve and dispatch. Interleave a publisher change on either side of the final check.
+  const during = (
+    change: () => void,
+    afterCheck = false,
+    advance: Effect.Effect<void> = Effect.void,
+  ) =>
+    Effect.gen(function* () {
+      const reserve = admission.reserve;
+      let changed = false;
+      const spy = vi.spyOn(admission, "reserve").mockImplementationOnce((...args) =>
+        reserve(...args).pipe(
+          Effect.map((verify) => {
+            if (typeof verify === "string") return verify;
+            if (!afterCheck) {
+              change();
+              changed = true;
+              return verify;
+            }
+            return (hold: Parameters<typeof verify>[0]) =>
+              verify(hold).pipe(
+                Effect.tap((refusal) =>
+                  Effect.sync(() => {
+                    expect(refusal).toBeNull();
+                    const writer = new NodeSqlite.DatabaseSync(gate);
+                    try {
+                      expect(() => writer.exec("BEGIN EXCLUSIVE")).toThrow(/locked/);
+                    } finally {
+                      writer.close();
+                    }
+                    change();
+                    changed = true;
+                  }),
+                ),
+                Effect.tap(() => advance),
+              );
+          }),
+        ),
+      );
+      const result = yield* send.pipe(
+        Effect.result,
+        Effect.ensuring(Effect.sync(() => spy.mockRestore())),
+      );
+      expect(changed).toBe(true);
+      return result._tag;
+    });
+  return { ...f, shell, ids, sendFirst: send, check, file, gate, during };
+});
+
+const recoveryLayer = Layer.merge(RemoteAgentsLocalOnly, EngineLayer);
+
+it.effect("owner recovery serializes simultaneous first sends on the original receipt", () =>
+  Effect.gen(function* () {
+    const f = yield* recoveryFixture;
+    const results = yield* Effect.all([Effect.result(f.sendFirst), Effect.result(f.sendFirst)], {
+      concurrency: 2,
+    });
+    expect(results.some((result) => result._tag === "Success")).toBe(true);
+    yield* f.check("accepted");
+    expect(yield* f.userMessages(f.shell)).toEqual([{ id: f.ids.messageId, text: "First task" }]);
+  }).pipe(Effect.provide(recoveryLayer)),
+);
+
+it.effect("owner recovery leaves an earlier held delivery intact", () =>
+  Effect.gen(function* () {
+    const f = yield* recoveryFixture;
+    const id = "cp-send:empty-worker:held";
+    yield* f.dispatch({
+      type: "thread.message.user.append",
+      threadId: f.shell,
+      commandId: CommandId.make(id),
+      message: {
+        messageId: MessageId.make(id),
+        text: "Held",
+        attachments: [],
+        source: { kind: "agent", threadId: f.manager, threadTitle: "Manager", replyTo: f.manager },
+      },
+      createdAt: NOW,
+    });
+    const sql = yield* SqlClient.SqlClient;
+    const queries = makeAgentPushQueries(sql);
+    const heldReceipt = sql`SELECT result_sequence, status FROM orchestration_command_receipts WHERE command_id=${id}`;
+    const before = yield* heldReceipt;
+    expect(before).toMatchObject([{ status: "accepted" }]);
+    expect(yield* queries.hasHeldDelivery(f.shell)).toBe(true);
+    yield* Effect.flip(f.sendFirst);
+    yield* f.check("deferred");
+    expect(yield* queries.hasHeldDelivery(f.shell)).toBe(true);
+    expect(yield* heldReceipt).toEqual(before);
+    expect(yield* f.userMessages(f.shell)).toEqual([{ id, text: "Held" }]);
+  }).pipe(Effect.provide(recoveryLayer)),
+);
+
+it.effect("owner recovery rejects identical publication from a replaced SQLite authority", () =>
+  Effect.gen(function* () {
+    const f = yield* recoveryFixture;
+    for (const afterCheck of [false, true]) {
+      expect(
+        yield* f.during(() => {
+          const before = NodeFS.statSync(f.gate);
+          const old = f.gate + ".old-" + String(afterCheck);
+          NodeFS.renameSync(f.gate, old);
+          NodeFS.copyFileSync(old, f.gate);
+          expect(NodeFS.statSync(f.gate).ino).not.toBe(before.ino);
+        }, afterCheck),
+      ).toBe("Failure");
+      yield* f.check("deferred");
+    }
+    yield* f.dispatch({
+      type: "thread.session.stop",
+      threadId: f.shell,
+      commandId: CommandId.make("stop-empty"),
+      createdAt: NOW,
+    });
+    yield* Effect.flip(f.sendFirst);
+    yield* f.check("rejected");
+    const sql = yield* SqlClient.SqlClient;
+    const stopped = sql`SELECT result_sequence,error FROM orchestration_command_receipts WHERE command_id=${f.ids.startCommandId}`;
+    const before = yield* stopped;
+    expect(before).toMatchObject([{ error: expect.stringMatching(/stopped before/) }]);
+    yield* Effect.flip(f.sendFirst);
+    expect(yield* stopped).toEqual(before);
+    yield* f.check("rejected");
+  }).pipe(Effect.provide(recoveryLayer)),
+);
+
+it.effect(
+  "owner recovery refuses a stale refresh and accepts a fresh generation under the same gate",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* recoveryFixture;
+      const raw = NodeFS.readFileSync(f.file, "utf8");
+      const at = Date.parse(NOW);
+      expect(yield* f.during(() => {}, true, TestClock.setTime(at + 15000))).toBe("Failure");
+      yield* f.check("deferred");
+      yield* TestClock.setTime(at);
+      const stale = raw
+        .replace('"generation":"test"', '"generation":"expired"')
+        .replace('"sampledAt":' + at, '"sampledAt":' + (at - 15001))
+        .replace('"expiresAt":' + (at + 15000), '"expiresAt":' + (at - 1));
+      expect(yield* f.during(() => replaceDecision(f.file, stale))).toBe("Failure");
+      yield* f.check("deferred");
+      replaceDecision(f.file, raw);
+      const next = raw.replace('"generation":"test"', '"generation":"next"');
+      expect(next).not.toBe(raw);
+      expect(yield* f.during(() => replaceDecision(f.file, next))).toBe("Success");
+      yield* f.check("accepted");
+    }).pipe(Effect.provide(recoveryLayer)),
 );

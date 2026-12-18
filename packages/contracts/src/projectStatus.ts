@@ -135,6 +135,7 @@ export const StatusRemoteAgent = Schema.Struct({
   lastActivityAt: Schema.NullOr(IsoDateTime),
   endedAt: Schema.NullOr(IsoDateTime),
   unreachableSince: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  verificationRequired: Schema.optionalKey(Schema.Boolean),
 });
 export type StatusRemoteAgent = typeof StatusRemoteAgent.Type;
 
@@ -142,7 +143,7 @@ export function statusRemoteAgentOfflineAt(agent: StatusRemoteAgent): number | n
   if (agent.state !== "open" && agent.state !== "pending") return null;
   const since =
     agent.unreachableSince ??
-    (agent.phase === "stale" ? (agent.lastActivityAt ?? agent.createdAt) : null);
+    (agent.phase === "stale" && !agent.verificationRequired ? (agent.lastActivityAt ?? agent.createdAt) : null);
   return since === null ? null : Date.parse(since) + REMOTE_AGENT_OUTAGE_GRACE_MS;
 }
 
@@ -151,7 +152,7 @@ export function statusRemoteAgentLabel(agent: StatusRemoteAgent, nowMs = Date.no
   const state =
     offlineAt !== null && nowMs >= offlineAt
       ? "machine unreachable"
-      : agent.state === "open"
+      : agent.verificationRequired ? "needs verification" : agent.state === "open"
         ? agent.phase.replaceAll("_", " ")
         : agent.state;
   return `${agent.title} · ${state} · ${agent.machineLabel}`;

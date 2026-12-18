@@ -24,6 +24,7 @@ import {
   AGENT_MACHINE_SCOPE,
   PEER_COMMAND_ALLOWLIST,
   PEER_REQUEST_TIMEOUT,
+  TURN_DISPATCH_TIMEOUT,
   PeerError,
   classifyPeerFailure,
   dispatchPeerCommand,
@@ -214,6 +215,7 @@ const bodyText = (request: HttpClientRequest.HttpClientRequest): string | null =
 /** A fake peer: each request is recorded and answered by `respond`. */
 const fakePeer = (
   respond: (request: Recorded) => { readonly status: number; readonly body: unknown },
+  delayMs = 0,
 ) => {
   const requests: Array<Recorded> = [];
   const layer = Layer.succeed(
@@ -235,7 +237,7 @@ const fakePeer = (
             headers: { "content-type": "application/json" },
           }),
         ),
-      );
+      ).pipe(Effect.delay(delayMs));
     }),
   );
   return { requests, layer };
@@ -427,10 +429,17 @@ describe("fetchPeerHostResources", () => {
       totalMemoryBytes: 1024,
       cpuUtilization: null,
     };
-    expect(freshPeerResources(sample, 101)).toEqual({ availableBytes: 0, cpuCount: 8, resourcesSampledAt: 100 });
+    expect(freshPeerResources(sample, 101)).toEqual({
+      availableBytes: 0,
+      cpuCount: 8,
+      resourcesSampledAt: 100,
+    });
     expect(freshPeerResources(sample, 99)).toBeUndefined();
     expect(freshPeerResources(sample, 60_101)).toBeUndefined();
-    expect(freshPeerResources({ ...sample, cpuCount: 0 }, 100)).toEqual({ availableBytes: 0, resourcesSampledAt: 100 });
+    expect(freshPeerResources({ ...sample, cpuCount: 0 }, 100)).toEqual({
+      availableBytes: 0,
+      resourcesSampledAt: 100,
+    });
   });
 
   it.effect("keeps older peers without ticket support usable", () => {
@@ -446,7 +455,10 @@ describe("fetchPeerHostResources", () => {
   it.effect("bounds an unresponsive resource probe independently of the shell", () =>
     Effect.gen(function* () {
       const fiber = yield* fetchPeerHostResources(BASE_URL, "token").pipe(
-        Effect.provideService(HttpClient.HttpClient, HttpClient.make(() => Effect.never)),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.never),
+        ),
         Effect.forkChild,
       );
       yield* TestClock.adjust("1 second");
@@ -511,6 +523,71 @@ describe("fetchPeerShell", () => {
 });
 
 describe("dispatchPeerCommand", () => {
+  it.effect(
+    "allows discovery and both slow controller reads without retrying an ambiguous start",
+    () =>
+      Effect.gen(function* () {
+        const ready = fakePeer(
+          () => ({
+            status: 200,
+            body: {
+              checkout: true,
+              gh: true,
+              provider: true,
+              sentry: false,
+              readReplica: false,
+              eas: false,
+              vercel: false,
+              posthog: false,
+              mcp: true,
+            },
+          }),
+          4500,
+        );
+        const discovery = yield* fetchPeerReadiness(BASE_URL, "token", "project", "codex").pipe(
+          Effect.provide(ready.layer),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("5 seconds");
+        expect((yield* Fiber.join(discovery)).provider).toBe(true);
+        expect(ready.requests).toHaveLength(1);
+        for (const [id, delay] of [
+          ["cp-agent-message:home:first", 9000],
+          ["resume", 9000],
+          ["timeout", 20000],
+        ] as const) {
+          const peer = fakePeer(() => ({ status: 200, body: { sequence: 12 } }), delay);
+          const turn = {
+            type: "thread.turn.start",
+            threadId: ThreadId.make("agent"),
+            commandId: CommandId.make(id),
+            message: {
+              messageId: MessageId.make(id),
+              role: "user",
+              text: "start",
+              attachments: [],
+            },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            createdAt: "2026-09-29T12:00:00.000Z",
+          } satisfies PeerCommand;
+          const fiber = yield* dispatchPeerCommand(BASE_URL, "token", turn).pipe(
+            Effect.provide(peer.layer),
+            Effect.result,
+            Effect.forkChild,
+          );
+          yield* TestClock.adjust(Duration.sum(TURN_DISPATCH_TIMEOUT, Duration.millis(1)));
+          const result = yield* Fiber.join(fiber);
+          expect(result._tag === "Failure" ? result.failure.kind : "accepted").toBe(
+            id === "timeout" ? "timeout" : "accepted",
+          );
+          yield* TestClock.adjust("20 seconds");
+          expect(peer.requests).toHaveLength(1);
+          expect(decodeJson(peer.requests[0]!.body!)).toMatchObject({ commandId: id });
+        }
+      }),
+  );
+
   it.effect("never retries a manager create as an ordinary create on an older peer", () => {
     const peer = fakePeer(() => ({ status: 404, body: {} }));
     const manager = {

@@ -3,6 +3,7 @@ import { publishCapacity, replaceDecision } from "../../../scripts/publish-agent
 import { G, office, mac, target as destination } from "../../../scripts/agent-capacity.fixtures.ts";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -808,7 +809,7 @@ describe("OrchestrationEngine", () => {
           reserve(...args).pipe(
             Effect.tap(() =>
               Effect.sync(() =>
-                replaceDecision(file, raw.replace('"generation":"test"', '"generation":"new"')),
+                replaceDecision(file, raw.replace('"boot":"fixture"', '"boot":"reboot"')),
               ),
             ),
           ),
@@ -821,11 +822,15 @@ describe("OrchestrationEngine", () => {
         change.mockRestore();
       }
       const writer = new NodeSqlite.DatabaseSync(file + ".sqlite");
+      await publish(2048);
       let held = false;
       const spy = vi.spyOn(system.admission, "reserve").mockImplementationOnce((...args) =>
         reserve(...args).pipe(
           Effect.map((check) => {
             if (typeof check === "string") return check;
+            // The same publisher refreshes while the empty shell binds its first task.
+            const current = NodeFS.readFileSync(file, "utf8");
+            replaceDecision(file, current.replace('"generation":"test"', '"generation":"next"'));
             return (pin: Parameters<typeof check>[0]) =>
               check(pin).pipe(
                 Effect.tap(() =>
@@ -1158,12 +1163,43 @@ describe("OrchestrationEngine", () => {
       const second = await waiting;
       expect(await dispatch(start("b"))).toEqual(second);
       expect(await dispatch(start("a"))).toEqual(first);
+      const resume = {
+        type: "thread.turn.start",
+        threadId: ThreadId.make("a"),
+        commandId: CommandId.make("resume-a"),
+        message: {
+          role: "user",
+          messageId: MessageId.make("follow-up-a"),
+          text: "Resume",
+          attachments: [],
+        },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdAt: now(),
+      } satisfies OrchestrationCommand;
+      await expect(dispatch(resume)).rejects.toThrow(/insufficient/);
       await system.run(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           expect(yield* sql`SELECT thread_id FROM agent_admission`).toEqual([{ thread_id: "b" }]);
+          expect(yield* sql`SELECT * FROM orchestration_command_receipts WHERE command_id='resume-a'`).toEqual([]);
+          expect(yield* sql`SELECT * FROM projection_thread_messages WHERE message_id='follow-up-a'`).toEqual([]);
         }),
       );
+      await dispatch({
+        type: "thread.turn.interrupt",
+        threadId: ThreadId.make("b"),
+        commandId: CommandId.make(agentStopId(manager("b"), "b", "cp-agent-message:b")),
+        createdAt: now(),
+      });
+      const accepted = await dispatch(resume);
+      expect(await dispatch(resume)).toEqual(accepted);
+      await system.run(Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        expect(yield* sql`SELECT thread_id, request_id FROM agent_admission`).toEqual([
+          { thread_id: "a", request_id: "follow-up-a" },
+        ]);
+      }));
     } finally {
       await system.dispose();
       await NodeFSP.rm(dir, { recursive: true, force: true });

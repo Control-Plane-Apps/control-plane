@@ -2,7 +2,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as FileSystem from "effect/FileSystem";
 import { backupDatabaseOnce, restoreDatabaseBackup } from "../serviceLauncher.ts";
 import { livePhaseDelivery } from "./managerPhaseDelivery.ts";
-import { managerPhases } from "./managerPhases.ts";
+import { managerPhases, phasePrefix } from "./managerPhases.ts";
 import { AgentAdmission } from "../agentMachines/admission.ts";
 import {
   REACH_RESULT_ACTIVITY_KIND,
@@ -87,11 +87,11 @@ import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
 // admission layer reads it and records claims in each test's own database.
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const environmentId = EnvironmentId.make("reactor-test");
-const capacityFixture = Layer.effectDiscard(
+const publishFixtureCapacity = (sampledAt: number, state: "admit" | "hold" = "admit") =>
   Effect.gen(function* () {
     const path = yield* Path.Path;
     const { stateDir } = yield* ServerConfig;
-    const sampledAt = Date.parse(NOW);
+
     replaceDecision(
       path.join(stateDir, "agent-capacity.json"),
       encodeJson({
@@ -102,42 +102,47 @@ const capacityFixture = Layer.effectDiscard(
         execution: { worker: true, manager: true, standing: true },
         sampledAt,
         expiresAt: sampledAt + 15_000,
-        state: "admit",
-        available: { bytes: 1024 ** 3, millicores: 2_000 },
+        state,
+        available: { bytes: 2 * 1024 ** 3, millicores: 4_000 },
         projects: { [PROJECT]: { bytes: 256 * 1024 ** 2, millicores: 500 } },
         accounted: {},
       }),
     );
-  }),
+  });
+const capacityFixture = Layer.effectDiscard(
+  Effect.suspend(() => publishFixtureCapacity(Date.parse(NOW))),
 );
 
 // A fresh in-memory database per test.
-const withEngineDependencies = <A, E, R>(layer: Layer.Layer<A, E, R>) => layer.pipe(
-  Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
-  Layer.provideMerge(ThreadBackgroundLiveness.layer),
-  Layer.provide(ThreadPlanProgress.layer),
-  Layer.provideMerge(OrchestrationProjectionPipelineLive),
-  Layer.provide(OrchestrationEventStoreLive),
-  Layer.provide(OrchestrationCommandReceiptRepositoryLive),
-  Layer.provide(RepositoryIdentityResolver.layer),
-  Layer.provideMerge(SqlitePersistenceMemory),
-  Layer.provideMerge(
-    ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-completion-reactor-" }),
-  ),
-  Layer.provideMerge(NodeServices.layer),
-);
+const withEngineDependencies = <A, E, R>(layer: Layer.Layer<A, E, R>) =>
+  layer.pipe(
+    Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
+    Layer.provideMerge(ThreadBackgroundLiveness.layer),
+    Layer.provide(ThreadPlanProgress.layer),
+    Layer.provideMerge(OrchestrationProjectionPipelineLive),
+    Layer.provide(OrchestrationEventStoreLive),
+    Layer.provide(OrchestrationCommandReceiptRepositoryLive),
+    Layer.provide(RepositoryIdentityResolver.layer),
+    Layer.provideMerge(SqlitePersistenceMemory),
+    Layer.provideMerge(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-completion-reactor-" }),
+    ),
+    Layer.provideMerge(NodeServices.layer),
+  );
 
 const BaseEngineLayer = withEngineDependencies(OrchestrationEngineLive);
-const EngineLayer = withEngineDependencies(OrchestrationEngineLive.pipe(
-  Layer.provide(
-    admissionLayer.pipe(
-      Layer.provide(
-        Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(environmentId) }),
+const EngineLayer = withEngineDependencies(
+  OrchestrationEngineLive.pipe(
+    Layer.provide(
+      admissionLayer.pipe(
+        Layer.provide(
+          Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(environmentId) }),
+        ),
+        Layer.provide(capacityFixture),
       ),
-      Layer.provide(capacityFixture),
     ),
   ),
-));
+);
 
 const NOW = "2026-09-28T12:00:00.000Z";
 const PROJECT = ProjectId.make("project-personal");
@@ -470,7 +475,11 @@ const makeFixture = Effect.gen(function* () {
 
 const test = <A, E>(
   name: string,
-  body: Effect.Effect<A, E, OrchestrationEngineService | SqlClient.SqlClient>,
+  body: Effect.Effect<
+    A,
+    E,
+    OrchestrationEngineService | SqlClient.SqlClient | Path.Path | ServerConfig
+  >,
 ) => it.effect(name, () => body.pipe(Effect.provide(EngineLayer)));
 
 const T = (id: string) => TurnId.make(id);
@@ -575,7 +584,10 @@ describe("AgentCompletionReactor", () => {
                 }
               : { reason: "Capacity held" },
           ),
-        reserve: () => Effect.succeed(() => Effect.sync(() => finalRefusal)),
+        reserve: (_project, _worker, request) =>
+          Effect.succeed(() =>
+            Effect.sync(() => (request.startsWith(phasePrefix) ? finalRefusal : null)),
+          ),
         reconcile: () => Effect.succeed(false),
       });
       return Effect.gen(function* () {
@@ -862,6 +874,7 @@ describe("AgentCompletionReactor", () => {
           ),
         reserve: (_projectId, workerId) =>
           Effect.sync(() => {
+            if (!workerId.startsWith("next-")) return () => Effect.succeed(null);
             const demand = workerId === "next-c" ? 3 : 1;
             if (demand > free) return "Insufficient capacity for this workload";
             free -= demand;
@@ -2755,6 +2768,7 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
           });
         }
         yield* TestClock.setTime(Date.parse(NOW) + 180_000);
+        yield* publishFixtureCapacity(Date.parse(NOW) + 180_000);
         yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set([agent]));
         yield* f.withReactor(() => Effect.void);
         assert.strictEqual(yield* f.turnStartsOf(next), 0);
@@ -3600,6 +3614,112 @@ describe("Causal agent replies", () => {
       });
     return { ...f, worker, other, send, peer, edit, human };
   });
+
+  for (const mode of [
+    "completed",
+    "held",
+    "rerouted",
+    "active",
+    "manager",
+    "stop",
+    "interrupted",
+    "superseded",
+    "untrusted",
+    "concurrent",
+    "peer-first",
+  ] as const) {
+    it.effect(`binds a managed clarification to the adopted assignment (${mode})`, () =>
+      Effect.gen(function* () {
+        const f = yield* helpers;
+        const sql = yield* SqlClient.SqlClient;
+        const manager = A("assigned-manager");
+        yield* f.createThread(manager, "Assigned manager", {
+          pinned: true,
+          createdBy: COORDINATOR,
+        });
+        const owner = mode === "manager" ? manager : COORDINATOR;
+        const asker = mode === "manager" ? A("direct-child") : manager;
+        if (mode === "manager")
+          yield* f.createThread(asker, "Direct child", { createdBy: manager });
+        yield* f.human(owner);
+        yield* f.send(owner, asker, "Original assignment");
+        yield* f.beginTurn(asker, T("assignment"));
+        yield* f.peer(asker, owner, "Clarification");
+        yield* f.beginTurn(owner, T("question"));
+        if (mode === "peer-first") yield* f.peer(owner, asker, "Peer answer");
+        if (mode !== "active" && mode !== "concurrent")
+          yield* f.endTurn(
+            asker,
+            T("assignment"),
+            "Finished",
+            mode === "interrupted" ? "interrupted" : "ready",
+          );
+        if (mode === "stop")
+          yield* f.dispatch({
+            type: "thread.session.stop",
+            threadId: asker,
+            commandId: CommandId.make("stop-asker"),
+            createdAt: yield* f.now,
+          });
+        if (mode === "superseded") yield* f.startTurn(asker, M("newer"));
+        if (mode === "untrusted")
+          yield* sql`UPDATE orchestration_events SET metadata_json='{}' WHERE stream_id=${owner} AND event_type='thread.message-sent'`;
+        const requested = mode === "rerouted" ? A("indirect") : asker;
+        if (mode === "rerouted") yield* f.createThread(requested, "Indirect", { createdBy: asker });
+        const send = f.send(owner, requested, "Answer");
+        if (mode === "held") {
+          yield* publishFixtureCapacity(Date.parse(NOW), "hold");
+          yield* send.pipe(Effect.flip);
+          assert.lengthOf(yield* f.receipts("cp-clarification:"), 0);
+          assert.lengthOf(yield* f.userMessages(asker), 1);
+          yield* publishFixtureCapacity(Date.parse(NOW));
+        }
+        if (mode === "concurrent") {
+          const results = yield* Effect.all(
+            [Effect.result(send), Effect.result(f.peer(owner, asker, "Peer answer"))],
+            { concurrency: "unbounded" },
+          );
+          assert.lengthOf(
+            results.filter((r) => r._tag === "Success"),
+            1,
+          );
+        } else if (
+          mode === "completed" ||
+          mode === "held" ||
+          mode === "manager" ||
+          mode === "active"
+        ) {
+          yield* send;
+          const messages = yield* f.userMessages(asker);
+          assert.lengthOf(messages, 2);
+          const [answer] = yield* sql<{ path: string; recipient: string | null }>`
+            SELECT json_extract(source_json,'$.replyPath') AS path, json_extract(source_json,'$.replyTo') AS recipient
+            FROM projection_thread_messages WHERE message_id=${messages[1]!.id}`;
+          assert.deepStrictEqual(answer, {
+            path: JSON.stringify([owner, asker, owner]),
+            recipient: null,
+          });
+          if (mode === "completed") {
+            yield* f.beginTurn(asker, T("answer"));
+            yield* f.peer(asker, owner, "Bounce").pipe(Effect.flip);
+            yield* f.endTurn(asker, T("answer"), "Answered");
+            yield* f.withReactor(() => Effect.void);
+            yield* f.withReactor(() => Effect.void);
+            assert.isFalse(
+              (yield* f.userMessages(owner)).some((m) => m.id === pushIdOf(asker, M(messages[1]!.id))),
+            );
+          }
+          assert.lengthOf(yield* f.receipts("cp-clarification:"), 1);
+          yield* f.send(owner, asker, "Another").pipe(Effect.flip);
+          yield* f.peer(owner, asker, "Peer retry").pipe(Effect.flip);
+        } else {
+          const before = yield* f.userMessages(asker);
+          yield* send.pipe(Effect.flip);
+          assert.deepStrictEqual(yield* f.userMessages(asker), before);
+        }
+      }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+    );
+  }
 
   it.effect("stops a worker peer bounce through a managed cp_thread_send before the result", () =>
     Effect.gen(function* () {

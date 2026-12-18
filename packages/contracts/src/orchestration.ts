@@ -2766,6 +2766,8 @@ export const RemoteManagerIdentity = Schema.Struct({
 export type RemoteManagerIdentity = typeof RemoteManagerIdentity.Type;
 
 export const OrchestrationEventMetadata = Schema.Struct({
+  /** Authenticated local toolkit sender, never inferred from message contents. */
+  localAgentSender: Schema.optionalKey(ThreadId),
   remoteManager: Schema.optionalKey(RemoteManagerIdentity),
   // Admission only. This marker does not grant delegation or lifecycle authority.
   agentExecutionRole: Schema.optionalKey(Schema.Literals(["standing", "manager", "worker"])),

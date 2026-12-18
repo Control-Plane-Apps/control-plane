@@ -56,6 +56,8 @@ class Hooks(unittest.TestCase):
             clock.return_value = self.env.host.capacity.return_value["mono"]
             active = self.env.client().issue(fixture.config("alpha"))
         pid = os.getpid()
+        if not Path("/proc/self/stat").exists():
+            self.enterContext(patch.object(hooks, "identity", side_effect=lambda p: [p, 42]))
         args = [b"build", b"--worker", b""]
         self.refresh(reservationId=active["reservationId"],
                      profiles=evidence_fixture.profile(hooks, self.data, hooks.profile_hash(args), 300))
@@ -64,7 +66,7 @@ class Hooks(unittest.TestCase):
                                           sampledAt=self.data["sampledAt"], expiresAt=self.data["expiresAt"]))
         inventory = dict(self.env.inventory(), unknown=False)
         with self.client.locked(), patch.object(office, "service_cpus", return_value={0}), \
-                patch.object(os, "sched_getaffinity", return_value={0}), \
+                patch.object(os, "sched_getaffinity", return_value={0}, create=True), \
                 patch.object(office, "counters"), patch.object(time, "sleep"), \
                 patch.object(office, "idle_cpu", return_value=800), \
                 patch.object(Path, "read_bytes", return_value=b"a\0" + bytes(hooks.local.directory / "memcap") + b"\0c\0d\0--\0" + b"\0".join(args)):
@@ -96,7 +98,7 @@ class Hooks(unittest.TestCase):
         report = dict(mono=time.monotonic(), protected=0, swap_charge=0, writer=[10, 32])
         evidence = (report, host, dict(ts=time.time()), [])
         with patch.object(office, "installed"), patch.object(office, "evidence", return_value=evidence), \
-                patch.object(office, "inspect_live", return_value=room), \
+                patch.object(office, "inspect_live", return_value=(room, {}, {})), \
                 patch.object(hooks, "measure", return_value=fixture.CPU):
             active = self.client.issue(config)
             report["protected"] = room

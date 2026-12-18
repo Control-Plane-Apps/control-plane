@@ -2,6 +2,7 @@ import {
   LOCAL_AGENT_MACHINE,
   type CoordinatorCheckoutOption,
   type CoordinatorMoveInput,
+  type CoordinatorMoveProgress,
   type CoordinatorMoveStatus,
 } from "@t3tools/contracts";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -19,6 +20,26 @@ type CheckoutChoice = {
   sourceId: string;
   targetId: string;
 };
+
+// A dropped connection unmounts the row. Keep only display state and a
+// read-only polling token in this tab. Never save or repeat an approval.
+type PendingCheck = { progressId: string; choice: CheckoutChoice | null };
+const checks = new Map<string, PendingCheck>();
+
+function MoveProgress({progress}: {progress: CoordinatorMoveProgress}) {
+  const {step, completed, total} = progress;
+  const known = completed !== undefined && total !== undefined && total > 0;
+  return (
+    <div className="w-full space-y-1">
+      <div className="flex justify-between gap-3 text-xs text-muted-foreground">
+        <span role="status">{step}…</span>
+        {known && <span className="shrink-0 tabular-nums">{completed.toLocaleString()} of {total.toLocaleString()}</span>}
+      </div>
+      <progress aria-label={step} className="block h-1.5 w-full overflow-hidden rounded-full accent-primary"
+        {...(known ? {value:completed,max:total} : {})} />
+    </div>
+  );
+}
 
 function matches(choice: CheckoutChoice, sourceId: string) {
   const source = choice.sources.find((entry) => entry.projectId === sourceId);
@@ -74,15 +95,26 @@ export function CoordinatorPlacementPicker({
   const [pending, setPending] = useState<CoordinatorMoveRequest | null>({ operation: "status" });
   const [error, setError] = useState("");
   const requestId = useRef(0);
+  const [progress,setProgress] = useState<CoordinatorMoveProgress>();
+  const supportsProgress = useRef(false);
+  const currentChoice = useRef<CheckoutChoice | null>(null);
 
   const execute = useCallback(
     async (request: CoordinatorMoveRequest, destination?: Machine) => {
       const sequence = ++requestId.current;
       setPending(request);
+      setProgress(undefined);
       setError("");
       setReview(null);
       setRollback(false);
       if (request.operation === "options" || request.operation === "status") setChoice(null);
+      let tracking: PendingCheck | undefined;
+      const track = (action: CoordinatorMoveRequest) => {
+        if (!supportsProgress.current || action.operation === "options" || action.operation === "status") return action;
+        tracking = {progressId:randomUUID(), choice:action.operation === "preflight" ? currentChoice.current : null};
+        checks.set(receiptKey,tracking);
+        return {...action,progressId:tracking.progressId};
+      };
       try {
         // Keep the original request identity across a reload or a lost acknowledgement.
         if (request.operation === "move" && request.destinationId && request.approvalDigest) {
@@ -93,8 +125,25 @@ export function CoordinatorPlacementPicker({
           localStorage.setItem(key, prefix + moveId);
           request = { ...request, moveId };
         }
-        let response = await run(request);
+        let response = await run(track(request));
         if (sequence !== requestId.current) return;
+        if (request.operation === "status") {
+          supportsProgress.current = !!response.supportsProgress;
+          setStatus(response);
+          tracking = checks.get(receiptKey);
+          if (tracking && supportsProgress.current) {
+            const saved = tracking.choice;
+            if (saved && (response.phase === "idle" || response.phase === "rolled-back") && !response.incoming) {
+              currentChoice.current = saved;
+              setChoice(saved);
+              destination = saved.machine;
+              request = preflight(saved);
+              setPending(request);
+            }
+            response = await run({operation:"status",progressId:tracking.progressId});
+            if (sequence !== requestId.current) return;
+          }
+        }
         if (request.operation === "options" && destination) {
           if (!response.sourceCheckouts || !response.destinationProjects)
             throw new Error("The server did not provide registered checkout choices.");
@@ -104,12 +153,21 @@ export function CoordinatorPlacementPicker({
             { machine: destination, sources, destinations, sourceId: "", targetId: "" },
             projectId,
           );
+          currentChoice.current = selected;
           setChoice(selected);
           if (!selected.targetId) return;
           request = preflight(selected);
           setPending(request);
-          response = await run(request);
+          response = await run(track(request));
           if (sequence !== requestId.current) return;
+        }
+        if (tracking) {
+          while (response.progress) {
+            setProgress(response.progress);
+            response = await run({ operation: "status", progressId: tracking.progressId });
+            if (sequence !== requestId.current) return;
+          }
+          checks.delete(receiptKey);
         }
         if (response.phase === "rolled-back" && response.destinationId) {
           const key = receiptKey + ":" + response.destinationId;
@@ -125,6 +183,9 @@ export function CoordinatorPlacementPicker({
       } catch (cause) {
         if (sequence !== requestId.current) return;
         const message = agentMachinesErrorMessage(cause);
+        // A socket close may arrive just before the row unmounts. Preserve
+        // the read-only token so Refresh status can rejoin the same job.
+        if (tracking && !/disconnect|socket|network|connection|transport|timeout|timed out/i.test(message)) checks.delete(receiptKey);
         setError(
           request.operation === "options"
             ? message +
@@ -133,7 +194,10 @@ export function CoordinatorPlacementPicker({
         );
         if (request.operation !== "preflight" && request.operation !== "options") setStatus(null);
       } finally {
-        if (sequence === requestId.current) setPending(null);
+        if (sequence === requestId.current) {
+          setProgress(undefined);
+          setPending(null);
+        }
       }
     },
     [run, receiptKey, projectId],
@@ -148,6 +212,8 @@ export function CoordinatorPlacementPicker({
   }, [execute]);
 
   const resetSelection = () => {
+    checks.delete(receiptKey);
+    currentChoice.current = null;
     requestId.current++;
     setChoice(null);
     setReview(null);
@@ -155,6 +221,7 @@ export function CoordinatorPlacementPicker({
     setError("");
   };
   const selectCheckout = (selected: CheckoutChoice) => {
+    currentChoice.current = selected;
     setChoice(selected);
     setReview(null);
     setError("");
@@ -268,7 +335,7 @@ export function CoordinatorPlacementPicker({
           )}
         </div>
       )}
-      <p className="whitespace-pre-line text-xs text-muted-foreground" role="status">
+      {progress ? <MoveProgress progress={progress}/> : <p className="whitespace-pre-line text-xs text-muted-foreground" role="status">
         {pending
           ? {
               status: "Checking placement…",
@@ -279,7 +346,7 @@ export function CoordinatorPlacementPicker({
               rollback: "Rolling back the move…",
             }[pending.operation]
           : error || review?.check.detail || (choice ? "" : status?.detail)}
-      </p>
+      </p>}
       {canPick && machines.length === 0 && (
         <p className="text-xs text-muted-foreground">
           Link a machine in Settings to move this coordinator.
@@ -322,7 +389,12 @@ export function CoordinatorPlacementPicker({
         </div>
       )}
       {canPick && choice && !review && !busy && (
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          {error && choice.targetId && (
+            <Button size="xs" variant="outline" onClick={() =>
+              checks.has(receiptKey) ? void execute({operation:"status"}) : selectCheckout(choice)
+            }>{checks.has(receiptKey) ? "Refresh status" : "Check again"}</Button>
+          )}
           <Button
             size="xs"
             variant="outline"
