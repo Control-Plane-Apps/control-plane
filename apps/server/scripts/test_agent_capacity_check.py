@@ -143,16 +143,24 @@ class Stock121(unittest.TestCase):
                 io.update(hostAvg10=18, reason="transient")
                 with self.assertRaises(ValueError):
                     check.linux_room()
-                report["pressureWindows"] = True
+                for flags in (dict(pressureWindows=True, contentionOnly=True),
+                              dict(pressureWindows=True, contentionOnly=0),
+                              dict(pressureWindows=True), dict(contentionOnly=True)):
+                    with self.subTest(flags=flags), patch.dict(report, flags), self.assertRaisesRegex(
+                            ValueError, "inconsistent pressure flags"):
+                        check.validate_stock(office_launch.broker.profile(), report, host, inv)
+                report.update(pressureWindows=True, contentionOnly=False)
                 with patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: False)):
                     self.assertEqual(check.linux_room()[:4], (machine,boot,5*G,750))
                 with patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: True)), self.assertRaises(ValueError):
                     check.linux_room()
-                io["serviceAvg60"] = 5
-                with patch.dict(sys.modules, demand=SimpleNamespace(contention=lambda: False)), self.assertRaises(ValueError):
-                    check.linux_room()
-                io["serviceAvg60"] = 0
-                del report["pressureWindows"]
+                # A later clear reading cannot erase sustained pressure in the first sample.
+                for stream in ("hostAvg60", "serviceAvg60"):
+                    with self.subTest(stream=stream), patch.dict(io, {stream: 5}), patch.dict(
+                            sys.modules, demand=SimpleNamespace(contention=lambda: False)):
+                        with self.assertRaisesRegex(ValueError, "sustained I/O pressure"):
+                            check.linux_room()
+                del report["pressureWindows"], report["contentionOnly"]
                 io.update(hostAvg10=0, reason="clear")
                 def advance():
                     report.update(generation="b"*32, mono=time.monotonic())

@@ -102,6 +102,13 @@ def validate_stock(local, report, host, inv, *, contention=False):
     boot = office.BOOT.read_text().strip()
     now = time.time()
     pid, birth = report["writer"]
+    # Original 121C has neither flag. Windowed reports must agree with the
+    # decision being validated, including on a second read after a rescan.
+    if contention or "pressureWindows" in report or "contentionOnly" in report:
+        office.require(report.get("pressureWindows") is True
+                       and report.get("contentionOnly") is contention
+                       and (office.uint(report["cap"]) == 0) is contention,
+                       "inconsistent pressure flags")
     for key in ("swap", "swap_charge", "protected", "scopes", "ci_growth", "direct", "used"):
         office.uint(report[key])
     for key in ("direct", "service"):
