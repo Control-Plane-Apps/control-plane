@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - registry I/O runs under the SQLite write lock.
 /**
  * The home's record of agents it started on linked machines. One JSON file in
  * the state dir, written atomically: a fork migration would renumber on every
@@ -14,13 +15,12 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as NodeFS from "node:fs";
 import { projectMoveFenceOwner, withProjectWriter } from "../reach/projectMoveFence.ts";
-import { writeFileStringAtomically } from "../atomicWrite.ts";
 import * as ServerConfig from "../config.ts";
 
 /** Settled managers remain addressable. Lost agents and settled workers expire. */
@@ -77,7 +77,6 @@ const isRemoteAgentStoreError = Schema.is(RemoteAgentStoreError);
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const fileSystem = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
   const filePath = `${config.stateDir}/remote-agents.json`;
   const lock = yield* Semaphore.make(1);
@@ -96,12 +95,19 @@ const make = Effect.gen(function* () {
           isRemoteAgentStoreError(cause) ? cause : fail("write registry")(cause),
         ),
       );
-  const read = Effect.gen(function* () {
-    if (!(yield* fileSystem.exists(filePath).pipe(Effect.mapError(fail("read")))))
-      return Option.some([] as RemoteAgentRecord[]);
-    const raw = yield* fileSystem.readFileString(filePath).pipe(Effect.mapError(fail("read")));
-    return Option.map(decodeStoreFile(raw), (stored) => [...stored.agents]);
-  });
+  // Registry reads and writes run while registryWrite holds the server's only SQLite
+  // connection. Keep them synchronous: async fs waits on libuv's small thread pool, and
+  // a busy pool (slow DNS, slow disk) would then stall every query on the server.
+  const read = Effect.try({
+    try: () => (NodeFS.existsSync(filePath) ? NodeFS.readFileSync(filePath, "utf8") : null),
+    catch: fail("read"),
+  }).pipe(
+    Effect.map((raw) =>
+      raw === null
+        ? Option.some([] as RemoteAgentRecord[])
+        : Option.map(decodeStoreFile(raw), (stored) => [...stored.agents]),
+    ),
+  );
   const load = Effect.gen(function* () {
     const records = yield* read;
     if (Option.isSome(records)) return records.value;
@@ -147,14 +153,19 @@ const make = Effect.gen(function* () {
       const kept = preserveAll
         ? next
         : prune(next, DateTime.toEpochMillis(now), new Set(fences.map((row) => row.project_id)));
-      yield* writeFileStringAtomically({
-        filePath,
-        contents: encodeStoreFile({ version: 1, agents: kept }),
-      }).pipe(
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.provideService(Path.Path, path),
-        Effect.mapError(fail("write")),
-      );
+      const contents = encodeStoreFile({ version: 1, agents: kept });
+      yield* Effect.try({
+        try: () => {
+          const temp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+          try {
+            NodeFS.writeFileSync(temp, contents);
+            NodeFS.renameSync(temp, filePath);
+          } finally {
+            NodeFS.rmSync(temp, { force: true });
+          }
+        },
+        catch: fail("write"),
+      });
     });
 
   const list = lock.withPermits(1)(load.pipe(Effect.map((records) => [...records])));

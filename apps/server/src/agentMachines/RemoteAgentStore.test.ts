@@ -5,12 +5,15 @@ import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as NodeCrypto from "node:crypto";
 
 import * as ServerConfig from "../config.ts";
 import {
@@ -368,3 +371,45 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
     }),
   );
 });
+
+it.live("leaves the SQLite connection free while the threadpool is busy during a write", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-remote-agent-store-pool-" });
+      const services = yield* Layer.build(
+        RemoteAgentStoreLive.pipe(
+          Layer.provideMerge(SqlitePersistenceMemory),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+        ),
+      );
+      const store = Context.get(services, RemoteAgentStore);
+      const sql = Context.get(services, SqlClient.SqlClient);
+      yield* store.put(record("warm"));
+      // Occupy every libuv pool thread for about two seconds, as slow DNS or a
+      // stalled disk would. The registry write holds the only SQLite connection.
+      const probe = performance.now();
+      NodeCrypto.pbkdf2Sync("x", "y", 20_000, 64, "sha512");
+      const iterations = Math.ceil((20_000 * 2_000) / Math.max(1, performance.now() - probe));
+      const threads = Number(process.env.UV_THREADPOOL_SIZE ?? 4);
+      const busy = Promise.all(
+        Array.from(
+          { length: threads },
+          () =>
+            new Promise((resolve) =>
+              NodeCrypto.pbkdf2("x", "y", iterations, 64, "sha512", resolve),
+            ),
+        ),
+      );
+      const write = yield* store.put(record("during")).pipe(Effect.forkChild);
+      yield* Effect.sleep("50 millis");
+      const started = performance.now();
+      yield* sql`SELECT 1`;
+      const selectMs = performance.now() - started;
+      yield* Effect.promise(() => busy);
+      yield* Fiber.join(write);
+      assert.isBelow(selectMs, 500);
+      assert.isTrue(Option.isSome(yield* store.get("during")));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
