@@ -91,6 +91,11 @@ export interface OrchestrationEngineShape {
       /** Only the completion reactor can consume a previously bound route. */
       readonly managerPhaseStart?: boolean;
       readonly metadata?: OrchestrationDispatchMetadata;
+      /** Server-only reader for current linked Status results. */
+      readonly statusPeer?: Pick<
+        import("../../agentMachines/AgentMachines.ts").AgentMachinesShape,
+        "thread" | "shell"
+      >;
       /** Authenticated machine link only. Never decoded as an orchestration command field. */
       readonly remoteManager?: RemoteManagerIdentity;
       readonly agentExecutionRole?: "standing" | "manager" | "worker";

@@ -2766,6 +2766,18 @@ export const RemoteManagerIdentity = Schema.Struct({
 export type RemoteManagerIdentity = typeof RemoteManagerIdentity.Type;
 
 export const OrchestrationEventMetadata = Schema.Struct({
+  /** Server-stamped when the coordinator first links a row to a manager assignment. */
+  statusAssignment: Schema.optionalKey(
+    Schema.Struct({
+      coordinator: ThreadId,
+      manager: ThreadId,
+      assignment: MessageId,
+      machine: TrimmedNonEmptyString,
+      peerProject: ProjectId,
+      createdAt: IsoDateTime,
+      peerCreatedAt: IsoDateTime,
+    }),
+  ),
   /** Authenticated local toolkit sender, never inferred from message contents. */
   localAgentSender: Schema.optionalKey(ThreadId),
   remoteManager: Schema.optionalKey(RemoteManagerIdentity),
