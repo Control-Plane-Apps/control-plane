@@ -287,7 +287,7 @@ import {
 import { cn, randomHex, randomUUID } from "~/lib/utils";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { decodeProjectScriptKeybindingRule } from "~/lib/projectScriptKeybindings";
-import { type NewProjectScriptInput } from "./ProjectScriptsControl";
+import ProjectScriptsControl, { type NewProjectScriptInput } from "./ProjectScriptsControl";
 import {
   buildProjectScript,
   commandForProjectScript,
@@ -428,7 +428,10 @@ import type { AssistantCitationRequest } from "./chat/AssistantCitationSource";
 import { resolveTimelineIsAtEnd, worktreeSetupAgentStarted } from "./chat/MessagesTimeline.logic";
 import { resolveComposerTimelineInset, resolveScrollToEndClearance } from "./composerFooterLayout";
 import { useWorkbenchCommandStore } from "../workbenchCommandStore";
-import { ChatHeader } from "./chat/ChatHeader";
+import { ChatHeader, shouldShowOpenInPicker } from "./chat/ChatHeader";
+import { OpenInPicker } from "./chat/OpenInPicker";
+import { useRemoteOpenState } from "../remoteOpen";
+import GitActionsControl from "./GitActionsControl";
 import { PanelLayoutControls, RightPanelMaximizeControl } from "./chat/PanelLayoutControls";
 import { expandedImageKey, type ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { NoActiveThreadState } from "./NoActiveThreadState";
@@ -3587,8 +3590,7 @@ export default function ChatView(props: ChatViewProps) {
     optimisticUserMessages,
     projectHandoffMessagePreviews,
   ]);
-  const openMemorySurfaceRef = useRef<() => void>(() => {});
-  const openSchedulesSurfaceRef = useRef<() => void>(() => {});
+  const remoteOpenState = useRemoteOpenState(activeThreadEnvironmentId);
   // The Assistant's channels swap in their own header, panel tabs and cards.
   const globalAssistantChrome = useAssistantChatChrome({
     project: activeProject,
@@ -3597,11 +3599,6 @@ export default function ChatView(props: ChatViewProps) {
     runtimeMode: activeThread?.runtimeMode ?? DEFAULT_RUNTIME_MODE,
     activities: threadActivities,
     messages: activeThread?.messages ?? EMPTY_ASSISTANT_MESSAGES,
-    onOpenMemory: () => openMemorySurfaceRef.current(),
-    onOpenSchedules:
-      serverConfig?.environment.capabilities.projectSchedules !== undefined
-        ? () => openSchedulesSurfaceRef.current()
-        : undefined,
     rightPanelOpen,
   });
   const assistantHiddenMessageIds = globalAssistantChrome?.hiddenMessageIds ?? null;
@@ -4774,13 +4771,11 @@ export default function ChatView(props: ChatViewProps) {
       input: { cwd: activeWorkspaceRoot, relativePath: "MEMORY.md" },
     });
   }, [activeThreadRef, activeWorkspaceRoot, openFileSurface, rereadProjectFile]);
-  openMemorySurfaceRef.current = openMemorySurface;
   const supportsProjectSchedules =
     serverConfig?.environment.capabilities.projectSchedules !== undefined;
   const openSchedulesSurface = useCallback(() => {
     if (activeThreadRef) useRightPanelStore.getState().open(activeThreadRef, "schedules");
   }, [activeThreadRef]);
-  openSchedulesSurfaceRef.current = openSchedulesSurface;
   // The coordinator's Status board: one record per workstream, written by the
   // coordinator. Replies and recommendations go out as ordinary messages.
   const statusBoardEnabled =
@@ -10125,11 +10120,34 @@ export default function ChatView(props: ChatViewProps) {
     return <NoActiveThreadState />;
   }
 
+  const projectTools = activeProject !== null && globalAssistantChrome === null;
+  const canOpenMemory = assistantRole === "coordinator" || globalAssistantChrome !== null;
+  const canOpenIn =
+    projectTools &&
+    shouldShowOpenInPicker({
+      activeProjectName: activeProject?.title,
+      activeThreadEnvironmentId: activeThread.environmentId,
+      primaryEnvironmentId,
+      remoteOpenMode: remoteOpenState.mode,
+    });
+  const projectActions = {
+    ...(canOpenMemory && activeWorkspaceRoot ? { memory: openMemorySurface } : {}),
+    ...(canOpenMemory && supportsProjectSchedules ? { schedules: openSchedulesSurface } : {}),
+    ...(projectTools && activeThreadRef
+      ? { addAction: () => useRightPanelStore.getState().open(activeThreadRef, "add-action") }
+      : {}),
+    ...(canOpenIn && activeThreadRef
+      ? { openIn: () => useRightPanelStore.getState().open(activeThreadRef, "open-in") }
+      : {}),
+  };
+  const editorProps = {
+    environmentId: activeThread.environmentId,
+    keybindings,
+    availableEditors,
+    openInCwd: gitCwd,
+  };
   const panelToggleControls = (
     <PanelLayoutControls
-      terminalAvailable={activeProject !== null}
-      terminalOpen={terminalUiState.terminalOpen}
-      terminalShortcutLabel={shortcutLabelForCommand(keybindings, "terminal.toggle")}
       rightPanelAvailable={activeProject !== null}
       rightPanelOpen={rightPanelOpen}
       rightPanelShortcutLabel={shortcutLabelForCommand(keybindings, "rightPanel.toggle")}
@@ -10138,7 +10156,6 @@ export default function ChatView(props: ChatViewProps) {
       liveAgentCount={
         rightPanelOpen && activeRightPanelSurface?.kind === "agents" ? 0 : agentPanelModel.liveCount
       }
-      onToggleTerminal={toggleTerminalVisibility}
       onToggleRightPanel={toggleRightPanel}
     />
   );
@@ -10171,7 +10188,7 @@ export default function ChatView(props: ChatViewProps) {
       <div className="pointer-events-auto flex h-full items-center">{panelToggleControls}</div>
     </div>
   );
-  const rightPanelContent = activeThreadRef ? (
+  const selectedPanel = activeThreadRef ? (
     renderedRightPanelSurface?.kind === "preview" ? (
       <Suspense fallback={null}>
         <PreviewPanel
@@ -10267,8 +10284,14 @@ export default function ChatView(props: ChatViewProps) {
       />
     ) : renderedRightPanelSurface?.kind === "pull-requests" && activeThreadRef ? (
       <ThreadPullRequestsPanel threadRef={activeThreadRef} />
-    ) : renderedRightPanelSurface?.kind === "schedules" && activeThreadRef ? (
+    ) : renderedRightPanelSurface?.kind === "open-in" && canOpenIn ? (
+      <OpenInPicker {...editorProps} variant="panel" enableShortcut={false} />
+    ) : renderedRightPanelSurface?.kind === "schedules" && canOpenMemory ? (
       <SchedulesPanel threadRef={activeThreadRef} project={activeProject} />
+    ) : renderedRightPanelSurface?.kind === "schedules" ||
+      renderedRightPanelSurface?.kind === "open-in" ||
+      (renderedRightPanelSurface?.kind === "add-action" && !projectTools) ? (
+      <p className="p-4 text-muted-foreground text-sm">Unavailable in this workspace.</p>
     ) : renderedRightPanelSurface?.kind === "overview" ? (
       (globalAssistantChrome?.overview ?? null)
     ) : renderedRightPanelSurface?.kind === "status" && globalAssistantChrome ? (
@@ -10352,6 +10375,47 @@ export default function ChatView(props: ChatViewProps) {
     ) : null
   ) : null;
 
+  // Keep the form mounted while another tab is selected so a draft survives tab switches.
+  const actionSurface = renderedRightPanelSurfaces.find((surface) => surface.kind === "add-action");
+  const rightPanelContent = (
+    <>
+      {selectedPanel}
+      {actionSurface && projectTools && activeProject && activeThreadRef ? (
+        <div
+          key={activeThreadKey}
+          hidden={renderedRightPanelSurface?.kind !== "add-action"}
+          className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4"
+        >
+          <ProjectScriptsControl
+            environmentId={activeThread.environmentId}
+            workspaceRoot={activeProject.workspaceRoot}
+            scripts={activeProjectScripts}
+            keybindings={keybindings}
+            preferredScriptId={lastInvokedScriptByProjectId[activeProject.id] ?? null}
+            onRunScript={runProjectScript}
+            onAddScript={saveProjectScript}
+            onUpdateScript={updateProjectScript}
+            onDeleteScript={deleteProjectScript}
+            onClose={() => closeRightPanelSurface(actionSurface)}
+          />
+          {assistantChrome.showPullRequestControls &&
+          renderedRightPanelSurface?.kind === "add-action" ? (
+            <GitActionsControl
+              gitCwd={gitCwd}
+              activeThreadRef={activeThreadRef}
+              onOpenPullRequest={
+                supportsPullRequests && activeProjectRepository !== null
+                  ? openProjectPullRequest
+                  : undefined
+              }
+              {...(routeKind === "draft" && draftId ? { draftId } : {})}
+            />
+          ) : null}
+        </div>
+      ) : null}
+    </>
+  );
+
   const planActions =
     activeProposedPlan &&
     hasActionableProposedPlan(activeProposedPlan) &&
@@ -10424,6 +10488,7 @@ export default function ChatView(props: ChatViewProps) {
           ) : null}
         </WizardPopup>
       </Dialog>
+      {canOpenIn ? <OpenInPicker {...editorProps} variant="shortcut" /> : null}
       {rightPanelControlsAtRoot ? panelLayoutControls : null}
       <div
         className={cn(
@@ -10450,13 +10515,7 @@ export default function ChatView(props: ChatViewProps) {
             globalAssistantChrome.header
           ) : (
             <ChatHeader
-              {...(!supportsPullRequests ||
-              activeProjectRepository === null ||
-              !assistantChrome.showPullRequestControls
-                ? {}
-                : { onOpenPullRequest: openProjectPullRequest })}
               assistantRole={assistantRole}
-              showGitActions={assistantChrome.showPullRequestControls}
               {...(statusBoardEnabled
                 ? {
                     onToggleStatus: toggleStatusSurface,
@@ -10465,34 +10524,17 @@ export default function ChatView(props: ChatViewProps) {
                     statusOpen: statusPanelOpen,
                   }
                 : {})}
-              {...(assistantRole === "coordinator" ? { onOpenMemory: openMemorySurface } : {})}
-              {...(assistantRole === "coordinator" && supportsProjectSchedules
-                ? { onOpenSchedules: openSchedulesSurface }
-                : {})}
               {...(assistantRole === "agent" ? { onOpenCoordinator: openActiveCoordinator } : {})}
               activeThreadEnvironmentId={activeThread.environmentId}
               activeThreadId={activeThread.id}
-              {...(routeKind === "draft" && draftId ? { draftId } : {})}
               activeThreadTitle={activeThread.title}
               isServerThread={isServerThread}
               activeProject={activeProject}
-              openInCwd={gitCwd}
-              activeProjectScripts={activeProjectScripts}
-              preferredScriptId={
-                activeProject ? (lastInvokedScriptByProjectId[activeProject.id] ?? null) : null
-              }
-              keybindings={keybindings}
-              availableEditors={availableEditors}
               rightPanelOpen={rightPanelOpen}
-              gitCwd={gitCwd}
               onNewThreadInProject={handleNewThreadInActiveProject}
               {...(activeDraftLogicalProjectKey
                 ? { onOpenProjectSettings: handleOpenDraftProjectSettings }
                 : {})}
-              onRunProjectScript={runProjectScript}
-              onAddProjectScript={saveProjectScript}
-              onUpdateProjectScript={updateProjectScript}
-              onDeleteProjectScript={deleteProjectScript}
             />
           )}
         </WorkspacePageHeader>
@@ -11078,6 +11120,7 @@ export default function ChatView(props: ChatViewProps) {
           onAddDevice={addDeviceSurface}
           onAddOverview={addOverviewSurface}
           onAddStatus={openStatusSurface}
+          projectActions={projectActions}
           browserAvailable={isPreviewSupportedInRuntime()}
           terminalAvailable={activeProject !== null}
           diffAvailable={isServerThread && isGitRepo}
@@ -11140,6 +11183,7 @@ export default function ChatView(props: ChatViewProps) {
             onAddDevice={addDeviceSurface}
             onAddOverview={addOverviewSurface}
             onAddStatus={openStatusSurface}
+            projectActions={projectActions}
             browserAvailable={isPreviewSupportedInRuntime()}
             terminalAvailable={activeProject !== null}
             diffAvailable={isServerThread && isGitRepo}

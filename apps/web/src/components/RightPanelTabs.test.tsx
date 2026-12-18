@@ -1,10 +1,13 @@
-import { EnvironmentId, type ThreadPullRequestLink } from "@t3tools/contracts";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { selectThreadRightPanelState, useRightPanelStore } from "../rightPanelStore";
+import { EnvironmentId, ThreadId, type ThreadPullRequestLink } from "@t3tools/contracts";
 import type { DesktopPreviewFavicon, PreviewSessionSnapshot } from "@t3tools/contracts";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   RightPanelTabs,
+  projectPanelActions,
   resolvePullRequestTabLink,
   shouldOpenDefaultBrowserProfileFromMenuClick,
   surfaceShortcutActionForKey,
@@ -330,5 +333,39 @@ describe("pull request tab snapshots", () => {
         link,
       ),
     ).toBe(newer);
+  });
+});
+
+describe("project surface launcher", () => {
+  it("opens singleton tabs by keyboard, selects existing tabs and closes them independently", () => {
+    const ref = scopeThreadRef(EnvironmentId.make("fixture"), ThreadId.make("toolbar"));
+    const store = useRightPanelStore.getState();
+    const panel = () => selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, ref);
+    const actions = projectPanelActions({
+      memory: () => store.openFile(ref, "MEMORY.md"),
+      schedules: () => store.open(ref, "schedules"),
+      addAction: () => store.open(ref, "add-action"),
+      openIn: () => store.open(ref, "open-in"),
+    });
+    for (const key of ["y", "c", "n", "e", "y"]) {
+      surfaceShortcutActionForKey(actions, shortcutEvent(key))!.onClick();
+    }
+    const tabs = panel().surfaces;
+    expect(tabs.map((tab) => tab.kind)).toEqual(["file", "schedules", "add-action", "open-in"]);
+    expect(panel().activeSurfaceId).toBe(tabs[0]!.id);
+    for (const tab of tabs) {
+      store.activateSurface(ref, tab.id);
+      expect(panel().activeSurfaceId).toBe(tab.id);
+      store.closeSurface(ref, tab.id);
+      expect(panel().surfaces).not.toContainEqual(tab);
+    }
+    expect(panel().activeSurfaceId).toBeNull();
+  });
+
+  it("skips unavailable tools and leaves modified shortcuts alone", () => {
+    const actions = projectPanelActions({ openIn: () => {} });
+    expect(actions.map((action) => action.label)).toEqual(["Open"]);
+    expect(surfaceShortcutActionForKey(actions, shortcutEvent("y"))).toBeNull();
+    expect(surfaceShortcutActionForKey(actions, shortcutEvent("e", { metaKey: true }))).toBeNull();
   });
 });

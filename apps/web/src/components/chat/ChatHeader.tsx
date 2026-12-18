@@ -1,9 +1,6 @@
 import {
   type AssistantThreadRole,
   type EnvironmentId,
-  type EditorId,
-  type ProjectScript,
-  type ResolvedKeybindingsConfig,
   type ThreadId,
   resolveEnvironmentMachineKind,
 } from "@t3tools/contracts";
@@ -24,20 +21,11 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import GitActionsControl from "../GitActionsControl";
 import { isTrailingDoubleClick } from "../Sidebar.logic";
-import { type DraftId } from "~/composerDraftStore";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
-import ProjectScriptsControl, {
-  type NewProjectScriptInput,
-  type ProjectScriptActionResult,
-} from "../ProjectScriptsControl";
-import { OpenInPicker } from "./OpenInPicker";
-import { ChatHeaderOverflowMenu } from "./ChatHeaderOverflowMenu";
-import { useRemoteOpenState, type RemoteOpenMode } from "../../remoteOpen";
-import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
-import { useT3ProjectFileScripts } from "~/hooks/useT3ProjectFileScripts";
+import type { RemoteOpenMode } from "../../remoteOpen";
+import { useEnvironments } from "../../state/environments";
 import { useThreadActionMenu } from "~/hooks/useThreadActionMenu";
 import { readLocalApi } from "~/localApi";
 import { threadEnvironment } from "../../state/threads";
@@ -57,22 +45,13 @@ import { cn } from "~/lib/utils";
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
   activeThreadId: ThreadId;
-  draftId?: DraftId;
   activeThreadTitle: string;
   /** Drafts have no server thread yet, so the title carries no action menu. */
   isServerThread: boolean;
   activeProject: EnvironmentProject | null;
-  openInCwd: string | null;
-  activeProjectScripts: ReadonlyArray<ProjectScript> | undefined;
-  preferredScriptId: string | null;
-  keybindings: ResolvedKeybindingsConfig;
-  availableEditors: ReadonlyArray<EditorId>;
   rightPanelOpen: boolean;
-  gitCwd: string | null;
   /** The thread's role when `activeProject` is a Project. */
   assistantRole?: AssistantThreadRole | null | undefined;
-  /** False hides git and pull request actions (Project threads working Local). */
-  showGitActions?: boolean | undefined;
   /** Toggles the Project's Status panel; absent when its server has no Status board. */
   onToggleStatus?: (() => void) | undefined;
   /** Workstreams waiting on the user, shown on the Status button. */
@@ -80,22 +59,10 @@ interface ChatHeaderProps {
   statusNeedsCountStale?: boolean | undefined;
   /** Whether the Status panel is the open surface. */
   statusOpen?: boolean | undefined;
-  /** Opens the coordinator's `MEMORY.md`. */
-  onOpenMemory?: (() => void) | undefined;
-  /** Opens the Project's Schedules panel; absent when its server has no schedules. */
-  onOpenSchedules?: (() => void) | undefined;
   /** An agent's Project crumb opens its coordinator instead of a new thread. */
   onOpenCoordinator?: (() => void) | undefined;
-  readonly onOpenPullRequest?: ((number: number) => void) | undefined;
   onNewThreadInProject: () => void;
   onOpenProjectSettings?: (() => void) | undefined;
-  onRunProjectScript: (script: ProjectScript) => void;
-  onAddProjectScript: (input: NewProjectScriptInput) => Promise<ProjectScriptActionResult>;
-  onUpdateProjectScript: (
-    scriptId: string,
-    input: NewProjectScriptInput,
-  ) => Promise<ProjectScriptActionResult>;
-  onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
 }
 
 /**
@@ -142,51 +109,24 @@ export function shouldShowOpenInPicker(input: {
 export const ChatHeader = memo(function ChatHeader({
   activeThreadEnvironmentId,
   activeThreadId,
-  draftId,
   activeThreadTitle,
   isServerThread,
   activeProject,
-  openInCwd,
-  activeProjectScripts,
-  preferredScriptId,
-  keybindings,
-  availableEditors,
   rightPanelOpen,
-  gitCwd,
   assistantRole = null,
-  showGitActions = true,
   onToggleStatus,
   statusNeedsCount = 0,
   statusNeedsCountStale = false,
   statusOpen = false,
-  onOpenMemory,
-  onOpenSchedules,
   onOpenCoordinator,
-  onOpenPullRequest,
   onNewThreadInProject,
   onOpenProjectSettings,
-  onRunProjectScript,
-  onAddProjectScript,
-  onUpdateProjectScript,
-  onDeleteProjectScript,
 }: ChatHeaderProps) {
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
   const activeProjectName = activeProject?.title;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
   const projectCrumbLabel = onOpenCoordinator
     ? `Open ${activeProjectName}`
     : `New thread in ${activeProjectName}`;
-  const fileScripts = useT3ProjectFileScripts(
-    activeThreadEnvironmentId,
-    activeProjectScripts ? activeProjectCwd : null,
-  );
-  const remoteOpenState = useRemoteOpenState(activeThreadEnvironmentId);
-  const showOpenInPicker = shouldShowOpenInPicker({
-    activeProjectName,
-    activeThreadEnvironmentId,
-    primaryEnvironmentId,
-    remoteOpenMode: remoteOpenState.mode,
-  });
   const activeThreadRef = useMemo(
     () => scopeThreadRef(activeThreadEnvironmentId, activeThreadId),
     [activeThreadEnvironmentId, activeThreadId],
@@ -349,7 +289,7 @@ export const ChatHeader = memo(function ChatHeader({
         "flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
         // Reserve the fixed toggles outside the query container's usable width.
         // Below sm, their larger targets need more room.
-        rightPanelOpen ? "pr-0" : "pr-20 sm:pr-16",
+        rightPanelOpen ? "pr-0" : "pr-10 sm:pr-8",
         "[[data-panel-animations=true]_&]:motion-safe:transition-[padding-right] [[data-panel-animations=true]_&]:motion-safe:[transition-duration:var(--panel-animation-duration)] [[data-panel-animations=true]_&]:motion-safe:ease-out",
       )}
       onContextMenu={handleHeaderContextMenu}
@@ -450,45 +390,6 @@ export const ChatHeader = memo(function ChatHeader({
             open={statusOpen}
             onToggle={onToggleStatus}
           />
-        ) : null}
-        {onOpenMemory ||
-        onOpenSchedules ||
-        activeProjectScripts ||
-        showOpenInPicker ||
-        activeProjectName ? (
-          <ChatHeaderOverflowMenu onOpenMemory={onOpenMemory} onOpenSchedules={onOpenSchedules}>
-            {activeProjectScripts && (
-              <ProjectScriptsControl
-                variant="menu"
-                scripts={activeProjectScripts}
-                fileScripts={fileScripts}
-                keybindings={keybindings}
-                preferredScriptId={preferredScriptId}
-                onRunScript={onRunProjectScript}
-                onAddScript={onAddProjectScript}
-                onUpdateScript={onUpdateProjectScript}
-                onDeleteScript={onDeleteProjectScript}
-              />
-            )}
-            {showOpenInPicker && (
-              <OpenInPicker
-                variant="menu"
-                environmentId={activeThreadEnvironmentId}
-                keybindings={keybindings}
-                availableEditors={availableEditors}
-                openInCwd={openInCwd}
-              />
-            )}
-            {activeProjectName && showGitActions && (
-              <GitActionsControl
-                variant="menu"
-                gitCwd={gitCwd}
-                activeThreadRef={scopeThreadRef(activeThreadEnvironmentId, activeThreadId)}
-                onOpenPullRequest={onOpenPullRequest}
-                {...(draftId ? { draftId } : {})}
-              />
-            )}
-          </ChatHeaderOverflowMenu>
         ) : null}
       </div>
     </div>

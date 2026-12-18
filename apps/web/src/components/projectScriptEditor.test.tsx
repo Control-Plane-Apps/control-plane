@@ -243,3 +243,35 @@ describe("project action editor save lifecycle", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 });
+
+it("validates and saves a new action inside the panel", async () => {
+  onSubmit.mockResolvedValue(AsyncResult.success(undefined));
+  act(() => {
+    renderer = create(
+      <ProjectScriptEditorDialog
+        inline
+        request={{ scriptId: null, initial: EMPTY_PROJECT_SCRIPT_INPUT }}
+        scripts={[]}
+        onSubmit={onSubmit}
+        onClose={onClose}
+        onDelete={onDelete}
+      />,
+    );
+  });
+  await act(submit);
+  expect(onSubmit).not.toHaveBeenCalled();
+  act(() => {
+    renderer!.root
+      .findByProps({ id: "script-name" })
+      .props.onChange({ target: { value: "Check" } });
+    renderer!.root
+      .findByProps({ id: "script-command" })
+      .props.onChange({ target: { value: "pnpm test" } });
+  });
+  await act(submit);
+  expect(onSubmit).toHaveBeenCalledWith(
+    null,
+    expect.objectContaining({ name: "Check", command: "pnpm test" }),
+  );
+  expect(onClose).toHaveBeenCalledOnce();
+});

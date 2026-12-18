@@ -68,7 +68,6 @@ function Probe(props: { readonly project: never }) {
     runtimeMode: "full-access" as never,
     activities: [],
     messages: [],
-    onOpenMemory: vi.fn(),
     rightPanelOpen: false,
   });
   return chrome === null ? "normal" : "assistant";
