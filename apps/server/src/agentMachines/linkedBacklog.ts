@@ -147,16 +147,22 @@ export function linkedBacklog(
         return;
       }
       const reason = yield* phases.reason(id);
+      if (reason === "Stopped after approval") return yield* phases.stop(id, reason);
       if (reason) return yield* phases.block(id, reason);
       const confirm = sql`UPDATE manager_phases SET accepted=1,blocker='Linked start confirmed' WHERE request_id=${id} AND linked_route IS NOT NULL`;
       if (!prior && q.linked_sent)
         return yield* phases.block(id, "Missing linked receipt. Reconcile before retry");
       if (prior?.firstMessageAccepted) return yield* confirm;
       if (prior && prior.createAttempted !== false) {
-        const found = yield* remote.recoverStart(prior, ids.messageId);
+        const found = yield* remote.recoverStart(
+          prior,
+          ids.messageId,
+          undefined,
+          q.linked_sent === 3,
+        );
         if (found?.firstMessageAccepted) return yield* confirm;
-        // A missing receipt alone never authorizes another send. Only a confirmed capacity refusal does.
-        if (prior.state !== "pending" || q.linked_sent !== 2 || prior.inFlight)
+        const emptyCreate = q.linked_sent === 3 && found?.state === "pending";
+        if (prior.state !== "pending" || (!emptyCreate && q.linked_sent !== 2) || prior.inFlight)
           return yield* phases.block(id, "Linked start needs reconciliation");
       }
       const project = Option.getOrNull(yield* snapshots.getProjectShellById(projectId));
@@ -287,10 +293,23 @@ export function linkedBacklog(
         record.peerProjectId !== route.peerProjectId
       )
         return;
+      // 0 is inert, 3 permits create only, 1 means a turn may have been sent
+      // (including legacy attempts), and 2 is a confirmed capacity refusal.
       const sending =
-        yield* sql`UPDATE manager_phases SET linked_sent=1 WHERE request_id=${id} AND linked_route=${encoded} AND linked_sent=${q.linked_sent} AND stopped IS NULL AND hold IS NULL AND accepted=0 RETURNING request_id`;
+        yield* sql`UPDATE manager_phases SET linked_sent=3 WHERE request_id=${id} AND linked_route=${encoded} AND linked_sent=${q.linked_sent} AND stopped IS NULL AND hold IS NULL AND accepted=0 RETURNING request_id`;
       if (!sending.length) return;
-      const started = yield* remote.start(input, record, guard).pipe(
+      const beforeFirstTurn = Effect.gen(function* () {
+        yield* guard;
+        const marked = yield* sql`UPDATE manager_phases SET linked_sent=1 WHERE request_id=${id}
+          AND linked_route=${encoded} AND linked_sent=3 AND stopped IS NULL AND hold IS NULL AND accepted=0 RETURNING request_id`.pipe(
+          Effect.mapError(
+            () => new RemoteAgentError({ detail: "Failed to record linked first turn" }),
+          ),
+        );
+        if (!marked.length)
+          return yield* new RemoteAgentError({ detail: "Linked turn no longer authorized" });
+      });
+      const started = yield* remote.start(input, record, guard, beforeFirstTurn).pipe(
         Effect.tapError((error) =>
           Effect.gen(function* () {
             if (error.capacityDeferred)

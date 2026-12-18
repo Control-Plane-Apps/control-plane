@@ -265,7 +265,8 @@ export function managerPhases(sql: SqlClient.SqlClient) {
   const hold = (id: string, reason: string | null) =>
     sql`UPDATE manager_phases SET hold=${reason},blocker=${reason} WHERE request_id=${id} AND accepted=0 AND stopped IS NULL`;
   const stop = (id: string, reason: string) =>
-    sql`UPDATE manager_phases SET stopped=${reason},blocker=${reason} WHERE request_id=${id} AND accepted=0 AND stopped IS NULL`;
+    sql`UPDATE manager_phases SET stopped=${reason},blocker=${reason},
+      linked_route=CASE WHEN linked_sent=0 THEN NULL ELSE linked_route END WHERE request_id=${id} AND accepted=0 AND stopped IS NULL`;
   // Both checks use q for the grant, p for its Project and t for its manager.
   // Acceptance changes the idle and pending predicates, never this authority.
   const authority = sql`
@@ -323,7 +324,7 @@ export function managerPhases(sql: SqlClient.SqlClient) {
         AND (d.linked_completed IS NOT NULL OR (d.linked_grant IS NULL AND v.turn_id IS NOT NULL)) AND d.accepted=1 AND d.stopped IS NULL AND d.hold IS NULL
    )) THEN 'Waiting for approved dependencies'
    WHEN json_extract(q.source_json,'$.backlog.exclusiveWriter') IS NOT NULL AND EXISTS (
-      SELECT 1 FROM manager_phases w WHERE w.project_id=q.project_id AND w.request_id<>q.request_id AND (w.accepted=1 OR w.linked_route IS NOT NULL) AND w.linked_completed IS NULL
+      SELECT 1 FROM manager_phases w WHERE w.project_id=q.project_id AND w.request_id<>q.request_id AND (w.accepted=1 OR (w.linked_route IS NOT NULL AND (w.stopped IS NULL OR w.linked_sent<>0))) AND w.linked_completed IS NULL
        AND json_extract(w.source_json,'$.backlog.exclusiveWriter')=json_extract(q.source_json,'$.backlog.exclusiveWriter')
        AND NOT EXISTS (SELECT 1 FROM projection_turns v WHERE v.thread_id=w.next_worker_id
         AND v.pending_message_id=w.request_id AND v.turn_id=w.adopted_turn_id AND v.state='completed')
