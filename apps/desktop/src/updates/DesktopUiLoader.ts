@@ -98,6 +98,7 @@ export async function openUiLoader(
 
   return {
     current,
+    load,
     candidate,
     drain: () => queue,
     eligible(ui: VerifiedUi) {

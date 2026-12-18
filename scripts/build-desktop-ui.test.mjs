@@ -135,3 +135,35 @@ test("mixed changes and uncommitted inputs cannot use the UI feed", () =>
     commit();
     NodeAssert.throws(inspect, /Ineligible UI change/);
   }));
+
+test("stages verified bytes before replacing the pointer and resumes interrupted placement", () =>
+  fixture(({ sign, revision, output, pin }) => {
+    sign();
+    const root = NodePath.join(NodePath.dirname(output), "desktop-ui");
+    const pointer = NodePath.join(root, "candidate.json");
+    const stage = () =>
+      NodeChildProcess.execFileSync(
+        process.execPath,
+        [NodePath.join(import.meta.dirname, "stage-desktop-ui.mjs"), output, root, "0.0.126", pin],
+        { stdio: "pipe" },
+      );
+    NodeFS.mkdirSync(root);
+    const previous = JSON.stringify({ revision: "a".repeat(40) });
+    NodeFS.writeFileSync(pointer, previous);
+    const asset = NodePath.join(output, "client/assets/main.js");
+    const bytes = NodeFS.readFileSync(asset);
+    NodeFS.unlinkSync(asset);
+    NodeAssert.throws(stage);
+    NodeAssert.equal(NodeFS.readFileSync(pointer, "utf8"), previous);
+    NodeFS.writeFileSync(asset, bytes);
+    stage();
+    const installed = NodePath.join(root, "revisions", revision, "client/assets/main.js");
+    NodeAssert.deepEqual(NodeFS.readFileSync(installed), bytes);
+    NodeFS.writeFileSync(pointer, previous);
+    stage();
+    NodeAssert.deepEqual(JSON.parse(NodeFS.readFileSync(pointer, "utf8")), { revision });
+    NodeFS.writeFileSync(pointer, previous);
+    NodeFS.writeFileSync(installed, "corrupt");
+    NodeAssert.throws(stage);
+    NodeAssert.equal(NodeFS.readFileSync(pointer, "utf8"), previous);
+  }));
