@@ -54,7 +54,8 @@ export function makeCapacityWaits() {
         if (!wait) continue;
         const [current] = yield* sql<{
           assignment_id: string;
-        }>`SELECT assignment_id FROM manager_phases
+          phase_id: string;
+        }>`SELECT assignment_id,phase_id FROM manager_phases
           WHERE request_id=${id} AND decision_id=${wait.decision} AND project_id=${wait.project}
           AND blocker=${wait.blocker} AND accepted=0 AND stopped IS NULL AND hold IS NULL AND source_json IS NOT NULL`;
         if (!current || (yield* phases.reason(id)) !== null || pending.get(id) !== observations)
@@ -62,6 +63,7 @@ export function makeCapacityWaits() {
         rows.push({
           projectId: wait.project,
           assignmentId: current.assignment_id,
+          phaseId: current.phase_id,
           measurement: wait.measurement,
           ...(due ? { nextCheckAt: due } : {}),
         });

@@ -749,6 +749,7 @@ it.effect("compares linked capacity with claim eligibility across thread message
           {
             projectId: PROJECT,
             assignmentId: "build",
+            phaseId: second,
             measurement: `Memory after pending demand: ${peak - 1} bytes available, ${peak} needed`,
             nextCheckAt: new Date(Date.parse(NOW) + 5000).toISOString(),
           },

@@ -434,7 +434,12 @@ describe("fetchPeerHostResources", () => {
       cpuCount: 8,
       resourcesSampledAt: 100,
     });
-    const wait = { projectId: "peer", assignmentId: "job", measurement: "CPU busy" };
+    const wait = {
+      projectId: "peer",
+      assignmentId: "job",
+      phaseId: "check",
+      measurement: "CPU busy",
+    };
     const scoped = { ...sample, capacityWaits: [wait] };
     const pair = { projectId: "home", peerProjectId: "peer" };
     expect(freshPeerResources(scoped, 101, [pair])?.capacityWaits).toEqual([
