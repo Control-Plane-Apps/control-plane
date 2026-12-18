@@ -77,6 +77,7 @@ const decodeDirect = Schema.decodeUnknownEffect(
   ),
 );
 const decode = Schema.decodeUnknownEffect(publication);
+type HoldGate = (db: NodeSqlite.DatabaseSync, verify: Effect.Effect<string | null>) => void;
 type Claim = { thread_id: string; request_id: string; peak_bytes: number; peak_millicores: number };
 export type Offer = {
   environmentId: string;
@@ -180,7 +181,7 @@ export const makeAdmission = Effect.gen(function* () {
       authority: string | undefined;
       threadId: string;
       requestId: string;
-      hold: (db: NodeSqlite.DatabaseSync) => void;
+      hold: HoldGate;
     },
   ) =>
     Effect.gen(function* () {
@@ -286,21 +287,27 @@ export const makeAdmission = Effect.gen(function* () {
         return JSON.stringify([stat.dev, Option.getOrThrow(stat.ino)]);
       });
       if (reserved) {
+        const pinned = reserved.authority ?? (yield* authorityId);
+        // SQLite locks the opened inode. A rename can leave that lock intact
+        // while a different publication becomes authoritative at this path.
+        const verify = Effect.gen(function* () {
+          if ((yield* authorityId) !== pinned)
+            return "destination authority changed during admission";
+          const now = yield* Clock.currentTimeMillis;
+          return now < sample.sampledAt || now >= sample.expiresAt
+            ? "stale capacity decision"
+            : null;
+        }).pipe(Effect.orElseSucceed(() => "capacity controller unavailable"));
         const current = yield* Effect.try(() => {
           const gate = new NodeSqlite.DatabaseSync(file + ".sqlite", { readOnly: true });
-          reserved.hold(gate);
+          reserved.hold(gate, verify);
           gate.exec("BEGIN");
           return (
             gate.prepare("PRAGMA journal_mode").get()?.journal_mode === "delete" &&
             gate.prepare("SELECT decision FROM authority WHERE id=1").get()?.decision === raw
           );
         });
-        if (
-          !current ||
-          !sample.boot ||
-          !sample.generation ||
-          (reserved.authority && reserved.authority !== (yield* authorityId))
-        )
+        if (!current || !sample.boot || !sample.generation || pinned !== (yield* authorityId))
           return { reason: "destination authority changed during admission" } as const;
       }
       const inspectedAt = yield* Clock.currentTimeMillis;
@@ -454,7 +461,7 @@ export const makeAdmission = Effect.gen(function* () {
       // Re-read the destination publication as the final operation under
       // SQLite's writer lock. Roll back the whole turn on a new hold, an
       // expired offer, or an increase beyond the amount actually reserved.
-      return (hold: (db: NodeSqlite.DatabaseSync) => void) =>
+      return (hold: HoldGate) =>
         checkCapacity(projectId, decision.peak, role, undefined, {
           original: revision,
           authority,

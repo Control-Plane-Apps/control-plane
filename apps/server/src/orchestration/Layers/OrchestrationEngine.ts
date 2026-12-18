@@ -871,6 +871,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   });
               }
               let finalCheck: Effect.Effect<string | null> | undefined;
+              let verifyGate: Effect.Effect<string | null> = Effect.succeed(null);
               if (envelope.managerPhaseApproval) {
                 const approval = envelope.managerPhaseApproval;
                 const owner =
@@ -1036,7 +1037,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     : "capacity controller unavailable";
                 if (typeof reservation === "string")
                   return yield* new AgentCapacityDeferred({ detail: reservation });
-                finalCheck = reservation((db) => {
+                finalCheck = reservation((db, verify) => {
+                  verifyGate = verify;
                   closeGate = () => db.close();
                 });
               }
@@ -1143,7 +1145,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     ${lastSavedEvent.occurredAt},${lastSavedEvent.sequence},'accepted')`;
               }
               if (finalCheck) {
-                const refusal = yield* finalCheck;
+                const refusal = (yield* finalCheck) ?? (yield* verifyGate);
                 if (refusal) return yield* new AgentCapacityDeferred({ detail: refusal });
               }
               return {
