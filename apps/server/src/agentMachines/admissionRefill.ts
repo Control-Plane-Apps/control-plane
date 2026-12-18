@@ -57,39 +57,133 @@ export const CapacityPublications = Context.Reference<
   Effect.Success<typeof makeCapacityPublications> | undefined
 >("t3/agentMachines/CapacityPublications", { defaultValue: () => undefined });
 
+type Demand = { readonly bytes: number; readonly millicores: number };
+type Claim = {
+  readonly thread_id: string;
+  readonly request_id: string;
+  readonly peak_bytes: number;
+  readonly peak_millicores: number;
+};
+type Ticket = { readonly requestId?: string };
+export const RefillTicket = Context.Reference<Ticket | undefined>("t3/agentMachines/RefillTicket", {
+  defaultValue: () => undefined,
+});
+
+const claimId = (claim: Claim) => JSON.stringify([claim.thread_id, claim.request_id]);
+
+// Only a live retry or a verified, bound phase can request a drain. This
+// queue may withhold room, never grant it. The normal writer-side checks
+// still own claims, receipts, resource credits, Stop and authority.
+function makeDrainQueue() {
+  const waiting = new Map<Ticket, { demand: Demand; incumbents: Set<string> }>();
+  const phases = new Map<string, Ticket>();
+  const phase = (requestId: string) => {
+    const ticket = phases.get(requestId) ?? { requestId };
+    phases.set(requestId, ticket);
+    return ticket;
+  };
+  const forget = (ticket: Ticket) => {
+    if (ticket.requestId) phases.delete(ticket.requestId);
+    waiting.delete(ticket);
+  };
+  const retain = (pending: ReadonlySet<string>) => {
+    for (const [id, ticket] of phases) if (!pending.has(id)) forget(ticket);
+  };
+
+  const check = (
+    ticket: Ticket | undefined,
+    requestId: string | undefined,
+    demand: Demand,
+    sample: {
+      available: Demand;
+      accounted: Readonly<Record<string, Demand & { requestId: string }>>;
+    },
+    claims: readonly Claim[],
+    reason: string | undefined,
+  ) => {
+    if (reason !== undefined && !isCapacityShortage(reason)) return reason;
+    let refusal = reason;
+    if (!refusal && waiting.size) {
+      // Model the room after work already running at refusal drains. New
+      // work can fill the surplus but cannot replace those incumbents.
+      let bytes = sample.available.bytes;
+      let millicores = sample.available.millicores;
+      for (const claim of claims) {
+        const credit = sample.accounted[claim.thread_id];
+        if (credit?.requestId !== claim.request_id) continue;
+        bytes += Math.min(credit.bytes, claim.peak_bytes);
+        millicores += Math.min(credit.millicores, claim.peak_millicores);
+      }
+      for (const [owner, head] of waiting) {
+        if (ticket === owner || (requestId && requestId === owner.requestId)) break;
+        if (head.demand.bytes > bytes || head.demand.millicores > millicores) continue;
+        for (const claim of claims) {
+          if (head.incumbents.has(claimId(claim))) continue;
+          bytes -= claim.peak_bytes;
+          millicores -= claim.peak_millicores;
+        }
+        if (bytes < demand.bytes + head.demand.bytes) refusal = MEMORY_SHORTAGE;
+        else if (millicores < demand.millicores + head.demand.millicores) refusal = CPU_SHORTAGE;
+        break;
+      }
+    }
+    if (refusal && ticket) {
+      const entry = waiting.get(ticket);
+      if (entry) entry.demand = demand;
+      else waiting.set(ticket, { demand, incumbents: new Set(claims.map(claimId)) });
+    }
+    return refusal;
+  };
+  return {
+    phase,
+    forget,
+    retain,
+    hasPhases: () => phases.size > 0,
+    check,
+    has: (ticket: Ticket) => waiting.has(ticket),
+  };
+}
+
 export const makeAdmissionRefill = Effect.gen(function* () {
   const { notify, subscribe, capture } =
     (yield* CapacityPublications) ?? (yield* makeCapacityPublications);
+  const drain = makeDrainQueue();
   const retry = <A, E, R>(
     attempt: Effect.Effect<A, E, R>,
     deferred: (error: E) => boolean | "publication",
   ): Effect.Effect<A, E, R> =>
-    Effect.gen(function* () {
-      // Bound parking to one controller refresh window. Never time out or
-      // interrupt a dispatch that may already have committed.
-      const deadline = (yield* Clock.currentTimeNanos) + 6_000_000_000n;
-      while (true) {
-        const { changed, publication } = capture();
-        const result = yield* attempt.pipe(
-          Effect.match({
-            onFailure: (error) => ({ ok: false, error }) as const,
-            onSuccess: (value) => ({ ok: true, value }) as const,
-          }),
-        );
-        if (result.ok) return result.value;
-        const wait = deferred(result.error);
-        if (!wait) return yield* Effect.fail(result.error);
-        // A linked host or external publisher cannot signal this process.
-        // Only a live, interruptible caller waits for the next publication.
-        const left = deadline - (yield* Clock.currentTimeNanos);
-        if (left <= 0n) return yield* Effect.fail(result.error);
-        const delay = Math.min(1000, Math.ceil(Number(left) / 1e6));
-        yield* Deferred.await(wait === "publication" ? publication : changed).pipe(
-          Effect.timeoutOption(delay),
-        );
-        if ((yield* Clock.currentTimeNanos) >= deadline) return yield* Effect.fail(result.error);
-      }
+    Effect.suspend(() => {
+      const ticket: Ticket = {};
+      return Effect.gen(function* () {
+        // Discovery without a verified local demand remains bounded. A live
+        // local waiter owns its place until success, cancellation or refusal.
+        const deadline = (yield* Clock.currentTimeNanos) + 6_000_000_000n;
+        while (true) {
+          const { changed, publication } = capture();
+          const result = yield* attempt.pipe(
+            Effect.provideService(RefillTicket, ticket),
+            Effect.match({
+              onFailure: (error) => ({ ok: false, error }) as const,
+              onSuccess: (value) => ({ ok: true, value }) as const,
+            }),
+          );
+          if (result.ok) return result.value;
+          const wait = deferred(result.error);
+          if (!wait) return yield* Effect.fail(result.error);
+          // A linked host or external publisher cannot signal this process.
+          // Only a live, interruptible caller waits for the next publication.
+          const local = drain.has(ticket);
+          const left = local ? 1_000_000_000n : deadline - (yield* Clock.currentTimeNanos);
+          if (left <= 0n) return yield* Effect.fail(result.error);
+          const delay = Math.min(1000, Math.ceil(Number(left) / 1e6));
+          yield* Deferred.await(wait === "publication" ? publication : changed).pipe(
+            Effect.timeoutOption(delay),
+          );
+          if (!local && (yield* Clock.currentTimeNanos) >= deadline)
+            return yield* Effect.fail(result.error);
+        }
+      }).pipe(Effect.ensuring(Effect.sync(() => drain.forget(ticket))));
     });
-  const signals: { subscribe?: typeof subscribe } = { subscribe };
+  const signals: { subscribe?: typeof subscribe; drain?: typeof drain } = { subscribe, drain };
   return { notify, retry, ...signals };
 });
