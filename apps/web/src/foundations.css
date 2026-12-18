@@ -81,6 +81,7 @@
   --shadow-composer: 0 6px 24px rgba(0, 0, 0, 0.06);
   --shadow-pop: 0 0 0 1px var(--hairline), 0 10px 32px rgba(0, 0, 0, 0.12);
   --shadow-toggle: 0 1px 3px rgba(0, 0, 0, 0.12);
+  --menu-shadow: 0 10px 32px rgba(0, 0, 0, 0.12);
   --lights-red: #ff5f57;
   --lights-yellow: #febc2e;
   --lights-green: #28c840;
@@ -153,6 +154,7 @@
   --shadow-composer: 0 6px 24px rgba(0, 0, 0, 0.4);
   --shadow-pop: 0 0 0 1px var(--hairline), 0 10px 32px rgba(0, 0, 0, 0.5);
   --shadow-toggle: 0 1px 3px rgba(0, 0, 0, 0.5);
+  --menu-shadow: 0 10px 32px rgba(0, 0, 0, 0.5);
   --canvas: #181818;
   --surface: #181818;
   --surface-2: #1b1b1b;

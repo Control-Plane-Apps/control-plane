@@ -248,6 +248,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --shadow-card: var(--card-shadow);
   --shadow-popover: var(--shadow-pop);
   --shadow-segment: var(--shadow-toggle);
+  --shadow-menu: var(--menu-shadow);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -490,18 +491,10 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 }
 
 @utility dropdown-glass {
-  background: color-mix(
-    in srgb,
-    var(--popover) 18%,
-    color-mix(in srgb, var(--popover) var(--glass-opacity), transparent)
-  );
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  border: 1px solid color-mix(in srgb, var(--contrast-foreground) 10%, transparent);
-
-  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
-    background: var(--popover) !important;
-  }
+  /* ChatGPT look: menus and popovers are solid raised surfaces with a hairline
+     edge (the name is kept for existing callers). */
+  background: var(--composer);
+  border: 1px solid var(--hairline);
 }
 
 @utility topbar-scroll-fade {
