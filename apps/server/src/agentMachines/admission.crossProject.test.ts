@@ -18,6 +18,7 @@ import createAdmission from "../persistence/Migrations/066_AgentAdmission.ts";
 import { BackgroundCapacity, makeAdmission } from "./admission.ts";
 import {
   CapacityPublications,
+  RefillTicket,
   CPU_SHORTAGE,
   MEMORY_SHORTAGE,
   capacityWake,
@@ -135,7 +136,7 @@ const fixture = Effect.gen(function* () {
     expect(failures[0]).toBe(reason);
     return { fiber, failures };
   });
-  return { start, claims, session, host, probes, park };
+  return { start, claims, session, host, probes, park, admission };
 });
 
 const check = (
@@ -282,10 +283,37 @@ check(
       );
     }),
 );
-// Exercise finite churn inside the bounded refill window. Sustained starvation
-// requires a backlog policy above the admission transaction.
 check(
-  "an older large phase resumes after repeated small arrivals drain",
+  "rechecks a bound phase by request ID and releases its priority when stopped",
+  ({ host, start, admission, session, claims }) =>
+    Effect.gen(function* () {
+      host.available = units(3);
+      host.generation++;
+      yield* start("busy");
+      const queue = admission.refill.drain;
+      if (!queue) return yield* Effect.die("Missing admission queue");
+      const inspect = (request: string) =>
+        admission
+          .inspect("approved", { ...units(3), workload: "suite" })
+          .pipe(Effect.provideService(RefillTicket, queue.phase(request)));
+      expect(yield* inspect("cancelled")).toEqual({ reason: MEMORY_SHORTAGE });
+      expect(yield* start("other").pipe(Effect.flip)).toBe(MEMORY_SHORTAGE);
+      queue.retain(new Set());
+      yield* start("other");
+      expect(yield* inspect("approved-request")).toEqual({ reason: MEMORY_SHORTAGE });
+      for (const id of ["busy", "other"]) {
+        yield* session(id, "running");
+        yield* session(id, "idle");
+      }
+      expect(yield* start("other-manager").pipe(Effect.flip)).toBe(MEMORY_SHORTAGE);
+      expect(yield* inspect("approved-request")).toHaveProperty("offer");
+      yield* start("suite", "approved", 3, "approved-request");
+      expect(yield* claims).toEqual([{ thread_id: "suite", peak_bytes: units(3).bytes }]);
+    }),
+);
+
+check(
+  "drains for the oldest suite despite six rolling one-unit arrivals",
   ({ host, start, session, park, claims }) =>
     Effect.gen(function* () {
       host.available = units(3);
@@ -294,21 +322,66 @@ check(
       yield* start("two");
       const { fiber } = yield* park("big", 3, MEMORY_SHORTAGE);
       const active = ["one", "two"];
-      for (let i = 0; i < 4; i++) {
-        const id = active.shift()!;
-        yield* session(id, "running");
-        yield* session(id, "idle");
+      for (let i = 0; i < 6; i++) {
+        const id = active.shift();
+        if (id) {
+          yield* session(id, "running");
+          yield* session(id, "idle");
+        }
         const next = "small" + i;
-        yield* start(next);
-        active.push(next);
+        const result = yield* Effect.result(start(next));
+        if (result._tag === "Success") active.push(next);
+        else expect(result.failure).toBe(MEMORY_SHORTAGE);
         yield* TestClock.adjust(1000);
       }
-      for (const id of active) {
+      expect(active).toEqual([]);
+      yield* Fiber.join(fiber);
+      expect(yield* claims).toEqual([{ thread_id: "big", peak_bytes: units(3).bytes }]);
+    }),
+);
+
+check(
+  "keeps an approved suite across refresh windows and frees its room on cancellation",
+  ({ host, start, session, park, claims }) =>
+    Effect.gen(function* () {
+      host.available = units(3);
+      host.generation++;
+      yield* start("busy");
+      const cancelled = yield* park("cancelled", 3, MEMORY_SHORTAGE);
+      yield* TestClock.adjust("7 seconds");
+      expect(yield* start("other").pipe(Effect.flip)).toBe(MEMORY_SHORTAGE);
+      yield* Fiber.interrupt(cancelled.fiber);
+      yield* start("other");
+      const waiting = yield* park("suite", 3, MEMORY_SHORTAGE);
+      yield* TestClock.adjust("8 seconds");
+      for (const id of ["busy", "other"]) {
         yield* session(id, "running");
         yield* session(id, "idle");
       }
-      yield* Fiber.join(fiber);
-      expect(yield* claims).toEqual([{ thread_id: "big", peak_bytes: units(3).bytes }]);
+      yield* Fiber.join(waiting.fiber);
+      expect(yield* claims).toEqual([{ thread_id: "suite", peak_bytes: units(3).bytes }]);
+    }),
+);
+
+check(
+  "a parked suite neither duplicates an existing receipt nor locks out work when it cannot fit",
+  ({ host, start, park, claims }) =>
+    Effect.gen(function* () {
+      host.available = units(3);
+      host.generation++;
+      yield* start("busy");
+      const waiting = yield* park("large", 3, MEMORY_SHORTAGE);
+      yield* start("busy");
+      expect(yield* claims).toHaveLength(1);
+      host.available = units(2);
+      host.generation++;
+      yield* TestClock.adjust("1 second");
+      yield* start("spare");
+      host.state = "hold";
+      host.generation++;
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(waiting.fiber).pipe(Effect.flip)).toBe("capacity controller: hold");
+      expect((yield* claims).map(({ thread_id }) => thread_id)).toEqual(["busy", "spare"]);
     }),
 );
 
