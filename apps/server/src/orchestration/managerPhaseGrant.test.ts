@@ -1,8 +1,11 @@
 import { makeCapacityWaits } from "../agentMachines/capacityWaits.ts";
 import { MEMORY_SHORTAGE } from "../agentMachines/admissionRefill.ts";
+import { AgentMachines } from "../agentMachines/AgentMachines.ts";
+import { PeerError } from "../agentMachines/AgentMachineClient.ts";
+import { makeFakePeer, MemoryRemoteAgentStore } from "../agentMachines/testFixtures.ts";
 import { linkedBacklog, selectLinkedHost } from "../agentMachines/linkedBacklog.ts";
 import type { PlacementInputs } from "../agentMachines/AgentMachines.ts";
-import { RemoteAgentError } from "../agentMachines/RemoteAgents.ts";
+import { RemoteAgentError, RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
 import type { RemoteAgentRecord } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as DateTime from "effect/DateTime";
@@ -396,9 +399,10 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
               stored = record;
               return { record, existed: false };
             }),
-          start: (input, record, check) =>
+          start: (input, record, check, beforeFirstTurn) =>
             Effect.gen(function* () {
               if (check) yield* check;
+              if (beforeFirstTurn) yield* beforeFirstTurn;
               starts.push(input.machineId);
               stored = { ...record, createAttempted: true };
               return yield* new RemoteAgentError({ detail: "lost reply", stage: "start" });
@@ -487,3 +491,163 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
     ]);
   }).pipe(Effect.provide(EngineLayer)),
 );
+
+const bindLinked = (worker: string) =>
+  Effect.gen(function* () {
+    const phases = managerPhases(yield* SqlClient.SqlClient);
+    const thread = ThreadId.make(worker);
+    const grant = {
+      ...approval,
+      assignmentId: worker,
+      results: [],
+      destinationId: "b",
+      nextWorkerId: thread,
+      coordinatorId: COORDINATOR,
+      decisionId: "decision",
+      linkedWorker: { title: "verify", alternateDestinationIds: [] },
+    };
+    const id = yield* phases.approve(grant);
+    if (!id) return assert.fail("missing approval");
+    assert.isTrue(
+      yield* phases.bind(id, PROJECT, thread, grant.action, {
+        kind: "agent",
+        threadId: managerId,
+        replyPath: [managerId],
+        replyTo: managerId,
+        backlog: { ...requirements, exclusiveWriter: "shared" },
+      }),
+    );
+    return id;
+  });
+
+it.effect(
+  "continues only a verified empty create after a lost acknowledgment and sends one first turn",
+  () => {
+    const peer = makeFakePeer({ machineId: "b" });
+    const layer = RemoteAgentsLive.pipe(
+      Layer.provide(MemoryRemoteAgentStore),
+      Layer.provide(
+        Layer.succeed(AgentMachines, {
+          ...peer.service,
+          dispatch: (...args) =>
+            peer.service
+              .dispatch(...args)
+              .pipe(
+                Effect.tap(() =>
+                  args[1].type === "thread.create"
+                    ? Effect.fail(
+                        new PeerError({ kind: "unreachable", detail: "lost acknowledgment" }),
+                      )
+                    : Effect.void,
+                ),
+              ),
+        }),
+      ),
+      Layer.provideMerge(EngineLayer),
+    );
+    return Effect.gen(function* () {
+      yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      const remote = yield* RemoteAgents;
+      const snapshots = yield* ProjectionSnapshotQuery;
+      const id = yield* bindLinked("lost-create");
+      const inputs = offers(DateTime.toEpochMillis(yield* DateTime.now), 1, 0);
+      const pass = () =>
+        linkedBacklog(
+          sql,
+          {
+            placementInputs: () =>
+              Effect.succeed({ ...inputs, peerProjectIds: new Map([["b", "peer-project"]]) }),
+          },
+          remote,
+          snapshots,
+          "home",
+          () => Effect.succeed(undefined),
+        );
+      yield* pass();
+      assert.deepStrictEqual(
+        peer.commands.map((c) => c.type),
+        ["thread.create"],
+      );
+      const original = peer.threads.get("lost-create");
+      if (!original) return assert.fail("missing shell");
+      peer.threads.set("lost-create", { ...original, createdAt: NOW });
+      yield* pass();
+      peer.threads.delete("lost-create");
+      yield* pass();
+      peer.threads.set("lost-create", original);
+      yield* pass();
+      assert.strictEqual(peer.commands.length, 1);
+      peer.threads.set("lost-create", { ...original, latestUserMessageAt: null });
+      yield* pass();
+      yield* pass();
+      assert.deepStrictEqual(
+        peer.commands.map((c) => c.type),
+        ["thread.create", "thread.turn.start"],
+      );
+      assert.strictEqual(
+        peer.commands[1]?.commandId,
+        CommandId.make(agentCreateIds(managerId, id).messageId),
+      );
+      assert.deepStrictEqual(yield* sql`SELECT accepted FROM manager_phases`, [{ accepted: 1 }]);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+for (const marker of [0, 1, 2, 3]) {
+  it.effect(`Stop releases only an inert writer at dispatch marker ${marker}`, () =>
+    Effect.gen(function* () {
+      yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      const phases = managerPhases(sql);
+      const owner = yield* bindLinked("owner");
+      const next = yield* bindLinked("next");
+      yield* sql`UPDATE manager_phases SET linked_route='claimed',linked_sent=${marker} WHERE request_id=${owner}`;
+      assert.strictEqual(yield* phases.reason(next), "Exclusive writer still active");
+      yield* phases.stop(owner, "Stopped");
+      assert.strictEqual(
+        yield* phases.reason(next),
+        marker === 0 ? null : "Exclusive writer still active",
+      );
+    }).pipe(Effect.provide(EngineLayer)),
+  );
+}
+
+it.effect("Stop during context loading releases the claim before reservation", () => {
+  const peer = makeFakePeer({ machineId: "b" });
+  const layer = RemoteAgentsLive.pipe(
+    Layer.provide(MemoryRemoteAgentStore),
+    Layer.provide(peer.layer),
+    Layer.provideMerge(EngineLayer),
+  );
+  return Effect.gen(function* () {
+    yield* setup;
+    const sql = yield* SqlClient.SqlClient;
+    const remote = yield* RemoteAgents;
+    const phases = managerPhases(sql);
+    const snapshots = yield* ProjectionSnapshotQuery;
+    const id = yield* bindLinked("inert");
+    const inputs = offers(DateTime.toEpochMillis(yield* DateTime.now), 1, 0);
+    yield* linkedBacklog(
+      sql,
+      { placementInputs: () => Effect.succeed(inputs) },
+      remote,
+      snapshots,
+      "home",
+      () =>
+        Effect.gen(function* () {
+          const [claimed] =
+            yield* sql`SELECT 1 FROM manager_phases WHERE linked_route IS NOT NULL AND linked_sent=0`;
+          assert.isDefined(claimed);
+          yield* phases.stop(id, "Stopped");
+          return undefined;
+        }).pipe(Effect.orDie),
+    );
+    assert.isTrue(Option.isNone(yield* remote.get("inert")));
+    assert.deepStrictEqual(yield* sql`SELECT linked_route,stopped FROM manager_phases`, [
+      { linked_route: null, stopped: "Stopped" },
+    ]);
+    const next = yield* bindLinked("ready");
+    assert.isNull(yield* phases.reason(next));
+  }).pipe(Effect.provide(layer));
+});

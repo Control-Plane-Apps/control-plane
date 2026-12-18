@@ -310,11 +310,13 @@ export interface RemoteAgentsShape {
     input: CreateRemoteInput,
     record: RemoteAgentRecord,
     recheckLocalCaller?: Effect.Effect<void, RemoteAgentError>,
+    beforeFirstTurn?: Effect.Effect<void, RemoteAgentError>,
   ) => Effect.Effect<RemoteAgentRecord, RemoteAgentError>;
   readonly recoverStart: (
     record: RemoteAgentRecord,
     messageId: string,
     shell?: OrchestrationShellSnapshot,
+    verifyEmpty?: boolean,
   ) => Effect.Effect<RemoteAgentRecord | null, RemoteAgentError>;
   readonly homeLabel: Effect.Effect<string>;
   readonly get: (threadId: string) => Effect.Effect<Option.Option<RemoteAgentRecord>>;
@@ -566,6 +568,8 @@ const make = Effect.gen(function* () {
       readonly origin: "create" | "follow-up" | "peer" | "queue";
       readonly managed?: ManagedBinding | undefined;
       readonly recheckCaller?: Effect.Effect<void, RemoteAgentError> | undefined;
+      readonly beforeFirstTurn?: Effect.Effect<void, RemoteAgentError> | undefined;
+      readonly requireEmpty?: boolean;
       readonly answering?: string;
       readonly answerTurnId?: TurnId;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
@@ -656,8 +660,14 @@ const make = Effect.gen(function* () {
         const fresh = Option.getOrNull(
           yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
         );
+        const live = livePlacement(shell, record);
         if (
-          !livePlacement(shell, record) ||
+          !live ||
+          (input.requireEmpty &&
+            (live.latestUserMessageAt !== null ||
+              live.latestTurn !== null ||
+              live.session !== null ||
+              live.settledAt !== null)) ||
           !fresh ||
           !sameManagedState(fresh, current) ||
           fresh.firstMessageAccepted ||
@@ -782,6 +792,7 @@ const make = Effect.gen(function* () {
           }),
         );
       }
+      if (input.beforeFirstTurn) yield* input.beforeFirstTurn;
       yield* send(
         {
           type: "thread.turn.start",
@@ -1071,7 +1082,12 @@ const make = Effect.gen(function* () {
 
   // A peer may have committed the first turn before the dispatch reply was lost.
   // Only the original user message on that exact placement can acknowledge it.
-  const recoverStart: RemoteAgentsShape["recoverStart"] = (record, messageId, snapshot) =>
+  const recoverStart: RemoteAgentsShape["recoverStart"] = (
+    record,
+    messageId,
+    snapshot,
+    verifyEmpty,
+  ) =>
     write(
       record.homeProjectId,
       withRemoteAgentLock(
@@ -1108,6 +1124,22 @@ const make = Effect.gen(function* () {
             thread.archivedAt !== null
           )
             return null;
+          // A pending result proves only that this exact create landed. The caller
+          // must separately prove that the first turn has never been attempted.
+          if (
+            verifyEmpty &&
+            livePlacement(shell, record)?.latestUserMessageAt === null &&
+            record.firstMessageId === messageId &&
+            thread.messages.length === 0 &&
+            thread.latestTurn === null &&
+            thread.session === null &&
+            thread.settledAt === null &&
+            thread.pinnedAt === null &&
+            !Option.getOrNull(detail)?.page?.hasMore &&
+            thread.activities.length === 0 &&
+            thread.checkpoints.length === 0
+          )
+            return record;
           const message = thread.messages.find((item) => item.id === messageId);
           if (
             message?.role !== "user" ||
@@ -1153,6 +1185,7 @@ const make = Effect.gen(function* () {
     input: CreateRemoteInput,
     record: RemoteAgentRecord,
     recheckCaller?: Effect.Effect<void, RemoteAgentError>,
+    beforeFirstTurn?: Effect.Effect<void, RemoteAgentError>,
   ) =>
     Effect.gen(function* () {
       if (
@@ -1273,6 +1306,9 @@ const make = Effect.gen(function* () {
         if (Option.isNone(latest) || !pending(latest.value) || !latest.value.createAttempted)
           return yield* placementChanged();
       }
+      // A reconciled backlog retry can only continue the observed shell.
+      if (beforeFirstTurn && possiblyDispatched && !livePlacement(peerShell, record))
+        return yield* placementChanged();
       // A deferred first turn can already have a verified peer shell.
       if (!possiblyDispatched || !livePlacement(peerShell, record)) {
         yield* send(
@@ -1300,7 +1336,9 @@ const make = Effect.gen(function* () {
             : undefined,
         ).pipe(
           // A lost response can follow a successful create. Keep the original placement.
-          Effect.mapError((error) => new RemoteAgentError({ detail: error.detail, stage: "start" })),
+          Effect.mapError(
+            (error) => new RemoteAgentError({ detail: error.detail, stage: "start" }),
+          ),
         );
       }
 
@@ -1321,6 +1359,8 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(storeFailed));
       const preamble = `You are running on ${record.machineLabel} for the Project "${input.home.project.title}", started by ${input.creator.title} on ${input.home.label}. This machine has its own copy of the Project folder: read its AGENTS.md here, and your changes stay on this machine.\n\n`;
       yield* startRequest(marked.value, {
+        beforeFirstTurn,
+        requireEmpty: !!beforeFirstTurn && possiblyDispatched,
         origin: "create",
         recheckCaller,
         ...(input.home.machineId
@@ -2077,7 +2117,7 @@ const make = Effect.gen(function* () {
     recoverStart,
     homeLabel: machines.homeLabel,
     reserve: (input) => write(input.home.project.id, reserve(input)),
-    start: (input, record, recheckLocalCaller) =>
+    start: (input, record, recheckLocalCaller, beforeFirstTurn) =>
       write(
         record.homeProjectId,
         Effect.gen(function* () {
@@ -2106,7 +2146,12 @@ const make = Effect.gen(function* () {
                 if (Option.isSome(creator) && creator.value.manager)
                   return yield* placementChanged();
               }
-              return yield* start(input, latest, caller?.recheck ?? recheckLocalCaller);
+              return yield* start(
+                input,
+                latest,
+                caller?.recheck ?? recheckLocalCaller,
+                beforeFirstTurn,
+              );
             }),
           );
         }),
@@ -2137,7 +2182,9 @@ const make = Effect.gen(function* () {
             Effect.map((reachable) => ({
               record,
               phase:
-                reachable || record.state !== "open" || inGrace ? record.lastPhase : ("stale" as const),
+                reachable || record.state !== "open" || inGrace
+                  ? record.lastPhase
+                  : ("stale" as const),
             })),
           );
         });
