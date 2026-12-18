@@ -4723,7 +4723,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       instanceEntries={providerInstanceEntries}
       keybindings={keybindings}
       modelOptionsByInstance={modelOptionsByInstance}
-      triggerClassName="h-[1.875rem] min-h-[1.875rem] max-w-full rounded-full px-2.5 text-[length:var(--fs-chip)]! font-medium text-(--text-2) data-popup-open:bg-(--selected)"
+      triggerClassName="h-[1.875rem] min-h-[1.875rem] max-w-full rounded-full px-2.5 text-[length:var(--fs-chip)]! font-normal text-(--text-2) data-popup-open:bg-(--selected)"
       terminalOpen={terminalOpen}
       open={isComposerModelPickerOpen}
       onOpenChange={setIsComposerModelPickerOpen}
@@ -5901,7 +5901,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             data-chat-composer-surface="true"
             data-chat-composer-mobile-collapsed={isComposerCollapsedMobile ? "true" : "false"}
             className={cn(
-              "rounded-[1.25rem] transition-[background-color] duration-200",
+              "rounded-(--r-composer) transition-[background-color] duration-200",
               isDragOverComposer ? "bg-accent/45 ring-1 ring-primary/70" : null,
               projectSelectionRequired ? "opacity-75" : null,
               composerProviderState.composerSurfaceClassName,
@@ -5950,6 +5950,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               }
               className={cn(
                 "relative px-[1.125rem] pb-2.5 pt-3.5",
+                !isComposerResting &&
+                  !isComposerApprovalState &&
+                  "@md/composer-surface:p-(--composer-pad)",
                 isComposerApprovalState && "pb-3 sm:pb-4",
                 isComposerCollapsedMobile && "hidden",
                 isComposerResting && "py-2 sm:py-2",

@@ -1397,7 +1397,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const renderItem = useCallback(
     ({ item }: { item: MessagesTimelineRow }) => (
       <div
-        className="mx-auto w-full min-w-0 max-w-(--msg-width) overflow-x-clip px-3 sm:px-7"
+        className="mx-auto box-content w-[calc(100%-1.5rem)] min-w-0 max-w-(--msg-width) overflow-x-clip px-3 sm:w-[calc(100%-2.5rem)] sm:px-5"
         data-timeline-root="true"
       >
         <TimelineRowContent row={item} />
