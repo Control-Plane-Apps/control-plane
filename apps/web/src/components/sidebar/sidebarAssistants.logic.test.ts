@@ -205,17 +205,14 @@ describe("orderAssistantModels", () => {
 
 describe("groupAgentRowsByManager", () => {
   const coordinator = ThreadId.make("coord");
-  const reply = (id: string, replyTo: string | null) =>
-    thread(id, {
-      latestTurn:
-        replyTo === null
-          ? null
-          : ({ turnId: `${id}-turn`, replyTo: ThreadId.make(replyTo) } as never),
-    });
-  const rows = (...threads: EnvironmentThreadShell[]) =>
+  const reply = (id: string, creator: string | null) => ({
+    ...thread(id),
+    ...(creator === null ? {} : { createdByThreadId: ThreadId.make(creator) }),
+  });
+  const rows = (...threads: ReturnType<typeof reply>[]) =>
     threads.map((entry) => ({ thread: entry, section: "active" as const }));
 
-  it("nests workers under the listed manager they report to", () => {
+  it("nests workers under the listed manager that created them", () => {
     const grouped = groupAgentRowsByManager(
       rows(reply("m", "coord"), reply("w1", "m"), reply("solo", null), reply("w2", "m")),
       coordinator,
@@ -233,6 +230,12 @@ describe("groupAgentRowsByManager", () => {
       coordinator,
     );
     expect(grouped.rows.map((row) => row.thread.id)).toEqual(["a", "b"]);
+    expect(grouped.workersByManagerId.size).toBe(0);
+  });
+
+  it("keeps every row flat while the server does not send the creator", () => {
+    const grouped = groupAgentRowsByManager(rows(reply("m", null), reply("w", null)), coordinator);
+    expect(grouped.rows.map((row) => row.thread.id)).toEqual(["m", "w"]);
     expect(grouped.workersByManagerId.size).toBe(0);
   });
 

@@ -136,28 +136,37 @@ export function settleableSelection<
   );
 }
 
-interface ManagedThreadLike {
-  readonly id: ThreadId;
-  readonly latestTurn: { readonly replyTo?: ThreadId | undefined } | null;
+/**
+ * The thread that created `thread`, when the server sends it. Today the
+ * thread list does not carry `createdByThreadId` (only thread.created has
+ * it), so this returns null and every agent stays a flat row. Kept as one
+ * reader, shared by name with mobile, so it can move to client-runtime.
+ */
+export function readCreatedByThreadId(thread: {
+  readonly createdByThreadId?: ThreadId | null | undefined;
+}): ThreadId | null {
+  return thread.createdByThreadId ?? null;
 }
 
 /**
- * Nests a Project's agents under the manager that sent them their work, so a
- * manager row can open to its workers. The thread list does not carry
- * `createdByThreadId`, so a worker is matched by the manager its latest turn
- * reports back to. Only managers listed in `rows` count, the coordinator is
- * never one (it manages the whole Project), and a worker of a worker joins
- * the top manager, keeping one level of nesting.
+ * Nests a Project's agents under the manager that created them, so a manager
+ * row can open to its workers. Only managers listed in `rows` count, the
+ * coordinator is never one (it manages the whole Project), and a worker of a
+ * worker joins the top manager, keeping one level of nesting.
  */
-export function groupAgentRowsByManager<R extends { readonly thread: ManagedThreadLike }>(
+export function groupAgentRowsByManager<
+  R extends {
+    readonly thread: Parameters<typeof readCreatedByThreadId>[0] & { readonly id: ThreadId };
+  },
+>(
   rows: readonly R[],
   coordinatorId: ThreadId | null,
 ): { readonly rows: R[]; readonly workersByManagerId: ReadonlyMap<ThreadId, R[]> } {
   const rowById = new Map(rows.map((row) => [row.thread.id, row]));
   const parentOf = (row: R): ThreadId | null => {
-    const replyTo = row.thread.latestTurn?.replyTo;
-    if (replyTo == null || replyTo === row.thread.id || replyTo === coordinatorId) return null;
-    return rowById.has(replyTo) ? replyTo : null;
+    const creator = readCreatedByThreadId(row.thread);
+    if (creator === null || creator === row.thread.id || creator === coordinatorId) return null;
+    return rowById.has(creator) ? creator : null;
   };
   const topManagerOf = (row: R): ThreadId | null => {
     let managerId = parentOf(row);
