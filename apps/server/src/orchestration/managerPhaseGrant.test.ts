@@ -607,11 +607,87 @@ for (const marker of [0, 1, 2, 3]) {
       yield* phases.stop(owner, "Stopped");
       assert.strictEqual(
         yield* phases.reason(next),
-        marker === 0 ? null : "Exclusive writer still active",
+        marker === 1 ? "Exclusive writer still active" : null,
       );
     }).pipe(Effect.provide(EngineLayer)),
   );
 }
+
+it.effect(
+  "a confirmed refusal after Stop releases the writer while accepted work stays exclusive",
+  () =>
+    Effect.gen(function* () {
+      yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      const phases = managerPhases(sql);
+      const owner = yield* bindLinked("owner");
+      const next = yield* bindLinked("next");
+      yield* sql`UPDATE manager_phases SET linked_route='claimed',linked_sent=1 WHERE request_id=${owner}`;
+      yield* phases.stop(owner, "Stopped");
+      assert.strictEqual(yield* phases.reason(next), "Exclusive writer still active");
+      yield* sql`UPDATE manager_phases SET linked_sent=2 WHERE request_id=${owner}`;
+      assert.isNull(yield* phases.reason(next));
+      const active = yield* bindLinked("active");
+      yield* sql`UPDATE manager_phases SET linked_route='active',linked_sent=1,accepted=1 WHERE request_id=${active}`;
+      yield* phases.stop(active, "Stopped");
+      assert.strictEqual(yield* phases.reason(next), "Exclusive writer still active");
+    }).pipe(Effect.provide(EngineLayer)),
+);
+
+it.effect(
+  "Stop after peer creation prevents the delayed first turn and frees the next writer",
+  () => {
+    const peer = makeFakePeer({ machineId: "b" });
+    const layer = RemoteAgentsLive.pipe(
+      Layer.provide(MemoryRemoteAgentStore),
+      Layer.provide(peer.layer),
+      Layer.provideMerge(EngineLayer),
+    );
+    return Effect.gen(function* () {
+      yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      const phases = managerPhases(sql);
+      const remote = yield* RemoteAgents;
+      const snapshots = yield* ProjectionSnapshotQuery;
+      const id = yield* bindLinked("created");
+      const inputs = offers(DateTime.toEpochMillis(yield* DateTime.now), 1, 0);
+      const pass = () =>
+        linkedBacklog(
+          sql,
+          {
+            placementInputs: () =>
+              Effect.succeed({ ...inputs, peerProjectIds: new Map([["b", "peer-project"]]) }),
+          },
+          {
+            ...remote,
+            start: (input, record, guard, beforeFirstTurn) =>
+              remote.start(
+                input,
+                record,
+                guard,
+                Effect.gen(function* () {
+                  yield* phases.stop(id, "Stopped").pipe(Effect.orDie);
+                  if (beforeFirstTurn) yield* beforeFirstTurn;
+                }),
+              ),
+          },
+          snapshots,
+          "home",
+          () => Effect.succeed(undefined),
+        );
+      yield* pass();
+      yield* pass();
+      assert.deepStrictEqual(
+        peer.commands.map((c) => c.type),
+        ["thread.create"],
+      );
+      assert.deepStrictEqual(yield* sql`SELECT stopped,linked_route FROM manager_phases`, [
+        { stopped: "Stopped", linked_route: null },
+      ]);
+      assert.isNull(yield* phases.reason(yield* bindLinked("next")));
+    }).pipe(Effect.provide(layer));
+  },
+);
 
 it.effect("Stop during context loading releases the claim before reservation", () => {
   const peer = makeFakePeer({ machineId: "b" });
