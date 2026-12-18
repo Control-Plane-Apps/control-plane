@@ -234,6 +234,12 @@ import { AgentsPanel } from "./AgentsPanel";
 import { SchedulesPanel } from "./schedules/SchedulesPanel";
 import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
 import { DecisionDeckSlot } from "./status/DecisionDeck";
+import { AgentSummary } from "./status/AgentSummary";
+import {
+  agentSummaryChanges,
+  agentSummaryPullRequest,
+  agentSummarySubagents,
+} from "@t3tools/client-runtime/state/projectSummary";
 import { ComposerReplyBar } from "./chat/ComposerReplyBar";
 import { setComposerReply, clearComposerReply } from "./chat/composerReplyContext";
 import {
@@ -4809,9 +4815,13 @@ export default function ChatView(props: ChatViewProps) {
   // Overview (Needs you, Working on, Today) is the Assistant's; Status is a
   // coordinator's own board, or in the Assistant a picker over every Project's.
   const overviewSurfaceAvailable = globalAssistantChrome !== null;
+  // Any other agent thread gets its own Summary (changes, pull request, subagents).
+  const agentSummaryAvailable =
+    isServerThread && assistantRole !== "coordinator" && globalAssistantChrome === null;
   const statusSurfaceAvailable =
-    serverConfig?.environment.capabilities.projectStatus === true &&
-    (statusBoardEnabled || globalAssistantChrome !== null);
+    agentSummaryAvailable ||
+    (serverConfig?.environment.capabilities.projectStatus === true &&
+      (statusBoardEnabled || globalAssistantChrome !== null));
   const addOverviewSurface = useCallback(() => {
     if (activeThreadRef && overviewSurfaceAvailable) {
       useRightPanelStore.getState().open(activeThreadRef, "overview");
@@ -10337,6 +10347,15 @@ export default function ChatView(props: ChatViewProps) {
       (globalAssistantChrome?.overview ?? null)
     ) : renderedRightPanelSurface?.kind === "status" && globalAssistantChrome ? (
       globalAssistantChrome.statusBoard
+    ) : renderedRightPanelSurface?.kind === "status" && agentSummaryAvailable ? (
+      <AgentSummary
+        changes={agentSummaryChanges(gitStatusQuery.data ?? null)}
+        pullRequest={agentSummaryPullRequest(visiblePullRequests)}
+        subagents={agentSummarySubagents(agentPanelModel)}
+        onOpenChanges={isGitRepo ? addDiffSurface : null}
+        onOpenPullRequest={pullRequestsSurfaceAvailable ? addPullRequestsSurface : null}
+        onOpenSubagents={addAgentsSurface}
+      />
     ) : renderedRightPanelSurface?.kind === "status" && activeThreadRef ? (
       <ProjectStatusPanel
         threadRef={activeThreadRef}

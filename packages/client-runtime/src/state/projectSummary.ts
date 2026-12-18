@@ -7,6 +7,7 @@ import {
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
 
+import type { AgentPanelModel, RuntimeSubagentStatus } from "./subagentRuntime.ts";
 import { resolveSidebarThreadStatus } from "./threadStatus.ts";
 
 // Pure presentation for a Project's Summary (desktop right panel and iPhone).
@@ -227,4 +228,69 @@ export function summaryAgents<T extends SummaryAgentShell>(
     }
   }
   return { working, finished };
+}
+
+// Summary on an agent thread: its changes, its pull request and its subagents.
+
+/** The branch and how many files have uncommitted changes, or null with neither. */
+export function agentSummaryChanges(
+  status: {
+    readonly refName: string | null;
+    readonly workingTree: { readonly files: ReadonlyArray<unknown> };
+  } | null,
+): { readonly branch: string | null; readonly fileCount: number } | null {
+  if (status === null) return null;
+  const fileCount = status.workingTree.files.length;
+  if (status.refName === null && fileCount === 0) return null;
+  return { branch: status.refName, fileCount };
+}
+
+/**
+ * The pull request an agent thread is working on: its newest active link,
+ * else its newest one. Pending checks read "Checks running".
+ */
+export function agentSummaryPullRequest(
+  links: ReadonlyArray<ThreadPullRequestLink>,
+): (SummaryPullRequest & { readonly detail: string }) | null {
+  const all = summaryPullRequests([{ pullRequests: links }]);
+  const pick = all.find((pullRequest) => pullRequest.active) ?? all[0];
+  if (pick === undefined) return null;
+  const link = links.find(
+    (candidate) => `${candidate.host}/${candidate.repository}#${candidate.number}` === pick.key,
+  );
+  const checksRunning =
+    pick.active && pick.label === "Open" && link?.snapshot?.checksState === "pending";
+  return { ...pick, detail: checksRunning ? "Checks running" : pick.label };
+}
+
+export type AgentSummarySubagentState = "working" | "done" | "failed" | "stopped";
+
+export interface AgentSummarySubagent {
+  readonly id: string;
+  readonly title: string;
+  readonly state: AgentSummarySubagentState;
+}
+
+const SUBAGENT_STATE: Record<RuntimeSubagentStatus, AgentSummarySubagentState> = {
+  pending: "working",
+  running: "working",
+  waiting: "working",
+  idle: "done",
+  completed: "done",
+  failed: "failed",
+  cancelled: "stopped",
+  interrupted: "stopped",
+};
+
+/** Direct subagents and workflows, one row each, working ones first in spawn order. */
+export function agentSummarySubagents(
+  model: Pick<AgentPanelModel, "directAgents" | "workflows">,
+): ReadonlyArray<AgentSummarySubagent> {
+  const rows = [...model.workflows.map((group) => group.workflow), ...model.directAgents]
+    .sort((left, right) => left.firstSeenAt.localeCompare(right.firstSeenAt))
+    .map((agent) => ({ id: agent.id, title: agent.title, state: SUBAGENT_STATE[agent.status] }));
+  return [
+    ...rows.filter((row) => row.state === "working"),
+    ...rows.filter((row) => row.state !== "working"),
+  ];
 }
