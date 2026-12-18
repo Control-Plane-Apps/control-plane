@@ -69,6 +69,9 @@ class ProjectMoveDataError extends Data.TaggedError("ProjectMoveDataError")<{
 }> {}
 const fail = (message: string) => new ProjectMoveDataError({ message });
 type LinkedAgent = ProjectMoveBundle["agents"][number];
+const heldChildCandidate = (record: LinkedAgent) =>
+  !!record.firstMessageId && isMoveWaitCandidate(record);
+
 // The worker must separately prove the original grant and confirm settlement.
 export const checkManagerForwarding = (agents: readonly LinkedAgent[]) =>
   agents.some(
@@ -79,7 +82,12 @@ export const checkManagerForwarding = (agents: readonly LinkedAgent[]) =>
         record.waitId != null ||
         record.archiveConfirmed ||
         !record.placementOrigin ||
-        agents.some((child) => child.creatorThreadId === record.threadId && child.state === "open")),
+        agents.some(
+          (child) =>
+            child.creatorThreadId === record.threadId &&
+            child.state === "open" &&
+            !heldChildCandidate(child),
+        )),
   )
     ? Effect.fail(
         fail("Cannot move a settled linked manager with an unresolved route, hold or open child."),
@@ -111,7 +119,7 @@ function isManagedChild(
     record.endedAt === null &&
     manager?.manager === true &&
     ((manager.state === "open" && manager.endedAt === null) ||
-      (record.unstartedMove === true && manager.state === "settled")) &&
+      (manager.state === "settled" && (record.unstartedMove === true || heldChildCandidate(record)))) &&
     (!record.creatorPlacement ||
       (record.creatorPlacement.createdAt === manager.createdAt &&
         record.creatorPlacement.peerCreatedAt === (manager.peerCreatedAt ?? manager.createdAt) &&

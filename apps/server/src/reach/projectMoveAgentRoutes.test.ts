@@ -534,6 +534,12 @@ const exerciseMove = (firstOffice: string, nextOffice: string, awake: boolean) =
           inFlight: null,
           queuedSends: [],
         });
+        expect(
+          yield* guest.sql`SELECT 1 FROM worker_return_routes WHERE thread_id=${settled}`,
+        ).toEqual([]);
+        expect(
+          yield* src.sql`SELECT 1 FROM project_move_agent_relays WHERE thread_id=${settled}`,
+        ).toEqual([]);
         const reply = {
           threadId: worker,
           projectId: workerProject,

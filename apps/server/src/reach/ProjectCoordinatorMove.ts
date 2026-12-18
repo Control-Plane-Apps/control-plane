@@ -728,7 +728,8 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                     "The active Project changed during rollback preflight. Retry.",
                   );
                 yield* data.bindReturnFiles(projectId, moveId, bundle);
-                return { bundle, digest, req, encoded: yield* encodeBackup(bundle) };
+                const terminal = yield* verifyWorkers(reach, req.workers.filter((worker) => worker.wait));
+                return { bundle, digest, req, terminal, encoded: yield* encodeBackup(bundle) };
               }),
             );
             if (captured._tag === "Failure") {
@@ -738,7 +739,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
               return { phase: "active", detail: captured.failure.message };
             }
             const snapshot = captured.success;
-            yield* rememberWorkerRoutes(sql, projectId, moveId, self, snapshot.bundle.agents);
+            yield* rememberWorkerRoutes(sql, projectId, moveId, self, snapshot.bundle.agents, snapshot.terminal);
             yield* sql`UPDATE project_move_receipts SET phase='returning', digest=${snapshot.digest},
               return_bundle=${snapshot.encoded}, requirements=${yield* encodeRequirements(snapshot.req)} WHERE project_id=${projectId} AND move_id=${moveId}`;
             return {
@@ -943,7 +944,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                 return yield* refusal(
                   "An agent already relies on another former home. Reconcile its route before moving again.",
                 );
-              yield* verifyWorkers(reach, req.workers);
+              const terminal = yield* verifyWorkers(reach, req.workers);
 
               const moveId = input.moveId ?? (yield* cryptoService.randomUUIDv4);
               const previous =
@@ -1018,7 +1019,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                     requirements: yield* encodeRequirements(req),
                   };
                   yield* insert(record);
-                  yield* rememberWorkerRoutes(sql, id, moveId, self, backup.agents);
+                  yield* rememberWorkerRoutes(sql, id, moveId, self, backup.agents, terminal);
                   return record;
                 }),
               );
