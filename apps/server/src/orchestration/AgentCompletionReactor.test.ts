@@ -3,6 +3,11 @@ import * as FileSystem from "effect/FileSystem";
 import { backupDatabaseOnce, restoreDatabaseBackup } from "../serviceLauncher.ts";
 import { livePhaseDelivery } from "./managerPhaseDelivery.ts";
 import { managerPhases, phasePrefix } from "./managerPhases.ts";
+import {
+  makeAdmissionRefill,
+  makeCapacityPublications,
+  CapacityPublications,
+} from "../agentMachines/admissionRefill.ts";
 import { AgentAdmission } from "../agentMachines/admission.ts";
 import {
   REACH_RESULT_ACTIVITY_KIND,
@@ -491,84 +496,105 @@ const A = (id: string) => ThreadId.make(id);
 
 describe("AgentCompletionReactor", () => {
   it.effect(
-    "retries a ready worker once after reactor restart and leaves a held sibling pending",
-    () => {
-      let available = false;
-      const reason = "Insufficient memory for the next worker";
-      const admission = Layer.mock(AgentAdmission)({
-        refill: { notify: Effect.void, retry: (attempt) => attempt },
-        inspect: () =>
-          Effect.sync(() =>
-            available
-              ? {
-                  offer: { environmentId: "local", expiresAt: 9999999999999, headroom: 1 },
-                  peak: { bytes: 1, millicores: 1 },
-                }
-              : { reason },
-          ),
-        reserve: () => Effect.succeed(() => Effect.succeed(null)),
-        reconcile: () => Effect.succeed(false),
-      });
-      return Effect.gen(function* () {
-        const f = yield* makeFixture;
-        const phases = managerPhases(yield* SqlClient.SqlClient);
-        const manager = A("manager");
-        yield* f.createProject;
-        yield* f.createThread(manager, "Manager", { pinned: true, createdBy: COORDINATOR });
-        const assign = (assignmentId: string, action: string) =>
-          Effect.gen(function* () {
-            const nextWorkerId = A(assignmentId);
-            yield* f.createThread(nextWorkerId, assignmentId, { createdBy: manager });
-            const id = yield* phases.approve({
-              projectId: PROJECT,
-              managerId: manager,
-              coordinatorId: COORDINATOR,
-              destinationId: "local",
-              decisionId: "decision",
-              assignmentId,
-              phaseId: "verify",
-              action,
-              nextWorkerId,
-              results: [],
-            });
-            assert.ok(id);
-            const bound = yield* phases.bind(id, PROJECT, nextWorkerId, action, {
-              kind: "agent",
-              threadId: manager,
-              threadTitle: "Manager",
-              replyPath: [manager],
-              replyTo: manager,
-            });
-            assert.strictEqual(bound, true);
-            return id;
-          });
-        const held = yield* assign("sibling", "Verify reports");
-        yield* phases.hold(held, "Awaiting approval");
-        const id = yield* assign("ready", "Verify exports");
-        const blocker = (requestId: MessageId) =>
-          phases
-            .waiting(PROJECT)
-            .pipe(Effect.map((rows) => rows.find((row) => row.request_id === requestId)?.blocker));
-
-        yield* f.withReactor((drain) => drain);
-        assert.strictEqual(yield* blocker(id), reason);
-        assert.strictEqual(yield* f.turnStartsOf(id), 0);
-        yield* f.withReactor((drain) =>
-          Effect.gen(function* () {
-            assert.strictEqual(yield* blocker(id), reason);
-            assert.strictEqual(yield* f.turnStartsOf(id), 0);
-            available = true;
-            yield* TestClock.adjust("5 seconds");
-            yield* drain;
-            assert.strictEqual(yield* f.turnStartsOf(id), 1);
-          }),
+    "refills ready workers across managers once after restart and preserves Stop and holds",
+    () =>
+      Effect.gen(function* () {
+        let available = false;
+        const reason = "Insufficient memory for the next worker";
+        const publications = yield* makeCapacityPublications;
+        const refill = yield* makeAdmissionRefill.pipe(
+          Effect.provideService(CapacityPublications, publications),
         );
-        yield* f.withReactor((drain) => drain);
-        assert.strictEqual(yield* f.turnStartsOf(id), 1);
-        assert.strictEqual(yield* blocker(held), "Awaiting approval");
-        assert.strictEqual(yield* f.turnStartsOf(held), 0);
-      }).pipe(Effect.provide(BaseEngineLayer.pipe(Layer.provideMerge(admission))));
-    },
+        const admission = Layer.mock(AgentAdmission)({
+          refill,
+          inspect: () =>
+            Effect.sync(() =>
+              available
+                ? {
+                    offer: { environmentId: "local", expiresAt: 9999999999999, headroom: 1 },
+                    peak: { bytes: 1, millicores: 1 },
+                  }
+                : { reason },
+            ),
+          reserve: () => Effect.succeed(() => Effect.succeed(null)),
+          reconcile: () => Effect.succeed(false),
+        });
+        return yield* Effect.gen(function* () {
+          const f = yield* makeFixture;
+          const phases = managerPhases(yield* SqlClient.SqlClient);
+          const manager = A("manager");
+          yield* f.createProject;
+          yield* f.createThread(manager, "Manager", { pinned: true, createdBy: COORDINATOR });
+          const assign = (assignmentId: string, action: string, managerId = manager) =>
+            Effect.gen(function* () {
+              const nextWorkerId = A(assignmentId);
+              yield* f.createThread(nextWorkerId, assignmentId, { createdBy: managerId });
+              const id = yield* phases.approve({
+                projectId: PROJECT,
+                managerId,
+                coordinatorId: COORDINATOR,
+                destinationId: "local",
+                decisionId: "decision",
+                assignmentId,
+                phaseId: "verify",
+                action,
+                nextWorkerId,
+                results: [],
+              });
+              assert.ok(id);
+              const bound = yield* phases.bind(id, PROJECT, nextWorkerId, action, {
+                kind: "agent",
+                threadId: managerId,
+                threadTitle: "Manager",
+                replyPath: [managerId],
+                replyTo: managerId,
+              });
+              assert.strictEqual(bound, true);
+              return id;
+            });
+          const held = yield* assign("sibling", "Verify reports");
+          yield* phases.hold(held, "Awaiting approval");
+          const id = yield* assign("ready", "Verify exports");
+          const other = A("other-manager");
+          yield* f.createThread(other, "Other", { pinned: true, createdBy: COORDINATOR });
+          const sibling = yield* assign("ready-other", "Check files", other);
+          const stopped = yield* assign("stopped", "Do not run", other);
+          yield* phases.stop(stopped, "Stopped");
+          const blocker = (requestId: MessageId) =>
+            phases
+              .waiting(PROJECT)
+              .pipe(
+                Effect.map((rows) => rows.find((row) => row.request_id === requestId)?.blocker),
+              );
+
+          yield* f.withReactor((drain) => drain);
+          assert.strictEqual(yield* blocker(id), reason);
+          assert.strictEqual(yield* f.turnStartsOf(id), 0);
+          yield* f.withReactor((drain) =>
+            Effect.gen(function* () {
+              assert.strictEqual(yield* blocker(id), reason);
+              assert.strictEqual(yield* f.turnStartsOf(id), 0);
+              yield* refill.notify;
+              yield* drain;
+              assert.strictEqual(yield* f.turnStartsOf(sibling), 0);
+              available = true;
+              yield* Effect.all([publications.published, refill.notify], {
+                concurrency: "unbounded",
+              });
+              yield* drain;
+              assert.strictEqual(yield* f.turnStartsOf(sibling), 1);
+              assert.strictEqual(yield* f.turnStartsOf(stopped), 0);
+              yield* refill.notify;
+              yield* drain;
+              assert.strictEqual(yield* f.turnStartsOf(id), 1);
+            }),
+          );
+          yield* f.withReactor((drain) => drain);
+          assert.strictEqual(yield* f.turnStartsOf(id), 1);
+          assert.strictEqual(yield* blocker(held), "Awaiting approval");
+          assert.strictEqual(yield* f.turnStartsOf(held), 0);
+        }).pipe(Effect.provide(BaseEngineLayer.pipe(Layer.provideMerge(admission))));
+      }),
   );
 
   it.effect(
