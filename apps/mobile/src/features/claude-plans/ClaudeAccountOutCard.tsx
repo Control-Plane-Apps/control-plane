@@ -1,0 +1,84 @@
+import { useState } from "react";
+import { Pressable, View, type StyleProp, type ViewStyle } from "react-native";
+
+import { AppText as Text } from "../../components/AppText";
+import { claudeOutSuggestion, shortDuration } from "../usage/usageMeter";
+import { useMinuteClock, useUsageMeter } from "../usage/useUsageMeter";
+import { AccountSwitchToastHost } from "./accountSwitchToast";
+import { AccountsSheet } from "./AccountsSheet";
+
+/**
+ * Shown above a Claude thread's composer while the Claude plan Projects run on
+ * is out: when it comes back, a one-tap switch to the plan with the most left,
+ * and the full Accounts sheet. Renders nothing otherwise, including for
+ * threads on other providers and when there is only one Claude plan.
+ */
+export function ClaudeAccountOutCard(props: {
+  /** The thread's provider driver; the card only appears for `claudeAgent`. */
+  readonly providerDriver: string | null | undefined;
+  readonly style?: StyleProp<ViewStyle>;
+}) {
+  const { providers, plans } = useUsageMeter();
+  const now = useMinuteClock();
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const suggestion = props.providerDriver === "claudeAgent" ? claudeOutSuggestion(providers) : null;
+  const alternative = suggestion?.alternative ?? null;
+  return (
+    <>
+      {suggestion ? (
+        <View
+          accessibilityRole="alert"
+          className="gap-3.5 rounded-[28px] border border-border-subtle bg-card pt-[17px] pr-3 pb-3 pl-[18px]"
+          style={props.style}
+        >
+          <View className="flex-row flex-wrap items-baseline gap-2">
+            <Text className="text-[17px] leading-[23px] font-t3-semibold text-foreground">
+              Claude {suggestion.out.label} is out
+            </Text>
+            {suggestion.out.resetsAt !== null ? (
+              <Text className="text-[15px] leading-[23px] text-foreground-muted">
+                Resets in {shortDuration(suggestion.out.resetsAt - now)}
+              </Text>
+            ) : null}
+          </View>
+          <View className="flex-row flex-wrap items-center gap-1">
+            {alternative?.planAccountId ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityHint="Projects switch to this Claude account"
+                disabled={plans.pending}
+                className="h-11 justify-center rounded-full bg-foreground px-[18px] active:opacity-80"
+                onPress={() => plans.choose("projects", alternative.planAccountId!, true)}
+              >
+                <Text className="text-base leading-5 font-t3-medium text-screen">
+                  Use {alternative.label}, {alternative.remaining}% left
+                </Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              className="h-11 justify-center rounded-full px-3 active:opacity-60"
+              onPress={() => setSheetOpen(true)}
+            >
+              <Text className="text-base leading-5 font-t3-medium text-foreground-secondary">
+                All accounts
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+      {sheetOpen ? (
+        <AccountsSheet
+          providers={providers}
+          pending={plans.pending}
+          onChooseClaude={(accountId) => {
+            plans.choose("projects", accountId, true);
+            setSheetOpen(false);
+          }}
+          onClose={() => setSheetOpen(false)}
+        />
+      ) : null}
+      <AccountSwitchToastHost />
+    </>
+  );
+}
