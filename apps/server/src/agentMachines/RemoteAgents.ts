@@ -1848,7 +1848,8 @@ const make = Effect.gen(function* () {
         !current?.stoppingAt ||
         current.stoppingAt !== record.stoppingAt ||
         current.inFlight ||
-        current.handoff
+        current.handoff ||
+        current.waitId
       )
         return;
       if ((yield* peerIdleOrGone(current)) !== true) return;

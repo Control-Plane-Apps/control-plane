@@ -2187,7 +2187,12 @@ describe("stuck linked agents", () => {
     Effect.gen(function* () {
       const h = yield* setup();
       yield* h.seedRecord(held);
-      expect((yield* Effect.flip(h.settle({ agent: "remote-1" })))._tag).toBe("AgentBusyError");
+      // An outage hold is rechecked on the machine, which no longer has the thread.
+      expect(yield* Effect.flip(h.settle({ agent: "remote-1" }))).toMatchObject({
+        _tag: "AgentToolFailedError",
+        detail: expect.stringContaining("busy or on hold"),
+      });
+      expect((yield* h.records)[0]).toMatchObject({ state: "open", waitId: "remote-1:1" });
       h.peer.state.reachable = false;
       expect(yield* h.settle({ agent: "remote-1", dismiss: true })).toEqual({
         threadId: "remote-1",
