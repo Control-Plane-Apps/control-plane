@@ -33,6 +33,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import { AgentMachinesLive, agentMachineSecretName } from "../agentMachines/AgentMachines.ts";
 import { linkTokenSubject } from "../agentMachines/linkToken.ts";
+import { MISS_SPACING_MS } from "../agentMachines/linkLiveness.ts";
 import { AGENT_MACHINE_PROTOCOL_VERSION } from "../agentMachines/AgentMachineClient.ts";
 import * as Auth from "../auth/EnvironmentAuth.ts";
 import * as Secrets from "../auth/ServerSecretStore.ts";
@@ -573,8 +574,11 @@ it.live("reports a transferred manager's completion once across reconnect", () =
       yield* fixture.setSession(manager, "running", turnId);
       const url = addresses.get(guest.machine)!;
       addresses.delete(guest.machine);
-      // The link is judged down after three consecutive misses, then the outage starts.
-      for (let miss = 0; miss < 3; miss++) yield* (yield* dst.bridge).pollOnce;
+      // The link is judged down after three consecutive misses, counted at most one per spacing.
+      for (let miss = 0; miss < 3; miss++) {
+        if (miss > 0) yield* Effect.sleep(MISS_SPACING_MS);
+        yield* (yield* dst.bridge).pollOnce;
+      }
       expect(Option.getOrThrow(yield* dst.store.get(manager)).unreachableSince).toBeTruthy();
       yield* fixture.dispatch({
         type: "thread.message.assistant.delta",
