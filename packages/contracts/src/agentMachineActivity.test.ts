@@ -16,6 +16,16 @@ const job = {
 };
 
 describe("machine activity", () => {
+  it("requires phase identity on simultaneous waits for one assignment", () => {
+    const wait = { projectId: "project", assignmentId: "build", measurement: "CPU busy" };
+    const capacityWaits = ["lint", "compile"].map((phaseId) => ({ ...wait, phaseId }));
+    expect(decodeActivity({ ...report, capacityWaits }).capacityWaits).toEqual(capacityWaits);
+    expect(() => decodeActivity({ ...report, capacityWaits: [wait] })).toThrow();
+    expect(() =>
+      decodeActivity({ ...report, capacityWaits: [{ ...wait, phaseId: "" }] }),
+    ).toThrow();
+  });
+
   it("keeps legacy status and unknown job lists distinct from an empty list", () => {
     expect(decodeStatus(status)).toStrictEqual(status);
     expect(decodeActivity(report)).not.toHaveProperty("jobs");

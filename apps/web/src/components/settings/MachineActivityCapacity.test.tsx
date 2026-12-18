@@ -292,10 +292,16 @@ it("keeps capacity waits separate from running jobs and ages scheduled checks wi
       {
         projectId: "atlas",
         assignmentId: "compile",
+        phaseId: "bundle",
         measurement: "Available 512 MiB, needs 768 MiB",
         nextCheckAt,
       },
-      { projectId: "beta", assignmentId: "compile", measurement: "Windows sample is 90 s old" },
+      {
+        projectId: "beta",
+        assignmentId: "compile",
+        phaseId: "lint",
+        measurement: "Windows sample is 90 s old",
+      },
     ],
   };
   update(snapshot);
@@ -304,10 +310,10 @@ it("keeps capacity waits separate from running jobs and ages scheduled checks wi
   expect(report()).not.toContain("No reason for inactivity");
   expect(rows()).toEqual([
     expect.stringContaining(
-      `Project atlas · compileAvailable 512 MiB, needs 768 MiBNext automatic check ${new Date(nextCheckAt).toLocaleString()}`,
+      `Project atlas · compile · bundleAvailable 512 MiB, needs 768 MiBNext automatic check ${new Date(nextCheckAt).toLocaleString()}`,
     ),
     expect.stringContaining(
-      "Project beta · compileWindows sample is 90 s oldNext automatic check unknown",
+      "Project beta · compile · lintWindows sample is 90 s oldNext automatic check unknown",
     ),
   ]);
   act(() => vi.advanceTimersByTime(10_000));
@@ -318,4 +324,22 @@ it("keeps capacity waits separate from running jobs and ages scheduled checks wi
   expect(rows()).toEqual([]);
   update({ ...snapshot, reportedAt: new Date().toISOString(), capacityWaits: [] });
   expect(report()).not.toContain("Waiting for capacity");
+});
+
+it("preserves each waiting phase when one assignment reorders and drains", () => {
+  const project = { projectId: "atlas", assignmentId: "publish" };
+  const linux = { ...project, phaseId: "linux", measurement: "Waiting for memory" };
+  const mac = { ...project, phaseId: "mac", measurement: "Waiting for CPU" };
+  const snapshot = { reportedAt, agents: [], jobs: [] };
+  update({ ...snapshot, capacityWaits: [linux, mac] });
+  const [first, second] = renderer.root.findAllByType("li");
+  expect(rows()).toEqual([
+    expect.stringContaining("Project atlas · publish · linuxWaiting for memory"),
+    expect.stringContaining("Project atlas · publish · macWaiting for CPU"),
+  ]);
+  update({ ...snapshot, capacityWaits: [mac, linux] });
+  expect(renderer.root.findAllByType("li")[0]).toBe(second);
+  expect(renderer.root.findAllByType("li")[1]).toBe(first);
+  update({ ...snapshot, capacityWaits: [linux] });
+  expect(rows()).toEqual([expect.stringContaining("linuxWaiting for memory")]);
 });

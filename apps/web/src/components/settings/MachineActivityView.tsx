@@ -358,9 +358,9 @@ export function MachineActivityView({
                 </h5>
                 <ul className="space-y-1">
                   {report.capacityWaits.map((wait) => (
-                    <li key={JSON.stringify([wait.projectId, wait.assignmentId])}>
+                    <li key={JSON.stringify([wait.projectId, wait.assignmentId, wait.phaseId])}>
                       <p>
-                        Project {wait.projectId} · {wait.assignmentId}
+                        Project {wait.projectId} · {wait.assignmentId} · {wait.phaseId}
                       </p>
                       <p className="text-warning">{wait.measurement}</p>
                       <p className="text-muted-foreground">

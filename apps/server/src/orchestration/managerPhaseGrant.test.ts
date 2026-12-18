@@ -428,7 +428,12 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
     yield* pass();
     const report = linkedWaits.read(sql, "a", new Map([[PROJECT, "peerA"]]));
     assert.deepStrictEqual(yield* report, [
-      { projectId: PROJECT, assignmentId: grant.assignmentId, measurement: "Memory shortfall" },
+      {
+        projectId: PROJECT,
+        assignmentId: grant.assignmentId,
+        phaseId: grant.phaseId,
+        measurement: "Memory shortfall",
+      },
     ]);
     assert.deepStrictEqual(yield* linkedWaits.read(sql, "a", new Map([[PROJECT, "peerB"]])), []);
     assert.deepStrictEqual(

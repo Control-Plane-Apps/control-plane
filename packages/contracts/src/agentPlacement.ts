@@ -284,6 +284,7 @@ export type AgentMachineTurnover = typeof AgentMachineTurnover.Type;
 export const AgentCapacityWait = Schema.Struct({
   projectId: JobText,
   assignmentId: JobText,
+  phaseId: JobText,
   measurement: JobText,
   nextCheckAt: Schema.optionalKey(ActivityTime),
 });
