@@ -75,11 +75,14 @@ function createWindow(windows: ReturnType<typeof createUiWindows>) {
   return {
     send,
     url: () => new URL(url),
+    setRoute: (hash: string) => {
+      url = new URL(hash, url).href;
+    },
     nextLoad: () => new Promise<void>((resolve) => navigations.once("loaded", resolve)),
     check: () => invoke(UI_CHECK),
     activate: (revision: string) => invoke(UI_ACTIVATE, revision),
-    receipt: (phase: string) =>
-      ipc.emit(UI_HEALTH, event, new URL(url).searchParams.get("__uiTicket"), phase),
+    receipt: (phase: string, source = new URL(url), nonce?: string) =>
+      ipc.emit(UI_HEALTH, event, source.searchParams.get("__uiTicket"), phase, nonce),
     close: () => contents.emit("destroyed"),
   };
 }
@@ -167,6 +170,44 @@ describe("signed UI selection", () => {
     expect(await (await open()).candidate()).toBeNull();
     window.close();
   });
+  it("bounds responsive auth waits without quarantining a candidate or looping on fallback", async () => {
+    const { open, stage } = await fixture();
+    const loader = await open();
+    vi.useFakeTimers();
+    const previous = await stage(1);
+    loader.pin(previous);
+    await loader.healthy(previous);
+    const windows = createUiWindows(loader);
+    const window = createWindow(windows);
+    window.receipt("rendered");
+    window.receipt("connected");
+    const candidate = await stage(2);
+    window.setRoute("#/thread/keep-checkpoint");
+    expect(window.activate(await window.check())).toBe(true);
+    const trial = window.url();
+    window.receipt("auth-wait");
+    await vi.advanceTimersByTimeAsync(149_999);
+    expect(window.send).toHaveBeenCalledTimes(4);
+    expect(window.url().href).toBe(trial.href);
+    await vi.advanceTimersByTimeAsync(1);
+    const fallback = window.url();
+    expect(fallback.hash).toBe("#/thread/keep-checkpoint");
+    expect(fallback.searchParams.get("__uiTicket")).not.toBe(trial.searchParams.get("__uiTicket"));
+    expect((await windows.serve(fallback))?.bytes?.toString()).toContain("build1");
+    window.receipt("auth-wait");
+    window.receipt("responsive", trial, window.send.mock.calls.at(-1)?.[1]);
+    window.receipt("auth-settled", trial);
+    window.receipt("rendered", trial);
+    window.receipt("connected", trial);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(window.url().href).toBe(fallback.href);
+    expect(await window.check()).toBeNull();
+    await loader.drain();
+    const restarted = await open();
+    expect(restarted.current()).toBe(previous);
+    expect(await restarted.candidate()).toBe(candidate);
+    window.close();
+  });
   it("rolls back a frozen auth wait even after duplicate wait and invalid probe receipts", async () => {
     const { open, stage } = await fixture();
     const loader = await open();
@@ -196,7 +237,7 @@ describe("signed UI selection", () => {
     await stage(1);
     window.activate(await window.check());
     window.receipt("rendered");
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(180_000);
     expect(loader.current()).toBeNull();
     expect((await loader.candidate())?.revision).toBe("build1");
     window.close();

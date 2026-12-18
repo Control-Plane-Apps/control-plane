@@ -3,6 +3,9 @@ import type { IpcMainEvent, IpcMainInvokeEvent, WebContents } from "electron";
 import { UI_ACTIVATE, UI_CHECK, UI_HEALTH, UI_PROBE } from "../ipc/channels.ts";
 import type { openUiLoader, VerifiedUi } from "./DesktopUiLoader.ts";
 
+// A responsive renderer can still be stuck waiting for authentication.
+const TRIAL_MOUNT_LIMIT_MS = 150_000;
+
 type Loader = Awaited<ReturnType<typeof openUiLoader>>;
 
 export function createUiWindows(loader: Loader) {
@@ -17,6 +20,7 @@ export function createUiWindows(loader: Loader) {
     let connected = false;
     let waiting = false;
     let probe: string | undefined;
+    let trialDeadline: ReturnType<typeof setTimeout> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     function trusted(event: IpcMainEvent | IpcMainInvokeEvent) {
@@ -48,6 +52,7 @@ export function createUiWindows(loader: Loader) {
     }
 
     function clear() {
+      clearTimeout(trialDeadline);
       endWait();
       tickets.delete(ticket);
       ticket = "";
@@ -100,7 +105,15 @@ export function createUiWindows(loader: Loader) {
     contents.ipc.handle(UI_ACTIVATE, (event, revision: unknown) => {
       if (!trusted(event) || !offered || revision !== offered.revision || !loader.eligible(offered))
         return false;
-      navigate(offered, contents.getURL());
+      const location = contents.getURL();
+      const trial = offered;
+      navigate(trial, location);
+      // Only an explicit activation starts this deadline. An outage can also
+      // affect the fallback, so never repeat the switch or quarantine on time alone.
+      trialDeadline = setTimeout(() => {
+        const verified = loader.current();
+        navigate(verified?.revision === trial.revision ? null : verified, location, true);
+      }, TRIAL_MOUNT_LIMIT_MS);
       return true;
     });
     contents.ipc.on(UI_HEALTH, (event, receipt: unknown, phase: unknown, nonce: unknown) => {
@@ -124,6 +137,7 @@ export function createUiWindows(loader: Loader) {
       }
       // A rendered offline window is usable. Only render failure has a deadline.
       if (phase === "rendered") {
+        clearTimeout(trialDeadline);
         endWait();
         rendered = true;
       }
