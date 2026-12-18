@@ -1,7 +1,7 @@
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { statusKindSince, type AssistantStatusBoard, type ProjectStatus } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { ChevronRightIcon } from "lucide-react";
+import { ChevronRightIcon } from "~/icons";
 import { type ReactNode, useId, useState, useMemo } from "react";
 
 import { cn } from "~/lib/utils";

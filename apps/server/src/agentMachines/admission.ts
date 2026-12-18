@@ -1,4 +1,8 @@
-import { HostProcessEnvironment, HostProcessHostname, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import {
+  HostProcessEnvironment,
+  HostProcessHostname,
+  HostProcessPlatform,
+} from "@t3tools/shared/hostProcess";
 import {
   AgentExecutionCapabilities,
   AgentWorkloadEstimate,
@@ -162,6 +166,17 @@ const decodeCreationMetadata = Schema.decodeUnknownEffect(
   ),
 );
 
+function peakDemand(previous?: Demand, next?: Demand): Demand {
+  return {
+    bytes: Math.max(initialDemand.bytes, previous?.bytes ?? 0, next?.bytes ?? 0),
+    millicores: Math.max(
+      initialDemand.millicores,
+      previous?.millicores ?? 0,
+      next?.millicores ?? 0,
+    ),
+  };
+}
+
 export const makeAdmission = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const refill = yield* makeAdmissionRefill;
@@ -182,10 +197,11 @@ export const makeAdmission = Effect.gen(function* () {
   const observed = new Map<string, Demand>();
   const checkCapacity = (
     projectId: string,
-    estimate?: AgentWorkloadEstimate | typeof resources.Type,
+    estimate?: AgentWorkloadEstimate,
     role: ExecutionRole | "discovery" = "worker",
     capture?: (raw: string, snapshot: CheckSnapshot, authority?: string) => void,
     reserved?: {
+      peak: Demand;
       original: string;
       authority: string | undefined;
       threadId: string;
@@ -205,22 +221,27 @@ export const makeAdmission = Effect.gen(function* () {
       if (reserved && otherClaims.length !== claims.length - 1)
         return { reason: "missing destination reservation" } as const;
       if (controller) {
-        const prior = observed.get(projectId);
-        const demand = {
-          bytes: Math.max(initialDemand.bytes, prior?.bytes ?? 0, estimate?.bytes ?? 0),
-          millicores: Math.max(
-            initialDemand.millicores,
-            prior?.millicores ?? 0,
-            estimate?.millicores ?? 0,
-          ),
-        };
-        const registered = otherClaims.some((claim) => providerRoot(claim.thread_id));
-        const running = registered
-          ? yield* sql<{ thread_id: string }>`SELECT a.thread_id FROM agent_admission a
+        // Only compare named starts with providers doing the same work. Unknown
+        // starts retain the highest observation across the entire Project.
+        const workload = estimate?.workload;
+        const projectKey = JSON.stringify([projectId]);
+        const key = workload ? JSON.stringify([projectId, workload]) : projectKey;
+        const demand = peakDemand(observed.get(key), reserved?.peak ?? estimate);
+        const running =
+          otherClaims.length > 0
+            ? yield* sql<{
+                thread_id: string;
+                request_id: string;
+              }>`SELECT a.thread_id,a.request_id FROM agent_admission a
               JOIN projection_threads t ON t.thread_id = a.thread_id
               WHERE a.running=1 AND t.project_id=${projectId}`
-          : [];
-        const providers = running.flatMap(({ thread_id }) => {
+            : [];
+        const matching = workload
+          ? yield* Effect.filter(running, ({ thread_id }) =>
+              Effect.map(creationEstimate(thread_id), (prior) => prior?.workload === workload),
+            )
+          : running;
+        const providers = matching.flatMap(({ thread_id }) => {
           const root = providerRoot(thread_id);
           return root ? [{ threadId: thread_id, root }] : [];
         });
@@ -250,17 +271,15 @@ export const makeAdmission = Effect.gen(function* () {
         ]);
         if (reserved?.original && reserved.original !== identity)
           return { reason: "destination authority changed during admission" } as const;
-        const measured = answer.projects?.[projectId];
+        let measured = workload && !providers.length ? undefined : answer.projects?.[projectId];
+        // Office can still attribute resident usage after a provider handle
+        // is gone. Only accept credit for the exact running request.
+        for (const claim of matching) {
+          const entry = answer.accounted?.[claim.thread_id];
+          if (entry?.requestId === claim.request_id) measured = peakDemand(measured, entry);
+        }
         // Concurrent discovery may already have observed a higher peak.
-        const latest = observed.get(projectId);
-        const peak = {
-          bytes: Math.max(initialDemand.bytes, latest?.bytes ?? 0, measured?.bytes ?? 0),
-          millicores: Math.max(
-            initialDemand.millicores,
-            latest?.millicores ?? 0,
-            measured?.millicores ?? 0,
-          ),
-        };
+        const peak = peakDemand(observed.get(key), measured);
         const sample = {
           ...answer,
           projects: { [projectId]: peak },
@@ -279,8 +298,10 @@ export const makeAdmission = Effect.gen(function* () {
         if (
           measured &&
           ("offer" in result || result.reason === MEMORY_SHORTAGE || result.reason === CPU_SHORTAGE)
-        )
-          observed.set(projectId, peak);
+        ) {
+          observed.set(key, peak);
+          if (workload) observed.set(projectKey, peakDemand(observed.get(projectKey), peak));
+        }
         capture?.(identity, { sample, claims: otherClaims, inspectedAt });
         return result;
       }
@@ -327,7 +348,7 @@ export const makeAdmission = Effect.gen(function* () {
         projectId,
         inspectedAt,
         otherClaims,
-        estimate,
+        reserved?.peak ?? estimate,
         role,
       );
       if (reserved?.original && !("reason" in result) && reserved.original !== raw) {
@@ -457,12 +478,17 @@ export const makeAdmission = Effect.gen(function* () {
         return "Previous agent turn has not drained.";
       let revision = "";
       let authority: string | undefined;
+      const forecast = original ?? estimate;
+      // Direct controllers measure once, at commit. The provisional row
+      // is invisible outside this transaction and rolls back on refusal.
       const decision = existing
         ? { peak: { bytes: existing.peak_bytes, millicores: existing.peak_millicores } }
-        : yield* checkCapacity(projectId, original ?? estimate, role, (raw, _snapshot, gate) => {
-            authority = gate;
-            revision = raw;
-          });
+        : controller
+          ? { peak: peakDemand(undefined, forecast) }
+          : yield* checkCapacity(projectId, forecast, role, (raw, _snapshot, gate) => {
+              authority = gate;
+              revision = raw;
+            });
       if ("reason" in decision) return decision.reason;
       if (!existing)
         yield* sql`INSERT INTO agent_admission (thread_id, request_id, peak_bytes, peak_millicores)
@@ -471,22 +497,33 @@ export const makeAdmission = Effect.gen(function* () {
       // SQLite's writer lock. Roll back the whole turn on a new hold, an
       // expired offer, or an increase beyond the amount actually reserved.
       return (hold: HoldGate) =>
-        checkCapacity(projectId, decision.peak, role, undefined, {
+        checkCapacity(projectId, forecast, role, undefined, {
+          peak: decision.peak,
           original: revision,
           authority,
           threadId,
           requestId,
           hold,
         }).pipe(
-          Effect.map((latest) => {
-            if ("reason" in latest) return latest.reason;
-            if (
-              latest.peak.bytes > decision.peak.bytes ||
-              latest.peak.millicores > decision.peak.millicores
-            )
-              return "destination demand changed during admission";
-            return null;
-          }),
+          Effect.flatMap((latest) =>
+            Effect.gen(function* () {
+              if ("reason" in latest) return latest.reason;
+              if (controller && !existing) {
+                const updated = yield* sql`UPDATE agent_admission
+                SET peak_bytes=${latest.peak.bytes}, peak_millicores=${latest.peak.millicores}
+                WHERE thread_id=${threadId} AND request_id=${requestId}
+                RETURNING thread_id`;
+                return updated.length === 1 ? null : "missing destination reservation";
+              }
+              if (
+                latest.peak.bytes > decision.peak.bytes ||
+                latest.peak.millicores > decision.peak.millicores
+              )
+                return "destination demand changed during admission";
+              return null;
+            }),
+          ),
+          Effect.orElseSucceed(() => "capacity controller unavailable"),
         );
     });
 

@@ -3,7 +3,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { CheckIcon } from "lucide-react";
+import { CheckIcon } from "~/icons";
 import { useState } from "react";
 
 import { AssistantStatusCard } from "./AssistantStatusCard";

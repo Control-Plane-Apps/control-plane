@@ -6,7 +6,7 @@ import {
   GitBranchIcon,
   ShieldIcon,
   SparklesIcon,
-} from "lucide-react";
+} from "~/icons";
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { type EnvMode, resolveEnvModeLabel } from "../BranchToolbar.logic";
 import { runtimeModeConfig, runtimeModeOptions } from "./runtimeModeConfig";

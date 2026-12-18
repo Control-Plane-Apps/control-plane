@@ -89,6 +89,7 @@ const completedTurn = (turnId = "turn-1") => ({
 });
 
 interface HarnessOptions {
+  readonly startError?: () => PeerError | undefined;
   readonly storeLayer?: Layer.Layer<RemoteAgentStore>;
   readonly queuedReply?: Effect.Effect<void>;
   readonly registry?: { readonly store: RemoteAgentStoreShape; readonly sql: SqlClient.SqlClient };
@@ -177,8 +178,10 @@ const harness = (options: HarnessOptions = {}) => {
   const machines = Layer.succeed(AgentMachines, {
     ...peer.service,
     thread: (...args) => thread(...args).pipe(Effect.tap(() => detail.afterRead)),
-    dispatch: (...args) =>
-      args[1].type === options.refuseStep
+    dispatch: (...args) => {
+      const error = args[1].type === "thread.turn.start" && options.startError?.();
+      if (error) return Effect.fail(error);
+      return args[1].type === options.refuseStep
         ? Effect.fail(new PeerError({ kind: "turn-refused", detail: "Step refused" }))
         : peer.service.dispatch(...args).pipe(
             Effect.tap(() => {
@@ -188,7 +191,8 @@ const harness = (options: HarnessOptions = {}) => {
               loseStopReply = false;
               return Effect.fail(new PeerError({ kind: "timeout", detail: "Lost Stop reply" }));
             }),
-          ),
+          );
+    },
   });
   const appended: Array<OrchestrationCommand> = [];
   const enqueued: Array<string> = [];
@@ -308,6 +312,103 @@ const finishedMessages = [
 ];
 
 describe("RemoteAgentBridge delivery", () => {
+  for (const scenario of ["resume", "Stop", "unknown"] as const) {
+    it.effect(`handles pressure after durable enqueue to an idle peer: ${scenario}`, () =>
+      Effect.gen(function* () {
+        let pressure = true;
+        const h = harness({
+          startError: () =>
+            pressure
+              ? new PeerError({
+                  kind: "deferred",
+                  detail: scenario === "unknown" ? "unknown refusal" : "capacity controller: unsafe",
+                })
+              : undefined,
+        });
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const remote = yield* RemoteAgents;
+            const store = yield* RemoteAgentStore;
+            const record = makeRecord();
+            yield* seed(h, record);
+            const send = remote.send(record, {
+              peer: true,
+              sender: { id: COORDINATOR, title: "Acme" },
+              replyTo: COORDINATOR,
+              runtimeMode: record.runtimeMode,
+              text: "Review plans.",
+            });
+            if (scenario === "unknown") {
+              expect((yield* Effect.flip(send)).detail).toBe("unknown refusal");
+              expect(h.peer.commands).toEqual([]);
+              return;
+            }
+            const accepted = yield* send;
+            expect(accepted.queued).toBe(true);
+            expect(accepted.duplicate).toBeUndefined();
+            yield* TestClock.adjust(Duration.seconds(10));
+            yield* bridge.pollOnce;
+            expect(yield* send).toEqual({ ...accepted, duplicate: true });
+            const parked = Option.getOrThrow(yield* store.get(record.threadId));
+            expect(parked.queuedSends).toHaveLength(1);
+            expect(parked.peerReceipts).toHaveLength(1);
+            expect(parked.inFlight).toBeNull();
+            if (scenario === "Stop") yield* remote.stop(parked, { archive: false });
+            pressure = false;
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            const starts = h.peer.commands.filter((command) => command.type === "thread.turn.start");
+            expect(starts.map((command) => command.commandId)).toEqual(
+              scenario === "Stop" ? [] : [accepted.messageId],
+            );
+            expect(Option.getOrThrow(yield* store.get(record.threadId)).queuedSends).toEqual([]);
+          }),
+        );
+      }),
+    );
+  }
+
+  for (const scenario of ["accepted", "wrong message", "wrong sender", "Stop", "replacement"]) {
+    it.effect(`reconciles a pending first turn after a lost reply: ${scenario}`, () =>
+      Effect.gen(function* () {
+        const h = harness();
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const store = yield* RemoteAgentStore;
+            const pending = makeRecord({
+              state: "pending",
+              createAttempted: true,
+              firstMessageId: request().messageId,
+            });
+            const first = {
+              ...finishedMessages[0]!,
+              id: scenario === "wrong message" ? "different" : request().messageId,
+              source: {
+                kind: "agent",
+                threadId: scenario === "wrong sender" ? "other" : COORDINATOR,
+              },
+              createdAt: TEST_NOW,
+            };
+            yield* seed(h, pending, { latestTurn: completedTurn() }, [first, finishedMessages[1]!]);
+            if (scenario === "Stop")
+              h.detail.afterRead = store.put({ ...pending, stoppingAt: TEST_NOW }).pipe(Effect.orDie);
+            if (scenario === "replacement")
+              h.detail.afterRead = store.put({ ...pending, createdAt: "other" }).pipe(Effect.orDie);
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            const saved = Option.getOrThrow(yield* store.get("remote-1"));
+            expect(saved.inFlight).toBeNull();
+            expect(saved.state).toBe(scenario === "accepted" ? "open" : "pending");
+            expect(h.pushes()).toHaveLength(scenario === "accepted" ? 1 : 0);
+            expect(h.peer.commands).toEqual([]);
+          }),
+        );
+      }),
+    );
+  }
+
   for (const revokeBefore of ["thread.session.stop", "thread.archive"] as const) {
     it.effect(`holds the queue after partial Stop revocation before ${revokeBefore}`, () =>
       Effect.gen(function* () {

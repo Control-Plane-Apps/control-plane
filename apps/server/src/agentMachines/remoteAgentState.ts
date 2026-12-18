@@ -6,10 +6,28 @@
  *
  * @module remoteAgentState
  */
-import { isRunningAgent, type OrchestrationThreadShell } from "@t3tools/contracts";
+import {
+  isRunningAgent,
+  type OrchestrationThreadShell,
+  type RemoteAgentRecord,
+} from "@t3tools/contracts";
 
 import type { AgentResultOutcome } from "../orchestration/agentPushes.ts";
 import type { AgentPhase } from "./agentPhase.ts";
+
+export const isActivePlacement = (record: RemoteAgentRecord) =>
+  record.state === "open" &&
+  record.endedAt === null &&
+  record.lastPhase !== "stale" &&
+  !record.waitId &&
+  !record.preservedMoveWaitId &&
+  !record.unreachableSince &&
+  !record.stoppingAt &&
+  !record.handoff &&
+  !record.inFlight?.suppressed;
+
+export const isActiveManager = (record: RemoteAgentRecord, coordinator: string) =>
+  record.manager === true && record.creatorThreadId === coordinator && isActivePlacement(record);
 
 /** The slice of a peer thread's shell the bridge reads. */
 export type PeerThreadView = Pick<

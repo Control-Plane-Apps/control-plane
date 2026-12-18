@@ -17,7 +17,7 @@ import {
   paceOf,
   remainingPercent,
 } from "@t3tools/shared/usageLimits";
-import { GaugeIcon, TrendingDownIcon, TrendingUpIcon } from "lucide-react";
+import { GaugeIcon, TrendingDownIcon, TrendingUpIcon } from "~/icons";
 import { Fragment, useState } from "react";
 
 import { useClaudePlans } from "../../hooks/useClaudePlans";

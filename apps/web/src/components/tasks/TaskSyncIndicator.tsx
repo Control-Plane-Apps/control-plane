@@ -1,6 +1,6 @@
 import type { TaskSyncStatus } from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
-import { CloudIcon, CloudOffIcon, LaptopIcon, RefreshCwIcon } from "lucide-react";
+import { CloudIcon, CloudOffIcon, LaptopIcon, RefreshCwIcon } from "~/icons";
 
 import { cn } from "../../lib/utils";
 import {

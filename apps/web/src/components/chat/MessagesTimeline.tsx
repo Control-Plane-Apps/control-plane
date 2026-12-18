@@ -1,7 +1,7 @@
 import type { ProposedPlanActions } from "./ComposerPlanFollowUpBanner";
 import { WorkingTimer } from "./WorkingTimer";
 import "./timeline.css";
-import { ArrowUpIcon, ClockIcon, ReplyIcon } from "lucide-react";
+import { ArrowUpIcon, ClockIcon, ReplyIcon } from "~/icons";
 import { AssistantTimelineCard } from "../assistant/AssistantTimelineCards";
 import { TaskProposalBlock } from "../tasks/TaskProposalBlock";
 import { ReadOnlySourcePreview } from "../files/AttachmentFilePreview";
@@ -146,7 +146,7 @@ import {
   WrenchIcon,
   XIcon,
   ZapIcon,
-} from "lucide-react";
+} from "~/icons";
 import type {
   ComposerContextId,
   ComposerContextRecord,
@@ -200,6 +200,7 @@ import {
   deriveUnsettledTurnId,
   type MessagesTimelineRowsProjection,
   liveWorkEntryLabel,
+  shouldHighlightCommand,
   workEntryIsActiveTurnActivity,
   resolveAssistantMessageCopyState,
   resolveTimelineIsAtEnd,
@@ -1396,7 +1397,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const renderItem = useCallback(
     ({ item }: { item: MessagesTimelineRow }) => (
       <div
-        className="mx-auto w-full min-w-0 max-w-(--msg-width) overflow-x-clip px-3 sm:px-7"
+        className="mx-auto box-content w-[calc(100%-1.5rem)] min-w-0 max-w-(--msg-width) overflow-x-clip px-3 sm:w-[calc(100%-2.5rem)] sm:px-5"
         data-timeline-root="true"
       >
         <TimelineRowContent row={item} />
@@ -2467,7 +2468,7 @@ function UserTimelineRow({
         <div
           data-quote-reply-flash-target
           data-user-message-bubble
-          className="relative max-w-[82%] rounded-(--r-bubble) bg-message px-[15px] py-[9px] text-message-foreground"
+          className="relative w-fit min-w-0 max-w-[clamp(70%,24rem,90%)] rounded-(--r-bubble) bg-message px-4 py-2.5 text-message-foreground"
         >
           {unchippedFiles.length > 0 || unknownAttachments.length > 0 ? (
             <div className="mb-2 flex flex-col gap-1">
@@ -3062,7 +3063,9 @@ function ActivityGroupTimelineRow({
           iconName={iconWork ? workEntryIconName(iconWork) : "brain"}
           toolIcon={iconWork?.toolIcon ?? iconWork?.toolSource?.icon}
           failed={failed}
-          active={row.active}
+          active={
+            thinking || (liveWork !== undefined && shouldHighlightCommand(liveWork, row.active))
+          }
           shimmer={thinking}
         />
       </button>
@@ -3127,7 +3130,7 @@ function ReasoningTraceBlock({
           className="flex min-h-6 cursor-pointer select-none items-center gap-1.5 rounded-md px-0.5 text-start text-sm leading-relaxed transition-colors hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
         >
           <span className="flex size-6 shrink-0 items-center justify-center text-icon-muted">
-            <BrainIcon aria-hidden className="block size-4 shrink-0 stroke-[1.8] opacity-70" />
+            <BrainIcon aria-hidden className="block size-4 shrink-0 opacity-70" />
           </span>
           <span
             ref={streaming ? observeVisibleAnimation : undefined}
@@ -3200,7 +3203,7 @@ const ReasoningTimelineRow = memo(function ReasoningTimelineRow({
         className="flex cursor-pointer select-none items-center gap-1.5 rounded-md px-0.5 py-0.5 text-start transition-colors hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
       >
         <span className="flex size-6 shrink-0 items-center justify-center text-icon-muted">
-          <BrainIcon aria-hidden className="block size-4 shrink-0 stroke-[1.8] opacity-70" />
+          <BrainIcon aria-hidden className="block size-4 shrink-0 opacity-70" />
         </span>
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
           <span className="relative min-w-0 flex-1 truncate text-secondary-label text-sm leading-relaxed">
@@ -3556,7 +3559,7 @@ function LiveActivityContent({
           <ToolActivityIconView
             icon={toolIcon}
             fallbackName={iconName}
-            className="block size-4 shrink-0 stroke-[1.8]"
+            className="block size-4 shrink-0"
             muted={!highlighted}
           />
         </span>
@@ -3614,7 +3617,7 @@ function LiveWorkEntryTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
         iconName={workEntryIconName(row.entry)}
         toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon}
         failed={failed}
-        active={row.active}
+        active={shouldHighlightCommand(row.entry, row.active)}
       />
     </button>
   );
@@ -3677,7 +3680,7 @@ function WorkGroupToggleTimelineRow({
           fallbackName={
             row.summaryToolIcon ?? row.toolSurface ?? toolGroupSummaryIconName(row.summaryKind)
           }
-          className="size-4 shrink-0 stroke-[1.8]"
+          className="size-4 shrink-0"
           muted
         />
       </span>
@@ -5210,7 +5213,7 @@ const AgentMessageTimelineRow = memo(function AgentMessageTimelineRow({
       <MessageAuthorHeading>Agent</MessageAuthorHeading>
       <div className="flex select-none items-center gap-1.5">
         <span className="flex size-6 shrink-0 items-center justify-center text-icon-muted">
-          <WorkEntryIcon name="bot" className="block size-4 shrink-0 stroke-[1.8] opacity-70" />
+          <WorkEntryIcon name="bot" className="block size-4 shrink-0 opacity-70" />
         </span>
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <p className="min-w-0 flex-1 truncate text-secondary-label text-sm leading-relaxed">
@@ -5350,6 +5353,11 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
       : (workEntry.toolIcon ?? workEntry.toolSource?.icon);
   const previewText = displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot);
   const actionLabel = toolActionLabel(workEntry, previewText, showFailedIndicator);
+  const { isWorking, unsettledTurnId } = use(TimelineRowActivityCtx);
+  const highlightCommand = shouldHighlightCommand(
+    workEntry,
+    isWorking && unsettledTurnId !== null && workEntry.turnId === unsettledTurnId,
+  );
   const answerPreview = workEntry.questionAnswer
     ? getQuestionAnswerPreview(workEntry.questionAnswer)
     : null;
@@ -5450,7 +5458,7 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
             <ToolActivityIconView
               icon={entryToolIcon}
               fallbackName={entryIconName}
-              className="block size-4 shrink-0 stroke-[1.8]"
+              className="block size-4 shrink-0"
               muted
             />
           </span>
@@ -5483,6 +5491,10 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
                   >
                     {previewText}
                   </button>
+                ) : highlightCommand ? (
+                  <span ref={observeVisibleAnimation} className="live-tool-shine">
+                    {previewText}
+                  </span>
                 ) : (
                   previewText
                 )}

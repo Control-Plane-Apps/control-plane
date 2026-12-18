@@ -22,6 +22,7 @@ import {
   type TurnId,
   type PeerMessageLimits,
   DEFAULT_PEER_MESSAGE_LIMITS,
+  REMOTE_AGENT_OUTAGE_GRACE_MS,
   type ModelSelection,
   type RuntimeMode,
 } from "@t3tools/contracts";
@@ -42,6 +43,7 @@ import { resumeBlocker } from "./workspaceResume.ts";
 import { capacityWake } from "./admissionRefill.ts";
 import { findRequested, placeAgent, type PlacementDecision } from "./placement.ts";
 import {
+  isActivePlacement,
   isThreadBusy,
   remotePhase,
   remoteReadTurns,
@@ -54,7 +56,11 @@ import {
   type RemoteAgentRequest,
 } from "./RemoteAgentStore.ts";
 import type { AgentPhase } from "./agentPhase.ts";
-import { agentPeerMessageId, type agentCreateIds } from "../orchestration/agentProtocol.ts";
+import {
+  agentPeerMessageId,
+  type agentCreateIds,
+  resumeAssignment,
+} from "../orchestration/agentProtocol.ts";
 
 export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("RemoteAgentError", {
   detail: Schema.String,
@@ -304,6 +310,11 @@ export interface RemoteAgentsShape {
     record: RemoteAgentRecord,
     recheckLocalCaller?: Effect.Effect<void, RemoteAgentError>,
   ) => Effect.Effect<RemoteAgentRecord, RemoteAgentError>;
+  readonly recoverStart: (
+    record: RemoteAgentRecord,
+    messageId: string,
+    shell?: OrchestrationShellSnapshot,
+  ) => Effect.Effect<RemoteAgentRecord | null, RemoteAgentError>;
   readonly homeLabel: Effect.Effect<string>;
   readonly get: (threadId: string) => Effect.Effect<Option.Option<RemoteAgentRecord>>;
   /** Records in a Project whose id or title matches `ref`. */
@@ -327,6 +338,7 @@ export interface RemoteAgentsShape {
   readonly verifyRevision: (
     record: RemoteAgentRecord,
     binding: NonNullable<OrchestrationAgentMessageSource["linkedResult"]>,
+    resume?: boolean,
   ) => Effect.Effect<boolean>;
   readonly stop: (
     record: RemoteAgentRecord,
@@ -414,15 +426,7 @@ const make = Effect.gen(function* () {
       manager.threadId !== child.creatorThreadId ||
       manager.homeProjectId !== child.homeProjectId ||
       (!reserving && !sameIdentity(child.creatorPlacement, placementIdentity(manager))) ||
-      manager.state !== "open" ||
-      manager.endedAt !== null ||
-      manager.lastPhase === "stale" ||
-      manager.unreachableSince ||
-      manager.preservedMoveWaitId ||
-      manager.stoppingAt ||
-      manager.waitId ||
-      manager.handoff ||
-      manager.inFlight?.suppressed
+      !isActivePlacement(manager)
     )
       return yield* placementChanged();
     return manager;
@@ -690,7 +694,12 @@ const make = Effect.gen(function* () {
             !live.hasPendingUserInput &&
             live.latestTurn?.state === "running" &&
             live.latestTurn.turnId === input.answerTurnId
-          : !isThreadBusy(live);
+          : !isThreadBusy(live) &&
+            (!input.revisionOf ||
+              input.text !== resumeAssignment ||
+              (live.latestTurn?.turnId === input.revisionOf &&
+                live.latestTurn.state === "completed" &&
+                (!live.session || live.session.status === "ready")));
       if (input.revisionOf) {
         const live = yield* verifyRevisionTarget(current);
         if (!checkAvailability(live)) {
@@ -1023,6 +1032,7 @@ const make = Effect.gen(function* () {
         createdAt: input.createdAt,
         state: "pending",
         createAttempted: false,
+        firstMessageId: input.ids.messageId,
         ...(input.estimate ? { estimate: input.estimate } : {}),
         endedAt: null,
         inFlight: null,
@@ -1039,6 +1049,86 @@ const make = Effect.gen(function* () {
       return { record: reserved, existed: false };
     });
 
+  // A peer may have committed the first turn before the dispatch reply was lost.
+  // Only the original user message on that exact placement can acknowledge it.
+  const recoverStart: RemoteAgentsShape["recoverStart"] = (record, messageId, snapshot) =>
+    write(
+      record.homeProjectId,
+      withRemoteAgentLock(
+        record.threadId,
+        Effect.gen(function* () {
+          const pending = (current: RemoteAgentRecord) =>
+            samePlacement(current, record) &&
+            current.state === "pending" &&
+            current.createAttempted !== false &&
+            !current.firstMessageAccepted &&
+            !current.inFlight &&
+            !current.stoppingAt &&
+            !current.waitId &&
+            !current.handoff &&
+            !current.preservedMoveWaitId &&
+            (current.firstMessageId === undefined || current.firstMessageId === messageId);
+          if (!pending(record)) return null;
+          const shell =
+            snapshot ??
+            (yield* machines
+              .shell(record.machineId, { fresh: true })
+              .pipe(Effect.mapError((error) => unavailable(record.machineLabel, error))));
+          if (!livePlacement(shell, record)) return null;
+          const detail = yield* machines
+            .thread(record.machineId, record.threadId, 2)
+            .pipe(Effect.mapError((error) => unavailable(record.machineLabel, error)));
+          const thread = Option.getOrNull(detail)?.thread;
+          if (
+            !thread ||
+            thread.id !== record.threadId ||
+            thread.projectId !== record.peerProjectId ||
+            thread.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
+            thread.deletedAt !== null ||
+            thread.archivedAt !== null
+          )
+            return null;
+          const message = thread.messages.find((item) => item.id === messageId);
+          if (
+            message?.role !== "user" ||
+            message.source?.kind !== "agent" ||
+            message.source.threadId !== record.creatorThreadId
+          )
+            return null;
+          const saved = yield* store
+            .update(record.threadId, (current) =>
+              !pending(current)
+                ? current
+                : {
+                    ...current,
+                    state: "open",
+                    firstMessageAccepted: true,
+                    inFlight: {
+                      messageId,
+                      replyTo: current.creatorThreadId,
+                      sentAt: message.createdAt,
+                      baselineTurnId: null,
+                      suppressed: false,
+                    },
+                    lastPhase: "starting",
+                  },
+            )
+            .pipe(Effect.mapError(storeFailed));
+          const latest = Option.getOrNull(saved);
+          return latest &&
+            samePlacement(latest, record) &&
+            latest.state === "open" &&
+            !latest.stoppingAt &&
+            !latest.waitId &&
+            !latest.handoff &&
+            latest.inFlight?.messageId === messageId &&
+            !latest.inFlight.suppressed
+            ? latest
+            : null;
+        }),
+      ),
+    );
+
   const start = (
     input: CreateRemoteInput,
     record: RemoteAgentRecord,
@@ -1054,6 +1144,7 @@ const make = Effect.gen(function* () {
         input.creator.id !== record.creatorThreadId ||
         input.home.project.id !== record.homeProjectId ||
         input.threadId !== record.threadId ||
+        (record.firstMessageId !== undefined && input.ids.messageId !== record.firstMessageId) ||
         input.machineId !== record.machineId ||
         input.peerProjectId !== record.peerProjectId ||
         input.runtimeMode !== record.runtimeMode
@@ -1162,33 +1253,36 @@ const make = Effect.gen(function* () {
         if (Option.isNone(latest) || !pending(latest.value) || !latest.value.createAttempted)
           return yield* placementChanged();
       }
-      yield* send(
-        {
-          type: "thread.create",
-          commandId: CommandId.make(input.ids.createCommandId),
-          threadId: ThreadId.make(record.threadId),
-          projectId: ProjectId.make(record.peerProjectId),
-          title: record.title,
-          modelSelection,
-          runtimeMode: record.runtimeMode,
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          createdAt: record.createdAt,
-        },
-        record,
-        undefined,
-        record.manager && input.home.machineId
-          ? {
-              machineId: input.home.machineId,
-              projectId: ProjectId.make(record.homeProjectId),
-              creatorThreadId: ThreadId.make(record.creatorThreadId),
-            }
-          : undefined,
-      ).pipe(
-        // A lost response can follow a successful create. Keep the original placement.
-        Effect.mapError((error) => new RemoteAgentError({ detail: error.detail, stage: "start" })),
-      );
+      // A deferred first turn can already have a verified peer shell.
+      if (!possiblyDispatched || !livePlacement(peerShell, record)) {
+        yield* send(
+          {
+            type: "thread.create",
+            commandId: CommandId.make(input.ids.createCommandId),
+            threadId: ThreadId.make(record.threadId),
+            projectId: ProjectId.make(record.peerProjectId),
+            title: record.title,
+            modelSelection,
+            runtimeMode: record.runtimeMode,
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdAt: record.createdAt,
+          },
+          record,
+          undefined,
+          record.manager && input.home.machineId
+            ? {
+                machineId: input.home.machineId,
+                projectId: ProjectId.make(record.homeProjectId),
+                creatorThreadId: ThreadId.make(record.creatorThreadId),
+              }
+            : undefined,
+        ).pipe(
+          // A lost response can follow a successful create. Keep the original placement.
+          Effect.mapError((error) => new RemoteAgentError({ detail: error.detail, stage: "start" })),
+        );
+      }
 
       const checkpoint = yield* machines
         .workspace(record.machineId, record.peerProjectId, record.threadId)
@@ -1228,7 +1322,10 @@ const make = Effect.gen(function* () {
         Effect.mapError(
           (error) =>
             new RemoteAgentError({
-              detail: error.detail,
+              detail:
+                error.detail === "capacity controller unavailable"
+                  ? `${error.detail}. Thread ${record.threadId} was created but its first turn was deferred. Check that thread before retrying. Reuse the original clientRequestId if supplied.`
+                  : error.detail,
               stage: "start",
               ...(error.capacityDeferred ? { capacityDeferred: error.capacityDeferred } : {}),
             }),
@@ -1555,6 +1652,11 @@ const make = Effect.gen(function* () {
           !canManage(stored, input.sender.id, managed))
       )
         return yield* placementChanged();
+      if (
+        input.requiredAnswer &&
+        (!stored || !samePlacement(stored, record) || !isActivePlacement(stored))
+      )
+        return yield* placementChanged();
       if (input.revisionOf && (!stored || !samePlacement(stored, record) || stored.waitId))
         return yield* placementChanged();
       const latest =
@@ -1598,7 +1700,19 @@ const make = Effect.gen(function* () {
         (view.settledAt !== null || view.createdAt !== (latest.peerCreatedAt ?? latest.createdAt))
       )
         return yield* placementChanged();
-      if (managed && !livePlacement(shell, latest)) return yield* placementChanged();
+      if (
+        input.revisionOf &&
+        input.text === resumeAssignment &&
+        (!isActivePlacement(latest) ||
+          latest.inFlight ||
+          latest.queuedSends.length ||
+          isThreadBusy(view) ||
+          view.latestTurn?.turnId !== input.revisionOf ||
+          view.latestTurn.state !== "completed")
+      )
+        return yield* placementChanged();
+      if ((managed || (input.requiredAnswer && latest.manager)) && !livePlacement(shell, latest))
+        return yield* placementChanged();
       const request = latest.inFlight;
       const busy = request !== null || isThreadBusy(view);
       // Only the recipient of an outstanding worker message can answer it mid-turn.
@@ -1631,6 +1745,7 @@ const make = Effect.gen(function* () {
             SELECT message_id, json_extract(source_json, '$.clarificationOf') AS assignment
             FROM projection_thread_messages
             WHERE thread_id = ${input.sender.id} AND role = 'user' AND created_at >= ${request.sentAt}
+              AND (${input.requiredAnswer?.question ?? null} IS NULL OR message_id = ${input.requiredAnswer?.question ?? null})
               AND instr(message_id, ${prefix}) = 1 AND json_extract(source_json, '$.kind') = 'agent'
               AND json_extract(source_json, '$.threadId') = ${latest.threadId}
             ORDER BY created_at DESC, rowid DESC LIMIT 1
@@ -1642,7 +1757,8 @@ const make = Effect.gen(function* () {
           if (
             message &&
             message.message_id !== request.answeredPeerMessageId &&
-            (message.assignment === null || message.assignment === request.messageId)
+            ((!input.requiredAnswer && message.assignment === null) ||
+              message.assignment === request.messageId)
           ) {
             // A running thread may already be on a later human turn. Only
             // convert ordinary work to a steer after proving ownership. If
@@ -1651,7 +1767,7 @@ const make = Effect.gen(function* () {
               yield* readView(latest, 2).pipe(Effect.orElseSucceed(() => Option.none())),
             );
             if (
-              input.revisionOf &&
+              (input.revisionOf || input.requiredAnswer) &&
               detail &&
               (detail.thread.createdAt !== view.createdAt || detail.thread.settledAt !== null)
             )
@@ -1686,7 +1802,7 @@ const make = Effect.gen(function* () {
       )
         return yield* new RemoteAgentError({
           detail:
-            "Could not verify the original worker turn. Nothing was sent or queued. Start a fresh request to continue.",
+            "Could not verify the original worker turn. Nothing was sent or queued. Reconcile the original assignment before continuing.",
         });
       if (answering) {
         // Retry the same command if the peer accepted the reply but the acknowledgment was lost.
@@ -1753,15 +1869,28 @@ const make = Effect.gen(function* () {
             detail: `Peer message budget exhausted (${decision.limit} ${decision.kind === "pair-exhausted" ? "per sender" : "total"}). Wait for a user or manager instruction.${limits.total < requested.total || limits.perSender < requested.perSender ? " Update Control Plane on " + latest.machineLabel + " for the configured limits." : ""}`,
           });
         if (!answering) {
+          if (!saved.value.queuedSends.some((entry) => entry.messageId === messageId))
+            return yield* placementChanged();
           if (busy || saved.value.queuedSends[0]?.messageId !== messageId)
             return { queued: true, messageId };
-          yield* startQueued(saved.value, view, shell);
-          return { queued: false, messageId };
+          // The queue and receipt are durable. Only the bridge retries a deferred head.
+          const queued = yield* startQueued(saved.value, view, shell).pipe(
+            Effect.as(false),
+            Effect.catch((error) =>
+              error.capacityDeferred ? Effect.succeed(true) : Effect.fail(error),
+            ),
+          );
+          return { queued, messageId };
         }
       }
       // Completion clears inFlight before the next poll starts the queue.
       // During that gap a new manager request still joins behind the head.
-      if ((busy || latest.queuedSends.length > 0) && !answering) {
+      if (
+        (busy ||
+          latest.queuedSends.length > 0 ||
+          (input.revisionOf && input.text === resumeAssignment)) &&
+        !answering
+      ) {
         if (managed) yield* verifyManagedSend(latest, input.sender.id, managed);
         if (caller) yield* caller.recheck;
         if (input.revisionOf) yield* verifyRevisionTarget(latest);
@@ -1799,9 +1928,31 @@ const make = Effect.gen(function* () {
           return yield* placementChanged();
         return { queued: true };
       }
+      // Peer reads can outlive the coordinator or its adopted question.
+      // Recheck immediately before dispatch, including after a workspace probe.
+      const question = input.requiredAnswer?.question;
+      const recheckCaller =
+        latest.manager && question
+          ? Effect.gen(function* () {
+              const [owner] = yield* sql`
+          SELECT 1 FROM projection_projects p
+          JOIN projection_threads t ON t.project_id=p.project_id
+          JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
+          JOIN projection_turns turn ON turn.thread_id=t.thread_id AND turn.turn_id=s.active_turn_id
+          WHERE p.project_id=${latest.homeProjectId} AND p.deleted_at IS NULL
+            AND json_extract(p.assistant_json,'$.coordinatorThreadId')=t.thread_id
+            AND json_extract(p.assistant_json,'$.archivedAt') IS NULL
+            AND t.thread_id=${latest.creatorThreadId} AND t.thread_id=${input.sender.id}
+            AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.settled_at IS NULL
+            AND t.pending_approval_count=0 AND t.pending_user_input_count=0
+            AND s.status='running' AND turn.state='running' AND turn.pending_message_id=${question}
+        `.pipe(Effect.mapError(placementChanged));
+              if (!owner) return yield* placementChanged();
+            })
+          : caller?.recheck;
       yield* startRequest(latest, {
         managed,
-        recheckCaller: caller?.recheck,
+        recheckCaller,
         origin: input.peer ? "peer" : "follow-up",
         peerMessageLimits: input.peerMessageLimits ? limits : undefined,
         replyPath: input.replyPath,
@@ -1890,6 +2041,7 @@ const make = Effect.gen(function* () {
 
   return {
     plan,
+    recoverStart,
     homeLabel: machines.homeLabel,
     reserve: (input) => write(input.home.project.id, reserve(input)),
     start: (input, record, recheckLocalCaller) =>
@@ -1943,23 +2095,33 @@ const make = Effect.gen(function* () {
     list: (projectId) =>
       Effect.gen(function* () {
         const records = (yield* list).filter((record) => record.homeProjectId === projectId);
-        return yield* Effect.forEach(records, (record) =>
-          machines.isReachable(record.machineId).pipe(
+        const now = DateTime.toEpochMillis(yield* DateTime.now);
+        return yield* Effect.forEach(records, (record) => {
+          const inGrace =
+            record.unreachableSince != null &&
+            now - Date.parse(record.unreachableSince) < REMOTE_AGENT_OUTAGE_GRACE_MS;
+          return machines.isReachable(record.machineId).pipe(
             Effect.map((reachable) => ({
               record,
-              phase: reachable || record.state !== "open" ? record.lastPhase : ("stale" as const),
+              phase:
+                reachable || record.state !== "open" || inGrace ? record.lastPhase : ("stale" as const),
             })),
-          ),
-        );
+          );
+        });
       }),
     read,
-    verifyRevision: (record, binding) =>
+    verifyRevision: (record, binding, resume) =>
       Effect.gen(function* () {
         if (
           record.state !== "open" ||
           record.handoff ||
           record.stoppingAt ||
           record.waitId ||
+          (resume &&
+            (!isActivePlacement(record) ||
+              record.inFlight ||
+              record.queuedSends.length ||
+              record.creatorThreadId !== binding.recipient)) ||
           !binding.peerCreatedAt ||
           binding.peerCreatedAt !== (record.peerCreatedAt ?? record.createdAt) ||
           binding.machineId !== record.machineId ||
@@ -1988,7 +2150,13 @@ const make = Effect.gen(function* () {
               t.requestId === binding.requestId &&
               t.turnId === binding.turnId &&
               t.state === "completed" &&
-              t.verifiedEdit === true,
+              (resume
+                ? detail.thread.latestTurn?.turnId === t.turnId &&
+                  detail.thread.latestTurn.state === "completed" &&
+                  detail.thread.messages.findLast((m) => m.role === "user")?.id ===
+                    binding.requestId &&
+                  (!detail.thread.session || detail.thread.session.status === "ready")
+                : t.verifiedEdit === true),
           ) === true
         );
       }).pipe(Effect.orElseSucceed(() => false)),

@@ -1,14 +1,15 @@
 import type {
+  T3ProjectFileScript,
   ProjectScript,
   ResolvedKeybindingsConfig,
-  T3ProjectFileScript,
+  EnvironmentId,
 } from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { ChevronDownIcon, DownloadIcon, PlusIcon, SettingsIcon } from "lucide-react";
-import { use, useCallback, useMemo, useState } from "react";
+import { ChevronDownIcon, DownloadIcon, SettingsIcon } from "~/icons";
+import { useCallback, useMemo, useState } from "react";
 
 import { commandForProjectScript, primaryProjectScript } from "~/projectScripts";
 import { shortcutLabelForCommand } from "~/keybindings";
@@ -22,8 +23,7 @@ import {
   type ProjectScriptEditorRequest,
 } from "./projectScriptEditor";
 import { Button } from "./ui/button";
-import { Group, GroupSeparator } from "./ui/group";
-import { HeaderOverflowMenuContext, HeaderOverflowMenuItems } from "./chat/ChatHeaderOverflowMenu";
+import { useT3ProjectFileScripts } from "~/hooks/useT3ProjectFileScripts";
 import {
   Menu,
   MenuGroup,
@@ -32,21 +32,20 @@ import {
   MenuPopup,
   MenuSeparator,
   MenuShortcut,
-  MenuSub,
-  MenuSubPopup,
-  MenuSubTrigger,
   MenuTrigger,
 } from "./ui/menu";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
-
 export type { NewProjectScriptInput, ProjectScriptActionResult };
 
-const NO_FILE_SCRIPTS: ReadonlyArray<T3ProjectFileScript> = [];
+const NEW_ACTION: ProjectScriptEditorRequest = {
+  scriptId: null,
+  initial: EMPTY_PROJECT_SCRIPT_INPUT,
+};
 
 interface ProjectScriptsControlProps {
   scripts: ReadonlyArray<ProjectScript>;
-  /** Scripts declared in the project's checked-in t3.json, offered for import. */
-  fileScripts?: ReadonlyArray<T3ProjectFileScript>;
+  environmentId: EnvironmentId;
+  workspaceRoot: string;
+  onClose: () => void;
   keybindings: ResolvedKeybindingsConfig;
   preferredScriptId?: string | null;
   onRunScript: (script: ProjectScript) => void;
@@ -56,26 +55,22 @@ interface ProjectScriptsControlProps {
     input: NewProjectScriptInput,
   ) => Promise<ProjectScriptActionResult>;
   onDeleteScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
-  /** Header overflow menu vs the original split-button toolbar. */
-  variant?: "toolbar" | "menu";
 }
 
 export default function ProjectScriptsControl({
   scripts,
-  fileScripts = NO_FILE_SCRIPTS,
+  environmentId,
+  workspaceRoot,
+  onClose,
   keybindings,
   preferredScriptId = null,
   onRunScript,
   onAddScript,
   onUpdateScript,
   onDeleteScript,
-  variant = "toolbar",
 }: ProjectScriptsControlProps) {
-  const overflowMenu = use(HeaderOverflowMenuContext);
-  const [actionsMenuOpen, setActionsMenuOpen] = useState({
-    scripts: false,
-    imports: false,
-  });
+  const fileScripts = useT3ProjectFileScripts(environmentId, workspaceRoot);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [editorRequest, setEditorRequest] = useState<ProjectScriptEditorRequest | null>(null);
 
   const primaryScript = useMemo(() => {
@@ -100,13 +95,8 @@ export default function ProjectScriptsControl({
   const dropdownItemClassName =
     "data-highlighted:bg-transparent data-highlighted:text-foreground hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground data-highlighted:hover:bg-accent data-highlighted:hover:text-accent-foreground data-highlighted:focus-visible:bg-accent data-highlighted:focus-visible:text-accent-foreground";
 
-  const openAddDialog = () => {
-    setEditorRequest({ scriptId: null, initial: EMPTY_PROJECT_SCRIPT_INPUT });
-  };
-
   const openEditDialog = (script: ProjectScript) => {
-    setActionsMenuOpen({ scripts: false, imports: false });
-    overflowMenu?.setOpen(false);
+    setMenuOpen(false);
     setEditorRequest(editorRequestForScript(script, keybindings));
   };
 
@@ -162,13 +152,6 @@ export default function ProjectScriptsControl({
     </>
   );
 
-  const addActionItem = (
-    <MenuItem className={dropdownItemClassName} onClick={openAddDialog}>
-      <PlusIcon className="size-4" />
-      Add action
-    </MenuItem>
-  );
-
   const scriptItems = scripts.map((script) => {
     const shortcutLabel = shortcutLabelForCommand(keybindings, commandForProjectScript(script.id));
     return (
@@ -210,130 +193,26 @@ export default function ProjectScriptsControl({
     );
   });
 
-  const actionsMenuBody = (
-    <>
-      {scriptItems}
-      {importMenuItems}
-      {addActionItem}
-    </>
-  );
-
-  const overflowItems = primaryScript ? (
-    <MenuSub>
-      <MenuSubTrigger>
-        <ScriptIcon icon={primaryScript.icon} />
-        {primaryScript.name}
-      </MenuSubTrigger>
-      <MenuSubPopup>{actionsMenuBody}</MenuSubPopup>
-    </MenuSub>
-  ) : importableScripts.length > 0 ? (
-    <MenuSub>
-      <MenuSubTrigger>
-        <PlusIcon />
-        Add action
-      </MenuSubTrigger>
-      <MenuSubPopup>
-        {importMenuItems}
-        {addActionItem}
-      </MenuSubPopup>
-    </MenuSub>
-  ) : (
-    addActionItem
-  );
-
   return (
     <>
-      {variant === "menu" ? (
-        <HeaderOverflowMenuItems>{overflowItems}</HeaderOverflowMenuItems>
-      ) : primaryScript ? (
-        <Group aria-label="Workspace scripts">
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  size="xs"
-                  variant="outline"
-                  className="w-7 px-0 sm:w-6 @3xl/header-actions:w-auto! @3xl/header-actions:px-[calc(--spacing(2)-1px)]"
-                  aria-label={`Run ${primaryScript.name}`}
-                  // The tooltip wrapper replaces data-slot="button", so themed
-                  // toolbar styling needs its own hook.
-                  data-toolbar-control=""
-                  onClick={() => onRunScript(primaryScript)}
-                />
-              }
-            >
-              <ScriptIcon icon={primaryScript.icon} />
-              <span className="sr-only @3xl/header-actions:not-sr-only @3xl/header-actions:ml-0.5">
-                {primaryScript.name}
-              </span>
-            </TooltipTrigger>
-            <TooltipPopup side="top">Run {primaryScript.name}</TooltipPopup>
-          </Tooltip>
-          <GroupSeparator className="hidden @3xl/header-actions:block" />
-          <Menu
-            highlightItemOnHover={false}
-            open={actionsMenuOpen.scripts}
-            onOpenChange={(open) => setActionsMenuOpen({ scripts: open, imports: false })}
-          >
-            <MenuTrigger
-              render={<Button size="icon-xs" variant="outline" aria-label="Script actions" />}
-            >
-              <ChevronDownIcon className="size-4" />
-            </MenuTrigger>
-            <MenuPopup align="end">{actionsMenuBody}</MenuPopup>
-          </Menu>
-        </Group>
-      ) : importableScripts.length > 0 ? (
-        <Menu
-          highlightItemOnHover={false}
-          open={actionsMenuOpen.imports}
-          onOpenChange={(open) => setActionsMenuOpen({ scripts: false, imports: open })}
-        >
-          <MenuTrigger
-            render={<Button size="xs" variant="outline" aria-label="Workspace actions" />}
-          >
-            <PlusIcon className="size-3.5" />
-            <span className="sr-only @3xl/header-actions:not-sr-only @3xl/header-actions:ml-0.5">
-              Add action
-            </span>
-            <ChevronDownIcon className="size-3.5" />
+      {primaryScript || importableScripts.length > 0 ? (
+        <Menu open={menuOpen} onOpenChange={setMenuOpen}>
+          <MenuTrigger render={<Button variant="outline" size="sm" />}>
+            Workspace actions <ChevronDownIcon />
           </MenuTrigger>
-          <MenuPopup align="end">
+          <MenuPopup align="start">
+            {scriptItems}
             {importMenuItems}
-            {addActionItem}
           </MenuPopup>
         </Menu>
-      ) : (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                size="xs"
-                variant="outline"
-                className="w-7 px-0 sm:w-6 @3xl/header-actions:w-auto! @3xl/header-actions:px-[calc(--spacing(2)-1px)]"
-                aria-label="Add action"
-                // The tooltip wrapper replaces data-slot="button", so themed
-                // toolbar styling needs its own hook.
-                data-toolbar-control=""
-                onClick={openAddDialog}
-              />
-            }
-          >
-            <PlusIcon className="size-3.5" />
-            <span className="sr-only @3xl/header-actions:not-sr-only @3xl/header-actions:ml-0.5">
-              Add action
-            </span>
-          </TooltipTrigger>
-          <TooltipPopup side="top">Add action</TooltipPopup>
-        </Tooltip>
-      )}
-
+      ) : null}
       <ProjectScriptEditorDialog
-        request={editorRequest}
+        inline
+        request={editorRequest ?? NEW_ACTION}
         scripts={scripts}
         onSubmit={submitScript}
         onDelete={(scriptId) => void onDeleteScript(scriptId)}
-        onClose={() => setEditorRequest(null)}
+        onClose={() => (editorRequest ? setEditorRequest(null) : onClose())}
       />
     </>
   );

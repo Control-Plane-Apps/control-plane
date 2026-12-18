@@ -15,7 +15,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { MoreVertical, PlusIcon } from "lucide-react";
+import { MoreVertical, PlusIcon } from "~/icons";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 
 import { useUpdateEnvironmentSettings } from "~/hooks/useSettings";

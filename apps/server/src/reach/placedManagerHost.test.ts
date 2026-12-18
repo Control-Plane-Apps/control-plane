@@ -6,12 +6,14 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  TurnId,
   type OrchestrationCommand,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { RemoteAgents } from "../agentMachines/RemoteAgents.ts";
 import {
@@ -46,7 +48,11 @@ const isPlacedManagerRequest = Schema.is(PlacedManagerRequest);
 const decodePlacedManagerRequest = Schema.decodeUnknownEffect(PlacedManagerRequest);
 
 const manager = makePeerThread("manager", { pinnedAt: TEST_NOW });
-const project = { ...peerProject, id: ProjectId.make("project-1") };
+const project = {
+  ...peerProject,
+  id: ProjectId.make("project-1"),
+  assistant: { coordinatorThreadId: ThreadId.make("coordinator") },
+};
 const child = makePeerThread("child", { projectId: project.id });
 const sibling = makePeerThread("sibling", { projectId: project.id });
 const request = (operation: PlacedManagerOperation): PlacedManagerRequest => ({
@@ -62,6 +68,7 @@ const request = (operation: PlacedManagerOperation): PlacedManagerRequest => ({
 const fixture = Effect.gen(function* () {
   let record = makeRecord({ threadId: manager.id, manager: true });
   let live = manager;
+  let timeouts = 0;
   const linked = makeRecord({
     threadId: "linked-child",
     machineId: "linked-worker",
@@ -77,17 +84,31 @@ const fixture = Effect.gen(function* () {
     Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(EnvironmentId.make("home")) }),
     Layer.mock(AgentMachines)({
       shell: (id) =>
-        Effect.sync(() => ({
-          snapshotSequence: 1,
-          updatedAt: TEST_NOW,
-          projects: [{ ...peerProject, assistant: null }],
-          threads: id === linked.machineId ? [worker] : [live],
-        })),
+        Effect.gen(function* () {
+          if (timeouts > 0) {
+            timeouts--;
+            return yield* new PeerError({ kind: "timeout", detail: "Shell timed out" });
+          }
+          return {
+            snapshotSequence: 1,
+            updatedAt: TEST_NOW,
+            projects: [{ ...peerProject, assistant: null }],
+            threads: id === linked.machineId ? [worker] : [live],
+          };
+        }),
     }),
     Layer.mock(RemoteAgents)({
       ...localOnlyRemoteAgents,
       get: (id) =>
         Effect.sync(() => Option.fromNullishOr([record, linked].find((r) => r.threadId === id))),
+      verifyRevision: (target, binding, resume) =>
+        Effect.succeed(
+          resume === true &&
+            target.threadId === linked.threadId &&
+            binding.requestId === "assignment" &&
+            binding.turnId === "completed" &&
+            binding.recipient === manager.id,
+        ),
       send: (target, delivery) =>
         Effect.sync(() => {
           expect(delivery.replyTo).toBe(manager.id);
@@ -154,6 +175,25 @@ const fixture = Effect.gen(function* () {
     commands,
     call,
     sent,
+    failReads: (count: number) => {
+      timeouts = count;
+    },
+    change: (patch: Partial<typeof record>) => {
+      record = { ...record, ...patch };
+    },
+    finishWorker: () => {
+      worker = {
+        ...worker,
+        latestTurn: {
+          turnId: TurnId.make("completed"),
+          state: "completed",
+          requestedAt: TEST_NOW,
+          startedAt: TEST_NOW,
+          completedAt: TEST_NOW,
+          assistantMessageId: null,
+        },
+      };
+    },
     pinWorker: () => {
       worker = { ...worker, pinnedAt: TEST_NOW };
     },
@@ -179,6 +219,89 @@ const fixture = Effect.gen(function* () {
     },
   };
 });
+
+it.effect("rechecks a placed manager's result receipt and child placement before resuming", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const threadId = ThreadId.make("linked-child");
+    const push = "cp-push:linked-child:assignment";
+    const send = (message = "Continue the existing assignment within its original scope.") =>
+      f.call(
+        request({
+          op: "send",
+          input: { threadId, message, replyPath: [manager.id, threadId, manager.id] },
+        }),
+      );
+    f.finishWorker();
+    expect((yield* Effect.result(send()))._tag).toBe("Failure");
+    const inFlight = {
+      messageId: "cp-remote-send:manager:result:" + encodeURIComponent(push),
+      replyTo: "coordinator",
+      sentAt: TEST_NOW,
+      baselineTurnId: null,
+      suppressed: false,
+    };
+    f.change({ inFlight, resultReceipts: [push] });
+    expect((yield* Effect.result(send()))._tag).toBe("Failure");
+    f.change({
+      resultPlacements: {
+        [push]: {
+          threadId,
+          machineId: "linked-worker",
+          peerProjectId: "peer-project",
+          createdAt: TEST_NOW,
+          peerCreatedAt: TEST_NOW,
+        },
+      },
+    });
+    expect((yield* Effect.result(send("Change scope")))._tag).toBe("Failure");
+    yield* send();
+    f.change({ inFlight: { ...inFlight, suppressed: true } });
+    expect((yield* Effect.result(send()))._tag).toBe("Failure");
+    expect(f.sent).toEqual([threadId]);
+  }),
+);
+
+it.effect("rechecks a transient shell timeout without replaying a manager command", () =>
+  Effect.gen(function* () {
+    const { call, failReads, commands } = yield* fixture;
+    const create = request({ op: "create", input: { title: "Agent", message: "Inspect" } });
+    failReads(1);
+    yield* call(create);
+    expect(commands.map((command) => command.type)).toEqual(["thread.create", "thread.turn.start"]);
+    failReads(2);
+    const result = yield* Effect.result(call(create));
+    expect(result).toMatchObject({ failure: { message: expect.stringContaining("timed out") } });
+    expect(commands).toHaveLength(2);
+  }),
+);
+
+it.effect("blocks stale, suppressed and stopped managers before local creation", () =>
+  Effect.gen(function* () {
+    const { call, change, commands } = yield* fixture;
+    const create = request({ op: "create", input: { title: "Agent", message: "Inspect" } });
+    change({ creatorThreadId: sibling.id });
+    expect((yield* Effect.result(call({ ...create, creatorThreadId: sibling.id })))._tag).toBe(
+      "Failure",
+    );
+    change({ creatorThreadId: create.creatorThreadId, lastPhase: "stale" });
+    expect((yield* Effect.result(call(create)))._tag).toBe("Failure");
+    change({ lastPhase: "idle", stoppingAt: TEST_NOW });
+    expect((yield* Effect.result(call(create)))._tag).toBe("Failure");
+    change({
+      stoppingAt: null,
+      inFlight: {
+        messageId: "original",
+        replyTo: "coordinator",
+        sentAt: TEST_NOW,
+        baselineTurnId: null,
+        suppressed: true,
+      },
+    });
+    expect((yield* Effect.result(call(create)))._tag).toBe("Failure");
+    expect(commands).toEqual([]);
+  }),
+);
 
 it.effect(
   "the home toolkit scopes all five operations and follow-ups to this manager's children",

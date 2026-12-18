@@ -32,7 +32,7 @@ import {
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { CheckIcon, ChevronDownIcon, PlusIcon } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, PlusIcon } from "~/icons";
 import { useDroppable } from "@dnd-kit/core";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 

@@ -9,8 +9,11 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { PeerError } from "../agentMachines/AgentMachineClient.ts";
+import { isActivePlacement } from "../agentMachines/remoteAgentState.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { RemoteAgents } from "../agentMachines/RemoteAgents.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
@@ -27,7 +30,8 @@ import {
 } from "../mcp/toolkits/agents/tools.ts";
 import { AgentLineage } from "../orchestration/agentLineage.ts";
 import { stricterRuntimeMode } from "../mcp/toolkits/agents/agentScope.ts";
-import { agentSendId } from "../orchestration/agentProtocol.ts";
+import { completedAssignment } from "../orchestration/managedContinuation.ts";
+import { agentPushId, agentSendId, resumeAssignment } from "../orchestration/agentProtocol.ts";
 import { isDeliveryIdle } from "../orchestration/agentPushes.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -43,6 +47,8 @@ import {
 import { projectMoveFenceOwner } from "./projectMoveFence.ts";
 import { opFailed, type ReachRequest } from "./reachProtocol.ts";
 
+const isPeerError = Schema.is(PeerError);
+
 function matchesManagerPlacement(
   input: PlacedManagerRequest,
   machineId: string,
@@ -52,10 +58,7 @@ function matchesManagerPlacement(
 ) {
   return (
     record?.manager === true &&
-    record.state === "open" &&
-    !record.stoppingAt &&
-    !record.waitId &&
-    !record.handoff &&
+    isActivePlacement(record) &&
     record.homeProjectId === projectId &&
     record.creatorThreadId === input.creatorThreadId &&
     (record.placementOrigin?.projectId ?? projectId) === input.homeProjectId &&
@@ -66,7 +69,7 @@ function matchesManagerPlacement(
     thread?.id === input.threadId &&
     thread.projectId === input.projectId &&
     thread.createdAt === input.createdAt &&
-    thread.pinnedAt != null &&
+    thread.pinnedAt === thread.createdAt &&
     thread.archivedAt === null &&
     thread.settledAt === null
   );
@@ -118,7 +121,13 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const machineId = request.caller.environmentId;
       const denied = new AgentsUnavailableError();
       if (request.caller.threadId !== input.threadId) return yield* denied;
-      const shell = yield* machines.shell(machineId, { fresh: true });
+      // Only retry the read. A lost response to the operation itself can follow a commit.
+      const shell = yield* machines.shell(machineId, { fresh: true }).pipe(
+        Effect.retry({
+          times: 1,
+          while: (error) => error.kind === "timeout" || error.kind === "unreachable",
+        }),
+      );
       const workspace = shell.projects.find((p) => p.id === input.projectId);
       if (!workspace || workspace.assistant != null) return yield* denied;
       const thread = shell.threads.find((t) => t.id === input.threadId);
@@ -132,6 +141,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         project.assistant.retiredAt != null ||
         project.assistant.scope === "global" ||
         project.assistant.coordinatorThreadId === input.threadId ||
+        project.assistant.coordinatorThreadId !== input.creatorThreadId ||
         !thread ||
         !record ||
         !matchesManagerPlacement(input, machineId, projectId, record, thread) ||
@@ -156,7 +166,16 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           pinnedAt: thread.pinnedAt,
         },
       };
-    }).pipe(Effect.mapError(() => new AgentsUnavailableError()));
+    }).pipe(
+      Effect.mapError(
+        (error) =>
+          new AgentsUnavailableError(
+            isPeerError(error)
+              ? { detail: `Could not verify the linked manager. ${error.detail}` }
+              : {},
+          ),
+      ),
+    );
     const authority: ManagerAuthority = {
       validate: check.pipe(
         Effect.map((manager) => ({ ...manager, revalidate: Effect.asVoid(check) })),
@@ -170,6 +189,33 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         target.threadId === caller.id ||
         target.threadId === project.assistant?.coordinatorThreadId ||
         target.replyPath.at(-1) !== caller.id
+      )
+        return yield* denied;
+      // A placed manager adopts a worker result as a remote send. Resolve
+      // its encoded ID against the home receipt, never the message text.
+      const repeated = target.replyPath.some(
+        (id, i) => id === caller.id && target.replyPath[i + 1] === target.threadId,
+      );
+      const manager = repeated ? Option.getOrNull(yield* remote.get(caller.id)) : null;
+      const prefix = agentPushId(target.threadId, "");
+      const result = manager?.resultReceipts?.find(
+        (id) =>
+          id.startsWith(prefix) &&
+          manager.inFlight?.messageId ===
+            `cp-remote-send:${caller.id}:result:${encodeURIComponent(id)}`,
+      );
+      const assignment = result?.slice(prefix.length);
+      if (
+        repeated &&
+        (target.message !== resumeAssignment ||
+          !assignment ||
+          !manager ||
+          !isActivePlacement(manager) ||
+          manager.queuedSends.length ||
+          manager.inFlight?.replyTo !== input.creatorThreadId ||
+          target.replyPath.at(-2) !== target.threadId ||
+          target.replyPath.at(-3) !== caller.id ||
+          target.replyPath.slice(0, -2).includes(target.threadId))
       )
         return yield* denied;
       const record = Option.getOrNull(yield* remote.get(target.threadId));
@@ -197,13 +243,39 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           worker.createdAt !== (record.peerCreatedAt ?? record.createdAt)
         )
           return yield* denied;
+        if (result && assignment) {
+          const prior = manager?.resultPlacements?.[result];
+          if (
+            !prior ||
+            prior.threadId !== record.threadId ||
+            prior.machineId !== record.machineId ||
+            prior.peerProjectId !== record.peerProjectId ||
+            prior.createdAt !== record.createdAt ||
+            prior.peerCreatedAt !== worker.createdAt ||
+            !worker.latestTurn ||
+            !(yield* remote.verifyRevision(
+              record,
+              {
+                requestId: MessageId.make(assignment),
+                turnId: worker.latestTurn.turnId,
+                recipient: caller.id,
+                machineId: record.machineId,
+                projectId: worker.projectId,
+                peerCreatedAt: worker.createdAt,
+              },
+              true,
+            ))
+          )
+            return yield* denied;
+        }
         const delivery = {
           text: target.message,
           sender: { id: caller.id, title: caller.title },
           replyTo: caller.id,
           replyPath: target.replyPath,
           runtimeMode: record.runtimeMode,
-          receiptId: request.requestId,
+          receiptId: result ?? request.requestId,
+          ...(result && worker.latestTurn ? { revisionOf: worker.latestTurn.turnId } : {}),
           managedOneOff: true,
         };
         const { queued } = yield* remote.send(record, delivery);
@@ -221,9 +293,16 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const pending = Option.getOrNull(
         yield* turns.getPendingTurnStartByThreadId({ threadId: thread.id }),
       );
-      const queued = !isDeliveryIdle(thread.session, pending, createdAt);
+      const idle = isDeliveryIdle(thread.session, pending, createdAt);
+      if (
+        assignment &&
+        (pending || !idle || !(yield* completedAssignment(sql, caller.id, thread, assignment)))
+      )
+        return yield* denied;
+      const queued = !!assignment || !idle;
+      const continuation = result ? `cp-managed-send:resume:${result}` : undefined;
       const id = queued
-        ? agentSendId(thread.id, request.requestId)
+        ? agentSendId(thread.id, continuation ? `managed-v2:${continuation}` : request.requestId)
         : `agent-message:${thread.id}:${request.requestId}`;
       const message = {
         messageId: MessageId.make(id),
@@ -237,7 +316,11 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           replyTo: caller.id,
         },
       };
-      const base = { commandId: CommandId.make(id), threadId: thread.id, createdAt };
+      const base = {
+        commandId: CommandId.make(continuation ?? id),
+        threadId: thread.id,
+        createdAt,
+      };
       yield* engine.dispatch(
         queued
           ? { ...base, type: "thread.message.user.append", message }

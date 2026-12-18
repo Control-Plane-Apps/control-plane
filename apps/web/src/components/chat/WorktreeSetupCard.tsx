@@ -14,7 +14,7 @@ import {
   MinusIcon,
   TerminalIcon,
   XIcon,
-} from "lucide-react";
+} from "~/icons";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { Button } from "~/components/ui/button";
@@ -55,7 +55,7 @@ function useNowWhile(active: boolean): number {
 }
 
 function StageIcon({ status }: { status: WorktreeSetupStage["status"] }) {
-  const className = "size-4 shrink-0 stroke-[1.8]";
+  const className = "size-4 shrink-0";
   switch (status) {
     case "done":
       return <CheckIcon aria-hidden className={className} />;

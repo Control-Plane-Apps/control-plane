@@ -1,4 +1,4 @@
-import { XIcon } from "lucide-react";
+import { XIcon } from "~/icons";
 import { useEffect, useRef, useState } from "react";
 import { dismissSidebarNotice, pauseSidebarNotices, useSidebarNotices } from "../../sidebarNotices";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";

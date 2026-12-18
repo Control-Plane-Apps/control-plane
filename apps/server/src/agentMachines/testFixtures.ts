@@ -10,6 +10,7 @@ import {
   type OrchestrationThreadDetailSnapshot,
   type OrchestrationThreadShell,
 } from "@t3tools/contracts";
+import { HostProcessEnvironment, HostProcessHostname } from "@t3tools/shared/hostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -22,6 +23,12 @@ import {
   type RemoteAgentStoreShape,
 } from "./RemoteAgentStore.ts";
 import { RemoteAgents, type RemoteAgentsShape } from "./RemoteAgents.ts";
+
+// Synthetic capacity publishers must never consult the runner's Office controller.
+export const fixtureCapacityHost = Layer.merge(
+  Layer.succeed(HostProcessEnvironment, {}),
+  Layer.succeed(HostProcessHostname, "fixture.invalid"),
+);
 
 /** Every agent stays on this machine and no remote agent exists. */
 export const localOnlyRemoteAgents = {

@@ -52,6 +52,7 @@ import {
 } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import {
   localOnlyRemoteAgents,
+  fixtureCapacityHost,
   makeFakePeer,
   makePeerThread,
   MemoryRemoteAgentStore,
@@ -75,6 +76,7 @@ import {
   agentSendId,
   agentDeliveryStartId,
   agentStopId,
+  resumeAssignment,
 } from "./agentProtocol.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
@@ -135,6 +137,7 @@ const EngineLayer = withEngineDependencies(
   OrchestrationEngineLive.pipe(
     Layer.provide(
       admissionLayer.pipe(
+        Layer.provide(fixtureCapacityHost),
         Layer.provide(
           Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(environmentId) }),
         ),
@@ -3615,6 +3618,42 @@ describe("Causal agent replies", () => {
     return { ...f, worker, other, send, peer, edit, human };
   });
 
+  for (const resumed of [false, true])
+    it.effect(
+      `answers two fresh local manager questions on the same running assignment (resumed: ${resumed})`,
+      () =>
+        Effect.gen(function* () {
+          const f = yield* helpers;
+          const manager = A("assigned-manager");
+          yield* f.createThread(manager, "Assigned manager", {
+            pinned: true,
+            createdBy: COORDINATOR,
+          });
+          yield* f.human(COORDINATOR);
+          yield* f.send(COORDINATOR, manager, "Verify the release");
+          if (resumed) {
+            yield* f.finishTurn(manager, T("before"), "Awaiting capacity");
+            yield* f.withReactor(() => Effect.void);
+            yield* f.beginTurn(COORDINATOR, T("result"));
+            yield* f.send(COORDINATOR, manager, resumeAssignment);
+            yield* f.endTurn(COORDINATOR, T("result"), "Sent");
+            yield* f.withReactor(() => Effect.void);
+          }
+          yield* f.beginTurn(manager, T("assignment"));
+          yield* f.peer(manager, COORDINATOR, "Capacity reading?");
+          yield* f.beginTurn(COORDINATOR, T("first"));
+          yield* f.peer(manager, COORDINATOR, "Source location?");
+          yield* f.send(COORDINATOR, manager, "Four GiB");
+          yield* f.endTurn(COORDINATOR, T("first"), "Answered");
+          yield* f.withReactor(() => Effect.void);
+          yield* f.beginTurn(COORDINATOR, T("second"));
+          yield* f.send(COORDINATOR, manager, "In the source folder");
+          yield* f.send(COORDINATOR, manager, "Again").pipe(Effect.flip);
+          assert.lengthOf(yield* f.receipts("cp-clarification:"), 2);
+          assert.lengthOf(yield* f.userMessages(manager), resumed ? 4 : 3);
+        }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+    );
+
   for (const mode of [
     "completed",
     "held",
@@ -3706,7 +3745,9 @@ describe("Causal agent replies", () => {
             yield* f.withReactor(() => Effect.void);
             yield* f.withReactor(() => Effect.void);
             assert.isFalse(
-              (yield* f.userMessages(owner)).some((m) => m.id === pushIdOf(asker, M(messages[1]!.id))),
+              (yield* f.userMessages(owner)).some(
+                (m) => m.id === pushIdOf(asker, M(messages[1]!.id)),
+              ),
             );
           }
           assert.lengthOf(yield* f.receipts("cp-clarification:"), 1);
@@ -3948,7 +3989,64 @@ describe("Causal agent replies", () => {
     },
   );
 
+  it.effect("keeps a deferred peer message durable and starts it once after recovery", () => {
+    const peer = makeFakePeer();
+    const linked = A("linked");
+    const view = makePeerThread(linked);
+    peer.threads.set(linked, view);
+    let pressure = true;
+    const machine = Layer.succeed(AgentMachines, {
+      ...peer.service,
+      dispatch: (...args) =>
+        pressure && args[1].type === "thread.turn.start"
+          ? Effect.fail(new PeerError({ kind: "deferred", detail: "capacity controller: unsafe" }))
+          : peer.service.dispatch(...args),
+    });
+    return Effect.gen(function* () {
+      const store = yield* RemoteAgentStore;
+      const remote = yield* RemoteAgents;
+      yield* store.put(
+        makeRecord({ threadId: linked, homeProjectId: PROJECT, creatorThreadId: COORDINATOR }),
+      );
+      const f = yield* helpers;
+      yield* f.startTurn(COORDINATOR, M("human"));
+      yield* f.beginTurn(COORDINATOR, T("human"));
+      const send = f.peer(COORDINATOR, linked, "Check the annual plan");
+      yield* send;
+      yield* f.withReactor(() => Effect.void);
+      yield* send;
+      const parked = Option.getOrThrow(yield* store.get(linked));
+      assert.lengthOf(parked.queuedSends, 1);
+      assert.lengthOf(parked.peerReceipts ?? [], 1);
+      assert.isEmpty(peer.commands);
+      pressure = false;
+      yield* remote.startQueued(parked, view);
+      yield* remote.startQueued(parked, view);
+      yield* send;
+      assert.deepStrictEqual(
+        peer.commands.map((command) => command.commandId),
+        [parked.queuedSends[0]!.messageId],
+      );
+      assert.isEmpty(Option.getOrThrow(yield* store.get(linked)).queuedSends);
+    }).pipe(
+      Effect.provide(
+        RemoteAgentsLive.pipe(Layer.provide(machine), Layer.provideMerge(MemoryRemoteAgentStore)),
+      ),
+      Effect.provide(EngineLayer),
+    );
+  });
+
   for (const mode of [
+    "manager",
+    "manager-uncertain",
+    "answer-deferred",
+    "manager-initial",
+    "manager-approval",
+    "manager-owner",
+    "manager-unpinned",
+    "manager-replaced",
+    "manager-held",
+    "manager-stop",
     "initial",
     "revision",
     "cached",
@@ -3966,21 +4064,23 @@ describe("Causal agent replies", () => {
     it.effect(
       `answers only the exact linked clarification without queue fallback (${mode})`,
       () => {
+        const manager = mode.startsWith("manager");
+        const deferredAnswers: Array<TurnId | undefined> = [];
         let attempts = 0;
         const refused = mode === "refused" || mode === "stopped" || mode === "held";
         const peer = makeFakePeer({
           refuseTurn: () => ++attempts === 1 && refused,
         });
         const linked = A("linked");
+        const initial = mode === "initial" || mode === "manager-initial";
         const assignment = M(
-          mode === "initial"
-            ? "cp-agent-message:coordinator:first"
-            : "cp-remote-send:linked:revision",
+          initial ? "cp-agent-message:coordinator:first" : "cp-remote-send:linked:revision",
         );
-        const path = mode === "initial" ? [COORDINATOR] : [COORDINATOR, linked, COORDINATOR];
+        const path = initial ? [COORDINATOR] : [COORDINATOR, linked, COORDINATOR];
         peer.threads.set(
           linked,
           makePeerThread(linked, {
+            ...(manager ? { createdAt: NOW, pinnedAt: NOW } : {}),
             latestTurn: {
               turnId: T(mode === "human-t2" ? "human-t2" : "linked-active"),
               state: mode === "ended" ? "completed" : "running",
@@ -3995,18 +4095,41 @@ describe("Causal agent replies", () => {
         const allowed = mode === "initial" || mode === "revision" || recover;
         const machine = Layer.succeed(AgentMachines, {
           ...peer.service,
-          dispatch: (...args) =>
-            peer.service
-              .dispatch(...args)
-              .pipe(
-                Effect.flatMap(() =>
-                  mode === "uncertain"
-                    ? Effect.fail(
-                        new PeerError({ kind: "unreachable", detail: "Lost acknowledgment" }),
-                      )
-                    : Effect.void,
-                ),
+          shell: (...args) =>
+            peer.service.shell(...args).pipe(
+              Effect.map((shell) =>
+                manager
+                  ? {
+                      ...shell,
+                      projects: shell.projects.map((project) => ({
+                        ...project,
+                        assistant: null,
+                      })),
+                    }
+                  : shell,
               ),
+            ),
+          dispatch: (...args) =>
+            mode === "answer-deferred" && args[1].type === "thread.turn.start"
+              ? Effect.suspend(() => {
+                  const command = args[1];
+                  if (command.type === "thread.turn.start")
+                    deferredAnswers.push(command.message.source?.answerTurnId);
+                  return Effect.fail(
+                    new PeerError({ kind: "deferred", detail: "capacity controller: unsafe" }),
+                  );
+                })
+              : peer.service
+                  .dispatch(...args)
+                  .pipe(
+                    Effect.flatMap(() =>
+                      mode === "uncertain" || mode === "manager-uncertain"
+                        ? Effect.fail(
+                            new PeerError({ kind: "unreachable", detail: "Lost acknowledgment" }),
+                          )
+                        : Effect.void,
+                    ),
+                  ),
           thread: (...args) =>
             peer.service.thread(...args).pipe(
               Effect.map(
@@ -4039,6 +4162,7 @@ describe("Causal agent replies", () => {
           yield* store.put(
             makeRecord({
               threadId: linked,
+              ...(manager ? { manager: true, createdAt: NOW } : {}),
               homeProjectId: PROJECT,
               creatorThreadId: COORDINATOR,
               peerReceipts:
@@ -4064,7 +4188,7 @@ describe("Causal agent replies", () => {
                 sentAt: NOW,
                 baselineTurnId: null,
                 suppressed: false,
-                ...(mode === "initial" ? {} : { replyPath: path }),
+                ...(initial ? {} : { replyPath: path }),
               },
             }),
           );
@@ -4072,28 +4196,85 @@ describe("Causal agent replies", () => {
           const receive = yield* makePlacedAgentPeerHost.pipe(
             Effect.provide(ProjectionThreadMessageRepositoryLive),
           );
-          yield* receive({
-            op: "agent.peers",
-            requestId: "question1",
-            caller: {
-              environmentId: "mini",
-              label: "Mini",
-              threadId: linked,
-              threadTitle: "Pricing",
-            },
-            input: {
-              threadId: linked,
-              projectId: "peer-project",
-              action: "message",
-              thread: COORDINATOR,
-              notify: false,
-              message: "Which part?",
-              replyPath: [...path, linked],
-              clarificationOf: assignment,
-            },
-          });
+          const ask = (requestId: string, message: string) =>
+            receive({
+              op: "agent.peers",
+              requestId,
+              caller: {
+                environmentId: "mini",
+                label: "Mini",
+                threadId: linked,
+                threadTitle: "Pricing",
+              },
+              input: {
+                threadId: linked,
+                projectId: "peer-project",
+                action: "message",
+                thread: COORDINATOR,
+                notify: false,
+                message,
+                replyPath: [...path, linked],
+                clarificationOf: assignment,
+              },
+            });
+          yield* ask("question1", "Capacity reading?");
           yield* f.withReactor(() => Effect.void);
           yield* f.beginTurn(COORDINATOR, T("question"));
+          if (manager) {
+            if (mode === "manager-unpinned" || mode === "manager-replaced") {
+              const original = peer.threads.get(linked)!;
+              peer.threads.set(linked, {
+                ...original,
+                ...(mode === "manager-unpinned"
+                  ? { pinnedAt: null }
+                  : { createdAt: "2026-10-01T00:00:00.000Z" }),
+              });
+            }
+            if (mode === "manager-held" || mode === "manager-stop")
+              yield* store.update(linked, (r) => ({
+                ...r,
+                ...(mode === "manager-held" ? { waitId: "hold" } : { stoppingAt: NOW }),
+              }));
+            if (mode === "manager-approval")
+              peer.threads.set(linked, { ...peer.threads.get(linked)!, hasPendingApprovals: true });
+            if (mode === "manager-owner")
+              yield* store.update(linked, (r) => ({ ...r, creatorThreadId: f.other }));
+            const answer = f.send(COORDINATOR, linked, "Four GiB");
+            if (mode !== "manager" && mode !== "manager-initial") {
+              yield* answer.pipe(Effect.flip);
+              yield* f.withReactor(() => Effect.void);
+              yield* answer.pipe(Effect.flip);
+              assert.lengthOf(peer.commands, mode === "manager-uncertain" ? 1 : 0);
+            } else {
+              yield* ask("question2", initial ? "What capacity remains?" : "Source location?");
+              yield* answer;
+              yield* answer.pipe(Effect.flip);
+              yield* f.endTurn(COORDINATOR, T("question"), "Answered");
+              yield* f.withReactor(() => Effect.void);
+              yield* f.beginTurn(COORDINATOR, T("second"));
+              const replies = yield* Effect.forEach(
+                initial ? ["Four GiB", "Four GiB"] : ["Source folder", "Other"],
+                (text) => Effect.result(f.send(COORDINATOR, linked, text)),
+                { concurrency: 2 },
+              );
+              assert.lengthOf(
+                replies.filter((r) => r._tag === "Success"),
+                1,
+              );
+              yield* f.peer(COORDINATOR, linked, "Duplicate").pipe(Effect.flip);
+              assert.lengthOf(peer.commands, 2);
+              for (const command of peer.commands) {
+                assert.isTrue(command.type === "thread.turn.start");
+                if (command.type === "thread.turn.start")
+                  assert.equal(command.message.source?.answerTurnId, T("linked-active"));
+              }
+              assert.lengthOf(yield* f.receipts("cp-clarification:"), 2);
+            }
+            const latest = Option.getOrThrow(yield* store.get(linked));
+            assert.isEmpty(latest.queuedSends);
+            assert.equal(latest.inFlight?.messageId, assignment);
+            return;
+          }
           yield* f.send(COORDINATOR, linked, "Start another assignment").pipe(Effect.flip);
           const answer = f.peer(COORDINATOR, linked, "The annual plan");
           if (refused || mode === "cached") {
@@ -4119,6 +4300,8 @@ describe("Causal agent replies", () => {
             );
           } else if (!allowed) yield* answer.pipe(Effect.flip);
           else yield* answer;
+          if (mode === "answer-deferred")
+            assert.deepStrictEqual(deferredAnswers, [T("linked-active")]);
           yield* f.peer(COORDINATOR, linked, "Another answer").pipe(Effect.flip);
           const stored = yield* store.get(linked);
           assert.strictEqual(stored._tag, "Some");

@@ -52,10 +52,13 @@ const dependencies = [
 
 export class AgentsUnavailableError extends Schema.TaggedError<AgentsUnavailableError>()(
   "AgentsUnavailableError",
-  {},
+  { detail: Schema.optionalKey(Schema.String) },
 ) {
   override get message(): string {
-    return "Only an active Project's coordinator and its standing agents can manage agents.";
+    return (
+      this.detail ??
+      "Only an active Project's coordinator and its standing agents can manage agents."
+    );
   }
 }
 
@@ -1086,7 +1089,8 @@ const AgentReadTool = Tool.make("cp_agent_read", {
   .annotate(Tool.OpenWorld, false);
 
 const AgentStopTool = Tool.make("cp_agent_stop", {
-  description: "Stop an agent. Coordinators can stop any Project agent. Standing managers can stop only one-off agents they created. Its unfinished result is not sent to you.",
+  description:
+    "Stop an agent. Coordinators can stop any Project agent. Standing managers can stop only one-off agents they created. Its unfinished result is not sent to you.",
   parameters: AgentStopInput,
   success: AgentStopResult,
   failure: AgentToolError,

@@ -14,17 +14,7 @@ import {
 } from "./AgentMachineClient.ts";
 import { agentMachineSecretName, decodeTokenSecret } from "./machineToken.ts";
 import { RemoteAgentStore } from "./RemoteAgentStore.ts";
-
-const active = (record: RemoteAgentRecord) =>
-  record.state === "open" &&
-  record.endedAt === null &&
-  record.lastPhase !== "stale" &&
-  !record.waitId &&
-  !record.preservedMoveWaitId &&
-  !record.unreachableSince &&
-  !record.stoppingAt &&
-  !record.handoff &&
-  !record.inFlight?.suppressed;
+import { isActivePlacement } from "./remoteAgentState.ts";
 
 const matches = (record: RemoteAgentRecord, expected: RemoteAgentRecord) =>
   record.threadId === expected.threadId &&
@@ -44,8 +34,8 @@ function bound(child: RemoteAgentRecord, manager: RemoteAgentRecord) {
   return (
     !child.manager &&
     manager.manager === true &&
-    active(child) &&
-    active(manager) &&
+    isActivePlacement(child) &&
+    isActivePlacement(manager) &&
     !!child.threadId &&
     !!child.machineId &&
     !!child.peerProjectId &&

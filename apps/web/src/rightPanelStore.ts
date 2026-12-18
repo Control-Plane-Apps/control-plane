@@ -30,6 +30,8 @@ const RIGHT_PANEL_KINDS = [
   "pull-requests",
   "agents",
   "schedules",
+  "add-action",
+  "open-in",
   "status",
   "overview",
 ] as const;
@@ -91,6 +93,8 @@ export type RightPanelSurface =
   | { id: "agents"; kind: "agents" }
   /** A Project's schedules, opened beside its coordinator. */
   | { id: "schedules"; kind: "schedules" }
+  | { id: "add-action"; kind: "add-action" }
+  | { id: "open-in"; kind: "open-in" }
   /** A Project's Status board, opened beside its coordinator. */
   | { id: "status"; kind: "status" }
   /** The Assistant's Needs you / Working on / Today overview. */
@@ -200,6 +204,10 @@ const singletonSurface = (
       return { id: "pull-requests", kind };
     case "agents":
       return { id: "agents", kind };
+    case "add-action":
+      return { id: "add-action", kind };
+    case "open-in":
+      return { id: "open-in", kind };
     case "schedules":
       return { id: "schedules", kind };
     case "status":

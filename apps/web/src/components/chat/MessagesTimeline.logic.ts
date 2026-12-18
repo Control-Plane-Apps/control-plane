@@ -69,6 +69,16 @@ export function workEntryDisplayLabel(entry: WorkLogEntry, workspaceRoot: string
   return `${heading.charAt(0).toUpperCase()}${heading.slice(1)}`;
 }
 
+// A turn may keep its last tool on screen after the command has finished.
+export function shouldHighlightCommand(entry: WorkLogEntry, active: boolean): boolean {
+  return (
+    active &&
+    entry.toolLifecycleStatus === "inProgress" &&
+    toolGroupAction(entry) === "command" &&
+    !workEntryDisplayIndicatesToolFailure(entry)
+  );
+}
+
 export function liveWorkEntryLabel(
   entry: WorkLogEntry,
   workspaceRoot: string | undefined,

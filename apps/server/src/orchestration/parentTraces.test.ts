@@ -27,10 +27,17 @@ import { TestClock } from "effect/testing";
 import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 import { vi } from "vite-plus/test";
+import { managerPhases } from "./managerPhases.ts";
 import { makeAgentPushQueries } from "./agentPushes.ts";
 import { AgentAdmission, admissionLayer } from "../agentMachines/admission.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
-import { RemoteAgentsLocalOnly } from "../agentMachines/testFixtures.ts";
+import { RemoteAgentError, RemoteAgents } from "../agentMachines/RemoteAgents.ts";
+import {
+  fixtureCapacityHost,
+  RemoteAgentsLocalOnly,
+  localOnlyRemoteAgents,
+  makeRecord,
+} from "../agentMachines/testFixtures.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { ThreadsToolkitHandlersLive } from "../mcp/toolkits/threads/handlers.ts";
 import { ThreadsToolkit } from "../mcp/toolkits/threads/tools.ts";
@@ -41,7 +48,12 @@ import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { AgentLineage } from "./agentLineage.ts";
-import { agentContinuationId, agentCreateIds, agentPushId } from "./agentProtocol.ts";
+import {
+  agentContinuationId,
+  agentCreateIds,
+  agentPushId,
+  resumeAssignment,
+} from "./agentProtocol.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
@@ -98,6 +110,7 @@ const EngineLayer = withEngineDependencies(
   OrchestrationEngineLive.pipe(
     Layer.provideMerge(
       admissionLayer.pipe(
+        Layer.provide(fixtureCapacityHost),
         Layer.provide(
           Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(environmentId) }),
         ),
@@ -314,8 +327,8 @@ const makeFixture = Effect.gen(function* () {
       ORDER BY rowid
     `;
   const toolkit = yield* ThreadsToolkit.pipe(Effect.provide(ThreadsToolkitHandlersLive));
-  const send = (from: ThreadId, to: ThreadId, message: string) =>
-    toolkit.handle("cp_thread_send", { threadId: to, message }).pipe(
+  const send = (from: ThreadId, to: ThreadId, message: string, approvedPhaseId?: string) =>
+    toolkit.handle("cp_thread_send", { threadId: to, message, approvedPhaseId }).pipe(
       Stream.unwrap,
       Stream.runCollect,
       Effect.provideService(McpInvocationContext, {
@@ -424,6 +437,154 @@ const prepare = (report = output) =>
     assert.deepStrictEqual(yield* f.pending(f.manager), [agentPushId(f.worker, original)]);
     return f;
   });
+
+it.effect(
+  "binds only the exact approved phase after a worker result without consuming an edit",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      const { manager, worker } = f;
+      const phases = managerPhases(yield* SqlClient.SqlClient);
+      const id = yield* phases.approve({
+        projectId: PROJECT,
+        coordinatorId: COORDINATOR,
+        managerId: manager,
+        nextWorkerId: worker,
+        decisionId: "approved",
+        assignmentId: "release",
+        phaseId: "check",
+        destinationId: "local",
+        action: "Verify the release",
+        results: [{ workerId: worker, requestId: original }],
+      });
+      if (!id) return yield* Effect.die("Expected grant");
+      yield* f.startTurn(worker, original, {
+        kind: "agent",
+        threadId: manager,
+        replyTo: manager,
+        replyPath: [manager],
+      });
+      yield* f.finishTurn(worker, partial, "Ready");
+      yield* f.drain;
+      yield* f.beginTurn(manager, TurnId.make("review"));
+      yield* f.send(manager, worker, "Change scope", id).pipe(Effect.flip);
+      yield* f.send(manager, worker, "Verify the release", id);
+      yield* f.send(manager, worker, "Verify the release", id).pipe(Effect.flip);
+      assert.lengthOf(yield* phases.waiting(PROJECT), 1);
+      assert.isEmpty(yield* f.pending(worker));
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("continues one read-only assignment across a reactor restart without cycling", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    const { manager, worker } = f;
+    const resume = "Continue the existing assignment within its original scope.";
+    yield* f.parent("cp-send:manager:release");
+    yield* f.beginTurn(manager, TurnId.make("assign"));
+    yield* f.send(manager, worker, "Check capacity and finish verification when available");
+    yield* f.endTurn(manager, TurnId.make("assign"), "Assigned");
+    yield* f.finishTurn(worker, TurnId.make("wait"), "Waiting for capacity");
+    yield* f.drain;
+    yield* f.beginTurn(manager, TurnId.make("review"));
+    yield* f.send(manager, worker, "Publish a different release").pipe(Effect.flip);
+    const admission = yield* AgentAdmission;
+    const deferred = vi
+      .spyOn(admission, "reserve")
+      .mockReturnValueOnce(Effect.succeed("capacity held"));
+    const sent = yield* f.send(manager, worker, resume);
+    expect(sent.at(-1)?.result).toMatchObject({ queued: true });
+    yield* f.drain;
+    expect(deferred).toHaveBeenCalledOnce();
+    deferred.mockRestore();
+    assert.isEmpty(yield* f.pending(worker));
+    yield* f.drain;
+    yield* f.send(manager, worker, resume).pipe(Effect.flip);
+    assert.lengthOf(yield* f.pending(worker), 1);
+    yield* f.endTurn(manager, TurnId.make("review"), "Sent");
+    yield* f.finishTurn(worker, TurnId.make("done"), "Verified");
+    yield* f.drain;
+    yield* f.beginTurn(manager, TurnId.make("review-done"));
+    yield* f.send(manager, worker, resume).pipe(Effect.flip);
+    assert.lengthOf(yield* f.userMessages(worker), 2);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("does not replay a linked manager continuation after a lost acknowledgement", () =>
+  Effect.gen(function* () {
+    const manager = ThreadId.make("linked-manager");
+    const requestId = MessageId.make("cp-agent-message:coordinator:release");
+    const turnId = TurnId.make("manager-wait");
+    const record = makeRecord({
+      manager: true,
+      threadId: manager,
+      homeProjectId: PROJECT,
+      creatorThreadId: COORDINATOR,
+    });
+    let attempts = 0;
+    const f = yield* makeFixture.pipe(
+      Effect.provide(
+        Layer.mock(RemoteAgents)({
+          ...localOnlyRemoteAgents,
+          find: () => Effect.succeed([record]),
+          verifyRevision: (_, proof, resume) =>
+            Effect.succeed(resume === true && proof.turnId === turnId),
+          send: (_, input) =>
+            Effect.gen(function* () {
+              assert.deepStrictEqual(input.replyPath, [COORDINATOR, manager, COORDINATOR]);
+              attempts++;
+              return yield* new RemoteAgentError({ detail: "Acknowledgement lost" });
+            }),
+        }),
+      ),
+    );
+    yield* f.startTurn(COORDINATOR, MessageId.make(agentPushId(manager, requestId)), {
+      kind: "agent",
+      threadId: manager,
+      replyPath: [COORDINATOR, manager],
+      linkedResult: {
+        requestId,
+        turnId,
+        machineId: record.machineId,
+        projectId: ProjectId.make(record.peerProjectId),
+        recipient: COORDINATOR,
+        peerCreatedAt: record.createdAt,
+      },
+    });
+    yield* f.beginTurn(COORDINATOR, TurnId.make("review"));
+    yield* f.send(COORDINATOR, manager, resumeAssignment).pipe(Effect.flip);
+    yield* f.drain;
+    yield* f.send(COORDINATOR, manager, resumeAssignment).pipe(Effect.flip);
+    assert.equal(attempts, 1);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+for (const queued of [false, true])
+  it.effect(`a Stop after the worker result cancels continuation (queued: ${queued})`, () =>
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.startTurn(f.worker, original, {
+        kind: "agent",
+        threadId: f.manager,
+        replyTo: f.manager,
+        replyPath: [f.manager],
+      });
+      yield* f.finishTurn(f.worker, partial, "Waiting");
+      yield* f.drain;
+      yield* f.beginTurn(f.manager, TurnId.make("review"));
+      if (queued) yield* f.send(f.manager, f.worker, resumeAssignment);
+      yield* f.dispatch({
+        type: "thread.session.stop",
+        threadId: f.worker,
+        commandId: CommandId.make("stop"),
+        createdAt: NOW,
+      });
+      yield* f.send(f.manager, f.worker, resumeAssignment).pipe(Effect.flip);
+      yield* f.drain;
+      assert.isEmpty(yield* f.pending(f.worker));
+      assert.lengthOf(yield* f.userMessages(f.worker), queued ? 2 : 1);
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+  );
 
 it.effect("keeps repeated output tied to the continuation until a new parent is adopted", () =>
   Effect.gen(function* () {

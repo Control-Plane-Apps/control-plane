@@ -1,6 +1,6 @@
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
-import { ArchiveX } from "lucide-react";
+import { ArchiveX } from "~/icons";
 import { useMemo } from "react";
 
 import { useProjects, useThreadShells } from "../../state/entities";

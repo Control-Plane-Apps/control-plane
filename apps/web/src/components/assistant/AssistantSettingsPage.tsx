@@ -13,7 +13,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { ClockIcon } from "lucide-react";
+import { ClockIcon } from "~/icons";
 import { useMemo } from "react";
 
 import { useUpdateEnvironmentSettings } from "~/hooks/useSettings";

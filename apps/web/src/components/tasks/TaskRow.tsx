@@ -30,7 +30,7 @@ import {
   MoreHorizontalIcon,
   RepeatIcon,
   XIcon,
-} from "lucide-react";
+} from "~/icons";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";

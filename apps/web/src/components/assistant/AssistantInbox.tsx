@@ -1,5 +1,5 @@
 import type { AssistantPing } from "@t3tools/client-runtime/state/assistant-home";
-import { BellIcon } from "lucide-react";
+import { BellIcon } from "~/icons";
 
 import { formatStatusAge } from "../status/projectStatus.logic";
 import { useMinuteNow } from "../status/ProjectStatusPanel";

@@ -9,6 +9,7 @@ import {
   phasePrefix,
   encodePhaseValue,
 } from "../managerPhases.ts";
+import { isActiveManager } from "../../agentMachines/remoteAgentState.ts";
 import { remoteManagerCreation } from "../../agentMachines/remoteManager.ts";
 import {
   PlacedManagerAuthority,
@@ -649,11 +650,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 );
                 const record = records.find((r) => r.threadId === manager.caller.id);
                 if (
-                  !record?.manager ||
-                  record.state !== "open" ||
-                  record.stoppingAt ||
-                  record.waitId ||
-                  record.handoff ||
+                  !record ||
+                  !manager.project.assistant ||
+                  !isActiveManager(record, manager.project.assistant.coordinatorThreadId) ||
                   record.homeProjectId !== manager.project.id ||
                   record.machineId !== manager.machineId ||
                   record.peerProjectId !== manager.peerProjectId ||
