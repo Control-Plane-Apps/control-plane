@@ -206,6 +206,13 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
+  // These scenarios exercise provider cancellation and rotation after admission.
+  const admittedStart = Layer.mock(AgentAdmission)({
+    refill: { notify: Effect.void, retry: (attempt) => attempt },
+    reserve: () => Effect.succeed(() => Effect.succeed(null)),
+    reconcile: () => Effect.succeed(false),
+  });
+
   async function createHarness(input?: {
     readonly loseSessionBeforeRouting?: boolean;
     readonly logoutStop?: (
@@ -2292,6 +2299,7 @@ describe("ProviderCommandReactor", () => {
         const release = yield* Deferred.make<void>();
         const harness = yield* Effect.promise(() =>
           createHarness({
+            admission: admittedStart,
             secondThread: true,
             startSessionEffect: (session) =>
               Deferred.succeed(spawning, undefined).pipe(
@@ -5202,6 +5210,7 @@ describe("ProviderCommandReactor", () => {
     let projection: ProjectionSnapshotQuery["Service"] | undefined;
     let directory: ProviderSessionDirectory["Service"] | undefined;
     const harness = await createHarness({
+      admission: admittedStart,
       secondThread: standing,
       ingest: ingest || queued,
       placements: scenario.endsWith("registry-failed")
